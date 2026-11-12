@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! J413 codec identification transport. No playback or speaker safety claim.
 #![no_std]
+pub mod codec;
 pub mod controller;
 #[path = "feedback/wire.rs"]
 pub mod feedback;
@@ -11,6 +12,7 @@ pub mod nco;
 pub mod pins;
 pub mod periods;
 pub mod probe;
+pub mod speaker;
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]

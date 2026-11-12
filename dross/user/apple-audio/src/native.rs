@@ -169,7 +169,12 @@ impl i2c::Registers for DeviceRegisters {
         sys::clock()
     }
     fn wait(&mut self) {
-        sleep(1)
+        // About 5 µs: a 100 kHz byte is 90 µs, so a 1 ms sleep per poll made
+        // each transfer cost a scheduler tick and the codec init miss its window.
+        let until = sys::clock().saturating_add(5_000);
+        while sys::clock() < until {
+            core::hint::spin_loop();
+        }
     }
 }
 fn sleep(ms: u64) {
@@ -487,7 +492,18 @@ impl Owner {
                     "audio-muted: +{}ns {bus:?} codec {address:#04x} {result:x?}",
                     sys::clock() - high
                 );
-                if self.controllers[index].poisoned() {
+                if result.is_err() || self.controllers[index].poisoned() {
+                    break;
+                }
+                let mut delay = |ms: u64| sleep(ms);
+                let mut access: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                    (&mut self.controllers[index], &mut delay);
+                let init = crate::codec::muted_init(&mut access, address);
+                dross_rt::println!(
+                    "audio-muted: +{}ns {bus:?} codec {address:#04x} muted init {init:x?}",
+                    sys::clock() - high
+                );
+                if init.is_err() {
                     break;
                 }
             }
@@ -521,6 +537,209 @@ impl Owner {
             sleep(1);
         }
         show("after", epoch);
+    }
+    /// Silent transport check: with AP88 observed low (every amplifier in
+    /// hardware shutdown), run NCO 1, MCA cluster 1 and ADMAC channel 4 over a
+    /// zeroed buffer behind SIO DART stream 2 and time the period reports.
+    pub fn silent_transport(&mut self, descriptor: Handle) {
+        use crate::speaker::{self as sp, admac as ad};
+        let d = match Bootstrap::read(descriptor) {
+            Ok(d) if d.value("profile") == Some("j413-speaker-playback-v1") => d,
+            other => {
+                dross_rt::println!("audio-transport: wrong descriptor {:?}", other.err());
+                return;
+            }
+        };
+        let map = |name: &str| -> Result<u64, Error> {
+            let base = d.value_u64(&format!("{name}-base")).ok_or(Error::InvalidArgs)?;
+            let size = d.value_u64(&format!("{name}-size")).ok_or(Error::InvalidArgs)?;
+            let memory = sys::mem_physical(d.handle(name).ok_or(Error::AccessDenied)?, base, size)?;
+            sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE)
+        };
+        let (admac, mca, switch, nco) = match (map("admac"), map("mca"), map("switch"), map("nco")) {
+            (Ok(a), Ok(m), Ok(s), Ok(n)) => (a, m, s, n),
+            other => {
+                dross_rt::println!("audio-transport: window map failed {other:?}");
+                return;
+            }
+        };
+        let ap88 = |s: &Self| {
+            io::device_fence();
+            io::read32(s.pinctrl_view + 4 * pins::SHUTDOWN_PIN as u64)
+        };
+        if ap88(self) & 1 != 0 {
+            dross_rt::println!("audio-transport: AP88 not low; refusing");
+            return;
+        }
+        let (Some(dma), Some(group)) = (d.handle("dma"), d.value_u64("dma")) else {
+            dross_rt::println!("audio-transport: no DMA group");
+            return;
+        };
+        // Translation is installed while sio_adma is still unpowered.
+        let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
+            Ok(s) => s,
+            Err(e) => {
+                dross_rt::println!("audio-transport: DART domain failed {e:?}");
+                return;
+            }
+        };
+        let bytes = (sp::PERIOD_BYTES * sp::PERIODS as u64) as usize;
+        let buffer = match space.alloc_with(bytes, dross_abi::dma::READ) {
+            Ok(b) => b,
+            Err(e) => {
+                dross_rt::println!("audio-transport: buffer failed {e:?}");
+                return;
+            }
+        };
+        unsafe { core::ptr::write_bytes(buffer.ptr as *mut u8, 0, bytes) };
+        dross_rt::println!("audio-transport: silence buffer iova={:#x} bytes={bytes}", buffer.iova);
+        for domain in [apple_pmgr::Domain::AudioDma] {
+            if let Err(e) = self.power.ensure_on(domain, sys::after_ms(500)) {
+                dross_rt::println!("audio-transport: {domain:?} power failed {e:?}");
+                return;
+            }
+        }
+        let w = |base: u64, off: u64, v: u32| {
+            io::write32(base + off, v);
+            io::device_fence();
+        };
+        let r = |base: u64, off: u64| {
+            io::device_fence();
+            io::read32(base + off)
+        };
+        let m = |base: u64, off: u64, mask: u32, v: u32| {
+            let old = r(base, off);
+            w(base, off, (old & !mask) | (v & mask));
+        };
+        dross_rt::println!("audio-transport: ADMAC TX SRAM {} bytes", r(admac, ad::TX_SRAM_SIZE));
+        // NCO channel 1 at 12.288 MHz, then the externally clocked MCA1 domain.
+        let n = nco + sp::NCO_STRIDE * sp::FE as u64;
+        let words = match crate::nco::Image::for_j413_rate(sp::BCLK_HZ) {
+            Ok(i) => i.words(),
+            Err(e) => {
+                dross_rt::println!("audio-transport: NCO rate {e:?}");
+                return;
+            }
+        };
+        for (i, v) in words.into_iter().enumerate() {
+            w(n, 4 + 4 * i as u64, v);
+        }
+        m(n, 0, 1 << 31, 1 << 31);
+        dross_rt::println!("audio-transport: NCO1 ctrl={:#x} words={words:x?}", r(n, 0));
+        if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::Mca1, sys::after_ms(500)) {
+            dross_rt::println!("audio-transport: Mca1 power failed {e:?}");
+            return;
+        }
+        // BE startup, FE hw_params, BE prepare (clocks), as Linux orders them.
+        for be in sp::BE {
+            let c = mca + sp::cluster(be);
+            w(c, sp::PORT_DATA_SEL, sp::PORT_DATA);
+            w(c, sp::PORT_CLOCK_SEL, sp::PORT_CLOCK);
+            m(c, sp::PORT_ENABLES, sp::PORT_ENABLE_BITS, sp::PORT_ENABLE_BITS);
+        }
+        let fe = mca + sp::cluster(sp::FE);
+        let tx = fe + sp::TXA;
+        let (mask, conf) = sp::tx_serdes_conf();
+        m(tx, sp::TX_SERDES_CONF, mask, conf);
+        for (i, v) in sp::tx_slot_masks().into_iter().enumerate() {
+            w(tx, sp::TX_SERDES_SLOTMASK + 4 * i as u64, v);
+        }
+        w(switch, sp::DMA_ADAPTER.0, sp::DMA_ADAPTER.1);
+        for (off, v) in &sp::FE_CLOCK[1..] {
+            w(fe, *off, *v);
+        }
+        w(fe, sp::FE_CLOCK[0].0, sp::FE_CLOCK[0].1);
+        m(fe, sp::SYNCGEN_STATUS, 1, 1);
+        m(fe, sp::STATUS, 1, 1);
+        // ADMAC channel 4.
+        let ch = admac + ad::chan(sp::CHANNEL);
+        w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+        w(ch, ad::CARVEOUT, ad::CARVEOUT_VALUE);
+        m(ch, ad::BUS_WIDTH, 0xff, ad::BUS_WIDTH_VALUE);
+        w(ch, ad::FIFOCTL, ad::FIFOCTL_VALUE);
+        w(ch, ad::CTL, 1);
+        w(ch, ad::CTL, 0);
+        let desc = admac + ad::desc_write(sp::CHANNEL);
+        let report = admac + ad::report_read(sp::CHANNEL);
+        let mut submitted = 0u64;
+        let mut submit = |count: u64| {
+            for _ in 0..count {
+                let at = buffer.iova + (submitted % sp::PERIODS as u64) * sp::PERIOD_BYTES;
+                w(desc, 0, at as u32);
+                w(desc, 0, (at >> 32) as u32);
+                w(desc, 0, sp::PERIOD_BYTES as u32);
+                w(desc, 0, ad::NOTIFY);
+                submitted += 1;
+            }
+        };
+        submit(sp::PERIODS as u64);
+        dross_rt::println!(
+            "audio-transport: rings desc={:#x} report={:#x} conf={:#x} ports={:#x}/{:#x}",
+            r(ch, ad::DESC_RING),
+            r(ch, ad::REPORT_RING),
+            r(tx, sp::TX_SERDES_CONF),
+            r(mca + sp::cluster(0), sp::PORT_ENABLES),
+            r(mca + sp::cluster(1), sp::PORT_ENABLES)
+        );
+        w(ch, ad::INTSTATUS1, ad::DESC_DONE | ad::ERR);
+        // Early trigger: SYNC_SEL 0 -> 7, SERDES reset, 50 us, SYNC_SEL 0 -> FE+1, 100 us.
+        let spin = |ns: u64| {
+            let until = sys::clock() + ns;
+            while sys::clock() < until {
+                core::hint::spin_loop();
+            }
+        };
+        m(tx, sp::TX_SERDES_CONF, sp::SYNC_SEL_MASK, 0);
+        m(tx, sp::TX_SERDES_CONF, sp::SYNC_SEL_MASK, 7 << 16);
+        m(tx, sp::SERDES_STATUS, sp::SERDES_EN | sp::SERDES_RST, sp::SERDES_RST);
+        spin(50_000);
+        m(tx, sp::TX_SERDES_CONF, sp::SYNC_SEL_MASK, 0);
+        m(tx, sp::TX_SERDES_CONF, sp::SYNC_SEL_MASK, (sp::FE + 1) << 16);
+        spin(100_000);
+        let started = sys::clock();
+        w(admac, ad::TX_START, ad::start_bit(sp::CHANNEL));
+        m(tx, sp::SERDES_STATUS, sp::SERDES_EN | sp::SERDES_RST, sp::SERDES_EN);
+        let (mut periods, mut first, mut last, mut errors) = (0u64, 0u64, 0u64, 0u32);
+        let mut reports = [[0u32; 4]; 3];
+        while sys::clock() < started + 300_000_000 {
+            let ring = r(ch, ad::REPORT_RING);
+            let status = r(ch, ad::INTSTATUS1);
+            if status & ad::ERR != 0 || ring & (1 << 10) != 0 {
+                errors += 1;
+                dross_rt::println!("audio-transport: ERR status={status:#x} report_ring={ring:#x}");
+                break;
+            }
+            if ring & (1 << 8) == 0 {
+                let words = [r(report, 0), r(report, 0), r(report, 0), r(report, 0)];
+                let now = sys::clock();
+                if periods == 0 {
+                    first = now;
+                }
+                last = now;
+                if (periods as usize) < reports.len() {
+                    reports[periods as usize] = words;
+                }
+                periods += 1;
+                w(ch, ad::INTSTATUS1, ad::DESC_DONE);
+                submit(1);
+            }
+            spin(20_000);
+        }
+        m(tx, sp::SERDES_STATUS, sp::SERDES_EN, 0);
+        w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+        let interval = if periods > 1 { (last - first) / (periods - 1) } else { 0 };
+        let frames = sp::PERIOD_BYTES / sp::FRAME_BYTES;
+        dross_rt::println!(
+            "audio-transport: periods={periods} errors={errors} first_after={}ns interval={interval}ns rate_hz={} reports={reports:x?} residue={:#x} ap88={:#x}",
+            first.saturating_sub(started),
+            if interval > 0 { frames * 1_000_000_000 / interval } else { 0 },
+            r(ch, ad::RESIDUE),
+            ap88(self)
+        );
+        let _retained = (space, buffer);
+        loop {
+            sleep(1000)
+        }
     }
     pub fn retain(self) -> ! {
         let _retained = self;

@@ -224,8 +224,10 @@ those are not written here.
 With `events` on both the SMC owner and powerd, the owner enables notifications
 (`NTAP=1`), keeps every notification that arrives during a command, and sends
 power button (0x7201, data1 0x01 or 0x06) and lid (0x7203) events as four bytes.
-powerd logs them, and a button press sends `done` once on its `session` route;
-init's `require` on that channel then runs the configured power action. powerd
+powerd logs them, and a button press sends `done` once on its `session` route
+and selects power-off; init's `require` on that channel then ends the session.
+The launcher, given powerd's `power-menu` route, lists Restart and Shut Down;
+choosing one sends `rest` or `poff`, which selects the action the same way. powerd
 also logs the battery percentage, charger and charging state when they change.
 
 `aarch64/apple/build-power-test.py` builds the four-process J413 graph used on

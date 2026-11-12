@@ -27,7 +27,7 @@ impl Event {
     }
 }
 /// What powerd does about an event. A press of the power button ends the session
-/// with init's configured power action; the lid is reported only, until there is sleep.
+/// and powers off; the lid is reported only, until there is sleep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Response {
     EndSession,

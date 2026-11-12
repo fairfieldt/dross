@@ -351,6 +351,12 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   audio/power run timed out without output; the controlled power repeat passed
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
+  The kernel now drives both CPU clusters' performance states (Linux's
+  apple-soc-cpufreq layout): lowest state when a cluster's CPUs all halt,
+  otherwise its busiest CPU with headroom, up to 3.504 GHz on P (m1n1 left
+  1.968 GHz). A fixed eight-thread load plus SMC restart takes 30.5 s instead of
+  34.5 s, twice each. Evidence: `power-cpufreq/`. Idle power, sustained clocks,
+  deeper idle states and GPU clocks remain open.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
 - [x] Read-only current lid state through the sole SMC owner and common OPWR
   interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
@@ -469,6 +475,20 @@ under the run's primary results.
   0.5µs after the deadline and reads AP88 back low 4.7µs after it. Four captures
   and recovery pass. These are register observations, not acoustic or electrical
   mute timing. Evidence: `audio/muted-init-native-1/acceptance.json`.
+- [x] SN012776 muted initialization inside the AP88 window. Native103 applies
+  the pinned Linux probe sequence (software reset, interrupt masks, J413 I/V
+  sense slots, brown-out source and presets, six Apple quirks) to all four
+  amplifiers by +107 ms; each reads back PWR_CTRL `0x9a` (software shutdown)
+  and its sense slots. The kernel cut follows the deadline by 4.2µs. Evidence:
+  `audio/muted-init-native-4/acceptance.json`.
+- [x] Silent speaker transport with AP88 held low. With the on-request
+  `apple-audio-playback` capsule, Native98 installs SIO DART stream 2
+  translation while ADMAC is unpowered, runs NCO1 at 12.288 MHz, powers MCA1
+  and routes both speaker BE ports to FE cluster 1. ADMAC channel 4 streams a
+  zeroed 4 × 16 KiB ring: 28 periods in 300 ms, no errors, 10.666 ms per period
+  (48.00 kHz); report counters advance 256,000 ticks of 24 MHz per period. The
+  amplifiers stay in hardware shutdown throughout. Audio boots use the bundle's
+  RAM root and wired SSH only. Evidence: `audio/transport-native-3/acceptance.json`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.

@@ -73,6 +73,8 @@ fn main(boot: Handle) -> i32 {
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
+    // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
+    let menu = b.handle("power-menu");
     if restart.is_some() && retained.is_some() {
         loop {
             dross_rt::thread::sleep(Duration::from_secs(1));
@@ -97,7 +99,7 @@ fn main(boot: Handle) -> i32 {
     });
     assert!(
         provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
-            || events.is_some(),
+            || events.is_some() || menu.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
@@ -145,8 +147,26 @@ fn main(boot: Handle) -> i32 {
                 if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
                     if let Some(end) = session.take() {
                         println!("powerd: power button ends the session");
+                        if let Some(system) = &mut system {
+                            system.choose(powerd::system::Action::PowerOff);
+                        }
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
+                }
+            }
+        }
+        if let Some(channel) = menu {
+            let mut bytes = [0u8; 5];
+            while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let action = match &bytes[..4] {
+                    b"rest" => powerd::system::Action::Restart,
+                    b"poff" => powerd::system::Action::PowerOff,
+                    _ => continue,
+                };
+                if let (Some(system), Some(end)) = (&mut system, session.take()) {
+                    println!("powerd: {action:?} chosen from the desktop");
+                    system.choose(action);
+                    let _ = sys::channel_write(end, b"done", &[]);
                 }
             }
         }

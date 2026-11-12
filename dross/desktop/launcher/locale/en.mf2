@@ -15,3 +15,6 @@ controls = {{Every Control}}
 lichess = {{Lichess}}
 
 browser = {{Browser}}
+
+restart = {{Restart}}
+shut-down = {{Shut Down}}
