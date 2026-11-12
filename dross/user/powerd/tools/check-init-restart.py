@@ -31,6 +31,7 @@ def main():
     parser.add_argument('--cases', nargs='+', choices=CASES, default=CASES)
     parser.add_argument('--cpus', nargs='+', type=int, choices=[1, 4], default=[1, 4])
     parser.add_argument('--kernel-mode', choices=['normal', 'restart-qualification'], default='normal')
+    parser.add_argument('--candidate-build', type=Path, help='verified native candidate under this checkout target; use its exact init/powerd/requester ELFs in CPU guests')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[4]
     production_commit = subprocess.check_output(
@@ -111,6 +112,19 @@ debug=0
     for name in ['init','powerd','power-restartcheck','init-restart-cpu-only']:
         raw=work/'cargo/aarch64-unknown-none/release'/name
         path=inputs/name;path.write_bytes(compact(raw.read_bytes()));binaries[name]=path
+    if args.candidate_build:
+        candidate=args.candidate_build.resolve()
+        if not candidate.is_relative_to(repo/'target'):parser.error('candidate-build must be under this checkout target/')
+        candidate_manifest=candidate/'qualification.json'
+        native=json.loads(candidate_manifest.read_text())
+        assert native['passed'] and native['source_commit']==production_commit and native['sources']==identities
+        identity=module('init_candidate_admission',source/'dross/aarch64/apple/restart_qualification.py')
+        identity.admit(candidate/'restart-qualification.Image',candidate/'restart-qualification.bundle',candidate_manifest,0)
+        for name in ['init','powerd','power-restartcheck']:
+            path=candidate/'inputs'/name
+            assert sha(path)==native['modules'][name] and compact(path.read_bytes())==path.read_bytes(),name
+            binaries[name]=path
+        manifest['native_candidate']={'manifest_sha256':sha(candidate_manifest),'source_commit':production_commit,'exact_modules':{name:sha(binaries[name]) for name in ['init','powerd','power-restartcheck']},'scope':'Actual candidate executable bytes; raw SMC is still replaced by explicit CPU model, never MMIO.'}
     run('kernel',['cargo','build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross', *(['--features','apple-restart-qualification'] if args.kernel_mode=='restart-qualification' else [])],{'DROSS_A64_INIT':str(binaries['init-restart-cpu-only'])})
     image=inputs/'kernel.Image'
     run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])

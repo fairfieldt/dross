@@ -99,6 +99,12 @@ case additionally requires no inventory/coordinator transition and zero SMC
 model commands over the existing 2.7-second window. These are finite CPU checks,
 not physical publication or 60-second recovery observations.
 
+For final CPU qualification, pass `--candidate-build target/restart-qualification`
+to `check-init-restart.py`; it verifies the candidate's complete source map and
+loader admission, then uses its exact init/powerd/requester ELF bytes in the CPU
+guests. This avoids assuming independently linked requester ELFs are identical.
+The raw SMC adapter remains an explicitly labelled model in CPU guests.
+
 The native control runs the same init/SMC/powerd/requester executable graph and
 same inhibited Image as its fresh positive comparison. Ordinary read-only SMC
 state polling may continue because no terminal request is consumed. Root must
