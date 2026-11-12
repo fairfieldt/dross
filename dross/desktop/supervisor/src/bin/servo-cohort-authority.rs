@@ -86,7 +86,9 @@ fn run(mut b:Bootstrap)->Result<(),Error> {
     for role in roles {
         let index=b.handles.iter().position(|(k,_)|k==role).unwrap();
         let memory=b.handles.swap_remove(index).1;
-        assert!(sys::mem_size(memory)?>0);
+        let key=if role=="asset/tls-roots" {"asset-bytes/tls-roots"}else if role=="font/noto-sans" {"font-bytes/noto-sans"}else{"font-bytes/noto-sans-bold"};
+        let declared=b.value(key).unwrap().parse::<u64>().unwrap();
+        assert_eq!(sys::mem_size(memory)?,declared.next_multiple_of(4096),"extra asset container pages escaped");
         assert!(matches!(sys::vm_map(memory,0,4096,0,vm::READ|vm::WRITE),Err(Error::AccessDenied)));
         assert!(matches!(sys::vm_map(memory,0,4096,0,vm::READ|vm::EXECUTE),Err(Error::AccessDenied)));
         assert!(matches!(sys::dup(memory,rights::ALL),Err(Error::AccessDenied)));
