@@ -31,8 +31,8 @@ fn main() {
     let index = boot.handles.iter().position(|(k, _)| k == "native-fault").expect("supervised fault route");
     let raw = boot.handles.swap_remove(index).1;
     dross_rt::sys::channel_progress(raw).expect("fault channel type");
-    let endpoint = unsafe { dross_rt::owned::Channel::from_raw(
-        dross_rt::owned::OwnedHandle::from_raw(raw)) };
+    // Unique bootstrap slot removed above; type/rights checked before adoption.
+    let endpoint = unsafe { dross_rt::owned::Channel::from_raw(raw) };
     dross_c_runtime::faults::install(endpoint).expect("fault route handshake");
     let context = Rc::new(match mode.as_str() {
         "--software" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),

@@ -94,6 +94,7 @@ def main():
     parser.add_argument('--out', required=True, type=Path, help='Fresh retained evidence directory')
     parser.add_argument('--jobs', type=int, default=6)
     parser.add_argument('--timeout', type=int, default=1800)
+    parser.add_argument('--debug-checks', action='store_true', help='Build optimized DEBUG SpiderMonkey with protected-data checks')
     parser.add_argument('--check', action='store_true', help='Check Rust after building the actual C++ engine')
     args = parser.parse_args()
     evidence = args.out.resolve()
@@ -120,7 +121,7 @@ def main():
     elf_tools = host_elf_tools(env, libclang)
     env.update({key: tool['path'] for key, tool in elf_tools.items()})
     env.update(RUSTC_BOOTSTRAP='1', CARGO_NET_OFFLINE='true', __CARGO_TESTS_ONLY_SRC_ROOT=str(library),
-               CARGO_TARGET_DIR=str(OUT / 'native-build'),
+               CARGO_TARGET_DIR=str(OUT / ('native-build-assertions' if args.debug_checks else 'native-build')),
                RUSTFLAGS=f'-C link-arg=-T{REPO / "dross/user/user.ld"}',
                MOZJS_FROM_SOURCE='1', LIBCLANG_PATH=libclang['directory'],
                DROSS_MOZJS_PROBE='1',
@@ -162,7 +163,7 @@ def main():
     env['DROSS_NATIVE_BINDGEN_FLAGS'] = str(response)
     record = {'pin': PIN, 'host': platform.platform(), 'rustc': version, 'zig': zig['version'],
               'libclang': libclang, 'host_elf_tools': elf_tools,
-              'configure_runtime_archive': {'path': str(native_runtime), 'sha256': sha256(native_runtime)},
+              'debug_checks': args.debug_checks, 'configure_runtime_archive': {'path': str(native_runtime), 'sha256': sha256(native_runtime)},
               'inputs': {}, 'environment': {key: value for key, value in env.items()
               if key in ['RUSTUP_TOOLCHAIN', 'RUSTC_BOOTSTRAP', '__CARGO_TESTS_ONLY_SRC_ROOT',
                          'CARGO_TARGET_DIR', 'CARGO_HOME', 'CARGO_NET_OFFLINE', 'RUSTFLAGS', 'MOZJS_FROM_SOURCE', 'LIBCLANG_PATH',
@@ -234,6 +235,8 @@ def main():
                    '--target', str(sdk.OUT / f'{args.arch}-unknown-dross.json'),
                    '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                    '-Zbuild-std-features=compiler-builtins-mem']
+        if args.debug_checks:
+            command += ['--release', '--features', 'mozjs/debugmozjs']
         if not args.check:
             # Pass this only to the final probe link, preserving dependency
             # caches while retaining every real unresolved-symbol diagnostic.

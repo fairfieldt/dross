@@ -1,0 +1,16 @@
+--- a/mozjs/js/src/wasm/WasmSignalHandlers.cpp
++++ b/mozjs/js/src/wasm/WasmSignalHandlers.cpp
+@@ -792,6 +792,13 @@
+       sAlreadyHandlingTrap.get()) {
+     return 0;
+   }
++  // As with the upstream Mach handler, this callback runs off-owner while
++  // native StoppedFault retains the faulting thread until the validated reply.
++  // HandleTrap derives its owner-only activation from the recognized Wasm frame
++  // and instance; it never substitutes this handler thread's TLS context.
++  // SpiderMonkey permits only the stopped owner to execute that JSContext.
++  MOZ_RELEASE_ASSERT(!TlsContext.get());
++  AutoNoteSingleThreadedRegion stoppedOwnerAccess;
+   AutoHandlingTrap handlingTrap;
+   uint8_t* address = kind == DROSS_FAULT_MEMORY
+                          ? reinterpret_cast<uint8_t*>(faultAddress)
