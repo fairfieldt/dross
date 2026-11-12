@@ -39,7 +39,7 @@ int dross_c_native_vm_check(void) {
   const size_t bytes = 2 * 65536 + 17;
   unsigned char *entropy = malloc(bytes);
   CHECK(entropy != NULL);
-  memset(entropy, 0, bytes);
+  /* Pass fresh, uninitialized C storage across the native Rust FFI. */
   CHECK(dross_random_bytes(entropy, bytes) == 0);
   CHECK(memcmp(entropy, entropy + 65536, 65536) != 0);
   unsigned combined = 0;

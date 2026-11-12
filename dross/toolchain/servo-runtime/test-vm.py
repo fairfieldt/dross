@@ -24,7 +24,7 @@ def sha(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ['kernel', 'init', 'vm', 'spawn', 'numbers', 'root', 'out']:
+    for name in ['kernel', 'init', 'vm', 'spawn', 'numbers', 'lifecycle', 'root', 'out']:
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--engine', type=Path)
     parser.add_argument('--supervisor', type=Path)
@@ -37,7 +37,7 @@ def main():
     modules = []
     inputs = {}
     for name, path in [('init', args.init), ('dross-c-native-vm', args.vm),
-                       ('native-spawn-probe', args.spawn), ('dross-c-numbers', args.numbers),
+                       ('native-spawn-probe', args.spawn), ('dross-c-numbers', args.numbers), ('dross-c-fault-lifecycle', args.lifecycle),
                        *([('engine', args.engine), ('oscar-native-supervisor', args.supervisor)] if args.engine else [])]:
         path = path.resolve()
         target = root/(name+'.elf')
@@ -51,7 +51,8 @@ def main():
     configuration.write_text('check-timeout 60000\n'
         'native-check dross-c-native-vm 0\n'
         'native-check native-spawn-probe 0\n'
-        'native-check dross-c-numbers 0\n' +
+        'native-check dross-c-numbers 0\n'
+        'native-check dross-c-fault-lifecycle 0\n' +
         ('channel engine-owner\n'
          'native-check oscar-native-supervisor 0 @module/engine=child '
          '@engine-owner=session-control %child-name=dross-mozjs-probe %run-ms=30000\n' if args.engine else '') +
@@ -68,6 +69,8 @@ def main():
                 'native-spawn: first instruction fault reached the preinstalled kernel endpoint',
                 'native-spawn-probe exited with Ok(0)', 'dross-c-native-vm exited with Ok(0)',
                 'dross-c-numbers exited with Ok(0)',
+                'native-fault-lifecycle: serialized concurrent install/shutdown and repeated reopen/drain PASS',
+                'dross-c-fault-lifecycle exited with Ok(0)',
                 'paging: native reservation decommit, shared-copy rejection and accounting passed',
                 'paging: CoW completion respects concurrent protection revocation',
                 'paging: sparse icache overlap visits requested pages and preserves empty-range convention',

@@ -32,3 +32,10 @@ int dross_native_fault_unregister(dross_fault_handler handler, void *userdata);
 }
 #endif
 #endif
+
+/* A callback runs on the dedicated handler thread, not on the stopped thread.
+ * It must not wait for locks/resources that the stopped thread can own, and it
+ * must recover explicit stopped-thread state rather than using handler TLS.
+ * This interface does not establish general asynchronous signal safety.
+ * Nested faults on the handler are bounded by the external supervisor deadline;
+ * there is no recursive callback recovery guarantee. */

@@ -32,6 +32,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     active: false,
     registration: None,
 });
+// Serialize whole install/shutdown transitions, including the unlocked join.
+// A timeout leaves closing state intact; a later shutdown can retry custody.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 static DRAIN: Condvar = Condvar::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -58,8 +61,9 @@ fn failure(code: i32) -> c_int {
 /// supplied endpoint; it never replaces an existing route or signal handler.
 pub fn install(endpoint: Channel) -> io::Result<()> {
     crate::link();
+    let _lifecycle = LIFECYCLE.try_lock().map_err(|_| io::Error::from_raw_os_error(16))?;
     let mut state = STATE.lock().unwrap();
-    if state.worker.is_some() || state.live {
+    if state.closing || state.worker.is_some() || state.live {
         return Err(io::Error::from_raw_os_error(16));
     }
     dispatch::send(&endpoint, Packet::hello(dispatch::HELLO)).map_err(native_error)?;
@@ -88,6 +92,7 @@ pub fn install(endpoint: Channel) -> io::Result<()> {
 /// Unregister engine callbacks before stopping their thread. A timeout retains
 /// the worker and its ownership, so callers must not treat it as completed drain.
 pub fn shutdown(deadline: Deadline) -> io::Result<()> {
+    let _lifecycle = LIFECYCLE.try_lock().map_err(|_| io::Error::from_raw_os_error(16))?;
     if deadline.is_forever() {
         return Err(io::Error::from_raw_os_error(22));
     }

@@ -74,6 +74,9 @@ pub unsafe extern "C" fn dross_thread_stack_bounds(low: *mut *mut c_void, high: 
 pub unsafe extern "C" fn dross_random_bytes(output: *mut c_void, length: usize) -> c_int {
     if length == 0 { return 0; }
     if output.is_null() || length > isize::MAX as usize { return failure(Error::InvalidArgs); }
+    // C callers may pass fresh, uninitialized malloc storage. Initialize through
+    // the raw pointer before forming a Rust slice of initialized u8 values.
+    core::ptr::write_bytes(output.cast::<u8>(), 0, length);
     let bytes = core::slice::from_raw_parts_mut(output.cast::<u8>(), length);
     match sys::random(bytes) {
         Ok(()) => 0,

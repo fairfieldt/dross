@@ -22,3 +22,7 @@ path = "src/numbers.rs"
 [[bin]]
 name = "dross-c-native-vm"
 path = "src/native_vm.rs"
+
+[[bin]]
+name = "dross-c-fault-lifecycle"
+path = "src/fault_lifecycle.rs"
