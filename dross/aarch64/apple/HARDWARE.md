@@ -179,6 +179,8 @@ Remaining baseline acceptance:
   remains alive and usable; ordinary CPU Memory aliases survive final close.
 - [ ] Accelerate Oscar composition and presentation. Measure the complete
   render-to-display path before retaining performance options or extra backends.
+- [ ] Own the internal display through DCP: brightness, blanking, mode/scale
+  changes and display recovery. Inherited scanout remains the working baseline.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -300,12 +302,13 @@ this does not admit normal desktop restart or sleep.
   to m1n1. ADMAC and six MCA/switch groups are skipped because their power
   guards fail. Existing SIO DART configuration must be preserved; this accepts
   no audio transport, clock rate, feedback or protection behavior.
-- [ ] Native SID2 deny-only transition while ADMAC stays off and AP88 stays low.
-  The fixed kernel operation and independent client pass CPU checks. Run 51's
-  Low117 check and four wired captures pass, but init cannot duplicate the
-  deliberately nonduplicable descriptor. The client parks before syscall118;
-  no SID2 mutation or successful deny receipt is established. Init needs a
-  one-use transfer route that preserves the descriptor's restricted rights.
+- [x] Native SID2 deny-only transition while ADMAC stays off and AP88 stays low.
+  Run 52 passes the corrected one-use descriptor handoff, syscall118 and the
+  independent54-word audit: only TLB_OP, SID2's TCR and its enable bit change.
+  All169 advances/170 queries finish on time and the owner parks retaining its
+  handles. Four wired captures and installed m1n1 recovery after67.188s pass.
+  This establishes the fixed deny transition, not a device DMA transfer,
+  fault-injection, drain, codec, playback or native-high protection proof.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -361,8 +364,9 @@ native high authority. Evidence is under
 `results/apple-m2/20261110-preflight/audio/cutoff-integration-2/` and
 `audio/low-checker-1/native-1/` in that run.
 
-Audio transport also needs a shared-SIO DART contract: current USB/ASC takeover
-does not admit SID2 alongside other active users. The referenced ADMAC stop
+Audio transport still needs a shared-SIO mapping/allocation contract beyond the
+qualified fixed SID2 deny operation. Current USB/ASC takeover does not admit
+transport alongside other active SIO users. The referenced ADMAC stop
 path does not poll a transaction-drain acknowledgement. An initial
 allocation-only scope must deny reclaim until a valid release boundary exists;
 current PrivateDma WRITE authority also permits explicit reclaim. These are
@@ -499,11 +503,22 @@ of those mechanisms. No MSI, requester route, BME, firmware or DMA
 operation belongs to this gate. A possibly effective change retains all owners
 until watchdog reset, including on timeout or an unexpected readback.
 
-## Other hardware and deployment
+## Independent boot and deployment
+
+- [ ] Boot without pinkerton or the development cable, using an external data
+  disk initially and keeping macOS available.
+- [ ] Version kernel/modules/firmware, persist identity/settings and provide
+  update rollback and recovery. RTC-backed time remains a power-service item.
+- [ ] Add module packaging headroom. The current48-slot packer carries44 entries
+  in the accepted desktop/power image. This is separate from IPC's64 handles
+  and init's128 local handles.
+
+## Additional hardware
+
+These items are separate from the active main bring-up checklist above.
 
 | Item | Current position and remaining work |
 | --- | --- |
-| Panel and DCP | Inherited scanout works. Add owned display control, brightness, blanking, mode/scale changes and recovery. GPU rendering and display ownership are separate tracks. |
 | External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
 | USB3 and hotplug | Only the attached USB2 path has acceptance. Add PHY/ATC/role handling, hotplug/removal and both-port tests. |
 | USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
@@ -512,9 +527,6 @@ until watchdog reset, including on timeout or an unexpected readback.
 | Video codecs | Decoder, encoder and ProRes are separate hardware/API tracks. Encoding is not implied by decoding. |
 | Input refinements | Keyboard backlight, function/media keys, trackpad haptics, gestures, palm rejection and accessibility behavior. |
 | Sensors | Ambient light, lid and other board sensors; inventory each before choosing interfaces. |
-| Shared SoC buses | Reusable owners for clocks/PMGR, GPIO, I²C, SPI and SPMI as consumers require them. Avoid multiple drivers independently controlling shared register banks. |
-| Independent boot and updates | Boot without pinkerton; versioned kernel/modules/firmware, update rollback and recovery. Keep macOS available. |
-| Boot module packaging | The packer currently caps48 modules; the integrated desktop/power image uses44. Plan packaging for further drivers/firmware before reaching that limit. This is separate from IPC's64 handles and init's128 local handles. |
 | Additional compute | ANE and AMX are later candidates if a supported workload needs them; not prerequisites for graphics or the desktop. |
 | Touch ID and SEP | Separate security/firmware investigation. No biometric support is implied by the working power button or macOS installation. |
 | Other M-series machines | Board-specific trees, firmware and physical acceptance. J413 results do not establish J415 or other SoCs. |
@@ -522,6 +534,10 @@ until watchdog reset, including on timeout or an unexpected readback.
 The [Asahi M2 feature inventory](https://asahilinux.org/docs/platform/feature-support/m2/)
 is a reference for hardware blocks, not dross acceptance or a promise that every
 listed feature has a reusable implementation.
+
+Shared clock/PMGR, GPIO, I²C, SPI and SPMI owners develop as main-checklist
+consumers require them. Multiple drivers must not independently control shared
+register banks.
 
 ## Architecture baseline and engineering work
 
