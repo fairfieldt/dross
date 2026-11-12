@@ -7,6 +7,7 @@ pub mod control;
 pub mod event;
 pub mod firmware;
 pub mod nvram;
+pub mod msgbuf;
 pub mod scan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

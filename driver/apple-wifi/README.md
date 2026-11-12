@@ -9,6 +9,10 @@ while retaining the Deck's explicit US/channel48 restriction.
 
 Implemented source-qualified pieces:
 
+- Bounded [shared-ring protocol decoding](MSGBUF.md), pinned common-ring
+  geometry and index arithmetic, address-free control-buffer posting prefixes,
+  and checked IOCTL/event completion payload ranges. No queue is published.
+
 - MSGbuf 40-byte control request and 24-byte response records, actual
   transaction/command/interface/posted-buffer correlation, bounded single-flight
   ordering and retained uncertain state after deadline or malformed matched

@@ -126,6 +126,16 @@
       "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h",
       "sha256": "d2b1c805709a8fc2770c28a60d325fd0a2cca7b0c77e297410276dfa2e8cd628",
       "bytes": 16050
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c",
+      "sha256": "4a5a5ac64da90251b1a6a24262d421f47c3ab365d58a95633bdf7380a3472473",
+      "bytes": 5503
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h",
+      "sha256": "b2899336d680ca868536b25d1601ae99325ab66aaf1c565b4e638c71827b7369",
+      "bytes": 1877
     }
   },
   "scope": "primary pinned driver/ABI references; no hardware executor",
