@@ -19,7 +19,17 @@ fn ready(window: &mut Window) -> Result<()> {
     }
     Ok(())
 }
-pub fn run(short: bool) -> Result<()> {
+/// Workload sizes: cycles, frames per cycle, cell frames, end of whole-window
+/// frames, recreate interval.
+pub enum Size {
+    /// The verification client's short run.
+    Short,
+    /// Three cycles of 480 frames, bounded by 120 s.
+    Full,
+    /// One cycle: 20 cell frames, 200 whole-window frames, 20 recreate frames.
+    Fixed,
+}
+pub fn run(size: Size) -> Result<()> {
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     let b = dross_native_honeykrisp::take_bootstrap().ok_or_else(|| anyhow!("bootstrap"))?;
     #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
@@ -39,13 +49,14 @@ pub fn run(short: bool) -> Result<()> {
     let mut other = Window::open(window.connection(true).map_err(error)?, 320, 240, "Overlap")
         .map_err(error)?;
     let mut canvas = Canvas::new(640, 480).map_err(|_| anyhow!("canvas"))?;
-    let frames = if short { 12 } else { 480 };
-    let cells = if short { 4 } else { 120 };
-    let whole_end = if short { 8 } else { 360 };
-    let recreate = if short { 2 } else { 30 };
-    let mut samples = Vec::with_capacity(3 * frames as usize);
+    let (cycles, frames, cells, whole_end, recreate) = match size {
+        Size::Short => (3, 12, 4, 8, 2),
+        Size::Full => (3, 480, 120, 360, 30),
+        Size::Fixed => (1, 240, 20, 220, 10),
+    };
+    let mut samples = Vec::with_capacity(cycles * frames as usize);
     let started = Instant::now();
-    for cycle in 0..3 {
+    for cycle in 0..cycles {
         for frame in 0..frames {
             ensure!(
                 started.elapsed() < Duration::from_secs(120),
@@ -119,7 +130,7 @@ pub fn run(short: bool) -> Result<()> {
         // except unrelated external input/time damage, which Root must record.
         std::thread::sleep(Duration::from_secs(2));
     }
-    ensure!(samples.len() == 3 * frames as usize, "incomplete workload");
+    ensure!(samples.len() == cycles * frames as usize, "incomplete workload");
     drop(other);
     drop(window);
     eprintln!("composition-client-csv: cycle,frame,phase,timestamp_ns,present_to_framedone_ns");
@@ -128,7 +139,7 @@ pub fn run(short: bool) -> Result<()> {
     }
     eprintln!(
         "composition workload: PASS {} acknowledged frames, source={}",
-        3 * frames,
+        cycles * frames as usize,
         option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
     );
     Ok(())

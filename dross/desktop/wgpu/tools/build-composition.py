@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[4]
 BINS = ('oscar-compositioncheck', 'oscar-compositionload', 'oscar-compositionsession',
         'oscar-windowd-compose-cpu', 'oscar-windowd-compute', 'oscar-windowd-compute-verify',
         'oscar-windowd-damage', 'oscar-windowd-damage-verify', 'oscar-damagecheck',
-        'oscar-compositionverifyload')
+        'oscar-compositionverifyload', 'oscar-compositionfixed')
 
 
 def sha(path):
