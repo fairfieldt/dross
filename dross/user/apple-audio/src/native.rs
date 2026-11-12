@@ -169,7 +169,12 @@ impl i2c::Registers for DeviceRegisters {
         sys::clock()
     }
     fn wait(&mut self) {
-        sleep(1)
+        // About 5 µs: a 100 kHz byte is 90 µs, so a 1 ms sleep per poll made
+        // each transfer cost a scheduler tick and the codec init miss its window.
+        let until = sys::clock().saturating_add(5_000);
+        while sys::clock() < until {
+            core::hint::spin_loop();
+        }
     }
 }
 fn sleep(ms: u64) {
@@ -487,7 +492,18 @@ impl Owner {
                     "audio-muted: +{}ns {bus:?} codec {address:#04x} {result:x?}",
                     sys::clock() - high
                 );
-                if self.controllers[index].poisoned() {
+                if result.is_err() || self.controllers[index].poisoned() {
+                    break;
+                }
+                let mut delay = |ms: u64| sleep(ms);
+                let mut access: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                    (&mut self.controllers[index], &mut delay);
+                let init = crate::codec::muted_init(&mut access, address);
+                dross_rt::println!(
+                    "audio-muted: +{}ns {bus:?} codec {address:#04x} muted init {init:x?}",
+                    sys::clock() - high
+                );
+                if init.is_err() {
                     break;
                 }
             }
