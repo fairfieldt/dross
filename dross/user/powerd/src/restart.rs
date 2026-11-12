@@ -33,6 +33,11 @@ pub enum Route {
     Control,
     Inventory,
     Smc,
+    /// powerd → SMC owner: the fixed power-off sequence.
+    SmcOff,
+    /// init → powerd at the end of a session, after the disks finished.
+    SystemRestart,
+    SystemOff,
 }
 impl Route {
     const fn request(self) -> [u8; 4] {
@@ -40,6 +45,9 @@ impl Route {
             Self::Control => *b"PRQ1",
             Self::Inventory => *b"PIQ1",
             Self::Smc => *b"SRQ1",
+            Self::SmcOff => *b"SOQ1",
+            Self::SystemRestart => *b"PSRQ",
+            Self::SystemOff => *b"PSOQ",
         }
     }
     const fn reply(self) -> [u8; 4] {
@@ -47,6 +55,9 @@ impl Route {
             Self::Control => *b"PRP1",
             Self::Inventory => *b"PIP1",
             Self::Smc => *b"SRP1",
+            Self::SmcOff => *b"SOP1",
+            Self::SystemRestart => *b"PSRP",
+            Self::SystemOff => *b"PSOP",
         }
     }
 }

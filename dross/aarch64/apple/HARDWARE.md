@@ -357,12 +357,19 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   independent clients read the open lid and reuse a connection after a consumed
   timeout. All four SSH captures and watchdog recovery pass.
 - [ ] Physical lid transitions/notifications, power-button events, wake sources
-  and user-visible power policy. New SMC/MTP startup and lid-query coexistence
+  and user-visible power policy. SMC notifications (`NTAP=1`) now carry power
+  button and lid events to powerd; a button press ends the session with its
+  configured power action. Waiting for an attended run. New SMC/MTP startup and lid-query coexistence
   pass in the combined desktop; a fresh physical input matrix is still open.
 - [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
   translation, firmware services and all active device owners.
-- [ ] Real shutdown/power-off and normal restart. The current watchdog reset
-  is a development recovery path, not power-off support.
+- [x] Normal restart through the SMC at the end of a session. init finishes the
+  disks, then powerd asks the sole SMC owner for Linux's `MBSE=rest`, `phra`.
+  With a 20 s session, hallow returns to m1n1 after 27.5 s and 27.6 s; the
+  kernel watchdog path on the same Image takes 37.7 s. Evidence:
+  `power-smc-session/` under the run's primary results.
+- [ ] Power-off (`MBSE=offw`, `off1`) is implemented on the same route and
+  waits for an attended run. The watchdog reset remains the fallback.
 - [ ] RTC-backed UTC and time continuity across sleep and independent boot.
   Tethered loading currently supplies UTC from pinkerton.
 

@@ -424,6 +424,11 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
+/// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
+pub fn system_prepare_exit(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_exit(system: Handle, code: u64) -> ! {
     let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 0, 0, 0]);
     exit(code as i64)
