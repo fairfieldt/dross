@@ -1,0 +1,53 @@
+--- a/build.rs
++++ b/build.rs
+@@ -29,6 +29,10 @@
+     "MOZJS_FROM_SOURCE",
+     "PYTHON",
+     "STLPORT_LIBS",
++    "DROSS_NATIVE_CXX_ARCHIVE",
++    "DROSS_NATIVE_BINDGEN_FLAGS",
++    "DROSS_NATIVE_BUILD_ID",
++    "DROSS_MOZJS_PROBE",
+ ];
+ 
+ // For `cc-rs`, `TARGET_XX` variables override non prefixed variables,
+@@ -405,7 +409,22 @@
+         }
+     }
+ 
++    if target_os == "dross" {
++        // Wrapper arguments describe the cross compiler, not libclang. The native
++        // build records individual arguments with native type headers; libclang
++        // does not expand compiler response files.
++        let arguments = fs::read_to_string(env::var("DROSS_NATIVE_BINDGEN_FLAGS")
++            .expect("native dross requires explicit bindgen headers"))
++            .expect("read native bindgen arguments");
++        builder = builder.detect_include_paths(false).clang_args(
++            arguments.split('\0').filter(|argument| !argument.is_empty()));
++    }
++
+     for arg in compiler.args() {
++        if target_os == "dross" && arg.to_str().is_some_and(|arg| arg.starts_with("--target=")) {
++            // The explicit native Clang target is already in the recorded list.
++            continue;
++        }
+         builder = builder.clang_arg(
+             arg.to_str()
+                 .expect("Non UTF-8 compiler flag in cc::Build args"),
+@@ -554,6 +573,16 @@
+ 
+     // Must be set before any `get_compiler()` call.
+     builder.cpp(true);
++    if target_triple.contains("dross") {
++        builder.cpp_link_stdlib(None);
++        if env::var_os("DROSS_MOZJS_PROBE").is_some() {
++            builder.define("DROSS_MOZJS_PROBE", None)
++                .define("MOZ_HAS_MOZGLUE", None)
++                .include("mozjs/js/src")
++                .include(env::var("DEP_ENCODING_C_MEM_INCLUDE_DIR")
++                    .expect("native probe requires the real encoding Rust headers"));
++        }
++    }
+ 
+     if target_triple.contains("windows") {
+         builder

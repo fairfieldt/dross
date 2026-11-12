@@ -33,6 +33,9 @@ pub enum Operation<'a> {
     Receive {
         maximum: u32,
     },
+    Peek {
+        maximum: u32,
+    },
     Info,
     Observe {
         mask: u32,
@@ -97,7 +100,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
                 bytes: &b[40..],
             }
         }
-        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_RECEIVE) => {
+        (PROTOCOL_DATAGRAM_SOCKET, DATAGRAM_SOCKET_RECEIVE | DATAGRAM_SOCKET_PEEK) => {
             if b.len() != 16 || handles != 0 || get32(b, 12) != 0 {
                 return Err(ProtocolError::Malformed);
             }
@@ -105,7 +108,11 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             if maximum as usize > MAX_INLINE {
                 return Err(ProtocolError::Limit);
             }
-            Operation::Receive { maximum }
+            if h.ordinal == DATAGRAM_SOCKET_PEEK {
+                Operation::Peek { maximum }
+            } else {
+                Operation::Receive { maximum }
+            }
         }
         (PROTOCOL_DATAGRAM_SOCKET, 4..=7) => {
             let translated = network::decode_request_as(bytes, handles, PROTOCOL_DATAGRAM_SOCKET)?;
@@ -329,14 +336,36 @@ impl DatagramSocket {
         maximum: usize,
         deadline: Deadline,
     ) -> Result<Datagram, NetworkError> {
+        self.receive_or_peek(maximum, false, deadline)
+    }
+    /// Copy the current head packet without consuming it in the service.
+    pub fn peek(&mut self, maximum: usize, deadline: Deadline) -> Result<Datagram, NetworkError> {
+        self.receive_or_peek(maximum, true, deadline)
+    }
+    pub fn as_handle(&self) -> Option<crate::owned::BorrowedHandle<'_, crate::owned::Untyped>> {
+        self.rpc.as_handle()
+    }
+    fn receive_or_peek(
+        &mut self,
+        maximum: usize,
+        peek: bool,
+        deadline: Deadline,
+    ) -> Result<Datagram, NetworkError> {
         if maximum > MAX_INLINE {
             return Err(ProtocolError::Limit.into());
         }
         let mut body = [0; 8];
         body[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
-        let reply = self
-            .rpc
-            .call(DATAGRAM_SOCKET_RECEIVE, &[&body], None, deadline)?;
+        let reply = self.rpc.call(
+            if peek {
+                DATAGRAM_SOCKET_PEEK
+            } else {
+                DATAGRAM_SOCKET_RECEIVE
+            },
+            &[&body],
+            None,
+            deadline,
+        )?;
         match decode_receive_reply(&reply.bytes()[32..], reply.handle_count(), maximum) {
             Ok(ReceiveReply::Packet { metadata, .. }) => Ok(Datagram {
                 message: reply,

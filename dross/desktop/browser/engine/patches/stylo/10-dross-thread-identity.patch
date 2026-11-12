@@ -1,0 +1,22 @@
+--- a/style/global_style_data.rs
++++ b/style/global_style_data.rs
+@@ -25,6 +25,10 @@
+ #[cfg(windows)]
+ pub type PlatformThreadHandle = RawHandle;
+ 
++/// Genuine native worker identity; this is not a POSIX sampling capability.
++#[cfg(target_os = "dross")]
++pub type PlatformThreadHandle = thread::ThreadId;
++
+ /// A noop thread join handle for wasm
+ /// The usize field is a dummy field to make this type non-zero sized so as not to confuse FFI
+ #[cfg(all(target_arch = "wasm32", not(feature = "gecko")))]
+@@ -143,6 +147,8 @@
+             let handle = join_handle.as_pthread_t();
+             #[cfg(windows)]
+             let handle = join_handle.as_raw_handle();
++            #[cfg(target_os = "dross")]
++            let handle = join_handle.thread().id();
+             #[cfg(all(target_arch = "wasm32", not(feature = "gecko")))]
+             let handle = {
+                 let _ = join_handle;

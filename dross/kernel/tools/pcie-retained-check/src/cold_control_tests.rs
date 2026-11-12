@@ -402,6 +402,11 @@ mod begin_clock {
         clock_reads: usize,
         checks: usize,
         begin_args: Option<[u64; 6]>,
+        topology_args: Option<[u64;6]>,
+        topology_watermark:u64,
+        regress_topology_entry:bool,
+        regress_topology_clock:bool,
+        diagnostics:usize,
     }
     struct Transport {
         process: Arc<crate::Process>,
@@ -429,6 +434,13 @@ mod begin_clock {
             floor: u64,
         ) -> Result<u64, Error> {
             let args = abi::arguments(*h as u64, op, epoch, arg, index, floor);
+            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD{
+                self.history.borrow_mut().diagnostics+=1;
+            }
+            if op==abi::TOPOLOGY{
+                self.history.borrow_mut().topology_args=Some(args);
+                if self.history.borrow().regress_topology_entry{self.device.lock().unwrap().now=floor-2;}
+            }
             if op == abi::BEGIN {
                 self.history.borrow_mut().begin_args = Some(args)
             }
@@ -439,6 +451,7 @@ mod begin_clock {
                 self.device.lock().unwrap().now = self.history.borrow().watermark + 1;
             }
             let result = current(&self.process, || syscall::call(&self.process, args));
+            if op==abi::TOPOLOGY{if let Ok(watermark)=result{self.history.borrow_mut().topology_watermark=watermark;}}
             if op == abi::BEGIN && result.is_ok() {
                 let cached = current(&self.process, || {
                     syscall::call(
@@ -466,6 +479,11 @@ mod begin_clock {
             if n == 0 {
                 return history.floor;
             }
+            if history.regress_topology_clock && history.topology_watermark!=0{
+                let floor=history.topology_args.unwrap()[5];
+                history.rewind=floor+(history.topology_watermark-floor)/2;
+                return history.rewind;
+            }
             if self.regress_return && n == 1 {
                 history.rewind = history.floor + (history.watermark - history.floor) / 2;
                 return history.rewind;
@@ -477,6 +495,9 @@ mod begin_clock {
         }
         fn check(&mut self) -> Result<u64, Error> {
             self.caller.check()
+        }
+        fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+            self.caller.topology(floor,deadline)
         }
     }
     fn engine(
@@ -569,6 +590,49 @@ mod begin_clock {
                 assert!(bridge.controller.closed());
             }
             assert_eq!(io_counts(&d).1,49);
+        }
+    }
+
+    #[test]
+    fn coupled_engine_topology_marshalling_and_clock_history_precede_diagnostics_or_success(){
+        for mode in 0..4{
+            let (_,bridge,p,d,_,h)=fixture();
+            *bridge.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+            let history=Rc::new(RefCell::new(History{floor:1,..History::default()}));
+            let caller=client::Caller::new(h,Transport{process:p,device:d.clone(),history:history.clone()}).unwrap();
+            let mut e=user::Engine::new(Hardware{caller,device:d.clone(),history:history.clone(),regress_return:false});
+            e.begin_cold_deny(DEADLINE).unwrap();
+            history.borrow_mut().diagnostics=0;
+            history.borrow_mut().regress_topology_entry=mode==1;
+            history.borrow_mut().regress_topology_clock=mode==3;
+            if mode==2{bridge.signals.return_regress.store(4,Ordering::Release);}
+            let before=io_counts(&d);
+            let result=e.qualify_cold_topology(DEADLINE);
+            let hist=history.borrow();
+            let args=hist.topology_args.unwrap();
+            assert_eq!(&args[..5],&[h as u64,abi::TOPOLOGY,1,0,0]);
+            assert!(args[5]>0 && args[5]<DEADLINE);
+            assert_eq!(hist.checks,1);
+            assert_eq!(hist.diagnostics,0);
+            if mode==0{
+                assert_eq!(result,Ok(1));assert_eq!(e.phase(),user::Phase::ColdTopologyQualified);
+            }else{
+                assert!(result.is_err());assert_eq!(e.phase(),user::Phase::ColdTopologyObserving);
+                if mode==1{
+                    assert_eq!(io_counts(&d),before);assert_eq!(bridge.signals.topology_ops.load(Ordering::Acquire),0);
+                }
+                if mode==2{
+                    let returned=bridge.signals.returned.lock().unwrap().unwrap();
+                    assert_eq!(io_counts(&d),(returned.reads,returned.stores));
+                }
+                if mode==3{
+                    assert!(args[5]<hist.rewind && hist.rewind<hist.topology_watermark);
+                    assert_eq!(result.unwrap_err().fault,user::Fault::Clock);
+                }
+            }
+            assert_eq!(io_counts(&d).1,49);
+            drop(hist);
+            let after=io_counts(&d);assert!(e.qualify_cold_topology(DEADLINE).is_err());assert_eq!(io_counts(&d),after);
         }
     }
 

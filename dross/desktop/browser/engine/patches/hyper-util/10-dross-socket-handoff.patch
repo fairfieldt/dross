@@ -1,0 +1,45 @@
+--- a/src/client/legacy/connect/http.rs
++++ b/src/client/legacy/connect/http.rs
+@@ -122,6 +122,7 @@
+         // See https://docs.rs/socket2/0.5.8/src/socket2/lib.rs.html#511-525
+         any(
+             target_os = "android",
++            target_os = "dross",
+             target_os = "dragonfly",
+             target_os = "freebsd",
+             target_os = "fuchsia",
+@@ -145,6 +146,7 @@
+          // See https://docs.rs/socket2/0.5.8/src/socket2/lib.rs.html#511-525
+         any(
+             target_os = "android",
++            target_os = "dross",
+             target_os = "dragonfly",
+             target_os = "freebsd",
+             target_os = "fuchsia",
+@@ -167,6 +169,7 @@
+         // See https://docs.rs/socket2/0.5.8/src/socket2/lib.rs.html#557-570
+         any(
+             target_os = "android",
++            target_os = "dross",
+             target_os = "dragonfly",
+             target_os = "freebsd",
+             target_os = "fuchsia",
+@@ -189,6 +192,7 @@
+         // See https://docs.rs/socket2/0.5.8/src/socket2/lib.rs.html#557-570
+         any(
+             target_os = "android",
++            target_os = "dross",
+             target_os = "dragonfly",
+             target_os = "freebsd",
+             target_os = "fuchsia",
+@@ -941,7 +945,10 @@
+     .map_err(ConnectError::m("tcp bind local error"))?;
+ 
+     // Convert the `Socket` to a Tokio `TcpSocket`.
++    #[cfg(not(target_os = "dross"))]
+     let socket = TcpSocket::from_std_stream(socket.into());
++    #[cfg(target_os = "dross")]
++    let socket = TcpSocket::from_socket2(socket);
+ 
+     if config.reuse_address {
+         if let Err(e) = socket.set_reuseaddr(true) {

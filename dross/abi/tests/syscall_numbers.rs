@@ -1,0 +1,28 @@
+use std::collections::BTreeMap;
+
+#[test]
+fn native_syscall_numbers_are_unique() {
+    // Read every declaration, including additions before the older ordered block.
+    // The test must not maintain a second syscall list that can omit a new call.
+    let source = include_str!("../src/lib.rs");
+    let body = source.split_once("pub mod sys {").unwrap().1.split_once("\n}").unwrap().0;
+    let mut numbers = BTreeMap::new();
+    for line in body.lines() {
+        let normalized: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(declaration) = normalized.strip_prefix("pubconst") else { continue };
+        let (name, value) = declaration.split_once(":u64=").expect("numeric syscall declaration");
+        let number = value.strip_suffix(';').unwrap().parse::<u64>().expect("literal syscall number");
+        assert_eq!(numbers.insert(number, name.to_owned()), None, "duplicate syscall {number}: {name}");
+    }
+    assert_eq!(numbers.get(&dross_abi::sys::VM_CONTROL), Some(&"VM_CONTROL".to_owned()));
+    assert_eq!(numbers.get(&dross_abi::sys::THREAD_STACK_BOUNDS), Some(&"THREAD_STACK_BOUNDS".to_owned()));
+}
+
+#[test]
+fn m2_existing_and_native_runtime_numbers_stay_fixed() {
+    use dross_abi::sys;
+    assert_eq!([sys::DEVICE_TRANSLATION_INVALIDATE, sys::DEVICE_TIMESTAMP,
+                sys::AUDIO_CUTOFF, sys::SIO_ADMAC_DENY], [115, 116, 117, 118]);
+    assert_eq!([sys::VM_CONTROL, sys::THREAD_STACK_BOUNDS,
+                sys::SPAWN_NATIVE_SUPERVISED], [119, 120, 121]);
+}

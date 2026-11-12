@@ -29,6 +29,7 @@ impl Default for SpawnOptions<'_> {
 pub enum LaunchStage {
     Validate,
     CreateBootstrapChannel,
+    CreateSupervisorChannel,
     QueueBootstrap,
     Spawn,
 }
