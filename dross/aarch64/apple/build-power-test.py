@@ -55,10 +55,15 @@ HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'nat
             'require sessiondone ', 'reboot ')
 
 
-def headless(desktop, out, replace=()):
+def headless(desktop, out, replace=(), load=0):
     """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
-    conf = '\n'.join(line for line in (desktop / 'init.conf').read_text().splitlines()
-                     if line.replace('/usr/lib/dross/modules/', '').startswith(HEADLESS)) + '\n'
+    lines = [line for line in (desktop / 'init.conf').read_text().splitlines()
+             if line.replace('/usr/lib/dross/modules/', '').startswith(HEADLESS)]
+    if load:
+        # Sustained CPU load alongside the session, for thermal and throttling measurements.
+        lines.insert(next(i for i, l in enumerate(lines) if l.startswith('require sessiondone ')),
+                     f'native power-cpuload %chunks={load}')
+    conf = '\n'.join(lines) + '\n'
     modules = unpack((desktop / 'desktop.bundle').read_bytes())
     (out / 'modules').mkdir(parents=True)
     parts = []
@@ -69,6 +74,12 @@ def headless(desktop, out, replace=()):
         swap = dict(replace).get(name)
         path.write_bytes(conf.encode() if name == 'init.conf' else compact(Path(swap).read_bytes()) if swap else data)
         parts.append((name, path))
+    if load:
+        subprocess.run(['cargo', 'build', '--locked', '--offline', '--release', '--target', 'aarch64-unknown-none',
+                        '-p', 'powerd'], cwd=ROOT, check=True)
+        path = out / 'modules' / 'power-cpuload'
+        path.write_bytes(compact((ROOT / 'target/aarch64-unknown-none/release/power-cpuload').read_bytes()))
+        parts.append(('power-cpuload', path))
     (out / 'init.conf').write_text(conf)
     pack(out / 'desktop.bundle', sorted(parts), include_entropy=False)
     (out / 'kernel.Image').write_bytes((desktop / 'kernel.Image').read_bytes())
@@ -78,6 +89,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--headless', type=Path, metavar='DESKTOP',
                         help='derive a disk-less, session-less graph from a hallow desktop build (target/hallow-image/desktop)')
+    parser.add_argument('--soak', type=int, default=0, metavar='CHUNKS',
+                        help='with --headless, run power-cpuload with CHUNKS alongside the session')
     parser.add_argument('--replace', action='append', default=[], metavar='NAME=ELF',
                         help='with --headless, swap one module for an A/B comparison')
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
@@ -91,7 +104,7 @@ def main():
     if not out.is_relative_to(ROOT / 'target') or out.exists():
         parser.error('--out must be a new directory under target/')
     if args.headless:
-        headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace])
+        headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace], args.soak)
         print((out / 'init.conf').read_text())
         return
     if not args.action:
