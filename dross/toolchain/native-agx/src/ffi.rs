@@ -159,6 +159,8 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dross_agx_uapi_ioctl(fd: i32, request: u32, argument: *mut c_void) -> i32 {
+    #[cfg(feature = "private-submit-trace")]
+    let _ioctl_trace = dross_submit_trace::scope(dross_submit_trace::Kind::Ioctl, request, 0);
     with_client(fd, |call| unsafe {
         dross_agx_uapi_project(
             call as *const Operation<NativeTransport> as *const c_void,

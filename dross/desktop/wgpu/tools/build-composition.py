@@ -34,6 +34,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--branch', required=True)
+    parser.add_argument('--private-submit-trace', action='store_true', help='link only the bounded native68 trace compositor')
     args = parser.parse_args()
     assert Path.cwd().resolve() == ROOT
     branch = subprocess.check_output(['git', '-C', str(ROOT), 'branch', '--show-current'], text=True).strip()
@@ -73,7 +74,10 @@ def main():
                '-p', 'oscar-wgpu', '--message-format=json-render-diagnostics', '--target', str(sdk/'aarch64-unknown-dross.json'),
                '--target-dir', str(out), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                '-Zbuild-std-features=compiler-builtins-mem', '-j', '4']
-    for name in BINS:
+    bins = ('oscar-windowd-damage',) if args.private_submit_trace else BINS
+    if args.private_submit_trace:
+        command += ['--features', 'private-submit-trace']
+    for name in bins:
         command += ['--bin', name]
     with (evidence/'build.log').open('w') as log, (evidence/'cargo-messages.jsonl').open('w') as messages:
         log.write('$ '+' '.join(command)+'\n'); log.flush()
@@ -119,7 +123,7 @@ def main():
     objcopy = '/opt/homebrew/opt/llvm@20/bin/llvm-objcopy'
     handoff = out/'bin'; handoff.mkdir(exist_ok=True)
     artifacts = {}
-    for name in BINS:
+    for name in bins:
         full = out/'aarch64-unknown-dross/release'/name
         dst = handoff/name
         subprocess.run([objcopy, '--strip-debug', str(full), str(dst)], check=True)
@@ -135,6 +139,7 @@ def main():
                            'entry': struct.unpack_from('<Q', data, 24)[0], 'program_header_types': kinds}
     (evidence/'link-manifest.json').write_text(json.dumps({
         'source': source, 'branch': branch, 'hardware_operations': 0,
+        'private_submit_trace': args.private_submit_trace,
         'coherent_original_sha256': sha(original), 'coherent_relocated_sha256': sha(relocated),
         'original_roots': original_roots, 'relocated_roots': {key: record[key] for key in original_roots},
         'sdk_manifest_sha256': sha(evidence/'sdk-sha256.json'), 'command': command,

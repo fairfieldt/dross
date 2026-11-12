@@ -10,7 +10,11 @@ links = "dross_native_agx"
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+private-submit-trace = ["dep:dross-submit-trace"]
+
 [dependencies]
+dross-submit-trace = {path = "../submit-trace", optional = true}
 apple-agx-service = { path = "../../user/apple-agx-service" }
 
 [target.'cfg(target_os = "dross")'.dependencies]

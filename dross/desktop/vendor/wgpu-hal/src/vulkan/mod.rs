@@ -1487,6 +1487,8 @@ impl crate::Queue for Queue {
         );
 
         profiling::scope!("vkQueueSubmit");
+        #[cfg(feature = "private-submit-trace")]
+        let _raw_submit_trace = dross_submit_trace::scope(dross_submit_trace::Kind::RawVkSubmit, 0, 0);
         unsafe {
             self.device
                 .raw

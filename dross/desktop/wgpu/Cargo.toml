@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+private-submit-trace = ["dep:dross-submit-trace", "wgpu/private-submit-trace", "dross-native-honeykrisp/private-submit-trace"]
+
 [dependencies]
+dross-submit-trace = {path = "../../toolchain/submit-trace", optional = true}
 anyhow = "1"
 pollster = "0.4"
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }

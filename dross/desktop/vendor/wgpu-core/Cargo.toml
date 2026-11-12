@@ -45,6 +45,8 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [features]
+# Private bounded native68 observation only; no runtime/backend selection.
+private-submit-trace = ["dep:dross-submit-trace", "wgpu-hal/private-submit-trace"]
 angle = ["wgpu-core-deps-apple/angle"]
 api_log_info = []
 counters = ["wgpu-types/counters"]
@@ -235,3 +237,7 @@ missing_debug_implementations = "warn"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(wgpu_validate_locks)"]
+
+[dependencies.dross-submit-trace]
+path = "../../../toolchain/submit-trace"
+optional = true

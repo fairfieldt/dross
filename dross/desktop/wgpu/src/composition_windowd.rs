@@ -244,6 +244,13 @@ pub fn run_damage(verify: bool) -> Result<()> {
                 .record_damage(&mut frame, &mut retained, Frame::set_clip)
                 .map_err(|_| dross_rt::Error::InvalidArgs)?;
             let record_ns = whole.elapsed().as_nanos();
+            #[cfg(feature = "private-submit-trace")]
+            let trace_callback = match damage.as_slice() {
+                [rect] => {
+                    dross_submit_trace::begin_callback(samples.len() as u64, &[(rect.w, rect.h)])
+                }
+                _ => None,
+            };
             renderer.render(&frame, &damage).map_err(|e| {
                 eprintln!("damage render {e:#}");
                 dross_rt::Error::InvalidArgs
@@ -279,11 +286,17 @@ pub fn run_damage(verify: bool) -> Result<()> {
                 all_max_submission,
                 stages,
             ));
+            #[cfg(feature = "private-submit-trace")]
+            if let Some(trace) = trace_callback {
+                trace.finish()
+            }
             Ok(())
         },
     );
     // All submissions completed, including optional audits, before return.
     drop(renderer);
+    #[cfg(feature = "private-submit-trace")]
+    dross_submit_trace::emit();
     let mode = if verify { "verify" } else { "gpu" };
     eprintln!(
         "damage-csv: mode,frame,timestamp_ns,reference_ns,record_ns,audit_ns,publish_ns,total_ns,rects,readback_fallback,all_max_submission_ns,{}",

@@ -7,6 +7,9 @@ links = "dross_native_honeykrisp"
 
 [workspace]
 
+[features]
+private-submit-trace = ["dross-native-agx/private-submit-trace"]
+
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
 dross-rt = { path = "../../user/rt", default-features = false }

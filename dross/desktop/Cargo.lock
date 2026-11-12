@@ -313,6 +313,7 @@ dependencies = [
  "dross-abi",
  "dross-c-runtime",
  "dross-rt",
+ "dross-submit-trace",
 ]
 
 [[package]]
@@ -344,6 +345,10 @@ dependencies = [
  "dross-abi",
  "linked_list_allocator",
 ]
+
+[[package]]
+name = "dross-submit-trace"
+version = "0.1.0"
 
 [[package]]
 name = "either"
@@ -1815,6 +1820,7 @@ dependencies = [
  "dross-native-honeykrisp",
  "dross-native-mesa",
  "dross-rt",
+ "dross-submit-trace",
  "naga",
  "noto-sans-mono-bitmap",
  "oscar-desktop",
@@ -2857,6 +2863,7 @@ dependencies = [
  "bytemuck",
  "cfg_aliases 0.2.2",
  "document-features",
+ "dross-submit-trace",
  "hashbrown 0.17.1",
  "indexmap",
  "log",
@@ -2906,6 +2913,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases 0.2.2",
+ "dross-submit-trace",
  "glow",
  "glutin_wgl_sys",
  "gpu-allocator",

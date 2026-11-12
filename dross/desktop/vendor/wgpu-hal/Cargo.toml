@@ -50,6 +50,8 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [features]
+# Private bounded native68 observation only; no runtime/backend selection.
+private-submit-trace = ["dep:dross-submit-trace"]
 device_lost_panic = []
 dx12 = [
     "dep:arrayvec",
@@ -546,3 +548,7 @@ version = "0.38"
 optional = true
 default-features = false
 features = ["std", "debug"]
+
+[dependencies.dross-submit-trace]
+path = "../../../toolchain/submit-trace"
+optional = true

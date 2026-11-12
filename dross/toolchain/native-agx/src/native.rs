@@ -57,6 +57,12 @@ impl Transport for NativeTransport {
 
     fn exchange(&self, packet: &Encoded, deadline_ns: u64) -> Result<Received<NativeMemory>> {
         let deadline = Deadline::at_monotonic_ns(deadline_ns);
+        #[cfg(feature = "private-submit-trace")]
+        let prepare_trace = dross_submit_trace::scope(
+            dross_submit_trace::Kind::ExchangePrepare,
+            packet.header.op as u32,
+            packet.header.request_id,
+        );
         let (reader, reply) = Channel::pair().map_err(error)?;
         let bytes = packet.channel_bytes().map_err(|_| Error::INVALID)?;
         let mut message = Message::try_from_bytes(&bytes).map_err(error)?;
@@ -90,6 +96,14 @@ impl Transport for NativeTransport {
         if message.handle_count() != packet.header.attachment_count() {
             return Err(Error::PROTOCOL);
         }
+        #[cfg(feature = "private-submit-trace")]
+        drop(prepare_trace);
+        #[cfg(feature = "private-submit-trace")]
+        let roundtrip_trace = dross_submit_trace::scope(
+            dross_submit_trace::Kind::ExchangeRoundtrip,
+            packet.header.op as u32,
+            packet.header.request_id,
+        );
         let mut events = None;
         loop {
             match self.channel.try_send(message) {
@@ -122,6 +136,14 @@ impl Transport for NativeTransport {
         // ambiguous. Report connection loss; do not imply allocation rollback
         // or job cancellation (even when the local failure is out of memory).
         let mut reply = reader.receive(deadline).map_err(|_| Error::NO_DEVICE)?;
+        #[cfg(feature = "private-submit-trace")]
+        drop(roundtrip_trace);
+        #[cfg(feature = "private-submit-trace")]
+        let _reply_trace = dross_submit_trace::scope(
+            dross_submit_trace::Kind::ExchangeReply,
+            packet.header.op as u32,
+            packet.header.request_id,
+        );
         let header = wire::Header::decode(reply.bytes()).map_err(|_| Error::PROTOCOL)?;
         if !header.reply
             || header.request_id != packet.header.request_id

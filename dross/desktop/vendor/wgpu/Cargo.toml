@@ -46,6 +46,8 @@ targets = [
 ignored = ["cfg_aliases"]
 
 [features]
+# Private bounded native68 observation only; no runtime/backend selection.
+private-submit-trace = ["wgpu-core?/private-submit-trace", "wgpu-hal?/private-submit-trace"]
 angle = ["wgpu-core?/angle"]
 counters = ["wgpu-core?/counters"]
 custom = []

@@ -43,6 +43,12 @@ fn exchange<T: Transport>(
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| Error::OVERFLOW)?;
     let op = request.op();
+    #[cfg(feature = "private-submit-trace")]
+    let _rpc_trace =
+        dross_submit_trace::scope(dross_submit_trace::Kind::Rpc, op as u32, request_id);
+    #[cfg(feature = "private-submit-trace")]
+    let prepare_trace =
+        dross_submit_trace::scope(dross_submit_trace::Kind::RpcPrepare, op as u32, request_id);
     let deadline = match &request {
         Request::SyncWait {
             absolute_timeout_ns,
@@ -61,7 +67,12 @@ fn exchange<T: Transport>(
         request,
     })
     .map_err(crate::input_error)?;
+    #[cfg(feature = "private-submit-trace")]
+    drop(prepare_trace);
     let received = transport.exchange(&packet, deadline)?;
+    #[cfg(feature = "private-submit-trace")]
+    let _reply_trace =
+        dross_submit_trace::scope(dross_submit_trace::Kind::RpcReply, op as u32, request_id);
     let header = wire::Header::decode(&received.bytes).map_err(codec)?;
     if header.attachment_count() != usize::from(received.memory.is_some()) {
         return Err(Error::PROTOCOL);

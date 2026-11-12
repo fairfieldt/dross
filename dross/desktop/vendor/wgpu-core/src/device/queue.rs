@@ -1351,6 +1351,8 @@ impl Queue {
     ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
         profiling::scope!("Queue::submit");
         api_log!("Queue::submit");
+        #[cfg(feature = "private-submit-trace")]
+        let _submit_trace = dross_submit_trace::scope(dross_submit_trace::Kind::CoreSubmit, 0, 0);
 
         let snatch_guard = self.device.snatchable_lock.read();
         let mut submission = self
@@ -1538,7 +1540,11 @@ impl Queue {
             // This will schedule destruction of all resources that are no longer needed
             // by the user but used in the command stream, among other things.
             // `device.maintain` consumes and will release the snatch guard.
+            #[cfg(feature = "private-submit-trace")]
+            let maintenance_trace = dross_submit_trace::scope(dross_submit_trace::Kind::Maintenance, 0, 0);
             let (closures, result) = self.device.maintain(wgt::PollType::Poll, snatch_guard);
+            #[cfg(feature = "private-submit-trace")]
+            drop(maintenance_trace);
             match result {
                 Ok(status) => {
                     debug_assert!(matches!(

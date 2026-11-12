@@ -237,6 +237,8 @@ impl DamageRenderer {
                 );
             }
             self.stages.encode_ns += t.elapsed().as_nanos();
+            #[cfg(feature = "private-submit-trace")]
+            let _submission_trace = dross_submit_trace::submission(4);
             self.submit(encoder);
             first = end;
         }
@@ -403,6 +405,9 @@ impl DamageRenderer {
                     .create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(&pool.staging, offset, &pool.gpu, offset, size);
                 self.stages.encode_ns += t.elapsed().as_nanos();
+                #[cfg(feature = "private-submit-trace")]
+                let _submission_trace =
+                    dross_submit_trace::submission(if which == 0 { 1 } else { 2 });
                 self.submit(encoder);
                 offset += size;
             }
@@ -426,6 +431,8 @@ impl DamageRenderer {
             }
             self.stages.encode_ns += t.elapsed().as_nanos();
             self.stages.dispatches += (end - first) as u64;
+            #[cfg(feature = "private-submit-trace")]
+            let _submission_trace = dross_submit_trace::submission(3);
             self.submit(encoder);
             first = end;
         }
