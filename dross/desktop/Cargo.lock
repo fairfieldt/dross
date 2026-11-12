@@ -1498,6 +1498,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-c-runtime",
  "dross-native-mesa",
  "dross-native-turnip",
  "dross-native-vulkan",

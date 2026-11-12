@@ -7,7 +7,7 @@ license = "MIT"
 [features]
 default = ["honeykrisp"]
 honeykrisp = ["dross-native-vulkan/honeykrisp"]
-turnip = ["dross-native-vulkan/turnip", "dep:dross-native-turnip"]
+turnip = ["dross-native-vulkan/turnip", "dep:dross-native-turnip", "dep:dross-c-runtime"]
 
 [dependencies]
 anyhow = "1"
@@ -29,6 +29,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross")
 [target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
 dross-native-vulkan = { path = "../../toolchain/native-vulkan", default-features = false }
 dross-native-turnip = { path = "../../toolchain/native-turnip", optional = true }
+dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
 
 [[bin]]
 name = "oscar-adreno-compositorcheck"

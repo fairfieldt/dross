@@ -7,6 +7,12 @@ use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
 #[path = "../power.rs"]
 mod power;
 fn main() {
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    {
+        dross_rt::sys::log("windowd: native TU startup reached\n");
+        dross_c_runtime::link();
+        dross_rt::sys::log("windowd: C runtime initialized\n");
+    }
     #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
     let b = dross_native_mesa::take_bootstrap().expect("windowd bootstrap");
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
@@ -19,6 +25,15 @@ fn main() {
     };
     #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
     dross_native_mesa::initialize(&b).expect("native compositor GPU connection");
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    {
+        dross_rt::sys::log("windowd: bootstrap received\n");
+        std::panic::set_hook(Box::new(|info| {
+            hold_uncertain(format_args!("panic {info}"));
+        }));
+        assert!(b.handle("power").is_none(), "TU runtime power handoff is not qualified");
+        assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
+    }
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
     let width = b
@@ -38,13 +53,20 @@ fn main() {
     }
     let renderer = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }
         else { Renderer::new(width, height, bus, None) };
-    let mut renderer = match renderer {
+    let renderer = match renderer {
         Ok(r) => r,
         Err(e) => {
             eprintln!("windowd graphics: {e:#}");
+            #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+            hold_uncertain("renderer initialization failed");
+            #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
             std::process::exit(1);
         }
     };
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    let mut renderer = core::mem::ManuallyDrop::new(renderer);
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+    let mut renderer = renderer;
     eprintln!("windowd graphics: {} source={}", renderer.device_name, option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded"));
     let mut scanout = b.handle("scanout").map(|channel| {
         oscar_desktop_native::scanout::Scanout::acquire(channel).expect("exclusive scanout")
@@ -54,6 +76,10 @@ fn main() {
         let (pointer, bytes, pitch) = output.shared_memory();
         if let Err(error) = unsafe { renderer.import_output(pointer, bytes, pitch) } {
             eprintln!("windowd initialization: native scanout import failed: {error:#}");
+            #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+            hold_uncertain("unqualified scanout import failed");
+            #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+            {
             // No compositor submit has occurred. Still require the renderer's
             // bounded drain before dropping its device and restoring scanout.
             if let Err(error) = renderer.drain() {
@@ -69,6 +95,7 @@ fn main() {
             }
             drop(scanout);
             std::process::exit(1);
+            }
         }
         eprintln!(
             "windowd scanout: CRTC{} starts at frame{}",
@@ -78,6 +105,10 @@ fn main() {
     let mut frame = Frame::new(logical_width, logical_height).expect("frame");
     // Windows are textures here, not the native runtime's fixed heap.
     let mut turns = Turns::default();
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    let report = b.handle("compositor-report");
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    let mut completed_presents = 0u64;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
         turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
@@ -85,9 +116,13 @@ fn main() {
             } else {
                 display.present_pixels(pixels, width);
             }
+            #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+            { completed_presents = completed_presents.saturating_add(1); }
             Ok(())
         })
     });
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    if code != 0 { hold_uncertain(format_args!("window protocol ended with {code}")); }
     if let Some(output) = &scanout {
         eprintln!(
             "windowd scanout: CRTC{} ends at frame{}, {} completed flips",
@@ -96,9 +131,17 @@ fn main() {
     }
     // What's in flight is left to finish, briefly: a renderer dropped with it keeps all it may touch until exit.
     if let Err(error) = renderer.drain() {
+        #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+        hold_uncertain(format_args!("graphics completion uncertain: {error:#}"));
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        {
         eprintln!("windowd shutdown: graphics completion uncertain: {error:#}; custody retained");
         loop { std::thread::park(); }
+        }
     }
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    unsafe { core::mem::ManuallyDrop::drop(&mut renderer); }
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
     drop(renderer);
     if let Some(output) = &mut scanout {
         if let Err(error) = output.release() {
@@ -108,5 +151,42 @@ fn main() {
         eprintln!("windowd firmware restore: completed");
     }
     drop(scanout);
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    {
+        dross_native_vulkan::shutdown_finite();
+        if let Some(report) = report {
+            // Private finite-fixture receipt, sent only after real completed
+            // presents, bounded drain, renderer retirement and CP/GMU stop.
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(b"CPGM");
+            bytes[4..12].copy_from_slice(&completed_presents.to_le_bytes());
+            bytes[12..].copy_from_slice(&code.to_le_bytes());
+            let _ = dross_rt::sys::channel_write(report, &bytes, &[]);
+        }
+    }
     std::process::exit(code);
+}
+
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+fn hold_uncertain(reason: impl core::fmt::Display) -> ! {
+    // This path can run before C stderr is ready, including an allocation
+    // failure. Keep its receipt on the native console without allocating.
+    use core::fmt::Write;
+    struct Message { bytes: [u8; 1024], len: usize }
+    impl Write for Message {
+        fn write_str(&mut self, value: &str) -> core::fmt::Result {
+            let mut end = value.len().min(self.bytes.len() - self.len);
+            while !value.is_char_boundary(end) { end -= 1; }
+            self.bytes[self.len..self.len + end].copy_from_slice(&value.as_bytes()[..end]);
+            self.len += end;
+            Ok(())
+        }
+    }
+    let mut message = Message { bytes: [0; 1024], len: 0 };
+    let _ = write!(message, "windowd: {reason}; renderer/owner custody retained until finite recovery");
+    dross_rt::sys::log(core::str::from_utf8(&message.bytes[..message.len]).unwrap_or("windowd: uncertain owner retained"));
+    // A yield-only park need not produce another LOG call or an idle CPU.
+    // Flush this receipt before retaining the graph until the watchdog resets.
+    dross_rt::sys::log_written();
+    loop { dross_rt::sys::yield_now(); }
 }
