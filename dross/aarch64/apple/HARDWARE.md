@@ -193,12 +193,16 @@ Remaining baseline acceptance:
   Native60's private full-frame candidate compared116 frames, but the1,440-frame
   workload exceeded120s. Median render/readback time was1.036s; this includes
   CPU preparation, submissions, completion and copies, not just GPU execution.
-  It is not adopted. Matching production-CPU and unverified-GPU controls follow.
+  Native62's matching CPU control completes all1,440 acknowledged frames;
+  the unverified GPU control completes118 callbacks before the same timeout.
+  All fourteen compressed wired captures pass the unchanged8s bound. The
+  full-frame GPU candidate is rejected; the production CPU damage path remains.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
   the pinned allocation padding and exact padded13.5 firmware string. Typed
-  resource enrichment currently refuses overlapping captured bus ranges.
+  resource enrichment now resolves93 register descriptions against the pinned
+  translator, retaining unrelated-overlap and unresolved-dependency provenance.
   This supplies neither a live DCP FDT node nor ownership or mailbox authority.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
