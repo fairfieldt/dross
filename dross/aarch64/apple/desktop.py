@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import relocate
+from root_modules import relocate, manifest as root_manifest
 from firmware import FIRMWARE_SHA256
 
 
@@ -154,6 +154,7 @@ def main():
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
+    root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text())
     conf.write_text(text)
     for name in list(modules):
@@ -169,7 +170,7 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'network': str(args.address), 'start': args.start,
-        'root_services': ['apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog'],
+        'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},
         'files': {name: {'bytes': (out / name).stat().st_size, 'sha256': hashlib.sha256((out / name).read_bytes()).hexdigest()}

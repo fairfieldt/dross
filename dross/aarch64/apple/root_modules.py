@@ -2,6 +2,7 @@
 import io
 import re
 import tarfile
+from native_elf import inspect
 
 PREFIX = 'usr/lib/dross/modules/'
 # These have no init-side special-name dispatch. init and unixd must remain boot modules.
@@ -15,21 +16,48 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
         raise ValueError('invalid root-module selection or missing bootstrap')
     if any(name not in modules for name in names):
         raise ValueError('missing service module')
+    # The minimal private restart inventory accepts exact trusted boot modules,
+    # not a Unix/root-file graph. Never transform its identity/admission contract.
+    if any(word.startswith('@') and word.split('=', 1)[-1] == 'smc-restart'
+           for word in configuration.split()):
+        raise ValueError('private restart graph cannot be relocated')
+    for name in names:
+        inspect(modules[name])
     result = dict(modules)
-    source = io.BytesIO(modules['rootfs.tar'])
+    original = modules['rootfs.tar']
+    # Keep the existing root's complete raw member stream byte-for-byte. This
+    # preserves PAX records, hard links and intentional ordinary-asset overrides.
+    end = 0
+    while end + 512 <= len(original):
+        header = original[end:end + 512]
+        if not any(header):
+            break
+        member = tarfile.TarInfo.frombuf(header, 'utf-8', 'strict')
+        if any(byte not in b'01234567 \0' for byte in header[124:136]):
+            raise ValueError('non-octal root member size')
+        end += 512 + (member.size + 511) // 512 * 512
+        if end > len(original):
+            raise ValueError('truncated root member')
+    if len(original) % 512 or end + 1024 > len(original) or any(original[end:]):
+        raise ValueError('missing root archive terminator or trailing data')
+    with tarfile.open(fileobj=io.BytesIO(original), mode='r:') as old:
+        for member in old.getmembers():
+            name = member.name.removeprefix('./').rstrip('/')
+            if name in ('', '.') and member.isdir():
+                continue
+            if name.startswith('/') or any(part in ('', '.', '..') for part in name.split('/')) or member.issparse():
+                raise ValueError('ambiguous root archive member')
+            if name == PREFIX.rstrip('/') or name.startswith(PREFIX):
+                raise ValueError('root module namespace already populated')
+            if name in ('usr', 'usr/lib', 'usr/lib/dross') and not member.isdir():
+                raise ValueError('root module ancestor is not a directory')
+            target = member.linkname.lstrip('/')
+            if (member.issym() or member.islnk()) and (target == PREFIX.rstrip('/') or target.startswith(PREFIX)):
+                raise ValueError('root link aliases module namespace')
     output = io.BytesIO()
-    with tarfile.open(fileobj=source, mode='r:') as old, tarfile.open(
-            fileobj=output, mode='w', format=tarfile.USTAR_FORMAT) as new:
-        members = old.getmembers()
-        # Refuse collisions instead of relying on differing tar readers' first/last wins rules.
-        if any(member.name.lstrip('./').startswith(PREFIX) for member in members):
-            raise ValueError('root module namespace already populated')
-        for member in members:
-            new.addfile(member, old.extractfile(member) if member.isfile() else None)
+    with tarfile.open(fileobj=output, mode='w', format=tarfile.USTAR_FORMAT) as new:
         for name in names:
             payload = result.pop(name)
-            if not payload:
-                raise ValueError('empty service module')
             entry = tarfile.TarInfo(PREFIX + name)
             entry.size, entry.mode = len(payload), 0o555
             new.addfile(entry, io.BytesIO(payload))
@@ -40,7 +68,11 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
             name = words[1]
             words[1] = '/' + PREFIX + name
             # Preserve the executable identity passed to the service.
-            words.append('%program=' + name)
+            programs = [word for word in words[2:] if word.startswith('%program=')]
+            if programs and programs != ['%program=' + name]:
+                raise ValueError('service program identity override')
+            if not programs:
+                words.append('%program=' + name)
         for i, word in enumerate(words):
             match = re.fullmatch(r'@module/([^=]+)=(.+)', word)
             if match and match[1] in names:
@@ -48,5 +80,10 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
             if word.startswith('@!module/') and word.split('=', 1)[0][9:] in names:
                 raise ValueError('cannot relocate a consumed bootstrap capability')
         lines.append(' '.join(words))
-    result['rootfs.tar'] = output.getvalue()
+    result['rootfs.tar'] = original[:end] + output.getvalue()
     return result, '\n'.join(lines) + '\n'
+
+
+def manifest(modules, names=APPLE_SERVICES):
+    return {name: {'root_path': '/' + PREFIX + name, 'elf': inspect(modules[name])}
+            for name in names}

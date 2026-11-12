@@ -6,7 +6,10 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import re
 import sys
+import subprocess
+from native_elf import inspect
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
@@ -16,6 +19,45 @@ M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 INITRAMFS = b'm1n1_initramfs'
 
 
+def validate_dtb(data):
+    if len(data) < 56 or len(data) > 16 * 1024 * 1024:
+        raise ValueError('invalid DTB size')
+    magic, size, structure, strings, reserved, version, compatible, cpu, string_bytes, struct_bytes = struct.unpack_from('>10I', data)
+    if (magic != 0xd00dfeed or size != len(data) or version != 17 or compatible > 17
+            or compatible < 16 or structure % 4 or reserved % 8 or min(structure, strings, reserved) < 40
+            or structure + struct_bytes > size or strings + string_bytes > size
+            or structure < strings + string_bytes and strings < structure + struct_bytes):
+        raise ValueError('invalid DTB header or regions')
+    r = reserved
+    while True:
+        if r + 16 > size or r >= min(structure, strings):
+            raise ValueError('invalid DTB reserve map')
+        address, count = struct.unpack_from('>QQ', data, r);r += 16
+        if address == count == 0:break
+    at, end, depth, root = structure, structure + struct_bytes, 0, False
+    while at < end:
+        if at + 4 > end:raise ValueError('truncated DTB token')
+        token = struct.unpack_from('>I', data, at)[0];at += 4
+        if token == 1:
+            nul = data.find(b'\0', at, end)
+            if nul < 0 or not root and nul != at or depth >= 128:raise ValueError('invalid DTB node')
+            root = True;depth += 1;at = (nul + 4) & ~3
+        elif token == 2:
+            if depth == 0:raise ValueError('unbalanced DTB node')
+            depth -= 1
+        elif token == 3:
+            if not depth or at + 8 > end:raise ValueError('invalid DTB property')
+            length, name = struct.unpack_from('>II', data, at);at += 8
+            if name >= string_bytes or data.find(b'\0', strings + name, strings + string_bytes) < 0 or at + length > end:raise ValueError('invalid DTB property extent')
+            at = (at + length + 3) & ~3
+        elif token == 4:pass
+        elif token == 9:
+            if depth or not root or at != end:raise ValueError('invalid DTB terminator')
+            return
+        else:raise ValueError('unknown DTB token')
+    raise ValueError('missing DTB terminator')
+
+
 def payload(image, dtb, bundle):
     if len(image) < 64 or image[56:60] != b'ARM\x64':
         raise ValueError('expected Linux AArch64 Image')
@@ -23,14 +65,16 @@ def payload(image, dtb, bundle):
     # Native decompressor reserves image_size bytes; never let it truncate the Image.
     if size < len(image) or size > 512 * 1024 * 1024 or (flags >> 1 & 3) != 1 or flags & 1:
         raise ValueError('expected bounded little-endian 4 KiB Image')
-    if (len(dtb) < 40 or dtb[:4] != b'\xd0\x0d\xfe\xed'
-            or struct.unpack_from('>I', dtb, 4)[0] != len(dtb)):
-        raise ValueError('invalid DTB size or magic')
+    validate_dtb(dtb)
     modules = unpack(bundle)
     if 'entropy.seed' in modules:
         raise ValueError('stored entropy is forbidden; require fresh m1n1 rng-seed')
     if not {'init', 'init.conf'} <= modules.keys():
         raise ValueError('missing init bootstrap')
+    inspect(modules['init'])
+    for name, data in modules.items():
+        if data.startswith(b'\x7fELF'):
+            inspect(data)
     # Packaging UTC is not boot UTC. Without a target RTC implementation the kernel reports zero.
     modules.pop('boot-epoch', None)
     bundle = encode(modules.items())
@@ -61,12 +105,24 @@ def main():
             parser.error('Host tools hash mismatch: ' + key)
     image = (args.desktop / 'kernel.Image').read_bytes()
     bundle = (args.desktop / 'desktop.bundle').read_bytes()
+    desktop_manifest = json.loads((args.desktop / 'manifest.json').read_text())
+    for name, data in [('kernel.Image', image), ('desktop.bundle', bundle)]:
+        if hashlib.sha256(data).hexdigest() != desktop_manifest['files'][name]['sha256']:
+            parser.error('Desktop hash mismatch: ' + name)
+    if not re.fullmatch('[0-9a-f]{40}', desktop_manifest.get('source', '')) or desktop_manifest.get('dirty') is not False:
+        parser.error('Desktop source must be an identified clean commit')
+    if subprocess.run(['git', '-C', str(ROOT), 'cat-file', '-e', desktop_manifest['source'] + '^{commit}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        parser.error('Desktop source commit is unavailable')
     candidate = boot + payload(image, dtb, bundle)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'boot.bin').write_bytes(candidate)
     receipt = {'format': 'm1n1-native-payload-v1', 'm1n1_revision': M1N1,
                'inputs': {name: hashlib.sha256(data).hexdigest() for name, data in
                           [('m1n1.bin', boot), ('template.dtb', dtb), ('kernel.Image', image), ('desktop.bundle', bundle)]},
+               'desktop_source': desktop_manifest['source'],
+               'desktop_manifest_sha256': hashlib.sha256((args.desktop / 'manifest.json').read_bytes()).hexdigest(),
+               'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
+               'native_modules': {name: inspect(data) for name, data in unpack(bundle).items() if data.startswith(b'\x7fELF')},
                'boot_sha256': hashlib.sha256(candidate).hexdigest(), 'boot_bytes': len(candidate),
                'qualification': 'source-tested candidate; no physical boot qualification',
                'clock': 'no host epoch; target RTC/time synchronization remains required'}
