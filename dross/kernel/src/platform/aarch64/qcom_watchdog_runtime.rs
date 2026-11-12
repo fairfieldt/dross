@@ -23,6 +23,8 @@ const POWER_BUDGET_NS: u64 = 5_000_000_000;
 const PAS_BUDGET_NS: u64 = 4_000_000_000;
 const MSS_BUDGET_NS: u64 = 12_000_000_000;
 const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
+const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
+const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
@@ -31,6 +33,8 @@ enum Kind {
     Power(u64),
     Pas,
     Mss,
+    UfsHandoff,
+    WlfwDiscovery,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -54,6 +58,7 @@ struct Core<R> {
     next_id: u64,
     active: Option<Ticket>,
     mss_used: bool,
+    wlfw_used: bool,
     ready: bool,
     state: State,
 }
@@ -85,6 +90,7 @@ impl<R: Registers> Core<R> {
             next_id: 1,
             active: None,
             mss_used: false,
+            wlfw_used: false,
             ready: false,
             state: State::Armed,
         })
@@ -180,6 +186,14 @@ impl<R: Registers> Core<R> {
         }
         let ticket = self.reserve(Kind::Mss, now, budget, remaining)?;
         self.mss_used = true;
+        Ok(ticket)
+    }
+    fn borrow_wlfw_discovery(&mut self, now: u64) -> Result<Ticket, Error> {
+        if self.wlfw_used {
+            return Err(Error::AccessDenied);
+        }
+        let ticket = self.borrow(Kind::WlfwDiscovery, now, WLFW_DISCOVERY_BUDGET_NS)?;
+        self.wlfw_used = true;
         Ok(ticket)
     }
     fn verify(&mut self, ticket: Ticket, now: u64, deadline: u64) -> Result<(), Error> {
@@ -488,6 +502,22 @@ unsafe impl super::qcom_pas::QualifiedWatchdogRecovery for FiniteGuard {
 }
 pub(super) fn borrow_mss() -> Result<FiniteGuard, Error> {
     with_core(|core| core.borrow_mss(crate::time::now_ns())).map(|ticket| FiniteGuard {
+        ticket,
+        completed: false,
+    })
+}
+
+/// Fixed kernel-only window for the one-shot Apps/UFS namespace handoff.
+/// The caller retains master/power custody and its separate permanent namespace
+/// ledger. Healthy completion returns the borrow; the boot watchdog stays armed.
+pub(super) fn borrow_ufs_handoff() -> Result<FiniteGuard, Error> {
+    borrow(Kind::UfsHandoff, UFS_HANDOFF_BUDGET_NS)
+}
+
+/// One fixed discovery attempt per boot, only when the complete six-second
+/// window plus bark margin remains. No clipping, extension or renewal exists.
+pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
+    with_core(|core| core.borrow_wlfw_discovery(crate::time::now_ns())).map(|ticket| FiniteGuard {
         ticket,
         completed: false,
     })

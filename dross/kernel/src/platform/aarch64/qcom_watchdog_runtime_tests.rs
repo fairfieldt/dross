@@ -160,3 +160,56 @@ fn mss_is_one_shot_clips_to_remaining_bark_and_refuses_late_window() {
     assert!(c.active.is_none());
     assert_eq!(m.borrow().words[2], 1);
 }
+
+#[test]
+fn ufs_handoff_has_exclusive_fixed_deadline_and_never_pets_the_watchdog() {
+    let (mut c, m) = fixture();
+    let writes = m.borrow().writes.clone();
+    at(&m, 10_000_000);
+    let t = c.borrow(Kind::UfsHandoff, 10_000_000, UFS_HANDOFF_BUDGET_NS).unwrap();
+    assert_eq!(t.expires, 2_010_000_000);
+    assert_eq!(c.borrow(Kind::Pas, 10_000_000, PAS_BUDGET_NS), Err(Error::Busy));
+    at(&m, 20_000_000);
+    c.verify(t, 20_000_000, t.expires).unwrap();
+    c.complete(t, 20_000_000).unwrap();
+    assert!(c.active.is_none());
+    assert_eq!(c.state, State::Armed);
+    assert_eq!(m.borrow().words[2], 1);
+    assert_eq!(m.borrow().writes, writes);
+
+    let (mut c, m) = fixture();
+    at(&m, 12_000_000_000);
+    assert_eq!(c.borrow(Kind::UfsHandoff, 12_000_000_000, UFS_HANDOFF_BUDGET_NS), Err(Error::TimedOut));
+    assert!(c.active.is_none());
+    assert_eq!(m.borrow().words[2], 1);
+
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow(Kind::UfsHandoff, 10_000_000, UFS_HANDOFF_BUDGET_NS).unwrap();
+    c.abandon(t);
+    assert_eq!(c.complete(t, 10_000_000), Err(Error::AccessDenied));
+    assert_eq!(m.borrow().words[2], 1);
+}
+
+#[test]
+fn wlfw_discovery_is_one_shot_and_requires_the_entire_fixed_window() {
+    let (mut c, m) = fixture();
+    let writes = m.borrow().writes.clone();
+    at(&m, 2_000_000_000);
+    let t = c.borrow_wlfw_discovery(2_000_000_000).unwrap();
+    assert_eq!(t.kind, Kind::WlfwDiscovery);
+    assert_eq!(t.expires, 8_000_000_000);
+    assert_eq!(c.borrow(Kind::UfsHandoff, 2_000_000_000, UFS_HANDOFF_BUDGET_NS), Err(Error::Busy));
+    c.verify(t, 2_000_000_000, t.expires).unwrap();
+    c.complete(t, 2_000_000_000).unwrap();
+    assert_eq!(c.borrow_wlfw_discovery(2_000_000_000), Err(Error::AccessDenied));
+    assert_eq!(m.borrow().words[2], 1);
+    assert_eq!(m.borrow().writes, writes);
+
+    let (mut c, m) = fixture();
+    at(&m, 9_000_000_000);
+    assert_eq!(c.borrow_wlfw_discovery(9_000_000_000), Err(Error::TimedOut));
+    assert!(!c.wlfw_used);
+    assert!(c.active.is_none());
+    assert_eq!(m.borrow().words[2], 1);
+}

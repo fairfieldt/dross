@@ -237,6 +237,8 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert_eq!(MAPS.load(Ordering::SeqCst), 0);
     assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
     assert!(runtime::borrow_mss().is_err());
+    assert!(runtime::borrow_ufs_handoff().is_err());
+    assert!(runtime::borrow_wlfw_discovery().is_err());
     let b = tree(Some(b""), true, true, true);
     let f = fdt::Fdt::new(&b).unwrap();
     let case = std::env::var("DROSS_WDT_MODEL_CASE").unwrap();
@@ -251,6 +253,8 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     if case != "healthy" {
         assert!(armed.is_err(), "{case}: {armed:?}");
         assert!(runtime::borrow_mss().is_err());
+        assert!(runtime::borrow_ufs_handoff().is_err());
+        assert!(runtime::borrow_wlfw_discovery().is_err());
         if ["registration-rejected", "bad-arm-readback", "stopped-counter", "stopped-time"].contains(&case.as_str()) {
             unsafe {
                 assert_eq!((*WORDS.0.get())[2], 1);
@@ -278,6 +282,13 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_mss().is_err());
     guard.complete_after_healthy_publication().unwrap();
     drop(guard);
+    let mut ufs = runtime::borrow_ufs_handoff().unwrap();
+    let now = time::now_ns();
+    assert!(ufs.deadline() > now && ufs.deadline() <= now + 2_000_000_000);
+    ufs.verify_deadline(now, ufs.deadline()).unwrap();
+    assert!(runtime::borrow_wlfw_discovery().is_err());
+    ufs.complete_after_healthy_operation().unwrap();
+    drop(ufs);
     assert!(provider(4).is_err());
     let mut mss_power = provider(qcom_power::MSS).unwrap();
     assert!(runtime::borrow_mss().is_err());
@@ -289,6 +300,13 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     mss.verify_deadline(n, n + 1_000_000_000).unwrap();
     mss.complete_after_healthy_operation().unwrap();
     drop(mss);
+    let mut link = runtime::borrow_wlfw_discovery().unwrap();
+    let now = time::now_ns();
+    assert!(link.deadline() > now && link.deadline() <= now + 6_000_000_000);
+    link.verify_deadline(now, link.deadline()).unwrap();
+    link.complete_after_healthy_operation().unwrap();
+    drop(link);
+    assert!(runtime::borrow_wlfw_discovery().is_err());
     assert_eq!(RESETS.load(Ordering::SeqCst), 1);
     unsafe {
         assert_eq!((*WORDS.0.get())[2], 1);
