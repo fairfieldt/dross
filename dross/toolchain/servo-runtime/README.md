@@ -117,11 +117,11 @@ The ordinary `oscar-launcher` now includes Browser when its engine and common
 native supervisor images are supplied. Its fixed local-page route requests one
 fresh restricted renderer, registers the ordinary named APPC window and installs
 fault supervision before child launch. It passes only the window, bounded RO
-font/CA assets and private controls. Catalog file/network reaches, generic
+font/CA assets and private controls. Catalog file reaches, generic
 `grant/`, file and argument inheritance are rejected or bypassed on this route.
 Normal launch opens `about:blank`; the cohort alone sets `browser-page=fixture`.
-The explicit software CPU fixture requires both `gpu-software=1` and that fixture;
-no missing-renderer condition enables a fallback. `start=browser` is the existing
+The explicit software CPU fixture requires `gpu-software=1` and that fixture or an
+explicit `browser-url`; no missing-renderer condition enables a fallback. `start=browser` is the existing
 ordinary launcher's boot-start route, sharing its catalog/start/reap path with
 interactive selection. This cohort qualifies boot-start, not launcher-palette UI.
 
@@ -133,4 +133,50 @@ and requires its real managed-child retirement ACK before reporting done.
 missing renderer, checks exact child roles against poisoned generic grants, and
 proves the renderer/window final peer closure and supervised exit. Its mocked
 transport is solely CPU authority evidence. No new public service or interface,
-network/files capability, browser default page, or compositor is introduced.
+files capability, browser default page, or compositor is introduced.
+
+## Network pages
+
+When the launcher has the broker view (`services`), each Browser start gets a
+fresh connect-only `net/connect` factory as `network-tcp`; without it the browser
+still runs and local pages work. A `grant/oscar-browser-window/resolver` channel
+(netd's `native/resolver`) goes to the first start only. `%browser-url=URL` (an
+absolute http(s) URL) replaces the start page. The browser defaults `RUST_LOG`
+to `warn`, so engine network and certificate errors reach the system log.
+
+`servo-window-script` takes `%page-title=TITLE` (`%20` for a space) and
+`%flow=full|load`. `full` runs the fixture interaction on a served copy of the
+fixture page; `load` waits for the title, a completed frame and drawn page
+content, then closes through the title bar.
+
+`test-launcher.py --url URL --title TITLE [--flow load] --virtiod ELF --netd ELF
+--serviced ELF` boots virtiod and netd with QEMU user networking (host
+10.0.2.2, DNS 10.0.2.3). `../../desktop/browser/tools/serve-test-page.py`
+serves the fixture page over HTTP or HTTPS and logs each request with its user
+agent. Keep fixture keys in `~/.config/dross/`. For a test CA, pass a roots
+bundle that appends it to the public one. `build-network-packet.py` makes the
+same change to a tested Hallow boot-start Browser packet: broker view, resolver
+grant, URL, script title/flow and optional roots bundle.
+
+## Desktop Browser and profile
+
+`aarch64/build-desktop.py --browser ELF --browser-roots PEM` (through `cargo
+xtask image aarch64 --out DIR -- ...`) adds Browser to the full desktop's
+launcher. In the VM it renders on the CPU (`%gpu-software=1`); `apple/desktop.py`
+drops that for the M2, whose hardware desktop adds the AGX grant. The launcher
+lists Browser only with a gpu grant or configured CPU rendering.
+
+With a writable files service, each start gets a fresh endpoint for
+`.apps/oscar-browser-window` in the user's files, never the files themselves;
+the browser keeps Servo's profile in `/profile` there through the native SQLite
+VFS, which needs fsd's file locks. Without one it logs why and keeps data in
+memory. `test-launcher.py --disk IMG --fsd ELF` checks a profile across two
+boots with `serve-test-page.py`'s `/storage` page. `test-desktop-browser.py
+--desktop DIR/image --work NEW --out NEW` boots the full VM desktop twice: it
+opens Browser from the launcher with Super-Space, types the page into the
+address bar after Ctrl-L, and requires the second boot to read back the first
+boot's stored value.
+
+netd must accept the `CONFIGURE` stream right that the runtime requests on every
+connect; a netd without it denies every browser connection with
+PermissionDenied.

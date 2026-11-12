@@ -9,6 +9,7 @@ mod messages;
 mod navigation;
 mod preferences;
 mod runtime;
+mod storage;
 mod tabs;
 mod trust;
 
@@ -35,6 +36,12 @@ impl EventLoopWaker for Waker {
 fn main() {
     let mut boot = dross_host::take_bootstrap().expect("browser bootstrap");
     dross_c_runtime::link();
+    // Servo's own logger reads RUST_LOG. Engine warnings, such as why a page failed
+    // to load, go to the system log unless the launch environment says otherwise.
+    if std::env::var_os("RUST_LOG").is_none() {
+        // SAFETY: no other thread has started yet.
+        unsafe { std::env::set_var("RUST_LOG", "warn") };
+    }
     let mut control = boot
         .handles
         .iter()
@@ -99,10 +106,7 @@ fn main() {
         dross_native_honeykrisp::initialize(&boot).expect("browser renderer connection");
         context::Graphics::Hardware
     };
-    // This cohort has no files grant. An explicit persistent profile must still
-    // fail startup; only the absent profile selects the real ephemeral VFS.
-    dross_sqlite::initialize_ephemeral().expect("ephemeral SQLite backend");
-    let options = servo::Opts::default();
+    let options = storage::configure();
     if fixture {
         let encoded: String = include_bytes!("window-page.html").iter()
             .map(|byte| format!("%{byte:02X}")).collect();

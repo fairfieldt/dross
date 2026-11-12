@@ -10,6 +10,22 @@ fsck=${E2FSCK:-$sbin/e2fsck}
 sources=$(find vendor/lwext4/src -name '*.c' ! -name ext4_mkfs.c ! -name ext4_mbr.c ! -name ext4.c)
 cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-test"
 "$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/base.img" 64M
+# Read-only mounts replay a journal that needs recovery into memory and leave the disk as it was: on this profile
+# and on mkfs.ext4's defaults (orphan_file, metadata_csum_seed), which the external M2 data disk has.
+"$mkfs" -q -F -b 4096 "$d/defaults.img" 64M
+for image in base defaults; do
+    cp "$d/$image.img" "$d/journal.img"
+    status=0
+    "$d/adapter-test" "$d/journal.img" journal-crash || status=$?
+    [ "$status" = 77 ]
+    "$sbin/dumpe2fs" -h "$d/journal.img" 2>/dev/null | grep -q needs_recovery || { echo "journal-crash: nothing to recover"; exit 1; }
+    before=$(cksum < "$d/journal.img")
+    "$d/adapter-test" "$d/journal.img" replay-readonly
+    [ "$before" = "$(cksum < "$d/journal.img")" ] || { echo "read-only replay wrote the disk"; exit 1; }
+    cp "$d/journal.img" "$d/journal-e2fsck.img"
+    E2FSCK="$fsck" python3 tests/check-recovery.py "$d/journal-e2fsck.img"
+    "$sbin/debugfs" -R "cat /journaled" "$d/journal-e2fsck.img" 2>/dev/null | grep -q 'replayed from the journal' || { echo "e2fsck replay differs"; exit 1; }
+done
 cp "$d/base.img" "$d/rename-base.img"
 "$d/adapter-test" "$d/rename-base.img" rename-prepare
 for cut in 0 1 2 3 4 8 12 20 40 80; do

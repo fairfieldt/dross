@@ -27,6 +27,11 @@ fn colored(d:&Display,at:u64,phase:Phase)->bool {
     let (r,g,b)=match phase{Phase::Initial=>(255,0,0),Phase::Key=>(0,255,0),Phase::Click=>(0,0,255),Phase::Resize=>(255,255,0),_=>return false};
     (190..230).all(|y|(34..74).all(|x|d.color(sample(d,at,PAGE_X+x,PAGE_Y+y),r,g,b)))
 }
+/// Any page: how many sampled points of its area differ from its bottom corner's background.
+fn drawn(d:&Display,at:u64)->usize {
+    let background=sample(d,at,PAGE_X+400,PAGE_Y+400);
+    (0..300).step_by(2).flat_map(|y|(0..700).step_by(2).map(move|x|(x,y))).filter(|&(x,y)|sample(d,at,PAGE_X+x,PAGE_Y+y)!=background).count()
+}
 // Observe the ordinary launcher's real APPC registration. Replace only its
 // transferred endpoint with a connected relay pair; retain both genuine ends.
 // ACTV replies and all other launcher packets are forwarded unchanged.
@@ -69,7 +74,7 @@ fn main(h:Handle)->i32 {
     let roles:&[&str]=if launch {&["framebuffer","seat","windowd","launcher","control","done"]}else{&["framebuffer","seat","windowd","browser","done"]};
     assert_eq!(b.handles.len(),roles.len());
     assert!(b.handles.iter().enumerate().all(|(i,(n,raw))|roles.contains(&n.as_str()) && !b.handles[..i].iter().any(|(other,r)|other==n||r==raw)));
-    for (i,(key,_)) in b.values.iter().enumerate(){assert!(["program","boot-epoch","width","height","stride","offset","format","launch"].contains(&key.as_str())&&!b.values[..i].iter().any(|(k,_)|k==key));}
+    for (i,(key,_)) in b.values.iter().enumerate(){assert!(["program","boot-epoch","width","height","stride","offset","format","launch","page-title","flow"].contains(&key.as_str())&&!b.values[..i].iter().any(|(k,_)|k==key));}
     assert!(b.value_u64("boot-epoch").is_some_and(|v|v>0));
     let raw=take(&mut b,"framebuffer").try_into_memory().unwrap();
     let display=Display{width:b.value_u64("width").unwrap().try_into().unwrap(),height:b.value_u64("height").unwrap().try_into().unwrap(),stride:b.value_u64("stride").unwrap().try_into().unwrap(),offset:b.value_u64("offset").unwrap_or(0),bytes:raw.size().unwrap(),format:match b.value("format").unwrap(){"bgr"=>bootinfo::PixelFormat::Bgr,"rgb"=>bootinfo::PixelFormat::Rgb,"x2r10g10b10"=>bootinfo::PixelFormat::Bgr10,_=>panic!("script pixel format")}};
@@ -88,7 +93,10 @@ fn main(h:Handle)->i32 {
         let launcher=channel(&mut b,"launcher",rw);control=Some(channel(&mut b,"control",rw));
         let pair=launched(&server,&launcher);links=Some((server,launcher));pair
     }else{(channel(&mut b,"browser",rw),server)};
-    assert!(b.handles.is_empty());let mut state=Proof::new();let(mut to_server,mut to_client,mut inputs)=(VecDeque::new(),VecDeque::new(),VecDeque::new());
+    assert!(b.handles.is_empty());let mut state=Proof::new();
+    if let Some(title)=b.value("page-title"){assert!(!title.is_empty()&&title.len()<=128,"script page title");state.expected=title.replace("%20"," ");}
+    state.load_only=match b.value("flow"){None|Some("full")=>false,Some("load")=>true,_=>panic!("script flow")};
+    println!("servo-script: expecting page title={:?} flow={}",state.expected,if state.load_only{"load"}else{"full"});let(mut to_server,mut to_client,mut inputs)=(VecDeque::new(),VecDeque::new(),VecDeque::new());
     let mut peer_closed=false;let started=sys::clock();let mut deadline=sys::after_ms(20000);let mut stable=0;
     loop {
         assert!(sys::clock()<deadline && sys::clock().saturating_sub(started)<65_000_000_000,"script deadline phase={:?} acks={} title={}",state.phase,state.acknowledgements,state.title);
@@ -106,10 +114,15 @@ fn main(h:Handle)->i32 {
             state.finish(peer_closed).unwrap();println!("servo-script: title-bar close and final FrameDone PASS acks={} configured_acks={}",state.acknowledgements,state.resize_acknowledgements);
             break;
         }
-        if state.ready() && colored(&display,at,state.phase) && inputs.is_empty(){stable+=1;}else{stable=0;}
+        if state.ready() && (if state.load_only {drawn(&display,at)>100} else {colored(&display,at,state.phase)}) && inputs.is_empty(){stable+=1;}else{stable=0;}
         if stable>=3 {
             let phase=state.phase;
             match phase {
+                Phase::Initial if state.load_only=>{
+                    let ink=drawn(&display,at);
+                    println!("servo-script: page title {:?} and completed frame PASS ink={ink}",state.title);
+                    click(&mut inputs,78+state.width() as i32+6-13,42+10);
+                }
                 Phase::Initial=>{
                     let ink=(24..64).flat_map(|y|(24..220).map(move|x|(x,y))).filter(|&(x,y)|display.color(sample(&display,at,PAGE_X+x,PAGE_Y+y),17,17,17)).count();assert!(ink>100,"script public-font text absent");
                     println!("servo-script: real page text and initial FrameDone PASS ink={ink}");

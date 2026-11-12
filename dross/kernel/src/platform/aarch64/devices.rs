@@ -8,6 +8,11 @@ static COHERENT_DMA: AtomicBool = AtomicBool::new(false);
 pub fn physical_dma_supported() -> bool {
     COHERENT_DMA.load(Ordering::Acquire)
 }
+/// T8112 has no RAM below 4 GiB; its only physical-DMA user, ANS2, takes 64-bit addresses.
+static WIDE_DMA: AtomicBool = AtomicBool::new(false);
+pub fn physical_dma_below_4g() -> bool {
+    !WIDE_DMA.load(Ordering::Acquire)
+}
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 pub(super) fn delegate_mmio_window(base: u64, size: u64) {
@@ -55,6 +60,12 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         let mut description = String::from("apple-platform-version 1\n");
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
+        if grants.len() + ANS_GRANTS <= dross_abi::MSG_HANDLES {
+            ans_resources(fdt, &mut description, &mut grants);
+        } else {
+            crate::println!("ans: no room in the platform collection; internal storage not granted");
+        }
+        crate::println!("aarch64: platform collection holds {} grants", grants.len());
         assert!(grants.len() <= dross_abi::MSG_HANDLES);
         let (producer, consumer) = crate::ipc::ChannelEnd::pair();
         producer.write(crate::ipc::Message::new(description.into_bytes(), grants))
@@ -295,6 +306,35 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     if boot_surface.is_none() { crate::println!("dcp: iBoot framebuffer not found in the display DART"); }
     text.push_str(&format!("apple-dcp-boot-surface {}\n", boot_surface.unwrap_or(0)));
     text.push_str(&registers);
+}
+
+const ANS_GRANTS: usize = 4;
+
+/// The internal SSD's ANS2 controller: its coprocessor with mailbox, SART and NVMe registers, and trusted physical DMA.
+/// ANS2 has no DART: the NVMMU takes physical addresses from the driver's TCBs, so the driver is trusted with DMA.
+/// Interrupts are not granted; the driver polls.
+fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let Some(node) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-nvme-ans2"))
+        && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
+    let phandle = |name: &str| node.property(name).and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32));
+    let first = |n: &fdt::node::FdtNode<'_, '_>| n.reg().and_then(|mut r| r.next()).map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64));
+    let mut registers = node.reg().expect("ANS registers");
+    let nvme = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS NVMe registers");
+    let asc = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS coprocessor registers");
+    let (Some(mailbox), Some(sart)) = (phandle("mboxes").as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
+    // The mailbox follows the coprocessor's CPU registers in one window, as on every M1-M3 ANS2.
+    assert!(mailbox.0 > asc.0 && mailbox.0 - asc.0 <= 0x10000, "ANS mailbox outside the coprocessor window");
+    let coprocessor = (asc.0, mailbox.0 + mailbox.1 - asc.0);
+    for (name, (base, size)) in [("coprocessor", coprocessor), ("nvme", nvme), ("sart", sart)] {
+        assert!(base % 4096 == 0 && size % 4096 == 0 && size > 0 && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-ans-{name}\napple-ans-{name}-base {base}\napple-ans-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    }
+    text.push_str(&format!("@resource/apple-ans-dma\napple-ans-mailbox-offset {}\n", mailbox.0 - asc.0));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
+    WIDE_DMA.store(true, Ordering::Release);
+    COHERENT_DMA.store(true, Ordering::Release);
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.

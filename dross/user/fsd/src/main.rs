@@ -691,11 +691,12 @@ impl Background {
             }
         }
     }
-    fn close(mut self) {
+    fn close(mut self) -> i64 {
         // Only at exit: a thread still allocating keeps using this.
         core::mem::forget(self.allocating.take());
-        let _ = unsafe { lwext4::oscar_close(self.snapshot.fd) };
+        let result = check(unsafe { lwext4::oscar_close(self.snapshot.fd) }).err().unwrap_or(0);
         let _ = sys::close(self.ch);
+        result
     }
 }
 fn snapshot(p: &CString) -> Result<(Vec<u8>, Handle), i64> {
@@ -1386,12 +1387,13 @@ fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>,
     }
     Ok((out, None))
 }
-fn close_client(client: Client, mapped: &mut [Mapped]) {
+fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
     if let Some(m) = client.mapped.and_then(|inode| mapped.iter_mut().find(|m| m.inode == inode)) {
         m.holders -= 1;
     }
-    let _ = unsafe { lwext4::oscar_close(client.fd) };
+    let result = check(unsafe { lwext4::oscar_close(client.fd) }).err().unwrap_or(0);
     let _ = sys::close(client.ch);
+    result
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
@@ -1446,6 +1448,14 @@ fn main(boot: Handle) -> i32 {
             println!("filesystem UUID mismatch");
             return 1;
         }
+    }
+    // What a refused mount needs to be explained: needs_recovery is incompat bit 2; a valid, unmounted state is 1.
+    let mut superblock = [0u8; 1024];
+    if disk.start.checked_add(1024).is_some_and(|at| disk.read_disk(at, &mut superblock).is_ok()) {
+        let word = |at: usize| u32::from_le_bytes(superblock[at..at + 4].try_into().unwrap());
+        println!("ext4: state {:#x} errors {:#x} incompat {:#x} ro_compat {:#x} compat {:#x} last_orphan {} mounts {}",
+            u16::from_le_bytes([superblock[58], superblock[59]]), u16::from_le_bytes([superblock[60], superblock[61]]),
+            word(96), word(100), word(92), word(232), u16::from_le_bytes([superblock[52], superblock[53]]));
     }
     let block_size = disk.block_size;
     let blocks = disk.len / block_size as u64;
@@ -1872,28 +1882,37 @@ fn main(boot: Handle) -> i32 {
             }
         }
     }
+    let mut drain_error = 0;
     // Syncs still held finish before their channels close.
     if !parked.is_empty() {
-        let status = check(unsafe { lwext4::oscar_sync() }).err().unwrap_or(0);
+        let status = sync_all(&mut mapped).err().unwrap_or(0);
+        drain_error = status;
         for p in parked {
             p.answer(status);
         }
     }
     for client in clients {
-        close_client(client, &mut mapped);
+        let error = close_client(client, &mut mapped);
+        if drain_error == 0 { drain_error = error; }
     }
     if let Some(native) = native {
-        native.close(&mut mapped);
+        let error = native.close(&mut mapped);
+        if drain_error == 0 { drain_error = error; }
     }
     for m in mapped {
-        let _ = m.release();
+        let error = m.release();
+        if drain_error == 0 { drain_error = error; }
     }
     for b in background {
-        b.close();
+        let error = b.close();
+        if drain_error == 0 { drain_error = error; }
     }
-    let result = if readonly { 0 } else { unsafe { lwext4::oscar_unmount() } };
+    // Attempt the real checkpoint/unmount even after an earlier drain failure,
+    // but never acknowledge that failure as a clean shutdown.
+    let unmounted = if readonly { 0 } else { check(unsafe { lwext4::oscar_unmount() }).err().unwrap_or(0) };
+    let result = if drain_error != 0 { drain_error } else { unmounted };
     if let (true, Some(service)) = (unmounting, service) {
-        let _ = sys::channel_write(service, &(-(result as i64)).to_le_bytes(), &[]);
+        let _ = sys::channel_write(service, &result.to_le_bytes(), &[]);
     }
-    0
+    i32::from(result != 0)
 }

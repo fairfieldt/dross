@@ -47,6 +47,10 @@ fn root_client<T>(
     }
     f(root.as_mut().unwrap())
 }
+/// A fresh client of the delegated directory, with the same root and write ceiling.
+pub fn connection(deadline: Deadline) -> Result<fs::Directory, FileError> {
+    root_client(|root| root.open_directory("", true, deadline))
+}
 fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result<T, i32> {
     root_client(f).map_err(error)
 }

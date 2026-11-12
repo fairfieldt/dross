@@ -513,7 +513,9 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
-            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some())
+            // The browser renders through a gpu grant, or on the CPU where that is configured.
+            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
+                && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| {
                 e.command != "quake-wgpu"
                     || b.value("gpu-hardware") == Some("1")
@@ -704,14 +706,48 @@ impl Desktop<'_> {
         started
     }
 
+    /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
+    /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let Some(broker) = self.services.as_mut() else { return Ok(None) };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let profile = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                for directory in [".apps", ".apps/oscar-browser-window"] {
+                    match root.create_directory(directory, until) {
+                        Ok(()) | Err(FileError::Exists) => {}
+                        Err(error) => return Err(format!("{directory}: {error:?}")),
+                    }
+                }
+                root.open_directory_endpoint(".apps/oscar-browser-window", true, until)
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match profile {
+            Ok(profile) => {
+                println!("launcher: browser profile granted");
+                Ok(Some(profile))
+            }
+            Err(error) => {
+                println!("launcher: browser profile: {error}");
+                Ok(None)
+            }
+        }
+    }
+
     fn start_browser(&mut self) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
         };
+        // An explicit start page; the browser parses it again and refuses what it can't load.
+        let url = b.value("browser-url");
+        if url.is_some_and(|url| fixture || !browser_url(url)) {
+            return Err(Error::InvalidArgs);
+        }
+        // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        // Explicit CPU fixtures are useful tests, never an automatic fallback.
-        if software && !fixture { return Err(Error::InvalidArgs); }
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
         let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
         let mut owners: Vec<OwnedHandle> = Vec::new();
@@ -770,6 +806,32 @@ impl Desktop<'_> {
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
+        if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
+        // Each start gets a fresh connect-only factory from the broker. Without one the browser
+        // still runs local pages, so a missing network is reported, not fatal.
+        if let Some(broker) = self.services.as_mut() {
+            match broker.connect(NETWORK.1, NETWORK.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(10))) {
+                Ok(connection) => {
+                    println!("launcher: browser network connected");
+                    boot = boot.handle("network-tcp", connection.endpoint.as_handle().as_raw());
+                    owners.push(connection.endpoint);
+                }
+                Err(error) => println!("launcher: browser network: {error:?}"),
+            }
+        }
+        // Its profile: a directory of its own within the user's files, never the files themselves.
+        // Without a files service (no disk) it keeps its data in memory.
+        if let Some(profile) = self.browser_profile()? {
+            boot = boot.handle("files", profile.as_handle().as_raw());
+            owners.push(profile);
+        }
+        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
+            let (_, resolver) = self.grants.remove(at);
+            println!("launcher: browser resolver granted");
+            boot = boot.handle("resolver", resolver);
+            owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
         let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
@@ -1014,6 +1076,14 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     .collect();
     environment.push(String::from("DROSS_BOOTSTRAP=1"));
     environment
+}
+
+/// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
+fn browser_url(url: &str) -> bool {
+    url.len() <= 2048
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() > url.find("//").unwrap() + 2
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 dross_rt::main!(main);

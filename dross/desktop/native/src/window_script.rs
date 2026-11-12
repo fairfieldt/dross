@@ -20,6 +20,10 @@ pub struct Proof {
     pub resize_acknowledgements: u64,
     floor: u64,
     pub title: String,
+    /// The fixture page's title, or an external page's.
+    pub expected: String,
+    /// Only load the page, then close: for pages without the fixture's controls.
+    pub load_only: bool,
     pub close_requested: bool,
     pub close_sent: bool,
     pub closed: bool,
@@ -27,7 +31,7 @@ pub struct Proof {
 impl Proof {
     pub fn new() -> Self { Self { phase:Phase::Initial,window:None,requested:false,
         size:(800,600),configure:None,pending:None,serial:1,acknowledgements:0,
-        resize_acknowledgements:0,floor:0,title:String::new(),close_requested:false,
+        resize_acknowledgements:0,floor:0,title:String::new(),expected:String::from("Local page"),load_only:false,close_requested:false,
         close_sent:false,closed:false } }
     pub fn client(&mut self,p:&Packet,handles:usize)->Result<()> {
         if handles!=0 {return Err("fixture client transferred unexpected authority");}
@@ -93,7 +97,7 @@ impl Proof {
     pub fn ready(&self)->bool {
         if self.pending.is_some() || self.acknowledgements<=self.floor {return false;}
         match self.phase {
-            Phase::Initial=>self.title=="Local page",
+            Phase::Initial=>self.title==self.expected,
             Phase::Key=>self.title=="Text: a",
             Phase::Click=>self.title=="Applied",
             Phase::Resize=>self.title=="Resized" && self.resize_acknowledgements>0 && self.size==(600,500),
@@ -103,13 +107,15 @@ impl Proof {
     pub fn advance(&mut self)->Result<()> {
         if !self.ready() {return Err("missing DOM title/completed frame");}
         self.floor=self.acknowledgements;
-        self.phase=match self.phase {Phase::Initial=>Phase::Key,Phase::Key=>Phase::Click,
+        self.phase=match self.phase {Phase::Initial if self.load_only=>Phase::Close,Phase::Initial=>Phase::Key,Phase::Key=>Phase::Click,
             Phase::Click=>Phase::Resize,Phase::Resize=>Phase::Close,_=>return Err("phase")};
         Ok(())
     }
+    /// The window's current width.
+    pub fn width(&self)->u32 {self.size.0}
     pub fn finish(&mut self,browser_closed:bool)->Result<()> {
         if self.phase!=Phase::Close || !self.close_requested || !self.close_sent ||
-            !self.closed || !browser_closed || self.pending.is_some() || self.resize_acknowledgements==0 {
+            !self.closed || !browser_closed || self.pending.is_some() || (self.resize_acknowledgements==0 && !self.load_only) {
             return Err("incomplete native window retirement");
         }
         self.phase=Phase::Done;Ok(())
@@ -163,6 +169,17 @@ mod tests {
         s.server(&p(6,Message::FrameDone),0).unwrap();assert!(s.ready());s.advance().unwrap();assert!(s.finish(true).is_err());
         s.server(&p(0,Message::CloseRequested),0).unwrap();s.client(&p(6,Message::Close),0).unwrap();
         s.server(&p(6,Message::Closed),0).unwrap();assert!(s.finish(false).is_err());s.finish(true).unwrap();
+    }
+    #[test]fn expected_title_selects_the_page(){
+        let mut s=opened();s.expected="HTTP page".into();frame(&mut s,2,"Local page");assert!(!s.ready());
+        frame(&mut s,3,"HTTP page");assert!(s.ready());s.advance().unwrap();assert_eq!(s.phase,Phase::Key);
+    }
+    #[test]fn load_only_closes_after_the_page_without_resize(){
+        let mut s=opened();s.expected="Example Domain".into();s.load_only=true;frame(&mut s,2,"Example Domain");
+        s.advance().unwrap();assert_eq!(s.phase,Phase::Close);
+        s.server(&p(2,Message::CloseRequested),0).unwrap();s.client(&p(2,Message::Close),0).unwrap();
+        s.server(&p(2,Message::Closed),0).unwrap();s.finish(true).unwrap();
+        let mut full=opened();frame(&mut full,2,"Local page");full.advance().unwrap();assert_eq!(full.phase,Phase::Key);
     }
     #[test]fn authority_and_wrong_window_cannot_be_relayed(){let mut s=opened();assert!(s.client(&p(2,Message::SetTitle("x".into())),1).is_err());assert!(s.server(&Packet::new(0,9,Message::FrameDone),0).is_err());assert!(s.client(&p(1,Message::Close),0).is_err());}
     #[test]fn physical_bounds_stride_offset_and_all_current_formats(){

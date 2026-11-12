@@ -17,6 +17,13 @@ static CONSOLE: AtomicU32 = AtomicU32::new(0);
 pub fn has_files() -> bool {
     files::available()
 }
+/// Open a fresh client to the filesystem authority explicitly delegated to this
+/// process. The service preserves the original directory and write ceiling.
+pub fn files(
+    deadline: dross_rt::deadline::Deadline,
+) -> Result<dross_rt::protocol::filesystem::Directory, dross_rt::protocol::filesystem::FileError> {
+    files::connection(deadline)
+}
 pub fn has_wall_clock() -> bool {
     BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire) != 0
 }
