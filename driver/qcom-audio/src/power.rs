@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed ADSP proxy/PAS bandwidth plan. No mailbox, RSC, registers or lease.
 //!
-//! Stock ADSP CX proxy level385 is an ARC voltage level, not millivolts. R11
-//! subsys-pil-tz.c selects CryptoCore0->EBI for PAS. The actual stock FDT and
+//! Stock ADSP CX proxy385 is a regulator consumer level. The matched R11 ARC
+//! regulator adds consumer offset1 to raw firmware levels:385 maps raw384.
+//! See CX-REGULATOR.json and its compiled original mapping/selector oracle.
+//! R11 subsys-pil-tz.c selects CryptoCore0->EBI for PAS. The stock FDT and
 //! Linux SDM845 graph agree on these six BCMs; see primary
 //! results/oneplus-6/port-20261111/audio/adsp-pas-bandwidth-stock-1.json
 //! and adsp-pas-bandwidth-source-1.json there. Encoded maxima retain unknown
@@ -13,7 +15,10 @@ use qcom_platform::{
     ledger::{BcmEncoding, Ledger},
     rpmh::Command,
 };
-pub const CX_PROXY_LEVEL: u16 = 385;
+pub const CX_PROXY_CONSUMER_LEVEL: u16 = 385;
+// Exact qcom,rpmh-arc-regulator consumer encoding, not a clamp to firmware max.
+const ARC_CONSUMER_OFFSET: u16 = 1;
+pub const CX_PROXY_RAW_ARC_LEVEL: u16 = CX_PROXY_CONSUMER_LEVEL - ARC_CONSUMER_OFFSET;
 const BCM_NAMES: [&str; 6] = ["CE0", "SN11", "SN0", "SH0", "MC0", "ACV"];
 pub struct Plan {
     rails: [Command; 2],
@@ -30,9 +35,10 @@ impl Plan {
     fn resources(cx: Resource<'_>, xo: Resource<'_>, buses: [Resource<'_>; 6]) -> Result<Self> {
         let cx = cx.require(ARC)?;
         let xo = xo.require(ARC)?;
-        // Refuse a firmware map unable to satisfy the actual board's proxy
-        // level even though a lower corner would still be a valid ARC index.
-        let _required = cx.arc_corner(CX_PROXY_LEVEL)?;
+        // The driver lists each raw CMDDB level plus1 as its consumer value.
+        // Validate the exact board requirement in raw units; retain the maximum
+        // corner below so an unknown inherited floor is never lowered.
+        let _required = cx.arc_corner(CX_PROXY_RAW_ARC_LEVEL)?;
         let rails =
             [Command { address: cx.address, data: cx.arc_max_corner()? }, Command { address: xo.address, data: 3 }];
         if rails[0].address == rails[1].address {
@@ -190,11 +196,27 @@ mod tests {
     #[test]
     fn unsupported_cx_proxy_or_scalar_zero_width_is_not_a_plan() {
         let (mut cx, xo, mut b) = resources();
-        cx.auxiliary = &[0, 0, 128, 0, 0, 1, 128, 1];
+        cx.auxiliary = &[0, 0, 128, 0, 0, 1];
         assert!(matches!(Plan::resources(cx, xo, b), Err(Error::Unsupported)));
         let (cx, _, _) = resources();
         b[0].auxiliary = AUX[5];
         assert!(matches!(Plan::resources(cx, xo, b), Err(Error::MalformedDb)));
+    }
+    #[test]
+    fn captured_cx_consumer385_maps_raw384_without_clamping() {
+        // Actual inventory2 words00100000,00400030,00c00080,01800100,
+        // followed by four zero words. Original R11 compiled oracle selects7.
+        const CAPTURED: &[u8] = &[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let (mut cx, xo, buses) = resources(); cx.auxiliary = CAPTURED;
+        assert_eq!((CX_PROXY_CONSUMER_LEVEL, CX_PROXY_RAW_ARC_LEVEL), (385,384));
+        assert_eq!(cx.arc_corner(CX_PROXY_RAW_ARC_LEVEL).unwrap(), 7);
+        assert!(matches!(cx.arc_corner(386 - ARC_CONSUMER_OFFSET), Err(Error::Unsupported)));
+        let plan = Plan::resources(cx, xo, buses).unwrap();
+        assert_eq!(plan.rails[0], Command { address: cx.address, data: 7 });
+        // A map whose maximum raw level is256 cannot satisfy consumer385.
+        cx.auxiliary = &[0,0,16,0,48,0,64,0,128,0,192,0,0,1,0,0];
+        assert!(matches!(Plan::resources(cx, xo, buses), Err(Error::Unsupported)));
     }
     #[test]
     fn aliased_addresses_and_wrong_types_are_refused() {
