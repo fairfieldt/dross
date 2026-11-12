@@ -27,6 +27,12 @@ home; a bare archive cache is insufficient without its Cargo registry index.
 `test-vm.py --help` lists the primitive executables and paths needed for a
 four-CPU AArch64 guest. Add `--servo SERVO_ELF --supervisor SUPERVISOR_ELF` to
 run the real page as a supervised child with the explicit `--software` argument.
+Also pass `--tls-roots OWN_PUBLIC_CA_PEM` to delegate a bounded, hashed readonly
+Memory asset before Servo resource workers start. This startup gate does not
+qualify TLS/network behavior. The recorded CPU fixture copies the root-owned
+system public CA bundle into its own cache with source/destination hashes.
+`--servo-profile-denied` checks that an explicit inaccessible profile stops
+startup with supervised exit 101 and cannot reach paint success.
 No files, network or GPU capabilities are delegated in that mode. The real
 SQLite VFS first rejects unconfigured initialization, then the fixture explicitly
 enables memory-only SQL and verifies that file-backed opens still fail. Native

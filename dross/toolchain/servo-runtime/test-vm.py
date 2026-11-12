@@ -66,18 +66,23 @@ def main():
         inputs[str(roots)] = sha(roots)
         asset_options = (' @module/tls-roots=asset/tls-roots'
                          f' %asset-bytes/tls-roots={len(data)} %asset-sha256/tls-roots={sha(roots)}')
+    supervised = ''
+    if application:
+        child = 'dross-mozjs-probe'
+        if args.servo:
+            mode = '--profile-denied' if args.servo_profile_denied else '--software'
+            child = f'oscar-browser-native %arg={mode}'
+        supervised = ('channel engine-owner\n'
+                      f'native-check oscar-native-supervisor {1 if args.servo_profile_denied else 0}'
+                      ' @module/engine=child @engine-owner=session-control'
+                      f' %child-name={child}{asset_options} %run-ms=45000\n')
     configuration = root/'init.conf'
     configuration.write_text('check-timeout 60000\n'
         'native-check dross-c-native-vm 0\n'
         'native-check native-spawn-probe 0\n'
         'native-check dross-c-numbers 0\n'
         'native-check dross-c-fault-lifecycle 0\n'
-        'native-check dross-c-network-authority 0\n' +
-        ('channel engine-owner\n'
-         f'native-check oscar-native-supervisor {1 if args.servo_profile_denied else 0} @module/engine=child '
-         '@engine-owner=session-control %child-name=' + ('oscar-browser-native %arg=' + ('--profile-denied' if args.servo_profile_denied else '--software') if args.servo else 'dross-mozjs-probe') +
-         + asset_options + ' %run-ms=45000\n' if application else '') +
-        'reboot\n')
+        'native-check dross-c-network-authority 0\n' + supervised + 'reboot\n')
     modules.append(('init.conf', configuration))
     bundle = root/'modules.bundle'
     pack(bundle, modules)
