@@ -1765,17 +1765,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         },
         sys::ADSP_PREPARE=>{
             #[cfg(target_arch="aarch64")]{
-                let (authority_handle,power_handle)=crate::board::qcom_adsp_stop::input_handles(a)?;
-                let (authority,power)={
+                let (authority_handle,power_handle,metadata_handle)=crate::board::qcom_adsp_prepare::input_handles(a)?;
+                let (authority,power,metadata)={
                     let table=p.handles.lock();
                     let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
                     if authority.kind!=Kind::AdspPrepare{return Err(Error::WrongType);}
                     if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
                     let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?;
-                    (authority,power)
+                    let metadata=get_obj!(table,metadata_handle,Memory,rights::READ)?;
+                    (authority,power,metadata)
                 };
-                let mut pending=crate::board::qcom_adsp_stop::prepare(&p,&authority,power)?;
-                incoming.one_guarded(Entry::new(Object::AdspStopped(pending.session())),||pending.complete_after_install())
+                let mut pending=crate::board::qcom_adsp_prepare::prepare(&p,&authority,power,metadata)?;
+                incoming.one_guarded(Entry::new(Object::AdspInitialized(pending.session())),||pending.complete_after_install())
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

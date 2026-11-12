@@ -219,7 +219,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             match super::qcom_power::register_optional_adsp(fdt) {
                 Ok(())=>{
                     power_authority(&mut description,&mut grants,"qcom-adsp-power",super::qcom_power::ADSP);
-                    match super::qcom_adsp_stop::register(fdt){
+                    match super::qcom_adsp_prepare::register(fdt){
                         Ok(())=>{
                             description.push_str("@resource/qcom-adsp-prepare\n");
                             grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::AdspPrepare,base:1,size:1}))));

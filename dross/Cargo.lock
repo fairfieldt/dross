@@ -599,6 +599,7 @@ dependencies = [
  "qcom-geni",
  "qcom-mdt",
  "qcom-platform",
+ "sha2",
 ]
 
 [[package]]

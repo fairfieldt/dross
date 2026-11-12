@@ -8,3 +8,4 @@ license = "GPL-2.0-only"
 qcom-geni = { path = "../qcom-geni" }
 qcom-mdt = { path = "../qcom-mdt" }
 qcom-platform = { path = "../../dross/user/qcom-platform", default-features = false }
+sha2 = { version = "0.10", default-features = false }

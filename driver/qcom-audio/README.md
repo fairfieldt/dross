@@ -1,15 +1,16 @@
 # OnePlus6 audio foundations
 
-`qcom-audio` is a `no_std` library for the observed A6003/enchilada SDM845 board. It implements real GENI/MAX98927 register transactions, APR framing and bounded AFE configuration/ACK tracking. It has no native platform authority yet and does not boot ADSP or play audio.
+`qcom-audio` is a `no_std` library for the observed A6003/enchilada SDM845 board. It implements real GENI/MAX98927 register transactions, APR framing and bounded AFE configuration/ACK tracking. The fixed native owner remains kernel-private. This library does not boot ADSP or play audio.
 
 - `apr`: exact 20-byte APR v0 header; complete-packet AFE channel; one in-flight request; monotonic 100 ms command deadline plus independent poll bound; token/opcode/domain/length matching. ACCEPTED/events cannot complete a command. Partial sends, timeout, reset or malformed replies permanently poison the endpoint.
 - `afe`: in-band SET_PARAM_V2 I2S payload and acknowledged configuration/stop states. The speaker constructor selects 48 kHz, 16-bit stereo slots, SD1 and internal word-select. `Configured` means the AFE command ACKed, not that clocks, route or speaker playback work. Start returns Unsupported.
 - `max98927`: fixed address 0x3a, BE16 register index/8-bit data; readonly revision and inherited enable state. Serial-format setup requires both global and amp enables already zero, preserves unrelated bits and verifies every write. No reset, power-stage enable, gain, boost, DSM or calibration writes.
 - `native`: actual adapter into the tested `qcom-geni` FIFO controller. It retains register, clock/pin/supply owners before the first GENI write, including admission failures. Unsafe construction requires a real admitted platform owner; flags and raw addresses do not qualify.
 - `adsp`: exact OEM Hexagon image geometry, using the common `qcom-mdt` parser. The non-LOAD hash stays private metadata; only the thirteen PT_LOAD ranges enter the plan, including zero-file BSS. The fixed 96-byte ADSP AOP packet is data for the sole shared mailbox owner, not another mailbox implementation.
+- `pas_prepare`: fixed cold Probe64→InitImage→MemSetup sequencing with original absolute lifecycle and strict raw transport/result checks. This pure state is not an initialized capability; the native kernel retains actual process/power/private NC ownership. Initial shutdown is absent from the matching R11 cold loader.
 - `q6core`: one read-only GET_STATE packet and a bounded response reducer. It preserves the raw AVCS value; an ACK, ACCEPTED, event or unsupported query never substitutes for a state response. It opens no transport and grants no ADSP lifecycle authority.
 
-Owners are retained until reset. There is no automatic retry, release/off sequence, new RSC writer, QMP link or SMEM backend. ADSP will share the kernel AOP/QMP broker being built for MSS.
+Owners are retained until reset. There is no automatic retry, release/off sequence, new RSC writer, QMP link or SMEM backend. The physically qualified profile6 ADSP power owner shares the sole kernel AOP/QMP broker with MSS. Cold PAS1 initialization is under qualification; it grants no DSP/SMEM write or audio readiness.
 
 ## Board evidence and dependencies
 

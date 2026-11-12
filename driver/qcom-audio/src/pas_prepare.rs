@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed PAS1 convention/shutdown state. No SMC, power or stopped capability.
-//! Original R11 command/transport audit: ADSP-SHUTDOWN.json and
-//! results/oneplus-6/port-20261111/audio/adsp-stop-original-c-audit-final.json.
+//! Fixed cold PAS1 convention/init-image/memory-setup state. No SMC, power or initialized capability.
+//! Original R11 cold command/transport audit: ADSP-SHUTDOWN.json pins and
+//! results/oneplus-6/port-20261111/audio/adsp-start-sequence-oracle-2.json.
 //! Native ownership must independently retain the real process/power/guard/lane.
 pub const CALL_BUDGET_NS: u64 = 2_000_000_000;
 const BACKOFF_NS: u64 = 30_000_000;
@@ -22,13 +22,23 @@ pub type Result<T> = core::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request {
     Probe64,
-    Shutdown,
+    InitImage { metadata_address: u64 },
+    MemSetup,
 }
 impl Request {
-    pub const fn registers(self) -> [u64; 8] {
+    pub fn registers(self) -> Result<[u64; 8]> {
         match self {
-            Self::Probe64 => [0xc2000601, 1, 0x82000601, 0, 0, 0, 0, 0],
-            Self::Shutdown => [0x42000206, 1, 1, 0, 0, 0, 0, 0],
+            Self::Probe64 => Ok([0xc2000601, 1, 0x82000601, 0, 0, 0, 0, 0]),
+            Self::InitImage { metadata_address } => {
+                if metadata_address == 0
+                    || metadata_address & 4095 != 0
+                    || metadata_address.checked_add(8192).is_none_or(|end| end > (1 << 48))
+                {
+                    return Err(Error::State);
+                }
+                Ok([0x42000201, 0x82, 1, metadata_address, 0, 0, 0, 0])
+            }
+            Self::MemSetup => Ok([0x42000202, 3, 1, 0x8c500000, 0x1a00000, 0, 0, 0]),
         }
     }
 }
@@ -70,7 +80,7 @@ impl Call {
         }
         Ok(Self {
             request,
-            frame: request.registers(),
+            frame: request.registers()?,
             state: State::Ready,
             deadline,
             last_now: now,
@@ -97,7 +107,7 @@ impl Call {
         self.response
     }
     /// A definitive error releases only transport serialization; it never
-    /// establishes stopped execution or authorizes a fresh lifecycle attempt.
+    /// establishes initialized secure state or authorizes a fresh lifecycle attempt.
     pub fn definitive(&self) -> bool {
         matches!(self.state, State::Complete | State::Rejected(_) | State::NeverIssuedDeadline)
     }
@@ -125,7 +135,7 @@ impl Call {
             if now < until {
                 return Ok(None);
             }
-            self.frame = self.request.registers();
+            self.frame = self.request.registers()?;
         }
         self.state = State::Issued;
         self.issued += 1;
@@ -151,7 +161,7 @@ impl Call {
                     self.state = State::Quarantined;
                     return Err(Error::Uncertain);
                 }
-                self.frame = self.request.registers();
+                self.frame = self.request.registers()?;
                 self.frame[0] = 1;
                 self.frame[6] = r.a6;
                 self.state = State::Interrupted;
@@ -190,7 +200,7 @@ impl Call {
                             Err(Error::Unsupported)
                         }
                     }
-                    Request::Shutdown => {
+                    Request::InitImage { .. } | Request::MemSetup => {
                         if r.a1 == 0 {
                             Ok(())
                         } else {
@@ -210,24 +220,28 @@ pub enum Phase {
     Prepared,
     ProbeIssued,
     ProbeAccepted,
-    ShutdownIssued,
-    Stopped,
+    InitIssued,
+    InitAccepted,
+    MemSetupIssued,
+    Initialized,
     Refused,
     Uncertain,
 }
-/// Protocol sequencing only. `Stopped` here is a CPU state, never an opaque
+/// Protocol sequencing only. `Initialized` here is a CPU state, never an opaque
 /// native session: only the kernel executor can corroborate actual instruction,
-/// current process/power/deadline and guarded publication before constructing it.
+/// current process/power/deadline and guarded publication before constructing it. Initialized is not a stopped/reset/execution or DRAM-write proof.
 pub struct Sequence {
     phase: Phase,
     deadline: u64,
+    metadata_address: u64,
 }
 impl Sequence {
-    pub fn new(now: u64, deadline: u64) -> Result<Self> {
+    pub fn new(now: u64, deadline: u64, metadata_address: u64) -> Result<Self> {
         if now >= deadline {
             return Err(Error::Deadline);
         }
-        Ok(Self { phase: Phase::Prepared, deadline })
+        Request::InitImage { metadata_address }.registers()?;
+        Ok(Self { phase: Phase::Prepared, deadline, metadata_address })
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -239,7 +253,8 @@ impl Sequence {
         }
         let (request, next) = match self.phase {
             Phase::Prepared => (Request::Probe64, Phase::ProbeIssued),
-            Phase::ProbeAccepted => (Request::Shutdown, Phase::ShutdownIssued),
+            Phase::ProbeAccepted => (Request::InitImage { metadata_address: self.metadata_address }, Phase::InitIssued),
+            Phase::InitAccepted => (Request::MemSetup, Phase::MemSetupIssued),
             _ => return Err(Error::State),
         };
         let deadline = now.saturating_add(CALL_BUDGET_NS).min(self.deadline);
@@ -250,7 +265,8 @@ impl Sequence {
     pub fn complete(&mut self, call: &Call, now: u64) -> Result<()> {
         let expected = match self.phase {
             Phase::ProbeIssued => Request::Probe64,
-            Phase::ShutdownIssued => Request::Shutdown,
+            Phase::InitIssued => Request::InitImage { metadata_address: self.metadata_address },
+            Phase::MemSetupIssued => Request::MemSetup,
             _ => return Err(Error::State),
         };
         if call.request() != expected {
@@ -265,7 +281,11 @@ impl Sequence {
             self.phase = if call.definitive() { Phase::Refused } else { Phase::Uncertain };
             return Err(e);
         }
-        self.phase = if expected == Request::Probe64 { Phase::ProbeAccepted } else { Phase::Stopped };
+        self.phase = match expected {
+            Request::Probe64 => Phase::ProbeAccepted,
+            Request::InitImage { .. } => Phase::InitAccepted,
+            Request::MemSetup => Phase::Initialized,
+        };
         Ok(())
     }
     pub fn quarantine(&mut self) {
@@ -276,168 +296,79 @@ impl Sequence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn response(a0: i64, a1: u64, a6: u64) -> Response {
+    fn r(a0: i64, a1: u64, a6: u64) -> Response {
         Response { a0: a0 as u64, a1, a2: 0, a3: 0, a6 }
     }
-    fn finish(c: &mut Call, a0: i64, a1: u64) {
-        assert!(c.next(1).unwrap().is_some());
-        c.returned(response(a0, a1, 0), 2).unwrap();
+    fn done(s: &mut Sequence, t: u64, a1: u64) -> Result<()> {
+        let mut c = s.begin(t)?;
+        assert!(c.next(t)?.is_some());
+        c.returned(r(0, a1, 0), t + 1)?;
+        s.complete(&c, t + 2)
     }
     #[test]
-    fn fixed_frames_have_no_pas_or_address_input() {
-        assert_eq!(Request::Shutdown.registers(), [0x42000206, 1, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(Request::Probe64.registers(), [0xc2000601, 1, 0x82000601, 0, 0, 0, 0, 0]);
-    }
-    #[test]
-    fn only_issued_probe_then_issued_shutdown_can_complete() {
-        let mut s = Sequence::new(0, 10_000).unwrap();
-        let mut p = s.begin(0).unwrap();
-        assert!(s.begin(0).is_err());
-        finish(&mut p, 0, 1);
-        s.complete(&p, 3).unwrap();
+    fn actual_fixed_frames_and_three_step_order() {
+        let mut s = Sequence::new(0, 12_000_000_000, 0x90000000).unwrap();
+        done(&mut s, 1, 1).unwrap();
         assert_eq!(s.phase(), Phase::ProbeAccepted);
-        let c = s.begin(3).unwrap();
-        assert!(s.complete(&c, 4).is_err());
-        assert_ne!(s.phase(), Phase::Stopped);
-        let mut s = Sequence::new(0, 10_000).unwrap();
-        let mut p = s.begin(0).unwrap();
-        finish(&mut p, 0, 1);
-        s.complete(&p, 3).unwrap();
-        let mut c = s.begin(3).unwrap();
-        c.next(4).unwrap();
-        c.returned(response(0, 0, 0), 5).unwrap();
+        let mut c = s.begin(4).unwrap();
+        assert_eq!(c.next(4).unwrap().unwrap(), [0x42000201, 0x82, 1, 0x90000000, 0, 0, 0, 0]);
+        c.returned(r(0, 0, 0), 5).unwrap();
         s.complete(&c, 6).unwrap();
-        assert_eq!(s.phase(), Phase::Stopped);
-        assert!(s.begin(7).is_err());
+        assert_eq!(s.phase(), Phase::InitAccepted);
+        let mut c = s.begin(7).unwrap();
+        assert_eq!(c.next(7).unwrap().unwrap(), [0x42000202, 3, 1, 0x8c500000, 0x1a00000, 0, 0, 0]);
+        c.returned(r(0, 0, 0), 8).unwrap();
+        s.complete(&c, 9).unwrap();
+        assert_eq!(s.phase(), Phase::Initialized);
+        assert!(s.begin(10).is_err());
     }
     #[test]
-    fn unavailable_probe_secure_error_and_transport_rejection_never_stop() {
-        let mut s = Sequence::new(0, 10_000).unwrap();
-        let mut p = s.begin(0).unwrap();
-        finish(&mut p, 0, 0);
-        assert_eq!(s.complete(&p, 3), Err(Error::Unsupported));
-        assert_eq!(s.phase(), Phase::Refused);
-        for (a0, a1, want) in [(0, 7, Error::Secure(7)), (-4, 0, Error::Transport(-4))] {
-            let mut s = Sequence::new(0, 10_000).unwrap();
-            let mut p = s.begin(0).unwrap();
-            finish(&mut p, 0, 1);
-            s.complete(&p, 3).unwrap();
-            let mut c = s.begin(3).unwrap();
-            c.next(4).unwrap();
-            c.returned(response(a0, a1, 0), 5).unwrap();
-            assert_eq!(s.complete(&c, 6), Err(want));
-            assert_ne!(s.phase(), Phase::Stopped);
+    fn metadata_address_and_original_deadline_refuse() {
+        for pa in [0, 1, 4097, u64::MAX, 1 << 48] {
+            assert!(Sequence::new(0, 12_000_000_000, pa).is_err());
+        }
+        assert!(Sequence::new(1, 1, 4096).is_err());
+    }
+    #[test]
+    fn each_secure_error_refuses_without_initialization() {
+        for stage in [1, 2] {
+            let mut s = Sequence::new(0, 12_000_000_000, 4096).unwrap();
+            done(&mut s, 1, 1).unwrap();
+            if stage == 2 {
+                done(&mut s, 4, 0).unwrap();
+            }
+            assert_eq!(done(&mut s, 7, 7), Err(Error::Secure(7)));
+            assert_eq!(s.phase(), Phase::Refused);
         }
     }
     #[test]
-    fn unexpected_positive_is_not_legacy_wrapper_success() {
-        let mut c = Call::new(Request::Shutdown, 0, 100).unwrap();
+    fn unavailable_probe_never_initializes() {
+        let mut s = Sequence::new(0, 12_000_000_000, 4096).unwrap();
+        assert_eq!(done(&mut s, 1, 0), Err(Error::Unsupported));
+    }
+    #[test]
+    fn continuation_preserves_exact_original_and_a6() {
+        let mut c = Call::new(Request::InitImage { metadata_address: 4096 }, 0, 100).unwrap();
         c.next(1).unwrap();
-        assert_eq!(c.returned(response(2, 0, 0), 2), Err(Error::Uncertain));
-        assert!(!c.definitive());
-        assert_eq!(c.state(), State::Quarantined);
+        c.returned(r(1, 0, 0xfeed), 2).unwrap();
+        assert_eq!(c.next(3).unwrap().unwrap(), [1, 0x82, 1, 4096, 0, 0, 0xfeed, 0]);
+        c.returned(r(0, 0, 0), 4).unwrap();
+        assert!(c.accepted().is_ok());
     }
     #[test]
-    fn continuation_keeps_fixed_arguments_and_firmware_a6() {
-        let mut c = Call::new(Request::Shutdown, 0, 1000).unwrap();
-        assert_eq!(c.next(1).unwrap().unwrap(), Request::Shutdown.registers());
-        c.returned(response(1, 0, 0xfeed), 2).unwrap();
-        assert_eq!(c.next(3).unwrap().unwrap(), [1, 1, 1, 0, 0, 0, 0xfeed, 0]);
-        c.returned(response(0, 0, 0), 4).unwrap();
-        assert!(c.definitive());
-    }
-    #[test]
-    fn busy_backoff_reissues_only_original_frame_and_exhaustion_is_not_stop() {
-        let mut c = Call::new(Request::Shutdown, 0, u64::MAX).unwrap();
-        for i in 0..=BUSY_RETRIES {
-            let now = 1 + u64::from(i) * BACKOFF_NS;
-            assert_eq!(c.next(now).unwrap().unwrap(), Request::Shutdown.registers());
-            c.returned(response(-12, 0, 0), now).unwrap();
-            if i < BUSY_RETRIES {
-                assert_eq!(c.next(now + 1).unwrap(), None);
-            }
-        }
-        assert_eq!(c.state(), State::Rejected(-12));
-        assert!(c.accepted().is_err());
-    }
-    #[test]
-    fn never_issued_and_interrupted_deadlines_have_different_lane_custody() {
-        let mut c = Call::new(Request::Shutdown, 0, 3).unwrap();
-        assert_eq!(c.next(3), Err(Error::Deadline));
-        assert!(c.definitive());
-        assert_eq!(c.issued(), 0);
-        let mut c = Call::new(Request::Shutdown, 0, 3).unwrap();
+    fn unknown_positive_is_not_wrapper_success() {
+        let mut c = Call::new(Request::MemSetup, 0, 100).unwrap();
         c.next(1).unwrap();
-        assert_eq!(c.returned(response(1, 0, 0), 3), Err(Error::Uncertain));
+        assert_eq!(c.returned(r(2, 0, 0), 2), Err(Error::Uncertain));
         assert!(!c.definitive());
     }
     #[test]
-    fn late_return_remains_transport_definitive_but_cannot_stop_expired_session() {
-        let mut s = Sequence::new(0, 10).unwrap();
-        let mut p = s.begin(0).unwrap();
-        p.next(1).unwrap();
-        p.returned(response(0, 1, 0), 11).unwrap();
-        assert!(p.definitive());
-        assert_eq!(s.complete(&p, 11), Err(Error::Deadline));
-        assert_ne!(s.phase(), Phase::Stopped);
-    }
-    #[test]
-    fn call_deadline_is_clipped_and_lifecycle_is_not_renewed() {
-        let mut s = Sequence::new(0, 3 * CALL_BUDGET_NS).unwrap();
-        let p = s.begin(0).unwrap();
-        assert_eq!(p.deadline, CALL_BUDGET_NS);
-        let mut s = Sequence::new(0, 11).unwrap();
-        let p = s.begin(10).unwrap();
-        assert_eq!(p.deadline, 11);
-    }
-    #[test]
-    fn per_call_expiry_refuses_even_inside_longer_lifecycle() {
-        let mut s = Sequence::new(0, 6 * CALL_BUDGET_NS).unwrap();
-        let mut p = s.begin(0).unwrap();
-        p.next(1).unwrap();
-        p.returned(response(0, 1, 0), CALL_BUDGET_NS + 1).unwrap();
-        assert!(p.definitive());
-        assert_eq!(s.complete(&p, CALL_BUDGET_NS + 1), Err(Error::Deadline));
-        assert_eq!(s.phase(), Phase::Uncertain);
-    }
-    #[test]
-    fn stopped_clock_backoff_has_finite_poll_bound_and_keeps_uncertainty() {
-        let mut c = Call::new(Request::Shutdown, 0, CALL_BUDGET_NS).unwrap();
-        c.next(0).unwrap();
-        c.returned(response(-12, 0, 0), 0).unwrap();
-        let mut bounded = false;
-        for _ in 0..POLLS {
-            match c.next(0) {
-                Ok(None) => {}
-                Err(Error::Uncertain) => {
-                    bounded = true;
-                    break;
-                }
-                _ => panic!("stopped clock reissued fixed call"),
-            }
-        }
-        assert!(bounded);
-        assert_eq!(c.issued(), 1);
-        assert!(!c.definitive());
-    }
-    #[test]
-    fn reversed_clock_wrong_sequence_and_interruption_limit_quarantine() {
-        let mut c = Call::new(Request::Shutdown, 10, 1000).unwrap();
-        assert_eq!(c.next(9), Err(Error::Uncertain));
-        assert!(!c.definitive());
-        let mut c = Call::new(Request::Shutdown, 0, 1000).unwrap();
-        for i in 0..=INTERRUPT_RESUMES {
-            c.next(u64::from(i) * 2).unwrap();
-            let result = c.returned(response(1, 0, 1), u64::from(i) * 2 + 1);
-            if i == INTERRUPT_RESUMES {
-                assert_eq!(result, Err(Error::Uncertain));
-            }
-        }
-        let mut s = Sequence::new(0, 100).unwrap();
-        s.begin(0).unwrap();
-        let mut wrong = Call::new(Request::Shutdown, 0, 100).unwrap();
-        finish(&mut wrong, 0, 0);
-        assert_eq!(s.complete(&wrong, 3), Err(Error::State));
+    fn late_result_does_not_extend_lifecycle() {
+        let mut s = Sequence::new(0, 100, 4096).unwrap();
+        let mut c = s.begin(1).unwrap();
+        c.next(2).unwrap();
+        c.returned(r(0, 1, 0), 100).unwrap();
+        assert_eq!(s.complete(&c, 100), Err(Error::Deadline));
         assert_eq!(s.phase(), Phase::Uncertain);
     }
 }

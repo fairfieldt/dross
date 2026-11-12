@@ -33,7 +33,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "phone-adsp-stopcheck"
+name = "phone-adsp-initcheck"
 version = "0.1.0"
 dependencies = [
  "dross-rt",

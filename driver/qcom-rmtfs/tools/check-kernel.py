@@ -55,7 +55,7 @@ mod iommu{
 '''+scope.replace('pub(super)','pub(crate)')+'\n'+domain_verify.replace('pub(super)','pub(crate)')+'''\n }
 }
 mod board{
- pub mod qcom_adsp_stop{pub struct StoppedSession;}
+ pub mod qcom_adsp_prepare{pub struct InitializedSession;}
  pub mod qcom_wlfw{pub struct Session;}
  pub mod qcom_power{
   use super::super::*;use alloc::sync::Weak;use crate::process::Process;

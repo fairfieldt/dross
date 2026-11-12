@@ -8,7 +8,7 @@ pub mod apr;
 pub mod inventory;
 pub mod max98927;
 pub mod native;
-pub mod pas_stop;
+pub mod pas_prepare;
 pub mod power;
 pub mod q6core;
 

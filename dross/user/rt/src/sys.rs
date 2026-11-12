@@ -402,10 +402,10 @@ pub fn wlfw_discover(authority:Handle,wlan:Handle)->Result<Handle>{
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
-/// Fixed PAS1 shutdown under this process's actual profile6 power owner.
-/// Returns only an opaque retained stopped session, never a writable mapping.
-pub fn adsp_prepare(authority:Handle,power:Handle)->Result<Handle>{
-    syscall(n::ADSP_PREPARE,[authority.0 as u64,power.0 as u64,0,0,0,0]).map(|h|Handle(h as u32))
+/// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
+/// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.
+pub fn adsp_prepare(authority:Handle,power:Handle,metadata:Handle)->Result<Handle>{
+    syscall(n::ADSP_PREPARE,[authority.0 as u64,power.0 as u64,metadata.0 as u64,0,0,0]).map(|h|Handle(h as u32))
 }
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.

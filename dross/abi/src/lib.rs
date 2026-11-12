@@ -48,9 +48,9 @@ pub mod sys {
     /// (issuer WRITE,fs1 READ/noWRITE,fs2 READ/noWRITE,fsg READ/noWRITE,fsc READ/noWRITE,0).
     /// Trusted finite user-driver attestation; kernel private copy, no media-read proof.
     pub const RMTFS_BACKING_SEAL:u64=127;
-    /// (exact AdspPrepare authority WRITE, actual profile6 PowerLease WRITE,0,0,0,0).
-    /// Fixed PAS1 Shutdown only -> opaque process/epoch-bound stopped session.
-    /// No firmware, START, DSP/SMEM mapping, IRQ, raw SMC or timer operand.
+    /// (exact AdspPrepare WRITE, actual profile6 PowerLease WRITE, immutable MDT READ,0,0,0).
+    /// Fixed cold PAS1 InitImage+MemSetup -> opaque process/epoch-bound initialized session.
+    /// No DSP LOAD/Auth/SMEM mapping, IRQ, raw SMC/address or timer operand.
     pub const ADSP_PREPARE:u64=128;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;

@@ -46,6 +46,78 @@ const LOADS: [Load; 13] = [
     Load { address: 0x8dc08000, offset: 0xa9d000, files: 0, memory: 3112960, flags: 0x8000004, alignment: 4096 },
 ];
 
+/// Exact OEM MDT admission only; no split resolver, staging or hardware access.
+/// The immutable 7452-byte signed metadata is distinct from its padded NC page.
+pub fn validate_metadata(metadata: &[u8]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    if metadata.len() != METADATA_BYTES {
+        return Err(Error::Length);
+    }
+    const SHA256: [u8; 32] = [
+        0xcb, 0xb4, 0x54, 0xa4, 0x5b, 0xa5, 0x26, 0x83, 0xb6, 0xb6, 0xe6, 0xd0, 0x52, 0x76, 0xa2, 0x44, 0xe5, 0x61,
+        0x06, 0x9c, 0x9d, 0x60, 0x44, 0xea, 0x4c, 0xcc, 0x8c, 0x8c, 0x11, 0x06, 0xdb, 0x0b,
+    ];
+    if Sha256::digest(metadata).as_slice() != SHA256 {
+        return Err(Error::Unsupported);
+    }
+    metadata_image(metadata)?;
+    Ok(())
+}
+fn metadata_image(metadata: &[u8]) -> Result<Image<'_>> {
+    if metadata.len() != METADATA_BYTES
+        || metadata.get(16..20) != Some(&[2, 0, 164, 0])
+        || metadata.get(24..28) != Some(&(REGION.base as u32).to_le_bytes())
+    {
+        return Err(Error::Unsupported);
+    }
+    let image = Image::parse(metadata)?;
+    let p = image.programs();
+    if !image.is_split()
+        || p.len() != 15
+        || p[0]
+            != (Program {
+                index: 0,
+                kind: 0,
+                offset: 0,
+                address: 0,
+                files: 532,
+                memory: 0,
+                flags: 0x7000000,
+                alignment: 0,
+            })
+        || p[1]
+            != (Program {
+                index: 1,
+                kind: 0,
+                offset: 0x1000,
+                address: 0x8df00000,
+                files: 6920,
+                memory: 8192,
+                flags: 0x2200000,
+                alignment: 4096,
+            })
+    {
+        return Err(Error::Unsupported);
+    }
+    for (n, load) in LOADS.iter().enumerate() {
+        if p[n + 2]
+            != (Program {
+                index: (n + 2) as u16,
+                kind: 1,
+                offset: load.offset,
+                address: load.address,
+                files: load.files,
+                memory: load.memory,
+                flags: load.flags,
+                alignment: load.alignment,
+            })
+        {
+            return Err(Error::Unsupported);
+        }
+    }
+    Ok(image)
+}
+
 pub struct Firmware {
     plan: Plan,
 }
@@ -54,57 +126,8 @@ impl Firmware {
     /// indexed by ELF program-header number, not by compacted PT_LOAD ordinal.
     /// Zero-file b14 is pure BSS and must never request a nonexistent .b14 file.
     pub fn parse<'a>(metadata: &[u8], split: impl FnMut(u16) -> Option<&'a [u8]>) -> Result<Self> {
-        if metadata.len() != METADATA_BYTES
-            || metadata.get(16..20) != Some(&[2, 0, 164, 0])
-            || metadata.get(24..28) != Some(&(REGION.base as u32).to_le_bytes())
-        {
-            return Err(Error::Unsupported);
-        }
-        let image = Image::parse(metadata)?;
-        let p = image.programs();
-        if !image.is_split()
-            || p.len() != 15
-            || p[0]
-                != (Program {
-                    index: 0,
-                    kind: 0,
-                    offset: 0,
-                    address: 0,
-                    files: 532,
-                    memory: 0,
-                    flags: 0x7000000,
-                    alignment: 0,
-                })
-            || p[1]
-                != (Program {
-                    index: 1,
-                    kind: 0,
-                    offset: 0x1000,
-                    address: 0x8df00000,
-                    files: 6920,
-                    memory: 8192,
-                    flags: 0x2200000,
-                    alignment: 4096,
-                })
-        {
-            return Err(Error::Unsupported);
-        }
-        for (n, load) in LOADS.iter().enumerate() {
-            if p[n + 2]
-                != (Program {
-                    index: (n + 2) as u16,
-                    kind: 1,
-                    offset: load.offset,
-                    address: load.address,
-                    files: load.files,
-                    memory: load.memory,
-                    flags: load.flags,
-                    alignment: load.alignment,
-                })
-            {
-                return Err(Error::Unsupported);
-            }
-        }
+        validate_metadata(metadata)?;
+        let image = metadata_image(metadata)?;
         let plan = image.plan(REGION, split)?;
         if plan.region != REGION
             || plan.relocation_base != REGION.base

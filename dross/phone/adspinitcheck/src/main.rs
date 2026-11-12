@@ -1,4 +1,4 @@
-//! Finite fixed power + PAS1 shutdown only. No firmware, memory or IRQ inputs.
+//! Finite fixed power + PAS1 InitImage/MemSetup only. Immutable MDT input; no DSP LOAD/Auth/SMEM/IRQ.
 #![no_std]
 #![no_main]
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
@@ -22,11 +22,14 @@ fn log(args: core::fmt::Arguments<'_>) {
         len: 0,
     };
     let _ = text.write_fmt(args);
-    sys::log(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("ADSP shutdown diagnostic"));
+    sys::log(
+        core::str::from_utf8(&text.bytes[..text.len])
+            .unwrap_or("ADSP cold initialization diagnostic"),
+    );
 }
 fn park(error: Error) -> ! {
     log(format_args!(
-        "phone-adsp-stopcheck: refused {error:?}; custody retained until finite recovery"
+        "phone-adsp-initcheck: refused {error:?}; custody retained until finite recovery"
     ));
     sys::log_written();
     loop {
@@ -41,17 +44,18 @@ fn run(handle: Handle) -> i32 {
     let power = required(&boot, "resource/qcom-adsp-power");
     let authority = required(&boot, "resource/qcom-adsp-prepare");
     let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| park(e));
-    let stopped = sys::adsp_prepare(authority, lease).unwrap_or_else(|e| park(e));
+    let metadata = required(&boot, "mdt");
+    let initialized = sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park(e));
     // The actual kernel receipt and lifecycle ticket remain pinned to reset;
     // closing this opaque handle cannot restart a DSP or release its custody.
-    if let Err(e) = sys::close(stopped) {
+    if let Err(e) = sys::close(initialized) {
         park(e)
     }
     if let Err(e) = sys::close(lease) {
         park(e)
     }
     log(format_args!(
-        "phone-adsp-stopcheck: actual PAS1 stopped session received; no DSP start"
+        "phone-adsp-initcheck: actual PAS1 initialized session received; no DSP LOAD/Auth/start"
     ));
     0
 }

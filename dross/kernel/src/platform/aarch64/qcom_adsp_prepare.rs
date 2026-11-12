@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One fixed PREPARE -> PAS1 Shutdown -> opaque stopped session, retained until
-//! reset. No START, firmware, DSP/SMEM/IPC/lock3/MMIO mapping or IRQ operation.
+//! One fixed cold PREPARE -> PAS1 InitImage/MemSetup -> initialized session, retained until
+//! reset. Exact private MDT only; no DSP LOAD/Auth/SMEM/IPC/lock3/MMIO or IRQ operation.
 use super::{
     qcom_power::LeaseArc,
     qcom_watchdog_runtime::{self, FiniteGuard},
 };
-#[path = "qcom_adsp_stop_backend.rs"]
+#[path = "qcom_adsp_prepare_backend.rs"]
 mod backend;
+use crate::memory::Memory;
 use crate::{
     account::Charge,
     process::Process,
     resource::{Kind, Resource},
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     mem::ManuallyDrop,
@@ -20,25 +21,30 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use dross_abi::Error;
-use qcom_audio::pas_stop::{Phase, Sequence};
+use qcom_audio::pas_prepare::{Phase, Sequence};
 use spin::Mutex;
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false);
-static RETAINED: Mutex<Option<Arc<StoppedSession>>> = Mutex::new(None);
-/// Fixed two-handle boundary. No address, PAS selector, size, timer or optional
+static RETAINED: Mutex<Option<Arc<InitializedSession>>> = Mutex::new(None);
+/// Fixed three-handle boundary. No address, PAS selector, size, timer or optional
 /// operands exist. Object kind/rights checks follow under the handle-table lock.
-pub(crate) fn input_handles(args: [u64; 6]) -> Result<(u32, u32), Error> {
-    if args[2..].iter().any(|&word| word != 0) || args[0] == args[1] {
+pub(crate) fn input_handles(args: [u64; 6]) -> Result<(u32, u32, u32), Error> {
+    if args[3..].iter().any(|&word| word != 0)
+        || args[0] == args[1]
+        || args[0] == args[2]
+        || args[1] == args[2]
+    {
         return Err(Error::InvalidArgs);
     }
     let authority = u32::try_from(args[0]).map_err(|_| Error::BadHandle)?;
     let lease = u32::try_from(args[1]).map_err(|_| Error::BadHandle)?;
-    Ok((authority, lease))
+    let metadata = u32::try_from(args[2]).map_err(|_| Error::BadHandle)?;
+    Ok((authority, lease, metadata))
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Publication {
     Preparing,
-    Stopped,
+    Initialized,
     Published,
     Quarantined,
 }
@@ -46,12 +52,14 @@ struct Inner {
     guard: ManuallyDrop<FiniteGuard>,
     backend: backend::Backend,
     sequence: Sequence,
-    receipt: Option<backend::ShutdownReturn>,
+    receipt: Option<backend::InitializedReturn>,
     publication: Publication,
 }
-pub(crate) struct StoppedSession {
+pub(crate) struct InitializedSession {
     process: Arc<Process>,
     power: LeaseArc,
+    _image: Arc<Memory>,
+    metadata: Arc<Memory>,
     inner: UnsafeCell<Inner>,
     executing: AtomicBool,
     quarantined: AtomicBool,
@@ -60,10 +68,10 @@ pub(crate) struct StoppedSession {
 // The static session pins every owner. Inner is accessed only through the
 // non-spinning exclusive transaction below. Contenders return Busy, including
 // an observer scheduled on the same CPU while secure work is preemptible.
-unsafe impl Send for StoppedSession {}
-unsafe impl Sync for StoppedSession {}
+unsafe impl Send for InitializedSession {}
+unsafe impl Sync for InitializedSession {}
 struct Transaction<'a> {
-    session: &'a StoppedSession,
+    session: &'a InitializedSession,
 }
 impl Deref for Transaction<'_> {
     type Target = Inner;
@@ -95,7 +103,7 @@ fn cells(node: &fdt::node::FdtNode<'_, '_>, name: &str, expected: &[u32]) -> boo
                 .all(|(a, b)| a == b.to_be_bytes())
     })
 }
-/// Metadata only. A power profile or a generic/no-auth PIL node is not shutdown
+/// Metadata only. A power profile or a generic/no-auth PIL node is not cold-prepare
 /// authority. Later prepare still resolves the actual caller's profile6 lease.
 /// Runtime board8/0 was observed in results/oneplus-6/port-20261111/cold-metadata-1;
 /// the preloader0/0 is not accepted as this runtime identity.
@@ -172,8 +180,8 @@ fn verify(
     power.verify_adsp_owner(process)?;
     guard.verify_deadline(crate::time::now_ns(), deadline)
 }
-fn map_error(e: qcom_audio::pas_stop::Error) -> Error {
-    use qcom_audio::pas_stop::Error as E;
+fn map_error(e: qcom_audio::pas_prepare::Error) -> Error {
+    use qcom_audio::pas_prepare::Error as E;
     match e {
         E::Deadline => Error::TimedOut,
         E::Unsupported | E::Transport(-4) => Error::NotSupported,
@@ -182,7 +190,7 @@ fn map_error(e: qcom_audio::pas_stop::Error) -> Error {
         E::Uncertain => Error::Busy,
     }
 }
-impl StoppedSession {
+impl InitializedSession {
     fn transaction(&self) -> Result<Transaction<'_>, Error> {
         self.executing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -213,7 +221,7 @@ impl StoppedSession {
         let mut i = self.transaction()?;
         if i.publication != Publication::Published
             || i.receipt.is_none()
-            || i.sequence.phase() != Phase::Stopped
+            || i.sequence.phase() != Phase::Initialized
         {
             return Err(Error::Busy);
         }
@@ -231,7 +239,7 @@ impl StoppedSession {
             if i.publication != Publication::Preparing {
                 return Err(Error::Busy);
             }
-            for _ in 0..2 {
+            for _ in 0..3 {
                 crate::println!(
                     "qcom-adsp-prepare: phase={:?} checking held power/recovery",
                     i.sequence.phase()
@@ -243,9 +251,7 @@ impl StoppedSession {
                 );
                 let call = i.sequence.begin(crate::time::now_ns()).map_err(map_error)?;
                 let Inner { guard, backend, .. } = &mut *i;
-                backend.execute(call, |deadline| {
-                    self.check(guard, deadline)
-                })?;
+                backend.execute(call, |deadline| self.check(guard, deadline))?;
                 let Inner {
                     backend, sequence, ..
                 } = &mut *i;
@@ -253,13 +259,17 @@ impl StoppedSession {
                     .complete(backend.call()?, crate::time::now_ns())
                     .map_err(map_error)?;
             }
-            if i.sequence.phase() != Phase::Stopped {
+            if i.sequence.phase() != Phase::Initialized {
                 return Err(Error::AccessDenied);
             }
             self.check(&i.guard, i.guard.deadline())?;
-            i.receipt = Some(i.backend.shutdown_return()?);
+            let owned_metadata_address = self
+                .metadata
+                .dma_noncached_physical()
+                .ok_or(Error::AccessDenied)?;
+            i.receipt = Some(i.backend.initialized_return(owned_metadata_address)?);
             i.backend.release_definitive()?;
-            i.publication = Publication::Stopped;
+            i.publication = Publication::Initialized;
             Ok(())
         })();
         if let Err(error) = result {
@@ -281,27 +291,27 @@ impl StoppedSession {
         }
         let diagnostic = i.backend.diagnostic();
         crate::println!(
-            "qcom-adsp-prepare: actual PAS1 shutdown issued; transport0/result0; stopped session retained raw={:?}",
+            "qcom-adsp-prepare: actual PAS1 InitImage and MemSetup issued; transport0/result0; initialized session retained raw={:?}",
             diagnostic.response
         );
         Ok(())
     }
 }
-pub(crate) struct PendingStopped {
-    session: Arc<StoppedSession>,
+pub(crate) struct PendingInitialized {
+    session: Arc<InitializedSession>,
     complete: bool,
 }
-impl PendingStopped {
-    pub(crate) fn session(&self) -> Arc<StoppedSession> {
+impl PendingInitialized {
+    pub(crate) fn session(&self) -> Arc<InitializedSession> {
         self.session.clone()
     }
     /// The SAME lifecycle ticket remains active. Publication neither completes
     /// the finite session nor pets/disarms/renews the whole-boot watchdog.
     pub(crate) fn complete_after_install(&mut self) -> Result<(), Error> {
         let mut i = self.session.transaction()?;
-        if i.publication != Publication::Stopped
+        if i.publication != Publication::Initialized
             || i.receipt.is_none()
-            || i.sequence.phase() != Phase::Stopped
+            || i.sequence.phase() != Phase::Initialized
         {
             return Err(Error::Busy);
         }
@@ -316,7 +326,7 @@ impl PendingStopped {
         Ok(())
     }
 }
-impl Drop for PendingStopped {
+impl Drop for PendingInitialized {
     fn drop(&mut self) {
         if !self.complete {
             self.session.quarantine();
@@ -329,7 +339,8 @@ pub(crate) fn prepare(
     process: &Arc<Process>,
     authority: &Resource,
     power: LeaseArc,
-) -> Result<PendingStopped, Error> {
+    image: Arc<Memory>,
+) -> Result<PendingInitialized, Error> {
     if authority.kind != Kind::AdspPrepare {
         return Err(Error::WrongType);
     }
@@ -340,6 +351,41 @@ pub(crate) fn prepare(
         return Err(Error::NotSupported);
     }
     power.verify_adsp_owner(process)?;
+    if !image.is_immutable() || image.writable() || image.size() != 8192 {
+        return Err(Error::AccessDenied);
+    }
+    for index in 0..2 {
+        let physical = image.page_phys(index);
+        let end = physical.checked_add(4096).ok_or(Error::OutOfRange)?;
+        if physical == 0 {
+            return Err(Error::AccessDenied);
+        }
+        for (base, bytes) in [
+            (0x8c500000, 0x1a00000),
+            (0x86000000, 0x200000),
+            (0x8df00000, 0x100000),
+            (0x8e000000, 0x7800000),
+            (0x96600000, 0x200000),
+            (0x8c415000, 0x2000),
+        ] {
+            if physical < base + bytes && base < end {
+                return Err(Error::AccessDenied);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(8192).map_err(|_| Error::NoMemory)?;
+    bytes.resize(8192, 0);
+    image.read(0, &mut bytes)?;
+    if bytes[7452..].iter().any(|&v| v != 0) {
+        return Err(Error::InvalidArgs);
+    }
+    qcom_audio::adsp::validate_metadata(&bytes[..7452]).map_err(|_| Error::InvalidArgs)?;
+    let metadata = Arc::new(Memory::dma_noncached_in(8192, process.account.clone())?);
+    metadata.write(0, &bytes)?;
+    let address = metadata
+        .dma_noncached_physical()
+        .ok_or(Error::AccessDenied)?;
     let charge = process.account.reserve(512)?;
     USED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| Error::Busy)?;
@@ -358,16 +404,18 @@ pub(crate) fn prepare(
         }
     };
     let guard = ManuallyDrop::new(guard);
-    let sequence = match Sequence::new(crate::time::now_ns(), guard.deadline()) {
+    let sequence = match Sequence::new(crate::time::now_ns(), guard.deadline(), address) {
         Ok(v) => v,
         Err(e) => {
             let _ = backend.release_definitive();
             return Err(map_error(e));
         }
     };
-    let session = Arc::new(StoppedSession {
+    let session = Arc::new(InitializedSession {
         process: process.clone(),
         power,
+        _image: image,
+        metadata,
         inner: UnsafeCell::new(Inner {
             guard,
             backend,
@@ -382,15 +430,17 @@ pub(crate) fn prepare(
     // Pin before even the first convention-probe instruction. A stopped CPU or
     // stuck SMC cannot unwind or discard the actual owners/continuation lane.
     *RETAINED.lock() = Some(session.clone());
-    crate::println!("qcom-adsp-prepare: session pinned; fixed convention then shutdown");
+    crate::println!(
+        "qcom-adsp-prepare: session pinned; fixed convention then InitImage and MemSetup"
+    );
     session.execute()?;
-    Ok(PendingStopped {
+    Ok(PendingInitialized {
         session,
         complete: false,
     })
 }
-// No stopped-session destructor clears DSP/SMEM, drops power or resets a core.
+// No initialized-session destructor clears DSP/SMEM, drops power or resets a core.
 // The static Arc retains process/lease/guard/backend/charge until hardware reset.
 #[cfg(test)]
-#[path = "qcom_adsp_stop_tests.rs"]
-mod qcom_adsp_stop_tests;
+#[path = "qcom_adsp_prepare_tests.rs"]
+mod qcom_adsp_prepare_tests;

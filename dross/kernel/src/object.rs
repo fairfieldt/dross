@@ -39,7 +39,7 @@ pub enum Object {
     #[cfg(target_arch="aarch64")]
     RmtfsBacking(Arc<crate::board::qcom_rmtfs::Backing>),
     #[cfg(target_arch="aarch64")]
-    AdspStopped(Arc<crate::board::qcom_adsp_stop::StoppedSession>),
+    AdspInitialized(Arc<crate::board::qcom_adsp_prepare::InitializedSession>),
 }
 
 #[derive(Clone)]
@@ -58,7 +58,7 @@ impl Entry {
     pub fn new(object: Object) -> Entry {
         let r = match &object {
             #[cfg(target_arch="aarch64")]
-            Object::AdspStopped(_)=>rights::READ|rights::DUPLICATE,
+            Object::AdspInitialized(_)=>rights::READ|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
             Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]

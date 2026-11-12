@@ -14,7 +14,7 @@ a = p.parse_args()
 root = Path(__file__).resolve().parents[3]
 out = a.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-path = root/'dross/kernel/src/platform/aarch64/qcom_adsp_stop_backend.rs'
+path = root/'dross/kernel/src/platform/aarch64/qcom_adsp_prepare_backend.rs'
 raw = path.read_text()
 start = raw.index('fn invoke(mut r: [u64; 8]) -> Response {')
 end, depth = raw.index('{', start)+1, 1
@@ -24,7 +24,7 @@ while depth:
 body = raw[start:end]
 # Emit a public symbol to retain the otherwise private instruction body in an
 # object even though this CPU audit's entry never grants native ownership.
-source = '#![no_std]\n#[allow(dead_code)]\n#[path='+json.dumps(str(root/'driver/qcom-audio/src/pas_stop.rs'))+']mod fixed;\nuse fixed::Response;\n#[unsafe(no_mangle)]\npub '+body+'\n'
+source = '#![no_std]\n#[allow(dead_code)]\n#[path='+json.dumps(str(root/'driver/qcom-audio/src/pas_prepare.rs'))+']mod fixed;\nuse fixed::Response;\n#[unsafe(no_mangle)]\npub '+body+'\n'
 (out/'context.rs').write_text(source)
 command = ['rustc','--edition=2024','--crate-type=lib','--target','aarch64-unknown-none-softfloat','-C','opt-level=2','--emit=obj',str(out/'context.rs'),'-o',str(out/'context.o')]
 subprocess.run(command,check=True)
@@ -39,7 +39,7 @@ for pattern in patterns:
     matched.append(m.group(0))
     offset += m.end()
 assert len(re.findall(r'\bsmc\s+#0\b',disassembly,re.I)) == 1
-session = (root/'dross/kernel/src/platform/aarch64/qcom_adsp_stop.rs').read_text()
+session = (root/'dross/kernel/src/platform/aarch64/qcom_adsp_prepare.rs').read_text()
 assert 'inner: UnsafeCell<Inner>' in session and 'compare_exchange(false, true' in session
 assert 'self.inner.lock()' not in session and 'sched::preemption_window();' not in raw
 record = {'pass':True,'scope':__doc__,'compiler_command':command,

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed PAS1 instruction boundary on the one shared SCM serialization lane.
-//! No address, metadata buffer, DSP/SMEM mapping or PAS13 Engine is accepted.
+//! Fixed cold PAS1 instruction boundary on the one shared SCM serialization lane.
+//! Only kernel-owned metadata PA enters the pure fixed InitImage call; no user PA, DSP/SMEM mapping or PAS13 Engine is accepted.
 use super::super::qcom_scm::Serialization;
 use dross_abi::Error;
-use qcom_audio::pas_stop::{Call, Request, Response, State};
+use qcom_audio::pas_prepare::{Call, Request, Response, State};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Diagnostic {
@@ -16,13 +16,14 @@ pub(super) struct Backend {
     lane: Option<Serialization>,
     call: Option<Call>,
     diagnostic: Diagnostic,
+    init_metadata: Option<u64>,
 }
 /// Not constructible from a wrapper return, boolean or unissued response.
-pub(super) struct ShutdownReturn {
+pub(super) struct InitializedReturn {
     _private: (),
 }
-fn error(e: qcom_audio::pas_stop::Error) -> Error {
-    use qcom_audio::pas_stop::Error as E;
+fn error(e: qcom_audio::pas_prepare::Error) -> Error {
+    use qcom_audio::pas_prepare::Error as E;
     match e {
         E::Deadline => Error::TimedOut,
         E::Unsupported => Error::NotSupported,
@@ -39,6 +40,7 @@ impl Backend {
             lane: Some(lane),
             call: None,
             diagnostic: Diagnostic::default(),
+            init_metadata: None,
         })
     }
     pub(super) fn diagnostic(&self) -> Diagnostic {
@@ -88,7 +90,9 @@ impl Backend {
                 if traced {
                     crate::println!(
                         "qcom-adsp-prepare: issue {:?} ordinal={} state={:?}",
-                        call.request(), call.issued(), call.state()
+                        call.request(),
+                        call.issued(),
+                        call.state()
                     );
                 }
                 let response = invoke(frame);
@@ -96,17 +100,24 @@ impl Backend {
                 if traced {
                     crate::println!(
                         "qcom-adsp-prepare: return {:?} ordinal={} raw={:?}",
-                        call.request(), call.issued(), response
+                        call.request(),
+                        call.issued(),
+                        response
                     );
                 }
                 let returned = call.returned(response, crate::time::now_ns());
                 self.diagnostic.state = Some(call.state());
                 returned.map_err(error)?;
                 // A late definitive return can release the lane, but never
-                // publishes stopped execution after its actual deadline.
+                // publishes initialized state after its actual deadline.
                 verify(call.deadline())?;
             }
             if call.definitive() {
+                if let Request::InitImage { metadata_address } = call.request() {
+                    if call.response().is_some_and(|r| r.a0 == 0 && r.a1 == 0) {
+                        self.init_metadata = Some(metadata_address);
+                    }
+                }
                 return Ok(());
             }
             // There is no held spin lock: the statically pinned session uses a
@@ -116,10 +127,14 @@ impl Backend {
             core::hint::spin_loop();
         }
     }
-    pub(super) fn shutdown_return(&self) -> Result<ShutdownReturn, Error> {
+    pub(super) fn initialized_return(
+        &self,
+        owned_metadata_address: u64,
+    ) -> Result<InitializedReturn, Error> {
         let call = self.call()?;
         let r = call.response().ok_or(Error::AccessDenied)?;
-        if call.request() != Request::Shutdown
+        if self.init_metadata != Some(owned_metadata_address)
+            || call.request() != Request::MemSetup
             || call.issued() == 0
             || call.state() != State::Complete
             || r.a0 != 0
@@ -127,7 +142,7 @@ impl Backend {
         {
             return Err(Error::AccessDenied);
         }
-        Ok(ShutdownReturn { _private: () })
+        Ok(InitializedReturn { _private: () })
     }
     /// Explicit release only after definitive return or no issued instruction.
     /// Uncertain continuations keep the SAME lane owned until hardware reset.
@@ -172,7 +187,7 @@ fn invoke(mut r: [u64; 8]) -> Response {
 }
 #[cfg(test)]
 fn invoke(r: [u64; 8]) -> Response {
-    super::qcom_adsp_stop_tests::invoke(r)
+    super::qcom_adsp_prepare_tests::invoke(r)
 }
 // No Drop release: an unfinished instruction/continuation is never undone by
 // dropping a Rust owner. The native session keeps the backend pinned to reset.
