@@ -110,10 +110,16 @@ def main():
         for token in shlex.split(line.split(': ',1)[1]):
             item=Path(token)
             if not item.is_absolute():item=ROOT/'dross'/item
-            item=item.resolve();assert item.is_file(),str(item)
+            item=item.resolve();assert item.exists(),str(item)
             assert item.is_relative_to(ROOT) or item.is_relative_to(Path.home()/'.cargo') or item.is_relative_to(Path.home()/'.rustup'),str(item)
             key=str(item.relative_to(ROOT)) if item.is_relative_to(ROOT) else str(item)
-            records[key]=filehash(item)
+            if item.is_dir():
+                # Cargo rerun-if-changed may name a C source directory. Bind its
+                # actual contents as well as retaining the original depfile.
+                contents={str(child.relative_to(item)):filehash(child) for child in sorted(item.rglob('*')) if child.is_file()}
+                records['directory:'+key]=contents
+            else:
+                records[key]=filehash(item)
         assert records
         (e/(name+'.d')).write_text(text)
         depinfo[name]={'depfile_sha256':filehash(path),'inputs':records}
