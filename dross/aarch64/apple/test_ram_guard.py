@@ -115,6 +115,7 @@ static int boot_cpu_idx;static int calls,prepared,booted,phase;static bool ready
 static void *adt;static char expect_compatible[256];static char *chainload_spec;static char *chosen[16];static size_t chosen_cnt;static bool enable_tso;
 static unsigned char _payload_start[64]={0xd0,0x0d,0xfe,0xed};static const unsigned char fdt_magic[]={0xd0,0x0d,0xfe,0xed};static void *kernel,*fdt;
 static bool wdt_dross_guard_ready(void){return ready;}static void wdt_dross_phase(u64 p){phase=p;}
+static bool dross_installed;static int dross_installed_admit(void){return 0;}
 static const char *adt_getprop(void *a,int n,const char *s,void *p){(void)a;(void)n;(void)s;(void)p;return "J413";}
 static void *load_one_payload(void *p,size_t size){(void)p;(void)size;calls++;kernel=fdt=_payload_start;return NULL;}
 static int chainload_load(const char *s,char **v,size_t n){(void)s;(void)v;(void)n;return -1;}

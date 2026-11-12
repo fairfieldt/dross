@@ -27,6 +27,7 @@ PINS={'control-manifest.json':'c7f3e7381641038d02128762f67a1e7fe4c1ab1f4fbea7079
       'rootfs.tar':'90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318',
       'tpmtfw-j413.bin':'f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d'}
 UUID='5427c868-97ce-40d8-8ada-0cab94b35735'
+KEYS='/disk/dross-m2/keys'
 
 
 def sha(data):return hashlib.sha256(data).hexdigest()
@@ -49,6 +50,13 @@ def configuration(base,fonts,apps):
     lines.extend([
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format %scale=2',
         f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/dross-m2/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe',
+        # SSH after the desktop: the wait is bounded and non-fatal without Ethernet. The
+        # host key is created on first use (-R) under /etc/dropbear, which points at the
+        # external disk outside the Files root, so it persists across boots and updates.
+        'wait netready 30000',
+        f'check /bin/busybox 0 mkdir -p {KEYS}',
+        f'check /bin/busybox 0 ln -sfn {KEYS} /etc/dropbear',
+        'start /usr/sbin/dropbear -F -s -R -p 22',
         'sleep 604800000','reboot'])
     return '\n'.join(lines)+'\n'
 
@@ -100,7 +108,7 @@ def main():
             'inputs':PINS,'executables':builds,'root_services':relocated_manifest,
             'data_provenance':'Byte-exact accepted rootfs/trackpad donor receipts, current tracked fonts/dictionary/CAs. Embedded hosted root utilities retain their accepted generation; production unixd loader compatibility checked on CPU, no rebuilt-utility claim.',
             'clock':'Requires native target RTC counter/offset; no host/bundled epoch or entropy',
-            'identity':'Public installation ID and opaque settings via Files; no private host key provisioning or SSH daemon',
+            'identity':'Public installation ID and opaque settings via Files; SSH host key created once in '+KEYS+' on the external disk',
             'files':{name:{'bytes':(out/name).stat().st_size,'sha256':sha((out/name).read_bytes())} for name in ('kernel.Image','desktop.bundle','init.conf')}}
     (out/'manifest.json').write_text(json.dumps(record,indent=2)+'\n')
     print(out)
