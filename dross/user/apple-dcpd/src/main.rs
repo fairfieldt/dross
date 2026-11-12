@@ -687,9 +687,12 @@ fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle) -> Result<b
                     return Ok(true);
                 }
             };
+            // DUPLICATE lets the window server's GPU import the surface: the
+            // GPU owner keeps its own handle while the surface is mapped.
             let rights = dross_abi::rights::READ
                 | dross_abi::rights::WRITE
                 | dross_abi::rights::MAP
+                | dross_abi::rights::DUPLICATE
                 | dross_abi::rights::TRANSFER;
             let memory = sys::dup(memory, rights).map_err(|_| "surface handle")?;
             let info = scanout::Info {
