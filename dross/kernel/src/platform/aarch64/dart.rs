@@ -14,7 +14,7 @@ const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_asc};
+pub use groups::{register, register_asc, register_adopted_asc};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -43,25 +43,29 @@ impl Stream {
     }
 }
 
-struct Table { physical: u64, index: usize, _charge: account::Charge }
+/// `charge` is None for a root another owner allocated: it is never freed here.
+struct Table { physical: u64, index: usize, charge: Option<account::Charge> }
 impl Table {
     fn new(index: usize) -> Result<Self, Error> {
         let charge = account::current().reserve(PAGE)?;
         let physical = mem::alloc_phys(4, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
         mem::zero_phys(physical, 4);
-        Ok(Self { physical, index, _charge: charge })
+        Ok(Self { physical, index, charge: Some(charge) })
     }
     fn entry(&self, index: usize) -> *mut u64 {
         assert!(index < ENTRIES);
         (mem::virt(self.physical) + index as u64 * 8) as *mut u64
     }
 }
-impl Drop for Table { fn drop(&mut self) { mem::free_phys(self.physical, 4); } }
+impl Drop for Table { fn drop(&mut self) { if self.charge.is_some() { mem::free_phys(self.physical, 4); } } }
 struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
 struct State { tables: Vec<Table>, mappings: Vec<Mapping> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
 static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
-struct LegacyDomain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State> }
+/// `window` bounds device addresses. An adopted domain shares a running
+/// coprocessor's root table: it never rewrites stream configuration, adds
+/// second-level tables only in empty root slots and never disables the stream.
+struct LegacyDomain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State>, window: (u64, u64), adopted: bool }
 
 impl LegacyDomain {
     pub fn new() -> Result<Self, Error> { Err(Error::NotFound) }
@@ -70,6 +74,10 @@ impl LegacyDomain {
     pub fn new_platform(device: u64) -> Result<Self, Error> {
         let group = groups::lookup(device)?;
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
+        let (adopted, window) = match group.master {
+            Master::AdoptedAsc { window, .. } => (true, window),
+            _ => (false, (PAGE, 1 << 32)),
+        };
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
             match group.master {
@@ -84,17 +92,33 @@ impl LegacyDomain {
                 Master::Asc { control } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 { return Err(Error::Busy); }
                 }
+                Master::AdoptedAsc { control, .. } => {
+                    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
+                }
             }
             let mut streams = Vec::new();
             streams.try_reserve(group.streams.len()).map_err(|_| Error::NoMemory)?;
             for &(base, sid) in &group.streams {
                 let base = mem::map_mmio(base, 0x4000);
-                if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff)
-                    || io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
-                if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff) {
+                    return Err(Error::NotSupported);
+                }
+                if adopted {
+                    // Locked configuration is expected here: nothing below writes it.
+                    if io::read32(base + 0x1000 + sid as u64 * 4) != 1 || io::read32(base + 0x1400 + sid as u64 * 4) & 1 == 0 {
+                        return Err(Error::NotSupported);
+                    }
+                } else {
+                    if io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
+                    if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                }
                 streams.push(Stream { base, sid });
             }
-            Ok((streams, Table::new(usize::MAX)?))
+            if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
+            let [stream] = streams[..] else { return Err(Error::NotSupported); };
+            let root = ((io::read32(stream.base + 0x1400 + stream.sid as u64 * 4) & !1) as u64) << 12;
+            if root % PAGE != 0 || !mem::overlaps_ram(root, PAGE) { return Err(Error::NotSupported); }
+            Ok((streams, Table { physical: root, index: usize::MAX, charge: None }))
         };
         let (streams, root) = match prepare() {
             Ok(value) => value,
@@ -102,8 +126,14 @@ impl LegacyDomain {
         };
         let mut tables = Vec::new();
         tables.push(root);
-        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new() }) };
+        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new() }), window, adopted };
         let root = domain.state.lock().tables[0].physical;
+        if adopted {
+            for stream in &domain.streams { stream.flush()?; }
+            crate::irq::enable_dart_irq(domain.group.irq);
+            crate::println!("dart: device group {device} adopted at root {root:#x}, IOVA {:#x}..{:#x}", window.0, window.1);
+            return Ok(domain);
+        }
         for stream in &domain.streams {
             stream.disable();
             stream.flush()?;
@@ -122,7 +152,7 @@ impl LegacyDomain {
         if self.group.failed.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
         if len == 0 || (offset | len | iova) % PAGE != 0 || flags == 0 || flags & !(dma::READ | dma::WRITE) != 0
             || offset.checked_add(len).is_none_or(|end| end > memory.size())
-            || iova < PAGE || iova.checked_add(len).is_none_or(|end| end > 1 << 32) || !memory.is_ram() {
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) || !memory.is_ram() {
             return Err(Error::InvalidArgs);
         }
         // A 16 KiB PTE must not expose adjacent 4 KiB allocations. Every constituent frame belongs to this memory view.
@@ -140,7 +170,10 @@ impl LegacyDomain {
         let last = ((iova + len - 1) >> 25) as usize;
         let mut added = Vec::new();
         for index in first..=last {
-            if !state.tables.iter().any(|t| t.index == index) { added.push(Table::new(index)?); }
+            if state.tables.iter().any(|t| t.index == index) { continue; }
+            // A populated root slot belongs to whoever built the root; never write beneath it.
+            if unsafe { state.tables[0].entry(index).read_volatile() } != 0 { return Err(Error::Busy); }
+            added.push(Table::new(index)?);
         }
         state.tables.try_reserve(added.len()).map_err(|_| Error::NoMemory)?;
         for table in added {
@@ -179,7 +212,8 @@ impl LegacyDomain {
 }
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
-        for stream in &self.streams { stream.disable(); let _ = stream.flush(); }
+        // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
+        if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
         QUARANTINE.lock().push(state);
         // Keep the group reserved: reboot is the current quiescent teardown/restart boundary.

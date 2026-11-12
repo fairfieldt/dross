@@ -8,7 +8,13 @@ use core::sync::atomic::{AtomicBool,Ordering};
 use spin::Mutex;
 use dross_abi::Error;
 #[derive(Clone, Copy)]
-pub(super) enum Master { Usb { controller: u64, power: u64 }, Asc { control: u64 } }
+pub(super) enum Master {
+    Usb { controller: u64, power: u64 },
+    Asc { control: u64 },
+    /// A coprocessor iBoot left running on its own tables. The domain keeps
+    /// those tables and maps only inside `window`, in second-level slots it adds.
+    AdoptedAsc { control: u64, window: (u64, u64) },
+}
 pub(super) struct Group {
     pub(super) master: Master,
     pub(super) streams: Vec<(u64, u32)>,
@@ -67,6 +73,9 @@ pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32)
 }
 pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
     register_group(Master::Asc { control }, alloc::vec![stream], irq)
+}
+pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: (u64, u64)) -> Result<u64, Error> {
+    register_group(Master::AdoptedAsc { control, window }, alloc::vec![stream], irq)
 }
 fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
     let mut r = GROUPS.lock();
