@@ -303,7 +303,7 @@ this does not admit normal desktop restart or sleep.
 - [ ] Native SID2 deny-only transition while ADMAC stays off and AP88 stays low.
   The fixed kernel operation and independent client pass CPU checks. Run 51's
   Low117 check and four wired captures pass, but init cannot duplicate the
-  deliberately nonduplicable descriptor. The client parks before any118 call;
+  deliberately nonduplicable descriptor. The client parks before syscall118;
   no SID2 mutation or successful deny receipt is established. Init needs a
   one-use transfer route that preserves the descriptor's restricted rights.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
@@ -439,6 +439,13 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   run 49's changing root status while preserving later raw comparisons and the
   original deadline. Four wired captures pass; installed m1n1 returns after
   66.997 s. This does not prove a device DMA transfer or DMA cessation.
+- [x] Offline CR4 bank decoding and firmware/NVRAM placement checks, matched
+  against 2,304 pinned C/Rust vectors. The implementation performs no MMIO.
+- [ ] Measure installed RAM after a qualified same-session passive sequence.
+  EROM apertures are address windows, not capacity. The reference chip reset
+  sequence must be reconciled with retained DMA ownership before core stores;
+  [passive discovery requirements](../../../driver/apple-wifi/PASSIVE.md)
+  records the current native-owner and authority gaps.
 - [ ] Fault delivery, containment, data interrupts and device DMA isolation.
   All reserved IRQs remain masked in the accepted run 50 cohort. The scoped
   IRQ782/error-mask and shared-controller ownership successors have source/CPU
