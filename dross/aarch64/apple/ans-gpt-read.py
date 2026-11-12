@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read hallow's internal GPT through the installed m1n1 proxy's read-only NVMe calls.
+"""Record ANS power/CPU state and read hallow's internal GPT through the installed m1n1 proxy's read-only NVMe calls.
 
 m1n1 boots ANS, reads whole 4 KiB blocks, and shuts ANS down again. Nothing is
 written: the proxy has no NVMe write call. Run under a hallow lease with the
@@ -16,6 +16,17 @@ import uuid
 import zlib
 
 BLOCK = 4096
+# Read-only status: PMGR ps_ans and ps_apcie_st, and the ANS ASC CPU_CONTROL (RUN is bit 4).
+# CPU_CONTROL is read only while ps_ans reports active (actual state, bits 7:4, is 0xf).
+PS_ANS, PS_APCIE_ST, ANS_CPU_CONTROL = 0x23b700428, 0x23b700450, 0x277400044
+
+
+def ans_state(proxy):
+    ans = proxy.read32(PS_ANS)
+    state = {'pmgr_ps_ans': ans, 'pmgr_ps_apcie_st': proxy.read32(PS_APCIE_ST)}
+    if (ans >> 4) & 0xf == 0xf:
+        state['ans_cpu_control'] = proxy.read32(ANS_CPU_CONTROL)
+    return state
 
 
 def parse_gpt(header, entries_blocks):
@@ -69,6 +80,7 @@ def main():
             raise RuntimeError(f'NVMe read of LBA {lba} failed')
         return iface.readmem(buffer, BLOCK)
 
+    state = {'before': ans_state(proxy)}
     if not proxy.nvme_init():
         raise RuntimeError('m1n1 nvme_init failed')
     try:
@@ -81,6 +93,8 @@ def main():
     finally:
         proxy.nvme_shutdown()
         proxy.free(buffer)
+    state['after_shutdown'] = ans_state(proxy)
+    (args.out / 'ans-state.json').write_text(json.dumps({k: {n: hex(v) for n, v in s.items()} for k, s in state.items()}, indent=2) + '\n')
     (args.out / 'gpt-header.bin').write_bytes(header)
     (args.out / 'gpt-entries.bin').write_bytes(entries)
     table = parse_gpt(header, entries)
