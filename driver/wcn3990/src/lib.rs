@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod qmi;
 pub mod qrtr;
 pub mod session;
+pub mod router;
 pub mod wlfw;
 pub mod handshake;
 pub mod board_data;
@@ -43,6 +44,8 @@ pub mod smem;
 pub mod smem_owner;
 #[cfg(test)]
 mod smem_owner_tests;
+#[cfg(test)]
+mod router_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
