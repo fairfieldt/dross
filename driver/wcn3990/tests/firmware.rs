@@ -53,6 +53,10 @@ unsafe impl wlan_asset::ImmutableSource for Asset {
 /// still a bug the test can have.
 struct Services {
     bind: Option<u32>,
+    pending: usize,
+    serial: u64,
+    answer_on: u32,
+    answer_to: Option<qrtr::Address>,
     asked: usize,
     sent: usize,
     drained: bool,
@@ -60,7 +64,7 @@ struct Services {
 
 impl Services {
     fn new() -> Self {
-        Self { bind: None, asked: 0, sent: 0, drained: true }
+        Self { bind: None, pending: 0, serial: 1, answer_on: 0, answer_to: None, asked: 0, sent: 0, drained: true }
     }
 }
 
@@ -69,12 +73,28 @@ impl file_service::Services for Services {
         self.bind = Some(node);
         Ok(())
     }
-    fn receive(&mut self, _local: u32, _peer: qrtr::Address, _request: &[u8]) -> Result<()> {
+    fn receive(&mut self, local: u32, peer: qrtr::Address, _request: &[u8]) -> Result<()> {
         self.asked += 1;
+        self.pending += 1;
+        self.answer_on = local;
+        self.answer_to = Some(peer);
         Ok(())
     }
     fn poll(&mut self, _memory: &mut impl file_service::Memory) -> Result<Option<file_service::Reply>> {
-        Ok(None)
+        if self.pending == 0 {
+            return Ok(None);
+        }
+        self.pending -= 1;
+        // The body is not an RFS image. A real file service builds it from the
+        // image the modem asked for; this one is a peer that answered, because
+        // the thing under test is what the run does with a request and a reply,
+        // not the encoding of an answer another component already tests.
+        Ok(Some(file_service::Reply {
+            ticket: file_service::Ticket { owner: 1, serial: self.serial },
+            local: self.answer_on,
+            peer: self.answer_to.unwrap(),
+            bytes: vec![0x02, 0x00, 0x04, 0x00, 0x01, 0x00, 0x20, 0x00],
+        }))
     }
     fn sent(&mut self, _ticket: file_service::Ticket) -> Result<()> {
         self.sent += 1;
@@ -265,6 +285,70 @@ fn data(p: &mut Pipe, packet: Vec<u8>) {
     inject(p, b)
 }
 
+/// A request from the modem to one of the ports this side serves.
+fn ask(p: &mut Pipe, port: u32, body: &[u8]) {
+    // kind 1 is a data packet: the only kind whose body is someone's protocol
+    // rather than the name service's own record.
+    let packet = qrtr::Packet {
+        kind: 1,
+        source: qrtr::Address { node: 0, port: 4242 },
+        destination: qrtr::Address { node: 1, port },
+        confirm_rx: true,
+        body,
+    }
+    .encode()
+    .unwrap();
+    let mut b = command(9, 7, 1);
+    b.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend(packet);
+    b.resize((b.len() + 7) & !7, 0);
+    inject(p, b)
+}
+
+/// The read request a modem sends for the one file it is allowed to ask for.
+fn rrq(port: u32) -> Vec<u8> {
+    let mut body = vec![0u8, 1];
+    body.extend_from_slice(tftp::FIRMWARE_PATH);
+    body.push(0);
+    body.extend_from_slice(b"octet\0");
+    let mut b = command(9, 7, 1);
+    let packet = qrtr::Packet {
+        kind: 1,
+        source: qrtr::Address { node: 0, port: 4242 },
+        destination: qrtr::Address { node: 1, port },
+        confirm_rx: true,
+        body: &body,
+    }
+    .encode()
+    .unwrap();
+    b.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend(packet);
+    b.resize((b.len() + 7) & !7, 0);
+    b
+}
+
+/// What this side has put on the wire since it was last asked, as QRTR bodies.
+fn sent_bodies(p: &mut Pipe) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    for frame in p.tx.drain(..) {
+        if frame.len() < 16 {
+            continue;
+        }
+        let header = glink::Header::parse(&frame[..16]).ok();
+        let Some(header) = header else { continue };
+        if header.command != 9 {
+            continue;
+        }
+        let body = &frame[24..];
+        if let Ok(packet) = qrtr::Packet::parse(body) {
+            out.push((packet.destination.port, packet.source.port, packet.body.to_vec()));
+        }
+    }
+    out
+}
+
 fn step(f: &mut Firmware, p: &mut Pipe) {
     for _ in 0..64 {
         let _ = f.poll(p).expect("a step of the run is not a fault");
@@ -364,4 +448,52 @@ fn a_run_waits_for_its_peer_to_use_the_services_it_announced() {
         "the run had said what it offers, which is all a silent peer lets it do");
     assert_eq!(report.stray, 0, "a normal census is not a stray");
     assert!(observed.wlfw.is_some(), "and it saw the service, and still waited");
+}
+
+/// What a run does with a request for its firmware, before it has been admitted.
+///
+/// Left `#[ignore]` because it asserts nothing yet, and what it found is worth
+/// more than a false assertion: a file-service request that arrives before the
+/// peer has admitted this side's advertisement is refused with `Correlation` at
+/// the stage `file/advertisement-admission`, and the request is never answered.
+/// The scripted peer here greets, announces and asks; it does not subscribe,
+/// which is what a real modem does before it uses our services - so the next
+/// thing this fixture needs is that step, and then the transfer itself.
+///
+/// It is kept because it is the first time that behaviour was seen anywhere
+/// except on a phone, and it took one run on a laptop to see it.
+#[test]
+#[ignore = "the scripted peer does not yet subscribe; see the note above"]
+fn probe_transfer() {
+    let (mut firmware, mut pipe) = handshake();
+    // The modem asks the file service for the image it wants.
+    ask(&mut pipe, file_service::RMTFS_PORT, &[0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    let mut stop = None;
+    for _ in 0..8 {
+        if let Err(e) = firmware.poll(&mut pipe) {
+            stop = Some((e, firmware.firmware_observed().failure_stage));
+            break;
+        }
+    }
+    let after_request = sent_bodies(&mut pipe);
+    if stop.is_some() {
+        panic!("stopped {:?} frames_to_ports={:?}", stop, after_request.iter().map(|b| b.0).collect::<Vec<_>>());
+    }
+    // Then it asks TFTP for the bytes, at the port the advertisement named.
+    inject(&mut pipe, rrq(2));
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        inject(&mut pipe, command(14, 7, 55));
+        let _ = firmware.poll(&mut pipe).expect("no fault");
+        for out in sent_bodies(&mut pipe) {
+            seen.push(out);
+        }
+    }
+    panic!(
+        "reply_frames={} after_request={:?} seen={} first={:?}",
+        after_request.len(),
+        after_request.first().map(|(_, _, b)| b.len()),
+        seen.len(),
+        seen.first().map(|(d, s, b)| (*d, *s, b.len(), b[..b.len().min(8)].to_vec())),
+    );
 }
