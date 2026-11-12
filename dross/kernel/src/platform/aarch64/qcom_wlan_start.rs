@@ -28,13 +28,16 @@ const ARENA_BYTES: u64 = 512 << 10;
 const CHUNK_IOVA: u64 = 0x1100_0000;
 const CHUNK_LIMIT: u64 = 8 << 20;
 /// HTT arena: alloc index at 0, 2048-entry ring at 0x1000, the frag-desc bank
-/// (1056 x 72 bytes) at 0x5000, then 64 RX buffers of 2048 bytes at 0x18000.
+/// (1056 x 72 bytes) at 0x5000, then the RX buffers (2048 bytes each) at 0x18000.
+/// ath10k posts rx_ring_fill_level = size - 1 buffers for wcn3990; with 64 the
+/// firmware asserted in htt_tgt_rx_host_idx_read (results/oneplus-6/port-20261111/wlan-scan-3/).
 const HTT_IOVA: u64 = 0x1200_0000;
-const HTT_BYTES: u64 = 256 << 10;
 const HTT_RING: usize = 0x1000;
 const HTT_FRAG_BANK: u64 = 0x5000;
 const HTT_BUFFERS: usize = 0x18000;
-const HTT_RX_POSTED: usize = 64;
+const HTT_RX_POSTED: usize = wcn3990::htt_rx::FILL_LEVEL;
+const HTT_BYTES: u64 = ((HTT_BUFFERS + HTT_RX_POSTED * wcn3990::htt_rx::BUF_SIZE) as u64).next_multiple_of(4096);
+const _: () = assert!(HTT_IOVA >= CHUNK_IOVA + CHUNK_LIMIT && HTT_IOVA + HTT_BYTES <= 1 << 32);
 /// GIC INTIDs of SPI 414-425 (stock qcom,icnss interrupts, mainline LEVEL_HIGH).
 const CE_IRQ_BASE: u32 = 414 + 32;
 /// Time kept after the start-up deadline for the report and guard completion.
@@ -275,12 +278,19 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut htt_wait_until = 0u64;
     let mut htt_setup_sent = false;
     // ath10k_htt_rx_alloc/ring_refill: the host RX ring, before HTT set-up.
-    let htt_memory = Arc::new(Memory::dma_noncached(HTT_BYTES)?);
+    let htt_memory = Arc::new(Memory::dma_noncached(HTT_BYTES).map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?);
     let _htt_pinned = ManuallyDrop::new(htt_memory.clone());
-    domain.map(htt_memory.clone(), 0, HTT_BYTES, HTT_IOVA, dma::READ | dma::WRITE)?;
+    domain
+        .map(htt_memory.clone(), 0, HTT_BYTES, HTT_IOVA, dma::READ | dma::WRITE)
+        .map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?;
     let mut htt_arena = HttArena(NcArena { memory: htt_memory, fault: false });
-    let mut rx_ring = wcn3990::htt_rx::RxRing::new(0, HTT_RING, HTT_BUFFERS, HTT_RX_POSTED, HTT_BYTES as usize).map_err(convert)?;
-    let fw_index = rx_ring.fill(&mut htt_arena).map_err(convert)?;
+    let mut rx_ring = wcn3990::htt_rx::RxRing::new(0, HTT_RING, HTT_BUFFERS, HTT_RX_POSTED, HTT_BYTES as usize)
+        .map_err(|e| report_fail(stage, convert(e), started, &seen, Some(&engine)))?;
+    let fw_index = rx_ring.fill(&mut htt_arena).map_err(|e| report_fail(stage, convert(e), started, &seen, Some(&engine)))?;
+    crate::println!(
+        "wlan-htt: rx ring {HTT_IOVA:#x}+{HTT_BYTES:#x} len={} posted={HTT_RX_POSTED} alloc-idx={fw_index}",
+        wcn3990::htt_rx::RING_SIZE
+    );
     let mut params_sent = 0u32;
     // The step in flight, named on failure; set before each fallible call.
     let mut at: &'static str = "start";
@@ -497,7 +507,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 }
                 htt_setup_sent = true;
                 crate::println!(
-                    "wlan-htt: frag bank, rx ring ({HTT_RX_POSTED} buffers), aggr sent t={}ms",
+                    "wlan-htt: frag bank, rx ring, aggr sent t={}ms",
                     crate::time::now_ns().saturating_sub(started) / 1_000_000
                 );
             }

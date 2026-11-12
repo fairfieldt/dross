@@ -22,6 +22,12 @@ const BANK_MAX: usize = 4;
 pub const MAX_PENDING_TX: u32 = 1024 + 32;
 /// HTT_RX_RING_SIZE (= _MAX), HTT_RX_BUF_SIZE, HTT_RX_DESC_ALIGN.
 pub const RING_SIZE: u32 = 2048;
+const RING_MASK: u32 = RING_SIZE - 1;
+const _: () = assert!(RING_SIZE.is_power_of_two() && RING_SIZE >= 128);
+/// wcn3990 hw_params rx_ring_fill_level: HTT_RX_RING_FILL_LEVEL_DUAL_MAC
+/// (ring size - 1). The firmware asserted in htt_tgt_rx_host_idx_read with 64
+/// of 2048 posted (results/oneplus-6/port-20261111/wlan-scan-3/).
+pub const FILL_LEVEL: usize = RING_SIZE as usize - 1;
 pub const BUF_SIZE: usize = 2048;
 pub const DESC_ALIGN: usize = 8;
 /// sizeof(struct htt_rx_desc_v2) and its attention word (wcn3990_rx_desc_ops).
@@ -116,7 +122,7 @@ impl RxRing {
             || ring_offset + RING_SIZE as usize * 8 > buffers_offset
             || buffers_offset + count * BUF_SIZE > arena_len
             || count == 0
-            || count >= RING_SIZE as usize / 2
+            || count > FILL_LEVEL
         {
             return Err(Error::Range);
         }
@@ -132,7 +138,7 @@ impl RxRing {
         let mut b = [0; 4];
         arena.read(self.index_offset, &mut b);
         let i = u32::from_le_bytes(b);
-        if i >= RING_SIZE {
+        if i > RING_MASK {
             return Err(Error::Range);
         }
         Ok(i)
@@ -147,7 +153,7 @@ impl RxRing {
         arena.write(*offset + ATTENTION, &[0; 4]);
         let address = arena.iova() + *offset as u64;
         arena.write(self.ring_offset + at as usize * 8, &address.to_le_bytes());
-        arena.write(self.index_offset, &((at + 1) % RING_SIZE).to_le_bytes());
+        arena.write(self.index_offset, &((at + 1) & RING_MASK).to_le_bytes());
         *owned = true;
         Ok(())
     }
@@ -231,6 +237,43 @@ mod tests {
         assert_eq!(r.pop(&mut m, InOrdMsdu { paddr: 0x1234, len: 3, fw_desc: 0 }), Err(Error::Correlation));
         assert_eq!(r.pop(&mut m, InOrdMsdu { paddr: 0x1201_8000, len: 3, fw_desc: 0 }), Err(Error::Uncertain));
         assert!(RxRing::new(0, 0x1000, 0x1000, 4, 1 << 20).is_err());
+    }
+    /// What the host publishes to htt_tgt_rx_host_idx_read, checked the way a
+    /// power-of-two ring reader must: the ring length in the config is a power
+    /// of two, every published index is below it, the initial index is the
+    /// ath10k fill level (size - 1) and equals fw_idx_init_val, and the count
+    /// of posted buffers never exceeds size - 1 through many pop/re-post wraps.
+    #[test]
+    fn published_index_stays_inside_a_power_of_two_ring() {
+        const BUFFERS: usize = 0x18000;
+        let len = (BUFFERS + FILL_LEVEL * BUF_SIZE).next_multiple_of(4096);
+        let mut m = Mem(vec![0; len]);
+        let mut r = RxRing::new(0, 0x1000, BUFFERS, FILL_LEVEL, len).unwrap();
+        assert!(RxRing::new(0, 0x1000, BUFFERS, FILL_LEVEL + 1, len + BUF_SIZE).is_err(), "a full ring is refused");
+        let fw_index = r.fill(&mut m).unwrap();
+        let read = |m: &Mem| u32::from_le_bytes(m.0[..4].try_into().unwrap());
+        assert_eq!((fw_index as usize, read(&m) as usize), (FILL_LEVEL, FILL_LEVEL));
+        let cfg = rx_ring_cfg(0x1200_0000, 0x1200_1000, fw_index);
+        let ring_len = u16::from_le_bytes([cfg[20], cfg[21]]);
+        let init = u16::from_le_bytes([cfg[26], cfg[27]]);
+        assert!(ring_len.is_power_of_two() && u32::from(ring_len) == RING_SIZE);
+        assert!(init < ring_len && usize::from(init) == FILL_LEVEL);
+        // Entries [0, size-1) hold distinct posted buffers; the slot at the index is unused.
+        let mut seen = alloc::collections::BTreeSet::new();
+        for i in 0..FILL_LEVEL {
+            let a = u64::from_le_bytes(m.0[0x1000 + i * 8..0x1000 + i * 8 + 8].try_into().unwrap());
+            assert!(seen.insert(a) && a >= 0x1201_8000);
+        }
+        // Firmware hands buffers back in any order; each re-post advances the index modulo the ring.
+        for n in 0..3 * RING_SIZE as usize {
+            let slot = (n * 7) % FILL_LEVEL;
+            let at = BUFFERS + slot * BUF_SIZE;
+            m.0[at + 4..at + 8].copy_from_slice(&ATTENTION_MSDU_DONE.to_le_bytes());
+            r.pop(&mut m, InOrdMsdu { paddr: 0x1200_0000 + at as u64, len: 24, fw_desc: 0 }).unwrap();
+            let idx = read(&m);
+            assert!(idx < RING_SIZE);
+            assert_eq!(idx as usize, (FILL_LEVEL + n + 1) % RING_SIZE as usize);
+        }
     }
     #[test]
     fn in_order_indication_parses_64_bit_descriptors() {

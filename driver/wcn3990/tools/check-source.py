@@ -334,7 +334,7 @@ typedef uint64_t dma_addr_t;
 #define DECLARE_FLEX_ARRAY(t,n) struct { struct {} __empty_##n; t n[]; }
 '''
 htt_source+=rx_desc_h[rx_desc_h.index('enum rx_attention_flags'):rx_desc_h.rindex('#endif')]
-htt_source+=defines(htt_h,r'RX_HTT_HDR_STATUS_LEN|HTT_FRAG_DESC_BANK_MAX|HTT_FRAG_DESC_BANK_CFG_INFO_\w+|HTT_TX_Q_STATE_\w+|HTT_RX_BUF_SIZE|HTT_LOG2_MAX_CACHE_LINE_SIZE|HTT_MAX_CACHE_LINE_SIZE_MASK|HTT_RX_DESC_ALIGN|HTT_RX_IN_ORD_IND_INFO_\w+')
+htt_source+=defines(htt_h,r'RX_HTT_HDR_STATUS_LEN|HTT_FRAG_DESC_BANK_MAX|HTT_FRAG_DESC_BANK_CFG_INFO_\w+|HTT_TX_Q_STATE_\w+|HTT_RX_BUF_SIZE|HTT_RX_RING_SIZE\w*|HTT_RX_RING_FILL_LEVEL\w*|HTT_LOG2_MAX_CACHE_LINE_SIZE|HTT_MAX_CACHE_LINE_SIZE_MASK|HTT_RX_DESC_ALIGN|HTT_RX_IN_ORD_IND_INFO_\w+')
 for name in ['htt_h2t_msg_type','htt_q_depth_type','htt_rx_ring_flags']:
     htt_source+=enum_source(htt_h,name)+'\n'
 for name in ['htt_cmd_hdr','htt_data_tx_desc_frag','htt_msdu_ext_desc_64','htt_rx_ring_setup_hdr','htt_rx_ring_rx_desc_offsets','htt_rx_ring_setup_ring64','htt_rx_ring_setup_64','htt_frag_desc_bank_id','htt_q_state_conf','htt_frag_desc_bank_cfg64','htt_aggr_conf_v2','htt_rx_desc','htt_rx_desc_v2','htt_rx_in_ord_msdu_desc_ext']:
@@ -362,6 +362,12 @@ static void ath10k_htt_rx_desc_get_offsets(struct ath10k_hw_params *hw, struct h
 htt_source+=definition(htt_c,'ath10k_rx_desc_wcn3990_get_offsets')+'\n'
 for name in ['ath10k_htt_send_frag_desc_bank_cfg_64','ath10k_htt_fill_rx_desc_offset_64','ath10k_htt_send_rx_ring_cfg_64','ath10k_htt_h2t_aggr_cfg_msg_v2']:
     htt_source+=definition(htt_tx_c,name)+'\n'
+# wcn3990 hw_params: rx ring fill level HTT_RX_RING_FILL_LEVEL_DUAL_MAC (size - 1),
+# which htt_fixture.c uses as the alloc index after the refill.
+core_c=(ref/'drivers/net/wireless/ath/ath10k/core.c').read_text()
+wcn=core_c[core_c.index('.id = WCN3990_HW_1_0_DEV_VERSION'):]
+wcn=wcn[:wcn.index('\n\t},')]
+if '.rx_ring_fill_level = HTT_RX_RING_FILL_LEVEL_DUAL_MAC,' not in wcn:raise ValueError('wcn3990 rx_ring_fill_level')
 write('htt-source.h',htt_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
 command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),str(HERE/'scan_fixture.c'),str(HERE/'regd_fixture.c'),str(HERE/'htt_fixture.c'),'-o',str(out/'source-fixture')]

@@ -186,7 +186,7 @@ fn main() {
         assert_eq!(bytes, vectors["wmi-start-constants"], "wmi-start-constants");
         use wcn3990::htt_rx as h;
         assert_eq!(h::frag_desc_bank(0x1201_0000), vectors["htt-frag-desc-bank"], "htt-frag-desc-bank");
-        assert_eq!(h::rx_ring_cfg(0x1200_0000, 0x1200_1000, 64), vectors["htt-rx-ring-cfg"], "htt-rx-ring-cfg");
+        assert_eq!(h::rx_ring_cfg(0x1200_0000, 0x1200_1000, h::FILL_LEVEL as u16), vectors["htt-rx-ring-cfg"], "htt-rx-ring-cfg");
         assert_eq!(h::aggr_cfg(), vectors["htt-aggr-cfg"], "htt-aggr-cfg");
         let layout: Vec<u32> = vec![
             h::RX_DESC_BYTES as u32,

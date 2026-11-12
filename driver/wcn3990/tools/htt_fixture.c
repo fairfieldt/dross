@@ -17,7 +17,8 @@ void htt_vectors(void) {
     static struct {struct {unsigned long fw_features[1];} fw_file;} fw;
     static struct ath10k ar = {.hw_params = {.continuous_frag_desc = true, .rx_desc_ops = &ops}};
     static struct ath10k_htt htt;
-    static u32 alloc_idx = 64; /* after a 64-buffer refill */
+    /* After ath10k_htt_rx_ring_refill with wcn3990 rx_ring_fill_level. */
+    static u32 alloc_idx = HTT_RX_RING_FILL_LEVEL_DUAL_MAC;
     ar.running_fw = (void *)&fw;
     htt.ar = &ar;
     htt.eid = 1;
@@ -26,7 +27,7 @@ void htt_vectors(void) {
     htt.rx_ring.alloc_idx.vaddr = &alloc_idx;
     htt.rx_ring.alloc_idx.paddr = 0x12000000;
     htt.rx_ring.base_paddr = 0x12001000;
-    htt.rx_ring.size = 2048;
+    htt.rx_ring.size = HTT_RX_RING_SIZE;
     ath10k_htt_send_frag_desc_bank_cfg_64(&htt);
     hex("htt-frag-desc-bank", htt_last->data, htt_last->len);
     ath10k_htt_send_rx_ring_cfg_64(&htt);
