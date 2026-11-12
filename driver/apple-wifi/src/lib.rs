@@ -37,3 +37,4 @@ pub(crate) fn be32(b: &[u8], at: usize) -> u32 {
 }
 
 pub mod ram;
+pub mod pcie;

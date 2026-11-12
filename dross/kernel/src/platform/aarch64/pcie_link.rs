@@ -2,7 +2,8 @@
 //! Bootstrap scope for one trusted Wi-Fi/Bluetooth cold-link sequencer.
 //! The trusted carrier uses root/Wi-Fi ECAM for fixed bus, measured BAR,
 //! bridge-window, selector and MSE-only actions. Bluetooth and one fixed4KiB
-//! BAR0 chip-register page stay read-only. ECAM/port restrictions are code
+//! BAR0 chip-register page stay read-only for the cold-link sequence; the
+//! Wi-Fi driver receives separate whole-BAR0 and BAR2 windows. ECAM/port restrictions are code
 //! restrictions within page-granular grants, not per-register kernel ACLs.
 //! DART is exclusively kernel-owned; profile6 exports no DART page.
 //! No IRQ, DMA, MSI or independent PMGR/GPIO/SMC owner.
@@ -62,6 +63,17 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
                 size: inventory::PAGE,
             })),
             access,
+        ));
+    }
+    // Wi-Fi driver windows: the whole BAR0 register block and BAR2 device
+    // memory at the fixed measured placement (bus c0000000 -> CPU 6c0000000).
+    // Device DMA stays behind the kernel-owned DART domain.
+    for (name, base, size) in [("bar0rw", 0x6c1000000u64, 0x10000u64), ("tcm", 0x6c0000000, 0x1000000)] {
+        super::devices::delegate_mmio_window(base, size);
+        description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
+        grants.push(Entry::with_rights(
+            Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size })),
+            rights::READ | rights::WRITE | rights::TRANSFER,
         ));
     }
     let (producer, consumer) = ChannelEnd::pair();

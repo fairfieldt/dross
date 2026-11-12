@@ -119,6 +119,29 @@ impl<C: Calls> Drop for Caller<C> {
     }
 }
 
+impl Caller<Syscalls> {
+    /// One further owned contiguous region at `iova`, after the fixed probe map
+    /// and before any endpoint bus mastering.
+    pub fn map_extra(&mut self, memory: &Memory, length: u64, iova: u64) -> Result<(), Error> {
+        if self.state != State::Mapped {
+            return Err(Error::Busy);
+        }
+        let domain = self.domain.as_ref().ok_or(Error::BadHandle)?;
+        sys::raw(
+            number::DMA_MAP,
+            [
+                domain.as_handle().as_raw().0 as u64,
+                memory.as_handle().as_raw().0 as u64,
+                0,
+                length,
+                iova,
+                dma::READ | dma::WRITE,
+            ],
+        )
+        .map(|_| ())
+    }
+}
+
 /// Fixed syscall transport; the A64 fixture substitutes only the DMA backend,
 /// retaining the same packing, return handling and actual owned Memory code.
 pub trait Raw {

@@ -45,6 +45,7 @@ dross-abi = { path = "../../abi" }
 apple-pmgr = { path = "../apple-pmgr", default-features = false }
 apple-pinctrl = { path = "../apple-pinctrl", default-features = false }
 apple-smc = { path = "../apple-smc", default-features = false }
+apple-wifi = { path = "../../../driver/apple-wifi" }
 
 [[bin]]
 name = "apple-pcie-deny"
