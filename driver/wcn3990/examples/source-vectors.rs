@@ -163,6 +163,27 @@ fn main() {
         let countries: Vec<u8> =
             ath_regd::COUNTRIES.iter().flat_map(|c| [c.0.to_le_bytes(), c.1.to_le_bytes(), c.2].concat()).collect();
         assert_eq!(countries, vectors["ath-countries"], "ath-countries");
+        assert_eq!(s::pdev_set_param(s::pdev_param::RX_CHAIN_MASK, 3), vectors["wmi-pdev-set-param"], "wmi-pdev-set-param");
+        let start: Vec<u32> = vec![
+            s::PDEV_SET_PARAM_CMDID,
+            s::CHAN_INFO_EVENTID,
+            0x26,
+            s::CHAN_INFO_BYTES as u32,
+            s::pdev_param::PMF_QOS,
+            s::pdev_param::DYNAMIC_BW,
+            s::pdev_param::BURST_ENABLE,
+            s::pdev_param::IDLE_PS_CONFIG,
+            s::pdev_param::TX_CHAIN_MASK,
+            s::pdev_param::RX_CHAIN_MASK,
+            s::pdev_param::ARP_AC_OVERRIDE,
+            s::pdev_param::ANI_ENABLE,
+            s::SERVICE_BURST,
+            3,
+            u32::from(s::HTT_VERSION_REQUEST[0]),
+            0,
+        ];
+        let bytes: Vec<u8> = start.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["wmi-start-constants"], "wmi-start-constants");
     }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();

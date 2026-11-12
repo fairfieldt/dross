@@ -257,11 +257,17 @@ scan_source+=defines(wtlv_h,r'WMI_TLV_CMD|WMI_TLV_EV|WMI_TLV_MGMT_RX_NUM_RSSI')
 scan_source+=defines(core_h,r'ATH10K_SCAN_ID|ATH10K_DEFAULT_NOISE_FLOOR')
 for name in ['wmi_phy_mode','wmi_scan_event_type','wmi_scan_priority','wmi_vdev_type','wmi_vdev_subtype']:
     scan_source+=enum_source(wmi_h,name)+'\n'
+scan_source+=defines(wmi_h,r'WMI_MAX_SPATIAL_STREAM')
+htt_h=(ref/'drivers/net/wireless/ath/ath10k/htt.h').read_text()
+for name in ['htt_h2t_msg_type','htt_tlv_t2h_msg_type']:
+    scan_source+=enum_source(htt_h,name)+'\n'
+for name in ['wmi_tlv_pdev_param','wmi_tlv_service']:
+    scan_source+=enum_source(wtlv_h,name)+'\n'
 for name in ['wmi_tlv_grp_id','wmi_tlv_cmd_id','wmi_tlv_event_id','wmi_tlv_tag']:
     scan_source+=enum_source(wtlv_h,name)+'\n'
 for name in ['wmi_mac_addr','wmi_ssid_arg','wmi_bssid_arg','wmi_start_scan_arg','wmi_start_scan_common','wmi_ssid','wmi_channel','wmi_channel_arg','wmi_scan_chan_list_arg','wmi_vdev_create_cmd','wmi_scan_event']:
     scan_source+=struct_source(wmi_h,name)+'\n'
-for name in ['wmi_tlv','wmi_tlv_start_scan_cmd','wmi_tlv_scan_chan_list_cmd','wmi_tlv_pdev_set_rd_cmd','wmi_tlv_mgmt_rx_ev']:
+for name in ['wmi_tlv','wmi_tlv_start_scan_cmd','wmi_tlv_scan_chan_list_cmd','wmi_tlv_pdev_set_rd_cmd','wmi_tlv_mgmt_rx_ev','wmi_tlv_pdev_set_param_cmd','wmi_tlv_chan_info_event']:
     scan_source+=struct_source(wtlv_h,name)+'\n'
 scan_source+='''
 struct sk_buff {unsigned char *data;unsigned len;};
@@ -286,7 +292,7 @@ def definition(text,name):
     return body if body.startswith('static') else 'static '+body
 for name in ['ath10k_wmi_start_scan_verify','ath10k_wmi_put_start_scan_common','ath10k_wmi_start_scan_init','ath10k_wmi_put_wmi_channel']:
     scan_source+=definition(wmi_c,name)+'\n'
-for name in ['ath10k_wmi_tlv_op_gen_pdev_set_rd','ath10k_wmi_tlv_op_gen_scan_chan_list','ath10k_wmi_tlv_op_gen_vdev_create','ath10k_wmi_tlv_op_gen_start_scan']:
+for name in ['ath10k_wmi_tlv_op_gen_pdev_set_rd','ath10k_wmi_tlv_op_gen_pdev_set_param','ath10k_wmi_tlv_op_gen_scan_chan_list','ath10k_wmi_tlv_op_gen_vdev_create','ath10k_wmi_tlv_op_gen_start_scan']:
     scan_source+=function_source(wtlv_c,name)+'\n'
 write('scan-source.h',scan_source)
 # ath regulatory tables (regd_common.h), as ath_regd_init reads them.

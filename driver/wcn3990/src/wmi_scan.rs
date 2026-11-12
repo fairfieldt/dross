@@ -242,6 +242,77 @@ pub fn start_passive_scan(vdev: u32, freqs: &[u16]) -> Result<Vec<u8>> {
     Ok(pad4(out))
 }
 
+/// wmi-tlv.h enum wmi_tlv_pdev_param values ath10k_start sets.
+pub mod pdev_param {
+    pub const TX_CHAIN_MASK: u32 = 0x1;
+    pub const RX_CHAIN_MASK: u32 = 0x2;
+    pub const DYNAMIC_BW: u32 = 0xa;
+    pub const PMF_QOS: u32 = 0x22;
+    pub const ARP_AC_OVERRIDE: u32 = 0x23;
+    pub const ANI_ENABLE: u32 = 0x25;
+    pub const IDLE_PS_CONFIG: u32 = 0x2c;
+    pub const BURST_ENABLE: u32 = 0x30;
+}
+pub const PDEV_SET_PARAM_CMDID: u32 = 0x4003;
+pub const CHAN_INFO_EVENTID: u32 = 0x4002;
+const TAG_PDEV_SET_PARAM_CMD: u16 = 0x52;
+const TAG_CHAN_INFO_EVENT: u16 = 0x26;
+pub const CHAN_INFO_BYTES: usize = 52;
+/// enum wmi_tlv_service WMI_TLV_SERVICE_BURST; wmi.h WMI_MAX_SPATIAL_STREAM.
+pub const SERVICE_BURST: u32 = 37;
+const MAX_SPATIAL_STREAM: u32 = 3;
+/// ath10k_wmi_tlv_op_gen_pdev_set_param.
+pub fn pdev_set_param(param: u32, value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, TAG_PDEV_SET_PARAM_CMD, &words(&[0, param, value]));
+    out
+}
+/// The pdev parameters ath10k_start sets on TLV firmware, in its order, with
+/// the service-dependent ones this firmware advertises: PMF QoS, dynamic
+/// bandwidth, burst off (WMI_SERVICE_BURST), idle power-save config, the
+/// tx/rx chain masks from num_rf_chains (__ath10k_set_antenna), ARP AC
+/// override 0 and ANI on. Spoofed-MAC OUI and adaptive OCS/CCA are not here.
+pub fn start_params(svc: &wmi::ServiceReady) -> Vec<(&'static str, u32, u32)> {
+    let chains = (1u32 << svc.num_rf_chains.min(MAX_SPATIAL_STREAM)) - 1;
+    let mut out = alloc::vec![("pmf qos", pdev_param::PMF_QOS, 1), ("dynamic bw", pdev_param::DYNAMIC_BW, 1)];
+    if svc.enabled(SERVICE_BURST, (svc.services.len() * 4) as u32) {
+        out.push(("burst", pdev_param::BURST_ENABLE, 0));
+    }
+    out.extend([
+        ("idle ps", pdev_param::IDLE_PS_CONFIG, 1),
+        ("tx chains", pdev_param::TX_CHAIN_MASK, chains),
+        ("rx chains", pdev_param::RX_CHAIN_MASK, chains),
+        ("arp ac", pdev_param::ARP_AC_OVERRIDE, 0),
+        ("ani", pdev_param::ANI_ENABLE, 1),
+    ]);
+    out
+}
+/// One WMI_TLV_CHAN_INFO_EVENTID (ath10k_wmi_tlv_op_pull_ch_info_ev).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChanInfo {
+    pub err: u32,
+    pub freq: u32,
+    pub flags: u32,
+    pub noise_floor: i32,
+    pub rx_clear: u32,
+    pub cycles: u32,
+    pub rx_frames: u32,
+}
+pub fn parse_chan_info(body: &[u8]) -> Result<ChanInfo> {
+    let ev = find(body, TAG_CHAN_INFO_EVENT)?.ok_or(Error::Missing)?;
+    if ev.len() < CHAN_INFO_BYTES {
+        return Err(Error::Length);
+    }
+    let w = |i: usize| le32(&ev[i * 4..i * 4 + 4]);
+    Ok(ChanInfo { err: w(0)?, freq: w(1)?, flags: w(2)?, noise_floor: w(3)? as i32, rx_clear: w(4)?, cycles: w(5)?, rx_frames: w(8)? })
+}
+/// htt.h HTT_H2T_MSG_TYPE_VERSION_REQ: ath10k_htt_h2t_ver_req_msg's 4 bytes.
+pub const HTT_VERSION_REQUEST: [u8; 4] = [0; 4];
+/// HTT_TLV_T2H_MSG_TYPE_VERSION_CONF: (major, minor).
+pub fn htt_version(payload: &[u8]) -> Option<(u8, u8)> {
+    (payload.len() >= 4 && payload[0] == 0).then(|| (payload[2], payload[1]))
+}
+
 fn find(body: &[u8], wanted: u16) -> Result<Option<&[u8]>> {
     Ok(wmi::tlvs(body)?.into_iter().find(|(t, _)| *t == wanted).map(|(_, v)| v))
 }
@@ -365,6 +436,27 @@ mod tests {
         assert_eq!((ch(1).mode, ch(36).mode), (MODE_11G, MODE_11A));
         let clipped = world_channels(5170, 5330);
         assert_eq!(clipped.iter().filter(|c| c.freq > 5000).count(), 8);
+    }
+    #[test]
+    fn start_params_follow_ath10k_start_and_chan_info_parses() {
+        let mut svc = wmi::ServiceReady { num_rf_chains: 2, services: alloc::vec![0; 32], ..Default::default() };
+        let names: Vec<_> = start_params(&svc).iter().map(|p| (p.0, p.2)).collect();
+        assert_eq!(
+            names,
+            [("pmf qos", 1), ("dynamic bw", 1), ("idle ps", 1), ("tx chains", 3), ("rx chains", 3), ("arp ac", 0), ("ani", 1)]
+        );
+        // WMI_SERVICE_BURST (37): word 37/4, bit 37%4 -> burst off is inserted.
+        svc.services[9] = 1 << 1;
+        svc.num_rf_chains = 4;
+        let p = start_params(&svc);
+        assert_eq!((p[2].0, p[2].2, p[4].2), ("burst", 0, 7), "chains capped at WMI_MAX_SPATIAL_STREAM");
+        let mut ev = Vec::new();
+        tlv(&mut ev, TAG_CHAN_INFO_EVENT, &words(&[0, 2412, 1, (-96i32) as u32, 10, 100, 0, 0, 7, 0, 0, 0, 19]));
+        let c = parse_chan_info(&ev).unwrap();
+        assert_eq!((c.freq, c.noise_floor, c.rx_clear, c.cycles, c.rx_frames), (2412, -96, 10, 100, 7));
+        assert_eq!(parse_chan_info(&ev[..20]), Err(Error::Length));
+        assert_eq!(htt_version(&[0, 1, 3, 0]), Some((3, 1)));
+        assert_eq!(htt_version(&[1, 1, 3, 0]), None);
     }
     fn frame(subtype: u16, bssid: [u8; 6], ies: &[u8]) -> Vec<u8> {
         let mut f = Vec::new();
