@@ -401,6 +401,11 @@ pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->
 pub fn wlan_start(session:Handle)->Result<u64>{
     syscall(n::WLAN_START,[session.0 as u64,0,0,0,0,0])
 }
+/// As wlan_start, with the read-only network key boot module (SSID + PMK) for
+/// the WPA2 handshake after association.
+pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
+    syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
+}
 /// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
 /// power/PAS, shared-memory write, payload or caller-selected range returns.
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {

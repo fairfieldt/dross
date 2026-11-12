@@ -114,7 +114,11 @@ fn main(handle: Handle) -> i32 {
     );
     let Ok(session) = result else { retain_until_reset() };
     // Copy engines, HTC and WMI in their own watchdog window after mission mode.
-    let started = sys::wlan_start(session);
+    // An image made by tools/wifi-key-image.py carries the network key module.
+    let started = match boot.handle("firmware/wifikey") {
+        Some(key) => sys::wlan_start_with_key(session, key),
+        None => sys::wlan_start(session),
+    };
     println!("RMTFS WLAN start {started:?} elapsed_ns={}", sys::clock().saturating_sub(start));
     match started {
         Ok(_) => {

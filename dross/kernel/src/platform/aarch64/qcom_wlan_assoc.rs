@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Association with one WPA2-PSK BSS after the scan, in the order mac80211
-//! drives ath10k (Linux v6.12): ath10k_add_interface's vdev parameters, the
-//! beacon interval (bss_info_changed), vdev start on the BSS channel, peer
-//! create for the AP (sta_state NOTEXIST->NONE, confirmed by HTT peer map),
-//! open-system authentication and the association request through WMI
-//! management TX, with mac80211's 200 ms timeouts and 3 tries. A successful
-//! association ends with a deauthentication: no key handshake yet.
-//! The SSID comes from the build (DROSS_WIFI_SSID); nothing else does.
+//! and wpa_supplicant drive ath10k (Linux v6.12):
+//! - ath10k_add_interface's vdev parameters and the beacon interval;
+//! - vdev start on the BSS channel; peer create for the AP (HTT peer map);
+//! - open-system authentication and the association request through WMI
+//!   management TX, with mac80211's 200 ms timeouts and 3 tries;
+//! - with a network key module: ath10k_bss_assoc (peer assoc, vdev up), the
+//!   EAPOL 4-way handshake over HTT data TX/RX (wpa_supplicant's wpa.c:
+//!   SNonce, PTK, message 2, message 3 MIC/replay/ANonce/RSN checks and GTK
+//!   unwrap, message 4), then ath10k_set_key for the pairwise and group keys
+//!   and ath10k_station_authorize.
+//! Without a key module a successful association ends with a deauthentication.
+//! No key material is printed.
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use dross_abi::Error;
-use wcn3990::{ieee80211 as f, wmi, wmi_scan as s, wmi_sta as t};
+use wcn3990::{eapol, htt_tx, ieee80211 as f, wifi_key::NetworkKey, wmi, wmi_scan as s, wmi_sta as t, wpa};
 
-/// The network to join, read from the host's network list at build time.
+/// The network to join when no key module names one (stage 1 builds).
 pub(super) const TARGET_SSID: Option<&str> = option_env!("DROSS_WIFI_SSID");
 const VDEV: u32 = 0;
 /// mac80211 hw.conf.listen_interval = ath10k's max_listen_interval.
@@ -22,6 +27,12 @@ const TRIES: u32 = 3;
 /// Bound on vdev start response and peer map, and on the leaving deauth.
 const STEP_NS: u64 = 1_000_000_000;
 const LEAVE_NS: u64 = 300_000_000;
+/// Waits for EAPOL messages 1 and 3 from the AP (its own retry period is ~1 s).
+const EAPOL_NS: u64 = 3_000_000_000;
+/// Message 4 TX completion before the pairwise key goes in, then each
+/// install-key completion (ath10k_install_key waits 3 s).
+const MSG4_NS: u64 = 300_000_000;
+const KEY_NS: u64 = 3_000_000_000;
 
 /// The strongest BSS of the target network seen in the scan.
 pub(super) struct Target {
@@ -31,9 +42,10 @@ pub(super) struct Target {
 }
 pub(super) enum Action {
     Wmi(&'static str, Vec<u8>),
-    /// A management frame for WMI management TX with its descriptor ID (the
-    /// caller supplies the DMA buffer).
+    /// A management frame for WMI management TX with its descriptor ID.
     Mgmt(&'static str, u32, Vec<u8>),
+    /// A native-wifi data frame for HTT TX with its MSDU ID, sent unencrypted.
+    Data(&'static str, u16, Vec<u8>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -41,8 +53,22 @@ enum State {
     PeerMap,
     Auth,
     Assoc,
+    Msg1,
+    Msg3,
+    Msg4,
+    KeyPairwise,
+    KeyGroup,
     Leave,
     Done,
+}
+struct FourWay {
+    ptk: wpa::Ptk,
+    anonce: [u8; 32],
+    snonce: [u8; 32],
+    replay: [u8; 8],
+    version: u8,
+    gtk: Option<eapol::Gtk>,
+    msg4: Option<u16>,
 }
 pub(super) struct Assoc {
     mac: [u8; 6],
@@ -58,6 +84,11 @@ pub(super) struct Assoc {
     /// ath10k_wmi_mgmt_tx_alloc_msdu_id: IDs from 0.
     next_desc: u32,
     leave_desc: Option<u32>,
+    next_msdu: u16,
+    key: Option<NetworkKey>,
+    way: Option<FourWay>,
+    eapol_rx: u32,
+    authorized: bool,
 }
 fn mac_text(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -69,18 +100,19 @@ fn ms(t: u64) -> u64 {
     t / 1_000_000
 }
 impl Assoc {
-    pub(super) fn new(mac: [u8; 6], target: Target, now: u64) -> Result<Self, Error> {
+    pub(super) fn new(mac: [u8; 6], target: Target, key: Option<NetworkKey>, now: u64) -> Result<Self, Error> {
         let bssid = target.beacon.bssid;
         let rsn = target.beacon.elements.rsn.as_deref().map(f::parse_rsn);
         let ok = matches!(rsn, Some(Ok(ref r)) if r.psk_ccmp());
         crate::println!(
-            "wlan-assoc: target {} ch={} rssi={} bi={} cap={:#x} rsn-psk-ccmp={}",
+            "wlan-assoc: target {} ch={} rssi={} bi={} cap={:#x} rsn-psk-ccmp={} key={}",
             mac_text(bssid),
             target.channel,
             target.rssi,
             target.beacon.beacon_interval,
             target.beacon.capability,
-            ok
+            ok,
+            key.is_some()
         );
         if !ok {
             return Err(Error::NotSupported);
@@ -102,7 +134,25 @@ impl Assoc {
             actions.push_back(Action::Wmi(name, wmi::command(t::cmd::VDEV_SET_PARAM, &t::vdev_set_param(VDEV, p, v))));
         }
         actions.push_back(Action::Wmi("vdev start", wmi::command(t::cmd::VDEV_START_REQUEST, &t::vdev_start(VDEV, bi, 0, &ch))));
-        Ok(Self { mac, bssid, target, state: State::VdevStart, since: now, tries: 0, actions, aid: 0, outcome: None, mgmt_rx: 0, next_desc: 0, leave_desc: None })
+        Ok(Self {
+            mac,
+            bssid,
+            target,
+            state: State::VdevStart,
+            since: now,
+            tries: 0,
+            actions,
+            aid: 0,
+            outcome: None,
+            mgmt_rx: 0,
+            next_desc: 0,
+            leave_desc: None,
+            next_msdu: 0,
+            key,
+            way: None,
+            eapol_rx: 0,
+            authorized: false,
+        })
     }
     pub(super) fn next_action(&mut self) -> Option<Action> {
         self.actions.pop_front()
@@ -110,16 +160,31 @@ impl Assoc {
     pub(super) fn outcome(&self) -> Option<Result<u16, Error>> {
         self.outcome
     }
+    pub(super) fn authorized(&self) -> bool {
+        self.authorized
+    }
     fn fail(&mut self, why: &str, e: Error) {
-        crate::println!("wlan-assoc: failed {why} state={:?} mgmt-rx={}", self.state, self.mgmt_rx);
+        crate::println!(
+            "wlan-assoc: failed {why} state={:?} mgmt-rx={} eapol-rx={}",
+            self.state,
+            self.mgmt_rx,
+            self.eapol_rx
+        );
         self.state = State::Done;
         self.outcome = Some(Err(e));
+        self.way = None;
     }
     fn mgmt(&mut self, name: &'static str, frame: Vec<u8>) -> u32 {
         let desc = self.next_desc;
         self.next_desc += 1;
         self.actions.push_back(Action::Mgmt(name, desc, frame));
         desc
+    }
+    fn data(&mut self, name: &'static str, eapol: &[u8]) -> u16 {
+        let id = self.next_msdu;
+        self.next_msdu = self.next_msdu.wrapping_add(1);
+        self.actions.push_back(Action::Data(name, id, htt_tx::eapol_frame(self.bssid, self.mac, eapol)));
+        id
     }
     fn send_auth(&mut self, now: u64) {
         self.state = State::Auth;
@@ -137,6 +202,12 @@ impl Assoc {
             }
             Err(_) => self.fail("building the association request", Error::InvalidArgs),
         }
+    }
+    fn leave(&mut self, now: u64) {
+        self.state = State::Leave;
+        self.since = now;
+        let desc = self.mgmt("deauth", f::deauth(self.bssid, self.mac, f::REASON_DEAUTH_LEAVING));
+        self.leave_desc = Some(desc);
     }
     /// HTT peer map: ath10k_wait_for_peer_created.
     pub(super) fn peer_map(&mut self, p: t::PeerMap, now: u64) {
@@ -168,7 +239,13 @@ impl Assoc {
             },
             t::event::MGMT_TX_COMPLETION => {
                 if let Ok(c) = t::parse_mgmt_tx_compl(body) {
-                    crate::println!("wlan-assoc: tx desc={} status={} ({}) t={}ms", c.desc_id, c.status, if c.status == 0 { "ack" } else { "no ack" }, ms(now));
+                    crate::println!(
+                        "wlan-assoc: tx desc={} status={} ({}) t={}ms",
+                        c.desc_id,
+                        c.status,
+                        if c.status == 0 { "ack" } else { "no ack" },
+                        ms(now)
+                    );
                     if self.state == State::Leave && self.leave_desc == Some(c.desc_id) {
                         self.state = State::Done;
                         self.outcome = Some(Ok(self.aid));
@@ -176,15 +253,19 @@ impl Assoc {
                 }
             }
             t::event::PEER_STA_KICKOUT => crate::println!("wlan-assoc: peer kickout t={}ms", ms(now)),
+            t::event::PEER_ASSOC_CONF => crate::println!("wlan-assoc: peer assoc conf t={}ms", ms(now)),
+            t::event::VDEV_INSTALL_KEY_COMPLETE => {
+                crate::println!("wlan-4way: install key complete ({:?}) t={}ms", self.state, ms(now));
+                self.key_installed(now);
+            }
             s::event::MGMT_RX => {
                 self.mgmt_rx += 1;
                 let Ok(rx) = s::parse_mgmt_rx(body) else { return };
                 if rx.dropped() {
                     return;
                 }
-                match f::parse_reply(rx.frame, self.mac, self.bssid) {
-                    Ok(Some(reply)) => self.reply(reply, rx.rssi(), now),
-                    _ => {}
+                if let Ok(Some(reply)) = f::parse_reply(rx.frame, self.mac, self.bssid) {
+                    self.reply(reply, rx.rssi(), now);
                 }
             }
             _ => {}
@@ -213,17 +294,198 @@ impl Assoc {
                     return self.fail("association refused", Error::AccessDenied);
                 }
                 self.aid = aid;
-                // No 4-way handshake in this stage: leave cleanly.
-                self.state = State::Leave;
-                self.since = now;
-                let desc = self.mgmt("deauth", f::deauth(self.bssid, self.mac, f::REASON_DEAUTH_LEAVING));
-                self.leave_desc = Some(desc);
+                if self.key.is_none() {
+                    // No key module: leave cleanly.
+                    return self.leave(now);
+                }
+                self.bss_assoc(capability, now);
             }
             (_, f::Reply::Deauth { reason }) | (_, f::Reply::Disassoc { reason }) => {
                 crate::println!("wlan-assoc: {:?} from the AP reason={reason} t={}ms", reply, ms(now));
-                if matches!(self.state, State::Auth | State::Assoc) {
+                if !matches!(self.state, State::Leave | State::Done) {
                     self.fail("dropped by the AP", Error::AccessDenied);
                 }
+            }
+            _ => {}
+        }
+    }
+    /// ath10k_bss_assoc: peer assoc for the AP, then vdev up.
+    fn bss_assoc(&mut self, capability: u16, now: u64) {
+        let e = &self.target.beacon.elements;
+        let mut rates = e.rates.clone().unwrap_or_default();
+        rates.extend_from_slice(e.ext_rates.as_deref().unwrap_or(&[]));
+        let band_2ghz = self.target.channel <= 14;
+        let pa = t::PeerAssoc {
+            vdev: VDEV,
+            mac: self.bssid,
+            aid: u32::from(self.aid),
+            flags: t::peer_flag::AUTH | t::peer_flag::NEED_PTK_4_WAY,
+            caps: u32::from(capability),
+            listen_interval: 1,
+            nss: 1,
+            phymode: u32::from(if band_2ghz { s::MODE_11G } else { s::MODE_11A }),
+            legacy_rates: t::legacy_rates(band_2ghz, &rates),
+        };
+        match t::peer_assoc(&pa) {
+            Ok(cmd) => {
+                crate::println!("wlan-assoc: peer assoc rates={} flags={:#x}", pa.legacy_rates.len(), pa.flags);
+                self.actions.push_back(Action::Wmi("peer assoc", wmi::command(t::cmd::PEER_ASSOC, &cmd)));
+                self.actions.push_back(Action::Wmi(
+                    "vdev up",
+                    wmi::command(t::cmd::VDEV_UP, &t::vdev_up(VDEV, u32::from(self.aid), self.bssid)),
+                ));
+                self.state = State::Msg1;
+                self.since = now;
+            }
+            Err(_) => self.fail("peer assoc", Error::InvalidArgs),
+        }
+    }
+    /// An EAPOL frame from the AP (HTT RX, native wifi or offloaded).
+    pub(super) fn eapol(&mut self, bytes: &[u8], now: u64) {
+        self.eapol_rx += 1;
+        let Ok(k) = eapol::parse(bytes) else {
+            crate::println!("wlan-4way: unreadable EAPOL ({} bytes)", bytes.len());
+            return;
+        };
+        let info = k.key_info;
+        let ack = info & eapol::KEY_INFO_ACK != 0;
+        let mic = info & eapol::KEY_INFO_MIC != 0;
+        let pairwise = info & eapol::KEY_INFO_PAIRWISE != 0;
+        if info & eapol::KEY_INFO_VERSION_MASK != eapol::KEY_INFO_VERSION_HMAC_SHA1_AES || !pairwise || !ack {
+            crate::println!("wlan-4way: ignored key frame info={info:#06x} t={}ms", ms(now));
+            return;
+        }
+        match (self.state, mic) {
+            (State::Msg1 | State::Msg3, false) => self.message_1(&k, now),
+            (State::Msg3, true) => self.message_3(bytes, &k, now),
+            _ => crate::println!("wlan-4way: key frame info={info:#06x} in {:?} ignored", self.state),
+        }
+    }
+    fn message_1(&mut self, k: &eapol::KeyFrame, now: u64) {
+        if self.key.is_none() {
+            return;
+        }
+        // wpa_supplicant keeps its SNonce while the ANonce is unchanged.
+        let snonce = match self.way.as_ref() {
+            Some(w) if w.anonce == k.nonce => w.snonce,
+            _ => {
+                let mut n = [0u8; 32];
+                if crate::random::fill(&mut n).is_err() {
+                    return self.fail("no entropy for the SNonce", Error::NotSupported);
+                }
+                n
+            }
+        };
+        let Some(key) = self.key.as_ref() else { return };
+        let ptk = wpa::ptk(&key.pmk, self.bssid, self.mac, &k.nonce, &snonce);
+        let msg2 = eapol::message_2(k.protocol_version, k.replay, &snonce, &f::RSN_PSK_CCMP, &ptk.kck);
+        crate::println!(
+            "wlan-4way: msg1 version={} info={:#06x} replay={} t={}ms",
+            k.protocol_version,
+            k.key_info,
+            u64::from_be_bytes(k.replay),
+            ms(now)
+        );
+        self.way = Some(FourWay { ptk, anonce: k.nonce, snonce, replay: k.replay, version: k.protocol_version, gtk: None, msg4: None });
+        let id = self.data("eapol msg2", &msg2);
+        crate::println!("wlan-4way: msg2 queued msdu={id} bytes={}", msg2.len());
+        self.state = State::Msg3;
+        self.since = now;
+    }
+    fn message_3(&mut self, bytes: &[u8], k: &eapol::KeyFrame, now: u64) {
+        // Taken while checked: a failure drops (and zeroes) the PTK.
+        let Some(mut w) = self.way.take() else { return };
+        let needed = eapol::KEY_INFO_INSTALL | eapol::KEY_INFO_ENCRYPTED_KEY_DATA | eapol::KEY_INFO_SECURE;
+        if k.key_info & needed != needed {
+            crate::println!("wlan-4way: msg3 info={:#06x} lacks install/secure/encrypted", k.key_info);
+            self.way = Some(w);
+            return;
+        }
+        if !eapol::verify_mic(&w.ptk.kck, bytes) {
+            crate::println!("wlan-4way: msg3 MIC mismatch (wrong passphrase or PMK)");
+            return self.fail("message 3 MIC", Error::AccessDenied);
+        }
+        if k.replay <= w.replay || k.nonce != w.anonce {
+            crate::println!("wlan-4way: msg3 replay/ANonce check failed");
+            return self.fail("message 3 replay or ANonce", Error::AccessDenied);
+        }
+        let (rsn, gtk) = match eapol::message_3_key_data(&w.ptk.kek, k) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::println!("wlan-4way: msg3 key data {e:?}");
+                return self.fail("message 3 key data", Error::InvalidArgs);
+            }
+        };
+        let beacon_rsn = self.target.beacon.elements.rsn.as_deref().unwrap_or(&[]);
+        let rsn_body = if rsn.first() == Some(&0x30) { &rsn[2.min(rsn.len())..] } else { &rsn[..] };
+        let rsn_match = rsn_body == beacon_rsn;
+        crate::println!(
+            "wlan-4way: msg3 mic ok replay={} rsn-match={rsn_match} gtk id={} tx={} len={} t={}ms",
+            u64::from_be_bytes(k.replay),
+            gtk.key_id,
+            gtk.tx,
+            gtk.key.len(),
+            ms(now)
+        );
+        if !rsn_match {
+            return self.fail("message 3 RSN element differs from the beacon", Error::AccessDenied);
+        }
+        if gtk.key.len() != 16 {
+            return self.fail("group key length", Error::NotSupported);
+        }
+        let msg4 = eapol::message_4(w.version, k.replay, &w.ptk.kck);
+        let id = self.data("eapol msg4", &msg4);
+        w.replay = k.replay;
+        w.gtk = Some(gtk);
+        w.msg4 = Some(id);
+        self.way = Some(w);
+        crate::println!("wlan-4way: msg4 queued msdu={id}");
+        self.state = State::Msg4;
+        self.since = now;
+    }
+    /// HTT TX completion for data frames.
+    pub(super) fn tx_done(&mut self, c: &htt_tx::TxCompl, now: u64) {
+        crate::println!("wlan-4way: htt tx status={} msdus={:?} t={}ms", c.status, c.msdu_ids, ms(now));
+        if self.state == State::Msg4 && self.way.as_ref().and_then(|w| w.msg4).is_some_and(|id| c.msdu_ids.contains(&id)) {
+            self.install_pairwise(now);
+        }
+    }
+    /// ath10k_set_key (SET_KEY, pairwise): the TK for the AP peer.
+    fn install_pairwise(&mut self, now: u64) {
+        let Some(w) = self.way.as_ref() else { return };
+        match t::install_key(VDEV, self.bssid, 0, t::KEY_PAIRWISE, &w.ptk.tk) {
+            Ok(cmd) => {
+                self.actions.push_back(Action::Wmi("key pairwise", wmi::command(t::cmd::VDEV_INSTALL_KEY, &cmd)));
+                self.state = State::KeyPairwise;
+                self.since = now;
+            }
+            Err(_) => self.fail("pairwise key", Error::InvalidArgs),
+        }
+    }
+    fn key_installed(&mut self, now: u64) {
+        match self.state {
+            State::KeyPairwise => {
+                let Some(gtk) = self.way.as_ref().and_then(|w| w.gtk.as_ref()) else { return };
+                match t::install_key(VDEV, self.bssid, u32::from(gtk.key_id), t::KEY_GROUP, &gtk.key) {
+                    Ok(cmd) => {
+                        self.actions.push_back(Action::Wmi("key group", wmi::command(t::cmd::VDEV_INSTALL_KEY, &cmd)));
+                        self.state = State::KeyGroup;
+                        self.since = now;
+                    }
+                    Err(_) => self.fail("group key", Error::InvalidArgs),
+                }
+            }
+            State::KeyGroup => {
+                // ath10k_station_authorize: the port opens.
+                self.actions.push_back(Action::Wmi(
+                    "authorize",
+                    wmi::command(t::cmd::PEER_SET_PARAM, &t::peer_set_param(VDEV, self.bssid, t::PEER_PARAM_AUTHORIZE, 1)),
+                ));
+                crate::println!("wlan-4way: pairwise and group keys installed; port authorized t={}ms", ms(now));
+                self.authorized = true;
+                self.way = None;
+                self.state = State::Done;
+                self.outcome = Some(Ok(self.aid));
             }
             _ => {}
         }
@@ -244,6 +506,13 @@ impl Assoc {
                     self.send_assoc(now);
                 }
             }
+            State::Msg1 if waited > EAPOL_NS => self.fail("no EAPOL message 1", Error::TimedOut),
+            State::Msg3 if waited > EAPOL_NS => self.fail("no EAPOL message 3", Error::TimedOut),
+            State::Msg4 if waited > MSG4_NS => {
+                crate::println!("wlan-4way: no TX completion for msg4; installing keys");
+                self.install_pairwise(now);
+            }
+            State::KeyPairwise | State::KeyGroup if waited > KEY_NS => self.fail("no install key completion", Error::TimedOut),
             State::Leave if waited > LEAVE_NS => {
                 self.state = State::Done;
                 self.outcome = Some(Ok(self.aid));

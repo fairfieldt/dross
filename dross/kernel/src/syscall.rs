@@ -1822,13 +1822,24 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::WLAN_START => {
-            if a[1..].iter().any(|&n| n != 0) {
+            // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
+            if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {
                 return Err(Error::InvalidArgs);
             }
             #[cfg(target_arch="aarch64")]
             {
-                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
-                crate::board::qcom_wlfw::wlan_start(&session,&p)
+                let (session,key)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let key=if a[1]==1 {
+                        let id=u32::try_from(a[2]).map_err(|_|Error::BadHandle)?;
+                        let m=get_obj!(t,id,Memory,rights::READ)?;
+                        if t.get(id)?.rights&rights::WRITE!=0||!m.is_immutable()||m.writable(){return Err(Error::AccessDenied);}
+                        Some(m)
+                    } else { None };
+                    (session,key)
+                };
+                crate::board::qcom_wlfw::wlan_start(&session,&p,key)
             }
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
