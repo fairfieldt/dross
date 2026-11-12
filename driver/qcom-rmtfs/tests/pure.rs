@@ -90,10 +90,17 @@ fn parses_exact_iovec_limit_and_rejects_bad_envelopes() {
 #[test]
 fn geometry_absolute_offsets_overflow_total_and_zero_bounds() {
     assert!(Geometry::new(0).is_err());
+    assert!(Geometry::new(BUFFER_BYTES as u64 - 4096).is_err());
     assert!(Geometry::new(0x90001001).is_err());
     assert!(Geometry::new((1u64 << 32) - BUFFER_BYTES as u64 + 4096).is_err());
     let g = geometry();
     assert_eq!(g.offset(g.base() + BUFFER_BYTES as u32 - 512, 512).unwrap(), BUFFER_BYTES - 512);
+    // Region-relative offsets, as the phone's modem sends them.
+    assert_eq!(g.offset(0x200, 512).unwrap(), 0x200);
+    assert_eq!(g.offset(0, 512).unwrap(), 0);
+    assert_eq!(g.offset(BUFFER_BYTES as u32 - 512, 512).unwrap(), BUFFER_BYTES - 512);
+    assert!(g.offset(BUFFER_BYTES as u32 - 511, 512).is_err());
+    assert!(g.offset(BUFFER_BYTES as u32, 512).is_err());
     for e in [
         Entry { sector: u32::MAX, address: g.base(), sectors: 1 },
         Entry { sector: 0, address: g.base() - 1, sectors: 1 },
@@ -337,16 +344,25 @@ fn second_port_shares_node_handles_with_its_own_transactions() {
     assert_eq!(Message::parse(&out).unwrap().status(), Ok(()));
     assert_eq!(&shared[..512], &baselines()[1][..512]);
 }
+/// The phone's modem used a new port for nearly every request (rfsa-files-10).
 #[test]
-fn client_ports_are_bounded_and_foreign_nodes_refused() {
+fn least_recently_used_port_is_forgotten_and_foreign_nodes_refused() {
     let mut m = model();
     let mut shared = vec![0; BUFFER_BYTES];
+    let at = |port| Address { node: 0, port };
     for port in 9..19 {
-        execute_from(&mut m, Address { node: 0, port }, &open(1, Path::Fs1), &mut shared);
+        execute_from(&mut m, at(port), &open(1, Path::Fs1), &mut shared);
     }
-    assert!(matches!(m.prepare(Address { node: 0, port: 19 }, &open(1, Path::Fs1), &shared), Err(Error::Busy)));
-    assert!(matches!(m.prepare(Address { node: 5, port: 9 }, &open(2, Path::Fs1), &shared), Err(Error::Correlation)));
-    execute_from(&mut m, Address { node: 0, port: 18 }, &open(2, Path::Fs2), &mut shared);
+    // Port 9 is used again, so port 10 is now the least recently used.
+    execute_from(&mut m, at(9), &open(2, Path::Fs2), &mut shared);
+    execute_from(&mut m, at(19), &open(1, Path::Fs1), &mut shared);
+    // Port 10's history is gone: a different transaction 1 is accepted there,
+    // but not on port 11, which is still remembered.
+    assert!(m.prepare(at(11), &open(1, Path::Fs2), &shared).is_err());
+    execute_from(&mut m, at(10), &open(1, Path::Fs2), &mut shared);
+    // Port 9, still remembered, refuses a different request under a used number.
+    assert!(m.prepare(at(9), &open(2, Path::Fs1), &shared).is_err());
+    assert!(matches!(m.prepare(Address { node: 5, port: 9 }, &open(3, Path::Fs1), &shared), Err(Error::Correlation)));
 }
 
 /// An ALLOC_BUFF the 2 MiB region cannot hold gets a QMI error, as from

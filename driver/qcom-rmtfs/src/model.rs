@@ -14,8 +14,10 @@ const CALLERS: usize = 10;
 /// QRTR client ports of the admitted node with their own QMI transaction space.
 /// linux-msm/rmtfs b30a3eb3 keys open handles by node only (storage_open and
 /// storage_get) and replies to each sender's (node, port); the modem opens its
-/// partitions from more than one port (results/oneplus-6/port-20261111/rfsa-files-2),
-/// a new one per OPEN in rfsa-files-3, so ports get the same bound as handles.
+/// partitions from more than one port (results/oneplus-6/port-20261111/rfsa-files-2)
+/// and uses a new port for nearly every request (rfsa-files-10). Past this many
+/// ports the least recently used one's history is forgotten: a retransmission
+/// from it would then run again, which linux-msm/rmtfs always does.
 const CLIENTS: usize = CALLERS;
 const SEEN_BYTES: usize = 8192;
 const REPLIES: u8 = 4;
@@ -69,13 +71,14 @@ struct Client {
     port: u32,
     seen: Vec<u8>,
     last: Option<Last>,
+    used: u64,
 }
 impl Client {
     fn new(port: u32) -> Result<Self> {
         let mut seen = Vec::new();
         seen.try_reserve_exact(SEEN_BYTES).map_err(|_| Error::NoMemory)?;
         seen.resize(SEEN_BYTES, 0);
-        Ok(Self { port, seen, last: None })
+        Ok(Self { port, seen, last: None, used: 0 })
     }
     fn seen(&self, transaction: u16) -> bool {
         self.seen[transaction as usize / 8] & (1 << (transaction % 8)) != 0
@@ -273,7 +276,6 @@ impl Model {
         let client = match known {
             Some(i) if self.clients[i].seen(request.transaction) => return Err(Error::Correlation),
             Some(_) => None,
-            None if self.clients.len() >= CLIENTS => return Err(Error::Busy),
             None => Some(Client::new(port)?),
         };
         let (change, value, status) = match request.operation {
@@ -402,14 +404,22 @@ impl Model {
                 (dependency, segments)
             }
         };
+        let used = self.serial;
         let client = match prepared.client {
-            // Capacity was reserved in new() and checked in prepare(), so this cannot reallocate.
-            Some(c) => {
+            // Capacity was reserved in new(), so push never reallocates; a full
+            // table replaces its least recently used port instead.
+            Some(c) if self.clients.len() < CLIENTS => {
                 self.clients.push(c);
                 self.clients.last_mut().unwrap()
             }
+            Some(c) => {
+                let oldest = self.clients.iter_mut().min_by_key(|c| c.used).unwrap();
+                *oldest = c;
+                oldest
+            }
             None => self.clients.iter_mut().find(|c| c.port == prepared.port).unwrap(),
         };
+        client.used = used;
         if !prepared.replay {
             client.seen[prepared.transaction as usize / 8] |= 1 << (prepared.transaction % 8);
         }

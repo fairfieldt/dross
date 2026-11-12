@@ -12,7 +12,7 @@ impl Geometry {
     /// Pure geometry from modeled or later independently owned memory. This
     /// creates no physical allocation, mapping, sharing or publication authority.
     pub fn new(base: u64) -> Result<Self> {
-        if base == 0 || base & 4095 != 0 || base.checked_add(BUFFER_BYTES as u64).is_none_or(|e| e > 1u64 << 32) {
+        if base < BUFFER_BYTES as u64 || base & 4095 != 0 || base.checked_add(BUFFER_BYTES as u64).is_none_or(|e| e > 1u64 << 32) {
             return Err(Error::Bounds);
         }
         Ok(Self { base: base as u32 })
@@ -20,8 +20,16 @@ impl Geometry {
     pub fn base(self) -> u32 {
         self.base
     }
+    /// An iovec address is absolute, as linux-msm/rmtfs requires, or an offset
+    /// inside the region, as the OnePlus 6 modem sends (sector 1 at 0x200 in
+    /// results/oneplus-6/port-20261111/rfsa-files-9). The base is at least
+    /// BUFFER_BYTES, so the two forms cannot be confused.
     pub fn offset(self, address: u32, bytes: usize) -> Result<usize> {
-        let offset = address.checked_sub(self.base).ok_or(Error::Bounds)? as usize;
+        let offset = if (address as usize) < BUFFER_BYTES {
+            address as usize
+        } else {
+            address.checked_sub(self.base).ok_or(Error::Bounds)? as usize
+        };
         if offset.checked_add(bytes).is_none_or(|e| e > BUFFER_BYTES) {
             return Err(Error::Bounds);
         }
