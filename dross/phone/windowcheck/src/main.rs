@@ -4,6 +4,8 @@ extern crate alloc;
 mod touch;
 #[path = "../../../user/qcom-platform/src/touch_cue.rs"]
 mod touch_cue;
+const TOUCH_WIDTH: usize = 480;
+const TOUCH_HEIGHT: usize = 960;
 #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
 fn main() {
     dross_c_runtime::link();
@@ -127,8 +129,9 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
         u64::MAX,
     )
     .map_err(native)?;
-    let mut a =
-        core::mem::ManuallyDrop::new(Window::open(client1, 720, 1600, "Touch").map_err(native)?);
+    let mut a = core::mem::ManuallyDrop::new(
+        Window::open(client1, TOUCH_WIDTH as u32, TOUCH_HEIGHT as u32, "Touch").map_err(native)?,
+    );
     let mut b =
         core::mem::ManuallyDrop::new(Window::open(client2, 160, 96, "Terminal").map_err(native)?);
     let mut pending = [false; 2];
@@ -138,10 +141,16 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
         (0u32, 0u32, 0u32, 0u32);
     let mut primary_down = false;
     let mut marker = None;
-    let mut cue = vec![0u32; 720 * 1600];
-    touch_cue::Layout::new(720, 1600, 720, 0, (cue.len() * 4) as u64)
-        .ok_or_else(|| anyhow!("touch window layout"))?
-        .paint(|at, pixel| cue[at] = pixel);
+    let mut cue = vec![0u32; TOUCH_WIDTH * TOUCH_HEIGHT];
+    touch_cue::Layout::new(
+        TOUCH_WIDTH as u64,
+        TOUCH_HEIGHT as u64,
+        TOUCH_WIDTH as u64,
+        0,
+        (cue.len() * 4) as u64,
+    )
+    .ok_or_else(|| anyhow!("touch window layout"))?
+    .paint(|at, pixel| cue[at] = pixel);
     let mut touch_worker = None;
     let mut bridge = touch::Bridge::default();
     let mut pending_cancel = None;
@@ -186,7 +195,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     let outcome = (|| -> anyhow::Result<()> {
         while std::time::Instant::now() < until {
             for (index, window, width, height, color) in [
-                (0, &mut *a, 720usize, 1600usize, 0x2468ac),
+                (0, &mut *a, TOUCH_WIDTH, TOUCH_HEIGHT, 0x2468ac),
                 (1, &mut *b, 160, 96, 0xb86b32),
             ] {
                 loop {

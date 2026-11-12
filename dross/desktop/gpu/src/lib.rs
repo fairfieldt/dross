@@ -1680,3 +1680,32 @@ mod upload_capacity_tests {
 
 #[cfg(test)]
 mod compositor_fixture;
+
+#[cfg(test)]
+mod phone_touch_capacity_tests {
+    use super::*;
+    #[test]
+    fn actual_phone_touch_scene_fits_private_client_aperture() {
+        use oscar_desktop::protocol::{Message, Packet};
+        let scene = |width, height| {
+            let mut server = Server::new(1080, 2280).unwrap();
+            for (client, w, h, title) in [(1, width, height, "Touch"), (2, 160, 96, "Terminal")] {
+                let out = server.request(client, Packet::new(1, 0, Message::CreateShared { width:w, height:h, title:title.into() }));
+                let created = out.iter().find(|d| d.client == client && matches!(d.packet.message, Message::CreatedShared { .. })).unwrap();
+                assert!(matches!(created.packet.message, Message::CreatedShared { width: a, height: b } if (a,b)==(w,h)));
+                server.present_shared(client, created.packet.window, 2, |pixels| pixels.fill(0xff20d060)).unwrap();
+            }
+            let mut frame = Frame::new(1080, 2280).unwrap();
+            frame.reset(); server.paint(&mut frame).unwrap(); frame.check().unwrap();
+            (frame.used, upload_capacity(frame.used).unwrap())
+        };
+        // Actual native output and fixed command BO requirements were measured
+        // in results/oneplus-6/port-20261111/gpu-panelreq-1/observations.json.
+        let fixed = 19_881_984 + 172_032 + 2 * 4096;
+        let (words, upload) = scene(480, 960);
+        assert!(fixed + upload < 24 << 20);
+        let (_, too_large) = scene(720, 1600);
+        assert!(fixed + too_large > 24 << 20);
+        println!("actual phone scene words={words} upload={upload} fixed={fixed} aperture={} oversized_upload={too_large}",24<<20);
+    }
+}
