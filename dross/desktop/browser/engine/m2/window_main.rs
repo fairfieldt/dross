@@ -9,6 +9,7 @@ mod messages;
 mod navigation;
 mod preferences;
 mod runtime;
+mod storage;
 mod tabs;
 mod trust;
 
@@ -105,10 +106,7 @@ fn main() {
         dross_native_honeykrisp::initialize(&boot).expect("browser renderer connection");
         context::Graphics::Hardware
     };
-    // This cohort has no files grant. An explicit persistent profile must still
-    // fail startup; only the absent profile selects the real ephemeral VFS.
-    dross_sqlite::initialize_ephemeral().expect("ephemeral SQLite backend");
-    let options = servo::Opts::default();
+    let options = storage::configure();
     if fixture {
         let encoded: String = include_bytes!("window-page.html").iter()
             .map(|byte| format!("%{byte:02X}")).collect();

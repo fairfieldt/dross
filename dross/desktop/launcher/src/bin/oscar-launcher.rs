@@ -706,6 +706,36 @@ impl Desktop<'_> {
         started
     }
 
+    /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
+    /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let Some(broker) = self.services.as_mut() else { return Ok(None) };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let profile = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                for directory in [".apps", ".apps/oscar-browser-window"] {
+                    match root.create_directory(directory, until) {
+                        Ok(()) | Err(FileError::Exists) => {}
+                        Err(error) => return Err(format!("{directory}: {error:?}")),
+                    }
+                }
+                root.open_directory_endpoint(".apps/oscar-browser-window", true, until)
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match profile {
+            Ok(profile) => {
+                println!("launcher: browser profile granted");
+                Ok(Some(profile))
+            }
+            Err(error) => {
+                println!("launcher: browser profile: {error}");
+                Ok(None)
+            }
+        }
+    }
+
     fn start_browser(&mut self) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
@@ -788,6 +818,12 @@ impl Desktop<'_> {
                 }
                 Err(error) => println!("launcher: browser network: {error:?}"),
             }
+        }
+        // Its profile: a directory of its own within the user's files, never the files themselves.
+        // Without a files service (no disk) it keeps its data in memory.
+        if let Some(profile) = self.browser_profile()? {
+            boot = boot.handle("files", profile.as_handle().as_raw());
+            owners.push(profile);
         }
         // Name lookup: a resolver channel serves one client, so only the first start gets it.
         if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
