@@ -71,7 +71,11 @@ impl<B: Backend + 'static> Controller<B> {
         epoch: u64,
         arg: u64,
         index: u64,
+        floor: u64,
     ) -> Result<u64, Error> {
+        if op != abi::BEGIN && floor != 0 {
+            return Err(Error::InvalidArgs);
+        }
         // The current syscall principal, never a caller-supplied Process tag.
         if !crate::sched::try_current_process().is_some_and(|current| Arc::ptr_eq(&current, p)) {
             return Err(Error::AccessDenied);
@@ -103,7 +107,8 @@ impl<B: Backend + 'static> Controller<B> {
             if self.lost.load(Ordering::Acquire) {
                 return Err(Error::PeerClosed);
             }
-            let result = ColdDenyOnlyV1::consume_cancellable(self.group, p, SCOPE, arg, &self.lost);
+            let result =
+                ColdDenyOnlyV1::consume_cancellable(self.group, p, SCOPE, arg, &self.lost, floor);
             let view = match result {
                 Ok(v) => v,
                 Err(e) => return Err(e),
@@ -112,13 +117,16 @@ impl<B: Backend + 'static> Controller<B> {
                 view.close_for(p);
                 return Err(Error::PeerClosed);
             }
+            // Copy the successful policy's last checked sample; no fresh
+            // clock history, deadline rebase or additional hardware access.
+            let watermark = self.group.cached_info(p, 8)?;
             *self.view.lock() = Some(view);
             // Repair a close racing the publication above; no hardware access.
             if self.lost.load(Ordering::Acquire) || p.is_dying() {
                 self.group.cold_handle_lost(p);
                 return Err(Error::PeerClosed);
             }
-            return Ok(abi::EPOCH);
+            return Ok(watermark);
         }
         let b = self.lookup(
             p,

@@ -2,7 +2,7 @@ use super::*;
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
 struct Model {
-    log: Rc<RefCell<Vec<[u64; 4]>>>,
+    log: Rc<RefCell<Vec<[u64; 5]>>>,
     fail: bool,
     info: [u64; 6],
 }
@@ -11,16 +11,24 @@ impl Calls for Model {
     fn info(&mut self, _: &()) -> Result<[u64; 6], Error> {
         Ok(self.info)
     }
-    fn call(&mut self, _: &(), op: u64, epoch: u64, arg: u64, index: u64) -> Result<u64, Error> {
-        self.log.borrow_mut().push([op, epoch, arg, index]);
+    fn call(
+        &mut self,
+        _: &(),
+        op: u64,
+        epoch: u64,
+        arg: u64,
+        index: u64,
+        floor: u64,
+    ) -> Result<u64, Error> {
+        self.log.borrow_mut().push([op, epoch, arg, index, floor]);
         if self.fail {
             Err(Error::TimedOut)
         } else {
-            Ok(if op == abi::BEGIN { 1 } else { 100 })
+            Ok(100)
         }
     }
 }
-fn model(fail: bool) -> (Caller<Model>, Rc<RefCell<Vec<[u64; 4]>>>) {
+fn model(fail: bool) -> (Caller<Model>, Rc<RefCell<Vec<[u64; 5]>>>) {
     let log = Rc::new(RefCell::new(Vec::new()));
     let c = Caller::new(
         (),
@@ -51,19 +59,19 @@ fn actual_caller_preserves_original_deadline_and_one_use_even_on_error() {
     for fail in [false, true] {
         let (mut c, log) = model(fail);
         assert_eq!(c.info(0), Err(Error::AccessDenied));
-        let result = c.begin(1234567);
+        let result = c.begin(1234567, 42);
         assert_eq!(result.is_err(), fail);
-        assert_eq!(c.begin(9999999), Err(Error::Busy));
+        assert_eq!(c.begin(9999999, 42), Err(Error::Busy));
         let _ = c.check();
         let _ = c.info(3);
         let _ = c.word(1, 7);
         assert_eq!(
             *log.borrow(),
             [
-                [abi::BEGIN, 0, 1234567, 0],
-                [abi::CHECK, 1, 0, 0],
-                [abi::INFO, 1, 0, 3],
-                [abi::WORD, 1, 1, 7]
+                [abi::BEGIN, 0, 1234567, 0, 42],
+                [abi::CHECK, 1, 0, 0, 0],
+                [abi::INFO, 1, 0, 3, 0],
+                [abi::WORD, 1, 1, 7, 0]
             ]
         );
     }
@@ -81,12 +89,12 @@ impl Hardware for HardwareModel {
         self.now += self.step;
         n
     }
-    fn begin(&mut self, d: u64) -> Result<u64, Error> {
+    fn begin(&mut self, d: u64, _floor: u64) -> Result<u64, Error> {
         self.calls.push(d);
         if self.fail {
             Err(Error::TimedOut)
         } else {
-            Ok(1)
+            Ok(self.now)
         }
     }
     fn check(&mut self) -> Result<u64, Error> {

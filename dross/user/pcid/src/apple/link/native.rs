@@ -1058,11 +1058,11 @@ impl<P: PinCtrl> link::cold_deny::Hardware for Native<P> {
     fn cold_now(&mut self) -> u64 {
         sys::clock()
     }
-    fn begin(&mut self, deadline: u64) -> Result<u64, Error> {
+    fn begin(&mut self, deadline: u64,floor:u64) -> Result<u64, Error> {
         self.deny
             .as_mut()
             .ok_or(Error::AccessDenied)?
-            .begin(deadline)
+            .begin(deadline,floor)
     }
     fn check(&mut self) -> Result<u64, Error> {
         self.deny.as_mut().ok_or(Error::AccessDenied)?.check()

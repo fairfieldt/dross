@@ -9,10 +9,14 @@ pub const WORD: u64 = 3;
 pub const FAULT: u64 = 4;
 pub const EPOCH: u64 = 1;
 pub const MAX_RUN_NS: u64 = 2_000_000_000;
-/// syscall122(cap,op,epoch,argument,index,0). BEGIN requires epoch/index0;
+/// syscall122(cap,op,epoch,argument,index,floor). BEGIN requires epoch/index0;
 /// argument is the trusted owner's UNCHANGED original absolute deadline.
-/// Remaining budget must be positive and <=2s; it is never renewed. Returns1.
-/// CHECK requires argument/index0; returns latest checked clock watermark.
+/// Remaining budget must be positive and <=2s; it is never renewed. BEGIN
+/// passes the Engine latest clock floor and returns
+/// the final checked watermark; epoch is the fixed one-use EPOCH1. Merge the
+/// returned watermark BEFORE any user clock read, access or publication.
+/// Non-BEGIN calls require floor0. CHECK requires argument/index0 and returns
+/// the latest checked clock watermark.
 /// Software clock/closure only; merge watermark before later access/success.
 /// INFO(index):0version,1scope,2epoch,3original deadline,4phase,5stores,
 /// 6before count,7after count,8last checked clock.  WORD(argument=0before/1after,index) returns
@@ -28,3 +32,15 @@ pub const PHASE_FRESH: u64 = 0;
 pub const PHASE_PREPARING: u64 = 1;
 pub const PHASE_DENY_ONLY: u64 = 2;
 pub const PHASE_CLOSED: u64 = 3;
+
+/// Shared marshalling for the actual SVC caller and source-coupled CPU transport.
+pub const fn arguments(
+    cap: u64,
+    op: u64,
+    epoch: u64,
+    arg: u64,
+    index: u64,
+    floor: u64,
+) -> [u64; 6] {
+    [cap, op, epoch, arg, index, floor]
+}

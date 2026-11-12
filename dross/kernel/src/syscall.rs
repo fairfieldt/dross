@@ -490,9 +490,8 @@ pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     cutoff.map(|_|0)
 }
 fn pcie_cold_deny(p:&Arc<Process>,a:[u64;6])->R{
-    if a[5]!=0{return Err(Error::InvalidArgs)}
     let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
-    crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4])
+    crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4],a[5])
 }
 fn sio_admac_deny(p:&Arc<Process>,a:[u64;6])->R{
     use dross_abi::sio_admac_deny as op;

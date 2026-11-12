@@ -56,7 +56,7 @@ impl<B:Backend+'static> View<B>{
     pub fn create_diagnosed(group:&'static Group<B>,p:&Arc<Process>,device:u64)->Result<Self,(Error,Trace)>{
         Self::create_mode(group,p,device,None,None)
     }
-    fn create_mode(group:&'static Group<B>,p:&Arc<Process>,device:u64,cold:Option<u64>,cancelled:Option<&AtomicBool>)->Result<Self,(Error,Trace)>{
+    fn create_mode(group:&'static Group<B>,p:&Arc<Process>,device:u64,cold:Option<(u64,u64)>,cancelled:Option<&AtomicBool>)->Result<Self,(Error,Trace)>{
         let result=(||->Result<Self,Error>{
         if cold.is_some()&&!group.boundary.cold_supported(){return Err(Error::NotSupported)}
         if device!=SCOPE{return Err(Error::NotFound)}
@@ -70,7 +70,7 @@ impl<B:Backend+'static> View<B>{
             group.owner.call_once(||owner);Ok(())
         })?;
         if cancelled.is_some_and(|c|c.load(Ordering::Acquire))||group.faulted.load(Ordering::Acquire)||p.is_dying()||!group.boundary.available(){group.close(&lease);return Err(Error::AccessDenied)}
-        group.run(&lease,|e|match cold{Some(deadline)=>e.claim_cold_deny_only_v1(&lease,deadline),None=>e.claim(&lease)})?;
+        group.run(&lease,|e|match cold{Some((deadline,floor))=>e.claim_cold_deny_only_v1(&lease,deadline,floor),None=>e.claim(&lease)})?;
         if cold.is_none(){if let Err(error)=group.boundary.qualified(){group.close(&lease);return Err(error)}}
         if lease.closing.load(Ordering::Acquire)||(cold.is_some()&&p.is_dying()){group.close(&lease);return Err(Error::AccessDenied)}
         Ok(Self{group,lease})
@@ -100,11 +100,11 @@ mod tests;
 /// No method converts this one-use view into a map-capable View.
 pub struct ColdDenyOnlyV1<B:Backend+'static>(View<B>);
 impl<B:Backend+'static> ColdDenyOnlyV1<B>{
-    pub fn consume(group:&'static Group<B>,p:&Arc<Process>,device:u64,original_deadline:u64)->Result<Self,Error>{
-        View::create_mode(group,p,device,Some(original_deadline),None).map(Self).map_err(|(e,_)|e)
+    pub fn consume(group:&'static Group<B>,p:&Arc<Process>,device:u64,original_deadline:u64,not_before:u64)->Result<Self,Error>{
+        View::create_mode(group,p,device,Some((original_deadline,not_before)),None).map(Self).map_err(|(e,_)|e)
     }
-    pub fn consume_cancellable(group:&'static Group<B>,p:&Arc<Process>,device:u64,original_deadline:u64,cancelled:&AtomicBool)->Result<Self,Error>{
-        View::create_mode(group,p,device,Some(original_deadline),Some(cancelled)).map(Self).map_err(|(e,_)|e)
+    pub fn consume_cancellable(group:&'static Group<B>,p:&Arc<Process>,device:u64,original_deadline:u64,cancelled:&AtomicBool,not_before:u64)->Result<Self,Error>{
+        View::create_mode(group,p,device,Some((original_deadline,not_before)),Some(cancelled)).map(Self).map_err(|(e,_)|e)
     }
     pub fn check(&self,p:&Process)->Result<u64,Error>{
         self.0.authorize(p)?;

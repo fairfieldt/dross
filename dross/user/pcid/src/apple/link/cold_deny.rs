@@ -49,6 +49,7 @@ pub trait Calls {
         epoch: u64,
         arg: u64,
         index: u64,
+        floor: u64,
     ) -> Result<u64, Error>;
 }
 pub struct Syscalls;
@@ -76,17 +77,18 @@ impl Calls for Syscalls {
         epoch: u64,
         arg: u64,
         index: u64,
+        floor: u64,
     ) -> Result<u64, Error> {
         dross_rt::sys::raw(
             dross_abi::sys::PCIE_COLD_DENY,
-            [
+            abi::arguments(
                 factory.as_handle().as_raw().0 as u64,
                 op,
                 epoch,
                 arg,
                 index,
-                0,
-            ],
+                floor,
+            ),
         )
     }
 }
@@ -108,30 +110,49 @@ impl<C: Calls> Caller<C> {
             epoch: None,
         })
     }
-    fn request(&mut self, op: u64, epoch: u64, arg: u64, index: u64) -> Result<u64, Error> {
-        self.calls.call(&self.factory, op, epoch, arg, index)
+    fn request(
+        &mut self,
+        op: u64,
+        epoch: u64,
+        arg: u64,
+        index: u64,
+        floor: u64,
+    ) -> Result<u64, Error> {
+        self.calls.call(&self.factory, op, epoch, arg, index, floor)
     }
-    pub fn begin(&mut self, deadline: u64) -> Result<u64, Error> {
+    pub fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, Error> {
         if self.attempted {
             return Err(Error::Busy);
         }
         self.attempted = true;
         // Even failed BEGIN is one-use. Epoch1 permits cached diagnostics only.
         self.epoch = Some(abi::EPOCH);
-        let epoch = self.request(abi::BEGIN, 0, deadline, 0)?;
-        if epoch != abi::EPOCH {
+        let watermark = self.request(abi::BEGIN, 0, deadline, 0, floor)?;
+        if watermark < floor || watermark >= deadline {
             return Err(Error::AccessDenied);
         }
-        Ok(epoch)
+        Ok(watermark)
     }
     pub fn check(&mut self) -> Result<u64, Error> {
-        self.request(abi::CHECK, self.epoch.ok_or(Error::AccessDenied)?, 0, 0)
+        self.request(abi::CHECK, self.epoch.ok_or(Error::AccessDenied)?, 0, 0, 0)
     }
     pub fn info(&mut self, index: u64) -> Result<u64, Error> {
-        self.request(abi::INFO, self.epoch.ok_or(Error::AccessDenied)?, 0, index)
+        self.request(
+            abi::INFO,
+            self.epoch.ok_or(Error::AccessDenied)?,
+            0,
+            index,
+            0,
+        )
     }
     pub fn fault(&mut self, index: u64) -> Result<u64, Error> {
-        self.request(abi::FAULT, self.epoch.ok_or(Error::AccessDenied)?, 0, index)
+        self.request(
+            abi::FAULT,
+            self.epoch.ok_or(Error::AccessDenied)?,
+            0,
+            index,
+            0,
+        )
     }
     pub fn word(&mut self, which: u64, index: u64) -> Result<u64, Error> {
         self.request(
@@ -139,26 +160,35 @@ impl<C: Calls> Caller<C> {
             self.epoch.ok_or(Error::AccessDenied)?,
             which,
             index,
+            0,
         )
     }
 }
 pub trait Hardware {
     fn cold_now(&mut self) -> u64;
-    fn begin(&mut self, deadline: u64) -> Result<u64, Error>;
+    fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, Error>;
     fn check(&mut self) -> Result<u64, Error>;
 }
 impl<C: Calls> Hardware for Caller<C> {
     fn cold_now(&mut self) -> u64 {
         dross_rt::sys::clock()
     }
-    fn begin(&mut self, d: u64) -> Result<u64, Error> {
-        self.begin(d)
+    fn begin(&mut self, d: u64, floor: u64) -> Result<u64, Error> {
+        self.begin(d, floor)
     }
     fn check(&mut self) -> Result<u64, Error> {
         self.check()
     }
 }
 impl<H: Hardware> Engine<H> {
+    fn cold_begin_checked(&mut self, deadline: u64, floor: u64) -> Result<(), Fault> {
+        let watermark = self
+            .hardware
+            .begin(deadline, floor)
+            .map_err(|_| Fault::Transport)?;
+        self.clock.observe(watermark, deadline)?;
+        Ok(())
+    }
     /// Explicit alternative to bring_up; no link/core/reset/MMIO operation.
     pub fn begin_cold_deny(&mut self, original_deadline: u64) -> Result<u64, Failure> {
         let result = (|| {
@@ -175,20 +205,16 @@ impl<H: Hardware> Engine<H> {
                 return Err(Fault::Deadline);
             }
             self.retained = true; // Before a possibly effective kernel admission.
-            let result = self.hardware.begin(original_deadline);
+            self.cold_begin_checked(original_deadline, start)?;
             self.clock
                 .observe(self.hardware.cold_now(), original_deadline)?;
-            let epoch = result.map_err(|_| Fault::Transport)?;
-            if epoch != abi::EPOCH {
-                return Err(Fault::Transport);
-            }
             let checked = self.hardware.check();
             self.clock
                 .observe(checked.map_err(|_| Fault::Transport)?, original_deadline)?;
             self.clock
                 .observe(self.hardware.cold_now(), original_deadline)?;
             self.phase = Phase::ColdDenyRetained;
-            Ok(epoch)
+            Ok(abi::EPOCH)
         })();
         result.map_err(|fault| Failure {
             phase: self.phase,
@@ -232,17 +258,14 @@ impl<H: Hardware + super::retained_map::MappingHardware> Engine<H> {
             }
             self.mapping_guard(receipt.snapshot, deadline)?;
             self.retained = true;
-            let result = self.hardware.begin(deadline);
+            let floor = self.clock.last.ok_or(Fault::Clock)?;
+            self.cold_begin_checked(deadline, floor)?;
             self.time(deadline)?;
-            let epoch = result.map_err(|_| Fault::Transport)?;
-            if epoch != abi::EPOCH {
-                return Err(Fault::Transport);
-            }
             let watermark = self.hardware.check().map_err(|_| Fault::Transport)?;
             self.clock.observe(watermark, deadline)?;
             self.time(deadline)?;
             self.phase = Phase::ColdDenyRetained;
-            Ok(epoch)
+            Ok(abi::EPOCH)
         })();
         result.map_err(|fault| Failure {
             phase: self.phase,

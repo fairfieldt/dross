@@ -25,7 +25,7 @@ impl owner::Boundary for Boundary{
 }
 static GROUP: Once<owner::Group<Native>> = Once::new();
 static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
-pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64)->Result<u64,Error>{let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index);if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}result}
+pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}result}
 pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.

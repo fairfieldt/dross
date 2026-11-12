@@ -125,6 +125,14 @@ existing routing function removes every raw alias before transfer and never
 restores aliases after a failed spawn. No capsule channel or ambient discovery
 is needed. Only the trusted native probe is assigned this factory.
 
+`BEGIN` carries the trusted Engine's latest unchanged checked timestamp in
+operand6. The kernel compares its first clock sample against that floor before
+any device MMIO; it never starts a fresh history below the user guard. BEGIN
+returns the final checked kernel watermark, not epoch1. The fixed epoch is
+known from the exact ABI. Both user entry paths merge the returned watermark
+into their existing ClockGuard before any clock read, access or publication;
+a later healthy CHECK cannot erase a bad return sample.
+
 `BEGIN` strips TRANSFER on the actual slot before publishing the exact
 Process Arc, Resource Arc, slot and original deadline. The factory attempts
 once; a failed or consumed admission cannot retry or turn into a map-capable

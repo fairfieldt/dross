@@ -316,11 +316,12 @@ impl crate::apple::link::cold_deny::Hardware for Model {
     fn cold_now(&mut self) -> u64 {
         Hardware::now(self)
     }
-    fn begin(&mut self, deadline: u64) -> Result<u64, dross_abi::Error> {
+    fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, dross_abi::Error> {
+        assert_eq!(floor, self.base.core.now);
         self.cold_deadline = Some(deadline);
         self.step(E::ColdBegin)
             .map_err(|_| dross_abi::Error::TimedOut)?;
-        Ok(1)
+        Ok(self.base.core.now)
     }
     fn check(&mut self) -> Result<u64, dross_abi::Error> {
         self.step(E::ColdCheck)

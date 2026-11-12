@@ -69,7 +69,7 @@ impl Snapshot {
     }
 }
 impl<B: Backend> Engine<B> {
-    pub fn claim_cold_deny_only_v1(&mut self, lease: &Lease, deadline: u64) -> Result<(), Error> {
+    pub fn claim_cold_deny_only_v1(&mut self, lease: &Lease, deadline: u64, not_before:u64) -> Result<(), Error> {
         if self.phase != Phase::Fresh { return Err(Error::Busy); }
         if lease.owner == 0 || lease.epoch != 1 || !lease.live() { return Err(Error::AccessDenied); }
         self.trace.begin(Stage::Claim);
@@ -80,6 +80,7 @@ impl<B: Backend> Engine<B> {
         // The original caller budget is never renewed, including on closure.
         self.cold = Some((now,deadline));
         let result = (|| {
+            if now < not_before { self.trace.fail(Rule::Clock,None,not_before,u64::MAX,now,true);return Err(Error::TimedOut); }
             if deadline <= now || deadline - now > LIMIT_NS { return Err(Error::TimedOut); }
             if self.profile != J413 { return Err(Error::NotSupported); }
             let geometry = self.profile.geometry()?;
