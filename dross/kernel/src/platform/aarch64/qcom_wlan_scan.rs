@@ -28,6 +28,19 @@ pub(super) struct Scan {
     malformed: u32,
     foreign: u32,
     started: bool,
+    reported: bool,
+    /// Per band (2.4, 5 GHz): WMI_TLV_CHAN_INFO_EVENTID count, noise floor
+    /// range, largest rx frame, rx-clear and cycle counters.
+    chan: [Band; 2],
+}
+#[derive(Clone, Copy, Default)]
+struct Band {
+    events: u32,
+    nf_min: i32,
+    nf_max: i32,
+    rx_frames: u32,
+    rx_clear: u32,
+    cycles: u32,
 }
 fn mac_text(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -77,6 +90,14 @@ impl Scan {
             Err(_) => crate::println!("wlan-reg: eeprom_rd={:#x} not in the ath tables; no regdomain sent", service.eeprom_rd),
         }
         commands.push_back(("vdev create", wmi::command(s::cmd::VDEV_CREATE, &s::vdev_create(VDEV, s::VDEV_TYPE_STA, 0, mac))));
+        // ath10k_start's pdev parameters precede ath10k_regd_update; their
+        // individual sends are counted, not printed.
+        let mut params = VecDeque::new();
+        for (_, id, value) in s::start_params(service) {
+            params.push_back(("param", wmi::command(s::PDEV_SET_PARAM_CMDID, &s::pdev_set_param(id, value))));
+        }
+        params.append(&mut commands);
+        let mut commands = params;
         let freqs: Vec<u16> = channels.iter().map(|c| c.freq).collect();
         commands.push_back(("start scan", wmi::command(s::cmd::START_SCAN, &s::start_passive_scan(VDEV, &freqs).map_err(|_| Error::InvalidArgs)?)));
         crate::println!(
@@ -86,7 +107,23 @@ impl Scan {
             service.channels[2],
             service.channels[3]
         );
-        Ok(Self { commands, bss: Vec::new(), frames: 0, dropped: 0, malformed: 0, foreign: 0, started: false })
+        Ok(Self {
+            commands,
+            bss: Vec::new(),
+            frames: 0,
+            dropped: 0,
+            malformed: 0,
+            foreign: 0,
+            started: false,
+            reported: false,
+            chan: [Band::default(); 2],
+        })
+    }
+    pub(super) fn found(&self) -> usize {
+        self.bss.len()
+    }
+    pub(super) fn reported(&self) -> bool {
+        self.reported
     }
     /// A WMI event during the scan; true once the scan completed.
     pub(super) fn event(&mut self, id: u32, body: &[u8], t: u64) -> Result<bool, Error> {
@@ -108,6 +145,23 @@ impl Scan {
                     self.report(true, e.reason, t);
                     return Ok(true);
                 }
+            }
+            s::CHAN_INFO_EVENTID => {
+                let Ok(c) = s::parse_chan_info(body) else {
+                    self.malformed += 1;
+                    return Ok(false);
+                };
+                let b = &mut self.chan[usize::from(c.freq > 3000)];
+                if b.events == 0 || c.noise_floor < b.nf_min {
+                    b.nf_min = c.noise_floor;
+                }
+                if b.events == 0 || c.noise_floor > b.nf_max {
+                    b.nf_max = c.noise_floor;
+                }
+                b.events += 1;
+                b.rx_frames = b.rx_frames.max(c.rx_frames);
+                b.rx_clear = b.rx_clear.max(c.rx_clear);
+                b.cycles = b.cycles.max(c.cycles);
             }
             s::event::MGMT_RX => {
                 self.frames += 1;
@@ -141,6 +195,20 @@ impl Scan {
     }
     /// Strongest BSSes first, then the completion line.
     pub(super) fn report(&mut self, complete: bool, reason: u32, t: u64) {
+        self.reported = true;
+        for (name, b) in ["2g", "5g"].iter().zip(self.chan) {
+            if b.events != 0 {
+                crate::println!(
+                    "wlan-chan: {name} info={} nf={}..{} rx_frames<={} rx_clear<={} cycles<={}",
+                    b.events,
+                    b.nf_min,
+                    b.nf_max,
+                    b.rx_frames,
+                    b.rx_clear,
+                    b.cycles
+                );
+            }
+        }
         self.bss.sort_by(|a, b| b.rssi.cmp(&a.rssi));
         for b in self.bss.iter().take(PRINT_LIMIT) {
             crate::println!("wlan-bss: {} {} ch{} {}dBm", ssid_text(&b.ssid), mac_text(b.bssid), b.channel, b.rssi);

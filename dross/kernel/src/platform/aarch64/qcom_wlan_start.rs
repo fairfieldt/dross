@@ -112,6 +112,9 @@ struct Seen {
     wmi_events: u32,
     dropped: u32,
     last_event: u32,
+    /// Every WMI event id received, with its count (at most 24 distinct).
+    events: Vec<(u32, u32)>,
+    htt_version: Option<(u8, u8)>,
 }
 fn report_fail(stage: Stage, e: Error, started: u64, seen: &Seen, engine: Option<&Engine>) -> Error {
     let c = engine.map(|e| e.counters).unwrap_or_default();
@@ -241,6 +244,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut wmi_queue: VecDeque<(&'static str, Vec<u8>)> = VecDeque::new();
     let mut ready_event: Option<wmi::Ready> = None;
     let mut scan_state: Option<scan::Scan> = None;
+    let mut htt_wait_until = 0u64;
+    let mut params_sent = 0u32;
     // The step in flight, named on failure; set before each fallible call.
     let mut at: &'static str = "start";
     let result = (|| -> Result<wmi::Ready, Error> {
@@ -281,7 +286,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                     bindings[ce].ack();
                 }
             }
-            for ce in [0, 3] {
+            for ce in [0, 3, 4] {
                 at = "ce-send-done";
                 engine.completed_sends(&mut mmio, &mut arena, ce).map_err(convert)?;
             }
@@ -313,6 +318,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                         let (id, body) = wmi::event(&frame.payload).map_err(convert)?;
                         seen.wmi_events += 1;
                         seen.last_event = id;
+                        if let Some(e) = seen.events.iter_mut().find(|e| e.0 == id) {
+                            e.1 += 1;
+                        } else if seen.events.len() < 24 {
+                            seen.events.push((id, 1));
+                        }
                         match id {
                             wmi::SERVICE_READY_EVENTID if service.is_none() => {
                                 let s = wmi::service_ready(body).map_err(convert)?;
@@ -357,6 +367,13 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                 );
                                 at = "scan-setup";
                                 let mut sc = scan::Scan::new(&ready, service.as_ref().ok_or(Error::Busy)?)?;
+                                // ath10k_htt_setup's first step: HTT version request and conf,
+                                // before ath10k_start's commands (bounded to 500 ms here).
+                                at = "htt-version";
+                                let h = htc.htt.ok_or(Error::Busy)?;
+                                let out = htc.send(h.eid, &wcn3990::wmi_scan::HTT_VERSION_REQUEST).map_err(convert)?;
+                                engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
+                                htt_wait_until = crate::time::now_ns() + 500_000_000;
                                 wmi_queue.extend(sc.commands.drain(..));
                                 scan_state = Some(sc);
                                 ready_event = Some(ready);
@@ -366,6 +383,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                     at = "scan-event";
                                     let t = crate::time::now_ns().saturating_sub(started) / 1_000_000;
                                     if sc.event(id, body, t)? {
+                                        if sc.found() == 0 {
+                                            // A scan that heard nothing is not a pass.
+                                            at = "scan-empty";
+                                            return Err(Error::NotFound);
+                                        }
                                         return ready_event.ok_or(Error::Busy);
                                     }
                                 }
@@ -373,6 +395,17 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                         }
                     } else if htc.htt.is_some_and(|h| h.eid == frame.eid) {
                         seen.htt += 1;
+                        if seen.htt_version.is_none()
+                            && let Some(v) = wcn3990::wmi_scan::htt_version(&frame.payload)
+                        {
+                            seen.htt_version = Some(v);
+                            crate::println!(
+                                "wlan-htt: version {}.{} t={}ms",
+                                v.0,
+                                v.1,
+                                crate::time::now_ns().saturating_sub(started) / 1_000_000
+                            );
+                        }
                     }
                 }
             }
@@ -380,13 +413,19 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             while let Some(out) = htc.next().map_err(convert)? {
                 engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
             }
-            if let (Some((name, cmd)), Some(w)) = (wmi_queue.front(), htc.wmi) {
+            let htt_gate = ready_event.is_none() || seen.htt_version.is_some() || crate::time::now_ns() >= htt_wait_until;
+            if let (true, Some((name, cmd)), Some(w)) = (htt_gate, wmi_queue.front(), htc.wmi) {
                 match htc.send(w.eid, cmd) {
                     Ok(out) => {
                         engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
-                        if *name == "init" {
+                        if name.starts_with("param") {
+                            params_sent += 1;
+                        } else if *name == "init" {
                             crate::println!("wlan-wmi: init sent chunks={} bytes={}", chunks.len(), cmd.len());
                         } else {
+                            if *name == "channel list" {
+                                crate::println!("wlan-wmi: {params_sent} pdev params sent");
+                            }
                             crate::println!(
                                 "wlan-wmi: {name} sent bytes={} t={}ms",
                                 cmd.len(),
@@ -439,6 +478,16 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     })();
     let c = engine.counters;
     let irqs: u32 = seen.irqs.iter().sum();
+    if !seen.events.is_empty() {
+        let mut line = String::from("wlan-wmi: events");
+        for (id, n) in &seen.events {
+            line.push_str(&format!(" {id:x}x{n}"));
+        }
+        crate::println!("{line}");
+    }
+    if seen.htt_version.is_none() && ready_event.is_some() {
+        crate::println!("wlan-htt: no version conf");
+    }
     match result {
         Ok(ready) => {
             crate::println!(
@@ -459,7 +508,9 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             Ok(u64::from(ready.status))
         }
         Err(e) => {
-            if let Some(sc) = scan_state.as_mut() {
+            if let Some(sc) = scan_state.as_mut()
+                && !sc.reported()
+            {
                 // Whatever the scan saw before the failure, then the failure.
                 sc.report(false, 0, crate::time::now_ns().saturating_sub(started) / 1_000_000);
             }
