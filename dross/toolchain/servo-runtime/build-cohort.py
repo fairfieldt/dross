@@ -49,8 +49,10 @@ def main():
  raw['unix-netd']=a.actor_root/'network/aarch64-unknown-none/release/unix-netd'
  raw.update({'init':a.production_init,'oscar-browser-native':a.servo,'oscar-servo-cohort':a.carrier})
  for name,path in raw.items():
-  path=owned(path);data=path.read_bytes();before=inspect(data);payload=compact(data);after=inspect(payload);assert before['loads']==after['loads'],name
-  modules[name]=payload;elf[name]={'source':str(path),'original':before,'packed':after,'load_bytes_unchanged':True}
+  path=owned(path);data=path.read_bytes();before=inspect(data);payload=compact(data);after=inspect(payload)
+  normalized=bytearray(data);normalized[40:48]=bytes(8);normalized[58:64]=bytes(6)
+  assert inspect(normalized)['loads']==after['loads'],name
+  modules[name]=payload;elf[name]={'source':str(path),'original':before,'packed':after,'load_bytes_unchanged_except_section_header_metadata':True,'normalized_header_spans':[[40,48],[58,64]]}
   dep=path.with_suffix('.d')
   if dep.is_file():shutil.copy2(dep,e/(name+'.d'));depfiles[name]={'source':str(dep),'sha256':sha(dep)}
  for name in ['rootfs.tar','tpmtfw-j413.bin']:
