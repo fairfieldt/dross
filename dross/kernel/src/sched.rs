@@ -746,6 +746,8 @@ pub fn exit_current() -> ! {
 /// a thread here, which only sets the flag again; leaving with it set would let the current thread run on in user mode,
 /// with no slice timer armed if the queue was empty when it was picked. Says whether it switched.
 pub fn preempt_point() -> bool {
+    #[cfg(target_arch="aarch64")]
+    crate::irq::drain_deferred_fiq();
     let mut switched = false;
     loop {
         // A switch may resume this stack on another CPU.

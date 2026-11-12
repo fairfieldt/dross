@@ -7,6 +7,8 @@ mod trace;
 mod fault;
 mod cold_boundary;
 mod cold_native;
+mod cold_control;
+pub(crate) use native::{cold_request,cold_handle_closed};
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;

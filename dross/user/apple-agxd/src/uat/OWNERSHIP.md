@@ -290,3 +290,34 @@ and VA extent row. It checks recent retry, eviction, stale tokens, active and
 uncertain exclusions, partial reclaim retry, fresh VM generations, and preserved
 private table/dummy pages. This is software/ordering qualification; actual native
 repeated-frame allocation and hardware completion remain a separate gate.
+
+## Retained allocation ceiling
+
+`NativeMemory::allocate` limits its complete append-only custody to 64 MiB per
+UAT owner/reset epoch. This includes bootstrap buffers, all table/dummy pages,
+and acquired blocks whose validation or CPU mapping failed. The check uses
+rounded allocation bytes and checked addition before metadata reservation or DMA
+allocation. Failed acquisition consumes no budget. VM retirement and software
+row recycling never refund it. The existing 1 GiB kernel scope cap and BO quota
+remain independent enforcement layers.
+
+This fixed policy contains the growth of unreclaimed tables before they consume
+the entire shared private pool. The supplied native lifecycle baseline retains
+1,541 tables and about 28.5 MB in this allocator; 64 MiB allows headroom above
+that baseline and leaves most of the Backend's 256 MiB owner headroom available
+for dynamic work. It is a resource limit, not a measured long-session capacity
+or performance improvement. Exhaustion returns `NoMemory`; an operation already
+partially published follows its existing quarantine/custody path. Existing
+mappings, leases, roots and pins remain untouched. Admission can exhaust before
+the byte ceiling if uncertain realms occupy all slots.
+
+This does not make arbitrary-length sessions sustainable. Safe physical-table
+reuse still needs exact table-walker/firmware retirement proof, in addition to
+per-realm context invalidation and the current ASC-slot refusal. Whole-owner
+stop must also retire RTKit/ASC, the firmware graph, PPL/handoff and all UAT
+references before reclaim. None is inferred from empty dynamic ledgers. An
+explicit terminal retained-custody reset remains distinct from sleep or owner
+stop and must never resume ordinary service after destructive preparation.
+Desktop power admission and init's early AGX shutdown refusal are unchanged.
+CPU boundary/failure qualification and remaining hardware gates are recorded in
+`results/apple-m2/20261110-preflight/agx-lifecycle-next/`.

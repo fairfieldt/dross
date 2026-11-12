@@ -96,9 +96,9 @@ struct Bridge {
     signals: Arc<Signals>,
 }
 impl Boundary for Bridge {
-    fn experimental_cold_cpu(&self) -> bool {
+    fn cold_supported(&self) -> bool {
         true
-    } // Fixture only; native remains false.
+    } // Source-coupled fixture; physical requester/AIC coverage is unproven.
     fn available(&self) -> bool {
         !self.controller.closed()
     }
@@ -110,6 +110,9 @@ impl Boundary for Bridge {
     }
     fn qualified(&self) -> Result<(), Error> {
         panic!("no AIC arm in cold bridge")
+    }
+    fn cold_evidence(&self, index: u64) -> Result<u64, Error> {
+        self.controller.cached_fault_word(index)
     }
     fn cold_closed(&self) {
         self.controller.close()
@@ -266,7 +269,7 @@ fn current<T>(p: &Arc<crate::Process>, call: impl FnOnce() -> T) -> T {
 #[test]
 fn coupled_native_hooks_keep_all_contexts_blocked_and_no_map_or_legacy_closure() {
     let (g, b, p, d) = setup();
-    let v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).unwrap();
+    let v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).unwrap();
     let h = d.lock().unwrap();
     assert_eq!(h.writes.len(), 49);
     assert_eq!(h.dart[0xc00 / 4], 0xffff);
@@ -293,7 +296,7 @@ fn masked_source_levels_close_before_any_dart_read_including_early_events() {
     for source in [781, 782].into_iter().chain(793..825) {
         let (g, b, p, d) = setup();
         b.signals.pending.store(source, Ordering::Release);
-        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).is_err());
+        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).is_err());
         assert_eq!(io_counts(&d), (0, 0));
         let e = b.controller.evidence().unwrap();
         assert_eq!(e.source, source);
@@ -302,7 +305,7 @@ fn masked_source_levels_close_before_any_dart_read_including_early_events() {
     }
     let (g, b, p, d) = setup();
     b.controller.event(782, 17);
-    assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).is_err());
+    assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).is_err());
     assert_eq!(io_counts(&d), (0, 0));
     assert!(b.controller.closed());
 }
@@ -316,7 +319,7 @@ fn after_each_stronger_deny_store_observed_fault_or_deadline_stops_without_repla
             } else {
                 b.signals.expire_store.store(at, Ordering::Release)
             }
-            assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).is_err());
+            assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).is_err());
             assert_eq!(io_counts(&d).1, at + 1);
             let before = io_counts(&d);
             g.fault_source(782);
@@ -338,11 +341,11 @@ fn after_each_stronger_deny_store_observed_fault_or_deadline_stops_without_repla
 fn original_deadline_wrong_caller_epoch_and_stale_context_are_not_refreshed() {
     for deadline in [0, 1, u64::MAX] {
         let (g, _, p, d) = setup();
-        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, deadline)).is_err());
+        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, deadline, 0)).is_err());
         assert_eq!(io_counts(&d), (0, 0));
     }
     let (g, b, p, d) = setup();
-    let v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).unwrap();
+    let v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).unwrap();
     let c = b.signals.context.lock().unwrap().as_ref().unwrap().clone();
     assert_eq!(c.owner(), Arc::as_ptr(&p) as u64);
     assert_eq!(c.epoch(), 1);
@@ -366,7 +369,7 @@ fn original_deadline_wrong_caller_epoch_and_stale_context_are_not_refreshed() {
     drop(v);
     let (mut e, d, _, _) = make();
     assert_eq!(
-        e.claim_cold_deny_only_v1(&Lease::new(7, 2), DEADLINE),
+        e.claim_cold_deny_only_v1(&Lease::new(7, 2), DEADLINE, 0),
         Err(Error::AccessDenied)
     );
     assert_eq!(io_counts(&d), (0, 0));
@@ -374,7 +377,7 @@ fn original_deadline_wrong_caller_epoch_and_stale_context_are_not_refreshed() {
 #[test]
 fn first_guard_read_failures_and_final_guard_fault_prevent_success() {
     let (g, b, p, _) = setup();
-    let _v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).unwrap();
+    let _v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).unwrap();
     let count = b.signals.reads.load(Ordering::Acquire);
     for mode in 0..2 {
         for at in (0..134).chain([count - 1]) {
@@ -385,7 +388,7 @@ fn first_guard_read_failures_and_final_guard_fault_prevent_success() {
                 b.signals.pending_read.store(at, Ordering::Release)
             }
             assert!(
-                current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).is_err(),
+                current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).is_err(),
                 "{mode} {at}"
             );
             assert!(b.controller.closed());
@@ -400,7 +403,7 @@ fn policy_clock_floor_reaches_native_boundary_without_rebasing_the_budget() {
     for mode in 1..=2 {
         let (g, b, p, d) = setup();
         b.signals.regress.store(mode, Ordering::Release);
-        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).is_err());
+        assert!(current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).is_err());
         assert_eq!(io_counts(&d).1, 0);
         assert!(b.controller.closed());
     }
@@ -409,7 +412,7 @@ fn policy_clock_floor_reaches_native_boundary_without_rebasing_the_budget() {
 fn native_finish_rechecks_power_config_geometry_masks_and_every_stream() {
     for mode in 0..40 {
         let (g, b, p, d) = setup();
-        let _v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE)).unwrap();
+        let _v = current(&p, || ColdDenyOnlyV1::consume(g, &p, SCOPE, DEADLINE, 0)).unwrap();
         let c = b.signals.context.lock().unwrap().as_ref().unwrap().clone();
         {
             let mut h = d.lock().unwrap();
@@ -482,7 +485,7 @@ fn hook_return_regression(hook: usize, expected_stores: usize) {
     bridge.signals.return_regress.store(hook, Ordering::Release);
     assert!(
         current(&process, || ColdDenyOnlyV1::consume(
-            group, &process, SCOPE, DEADLINE
+            group, &process, SCOPE, DEADLINE, 0
         ))
         .is_err()
     );
@@ -516,7 +519,7 @@ fn finish_hook_return_regression_above_policy_floor_never_publishes_deny_only() 
 fn cold_validity_uses_controller_closure_when_legacy_controller_is_open() {
     let (group, bridge, process, device) = setup();
     let view = current(&process, || {
-        ColdDenyOnlyV1::consume(group, &process, SCOPE, DEADLINE)
+        ColdDenyOnlyV1::consume(group, &process, SCOPE, DEADLINE, 0)
     })
     .unwrap();
     let before = io_counts(&device);
@@ -526,3 +529,6 @@ fn cold_validity_uses_controller_closure_when_legacy_controller_is_open() {
     assert!(view.check(&process).is_err());
     assert_eq!(io_counts(&device), before);
 }
+
+#[path = "cold_control_tests.rs"]
+pub(crate) mod control_tests;

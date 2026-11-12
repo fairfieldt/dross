@@ -26,6 +26,10 @@ fn main(){
  let view_end=native_text[view_start..].find("\npub struct Table").unwrap()+view_start;
  fs::write(out.join("native-surface.rs"),format!("{}\n{}\n",&native_text[boundary_start..boundary_end],&native_text[view_start..view_end])).unwrap();
  println!("cargo:rerun-if-changed={}",native.display());
+ let syscall=root.join("src/syscall.rs");let syscall_text=fs::read_to_string(&syscall).unwrap();
+ let extract=|needle:&str|{let start=syscall_text.find(needle).unwrap();let open=start+syscall_text[start..].find('{').unwrap();let mut depth=1;let mut end=open+1;while depth>0{depth+=(syscall_text.as_bytes()[end]==b'{')as usize;depth-=(syscall_text.as_bytes()[end]==b'}')as usize;end+=1}syscall_text[start..end].to_owned()};
+ fs::write(out.join("cold-syscall.rs"),[extract("fn pcie_cold_deny("),extract("pub(crate) fn close_handle(")].join("\n")).unwrap();
+ println!("cargo:rerun-if-changed={}",syscall.display());
  let modules=format!(r#"
  pub mod board {{
   #[path={irqsave:?}]pub mod irqsave;

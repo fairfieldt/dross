@@ -53,6 +53,15 @@ def build_dtb(out):
             'dtb_inputs': sorted(map(str, seen)), 'input_nodes_sha256': hashlib.sha256(input_nodes.read_bytes()).hexdigest(), 'personalized': False}
 
 
+def align_initrd_source(original):
+    """The native payload reader leaves opaque initrds unaligned; Dross maps their frames."""
+    old = '    kboot_set_initrd(p, size);'
+    new = '    if ((u64)p & (SZ_16K - 1)) {\n        void *aligned = heapblock_alloc_aligned(size, SZ_16K);\n        memcpy(aligned, p, size);\n        kboot_set_initrd(aligned, size);\n    } else {\n        kboot_set_initrd(p, size);\n    }'
+    if original.count(old) != 1:
+        raise ValueError('Pinned native initrd loader changed')
+    return original.replace(old, new)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
@@ -63,8 +72,25 @@ def main():
         if not shutil.which(tool):
             parser.error(f'Missing {tool}; see aarch64/apple/README.md.')
     out = args.out.resolve()
-    source = out / 'vendor/m1n1'
+    if not (out.is_relative_to(ROOT / 'target') or out.is_relative_to(ROOT.parent / 'target')):
+        parser.error('Output must be under this checkout target/.')
+    # Rust rejects m1n1/rust nested below Dross's Cargo workspace. Keep its
+    # self-contained source/build in the repository target, and expose the
+    # historical host-tools path as an owned symlink for manifest consumers.
+    cache = ROOT.parent / 'target/apple-host-source' / hashlib.sha256(str(out).encode()).hexdigest()[:16]
+    source = cache / 'm1n1'
+    exposed = out / 'vendor/m1n1'
     source.parent.mkdir(parents=True, exist_ok=True)
+    exposed.parent.mkdir(parents=True, exist_ok=True)
+    if exposed.exists() and not exposed.is_symlink():
+        if source.exists():
+            parser.error('Both source caches exist; use a fresh output directory.')
+        shutil.move(exposed, source)
+    if exposed.is_symlink() and exposed.resolve() != source.resolve():
+        parser.error('Host source link points outside its owned cache.')
+    if not exposed.exists() and not exposed.is_symlink():
+        exposed.symlink_to(source)
+
     if not source.exists():
         run('git', 'init', source)
         run('git', '-C', source, 'remote', 'add', 'origin', 'https://github.com/AsahiLinux/m1n1.git')
@@ -74,7 +100,13 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
-    run('git', '-C', source, 'diff', '--quiet', 'HEAD')
+    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', ':(exclude)src/payload.c')
+    payload_source = source / 'src/payload.c'
+    original = subprocess.check_output(['git', '-C', source, 'show', 'HEAD:src/payload.c'], text=True)
+    patched = align_initrd_source(original)
+    if payload_source.read_text() not in (original, patched):
+        parser.error('Native initrd loader has unrelated modifications.')
+    payload_source.write_text(patched)
     venv = out / 'venv'
     if not (venv / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', venv)
@@ -94,6 +126,9 @@ def main():
     image = source / 'build/m1n1.bin'
     manifest = {
         'm1n1_revision': revision,
+        'source_cache': str(source),
+        'dross_initrd_alignment': 16384,
+        'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),
         'python': str(python),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Sole force-on PMGR owner for the validated I2C/PCIe dependency closure.
+//! Sole force-on PMGR owner, with a private post-deny muted ADMAC transaction.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -63,6 +63,21 @@ fn main(boot: Handle) -> i32 {
     .expect("PMGR authority");
     let at = sys::vm_map(memory, 0, PAGE_BYTES, 0, vm::READ | vm::WRITE).expect("PMGR mapping");
     let mut engine = Engine::new(Mmio { at });
+    let muted = b.handle("muted");
+    let boot_epoch = b.value_u64("boot-epoch").unwrap_or(0);
+    let mut muted_session = muted.map(|channel| {
+        apple_pmgr::muted_service::Session::new(
+            channel,
+            boot_epoch,
+            apple_pmgr::muted_service::NativeBackend {
+                channel,
+                boot: boot_epoch,
+                deny: b.handle("deny"),
+                transport: b.handle("transport"),
+            },
+        )
+        .expect("private muted channel")
+    });
     let mut sessions = alloc::vec::Vec::new();
     let mut channels = alloc::vec::Vec::new();
     for (name, authority) in [
@@ -76,12 +91,22 @@ fn main(boot: Handle) -> i32 {
             sessions.push(Session::new(channel, authority).expect("PMGR endpoint"));
         }
     }
-    assert!(!sessions.is_empty(), "PMGR client admission");
+    assert!(
+        !sessions.is_empty() || muted.is_some(),
+        "PMGR client admission"
+    );
+    if let Some(c) = muted {
+        assert!(!channels.contains(&c), "muted endpoint alias");
+    }
+
     println!("apple-pmgr: fixed I2C/PCIe domains; force-on only");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("PMGR ready");
     }
     loop {
+        if let Some(session) = muted_session.as_mut() {
+            session.poll(&mut engine);
+        }
         for session in &mut sessions {
             session.poll(&mut engine);
         }

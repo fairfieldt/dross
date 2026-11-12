@@ -200,6 +200,46 @@ impl Check {
         let m = space.borrow_mut().begin_owner_unmap(meta.mapping())?;
         retire(&space, graph, kit, report, m)?;
         space.borrow_mut().release_backing(meta.backing())?;
+        // Keep the same live VM and warmed VA paths. This exercises existing
+        // same-tree reuse, never reuse of a retired VM's physical tables.
+        let retained = (space.borrow().table_pages(), space.borrow().owned_bytes());
+        for cycle in 0..16 {
+            let backing = import(&mut space.borrow_mut(), scope, BYTES)?;
+            space.borrow_mut().map_bo(
+                a,
+                backing,
+                uat::MapRequest {
+                    address: ADDRESS,
+                    offset: 0,
+                    bytes: BYTES,
+                    access: uat::GpuAccess::ReadWrite,
+                    single_page: false,
+                },
+            )?;
+            let unmap = space.borrow_mut().begin_unmap(a, ADDRESS, BYTES)?;
+            retire(&space, graph, kit, report, unmap)?;
+            space.borrow_mut().release_backing(backing)?;
+            let owner = space.borrow_mut().allocate_firmware_owner(
+                0x80,
+                PAGE,
+                uat::OwnerRole::FirmwarePrivate,
+            )?;
+            space.borrow_mut().write_owner(owner, 0, &[0x73; 0x80])?;
+            space.borrow_mut().publish_owner(owner, 0, 0x80)?;
+            let unmap = space.borrow_mut().begin_owner_unmap(owner.mapping())?;
+            retire(&space, graph, kit, report, unmap)?;
+            space.borrow_mut().release_backing(owner.backing())?;
+            let memory = space.borrow();
+            if (memory.table_pages(), memory.owned_bytes()) != retained {
+                return Err(Error::InvalidArgs);
+            }
+            println!(
+                "agx clients: stable VM cycle={cycle} slot={} tables={} retained-bytes={}",
+                a.slot(),
+                retained.0,
+                retained.1
+            );
+        }
         space.borrow_mut().retire_vm(report, a)?;
         space.borrow_mut().retire_vm(report, bv)?;
         graph.owner_finish_device_operation(&mut space.borrow_mut())?;
