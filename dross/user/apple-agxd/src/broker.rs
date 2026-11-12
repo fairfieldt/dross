@@ -478,8 +478,12 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 let _ = self.peers[index].connection.finish_reply(token, false);
                 continue;
             }
+            #[cfg(feature="private-owner-latency")]
+            let prepare_trace=crate::owner_latency::scope(crate::owner_latency::Key{realm:realm.raw(),id:request_id,op:op as u32},2);
             let started = diagnostics::clock();
             let prepared = self.io.prepare_reply(answer);
+            #[cfg(feature="private-owner-latency")]
+            drop(prepare_trace);
             self.timings.finish(
                 "prepare_reply",
                 realm.raw(),
@@ -525,7 +529,13 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             return;
         }
         let started = diagnostics::clock();
+        #[cfg(feature="private-owner-latency")]
+        let send_trace=crate::owner_latency::scope(crate::owner_latency::Key{realm:realm.raw(),id:reply.request_id,op:reply.op as u32},3);
         let sent = self.io.send_reply(reply.message);
+        #[cfg(feature="private-owner-latency")]
+        drop(send_trace);
+        #[cfg(feature="private-owner-latency")]
+        if sent.is_ok(){crate::owner_latency::mark(crate::owner_latency::Key{realm:realm.raw(),id:reply.request_id,op:reply.op as u32},2,0)}
         self.timings.finish(
             "send_reply",
             realm.raw(),
@@ -600,6 +610,8 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
                 continue;
             }
+            #[cfg(feature="private-owner-latency")]
+            let receive_begin=crate::owner_latency::receive_clock();
             let started = diagnostics::clock();
             let incoming = self
                 .io
@@ -625,11 +637,17 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                     }
                 }
                 Ok(Some(Incoming::Call(call))) => {
+                    #[cfg(feature="private-owner-latency")]
+                    let trace_key=call.trace_key(realm.raw());
+                    #[cfg(feature="private-owner-latency")]
+                    crate::owner_latency::receive(trace_key,receive_begin);
                     if self.peers[index].role == Role::Factory {
                         self.lose(realm, INVALID);
                         continue;
                     }
                     self.peers[index].role = Role::Renderer;
+                    #[cfg(feature="private-owner-latency")]
+                    crate::owner_latency::mark(trace_key,0,0);
                     if let Err(rejected) = self.peers[index].connection.enqueue(call, now) {
                         // Admission failed before this call reached a backend.
                         // Drop its independent reply endpoint to signal loss;

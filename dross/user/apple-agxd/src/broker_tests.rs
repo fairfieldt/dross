@@ -526,3 +526,22 @@ fn terminal_private_peer_loss_seals_unknown_epoch_without_inventing_receipt() {
     assert_eq!(b.terminal_seal(Some(1)), Err(-16));
     assert_eq!(b.add_factory(Endpoint(100)).err().unwrap().errno, -16);
 }
+
+#[cfg(feature="private-owner-latency")]
+#[test]
+// Run in a fresh test process: production realm IDs intentionally never reset.
+fn diagnostic_preserves_next_pass_dispatch_and_correlates_the_reply() {
+    let (mut b,_) = setup();let (realm,endpoint)=child(&mut b);assert_eq!(realm.raw(),2);
+    crate::owner_latency::init();
+    b.io.call(endpoint,1365,Request::Hello);
+    for _ in 0..2 {
+        let now=crate::owner_latency::clock();crate::owner_latency::begin(now);
+        crate::owner_latency::owner_end();b.step(now);crate::owner_latency::broker_end();
+        crate::owner_latency::sleep_begin(now+1000);crate::owner_latency::sleep_end(0);
+    }
+    let row=crate::owner_latency::test_row(crate::owner_latency::Key{realm:2,id:1365,op:1}).unwrap();
+    assert_eq!(row.dispatch_pass,row.receive_pass+1);assert_eq!(row.sent_pass,row.dispatch_pass);
+    assert!(row.sent);assert_eq!(row.phases[0].calls,1);assert_eq!(row.phases[2].calls,1);assert_eq!(row.phases[3].calls,1);
+    assert_eq!(b.io.replies.iter().filter(|r|r.request_id==1365).count(),1);
+    crate::owner_latency::test_disable();
+}

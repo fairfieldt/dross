@@ -19,6 +19,8 @@ mod hardware;
 mod memory;
 mod owner;
 mod owner_service;
+#[cfg(feature="private-owner-latency")]
+mod owner_latency;
 mod terminal_owner;
 mod payload;
 mod rpc;

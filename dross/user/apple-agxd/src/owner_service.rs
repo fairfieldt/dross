@@ -63,6 +63,8 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
         "agx service: ready; restricted factory realm={}",
         realm.raw()
     );
+    #[cfg(feature="private-owner-latency")]
+    crate::owner_latency::init();
     let mut previous = [None; crate::service::MAX_CONNECTIONS];
     let mut retirement_errors = [None; crate::service::MAX_CONNECTIONS];
     let mut next_retirement = 0;
@@ -73,6 +75,8 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             park(event,&(&broker,&terminal));
         }
         let now = sys::clock();
+        #[cfg(feature="private-owner-latency")]
+        crate::owner_latency::begin(now);
         if let Err(error) = broker.backend_mut().owner_step(now) {
             println!(
                 "agx service: owner progress {error:?}; retaining broker and firmware until reset"
@@ -83,7 +87,11 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             );
             park(event, &broker);
         }
+        #[cfg(feature="private-owner-latency")]
+        crate::owner_latency::owner_end();
         broker.step(now);
+        #[cfg(feature="private-owner-latency")]
+        crate::owner_latency::broker_end();
         let mut current = [None; crate::service::MAX_CONNECTIONS];
         for (entry, peer) in current.iter_mut().zip(broker.peers()) {
             let status = Status {
@@ -117,6 +125,8 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
                 match broker.owner_release_after_quiescence(realm) {
                     Ok(()) => {
                         retirement_errors[slot] = None;
+                        #[cfg(feature="private-owner-latency")]
+                        crate::owner_latency::emit(realm.raw());
                         println!(
                             "agx service: realm={} retired after owner quiescence proof; admitted={} rpc-bytes={}",
                             realm.raw(),
@@ -147,7 +157,14 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
         }
         // The hardware path initially polls. Every pass remains bounded; no
         // client endpoint or firmware wait can block another connection.
-        let _ = sys::notify_wait(event, sys::after_ms(1));
+        #[cfg(feature="private-owner-latency")]
+        {let wait_deadline=sys::after_ms(1);
+         crate::owner_latency::sleep_begin(wait_deadline);
+         let wait_result=sys::notify_wait(event,wait_deadline);
+         crate::owner_latency::sleep_end(wait_result.as_ref().err().map(|e|*e as u64).unwrap_or(0));
+         let _=wait_result;}
+        #[cfg(not(feature="private-owner-latency"))]
+        let _=sys::notify_wait(event,sys::after_ms(1));
     }
 }
 

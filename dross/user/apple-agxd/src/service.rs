@@ -349,6 +349,8 @@ pub(crate) struct Call {
     endpoint: Option<rpc::ReplyEndpoint>,
 }
 impl Call {
+    #[cfg(feature="private-owner-latency")]
+    pub(crate) fn trace_key(&self,realm:u64)->crate::owner_latency::Key {crate::owner_latency::Key{realm,id:self.data.id(),op:self.data.request().op() as u32}}
     pub fn native(received: rpc::Received) -> Self {
         let (request, reply) = received.into_parts();
         Self {
@@ -764,6 +766,8 @@ impl<B: Backend> Connection<B> {
         result: Result<Reply, Errno>,
         memory: Option<BoMemory<B::BoMemory>>,
     ) {
+        #[cfg(feature="private-owner-latency")]
+        crate::owner_latency::mark(crate::owner_latency::Key{realm:self.realm.raw(),id:context.id,op:context.op as u32},1,result.as_ref().err().copied().unwrap_or(0));
         // Report only actual queued negative statuses, never request payloads.
         // Per-realm change suppression and a fixed budget bound faulty clients;
         // successful replies neither consume the budget nor repeat old errors.
@@ -1307,6 +1311,8 @@ impl<B: Backend> Connection<B> {
         })
     }
     fn defer(&mut self, mut pending: Pending, now: u64) -> Option<Pending> {
+        #[cfg(feature="private-owner-latency")]
+        crate::owner_latency::pending(pending.call.trace_key(self.realm.raw()),5);
         if now < pending.deadline {
             pending.deferred = true;
             Some(pending)
@@ -1329,7 +1335,11 @@ impl<B: Backend> Connection<B> {
         }
         if let Some(wait) = pending.wait {
             match self.sync.poll_wait(wait, now.min(i64::MAX as u64) as i64) {
-                Ok(sync::WaitStatus::Pending) => return Some(pending),
+                Ok(sync::WaitStatus::Pending) => {
+                    #[cfg(feature="private-owner-latency")]
+                    crate::owner_latency::pending(pending.call.trace_key(self.realm.raw()),0);
+                    return Some(pending)
+                },
                 Ok(sync::WaitStatus::Ready { first_signaled }) => {
                     self.finish(pending, Ok(Reply::Wait { first_signaled }), None)
                 }
@@ -1784,6 +1794,10 @@ impl<B: Backend> Connection<B> {
     fn drive_jobs(&mut self, backend: &mut B, now: u64) {
         let mut index = 0;
         while index < self.jobs.len() {
+            #[cfg(feature="private-owner-latency")]
+            let trace_key=crate::owner_latency::Key{realm:self.realm.raw(),id:self.jobs[index].data.id(),op:self.jobs[index].data.request().op() as u32};
+            #[cfg(feature="private-owner-latency")]
+            let _job_trace=crate::owner_latency::scope(trace_key,1);
             if self.jobs[index].quarantined {
                 index += 1;
                 continue;
@@ -1802,10 +1816,14 @@ impl<B: Backend> Connection<B> {
                     }
                     _ => unreachable!(),
                 };
-                let gated = self.earlier_unpublished_submit(queue, self.jobs[index].sequence)
-                    || vm.is_ok_and(|vm| self.mutation_gated(vm));
-                let dependencies_ready =
-                    !gated && self.jobs[index].inputs.iter().all(Snapshot::is_signaled);
+                let earlier_submit = self.earlier_unpublished_submit(queue, self.jobs[index].sequence);
+                let mutation_gate = !earlier_submit && vm.is_ok_and(|vm| self.mutation_gated(vm));
+                let gated = earlier_submit || mutation_gate;
+                let dependencies_ready = !gated && self.jobs[index].inputs.iter().all(Snapshot::is_signaled);
+                #[cfg(feature="private-owner-latency")]
+                {if earlier_submit{crate::owner_latency::pending(trace_key,1)}
+                 else if mutation_gate{crate::owner_latency::pending(trace_key,2)}
+                 else if !dependencies_ready{crate::owner_latency::pending(trace_key,3)}}
                 if !dependencies_ready
                     || self.jobs[index].deferred && now >= self.jobs[index].deadline
                 {
@@ -1857,6 +1875,8 @@ impl<B: Backend> Connection<B> {
                         self.answer(reply, Ok(Reply::Empty), None);
                     }
                     Decision::RejectedUnpublished(errno) => {
+                        #[cfg(feature="private-owner-latency")]
+                        if errno == -16 {crate::owner_latency::pending(trace_key,4)}
                         if let Err(error) = backend.release_unpublished_submission(
                             self.realm,
                             &mut self.jobs[index].submission,
@@ -1973,6 +1993,8 @@ impl<B: Backend> Connection<B> {
         let count = self.pending.len();
         for _ in 0..count {
             let pending = self.pending.pop_front().unwrap();
+            #[cfg(feature="private-owner-latency")]
+            let _dispatch_trace=crate::owner_latency::scope(pending.call.trace_key(self.realm.raw()),0);
             if let Some(pending) = self.dispatch(backend, pending, now) {
                 self.pending.push_back(pending);
             }
