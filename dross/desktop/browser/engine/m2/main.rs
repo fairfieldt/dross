@@ -17,15 +17,25 @@ impl EventLoopWaker for Waker {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> { Box::new(self.clone()) }
     fn wake(&self) {}
 }
+// No clipboard capability is delegated to the offscreen cohort. Reads fail
+// explicitly; the trait's write/clear methods cannot grant external authority.
+struct NoClipboard;
+impl servo::ClipboardDelegate for NoClipboard {
+    fn get_text(&self, _: WebView, request: servo::StringRequest) {
+        request.failure("Clipboard authority is not delegated".into());
+    }
+}
 #[derive(Default)]
 struct Delegate { redraw: Cell<bool>, loaded: Cell<bool>, scripted: Cell<bool> }
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _: WebView) { self.redraw.set(true); }
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
         self.loaded.set(status == LoadStatus::Complete);
+        if self.loaded.get() { println!("servo-cohort: local page load completed"); }
     }
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         self.scripted.set(title.as_deref() == Some("native42"));
+        if self.scripted.get() { println!("servo-cohort: JavaScript title observed"); }
     }
 }
 fn main() {
@@ -80,12 +90,13 @@ fn main() {
     let encoded: String = include_bytes!("page.html").iter().map(|b| format!("%{b:02X}")).collect();
     let view = WebViewBuilder::new(&servo, context.clone())
         .url(Url::parse(&format!("data:text/html,{encoded}")).unwrap())
-        .delegate(delegate.clone()).build();
+        .delegate(delegate.clone()).clipboard_delegate(Rc::new(NoClipboard)).build();
+    view.show();
     view.set_focused(true);
     let deadline = Instant::now()+Duration::from_secs(30);
     let mut painted = false;
     while !painted {
-        assert!(Instant::now()<deadline, "local page rendering deadline");
+        assert!(Instant::now()<deadline, "local page rendering deadline loaded={} scripted={}", delegate.loaded.get(), delegate.scripted.get());
         servo.spin_event_loop();
         if delegate.redraw.replace(false) {
             view.paint();
