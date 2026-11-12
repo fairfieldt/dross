@@ -1,0 +1,162 @@
+//! ath10k HTT data TX for a 64-bit target with continuous fragment
+//! descriptors (Linux v6.12 htt_tx.c ath10k_htt_tx_64, WCN3990): the
+//! TX_FRM message (htt_cmd_hdr, htt_data_tx_desc_64, prefetched frame
+//! bytes) sent on the HTT endpoint, the htt_msdu_ext_desc_64 in the
+//! fragment-descriptor bank pointing at the frame, and the TX completion.
+//! `tools/sta_fixture.c` reports the Linux layouts these follow.
+use crate::{Error, Result, le16};
+use alloc::vec::Vec;
+
+/// HTT_H2T_MSG_TYPE_TX_FRM and HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND.
+pub const H2T_TX_FRM: u8 = 0x1;
+pub const T2H_TX_COMPL_IND: u8 = 0x7;
+/// htt->prefetch_len: 802.11 + QoS + HT (36), 802.1Q (4), LLC/SNAP (8), DSCP (2).
+pub const PREFETCH_LEN: usize = 50;
+/// ATH10K_HW_TXRX_NATIVE_WIFI.
+pub const PKT_NATIVE_WIFI: u8 = 1;
+const FLAGS0_MAC_HDR_PRESENT: u8 = 1 << 0;
+const FLAGS0_NO_ENCRYPT: u8 = 1 << 2;
+const FLAGS0_PKT_TYPE_LSB: u8 = 5;
+const FLAGS1_EXT_TID_LSB: u16 = 6;
+const FLAGS1_POSTPONED: u16 = 1 << 11;
+/// HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST: a frame without QoS.
+pub const TID_NON_QOS: u16 = 16;
+pub const INVALID_PEERID: u16 = 0xffff;
+/// sizeof(struct htt_msdu_ext_desc_64).
+pub const EXT_DESC_BYTES: usize = 72;
+/// sizeof(htt_cmd_hdr) + sizeof(htt_data_tx_desc_64).
+pub const TX_FRM_HEADER: usize = 20;
+/// HTT_DATA_TX_STATUS_*.
+pub const STATUS_OK: u8 = 0;
+pub const STATUS_DISCARD: u8 = 1;
+pub const STATUS_NO_ACK: u8 = 2;
+
+/// The TX_FRM message for one native-wifi frame, as ath10k_htt_tx_64 builds
+/// it with ath10k_mac_tx_frm_has_freq (HTT >= 3.4: peer ID invalid, no
+/// off-channel frequency). `frags_paddr` is the frame's ext descriptor.
+pub fn tx_frm(vdev: u8, msdu_id: u16, no_encrypt: bool, frags_paddr: u64, frame: &[u8]) -> Result<Vec<u8>> {
+    if frame.len() < 24 || frame.len() > u16::MAX as usize || vdev > 0x3f {
+        return Err(Error::Length);
+    }
+    let mut flags0 = FLAGS0_MAC_HDR_PRESENT | PKT_NATIVE_WIFI << FLAGS0_PKT_TYPE_LSB;
+    if no_encrypt {
+        flags0 |= FLAGS0_NO_ENCRYPT;
+    }
+    let flags1 = u16::from(vdev) | TID_NON_QOS << FLAGS1_EXT_TID_LSB | FLAGS1_POSTPONED;
+    let mut m = Vec::with_capacity(TX_FRM_HEADER + 52);
+    m.push(H2T_TX_FRM);
+    m.push(flags0);
+    m.extend_from_slice(&flags1.to_le_bytes());
+    m.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+    m.extend_from_slice(&msdu_id.to_le_bytes());
+    m.extend_from_slice(&frags_paddr.to_le_bytes());
+    m.extend_from_slice(&INVALID_PEERID.to_le_bytes());
+    m.extend_from_slice(&0u16.to_le_bytes());
+    let prefetch = frame.len().min(PREFETCH_LEN).div_ceil(4) * 4;
+    let mut bytes = frame[..frame.len().min(prefetch)].to_vec();
+    bytes.resize(prefetch, 0);
+    m.extend_from_slice(&bytes);
+    Ok(m)
+}
+/// htt_msdu_ext_desc_64 with frags[0] = the whole frame (no TSO/checksum).
+pub fn ext_desc(frame_paddr: u64, len: u16) -> [u8; EXT_DESC_BYTES] {
+    let mut d = [0; EXT_DESC_BYTES];
+    d[24..28].copy_from_slice(&(frame_paddr as u32).to_le_bytes());
+    d[28..30].copy_from_slice(&((frame_paddr >> 32) as u16).to_le_bytes());
+    d[30..32].copy_from_slice(&len.to_le_bytes());
+    d
+}
+/// HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND (htt_resp_hdr + htt_data_tx_completion).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TxCompl {
+    pub status: u8,
+    pub msdu_ids: Vec<u16>,
+}
+pub fn parse_tx_compl(payload: &[u8]) -> Result<Option<TxCompl>> {
+    if payload.first() != Some(&T2H_TX_COMPL_IND) {
+        return Ok(None);
+    }
+    let h = payload.get(..4).ok_or(Error::Length)?;
+    let n = h[2] as usize;
+    let ids = payload.get(4..4 + 2 * n).ok_or(Error::Length)?;
+    Ok(Some(TxCompl { status: h[1] & 7, msdu_ids: ids.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() }))
+}
+/// The native-wifi frame a station sends EAPOL in (mac80211's control port
+/// TX, non-QoS): data to the DS, addr1 BSSID, addr2 us, addr3 the AP, then
+/// LLC/SNAP and EtherType 0x888E.
+pub fn eapol_frame(bssid: [u8; 6], sa: [u8; 6], eapol: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(32 + eapol.len());
+    f.extend_from_slice(&[0x08, 0x01, 0, 0]);
+    f.extend_from_slice(&bssid);
+    f.extend_from_slice(&sa);
+    f.extend_from_slice(&bssid);
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
+    f.extend_from_slice(eapol);
+    f
+}
+/// One received data frame's EAPOL payload: native-wifi or raw 802.11 with
+/// LLC/SNAP and EtherType 0x888E (QoS control skipped), or an Ethernet II frame.
+pub fn eapol_payload(frame: &[u8]) -> Option<&[u8]> {
+    const SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e];
+    let fc = le16(frame.get(..2)?).ok()?;
+    if (fc >> 2) & 3 == 2 {
+        let mut at = 24;
+        if fc & 0x0300 == 0x0300 {
+            at += 6;
+        }
+        if fc & 0x0080 != 0 {
+            at += 2;
+        }
+        if frame.get(at..at + 8) == Some(&SNAP[..]) {
+            return Some(&frame[at + 8..]);
+        }
+    }
+    // Ethernet II (destination, source, type), as offloaded frames may be.
+    (frame.get(12..14) == Some(&[0x88, 0x8e][..])).then(|| &frame[14..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    #[test]
+    fn tx_frm_layout() {
+        let frame: Vec<u8> = (0..120u8).collect();
+        let m = tx_frm(0, 3, true, 0x1200_50d8, &frame).unwrap();
+        assert_eq!(m.len(), TX_FRM_HEADER + 52);
+        assert_eq!(m[0], 1);
+        assert_eq!(m[1], 0x01 | 0x04 | 0x20);
+        assert_eq!(u16::from_le_bytes([m[2], m[3]]), 16 << 6 | 1 << 11);
+        assert_eq!(u16::from_le_bytes([m[4], m[5]]), 120);
+        assert_eq!(u16::from_le_bytes([m[6], m[7]]), 3);
+        assert_eq!(u64::from_le_bytes(m[8..16].try_into().unwrap()), 0x1200_50d8);
+        assert_eq!(&m[16..20], &[0xff, 0xff, 0, 0]);
+        assert_eq!(&m[20..], &frame[..52]);
+        let d = ext_desc(0x1300_0400, 120);
+        assert_eq!(&d[24..32], &[0x00, 0x04, 0x00, 0x13, 0, 0, 120, 0]);
+        assert!(d[..24].iter().chain(&d[32..]).all(|b| *b == 0));
+    }
+    #[test]
+    fn completion_and_eapol_extraction() {
+        assert_eq!(parse_tx_compl(&[7, 2, 2, 0, 3, 0, 9, 0]).unwrap(), Some(TxCompl { status: STATUS_NO_ACK, msdu_ids: vec![3, 9] }));
+        assert_eq!(parse_tx_compl(&[7, 0, 3, 0, 1, 0]), Err(Error::Length));
+        let mut f = vec![0x08, 0x02, 0, 0];
+        f.extend_from_slice(&[0; 20]);
+        f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 3, 0, 5]);
+        assert_eq!(eapol_payload(&f), Some(&[2, 3, 0, 5][..]));
+        let mut q = vec![0x88, 0x02, 0, 0];
+        q.extend_from_slice(&[0; 22]);
+        q.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 1]);
+        assert_eq!(eapol_payload(&q), Some(&[1][..]));
+        let mut e = vec![0x02; 12];
+        e.extend_from_slice(&[0x88, 0x8e, 2, 3]);
+        assert_eq!(eapol_payload(&e), Some(&[2, 3][..]));
+        let tx = eapol_frame([1; 6], [2; 6], &[2, 3, 0, 5]);
+        assert_eq!((&tx[..2], &tx[4..10], &tx[10..16], &tx[16..22]), (&[0x08, 0x01][..], &[1; 6][..], &[2; 6][..], &[1; 6][..]));
+        assert_eq!(eapol_payload(&tx), Some(&[2, 3, 0, 5][..]));
+        let mut ip = f.clone();
+        ip[31] = 0x00;
+        assert_eq!(eapol_payload(&ip), None);
+    }
+}

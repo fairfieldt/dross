@@ -221,6 +221,41 @@ impl RxRing {
         }
         Ok((frame, attention, rssi[0]))
     }
+    /// ath10k_htt_rx_h_rx_offload for one MSDU of an offloaded in-order
+    /// indication: no rx descriptor, a 7-byte htt_rx_offload_msdu header
+    /// (msdu_len, peer_id, vdev_id, tid, fw_desc) at the buffer start, then
+    /// the frame. The buffer is re-posted.
+    pub fn pop_offload(&mut self, arena: &mut impl Arena, msdu: InOrdMsdu) -> Result<OffloadFrame> {
+        self.same_arena(arena)?;
+        let base = arena.iova();
+        let slot = self
+            .pool
+            .iter()
+            .position(|(o, owned)| *owned && base + *o as u64 == msdu.paddr)
+            .ok_or(Error::Correlation)?;
+        let offset = self.pool[slot].0;
+        let mut h = [0; OFFLOAD_HEADER];
+        arena.read(offset, &mut h);
+        let len = le16(&h[0..2])? as usize;
+        let ok = OFFLOAD_HEADER + len <= BUF_SIZE;
+        let mut frame = vec![0; if ok { len } else { 0 }];
+        arena.read(offset + OFFLOAD_HEADER, &mut frame);
+        self.pool[slot].1 = false;
+        self.post(arena, slot)?;
+        if !ok {
+            return Err(Error::Length);
+        }
+        Ok(OffloadFrame { peer: le16(&h[2..4])?, vdev: h[4], tid: h[5], frame })
+    }
+}
+/// sizeof(struct htt_rx_offload_msdu) without its payload.
+pub const OFFLOAD_HEADER: usize = 7;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OffloadFrame {
+    pub peer: u16,
+    pub vdev: u8,
+    pub tid: u8,
+    pub frame: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -344,6 +379,19 @@ mod tests {
         let m = InOrdMsdu { paddr: HTT + 0x18000, len: 3, fw_desc: 0 };
         assert_eq!(r.pop(&mut ce, m), Err(Error::Correlation));
         assert!(r.fill(&mut htt).is_err(), "filled once");
+    }
+    #[test]
+    fn offloaded_msdu_has_a_short_header_instead_of_the_descriptor() {
+        let mut m = Mem(vec![0; 256 << 10]);
+        let mut r = RxRing::new(0, 0x1000, 0x18000, 4, m.len()).unwrap();
+        r.fill(&mut m).unwrap();
+        let b = 0x18000 + BUF_SIZE;
+        m.0[b..b + 7].copy_from_slice(&[5, 0, 22, 0, 0, 0, 0]);
+        m.0[b + 7..b + 12].copy_from_slice(b"hello");
+        let f = r.pop_offload(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b as u64, len: 0, fw_desc: 0 }).unwrap();
+        assert_eq!((f.peer, f.vdev, f.frame.as_slice()), (22, 0, &b"hello"[..]));
+        m.0[b..b + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert_eq!(r.pop_offload(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b as u64, len: 0, fw_desc: 0 }), Err(Error::Length));
     }
     #[test]
     fn in_order_indication_parses_64_bit_descriptors() {

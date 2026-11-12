@@ -337,6 +337,19 @@ for name in ['ath10k_wmi_tlv_op_gen_vdev_start','ath10k_wmi_tlv_op_gen_vdev_set_
 mgmt=function_source(wtlv_c,'ath10k_wmi_tlv_op_gen_mgmt_tx_send')
 mgmt=mgmt.replace('struct sk_buff *msdu','struct sta_skb *msdu',1).replace('skb_put(msdu,','skb_put_sta(msdu,')
 sta_source+=mgmt+'\n'
+# Association to keys: peer assoc, vdev up, peer authorize and key install
+# (ath10k_bss_assoc, ath10k_station_authorize, ath10k_send_key).
+sta_source+=defines(wmi_h,r'MAX_SUPPORTED_RATES|WMI_KEY_PAIRWISE|WMI_KEY_GROUP|WMI_KEY_TX_USAGE')
+sta_source+=enum_source(wmi_h,'wmi_cipher_suites')+'\n'
+sta_source+=enum_source(wmi_h,'wmi_tlv_cipher_suites')+'\n'
+sta_source+=enum_source(wtlv_h,'wmi_tlv_peer_param')+'\nenum wmi_peer_param {WMI_PEER_PARAM_UNUSED};\n'
+sta_source+=enum_source(wtlv_h,'wmi_tlv_peer_flags')+'\n'
+for name in ['wmi_rate_set_arg','wmi_vht_rate_set','wmi_vht_rate_set_arg','wmi_peer_assoc_complete_arg','wmi_vdev_up_cmd','wmi_peer_set_param_cmd','wmi_key_seq_counter','wmi_vdev_install_key_cmd','wmi_vdev_install_key_arg']:
+    sta_source+=struct_source(wmi_h,name)+'\n'
+sta_source+=struct_source(wtlv_h,'wmi_tlv_peer_assoc_cmd')+'\n'
+sta_source+='static const u8 sta_key_cipher[] = {[WMI_CIPHER_NONE] = WMI_TLV_CIPHER_NONE, [WMI_CIPHER_AES_CCM] = WMI_TLV_CIPHER_AES_CCM};\n'
+for name in ['ath10k_wmi_tlv_op_gen_peer_assoc','ath10k_wmi_tlv_op_gen_vdev_up','ath10k_wmi_tlv_op_gen_peer_set_param','ath10k_wmi_tlv_op_gen_vdev_install_key']:
+    sta_source+=function_source(wtlv_c,name).replace('ar->wmi_key_cipher','sta_key_cipher')+'\n'
 write('sta-source.h',sta_source)
 # ath regulatory tables (regd_common.h), as ath_regd_init reads them.
 athdir=ref/'drivers/net/wireless/ath'
@@ -377,10 +390,10 @@ typedef uint64_t dma_addr_t;
 #define DECLARE_FLEX_ARRAY(t,n) struct { struct {} __empty_##n; t n[]; }
 '''
 htt_source+=rx_desc_h[rx_desc_h.index('enum rx_attention_flags'):rx_desc_h.rindex('#endif')]
-htt_source+=defines(htt_h,r'RX_HTT_HDR_STATUS_LEN|HTT_FRAG_DESC_BANK_MAX|HTT_FRAG_DESC_BANK_CFG_INFO_\w+|HTT_TX_Q_STATE_\w+|HTT_RX_BUF_SIZE|HTT_RX_RING_SIZE\w*|HTT_RX_RING_FILL_LEVEL\w*|HTT_LOG2_MAX_CACHE_LINE_SIZE|HTT_MAX_CACHE_LINE_SIZE_MASK|HTT_RX_DESC_ALIGN|HTT_RX_IN_ORD_IND_INFO_\w+')
-for name in ['htt_h2t_msg_type','htt_q_depth_type','htt_rx_ring_flags']:
+htt_source+=defines(htt_h,r'RX_HTT_HDR_STATUS_LEN|HTT_FRAG_DESC_BANK_MAX|HTT_FRAG_DESC_BANK_CFG_INFO_\w+|HTT_TX_Q_STATE_\w+|HTT_RX_BUF_SIZE|HTT_RX_RING_SIZE\w*|HTT_RX_RING_FILL_LEVEL\w*|HTT_LOG2_MAX_CACHE_LINE_SIZE|HTT_MAX_CACHE_LINE_SIZE_MASK|HTT_RX_DESC_ALIGN|HTT_RX_IN_ORD_IND_INFO_\w+|HTT_DATA_TX_DESC_FLAGS\w+|HTT_INVALID_PEERID')
+for name in ['htt_h2t_msg_type','htt_q_depth_type','htt_rx_ring_flags','htt_data_tx_desc_flags0','htt_data_tx_desc_flags1','htt_data_tx_ext_tid']:
     htt_source+=enum_source(htt_h,name)+'\n'
-for name in ['htt_cmd_hdr','htt_data_tx_desc_frag','htt_msdu_ext_desc_64','htt_rx_ring_setup_hdr','htt_rx_ring_rx_desc_offsets','htt_rx_ring_setup_ring64','htt_rx_ring_setup_64','htt_frag_desc_bank_id','htt_q_state_conf','htt_frag_desc_bank_cfg64','htt_aggr_conf_v2','htt_rx_desc','htt_rx_desc_v2','htt_rx_in_ord_msdu_desc_ext']:
+for name in ['htt_data_tx_desc_64','htt_cmd_hdr','htt_data_tx_desc_frag','htt_msdu_ext_desc_64','htt_rx_ring_setup_hdr','htt_rx_ring_rx_desc_offsets','htt_rx_ring_setup_ring64','htt_rx_ring_setup_64','htt_frag_desc_bank_id','htt_q_state_conf','htt_frag_desc_bank_cfg64','htt_aggr_conf_v2','htt_rx_desc','htt_rx_desc_v2','htt_rx_in_ord_msdu_desc_ext']:
     htt_source+=struct_source(htt_h,name)+'\n'
 htt_source+='''
 struct htt_cmd {struct htt_cmd_hdr hdr; union {struct htt_rx_ring_setup_64 rx_setup_64; struct htt_frag_desc_bank_cfg64 frag_desc_bank_cfg64; struct htt_aggr_conf_v2 aggr_conf_v2;} __packed;} __packed;

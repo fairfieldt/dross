@@ -49,4 +49,36 @@ void sta_vectors(void) {
         sizeof(struct wmi_tlv_mgmt_tx_compl_ev), WMI_TLV_MGMT_TX_FRAME_MAX_LEN,
     };
     hex("sta-ids", ids, sizeof(ids));
+    /* ath10k_bss_assoc's peer assoc for a non-HT 5 GHz AP with an RSN IE:
+     * h_basic (AUTH, listen interval 1 for a STA, one stream, the association
+     * response capability), h_crypto (NEED_PTK_4_WAY), h_rates (11a rates as
+     * ath10k_mac_bitrate_to_rate gives them), h_phymode (MODE_11A). */
+    static struct wmi_peer_assoc_complete_arg pa;
+    memcpy(pa.addr, ap, 6);
+    pa.vdev_id = 0;
+    pa.peer_aid = 22;
+    pa.peer_flags = WMI_TLV_PEER_AUTH | WMI_TLV_PEER_NEED_PTK_4_WAY;
+    pa.peer_caps = 0x1011;
+    pa.peer_listen_intval = 1;
+    pa.peer_num_spatial_streams = 1;
+    pa.peer_phymode = MODE_11A;
+    const u8 rates[] = {12, 18, 24, 36, 48, 72, 96, 108};
+    pa.peer_legacy_rates.num_rates = sizeof(rates);
+    memcpy(pa.peer_legacy_rates.rates, rates, sizeof(rates));
+    out("sta-peer-assoc", ath10k_wmi_tlv_op_gen_peer_assoc(&ar, &pa));
+    out("sta-vdev-up", ath10k_wmi_tlv_op_gen_vdev_up(&ar, 0, 22, ap));
+    out("sta-authorize", ath10k_wmi_tlv_op_gen_peer_set_param(&ar, 0, ap, WMI_TLV_PEER_AUTHORIZE, 1));
+    static const u8 key[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+    struct wmi_vdev_install_key_arg k = {.vdev_id = 0, .key_idx = 0, .key_len = 16, .key_data = key,
+                                         .key_flags = WMI_KEY_PAIRWISE, .macaddr = ap,
+                                         .key_cipher = sta_key_cipher[WMI_CIPHER_AES_CCM]};
+    out("sta-key-pairwise", ath10k_wmi_tlv_op_gen_vdev_install_key(&ar, &k));
+    k.key_idx = 1;
+    k.key_flags = WMI_KEY_GROUP;
+    out("sta-key-group", ath10k_wmi_tlv_op_gen_vdev_install_key(&ar, &k));
+    unsigned ids2[] = {
+        WMI_TLV_PEER_ASSOC_CMDID, WMI_TLV_VDEV_UP_CMDID, WMI_TLV_VDEV_INSTALL_KEY_CMDID, WMI_TLV_PEER_SET_PARAM_CMDID,
+        WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID, WMI_TLV_PEER_ASSOC_CONF_EVENTID, WMI_TLV_PEER_QOS,
+    };
+    hex("sta-ids2", ids2, sizeof(ids2));
 }
