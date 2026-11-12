@@ -7,7 +7,7 @@ use crate::{
     cold_native,
     owner::{Boundary, ColdDenyOnlyV1, Group},
 };
-use ::core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 const DEADLINE: u64 = 1_000_000_000;
 #[derive(Clone, Copy, Debug)]
 struct Returned {
@@ -23,6 +23,8 @@ enum TopologyDrift { Power, Link, Bar, Dart, Selector, Expiry, Closure }
 enum InjectionMoment { Guard, Loaded, Selected }
 #[derive(Clone, Copy, Debug)]
 struct TopologyInjection { at:usize, moment:InjectionMoment, drift:TopologyDrift, skip:usize }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassiveEvent { Select(crate::cold_boundary::Page), Read(crate::cold_boundary::Page,u16,u32), Store(crate::cold_boundary::Page,u16,u32) }
 struct Signals {
     pending: AtomicU32,
     reads: AtomicUsize,
@@ -43,6 +45,19 @@ struct Signals {
     topology_injection: Mutex<Option<TopologyInjection>>,
     topology_loads: AtomicUsize,
     topology_panic_guard: AtomicUsize,
+    wrappers:Mutex<[(u32,u32);4]>,
+    passive_active:AtomicBool,
+    passive_events:Mutex<Vec<PassiveEvent>>,
+    passive_fail:AtomicUsize,
+    passive_late:AtomicUsize,
+    passive_clock_regress:AtomicUsize,
+    passive_stuck:AtomicUsize,
+    passive_now_without_read:AtomicUsize,
+    passive_wait_seen:AtomicBool,
+    passive_pause_wait:AtomicBool,
+    passive_wait_failure:AtomicUsize,
+    passive_guard_drift:AtomicUsize,
+
 }
 impl Signals {
     fn new() -> Self {
@@ -66,6 +81,13 @@ impl Signals {
             topology_injection: Mutex::new(None),
             topology_loads: AtomicUsize::new(0),
             topology_panic_guard: AtomicUsize::new(usize::MAX),
+            wrappers:Mutex::new([(0x21,0),(0,1),(0,1),(0,1)]),
+            passive_active:AtomicBool::new(false),passive_events:Mutex::new(Vec::new()),
+            passive_fail:AtomicUsize::new(usize::MAX),passive_late:AtomicUsize::new(usize::MAX),
+            passive_clock_regress:AtomicUsize::new(usize::MAX),passive_stuck:AtomicUsize::new(0),
+            passive_now_without_read:AtomicUsize::new(0),passive_wait_seen:AtomicBool::new(false),
+            passive_pause_wait:AtomicBool::new(false),passive_wait_failure:AtomicUsize::new(0),passive_guard_drift:AtomicUsize::new(usize::MAX),
+
         }
     }
 }
@@ -76,6 +98,24 @@ struct CpuIo {
     source: crate::aic_pcie::PcieFaultSources,
 }
 impl CpuIo {
+    fn wrapper_index(page:crate::cold_boundary::Page)->usize{
+        use crate::cold_boundary::Page;
+        match page{Page::Cr4=>0,Page::D11_0=>1,Page::D11_1=>2,Page::D11_2=>3,_=>panic!("nonwrapper page")}
+    }
+    fn passive_step(&mut self,event:PassiveEvent)->Result<usize,Error>{
+        assert_eq!(test_flags()&0xc0,0xc0);
+        self.signals.passive_now_without_read.store(0,Ordering::Release);
+        let mut events=self.signals.passive_events.lock().unwrap();let at=events.len();events.push(event);drop(events);
+        if at==self.signals.passive_fail.load(Ordering::Acquire){return Err(Error::TimedOut)}
+        Ok(at)
+    }
+    fn passive_end(&mut self,at:usize){
+        self.topology_inject(at,InjectionMoment::Loaded);
+        if at==self.signals.passive_late.load(Ordering::Acquire){self.cpu.device.lock().unwrap().now=DEADLINE;}
+        if at==self.signals.passive_clock_regress.load(Ordering::Acquire){self.cpu.device.lock().unwrap().now=0;}
+        if at==self.signals.passive_guard_drift.load(Ordering::Acquire){self.cpu.device.lock().unwrap().dart[0x1000/4+7]=1;}
+    }
+
     fn topology_inject(&mut self,at:usize,moment:InjectionMoment){
         let plan={let mut plan=self.signals.topology_injection.lock().unwrap();
             if plan.is_some_and(|p|p.at==at && p.moment==moment){
@@ -103,15 +143,31 @@ impl CpuIo {
     }
 }
 impl Io for CpuIo {
+    fn passive_store(&mut self,store:crate::cold_boundary::PassiveStore)->Result<(),Error>{
+        let page=store.page();let offset=store.offset();let value=store.value();
+        let at=self.passive_step(PassiveEvent::Store(page,offset,value))?;
+        let index=Self::wrapper_index(page);
+        let mut wrappers=self.signals.wrappers.lock().unwrap();
+        let stuck=self.signals.passive_stuck.load(Ordering::Acquire);
+        match offset{
+            0x408=>wrappers[index].0=value,
+            0x800=>{if !(stuck==1 && value==1) && !(stuck==2 && value==0){wrappers[index].1=value;}},
+            _=>panic!("unexpected passive store offset"),
+        }
+        drop(wrappers);self.passive_end(at);Ok(())
+    }
+
     fn topology_select(&mut self,page:crate::cold_boundary::Page)->Result<(),Error>{
-        let at=self.topology_step()?;
+        let passive=self.signals.passive_active.load(Ordering::Acquire);
+        let at=if passive{self.passive_step(PassiveEvent::Select(page))?}else{self.topology_step()?};
         self.cpu.device.lock().unwrap().config.get_mut(&0x100).unwrap()[0x80/4]=page.address();
-        self.topology_inject(at,InjectionMoment::Selected);
+        if passive{self.passive_end(at)}else{self.topology_inject(at,InjectionMoment::Selected);}
         Ok(())
     }
     fn topology_read(&mut self,read:crate::cold_boundary::TopologyRead)->Result<u32,Error>{
         use crate::cold_boundary::Page;
-        let n=self.topology_step()?;
+        let passive=self.signals.passive_active.load(Ordering::Acquire);
+        let n=if passive{0}else{self.topology_step()?};
         let value=match (read.page(),read.offset()){
             (Page::Chip,0)=>0x10074387,
             (Page::Chip,0xfc)=>Page::Erom.address(),
@@ -119,17 +175,30 @@ impl Io for CpuIo {
                 let raw=self.signals.topology_words.lock().unwrap().get(offset as usize/4).copied().ok_or(Error::OutOfRange)?;
                 if n==self.signals.topology_drift.load(Ordering::Acquire){raw^1}else{raw}
             },
-            (Page::Cr4,0x408)=>0x21,
-            (Page::D11_0|Page::D11_1|Page::D11_2,0x408)=>7,
-            (Page::Cr4|Page::D11_0|Page::D11_1|Page::D11_2,0x800)=>1,
+            (Page::Cr4|Page::D11_0|Page::D11_1|Page::D11_2,offset @ (0x408|0x800))=>{
+                let pair=self.signals.wrappers.lock().unwrap()[Self::wrapper_index(read.page())];
+                if offset==0x408{pair.0}else{pair.1}
+            },
             _=>panic!("unexpected typed topology read {read:?}"),
         };
-        self.signals.topology_loads.fetch_add(1,Ordering::AcqRel);
-        self.topology_inject(n,InjectionMoment::Loaded);
+        if passive{let at=self.passive_step(PassiveEvent::Read(read.page(),read.offset(),value))?;self.passive_end(at);}
+        else{self.signals.topology_loads.fetch_add(1,Ordering::AcqRel);self.topology_inject(n,InjectionMoment::Loaded);}
         Ok(value)
     }
 
     fn now(&mut self) -> u64 {
+        if self.signals.passive_active.load(Ordering::Acquire){
+            let n=self.signals.passive_now_without_read.fetch_add(1,Ordering::AcqRel);
+            if n>=20{
+                self.signals.passive_wait_seen.store(true,Ordering::Release);
+                if self.signals.passive_pause_wait.load(Ordering::Acquire){self.cpu.device.lock().unwrap().clock_step=0;}
+                match self.signals.passive_wait_failure.load(Ordering::Acquire){
+                    1=>self.cpu.device.lock().unwrap().now=DEADLINE,
+                    2=>self.cpu.device.lock().unwrap().now=0,
+                    _=>{},
+                }
+            }
+        }
         Backend::now(&mut self.cpu)
     }
     fn pending(&mut self) -> Option<u32> {
@@ -145,6 +214,7 @@ impl Io for CpuIo {
     }
     fn read(&mut self, r: Register) -> Result<u32, Error> {
         assert_eq!(test_flags() & 0xc0, 0xc0);
+        self.signals.passive_now_without_read.store(0,Ordering::Release);
         if r==Register::Power(0x198){
             assert_ne!(self.signals.topology_ops.load(Ordering::Acquire),self.signals.topology_panic_guard.load(Ordering::Acquire),"injected post-load guard unwind");
             self.topology_inject(self.signals.topology_ops.load(Ordering::Acquire),InjectionMoment::Guard);
@@ -198,6 +268,7 @@ impl Boundary for Bridge {
     fn cold_topology_word(&self,index:u64)->Result<u64,Error>{
         self.controller.topology_word(index)
     }
+    fn cold_passive_word(&self,index:u64)->Result<u64,Error>{self.controller.passive_word(index)}
     fn cold_closed(&self) {
         self.controller.close()
     }
@@ -305,6 +376,13 @@ impl Backend for Controlled {
         let watermark=self.returning(4,not_before,Ok(watermark))?;
         let bad=self.bridge.signals.topology_bad_watermark.load(Ordering::Acquire);
         let watermark=match bad {1=>not_before-1,2=>DEADLINE,_=>watermark};
+        Ok((evidence,watermark))
+    }
+    fn cold_passive1(&mut self,c:&ColdContext,not_before:u64)->Result<(crate::cold_boundary::PassiveEvidence,u64),Error>{
+        self.bridge.signals.passive_active.store(true,Ordering::Release);
+        if self.bridge.signals.regress.load(Ordering::Acquire)==5{self.cpu.device.lock().unwrap().now=not_before-2;}
+        let (evidence,watermark)=cold_native::passive1(&self.bridge.controller,c,not_before)?;
+        let watermark=self.returning(5,not_before,Ok(watermark))?;
         Ok((evidence,watermark))
     }
     fn cold_blocked(&self) -> bool {
