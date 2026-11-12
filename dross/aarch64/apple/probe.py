@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from held_observation import admit as admit_observed
 from restart_qualification import admit as admit_restart, MARKER
 from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
 
@@ -26,6 +27,7 @@ def main():
     parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
+    parser.add_argument('--agx-held-observation', type=Path, help='exact held-only wired observation manifest')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
@@ -37,10 +39,11 @@ def main():
     if struct.unpack_from('<Q', header, 24)[0] >> 1 & 3 != 1:
         parser.error('The entry probe requires a 4 KiB page Image.')
     try:
-        if args.urgent_low_qualification and args.restart_qualification:
+        if sum(bool(v) for v in [args.urgent_low_qualification,args.restart_qualification,args.agx_held_observation])>1:
             raise ValueError('Qualification profiles cannot be combined')
         urgent = admit_urgent(args.image, args.initrd, args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
         qualification = admit_restart(image, args.initrd, args.restart_qualification, args.runtime)
+        observation = admit_observed(args.image,args.initrd,args.agx_held_observation,args.runtime)
     except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
     if not os.environ.get('M1N1DEVICE'):

@@ -8,6 +8,7 @@ mod vfct;
 mod platform;
 mod terminal;
 mod terminal_retained;
+mod terminal_observed;
 mod routing;
 
 use dross_abi::rights;
@@ -42,8 +43,15 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
-    terminal::initialize(&b,&conf);
-    terminal_retained::initialize(&b,&conf);
+    terminal_observed::initialize(&b, &conf);
+    if terminal_observed::refused() {
+        sys::log("observed-held: exact graph refused before owner launch; custody retained");
+        terminal::retain();
+    }
+    if !terminal_observed::active() {
+        terminal::initialize(&b,&conf);
+        terminal_retained::initialize(&b,&conf);
+    }
     let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") &&
         (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
@@ -53,10 +61,22 @@ fn main(boot: Handle) -> i32 {
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
         let (client, server) = sys::channel_create().expect("personality channel");
-        let mut seed = Builder::default().handle("service", server).handle("resource/system", sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system")).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
-        if let Some((_, client)) = shutdown { seed = seed.handle("native-shutdown", client); }
-        if let Some(rootfs) = b.handle("module/rootfs.tar") { seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs")); }
-        bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
+        terminal_observed::before_special("unixd");
+        let system_grant = sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system");
+        terminal_observed::note_special_grant("unixd", "service", server);
+        terminal_observed::note_special_grant("unixd", "resource/system", system_grant);
+        let mut seed = Builder::default().handle("service", server).handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some((_, client)) = shutdown {
+            terminal_observed::note_special_grant("unixd", "native-shutdown", client);
+            seed = seed.handle("native-shutdown", client);
+        }
+        if let Some(rootfs) = b.handle("module/rootfs.tar") {
+            let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
+            terminal_observed::note_special_grant("unixd", "rootfs", grant);
+            seed = seed.handle("rootfs", grant);
+        }
+        let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
+        terminal_observed::record("unixd", process);
         sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
         b.handles.push(("personality".into(), client));
     }
@@ -330,6 +350,7 @@ fn main(boot: Handle) -> i32 {
                 match process {
                     Some(p) => {
                         let code = sys::process_wait(p, sys::after_ms(check_timeout_ms));
+                        terminal_observed::checked_result(&args.argv[0], code);
                         println!("{} exited with {code:?}", args.argv.join(" "));
                         ok &= code.ok() == want;
                         let _ = sys::close(p);
@@ -344,7 +365,7 @@ fn main(boot: Handle) -> i32 {
     if !test {
         println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
         if !reboot {
-            if terminal::enabled() {
+            if terminal::restart_enabled() {
                 loop {
                     terminal::step();
                     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));
@@ -353,15 +374,16 @@ fn main(boot: Handle) -> i32 {
             if let Some((listener, _)) = shutdown {
                 loop {
                     terminal_retained::drive(&b);
+                    terminal_observed::drive(&b);
                     let mut request = [0u8; 4];
-                    let deadline=if terminal_retained::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
+                    let deadline=if terminal_retained::active()||terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
                     let result = sys::channel_read(listener, &mut request, &mut [], deadline);
                     if result != Ok((4, 0)) || &request != b"stop" { continue; }
                     let status = if drain_graphics() { 0i64 } else { -16i64 };
                     let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
                 }
             } else {
-                if terminal_retained::active(){loop {terminal_retained::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
+                if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
                 let n = sys::notify_create().unwrap();
                 let _ = sys::notify_wait(n, dross_rt::FOREVER);
             }
@@ -653,6 +675,10 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
         return false;
     };
     let args = take_ends(b, channels, words);
+    if !terminal_observed::before_special("serviced") { return false; }
+    for (name, handle) in &args.handles {
+        terminal_observed::note_special_grant("serviced", name, *handle);
+    }
     let mut seed = Seed::new();
     for (name, handle) in &args.handles {
         let handle = args.own(*handle);
@@ -695,7 +721,10 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
         println!("init.conf: broker didn't start");
     }
     // The process stays for the machine's life.
-    started.map(core::mem::forget).is_some()
+    started.map(|process| {
+        terminal_observed::record("serviced", process.as_handle().as_raw());
+        core::mem::forget(process)
+    }).is_some()
 }
 
 /// A text module (init.conf) as a string.
@@ -743,6 +772,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
     match process {
         Ok(p) => {
+            terminal_observed::record(&args.argv[0], p);
             if let Some((control, _)) = private {
                 GRAPHICS.with(|owners| owners.push(("trashcan", p, control)));
                 return sys::dup(p, rights::ALL).ok();
@@ -785,6 +815,13 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     if args.argv[0]=="powerd" && terminal::restart_enabled() {
         if args.handles.iter().any(|(name,_)|name=="supervisor") {return None;}
         boot=boot.handle("supervisor",terminal::power_endpoint("powerd")?);
+    }
+    if terminal_observed::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
+        let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
+        if args.handles.iter().any(|(n,_)|n==name) { return None; }
+        let endpoint=terminal_observed::endpoint(&args.argv[0])?;
+        terminal_observed::note_special_grant(&args.argv[0], name, endpoint);
+        boot=boot.handle(name,endpoint);
     }
     if terminal_retained::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
         let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};

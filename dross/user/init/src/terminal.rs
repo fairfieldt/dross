@@ -47,9 +47,12 @@ pub fn restart_enabled() -> bool {
     OWNER.with(|o| o.is_some())
 }
 pub fn enabled() -> bool {
-    restart_enabled() || super::terminal_retained::committed()
+    restart_enabled() || super::terminal_retained::committed() || super::terminal_observed::active()
 }
 pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
+    if super::terminal_observed::active() {
+        return super::terminal_observed::before_launch(args, pci);
+    }
     if !super::terminal_retained::before_launch(args, pci) {
         return false;
     }
@@ -74,6 +77,10 @@ pub fn power_endpoint(program: &str) -> Option<Handle> {
     })
 }
 pub fn record(program: &str, process: Handle) {
+    if super::terminal_observed::active() {
+        super::terminal_observed::record(program, process);
+        return;
+    }
     super::terminal_retained::record(program, process);
     OWNER.with(|owner| {
         let (Some(owner), Some(role)) = (owner.as_mut(), Role::program(program)) else {
@@ -85,6 +92,10 @@ pub fn record(program: &str, process: Handle) {
     });
 }
 pub fn startup_finished(ok: bool) {
+    if super::terminal_observed::active() {
+        super::terminal_observed::startup_finished(ok);
+        return;
+    }
     super::terminal_retained::startup_finished(ok);
     OWNER.with(|o| {
         if let Some(o) = o {

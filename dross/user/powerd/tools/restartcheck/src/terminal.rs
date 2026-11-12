@@ -13,7 +13,7 @@ fn main(boot: Handle) -> i32 {
     powerd::restart::check_channel(channel).expect("terminal channel rights/type");
     let qualification = match b.value("qualification-profile") {
         None => false,
-        Some("agx-five-elf-v1") => true,
+        Some("agx-five-elf-v1" | "agx-observed-held-v1") => true,
         _ => panic!("fixed qualification profile"),
     };
     let no_request = match b.value("qualification-mode") {
