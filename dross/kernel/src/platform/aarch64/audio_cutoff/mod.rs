@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! J413 native bootstrap issues only a low-check capability. There is no
-//! admitted native Protected Core factory, high-capable resource or reset ABI.
+//! J413 native bootstrap issues a low-check capability and one muted-init
+//! capability. The latter may raise AP88 once, for one kernel-bounded window
+//! with no RENEW; expiry, REVOKE or owner loss drive it low. No reset ABI.
 mod admission;
 mod control;
 mod core;
@@ -28,7 +29,21 @@ use dross_abi::{Error, audio_cutoff as abi, rights};
 use low::Low;
 use native::Native;
 static NATIVE: spin::Once<Controller<Native>> = spin::Once::new();
+static MUTED: spin::Once<Controller<Native>> = spin::Once::new();
 static ISSUED: AtomicBool = AtomicBool::new(false);
+/// Both controllers act only on CPU0 inside their IRQ-masked Gates, so their
+/// fixed AP88 read-modify-writes cannot interleave.
+fn controllers() -> impl Iterator<Item = &'static Controller<Native>> {
+    NATIVE.get().into_iter().chain(MUTED.get())
+}
+fn controller(scope: u64) -> Result<&'static Controller<Native>, Error> {
+    match scope {
+        abi::NATIVE_LOW_SCOPE => NATIVE.get(),
+        abi::NATIVE_MUTED_INIT_SCOPE => MUTED.get(),
+        _ => return Err(Error::AccessDenied),
+    }
+    .ok_or(Error::NotSupported)
+}
 
 pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     #[cfg(feature = "audio-cutoff-fixture")]
@@ -105,6 +120,38 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             Object::Channel(consumer),
             rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
         ));
+        // Same fixed pages and actuator, separate one-use lease and epoch.
+        let io = unsafe { Native::from_admitted_views(ap, pmgr) };
+        MUTED.call_once(|| {
+            Controller::new(
+                abi::NATIVE_MUTED_INIT_SCOPE,
+                abi::FLAG_MUTED_INIT_ONLY | abi::FLAG_GPIO_PMGR_RAW_PAGE_TCB,
+                Mode::MutedInit(self::core::Core::new(
+                    self::core::QualifiedLimits::j413_muted_init(),
+                )),
+                io,
+            )
+        });
+        let (producer, consumer) = ChannelEnd::pair();
+        let grant = Entry::with_rights(
+            Object::Resource(Arc::new(Resource {
+                kind: Kind::AudioCutoff,
+                base: abi::NATIVE_MUTED_INIT_SCOPE,
+                size: 1,
+            })),
+            rights::READ | rights::WRITE | rights::TRANSFER,
+        );
+        producer
+            .write(Message::new(
+                b"profile j413-ap88-muted-init-v1\n@cutoff\n".to_vec(),
+                alloc::vec![grant],
+            ))
+            .unwrap_or_else(|_| panic!("cutoff muted-init descriptor"));
+        text.push_str("@hardware/apple-audio-muted-init\n");
+        handles.push(Entry::with_rights(
+            Object::Channel(consumer),
+            rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
+        ));
     }
 }
 fn scope(p: &Arc<Process>, h: u32, need: u32) -> Result<u64, Error> {
@@ -141,10 +188,7 @@ pub(crate) fn request(
     ) {
         return fixture::request(p, h, op, epoch, feedback);
     }
-    if s != abi::NATIVE_LOW_SCOPE {
-        return Err(Error::AccessDenied);
-    }
-    let controller = NATIVE.get().ok_or(Error::NotSupported)?;
+    let controller = controller(s)?;
     #[cfg(feature="apple-urgent-low-qualification")]
     let trial = if op == abi::LOW_CHECK && epoch == 1 { Some(urgent::prepare()?) } else { None };
     let result = controller.request(p, h, op, epoch, feedback);
@@ -167,16 +211,13 @@ pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapsho
     ) {
         return fixture::query(p, h, epoch);
     }
-    if s != abi::NATIVE_LOW_SCOPE {
-        return Err(Error::AccessDenied);
-    }
-    NATIVE.get().ok_or(Error::NotSupported)?.query(p, h, epoch)
+    controller(s)?.query(p, h, epoch)
 }
 pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error> {
     if !matches!(&e.object,Object::Resource(r)if r.kind==Kind::AudioCutoff) {
         return Ok(());
     }
-    if let Some(c) = NATIVE.get() {
+    for c in controllers() {
         c.handle_closed(p, h, e)?
     }
     #[cfg(feature = "audio-cutoff-fixture")]
@@ -184,7 +225,7 @@ pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) -> Result<(), Error>
     Ok(())
 }
 pub(crate) fn process_dying(p: &Process) {
-    if let Some(c) = NATIVE.get() {
+    for c in controllers() {
         c.process_dying(p)
     }
     #[cfg(feature = "audio-cutoff-fixture")]
@@ -196,7 +237,7 @@ pub(crate) fn timer_irq(irq_entry_ns: u64) {
     if crate::cpu::index() != 0 {
         return;
     }
-    if let Some(c) = NATIVE.get() {
+    for c in controllers() {
         c.timer(irq_entry_ns)
     }
     #[cfg(feature = "audio-cutoff-fixture")]
@@ -204,10 +245,10 @@ pub(crate) fn timer_irq(irq_entry_ns: u64) {
 }
 
 /// Scope admission only; does not create a native high profile.
-pub(crate) fn armed()->bool{NATIVE.get().is_some_and(|c|c.armed())}
+pub(crate) fn armed()->bool{controllers().any(|c|c.armed())}
 pub(crate) fn service_pending(){
     if crate::cpu::index()!=0{return}
-    if let Some(c)=NATIVE.get(){c.service_pending()}
+    for c in controllers(){c.service_pending()}
     #[cfg(feature="audio-cutoff-fixture")]
     fixture::service_pending();
 }

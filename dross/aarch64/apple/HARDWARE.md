@@ -461,6 +461,14 @@ under the run's primary results.
   pass; the paired normal control has no private marker. This is one observed
   software/register event, not electrical mute or a worst-case timing bound.
   Physical stack, High, paging, SError and remote-Gate behavior remain open.
+- [x] Codec identification inside a bounded kernel muted-init window. Native89
+  raises AP88 through the new `apple-audio-muted-init` capsule (one window per
+  boot, no RENEW) with NCO, MCA and ADMAC unpowered. All four amplifiers
+  (`0x38/0x39/0x3b/0x3c`) answer by +19.2 ms with REV_ID `0x30` and PWR_CTRL
+  `0x1a` (software shutdown). Without a REVOKE, the kernel's deadline cut starts
+  0.5µs after the deadline and reads AP88 back low 4.7µs after it. Four captures
+  and recovery pass. These are register observations, not acoustic or electrical
+  mute timing. Evidence: `audio/muted-init-native-1/acceptance.json`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
