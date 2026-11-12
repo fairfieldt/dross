@@ -209,7 +209,10 @@ pub mod aic {
     }
     include!(concat!(env!("OUT_DIR"), "/dispatch.rs"));
     pub fn run(urgent: bool) {
-        dispatch_fiq_inner(urgent)
+        // Hardware exception entry masks I/F; return restores saved PSTATE.
+        let saved = crate::DAIF.fetch_or(0xc0, ::core::sync::atomic::Ordering::AcqRel);
+        dispatch_fiq_inner(urgent);
+        crate::DAIF.store(saved, ::core::sync::atomic::Ordering::Release);
     }
 }
 pub mod timer_model {
