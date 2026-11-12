@@ -146,7 +146,11 @@ def main():
         target.write_bytes(payload)
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
-    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd']:
+    services = ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd']
+    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                    '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
+                   cwd=ROOT, check=True)
+    for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target

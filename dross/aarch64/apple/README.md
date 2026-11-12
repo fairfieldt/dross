@@ -371,6 +371,21 @@ m1n1 on the target. Its source, venv and
 binaries are disposable build output. Retain the manifest and build logs in the
 primary checkout's `results/` before cleanup.
 
+## Build the desktop
+
+One command from `dross/` builds hallow's desktop: the AArch64 software desktop, J413's
+drivers, powerd and the network settings, with Mesa built and the trackpad firmware
+fetched once per tree.
+
+```sh
+cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
+  --address 192.168.0.206/24 --gateway 192.168.0.1
+```
+
+`DIR` gets `kernel.Image`, `desktop.bundle` and `image.json`. The same files, with
+`init.conf`, stay in `target/hallow-image/desktop/`, which `capture-network.py
+--inputs` accepts; the next build replaces them.
+
 ## Bootstrap hallow
 
 Use the official [Asahi installer](https://alx.sh), selecting expert mode and
