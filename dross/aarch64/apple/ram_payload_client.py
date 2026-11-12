@@ -11,7 +11,7 @@ import runpy
 import sys
 import time
 import types
-from ram_guard import arm,timer,sha,CHAINLOAD_SHA,BASE
+from ram_guard import arm,timer,sha,reset_panic_counter,CHAINLOAD_SHA,BASE
 
 
 def relocate_adt_in_stream(utils,interface,bootmem,align):
@@ -66,7 +66,11 @@ def main():
     adt_layout=relocate_adt_in_stream(utils,iface,bootmem,align)
     base,_=utils.adt['/arm-io/wdt'].get_reg(0)
     if base!=BASE or proxy.get_chipid()!=0x8112:raise ValueError('J413 watchdog identity mismatch')
-    # Do not import stock setup: it calls PMU.reset_panic_counter().
+    # Stock setup clears the PMU panic counter on every proxy session. Without that, consecutive watchdog
+    # resets from these RAM boots sent hallow to Recovery Assistant on 2026-11-12. Clear it here, before dispatch.
+    from m1n1.hw.pmu import PMU
+    counter=reset_panic_counter(PMU(utils))
+    # Stock setup is still not imported: this client supplies only what the pinned chainload.py uses.
     setup=types.ModuleType('m1n1.setup')
     setup.__dict__.update(iface=iface,p=proxy,u=utils,align=align,IODEV=IODEV,ProxyCommandError=ProxyCommandError)
     sys.modules['m1n1.setup']=setup
@@ -75,7 +79,7 @@ def main():
         if not (args[2]==utils.base and args[1]>utils.base and args[3]%16==0 and address>=args[1]+args[3]):raise ValueError('pinned forward-copy layout violated')
         if not (args[1]<=adt_layout['staging'] and adt_layout['staging']+adt_layout['reserve']<=args[1]+args[3]):raise ValueError('live ADT is not protected inside copy stream')
         sample=arm(proxy);started=time.monotonic()
-        a.armed.write_text(json.dumps({'monotonic':started,'timer':sample,'payload_sha256':a.expected_sha,'operation':'P_VECTOR only; no reload wait/NOP or legacy call fallback','adt_copy_layout':adt_layout},indent=2)+'\n')
+        a.armed.write_text(json.dumps({'monotonic':started,'timer':sample,'panic_counter':counter,'payload_sha256':a.expected_sha,'operation':'P_VECTOR only; no reload wait/NOP or legacy call fallback','adt_copy_layout':adt_layout},indent=2)+'\n')
         # Exactly the pinned raw-copy stub and arguments. No wait_boot(): automatic payload
         # execution is not a returning proxy session, and a later reset is not boot success.
         proxy.request(proxy.P_VECTOR,address,*args)

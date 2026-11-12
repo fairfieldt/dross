@@ -30,11 +30,34 @@ static int flush_device(void) {if(discarding)return 0;if(q_flight)q_land();int e
 /* fsd found that a flush it started failed. */
 void oscar_flush_failed(int e){if(!io_error)io_error=e;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
+/* A read-only mount of a filesystem whose journal needs recovery replays it here, as Linux does for a read-only
+ * mount: the mount sees the recovered filesystem and the disk is not written. Replayed device blocks, sorted;
+ * bounded, and past the bound the mount is refused as it was before. */
+#define OV_MAX_BYTES (64u<<20)
+static uint64_t *ov_lba;static unsigned char *ov_data;static uint32_t ov_count,ov_cap,ov_block;static int ov_on;
+static uint32_t ov_at(uint64_t lba){uint32_t lo=0,hi=ov_count;while(lo<hi){uint32_t mid=lo+(hi-lo)/2;if(ov_lba[mid]<lba)lo=mid+1;else hi=mid;}return lo;}
+static int ov_put(uint64_t lba,const unsigned char *src){
+    uint32_t i=ov_at(lba);
+    if(i<ov_count && ov_lba[i]==lba){memcpy(ov_data+(size_t)i*ov_block,src,ov_block);return 0;}
+    if(ov_count==ov_cap){
+        uint32_t cap=ov_cap?ov_cap*2:256,most=OV_MAX_BYTES/ov_block;if(cap>most)cap=most;if(cap<=ov_count)return EROFS;
+        uint64_t *l=ext4_realloc(ov_lba,cap*sizeof *l);if(!l)return ENOMEM;ov_lba=l;
+        unsigned char *d=ext4_realloc(ov_data,(size_t)cap*ov_block);if(!d)return ENOMEM;ov_data=d;ov_cap=cap;
+    }
+    memmove(ov_lba+i+1,ov_lba+i,(ov_count-i)*sizeof *ov_lba);
+    memmove(ov_data+(size_t)(i+1)*ov_block,ov_data+(size_t)i*ov_block,(size_t)(ov_count-i)*ov_block);
+    ov_lba[i]=lba;memcpy(ov_data+(size_t)i*ov_block,src,ov_block);ov_count++;return 0;
+}
+static void ov_read(void *buf,uint64_t at,uint32_t n){
+    for(uint32_t i=ov_at(at);i<ov_count && ov_lba[i]<at+n;i++)memcpy((unsigned char*)buf+(ov_lba[i]-at)*ov_block,ov_data+(size_t)i*ov_block,ov_block);
+}
+/* How many device blocks a read-only replay keeps in memory; zero when none happened. */
+uint32_t oscar_replayed_blocks(void){return ov_on?ov_count:0;}
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
 static int q_covers(uint64_t at,uint32_t n);
 /* A read the queue holds all of needs nothing from the device, which may be flushing: appending to a file reads its last block. */
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;if(q_covers(at,n))return q_on_read(buf,at,n);int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;if(q_covers(at,n))return q_on_read(buf,at,n);int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;if(!e && ov_on)ov_read(buf,at,n);return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
 static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
@@ -351,7 +374,9 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     return 0;
 }
 static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) {
-    (void)b;if(discarding)return 0;if(device_readonly)return EROFS;if(io_error)return io_error;
+    (void)b;if(discarding)return 0;
+    if(ov_on){for(uint32_t i=0;i<n;i++){int e=ov_put(at+i,(const unsigned char*)buf+i*(size_t)ov_block);if(e)return e;}return 0;}
+    if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
 }
@@ -365,21 +390,43 @@ static int q_on_read(void *buf,uint64_t at,uint32_t n){
     for(uint32_t t=0;t<q_side_count;t++)if(q_side_lba[t]>=at && q_side_lba[t]<at+n)memcpy((unsigned char*)buf+(q_side_lba[t]-at)*q_block,q_side_data[t],q_block);
     return 0;
 }
-int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
-    if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1))) return EINVAL;
-    io_error=0;device_readonly=readonly;
-    unsigned char bytes[4096];int e=fsd_blocks(0,0,sizeof(bytes)/block_size,bytes);if(e)return e;
-    struct ext4_sblock *sb=(void*)(bytes+1024);
+/* The superblock's features against what this mount supports. `replay` is 1 before a read-only journal replay and 2
+ * after it: the state is then whatever the interrupted session left, so only the orphan lists are checked, and the
+ * replay must have cleared needs_recovery. */
+static int check_superblock(const struct ext4_sblock *sb,int readonly,int replayed){
     if(to_le16(sb->magic)!=0xef53 || to_le32(sb->log_block_size)>2)return ENOTSUP;
     uint32_t compat=to_le32(sb->features_compatible),inc=to_le32(sb->features_incompatible),ro=to_le32(sb->features_read_only);
     /* orphan_file can be ignored only for clean, read-only filesystems without
      * ORPHAN_PRESENT. Writable mounts continue to use the classic orphan chain. */
     if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|0x1000u))return ENOTSUP;
-    if(readonly && (compat&0x1000u) && (!(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS) || to_le32(sb->last_orphan)))return EROFS;
+    if(readonly && (compat&0x1000u) && ((replayed==0 && !(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS)) || to_le32(sb->last_orphan) || (ro&0x10000u)))return EROFS;
     if(inc&~(EXT4_SUPPORTED_FINCOM|EXT4_FINCOM_RECOVER))return ENOTSUP;
     if(ro&~EXT4_SUPPORTED_FRO_COM)return ENOTSUP;
-    if(readonly && inc&EXT4_FINCOM_RECOVER)return EROFS;
+    if(replayed==2 && inc&EXT4_FINCOM_RECOVER)return EIO;
     if(!readonly && !(compat&EXT4_FCOM_HAS_JOURNAL))return ENOTSUP;
+    return 0;
+}
+int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
+    if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1))) return EINVAL;
+    io_error=0;device_readonly=readonly;
+    unsigned char bytes[4096];int e=fsd_blocks(0,0,sizeof(bytes)/block_size,bytes);if(e)return e;
+    struct ext4_sblock *sb=(void*)(bytes+1024);
+    if(readonly && to_le16(sb->magic)==0xef53 && to_le32(sb->features_incompatible)&EXT4_FINCOM_RECOVER){
+        if(!(to_le32(sb->features_compatible)&EXT4_FCOM_HAS_JOURNAL))return EROFS;
+        e=check_superblock(sb,1,1);if(e)return e;
+        /* Replay into memory, then mount again over what it produced. */
+        ov_block=block_size;ov_count=0;ov_on=1;
+        iface=(struct ext4_blockdev_iface){.open=dev_open,.bread=dev_read,.bwrite=dev_write,.close=dev_close,.ph_bbuf=physical,.ph_bsize=block_size,.ph_bcnt=blocks};device.part_size=blocks*block_size;
+        e=ext4_device_register(&device,"disk");if(e)return e;
+        e=ext4_mount("disk","/",1);if(e)return e;
+        e=ext4_recover("/");
+        int u=ext4_umount("/");if(!e)e=u;
+        if(e)return e;
+        e=dev_read(&device,bytes,0,sizeof(bytes)/block_size);if(e)return e;
+        e=check_superblock(sb,1,2);if(e)return e;
+        return ext4_mount("disk","/",1);
+    }
+    e=check_superblock(sb,readonly,0);if(e)return e;
     iface=(struct ext4_blockdev_iface){.open=dev_open,.bread=dev_read,.bwrite=dev_write,.close=dev_close,.ph_bbuf=physical,.ph_bsize=block_size,.ph_bcnt=blocks};device.part_size=blocks*block_size;
     e=ext4_device_register(&device,"disk");if(e)return e;
     e=ext4_mount("disk","/",readonly);if(e)return e;

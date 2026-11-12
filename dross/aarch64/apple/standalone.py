@@ -12,6 +12,7 @@ import re
 import sys
 import subprocess
 from native_elf import inspect
+from m1n1_installed import MARKER, VERSION as INSTALLED
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
@@ -86,6 +87,18 @@ def module_inventory(modules):
     return records
 
 
+def session_dtb(dtb, seconds):
+    """RAM test sessions: apple-watchdog feeds the external 60 s timer for this long, then resets."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary) / 'session.dtb'
+        path.write_bytes(dtb)
+        subprocess.run(['fdtput', '-t', 'x', str(path), '/chosen', 'dross,watchdog-seconds', '0', '%x' % seconds], check=True)
+        data = path.read_bytes()
+    validate_dtb(data)
+    return data
+
+
 def payload(image, dtb, bundle):
     if len(image) < 64 or image[56:60] != b'ARM\x64':
         raise ValueError('expected Linux AArch64 Image')
@@ -116,7 +129,15 @@ def main():
     parser.add_argument('--tools', type=Path, required=True, help='this checkout\'s host-setup.py output')
     parser.add_argument('--desktop', type=Path, required=True, help='this checkout\'s composed desktop')
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--installed', action='store_true',
+                        help='installed boot object: proxy when a USB host is attached, dross otherwise')
+    parser.add_argument('--session-seconds', type=int, default=0,
+                        help='RAM test only: watchdog-fed session length before reset')
     args = parser.parse_args()
+    if args.installed and args.session_seconds:
+        parser.error('An installed boot has no external watchdog to feed.')
+    if not 0 <= args.session_seconds <= 3600:
+        parser.error('--session-seconds must be between 0 and 3600')
     for path in (args.tools, args.desktop, args.out):
         if not path.resolve().is_relative_to(ROOT / 'target'):
             parser.error('Inputs and output must be under this checkout\'s target/.')
@@ -140,7 +161,11 @@ def main():
         parser.error('Desktop source must be an identified clean commit')
     if subprocess.run(['git', '-C', str(ROOT), 'cat-file', '-e', desktop_manifest['source'] + '^{commit}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         parser.error('Desktop source commit is unavailable')
-    candidate = boot + payload(image, dtb, bundle)
+    if args.installed and manifest.get('dross_installed_boot') != INSTALLED:
+        parser.error('Rebuild host tools with the installed USB gate.')
+    if args.session_seconds:
+        dtb = session_dtb(dtb, args.session_seconds)
+    candidate = boot + (MARKER.encode() if args.installed else b'') + payload(image, dtb, bundle)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'boot.bin').write_bytes(candidate)
     receipt = {'format': 'm1n1-native-payload-v1', 'm1n1_revision': M1N1,
@@ -150,6 +175,7 @@ def main():
                'desktop_manifest_sha256': hashlib.sha256((args.desktop / 'manifest.json').read_bytes()).hexdigest(),
                'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
                'elf_modules': module_inventory(unpack(bundle)),
+               'installed': args.installed, 'session_seconds': args.session_seconds,
                'boot_sha256': hashlib.sha256(candidate).hexdigest(), 'boot_bytes': len(candidate),
                'qualification': 'source-tested candidate; no physical boot qualification',
                'clock': 'native CLKM plus FDT-selected PMIC offset; compiled/injected CPU qualified, physical RTC unqualified'}
