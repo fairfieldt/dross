@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from held_observation import admit as admit_observed
+from m1n1_installed import installed_proxy
 from observed_reset_qualification import admit as admit_observed_reset
 from restart_qualification import admit as admit_restart
 from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
@@ -44,11 +45,15 @@ def main():
     if args.runtime:
         if not args.initrd:
             parser.error('--runtime needs an application bundle with apple-watchdog')
-        with args.initrd.open('rb') as file:
-            header = file.read(4096)
-        names = [header[16 + index * 80:80 + index * 80].split(b'\0', 1)[0]
-                 for index in range(min(int.from_bytes(header[8:12], 'little'), 48))]
-        if b'apple-watchdog' not in names:
+        # desktop.py relocates apple-watchdog into the root archive; older bundles carry it as a module.
+        sys.path.insert(0, str(ROOT / 'rv64'))
+        from pack import unpack
+        from root_modules import has_service
+        try:
+            watchdog = has_service(unpack(args.initrd.read_bytes()), 'apple-watchdog')
+        except (ValueError, OSError, EOFError) as error:
+            parser.error(f'Unreadable application bundle: {error}')
+        if not watchdog:
             parser.error('Interactive bundle lacks apple-watchdog')
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
@@ -69,8 +74,8 @@ def main():
     manifest = json.loads((tools / 'host-tools.json').read_text())
     from serial.tools import list_ports
     port = next((p for p in list_ports.comports() if p.device == args.port), None)
-    if port is None or port.vid != 0x1209 or port.pid != 0x316d or port.description != 'm1n1 uartproxy v1.6.1':
-        parser.error('Start from the fresh installed v1.6.1 proxy on the verified port.')
+    if port is None or port.vid != 0x1209 or port.pid != 0x316d or not installed_proxy(port.description):
+        parser.error('Start from the fresh installed proxy on the verified port.')
     out.mkdir(parents=True)
     metadata = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
@@ -127,7 +132,7 @@ def main():
                 print(f'Captured at {capture_at}s', flush=True)
                 capture_at = next(captures, None)
             ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
-            if elapsed > 5 and any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
+            if elapsed > 5 and any(name == args.port and installed_proxy(desc) for name, desc in ports):
                 metadata.update(recovered=True, recovery_seconds=time.monotonic() - started, recovered_ports=ports)
                 if metadata['recovery_seconds'] < args.runtime:
                     raise RuntimeError('The desktop reset before the requested session lifetime')
