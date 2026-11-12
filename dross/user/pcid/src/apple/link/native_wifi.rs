@@ -317,17 +317,26 @@ fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8]) -> boo
     };
     let label = core::str::from_utf8(kind).unwrap_or("?");
     println!("apple-pcie-link: Wi-Fi joining ({label}, SSID {} bytes)", ssid.len());
-    match pcie::join(device, ssid, security, 20_000_000_000) {
-        Ok(pcie::Joined::Authorized) => {
-            println!("apple-pcie-link: Wi-Fi join authorized");
-            true
-        }
-        other => {
-            device.console();
-            println!("apple-pcie-link: Wi-Fi join result {other:?}");
-            false
+    let mut attempts = alloc::vec![(label, security)];
+    // A WPA2 failure on a transition-mode network: try SAE with the same passphrase.
+    if kind == b"wpa2" {
+        attempts.push(("wpa3 fallback", pcie::Security::Wpa3Sae(secret)));
+    }
+    for (label, security) in attempts {
+        println!("apple-pcie-link: Wi-Fi join attempt ({label})");
+        match pcie::join(device, ssid, security, 20_000_000_000) {
+            Ok(pcie::Joined::Authorized) => {
+                println!("apple-pcie-link: Wi-Fi join authorized ({label})");
+                return true;
+            }
+            other => {
+                device.console();
+                println!("apple-pcie-link: Wi-Fi join result ({label}) {other:?}");
+                let _ = device.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC before another attempt
+            }
         }
     }
+    false
 }
 
 /// OETH bridge: received frames to netd, netd frames to the flow ring.

@@ -439,8 +439,12 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     chip.pcie_write(CONFIGDATA, 0xffffffff);
     drop(chip);
 
-    let nvram = nvram::pack_normalized(fw.nvram, fw.mac)?;
+    let nvram = nvram::pack_normalized(fw.nvram, fw.mac).map_err(|e| {
+        log!(bus, "wifi: NVRAM packing failed {e:?} ({} template bytes)", fw.nvram.len());
+        e
+    })?;
     if fw.code.len() as u32 + 0x20000 + nvram.len() as u32 > ramsize {
+        log!(bus, "wifi: image {} + NVRAM {} does not fit RAM {ramsize:#x}", fw.code.len(), nvram.len());
         return Err(Error::Limit);
     }
     let started = bus.now_ns();
@@ -996,7 +1000,7 @@ impl<B: Bus> Device<B> {
     pub fn preinit(&mut self, fw: &Firmware<'_>) -> Result<String> {
         self.set_var("cur_etheraddr", &fw.mac)?;
         let mac = self.get_var("cur_etheraddr", &[], 6)?;
-        log!(self.bus, "wifi: cur_etheraddr {:02x?}", mac);
+        log!(self.bus, "wifi: cur_etheraddr {:02x?}:xx:xx:xx", mac.get(..3).unwrap_or(&[]));
         match self.ioctl(0, C_GET_REVINFO, &[0; 68], 68) {
             Ok(rev) if rev.len() >= 68 => {
                 let w = |i: usize| u32::from_le_bytes(rev[i * 4..i * 4 + 4].try_into().unwrap());
@@ -1286,17 +1290,16 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ti
     match security {
         Security::Open => {}
         Security::Wpa2Psk(p) => {
-            // brcmf_wsec_pmk_le with BRCMF_WSEC_PASSPHRASE
-            let mut pmk = [0u8; 68];
-            pmk[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
-            pmk[2..4].copy_from_slice(&1u16.to_le_bytes());
-            pmk[4..4 + p.len()].copy_from_slice(p);
-            let result = dev.ioctl(0, control::SET_WSEC_PMK, &pmk, 0);
+            // brcmf_set_pmk: raw 32-byte PMK, flags 0, in the 262-byte
+            // brcmf_wsec_pmk_le.
+            let mut pmk = crate::pmk::wpa2_pmk(p, ssid);
+            let command = control::PmkCommand::new(&pmk);
             pmk.fill(0);
-            result?;
+            dev.ioctl(0, control::SET_WSEC_PMK, command.bytes(), 0)?;
         }
         Security::Wpa3Sae(p) => {
-            let mut pwd = [0u8; 130];
+            // brcmf_wsec_sae_pwd_le: key_len, then a 256-byte key area.
+            let mut pwd = [0u8; 258];
             pwd[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
             pwd[2..2 + p.len()].copy_from_slice(p);
             let result = dev.set_var("sae_password", &pwd);
