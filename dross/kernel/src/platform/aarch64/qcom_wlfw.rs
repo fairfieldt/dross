@@ -548,12 +548,19 @@ pub(crate) fn acquire(
             observed.higher_services,
             observed.wlfw
         );
-        // Last, compact and failure-only, so the causal metadata stays on camera.
-        crate::println!("qcom-wlfw: fail-stage={} glink={:?}",firmware.failure_stage,firmware.last_glink);
         if let Some(packet)=firmware.last_parsed_packet{crate::println!("qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",packet.kind,packet.source.node,packet.source.port,packet.destination.node,packet.destination.port,packet.bytes,packet.qmi);}
         let files=firmware.files_diagnostic;
         crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?} refused-alloc={:?} iovec={:x?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa,files.refused_alloc,files.iovec);
         if let Some(request)=files.request{crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}",request.local,request.peer.node,request.peer.port,request.bytes,request.header);}
+        // Last, so it is still on screen when the photo is taken (from #2035's
+        // d38b2ee2). `stage` and `raw` describe the protocol's last step; a
+        // refusal from the kernel loop itself is named by its own "refused" line.
+        crate::println!(
+            "qcom-wlfw: FAIL {error:?} stage={:?} raw={:?} glink={:?}",
+            firmware.failure_stage,
+            firmware.raw,
+            firmware.last_glink
+        );
         return Err(error);
     }
     Ok(Acquisition { attempt })
@@ -632,7 +639,9 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 let now = crate::time::now_ns();
                 let grant = MsaRange::new(WLAN_MSA_BASE, WLAN_MSA_BYTES as u32).map_err(convert)?;
                 let end = inner.deadline.saturating_sub(HANDSHAKE_MARGIN_NS);
-                inner.protocol.begin_handshake(grant, now, end).map_err(convert)?;
+                // Named: on phone/gps this refusal (Correlation, a run that
+                // published without becoming Found) cost gates 3 to 8.
+                at("begin handshake", inner.protocol.begin_handshake(grant, now, end).map_err(convert))?;
                 crate::println!("wlfw-qmi: start window={}ms", (end.saturating_sub(now)) / 1_000_000);
                 stage = Stage::Register;
             }
