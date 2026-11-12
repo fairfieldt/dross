@@ -466,6 +466,10 @@ fn main(boot: Handle) -> i32 {
         enabled.is_ok()
     });
     let mut lid_last_turn = false;
+    // Total system power (PSTR, watts, as Linux's macsmc-hwmon lists it): one
+    // read a second, summarized every 30 s.
+    let mut power_at = 0;
+    let mut power_samples: (u32, f32, f32, f32) = (0, 0.0, f32::MAX, 0.0);
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
@@ -542,6 +546,21 @@ fn main(boot: Handle) -> i32 {
             continue;
         }
         lid_last_turn = false;
+        if !mtp_reset && sys::clock() >= power_at {
+            power_at = sys::after_ms(1000);
+            if let Some(watts) = smc.read32(*b"PSTR").map(f32::from_bits).filter(|w| w.is_finite() && *w >= 0.0) {
+                let (n, sum, low, high) = &mut power_samples;
+                *n += 1;
+                *sum += watts;
+                *low = low.min(watts);
+                *high = high.max(watts);
+                if *n == 30 {
+                    println!("SMC: system power {:.2} W mean, {low:.2}-{high:.2} W over 30 s", *sum / 30.0);
+                    power_samples = (0, 0.0, f32::MAX, 0.0);
+                }
+            }
+            continue;
+        }
         if power.is_some() {
             battery::sample(&mut smc, &mut battery_sampler);
         }
