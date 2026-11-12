@@ -89,3 +89,10 @@ path = "src/bin/ufsd-sdm845-rmtfs-seal-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-os-inventory"
+path = "src/bin/ufsd-sdm845-os-inventory.rs"
+required-features = ["native"]
+test = false
+bench = false

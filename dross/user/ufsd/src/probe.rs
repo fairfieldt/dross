@@ -56,6 +56,19 @@ pub struct NvReport {
     pub table: GptReport,
     pub identities: Vec<PartitionIdentity>,
 }
+/// Fixed LUN0 OS candidate metadata only. No payload view or write authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsEntryIdentity {
+    pub index: u32,
+    pub partition: Partition,
+    pub identity: PartitionIdentity,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsIdentityReport {
+    pub table: GptReport,
+    pub header_crcs: [u32; 2],
+    pub candidates: Vec<OsEntryIdentity>,
+}
 impl<H: Hardware, C: DmaMemory> NvInventory<H, C> {
     pub fn attach(hci: Hci<H>, control: C) -> Result<Self> {
         Probe::attach_metadata(hci, control, MetadataLun::Modem).map(Self)
@@ -89,6 +102,8 @@ pub struct Probe<H: Hardware, C: DmaMemory> {
     // Only the consuming fixed NvSnapshot can install/advance this cursor.
     nv_next: Option<u64>,
     lun: MetadataLun,
+    // Copied from already-read headers, published only after both copies pass.
+    header_crcs: Option<[u32; 2]>,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Caller must acquire the actual kernel UFS power/stop lease and isolated
@@ -132,6 +147,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             read_fence: None,
             nv_next: None,
             lun,
+            header_crcs: None,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
         p.control.flush(0, CONTROL_BYTES);
@@ -449,6 +465,33 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         if self.lun != MetadataLun::Os { return Err(Error::Refused(Refusal::Gate)); }
         self.read_metadata_gpt()
     }
+    pub fn read_os_identities(&mut self) -> Result<OsIdentityReport> {
+        if self.lun != MetadataLun::Os || self.read_fence.is_some() {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        let (table, entries) = self.read_metadata_gpt_entries()?;
+        let mut candidates = Vec::new();
+        for name in ["system_a", "odm_a"] {
+            let mut named = table.partitions.iter().filter(|p| p.name == name);
+            let partition = named.next().ok_or(Error::Refused(Refusal::NotInGpt(name.into())))?;
+            if named.next().is_some() { return Err(Error::Refused(Refusal::AmbiguousName(name.into()))); }
+            // Match raw same-index entries to the CRC-validated parser result.
+            let mut found = None;
+            for (index, entry) in entries[..table.header.entry_count as usize * gpt::ENTRY_BYTES as usize].chunks_exact(gpt::ENTRY_BYTES as usize).enumerate() {
+                if entry[..16].iter().all(|&b| b == 0) { continue; }
+                let first = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+                let last = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+                if first == partition.first && last == partition.last {
+                    found = Some(OsEntryIdentity { index: index as u32 + 1, partition: partition.clone(), identity: PartitionIdentity {
+                        kind: entry[..16].try_into().unwrap(), unique: entry[16..32].try_into().unwrap(),
+                        attributes: u64::from_le_bytes(entry[48..56].try_into().unwrap()),
+                    }});
+                }
+            }
+            candidates.push(found.ok_or(Error::Malformed)?);
+        }
+        Ok(OsIdentityReport { table, header_crcs: self.header_crcs.ok_or(Error::Malformed)?, candidates })
+    }
     fn read_metadata_gpt(&mut self) -> Result<GptReport> {
         self.read_metadata_gpt_entries().map(|(report, _)| report)
     }
@@ -456,13 +499,16 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         self.read_metadata_gpt_entries_checked(false)
     }
     fn read_metadata_gpt_entries_checked(&mut self, snapshot: bool) -> Result<(GptReport, Vec<u8>)> {
+        self.header_crcs = None;
         if snapshot && self.lun != MetadataLun::Modem { return Err(Error::Refused(Refusal::Gate)); }
         let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
         let bad = |e| Error::Refused(Refusal::BadGpt(e));
-        let primary = gpt::parse_header(&self.read_one(1)?, 1, id.blocks, id.block_bytes).map_err(bad)?;
+        let primary_bytes = self.read_one(1)?;
+        let primary = gpt::parse_header(&primary_bytes, 1, id.blocks, id.block_bytes).map_err(bad)?;
         if snapshot { nv_snapshot::check_header(&primary)?; }
         let last = id.blocks.checked_sub(1).ok_or(Error::OutOfRange)?;
-        let backup = gpt::parse_header(&self.read_one(last)?, last, id.blocks, id.block_bytes).map_err(bad)?;
+        let backup_bytes = self.read_one(last)?;
+        let backup = gpt::parse_header(&backup_bytes, last, id.blocks, id.block_bytes).map_err(bad)?;
         if snapshot { nv_snapshot::check_header(&backup)?; }
         gpt::check_copies(&primary, &backup, id.blocks).map_err(bad)?;
         let entries = self.read_entries(&primary, id.block_bytes)?;
@@ -473,6 +519,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         if entries[..length] != other[..length] {
             return Err(bad(gpt::GptError::BackupMismatch));
         }
+        self.header_crcs = Some([u32::from_le_bytes(primary_bytes[16..20].try_into().unwrap()), u32::from_le_bytes(backup_bytes[16..20].try_into().unwrap())]);
         Ok((GptReport { identification: id, header: primary, partitions }, entries))
     }
     /// Stops only this admitted transfer engine; task engine was never started.
@@ -621,6 +668,49 @@ mod tests {
         }
         assert_eq!(r.fake.borrow().is & 0x400, 0x400);
         r.assert_clean();
+    }
+    fn os_identity_rig() -> Rig {
+        let r=rig();r.fake.borrow_mut().luns.insert(0,fake::Lu::new(4096,256).with_table(&[
+            ("persist",6,25),("system_a",26,85),("system_b",86,145),("odm_a",146,169),("odm_b",170,199),("userdata",200,249),
+        ]));r
+    }
+    #[test]
+    fn os_identity_reads_only_both_gpt_copies_and_returns_raw_same_entry_ids() {
+        let r=os_identity_rig();let before=r.fake.borrow().luns[&0].data.clone();
+        let (mut p,_)=attach(&r);let doors=r.fake.borrow().doorbells;
+        assert_eq!(p.read_os_identities(),Err(Error::Refused(Refusal::Gate)));assert_eq!(r.fake.borrow().doorbells,doors);
+        p.identify_lun0().unwrap();let report=p.read_os_identities().unwrap();
+        assert_eq!(report.candidates.len(),2);
+        for(c,(index,name,first,last))in report.candidates.iter().zip([(2,"system_a",26,85),(4,"odm_a",146,169)]){
+            assert_eq!((c.index,c.partition.name.as_str(),c.partition.first,c.partition.last),(index,name,first,last));
+            let at=2*4096+(index as usize-1)*128;
+            assert_eq!(&c.identity.kind[..],&before[at..at+16]);assert_eq!(&c.identity.unique[..],&before[at+16..at+32]);
+        }
+        assert_eq!(report.header_crcs,[u32::from_le_bytes(before[4096+16..4096+20].try_into().unwrap()),u32::from_le_bytes(before[255*4096+16..255*4096+20].try_into().unwrap())]);
+        assert_eq!(reads(&r),[1,255,2,3,4,5,251,252,253,254].map(|b|(0,b,1)));
+        for e in &r.fake.borrow().log{if let Event::Scsi{lun,opcode,..}=e{assert_eq!(*lun,0);assert!([scsi::TEST_UNIT_READY,scsi::INQUIRY,scsi::READ_CAPACITY_10,scsi::REQUEST_SENSE,scsi::READ_10].contains(opcode));}}
+        p.finish().unwrap();assert_eq!(r.fake.borrow().luns[&0].data,before);r.assert_clean();
+    }
+    #[test]
+    fn os_identity_backup_failure_never_publishes_cached_header_or_payload() {
+        let r=os_identity_rig();let(mut p,_)=attach(&r);p.identify_lun0().unwrap();p.read_os_identities().unwrap();assert!(p.header_crcs.is_some());
+        r.fake.borrow_mut().luns.get_mut(&0).unwrap().data[255*4096+16]^=1;
+        assert_eq!(p.read_os_identities(),Err(Error::Refused(Refusal::BadGpt(gpt::GptError::HeaderCrc))));assert!(p.header_crcs.is_none());
+        assert_eq!(&reads(&r)[10..],&[(0,1,1),(0,255,1)]);p.finish().unwrap();r.assert_clean();
+    }
+    #[test]
+    fn os_identity_missing_or_duplicate_candidate_and_other_lun_refuse() {
+        for parts in [vec![("system_a",6,25),("system_a",26,45),("odm_a",46,65)],vec![("system_a",6,25),("odm_b",26,45)]]{
+            let r=rig();r.fake.borrow_mut().luns.insert(0,fake::Lu::new(4096,256).with_table(&parts));let(mut p,_)=attach(&r);p.identify_lun0().unwrap();
+            assert!(p.read_os_identities().is_err());assert!(reads(&r).iter().all(|&(l,b,n)|l==0&&n==1&&(b<=5||b>=251)));p.finish().unwrap();r.assert_clean();
+        }
+        let r=nv_rig();let mut p=nv_attach(&r);let doors=r.fake.borrow().doorbells;assert_eq!(p.0.read_os_identities(),Err(Error::Refused(Refusal::Gate)));assert_eq!(r.fake.borrow().doorbells,doors);p.finish().unwrap();
+    }
+    #[test]
+    fn os_identity_unknown_read_completion_is_terminal_without_retry() {
+        let r=os_identity_rig();let(mut p,_)=attach(&r);p.identify_lun0().unwrap();r.fake.borrow_mut().inject(Match::Scsi(scsi::READ_10),Fault::Hang);
+        assert_eq!(p.read_os_identities(),Err(Error::Timeout));let doors=r.fake.borrow().doorbells;
+        assert_eq!(p.read_os_identities(),Err(Error::Poisoned));assert_eq!(p.finish(),Err(Error::Poisoned));assert_eq!(r.fake.borrow().doorbells,doors);assert!(p.header_crcs.is_none());
     }
     #[test]
     fn boot_lun0_marking_refuses_before_scsi() {
