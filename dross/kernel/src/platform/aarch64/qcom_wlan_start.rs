@@ -92,13 +92,15 @@ impl copy_engine::Registers for Mmio {
         }
     }
 }
+/// A kernel NC allocation and the device address it is mapped at.
 struct NcArena {
     memory: Arc<Memory>,
+    iova: u64,
     fault: bool,
 }
 impl Arena for NcArena {
     fn iova(&self) -> u64 {
-        ARENA_IOVA
+        self.iova
     }
     fn len(&self) -> usize {
         self.memory.size() as usize
@@ -194,7 +196,7 @@ fn ce_lines(engine: &Engine) {
 /// host RX index (SMMU fault, bank or global), or did it read and reject it?
 /// Read-only: fault registers, the bytes at each address the RX ring config
 /// named, and the config message as sent.
-fn htt_fault_lines(domain: &iommu::SmmuDomain, arena: &mut HttArena, alloc: u64, cfg: &[u8]) {
+fn htt_fault_lines(domain: &iommu::SmmuDomain, arenas: [&mut NcArena; 2], alloc: u64, cfg: &[u8]) {
     match domain.wlan_fault_registers() {
         Ok(f) => crate::println!(
             "wlan-smmu: CB{} FSR={:#x} FAR={:#x} FSYNR0={:#x} FSYNR1={:#x} GFSR={:#x} GFAR={:#x} GFSYNR0={:#x} GFSYNR1={:#x}",
@@ -210,13 +212,18 @@ fn htt_fault_lines(domain: &iommu::SmmuDomain, arena: &mut HttArena, alloc: u64,
         ),
         Err(e) => crate::println!("wlan-smmu: fault registers unreadable {e:?}"),
     }
+    // Read through whichever mapped arena (HTT area or CE arena) holds the address.
+    let mut arenas = arenas;
     let mut peek = |address: u64| -> String {
-        if address < HTT_IOVA || address + 8 > HTT_IOVA + HTT_BYTES {
-            return String::from("unmapped");
+        for a in arenas.iter_mut() {
+            let (base, len) = (a.iova(), a.len() as u64);
+            if address >= base && address + 8 <= base + len {
+                let mut b = [0u8; 8];
+                a.read((address - base) as usize, &mut b);
+                return hex(&b);
+            }
         }
-        let mut b = [0u8; 8];
-        arena.read((address - HTT_IOVA) as usize, &mut b);
-        hex(&b)
+        String::from("unmapped")
     };
     let word = |at: usize| cfg.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
     let (index_ptr, ring_base) = (word(4), word(12));
@@ -236,22 +243,6 @@ fn hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-/// The HTT RX arena: same NC memory access, its own device address.
-struct HttArena(NcArena);
-impl Arena for HttArena {
-    fn iova(&self) -> u64 {
-        HTT_IOVA
-    }
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn read(&mut self, offset: usize, out: &mut [u8]) {
-        self.0.read(offset, out)
-    }
-    fn write(&mut self, offset: usize, bytes: &[u8]) {
-        self.0.write(offset, bytes)
-    }
 }
 fn mac(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -296,7 +287,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     stage = Stage::Rings;
     let mut engine = Engine::new(ARENA_BYTES as usize).map_err(|e| report_fail(stage, convert(e), started, &seen, None))?;
     let mut mmio = Mmio::map();
-    let mut arena = NcArena { memory, fault: false };
+    let mut arena = NcArena { memory, iova: ARENA_IOVA, fault: false };
     engine.power_up(&mut mmio, &mut arena).map_err(|e| report_fail(stage, convert(e), started, &seen, None))?;
     let notification = Arc::new(Notification::new()?);
     let mut bindings = ManuallyDrop::new(Vec::new());
@@ -331,7 +322,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     domain
         .map(htt_memory.clone(), 0, HTT_BYTES, HTT_IOVA, dma::READ | dma::WRITE)
         .map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?;
-    let mut htt_arena = HttArena(NcArena { memory: htt_memory, fault: false });
+    let mut htt_arena = NcArena { memory: htt_memory, iova: HTT_IOVA, fault: false };
     let mut rx_ring = wcn3990::htt_rx::RxRing::new(0, HTT_RING, HTT_BUFFERS, HTT_RX_POSTED, HTT_BYTES as usize)
         .map_err(|e| report_fail(stage, convert(e), started, &seen, Some(&engine)))?;
     let fw_index = rx_ring.fill(&mut htt_arena).map_err(|e| report_fail(stage, convert(e), started, &seen, Some(&engine)))?;
@@ -543,9 +534,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             if seen.htt_version.is_some() && !htt_setup_sent {
                 at = "htt-setup";
                 let h = htc.htt.ok_or(Error::Busy)?;
-                let ring = rx_ring.ring_address(&htt_arena.0);
-                let index = rx_ring.alloc_index_address(&htt_arena.0);
-                ring_cfg_sent = wcn3990::htt_rx::rx_ring_cfg(index, ring, fw_index);
+                ring_cfg_sent = rx_ring.config(fw_index).map_err(convert)?;
                 for msg in [
                     wcn3990::htt_rx::frag_desc_bank(HTT_IOVA + HTT_FRAG_BANK),
                     ring_cfg_sent.clone(),
@@ -670,8 +659,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             }
             crate::println!("wlan-start: failed at {at}");
             if htt_setup_sent {
-                let alloc = rx_ring.alloc_index_address(&htt_arena.0);
-                htt_fault_lines(&domain, &mut htt_arena, alloc, &ring_cfg_sent);
+                let alloc = rx_ring.alloc_index_address().unwrap_or(0);
+                htt_fault_lines(&domain, [&mut htt_arena, &mut arena], alloc, &ring_cfg_sent);
             }
             ce_lines(&engine);
             if matches!(at, "modem-serve" | "glink-refresh") {

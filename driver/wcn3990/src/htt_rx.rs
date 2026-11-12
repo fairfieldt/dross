@@ -113,6 +113,11 @@ pub struct RxRing {
     ring_offset: usize,
     /// Arena offset of each pool buffer, and whether the firmware owns it.
     pool: Vec<(usize, bool)>,
+    /// Device address of the arena the ring was filled in. The RX ring config
+    /// and every pop use this, never another arena's base: wlan-scan-5 sent
+    /// the CE arena's 0x10000000 as the index pointer and the firmware asserted
+    /// in htt_tgt_rx_host_idx_read (results/oneplus-6/port-20261111/wlan-scan-5/).
+    iova: Option<u64>,
 }
 impl RxRing {
     pub fn new(index_offset: usize, ring_offset: usize, buffers_offset: usize, count: usize, arena_len: usize) -> Result<Self> {
@@ -126,13 +131,30 @@ impl RxRing {
         {
             return Err(Error::Range);
         }
-        Ok(Self { index_offset, ring_offset, pool: (0..count).map(|i| (buffers_offset + i * BUF_SIZE, false)).collect() })
+        Ok(Self {
+            index_offset,
+            ring_offset,
+            pool: (0..count).map(|i| (buffers_offset + i * BUF_SIZE, false)).collect(),
+            iova: None,
+        })
     }
-    pub fn alloc_index_address(&self, arena: &impl Arena) -> u64 {
-        arena.iova() + self.index_offset as u64
+    /// Device address of the alloc index word (fw_idx_shadow_reg_paddr), once filled.
+    pub fn alloc_index_address(&self) -> Result<u64> {
+        Ok(self.iova.ok_or(Error::Uncertain)? + self.index_offset as u64)
     }
-    pub fn ring_address(&self, arena: &impl Arena) -> u64 {
-        arena.iova() + self.ring_offset as u64
+    /// Device address of the ring of buffer addresses (rx_ring_base_paddr), once filled.
+    pub fn ring_address(&self) -> Result<u64> {
+        Ok(self.iova.ok_or(Error::Uncertain)? + self.ring_offset as u64)
+    }
+    /// ath10k_htt_send_rx_ring_cfg_64 for this ring, from the arena it was filled in.
+    pub fn config(&self, fw_index: u16) -> Result<Vec<u8>> {
+        Ok(rx_ring_cfg(self.alloc_index_address()?, self.ring_address()?, fw_index))
+    }
+    fn same_arena(&self, arena: &impl Arena) -> Result<()> {
+        if self.iova != Some(arena.iova()) {
+            return Err(Error::Correlation);
+        }
+        Ok(())
     }
     fn index(&self, arena: &mut impl Arena) -> Result<u32> {
         let mut b = [0; 4];
@@ -161,6 +183,10 @@ impl RxRing {
     /// the alloc index afterwards, which ath10k_htt_send_rx_ring_cfg_64 sends
     /// as fw_idx_init_val (it reads *alloc_idx.vaddr after the refill).
     pub fn fill(&mut self, arena: &mut impl Arena) -> Result<u16> {
+        if self.iova.is_some() || self.pool.last().is_none_or(|(o, _)| o + BUF_SIZE > arena.len()) {
+            return Err(Error::Range);
+        }
+        self.iova = Some(arena.iova());
         arena.write(self.index_offset, &0u32.to_le_bytes());
         for slot in 0..self.pool.len() {
             self.post(arena, slot)?;
@@ -170,6 +196,7 @@ impl RxRing {
     /// ath10k_htt_rx_pop_paddr64_list for one MSDU: the frame after the rx
     /// descriptor, its attention flags and combined RSSI; the buffer is re-posted.
     pub fn pop(&mut self, arena: &mut impl Arena, msdu: InOrdMsdu) -> Result<(Vec<u8>, u32, u8)> {
+        self.same_arena(arena)?;
         let base = arena.iova();
         let slot = self
             .pool
@@ -274,6 +301,49 @@ mod tests {
             assert!(idx < RING_SIZE);
             assert_eq!(idx as usize, (FILL_LEVEL + n + 1) % RING_SIZE as usize);
         }
+    }
+    /// An arena at a given device address (the CE arena and the HTT area are
+    /// separate mappings).
+    struct At(u64, Mem);
+    impl Arena for At {
+        fn iova(&self) -> u64 {
+            self.0
+        }
+        fn len(&self) -> usize {
+            self.1.len()
+        }
+        fn read(&mut self, o: usize, out: &mut [u8]) {
+            self.1.read(o, out)
+        }
+        fn write(&mut self, o: usize, b: &[u8]) {
+            self.1.write(o, b)
+        }
+    }
+    #[test]
+    fn ring_config_points_into_the_htt_mapping_it_was_filled_in() {
+        const HTT: u64 = 0x1200_0000;
+        let mut htt = At(HTT, Mem(vec![0; 0x18000 + 8 * BUF_SIZE]));
+        let mut ce = At(0x1000_0000, Mem(vec![0; 0x18000 + 8 * BUF_SIZE]));
+        let mut r = RxRing::new(0, 0x1000, 0x18000, 8, htt.len()).unwrap();
+        assert_eq!(r.config(8), Err(Error::Uncertain), "no config before the fill");
+        let fw_index = r.fill(&mut htt).unwrap();
+        let cfg = r.config(fw_index).unwrap();
+        let word = |at: usize| u64::from_le_bytes(cfg[at..at + 8].try_into().unwrap());
+        let (index_ptr, ring_base) = (word(4), word(12));
+        assert_eq!((index_ptr, ring_base), (HTT, HTT + 0x1000));
+        // What the device finds at those addresses through the HTT mapping.
+        let mut at = |address: u64, n: usize| {
+            let mut b = vec![0; n];
+            htt.read((address - HTT) as usize, &mut b);
+            b
+        };
+        assert_eq!(at(index_ptr, 4), 8u32.to_le_bytes(), "the index the config announces");
+        assert_eq!(at(ring_base, 8), (HTT + 0x18000).to_le_bytes(), "first posted buffer");
+        assert_eq!(u16::from_le_bytes([cfg[26], cfg[27]]), 8);
+        // A pop through the CE arena (same offsets, other base) is refused.
+        let m = InOrdMsdu { paddr: HTT + 0x18000, len: 3, fw_desc: 0 };
+        assert_eq!(r.pop(&mut ce, m), Err(Error::Correlation));
+        assert!(r.fill(&mut htt).is_err(), "filled once");
     }
     #[test]
     fn in_order_indication_parses_64_bit_descriptors() {
