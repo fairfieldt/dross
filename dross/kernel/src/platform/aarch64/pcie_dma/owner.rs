@@ -5,11 +5,14 @@ use core::sync::atomic::{AtomicBool,Ordering};
 use spin::{Mutex,Once};
 use dross_abi::Error;
 use crate::process::Process;
+use super::trace::{Trace,Stage};
 use super::core::{Backend,Engine,Lease,SCOPE};
 struct Owner{process:Weak<Process>,lease:Arc<Lease>}
 pub struct Group<B:Backend>{claimed:AtomicBool,faulted:AtomicBool,owner:Once<Owner>,engine:Mutex<Engine<B>>}
 impl<B:Backend> Group<B>{
     pub fn new(engine:Engine<B>)->Self{Self{claimed:AtomicBool::new(false),faulted:AtomicBool::new(false),owner:Once::new(),engine:Mutex::new(engine)}}
+    /// Copy cached evidence while locked; invoke the reporter after unlock.
+    pub fn report<R>(&self,report:impl FnOnce(Trace)->R)->R{let trace={self.engine.lock().diagnostic()};report(trace)}
     fn matches(&self,p:&Process,lease:&Lease)->bool{
         self.owner.get().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.as_ptr(),p))
     }
@@ -35,7 +38,9 @@ impl<B:Backend> Group<B>{
 }
 pub struct View<B:Backend+'static>{group:&'static Group<B>,lease:Arc<Lease>}
 impl<B:Backend+'static> View<B>{
-    pub fn create(group:&'static Group<B>,p:&Arc<Process>,device:u64)->Result<Self,Error>{
+    pub fn create(group:&'static Group<B>,p:&Arc<Process>,device:u64)->Result<Self,Error>{Self::create_diagnosed(group,p,device).map_err(|(error,_)|error)}
+    pub fn create_diagnosed(group:&'static Group<B>,p:&Arc<Process>,device:u64)->Result<Self,(Error,Trace)>{
+        let result=(||->Result<Self,Error>{
         if device!=SCOPE{return Err(Error::NotFound)}
         let lease=Arc::new(Lease::new(Arc::as_ptr(p)as usize as u64,1));
         let owner=Owner{process:Arc::downgrade(p),lease:lease.clone()};
@@ -48,6 +53,11 @@ impl<B:Backend+'static> View<B>{
         if group.faulted.load(Ordering::Acquire)||p.is_dying(){group.close(&lease);return Err(Error::AccessDenied)}
         group.run(&lease,|e|e.claim(&lease))?;
         Ok(Self{group,lease})
+        })();
+        result.map_err(|error|(error,group.report(|trace|if trace.first.is_some(){trace}else{Trace::owner()})))
+    }
+    pub fn map_diagnosed(&self,p:&Process,m:B::Memory,o:u64,l:u64,i:u64,f:u64)->Result<(),(Error,Trace)>{
+        self.map(p,m,o,l,i,f).map_err(|error|(error,self.group.report(|mut t|{if t.first.is_none(){if t.stage==Stage::Map{t.returned()}else{t=Trace::owner()}}t})))
     }
     pub fn authorize(&self,p:&Process)->Result<(),Error>{
         if p.is_dying()||!self.group.matches(p,&self.lease)||self.lease.closing.load(Ordering::Acquire){return Err(Error::AccessDenied)}

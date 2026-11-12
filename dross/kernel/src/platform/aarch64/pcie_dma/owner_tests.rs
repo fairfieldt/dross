@@ -47,3 +47,4 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  p.dying.store(true,Ordering::Release);drop(threads);
  assert_eq!(worker.join().unwrap(),Err(Error::AccessDenied));assert_eq!(io_counts(&d),(0,0));assert!(g.owner.get().is_none());
 }
+#[test]fn diagnostic_reporter_runs_after_engine_unlock_without_device_rereads(){let(g,p,d)=setup();let _v=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);g.report(|trace|{assert!(g.engine.try_lock().is_some());assert!(trace.first.is_none());});assert_eq!(io_counts(&d),before);}
