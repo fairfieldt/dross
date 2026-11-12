@@ -1,0 +1,249 @@
+--- a/mozjs/js/src/gc/Memory.cpp
++++ b/mozjs/js/src/gc/Memory.cpp
+@@ -18,6 +18,10 @@
+ #endif
+ 
+ #include "util/Memory.h"
++
++#ifdef XP_DROSS
++#  include <dross/native_vm.h>
++#endif
+ 
+ #ifdef XP_WIN
+ 
+@@ -174,6 +178,15 @@
+   ReadExecute = PAGE_EXECUTE_READ,
+   ReadWriteExecute = PAGE_EXECUTE_READWRITE,
+ };
++#elif defined(XP_DROSS)
++enum class PageAccess : unsigned {
++  None = 0,
++  Read = DROSS_VM_READ,
++  ReadWrite = DROSS_VM_READ | DROSS_VM_WRITE,
++  Execute = DROSS_VM_EXECUTE,
++  ReadExecute = DROSS_VM_READ | DROSS_VM_EXECUTE,
++  ReadWriteExecute = DROSS_VM_READ | DROSS_VM_WRITE | DROSS_VM_EXECUTE,
++};
+ #elif defined(__wasi__)
+ enum class PageAccess : int {
+   None = 0,
+@@ -242,6 +255,13 @@
+   } else {
+     region = VirtualAlloc(desired, length, flags, DWORD(PageAccess::ReadWrite));
+   }
++#elif defined(XP_DROSS)
++  region = dross_vm_reserve(desired, length);
++  if (region && commit == Commit::Yes &&
++      dross_vm_commit(region, length, unsigned(PageAccess::ReadWrite)) != 0) {
++    MOZ_RELEASE_ASSERT(dross_vm_release(region, length) == 0);
++    return nullptr;
++  }
+ #elif defined(__wasi__)
+   if (int err = posix_memalign(&region, gc::SystemPageSize(), length)) {
+     MOZ_RELEASE_ASSERT(err == ENOMEM);
+@@ -267,6 +287,8 @@
+ 
+ #ifdef XP_WIN
+   MOZ_RELEASE_ASSERT(VirtualFree(region, 0, MEM_RELEASE) != 0);
++#elif defined(XP_DROSS)
++  MOZ_RELEASE_ASSERT(dross_vm_release(region, length) == 0);
+ #elif defined(__wasi__)
+   free(region);
+ #else
+@@ -346,7 +368,7 @@
+   return minNum + rndNum;
+ }
+ 
+-#  ifndef XP_WIN
++#  if !defined(XP_WIN) && !defined(XP_DROSS)
+ static inline uint64_t FindAddressLimitInner(size_t highBit, size_t tries);
+ 
+ /*
+@@ -443,6 +465,11 @@
+     minValidAddress = size_t(sysinfo.lpMinimumApplicationAddress);
+     maxValidAddress = size_t(sysinfo.lpMaximumApplicationAddress);
+     numAddressBits = mozilla::FloorLog2(maxValidAddress) + 1;
++#  elif defined(XP_DROSS)
++    minValidAddress = allocGranularity;
++    maxValidAddress = dross_vm_address_limit() - 1 - allocGranularity;
++    numAddressBits = mozilla::FloorLog2(maxValidAddress) + 1;
++    virtualMemoryLimit = dross_vm_address_limit();
+ #  else
+     // No standard way to determine these, so fall back to FindAddressLimit().
+     numAddressBits = FindAddressLimit();
+@@ -460,7 +487,7 @@
+ #else  // !defined(JS_64BIT)
+     numAddressBits = 32;
+ #endif
+-#ifdef RLIMIT_AS
++#if defined(RLIMIT_AS) && !defined(XP_DROSS)
+     if (jit::HasJitBackend()) {
+       rlimit as_limit;
+       if (getrlimit(RLIMIT_AS, &as_limit) == 0 &&
+@@ -996,6 +1023,10 @@
+ #if defined(XP_WIN)
+   return VirtualAlloc(region, length, MEM_RESET,
+                       DWORD(PageAccess::ReadWrite)) == region;
++#elif defined(XP_DROSS)
++  // Native decommit removes access and requires recommit. Soft reuse has no
++  // recommit step, so report this optional discard hint as unsupported.
++  return false;
+ #elif defined(__wasi__)
+   return 0;
+ #else
+@@ -1027,6 +1058,8 @@
+ 
+ #if defined(XP_WIN)
+   return VirtualFree(region, length, MEM_DECOMMIT);
++#elif defined(XP_DROSS)
++  return dross_vm_decommit(region, length) == 0;
+ #else
+   return MarkPagesUnusedSoft(region, length);
+ #endif
+@@ -1055,6 +1088,8 @@
+ #if defined(XP_WIN)
+   return VirtualAlloc(region, length, MEM_COMMIT,
+                       DWORD(PageAccess::ReadWrite)) == region;
++#elif defined(XP_DROSS)
++  return dross_vm_commit(region, length, unsigned(PageAccess::ReadWrite)) == 0;
+ #else
+   return true;
+ #endif
+@@ -1229,6 +1264,8 @@
+   DWORD oldProtect;
+   MOZ_RELEASE_ASSERT(VirtualProtect(region, length, DWORD(prot), &oldProtect) !=
+                      0);
++#elif defined(XP_DROSS)
++  MOZ_RELEASE_ASSERT(dross_vm_protect(region, length, unsigned(prot)) == 0);
+ #elif defined(__wasi__)
+   /* nothing */
+ #else
+--- a/mozjs/js/src/jit/ProcessExecutableMemory.cpp
++++ b/mozjs/js/src/jit/ProcessExecutableMemory.cpp
+@@ -29,6 +29,8 @@
+ 
+ #ifdef XP_WIN
+ #  include "mozilla/StackWalk_windows.h"
++#elif defined(XP_DROSS)
++#  include <dross/native_vm.h>
+ #elif defined(__wasi__)
+ #  if defined(JS_CODEGEN_WASM32)
+ #    include <cstdlib>
+@@ -391,6 +393,39 @@
+   if (!VirtualFree(addr, bytes, MEM_DECOMMIT)) {
+     MOZ_CRASH("DecommitPages failed");
+   }
++}
++#elif defined(XP_DROSS)
++static void* ReserveProcessExecutableMemory(size_t bytes) {
++  // Dross has sparse native reservations and enforces W^X in the VM API.
++  // The upstream unprotected RWX mode cannot satisfy that contract.
++  if (!JitOptions.writeProtectCode) {
++    return nullptr;
++  }
++  return dross_vm_reserve(nullptr, bytes);
++}
++
++static void DeallocateProcessExecutableMemory(void* addr, size_t bytes) {
++  MOZ_RELEASE_ASSERT(dross_vm_release(addr, bytes) == 0);
++}
++
++static unsigned ProtectionSettingToFlags(ProtectionSetting protection) {
++  switch (protection) {
++    case ProtectionSetting::Writable:
++      return DROSS_VM_READ | DROSS_VM_WRITE;
++    case ProtectionSetting::Executable:
++      return DROSS_VM_READ | DROSS_VM_EXECUTE;
++  }
++  MOZ_CRASH();
++}
++
++[[nodiscard]] static bool CommitPages(void* addr, size_t bytes,
++                                      ProtectionSetting protection) {
++  return dross_vm_commit(addr, bytes,
++                         ProtectionSettingToFlags(protection)) == 0;
++}
++
++static void DecommitPages(void* addr, size_t bytes) {
++  MOZ_RELEASE_ASSERT(dross_vm_decommit(addr, bytes) == 0);
+ }
+ #elif defined(__wasi__)
+ #  if defined(JS_CODEGEN_WASM32)
+@@ -972,7 +1007,11 @@
+   std::atomic_thread_fence(std::memory_order_seq_cst);
+ 
+   if (!JitOptions.writeProtectCode) {
++#  ifdef XP_DROSS
++    return false;
++#  else
+     return true;
++#  endif
+   }
+ 
+ #  ifdef JS_USE_APPLE_FAST_WX
+@@ -984,6 +1023,11 @@
+   // This is a essentially a VirtualProtect, but with lighter impact on
+   // antivirus analysis. See bug 1823634.
+   if (!VirtualAlloc(pageStart, size, MEM_COMMIT, flags)) {
++    return false;
++  }
++#  elif defined(XP_DROSS)
++  if (dross_vm_protect(pageStart, size,
++                        ProtectionSettingToFlags(protection)) != 0) {
+     return false;
+   }
+ #  else
+--- a/mozjs/js/src/util/NativeStack.cpp
++++ b/mozjs/js/src/util/NativeStack.cpp
+@@ -8,6 +8,8 @@
+ 
+ #ifdef XP_WIN
+ #  include "util/WindowsWrapper.h"
++#elif defined(XP_DROSS)
++#  include <dross/native_vm.h>
+ #elif defined(__wasi__)
+ // Nothing
+ #elif defined(XP_DARWIN) || defined(DARWIN) || defined(XP_UNIX)
+@@ -40,6 +42,19 @@
+ void* js::GetNativeStackBaseImpl() {
+   PNT_TIB pTib = reinterpret_cast<PNT_TIB>(NtCurrentTeb());
+   return static_cast<void*>(pTib->StackBase);
++}
++
++#elif defined(XP_DROSS)
++
++static_assert(JS_STACK_GROWTH_DIRECTION < 0);
++
++void* js::GetNativeStackBaseImpl() {
++  void* low = nullptr;
++  void* high = nullptr;
++  MOZ_RELEASE_ASSERT(dross_thread_stack_bounds(&low, &high) == 0,
++                     "native stack metadata unavailable");
++  MOZ_RELEASE_ASSERT(low && high && uintptr_t(low) < uintptr_t(high));
++  return high;
+ }
+ 
+ #elif defined(SOLARIS)
+--- a/mozjs/mfbt/RandomNum.cpp
++++ b/mozjs/mfbt/RandomNum.cpp
+@@ -3,6 +3,10 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/RandomNum.h"
++
++#ifdef XP_DROSS
++#  include <dross/native_vm.h>
++#endif
+ 
+ #ifdef XP_UNIX
+ #  include <fcntl.h>
+@@ -90,6 +94,9 @@
+ #if defined(XP_WIN)
+   return !!RtlGenRandom(aBuffer, aLength);
+ 
++#elif defined(XP_DROSS)
++  return dross_random_bytes(aBuffer, aLength) == 0;
++
+ #elif defined(USE_ARC4RANDOM)  // defined(XP_WIN)
+ 
+   arc4random_buf(aBuffer, aLength);

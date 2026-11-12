@@ -16,6 +16,7 @@ pub const VERSION: u64 = 6;
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
 pub mod retained_map;
+pub mod cold_deny;
 pub use bus::BusProof;
 mod bars;
 pub use bars::{
@@ -376,6 +377,8 @@ pub enum Phase {
     RetainedTopologyReading,
     RetainedTopologyAudit,
     RetainedTopologyComplete,
+    ColdBeginning,
+    ColdDenyRetained,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -430,7 +433,7 @@ pub struct Engine<H> {
     mapped: Option<retained_map::Receipt>,
     retained_topology: Option<RetainedTopologyCapture>,
 }
-impl<H: Hardware> Engine<H> {
+impl<H> Engine<H> {
     pub const fn new(hardware: H) -> Self {
         Self {
             hardware,
@@ -459,6 +462,8 @@ impl<H: Hardware> Engine<H> {
     pub fn custody(&self) -> &H {
         &self.hardware
     }
+}
+impl<H: Hardware> Engine<H> {
     pub fn bring_up(&mut self, deadline: u64) -> Result<Observation, Failure> {
         if self.used {
             return Err(self.failure(Fault::Reused));

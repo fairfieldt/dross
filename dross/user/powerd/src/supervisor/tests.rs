@@ -125,6 +125,12 @@ fn startup_missing_owner_duplicate_or_extra_authority_cannot_seal() {
             false,
         ),
         (
+            "power-restartcheck",
+            std::vec!["control"],
+            std::vec![("qualification-mode", "no-request-control")],
+            false,
+        ),
+        (
             "powerd",
             std::vec!["smc", "transition", "smc-restart"],
             std::vec![],
@@ -132,7 +138,9 @@ fn startup_missing_owner_duplicate_or_extra_authority_cannot_seal() {
         ),
     ] {
         let mut i = Inventory::inspect(CONF, environment());
+        let requester_value = program == "power-restartcheck" && !values.is_empty();
         i.launch(program, handles.into_iter(), values.into_iter(), pci);
+        if requester_value { assert_eq!(i.blocker(), Some(Blocker::Authority)); }
         i.startup_finished(true);
         assert!(i.seal().is_err());
     }

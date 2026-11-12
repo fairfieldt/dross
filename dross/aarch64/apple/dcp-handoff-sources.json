@@ -1,0 +1,29 @@
+{
+  "m1n1_revision": "cf37927d6bf47c502136e7d2c9e61f946b0b8745",
+  "m1n1": {
+    "proxyclient/m1n1/tgtypes.py": "4faaf21d5d5d093d246cc988cf0693ff0b3945d832b5ff61386317572300055e",
+    "proxyclient/m1n1/adt.py": "c5afaa78c0181c127056e33dc3b15510dc85721543b74791d8e7580de0195d77",
+    "proxyclient/m1n1/proxy.py": "14bccbdd4ea02acb45838ad5d19ab81af0aedab577f2c66e35dbafa5be6b486e",
+    "src/kboot.c": "a50da548d43e690869c7ffea71b105bebd56f9d12e1b13c731a517f149393d78",
+    "src/memory.c": "a3a07cf06c0b16c0964c0e894a11914fd62900a1494b4e3cfaa184e2642b6609",
+    "src/adt.h": "5752ff2a1e8b7823a0cdc9a34e65ac30e10afb01e9c8ecddb9e119c88bc2518f",
+    "src/firmware.c": "07b6f2198a0f4e3ba269f39ad33a28e257c220a6204cd298cbae64fe7f159600",
+    "src/display.c": "33e73c60c1e1f07e949542424b83298d89384bfe92588eaec44bc9feaa809b0d"
+  },
+  "linux_revision": "067c5c24cef23d913b67eaaf71ae67e7169a6620",
+  "linux_repository": "torvalds/linux",
+  "linux": {
+    "arch/arm64/boot/dts/apple/t8112.dtsi": "3381bd11d9da9c7bb3ee6e26cd5758c627ffb3c5809da38ad265ddb888d5b3cd",
+    "arch/arm64/boot/dts/apple/t8112-j413.dts": "b150e3061d23e1b19fdefdd3b002e333e1ec60ace4740e6303a6d12375cce66c",
+    "arch/arm64/boot/dts/apple/t8112-jxxx.dtsi": "c3aaa02ae0ad865889157ec2f865b83261126dda668a575ec5964a44ee52f1c8"
+  },
+  "unpersonalized_dtb": {
+    "bytes": 49927,
+    "sha256": "122feb2281876b8b977c1a035194be4830ce36ba2f2782ec2ab6ae45d7c20ee5"
+  },
+  "source_fixture": {
+    "bytes": 49927,
+    "sha256": "122feb2281876b8b977c1a035194be4830ce36ba2f2782ec2ab6ae45d7c20ee5",
+    "construction": "clang -E source t8112-j413.dts, dtc; no j413-input overlay"
+  }
+}

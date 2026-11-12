@@ -80,7 +80,7 @@ fn main() {
         sources.push(musl.join(format!("src/setjmp/{arch}/{name}.{suffix}")));
     }
     for name in [
-        "isalnum", "isblank", "isdigit", "isxdigit", "isspace", "islower",
+        "isalnum", "isblank", "isdigit", "isxdigit", "isspace", "islower", "isascii", "toupper",
     ] {
         sources.push(musl.join(format!("src/ctype/{name}.c")));
     }
@@ -153,6 +153,16 @@ fn main() {
     }
     sources.push(musl.join("src/fenv/fesetround.c"));
     sources.push(musl.join("src/time/__secs_to_tm.c"));
+    for name in [
+        "__tm_to_secs",
+        "__year_to_secs",
+        "__month_to_secs",
+        "strftime",
+    ] {
+        sources.push(musl.join(format!("src/time/{name}.c")));
+    }
+    sources.push(musl.join("src/locale/langinfo.c"));
+    sources.push(root.join("c/locale.c"));
     sources.push(root.join("c/clock.c"));
     let mut objects = Vec::new();
     for (index, src) in sources.iter().enumerate() {
@@ -204,6 +214,9 @@ fn main() {
         }
         if src.starts_with(&musl) || src.ends_with("c/scan.c") {
             cmd.arg("-I").arg(musl.join("src/include"));
+        }
+        if src.ends_with("time/strftime.c") || src.ends_with("locale/langinfo.c") {
+            cmd.arg("-include").arg(root.join("c/locale-internal.h"));
         }
         if rounding.contains(src) {
             // Mesa changes the FP control state. Keep musl's dynamic rounding

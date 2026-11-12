@@ -8,13 +8,13 @@ arbitrary domain identifier, reset, off, automatic-gating or sleep operation.
 `powerd` remains the shared policy and suspend coordinator. This mechanism
 supplies neither suspend admission nor an owner-quiesce/resume proof.
 
-The kernel validates J413/T8112, the exact PMGR extent, nine domain registers,
+The kernel validates J413/T8112, the exact PMGR extent, twelve domain registers,
 their phandles, parent edges and always-on markers against
 `bootinfo::apple_pmgr`. It exports `hardware/apple-pmgr`, a single-consumption
 capsule containing the first 4 KiB Physical resource. CPU release registers at
 offset `0x34000`, other PMGR pages, DART and GPIO remain outside this grant.
 The trusted service can reach other words on its page; its code restricts every
-read/write to the nine validated offsets. This is a trusted hardware-owner
+read/write to the twelve validated offsets. This is a trusted hardware-owner
 boundary, not hardware-enforced isolation between individual 32-bit registers.
 
 Route that capsule as `hardware` and create private channels named `audio`,
@@ -57,3 +57,9 @@ CPU guest running actual native channels/client/service with synthetic
 registers. The CPU fixture under `tools/check` has no device authority and is
 not M2 hardware power-transition evidence. Physical acceptance must separately
 record the board observations, exact owner/kernel inputs and watchdog recovery.
+
+The optional private `muted` endpoint and `deny`/`transport` capsules add a
+one-shot post-deny ADMAC transaction. This is separate from Audio/Observe and
+has no arbitrary EnsureOn selector. See [MUTED.md](MUTED.md) for the native
+composition, exact retained boundary and qualification commands. The v2 PMGR
+profile requires kernel and service rebuilt together; old binaries reject it.

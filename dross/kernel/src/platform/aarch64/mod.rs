@@ -3,9 +3,12 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+#[cfg(feature = "apple-restart-qualification")]
+mod restart_qualification;
 mod gpu;
 mod pmgr;
 mod pcie_inventory;
+mod ans_inventory;
 mod audio;
 mod audio_transport;
 pub(crate) mod audio_cutoff;
@@ -42,6 +45,7 @@ const FRAMEBUFFER_VA: u64 = 0xffff_fff1_0000_0000;
 /// The largest device tree the kernel takes, which is what it maps to read one. QEMU doubles a -dtb's size with free space.
 const TREE_LIMIT: u64 = 4 << 20;
 /// How long a result stays on the screen before the phone resets.
+#[cfg(not(feature = "apple-restart-qualification"))]
 const RESULT_HOLD_S: u64 = 30;
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -408,8 +412,11 @@ fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 pub mod power {
     use super::*;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     const SYSTEM_OFF: u64 = 0x8400_0008;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     const SYSTEM_RESET: u64 = 0x8400_0009;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     fn say(ok: bool) {
         // Emergency output goes around a line in progress on another CPU, which a healthy system can wait for.
         if ok {
@@ -419,11 +426,13 @@ pub mod power {
         }
     }
     /// Restarts the machine for the supervisor.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn reset() -> ! {
         say(true);
         psci_reset()
     }
     /// PSCI SYSTEM_RESET, saying nothing.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub(super) fn psci_reset() -> ! {
         super::watchdog::reboot_if_present();
         psci(SYSTEM_RESET, 0, 0, 0);
@@ -431,6 +440,7 @@ pub mod power {
     }
     /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so one
     /// that ends there resets instead, once the result has been on the screen long enough to read.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn off(ok: bool) -> ! {
         say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
@@ -446,6 +456,19 @@ pub mod power {
             core::hint::spin_loop();
         }
         psci_reset()
+    }
+    #[cfg(feature = "apple-restart-qualification")]
+    pub fn reset() -> ! { retained("System.reset") }
+    #[cfg(feature = "apple-restart-qualification")]
+    pub fn off(_ok: bool) -> ! { retained("power.off") }
+    // No diagnostics here: recursive early faults must not fault while logging.
+    #[cfg(feature = "apple-restart-qualification")]
+    pub(super) fn psci_reset() -> ! { cpu::halt_forever() }
+    #[cfg(feature = "apple-restart-qualification")]
+    fn retained(reason: &str) -> ! {
+        crate::arch::disable_interrupts();
+        crate::log::retained_emergency(format_args!("restart qualification: {reason} inhibited; retained"));
+        cpu::halt_forever()
     }
 }
 #[repr(C, align(4096))]
@@ -514,6 +537,10 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
+    #[cfg(not(feature = "apple-restart-qualification"))]
+    crate::println!("DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1");
+    #[cfg(feature = "apple-restart-qualification")]
+    restart_qualification::admit(&fdt);
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
     let mpidr: u64;
     unsafe {

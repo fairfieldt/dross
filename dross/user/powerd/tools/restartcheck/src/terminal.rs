@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Fixed private terminal-retained client: no System, device or reset authority.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, sys};
+use powerd::retained::{self, Request, Route};
+dross_rt::main!(main);
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("retained client bootstrap");
+    assert_eq!(b.handles.len(), 1, "sole private terminal control");
+    let channel = b.handle("control").expect("private terminal control");
+    powerd::restart::check_channel(channel).expect("terminal channel rights/type");
+    dross_rt::thread::sleep(Duration::from_millis(100));
+    let result = retained::call(
+        channel,
+        Route::Control,
+        Request {
+            epoch: 1,
+            deadline: sys::after_ms(2000),
+        },
+    );
+    powerd::restart::receipt(format_args!(
+        "terminal client: {result:?}; reset gate held; custody retained"
+    ));
+    loop {
+        dross_rt::thread::sleep(Duration::from_secs(1));
+    }
+}

@@ -23,6 +23,10 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 
 const PAGE: u64 = encoding::PAGE_SIZE;
 const PHYSICAL_LIMIT: u64 = 1 << 40;
+// Fixed custody policy for the reset epoch, including bootstrap buffers and
+// retired table/dummy pages. This is not a reclamation or quiescence proof.
+// Rationale and CPU qualification: results/apple-m2/20261110-preflight/agx-lifecycle-next/.
+const MAX_RETAINED_BYTES: u64 = 64 << 20;
 const PHYSICAL_MASK: u64 = 0x0000_ffff_ffff_c000;
 pub const TIMESTAMP_BASE: u64 = 0xffffffae10000000;
 pub const UNKNOWN_PAGE: u64 = 0x7fffff8000;
@@ -634,6 +638,14 @@ impl NativeMemory {
 impl Memory for NativeMemory {
     fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {
         let bytes = rounded(bytes)?;
+        // Count every acquired block, including failed validation/map attempts.
+        // VM retirement never refunds this budget: its physical tables remain
+        // pinned. Refuse before metadata growth or any private DMA allocation.
+        self.blocks
+            .iter()
+            .try_fold(bytes, |total, block| total.checked_add(block.bytes))
+            .filter(|total| *total <= MAX_RETAINED_BYTES)
+            .ok_or(Error::NoMemory)?;
         self.blocks.try_reserve(1).map_err(|_| Error::NoMemory)?;
         self.block_index.reserve_one()?;
         let (memory, physical) = sys::dma_private_buffer_create(self.resource, bytes)?;

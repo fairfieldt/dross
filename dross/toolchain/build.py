@@ -17,7 +17,7 @@ args = parser.parse_args()
 library = prepare.prepare()
 env = dict(os.environ, RUSTC_BOOTSTRAP='1', __CARGO_TESTS_ONLY_SRC_ROOT=str(library))
 env['CARGO_TARGET_DIR'] = str(prepare.OUT / 'build')
-env['RUSTFLAGS'] = f'-C link-arg=-T{prepare.HERE.parent / "user/user.ld"}'
+env['RUSTFLAGS'] = f'-C link-arg=-T{prepare.HERE.parent / "user/user.ld"} ' + prepare.overlay_rustflags()
 artifacts = []
 images = []
 package_artifacts = []

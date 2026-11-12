@@ -17,7 +17,7 @@ dross_rt::main!(main);
 static STOP: AtomicBool = AtomicBool::new(false);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static STORE_COUNT: AtomicU64 = AtomicU64::new(0);
-struct Synthetic([u32; 9]);
+struct Synthetic([u32; 12]);
 impl Registers for Synthetic {
     fn now(&mut self) -> u64 {
         sys::clock()
@@ -47,12 +47,14 @@ fn receive(channel: Handle) -> Result<(alloc::vec::Vec<u8>, usize), Error> {
     Ok((bytes, count))
 }
 fn main(_boot: Handle) -> i32 {
+    muted_wake_deadline_control();
+    muted_initialization_controls();
     let (audio, a) = sys::channel_create().unwrap();
     let (wifi, w) = sys::channel_create().unwrap();
     let (observe, o) = sys::channel_create().unwrap();
     let (malicious, m) = sys::channel_create().unwrap();
     let worker = thread::spawn_joinable(thread::ANY_CPU, move || {
-        let mut owner = Engine::new(Synthetic([0; 9]));
+        let mut owner = Engine::new(Synthetic([0; 12]));
         let mut sessions = [
             Session::new(a, Authority::Audio).unwrap(),
             Session::new(w, Authority::Wifi).unwrap(),
@@ -202,4 +204,193 @@ fn main(_boot: Handle) -> i32 {
     worker.join().unwrap();
     sys::log("PMGR CPU: PASS; synthetic registers only, no M2 power transition acceptance");
     0
+}
+
+fn muted_initialization_controls() {
+    use apple_pmgr::{
+        muted,
+        muted_service::{NativeBackend, Session as MutedSession},
+    };
+    for timeout in [false, true] {
+        let (requester, server) = sys::channel_create().unwrap();
+        let (_deny_sender, deny) = sys::channel_create().unwrap();
+        let (_transport_sender, transport) = sys::channel_create().unwrap();
+        let (reader, observer) = sys::channel_create().unwrap();
+        let (audio, a) = sys::channel_create().unwrap();
+        let (wifi, w) = sys::channel_create().unwrap();
+        let mut before = [0u64; 6];
+        sys::raw(
+            dross_abi::sys::OBJECT_INFO,
+            [deny.0 as u64, before.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+        .unwrap();
+        let worker = thread::spawn_joinable(thread::ANY_CPU, move || {
+            let mut engine = Engine::new(Synthetic([255; 12]));
+            let mut muted = MutedSession::new(
+                server,
+                7,
+                NativeBackend {
+                    channel: server,
+                    deny: Some(deny),
+                    transport: if timeout { Some(transport) } else { None },
+                    boot: 7,
+                    diagnostic: Default::default(),
+                },
+            )
+            .unwrap();
+            let mut sessions = [
+                Session::new(observer, Authority::Observe).unwrap(),
+                Session::new(a, Authority::Audio).unwrap(),
+                Session::new(w, Authority::Wifi).unwrap(),
+            ];
+            let end = sys::after_ms(1000);
+            while sys::clock() < end {
+                muted.poll(&mut engine);
+                for s in &mut sessions {
+                    s.poll(&mut engine);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(muted.attempt.used());
+            assert!(engine.poisoned());
+            let mut after = [0u64; 6];
+            sys::raw(
+                dross_abi::sys::OBJECT_INFO,
+                [deny.0 as u64, after.as_mut_ptr() as u64, 0, 0, 0, 0],
+            )
+            .unwrap();
+            assert_eq!(after, before); // original private capability remains in the table
+        })
+        .unwrap();
+        let start = sys::clock();
+        let request = muted::Request {
+            boot: 7,
+            session: 1,
+            deadline: start + 50_000_000,
+        };
+        let stores = STORE_COUNT.load(Ordering::SeqCst);
+        sys::channel_write(requester, &request.encode(), &[]).unwrap();
+        let mut bytes = [0; muted::DIAGNOSTIC_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, h) =
+            sys::channel_read(requester, &mut bytes, &mut handles, sys::after_ms(500)).unwrap();
+        assert_eq!((n, h), (muted::DIAGNOSTIC_BYTES, 0));
+        let diagnostic =
+            apple_pmgr::diagnostic::Diagnostic::decode(&bytes[muted::SNAPSHOT_BYTES..]).unwrap();
+        assert_eq!(
+            diagnostic.site,
+            if timeout {
+                apple_pmgr::diagnostic::Site::DenyDescriptor
+            } else {
+                apple_pmgr::diagnostic::Site::Capsules
+            }
+        );
+        assert_eq!(diagnostic.flags & 1, 0); // no kernel deny handle was claimed in this fixture
+        assert_eq!(bytes[80], 0);
+        assert_eq!(bytes[81], 0);
+        assert_eq!(
+            bytes[82],
+            if timeout {
+                admac_muted_plan::Fault::Deadline as u8 + 1
+            } else {
+                3
+            }
+        );
+        let mut observe = Client::new(reader).unwrap();
+        let mut audio = Client::new(audio).unwrap();
+        let mut wifi = Client::new(wifi).unwrap();
+        for _ in 0..3 {
+            let observed = observe
+                .read_state(Domain::Gpio, sys::after_ms(500))
+                .unwrap();
+            assert!(observed.uncertain);
+            assert_eq!(
+                audio.ensure_on(Domain::I2c1, sys::after_ms(500)),
+                Err(ClientError::Rejected(Status::Poisoned))
+            );
+            assert_eq!(
+                wifi.ensure_on(Domain::PcieGp, sys::after_ms(500)),
+                Err(ClientError::Rejected(Status::Poisoned))
+            );
+        }
+        assert_eq!(STORE_COUNT.load(Ordering::SeqCst), stores);
+        sys::channel_write(requester, &request.encode(), &[]).unwrap(); // consumed attempt cannot reopen
+        worker.join().unwrap();
+    }
+    sys::log(
+        "PMGR CPU: private diagnostic envelope distinguishes missing capsules from descriptor timeout; kernel cache unavailable PASS",
+    );
+    sys::log(
+        "PMGR CPU: real muted NativeBackend missing-transport/deadline failures retain capabilities, reply, keep Audio/Wifi/Observe responsive and make zero stores PASS",
+    );
+}
+
+fn muted_wake_deadline_control() {
+    use admac_muted_plan::{Binding, Fault as F, Guard, Plan, WAKE_NS};
+    struct G {
+        binding: Binding,
+        before: [u32; 54],
+        sequence: u64,
+    }
+    impl apple_pmgr::muted::Guards for G {
+        fn now(&mut self) -> Result<u64, F> {
+            Ok(sys::clock())
+        }
+        fn fresh(&mut self) -> Result<Guard, F> {
+            let start = sys::clock();
+            self.sequence += 1;
+            let mut image = self.before;
+            image[14] = 0x102;
+            image[21] = 4;
+            image[24] = 0;
+            Ok(Guard {
+                binding: self.binding,
+                sequence: self.sequence,
+                started: start,
+                finished: sys::clock(),
+                deny_phase: 11,
+                deny_error: 0,
+                image,
+            })
+        }
+        fn prepare_store(&mut self) -> Result<(), F> {
+            let until = sys::clock() + WAKE_NS;
+            while sys::clock() < until {
+                core::hint::spin_loop();
+            }
+            Ok(())
+        }
+        fn sizes(&mut self, _: u16) -> Result<u32, F> {
+            panic!("size read after expired wake")
+        }
+    }
+    let binding = Binding {
+        boot: 7,
+        deny_epoch: 1,
+        pmgr_session: 1,
+        kernel_source: [1; 32],
+        pmgr_source: [1; 32],
+    };
+    let before = apple_sio_admac_deny_probe::model::image();
+    let mut guard = G {
+        binding,
+        before,
+        sequence: 0,
+    };
+    let mut plan = Plan::new(binding, before);
+    let mut values = [255; 12];
+    values[11] = 0x200;
+    let mut engine = Engine::new(Synthetic(values));
+    let deadline = sys::after_ms(100);
+    let stores = STORE_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        engine.muted_probe(&mut plan, &mut guard, deadline),
+        Err(F::Deadline)
+    );
+    assert!(sys::clock() < deadline);
+    assert_eq!(STORE_COUNT.load(Ordering::SeqCst), stores);
+    assert!(engine.poisoned());
+    sys::log(
+        "PMGR CPU: actual shared writer final audit crosses wake-only deadline; zero stores PASS",
+    );
 }

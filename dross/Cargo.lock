@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "admac-muted-plan"
+version = "0.1.0"
+dependencies = [
+ "apple-sio-admac-deny-probe",
+]
+
+[[package]]
 name = "apple-agx"
 version = "0.1.0"
 
@@ -41,6 +48,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
  "sha2",
 ]
 
@@ -55,6 +63,23 @@ dependencies = [
  "dross-rt",
  "fdt",
  "sha2",
+]
+
+[[package]]
+name = "apple-audio-transport-ro"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "fdt",
+]
+
+[[package]]
+name = "apple-dcp"
+version = "0.1.0"
+dependencies = [
+ "fdt",
 ]
 
 [[package]]
@@ -80,6 +105,9 @@ dependencies = [
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
+ "admac-muted-plan",
+ "apple-audio-transport-ro",
+ "apple-sio-admac-deny-probe",
  "bootinfo",
  "dross-abi",
  "dross-rt",
@@ -88,6 +116,14 @@ dependencies = [
 
 [[package]]
 name = "apple-rtkit"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "apple-sio-admac-deny-probe"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
@@ -474,6 +510,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fdt",
 ]
 
 [[package]]

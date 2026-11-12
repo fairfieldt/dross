@@ -1,0 +1,88 @@
+--- a/style/Cargo.toml
++++ b/style/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/selectors/Cargo.toml
++++ b/selectors/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "selectors"
+ version = "0.42.0"
+ authors = ["The Servo Project Developers"]
+--- a/servo_arc/Cargo.toml
++++ b/servo_arc/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "servo_arc"
+ version = "0.6.0"
+ authors = ["The Servo Project Developers"]
+--- a/stylo_atoms/Cargo.toml
++++ b/stylo_atoms/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_atoms"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/style_derive/Cargo.toml
++++ b/style_derive/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_derive"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/stylo_dom/Cargo.toml
++++ b/stylo_dom/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_dom"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/malloc_size_of/Cargo.toml
++++ b/malloc_size_of/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_malloc_size_of"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/stylo_static_prefs/Cargo.toml
++++ b/stylo_static_prefs/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_static_prefs"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/style_traits/Cargo.toml
++++ b/style_traits/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "stylo_traits"
+ version.workspace = true
+ authors = ["The Servo Project Developers"]
+--- a/to_shmem/Cargo.toml
++++ b/to_shmem/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "to_shmem"
+ version = "0.7.0"
+ authors = ["The Servo Project Developers"]
+--- a/to_shmem_derive/Cargo.toml
++++ b/to_shmem_derive/Cargo.toml
+@@ -1,4 +1,5 @@
+ [package]
++workspace = ".."
+ name = "to_shmem_derive"
+ version = "0.3.0"
+ authors = ["The Servo Project Developers"]

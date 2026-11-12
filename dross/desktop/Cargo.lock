@@ -1594,6 +1594,13 @@ name = "oscar-msgc"
 version = "0.1.0"
 
 [[package]]
+name = "oscar-native-supervisor"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-notepad"
 version = "0.1.0"
 dependencies = [
