@@ -8,7 +8,7 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source-commit',required=True);p.add_argument('--work',type=Path,required=True);p.add_argument('--evidence',type=Path,required=True);p.add_argument('--kernel-mode',choices=['normal','restart-qualification'],default='normal');p.add_argument('--rootfs',type=Path,required=True);p.add_argument('--cases',nargs='+',choices=CASES,default=CASES);p.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4]);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source-commit',required=True);p.add_argument('--work',type=Path,required=True);p.add_argument('--evidence',type=Path,required=True);p.add_argument('--rootfs',type=Path,required=True);p.add_argument('--cases',nargs='+',choices=CASES,default=CASES);p.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4]);a=p.parse_args()
     repo=Path(__file__).resolve().parents[4];work=a.work.resolve();evidence=a.evidence.resolve()
     assert work.is_relative_to(repo/'target') and not work.exists();work.mkdir(parents=True);evidence.mkdir(parents=True,exist_ok=False)
     commit=subprocess.check_output(['git','rev-parse',a.source_commit+'^{commit}'],cwd=repo,text=True).strip();source=work/'projection';source.mkdir()
@@ -21,7 +21,7 @@ def main():
         meta,name=entry.split(b'\t');mode,kind,blob=meta.split()
         if kind!=b'blob':continue
         path=source/os.fsdecode(name);data=path.read_bytes();assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==blob.decode();identities[os.fsdecode(name)]=sha(path)
-    manifest={'source_commit':commit,'sources':identities,'physical_eligible':False,'hardware_actions':0,'kernel_mode':a.kernel_mode,'MODEL_reset_ipc_only':True,'commands':[],'guests':[],'synthetic_scope':'Observed-held exact config. Real Unixd/broker/kmsg; inert Linux setup/SSH and native hardware stand-ins. Actual init/powerd/client, actual AGX Endpoint/Broker with idle Cpu backend (no renderer/child/job/VM), actual SMC Service/Engine over labelled fixed Source model, never raw MMIO. CPU configuration replaces hardware grants and uses80ms readiness waits; fixed requester profile still waits5s then uses original2s deadline. Wrong epoch/route substitute private proof after actual Broker seal. Actual production AGX and raw SMC ELFs are compiled/audited only.'}
+    manifest={'source_commit':commit,'sources':identities,'physical_eligible':False,'hardware_actions':0,'kernel_mode':'normal','reset_actuator_present':False,'commands':[],'guests':[],'synthetic_scope':'Exact production configuration and unchanged readiness budgets; actual init/Unixd/serviced/kmsg/powerd/requester and AGX Endpoint/Broker with idle Cpu backend. Native hardware actors and every Apple hardware grant are explicitly Channel/Notify stand-ins. Linux setup exits0 (or injected exit7); SSH is inert. SMC stand-in accepts state polling only and has no restart route. Wrong/late proofs substitute private responses after actual Broker seal. Two malformed/lost supervisor cases substitute powerd only to exercise the actual init private boundary. Fixed startup5s and original2s request remain unchanged. No physical eligibility or firmware/DMA stop proof.'}
     def save():(evidence/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     def run(name,cmd,env=None):
         log=evidence/(name+'.log');start=time.monotonic()
@@ -61,7 +61,7 @@ debug=0
         dep=raw.with_suffix('.d');assert dep.exists();deps=dep.read_text();assert str(source/'dross/user/rt/src/lib.rs') in deps
         if name not in ['unixd','serviced']:assert str(source/'dross/user/powerd/src/retained.rs') in deps
         manifest['executables'][name]={'raw_sha256':sha(raw),'compact_sha256':sha(path),'elf':elf(path.read_bytes()),'depinfo_sha256':sha(dep),'depinfo':deps}
-    run('kernel',['cargo' ,'build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross']+(['--features','apple-restart-qualification'] if a.kernel_mode=='restart-qualification' else []),{'DROSS_A64_INIT':str(binaries['terminal-retained-cpu'])})
+    run('kernel',['cargo' ,'build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross'],{'DROSS_A64_INIT':str(binaries['terminal-retained-cpu'])})
     image=inputs/'kernel.Image';run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
     # CPU-only archive: actual kmsg from the admitted archive; setup exits0 and
     # SSH is an inert Linux process. This cannot pass physical data-hash gates.
@@ -79,7 +79,7 @@ debug=0
         struct.pack_into('<HHIQQQIHHHHHH',hdr,16,2,183,1,0x400078,64,0,0,64,56,1,0,0,0)
         struct.pack_into('<IIQQQQQQ',hdr,64,1,5,0,0x400000,0x400000,120+len(code),120+len(code),4096)
         return bytes(hdr)+code
-    (inputs/'exit').write_bytes(stub([0xd2800000,0xd2800ba8,0xd4000001]))
+    (inputs/'exit').write_bytes(stub([0xd2800000,0xd2800bc8,0xd4000001]))
     (inputs/'park').write_bytes(stub([0xd2800f88,0xd4000001,0x17fffffe]))
     with tarfile.open(rootfs,'w',format=tarfile.USTAR_FORMAT)as arc:
         for name in ['usr','usr/bin','usr/sbin','etc','tmp','disk']:
@@ -90,7 +90,7 @@ debug=0
     with tarfile.open(rootfs)as src,tarfile.open(failed_rootfs,'w',format=tarfile.USTAR_FORMAT)as dst:
         for info in src:
             payload=src.extractfile(info).read()if info.isfile()else None
-            if info.name=='usr/sbin/dropbearconvert':payload=stub([0xd28000e0,0xd2800ba8,0xd4000001]);info.size=len(payload)
+            if info.name=='usr/sbin/dropbearconvert':payload=stub([0xd28000e0,0xd2800bc8,0xd4000001]);info.size=len(payload)
             dst.addfile(info,io.BytesIO(payload)if payload is not None else None)
     firmware=inputs/'firmware';firmware.write_bytes(b'CPU substituted firmware; never executed')
     pack=load('pack',source/'dross/rv64/pack.py').pack
