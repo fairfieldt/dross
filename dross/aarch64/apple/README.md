@@ -382,9 +382,11 @@ cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
   --address 192.168.0.206/24 --gateway 192.168.0.1
 ```
 
-`DIR` gets `kernel.Image`, `desktop.bundle` and `image.json`. The same files, with
-`init.conf`, stay in `target/hallow-image/desktop/`, which `capture-network.py
---inputs` accepts; the next build replaces them.
+`DIR` gets `kernel.Image`, `desktop.bundle` and `image.json`; `init.conf` is in
+`dross/target/hallow-image/desktop/`. `capture-network.py --inputs` takes a
+directory under the checkout's top-level `target/` holding those three files. The
+build uses the SSH test keys in `~/.config/dross/apple-m2-20261110/aarch64/` when
+present, so the runners' `known_hosts` matches.
 
 ## Bootstrap hallow
 
