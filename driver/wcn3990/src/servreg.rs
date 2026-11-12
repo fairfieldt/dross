@@ -18,10 +18,24 @@ const SERVICES: [&[u8]; 3] = [b"kernel/elf_loader", b"tms/servreg", b"wlan/fw"];
 /// Cached diagnostic only: fixed names or a SHA256 prefix, never freeform text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryName { ElfLoader, Servreg, WlanFw, Unknown }
+/// Only a bounded opaque byte prefix is rendered; never untrusted text.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct NamePrefix { bytes: [u8; 24], len: u8 }
+impl NamePrefix {
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
+}
+impl core::fmt::Debug for NamePrefix {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("0x")?;
+        for byte in self.as_bytes() { write!(f, "{byte:02x}")?; }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueryObserved {
     pub name: QueryName,
     pub unknown_hash: u64,
+    pub unknown_prefix: Option<NamePrefix>,
     pub name_bytes: u16,
     pub transaction: u16,
     pub peer_node: u32,
@@ -45,6 +59,12 @@ fn observe(source: crate::qrtr::Address, bytes: &[u8], response: &[u8]) -> Optio
         let digest = Sha256::digest(name);
         u64::from_be_bytes(digest[..8].try_into().ok()?)
     } else { 0 };
+    let unknown_prefix = if kind == QueryName::Unknown {
+        let mut bytes = [0; 24];
+        let len = name.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&name[..len]);
+        Some(NamePrefix { bytes, len: len as u8 })
+    } else { None };
     let offset = query.field(0x10).ok()?.and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
     let reply = qmi::Message::parse(response).ok()?;
     let domains = u16::from_le_bytes(reply.required(0x10).ok()?.try_into().ok()?);
@@ -52,7 +72,7 @@ fn observe(source: crate::qrtr::Address, bytes: &[u8], response: &[u8]) -> Optio
         let name_bytes = usize::from(*b.get(1)?);
         Some(u32::from_le_bytes(b.get(2+name_bytes..6+name_bytes)?.try_into().ok()?))
     });
-    Some(QueryObserved { name: kind, unknown_hash, name_bytes: name.len() as u16,
+    Some(QueryObserved { name: kind, unknown_hash, unknown_prefix, name_bytes: name.len() as u16,
         transaction: query.transaction, peer_node: source.node, peer_port: source.port,
         offset, domains, instance, sent: false })
 }
