@@ -70,6 +70,7 @@ def main():
                 'dross-c-numbers exited with Ok(0)',
                 'paging: native reservation decommit, shared-copy rejection and accounting passed',
                 'paging: CoW completion respects concurrent protection revocation',
+                'paging: sparse icache overlap visits requested pages and preserves empty-range convention',
                 'all checks passed', 'aarch64: shutdown (success)']
     if args.engine:
         required += ['native-mozjs: actual Ion frame entry passed',
@@ -79,6 +80,20 @@ def main():
                      'native-supervisor: child exit=0 faults=2 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
     inputs[str(kernel)] = sha(kernel)
+    source_paths = ['dross/kernel', 'dross/abi', 'dross/user/rt', 'dross/user/init',
+                    'dross/user/user.ld', 'dross/desktop/supervisor',
+                    'dross/toolchain/c-runtime', 'dross/toolchain/host',
+                    'dross/toolchain/std', 'dross/toolchain/c-smoke',
+                    'dross/toolchain/native-spawn-probe', 'dross/toolchain/servo-runtime',
+                    'dross/toolchain/prepare.py', 'dross/toolchain/mesa/compiler.py',
+                    'dross/toolchain/mesa/build-cxx.py', 'dross/toolchain/elf.py']
+    source_names = subprocess.check_output(['git', 'ls-files', '--cached', '--others',
+        '--exclude-standard', '--', *source_paths], cwd=REPO, text=True).splitlines()
+    source = {name:sha(REPO/name) for name in sorted(set(source_names)) if (REPO/name).is_file()}
+    (out/'source.json').write_text(json.dumps({
+        'head':subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip(),
+        'source_files':source, 'scope':'Tested local kernel/ABI/RT/init/C/std/supervisor inputs; no source archive'},
+        indent=2)+'\n')
     (out/'inputs.json').write_text(json.dumps({'command':command, 'inputs':inputs,
         'test_helper_sha256':sha(Path(__file__)), 'init_configuration':configuration.read_text(),
         'bundle_sha256':sha(bundle), 'required':required, 'timeout_s':60,
@@ -122,6 +137,8 @@ def main():
               'status':code, 'checks':checks, 'timed_out':timed_out, 'early_failure':early_failure,
               'elapsed_s':time.monotonic()-started, 'hardware_gpu_operations':0,
               'cpu_guest_launches':1, 'sdk_preparation':False}
+    result['source_unchanged'] = all(sha(REPO/name) == digest for name,digest in source.items())
+    result['passed'] &= result['source_unchanged']
     (out/'result.json').write_text(json.dumps(result, indent=2)+'\n')
     print(json.dumps(result, indent=2))
     raise SystemExit(not result['passed'])

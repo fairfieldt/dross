@@ -1752,6 +1752,10 @@ impl AddressSpace {
     /// Bytes of address space in use, and of those with memory behind them.
     /// Validate the delegated executable range before synchronizing instruction visibility.
     pub fn sync_icache(&self, start: u64, end: u64) -> Result<(), Error> {
+        self.sync_icache_checked(start, end).map(|_| ())
+    }
+
+    fn sync_icache_checked(&self, start: u64, end: u64) -> Result<u64, Error> {
         if start > end || end > USER_TOP {
             return Err(Error::OutOfRange);
         }
@@ -1772,16 +1776,20 @@ impl AddressSpace {
         if !SYNC_EXECUTABLE {
             drop(inner);
             sync_icache();
-            return Ok(());
+            return Ok(0);
         }
         // An empty range means everything executable.
         let (first, last) = if start == end { (0, USER_TOP) } else { (start, end) };
+        let mut visited = 0;
         for (&base, mapping) in inner.mappings.range(..last) {
             if base + mapping.len <= first || mapping.flags & vm::EXECUTE == 0 {
                 continue;
             }
             let Some(memory) = &mapping.mem else { continue };
-            for page in 0..mapping.len / PAGE {
+            let first_page = first.saturating_sub(base) / PAGE;
+            let last_page = (last.min(base + mapping.len) - base).div_ceil(PAGE);
+            for page in first_page..last_page {
+                visited += 1;
                 let phys = memory.page_phys(((mapping.offset + page * PAGE) / PAGE) as usize);
                 if phys != 0 {
                     sync_executable(phys);
@@ -1790,7 +1798,7 @@ impl AddressSpace {
         }
         drop(inner);
         sync_icache();
-        Ok(())
+        Ok(visited)
     }
     pub fn sizes(&self) -> (u64, u64) {
         let inner = self.inner.lock();
@@ -1890,12 +1898,35 @@ pub fn audit_test() {
     crate::println!("paging: page-table allocation rollback and retry passed");
     audit_reservation_account();
     audit_native_reservations();
+    audit_icache_overlap();
     audit_address_reuse();
     audit_policy();
     audit_cow_protect();
     audit_resident_copy();
     audit_injection();
     audit_accounting();
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_icache_overlap() {
+    if !SYNC_EXECUTABLE { return; }
+    let account = crate::account::Account::new(2 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let length = 2 << 30;
+        let memory = Arc::new(Memory::anonymous_paged_in(length, account.clone()).unwrap());
+        let base = space.map(memory, 0, length, 0x100000, vm::READ | vm::EXECUTE).unwrap();
+        let middle = base + length / 2;
+        assert_eq!(space.sync_icache_checked(middle + 7, middle + 8), Ok(1));
+        assert_eq!(space.sync_icache_checked(middle + PAGE - 1, middle + PAGE + 1), Ok(2));
+        assert_eq!(space.sync_icache_checked(base + length - 1, base + length), Ok(1));
+        space.unmap_range(base, length).unwrap();
+        let memory = Arc::new(Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap());
+        space.map(memory, 0, 4 * PAGE, base, vm::READ | vm::EXECUTE).unwrap();
+        assert_eq!(space.sync_icache_checked(0, 0), Ok(4));
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: sparse icache overlap visits requested pages and preserves empty-range convention");
 }
 
 #[cfg(feature = "audit-test")]

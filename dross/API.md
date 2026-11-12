@@ -88,9 +88,15 @@ are rejected transactionally. Aliases retain their backing. `UNMAP` (0, flags
 zero) releases a subrange. Addresses and nonzero lengths must be page aligned;
 pages are 4096 bytes. Data backing is released only after translation retirement.
 
+The new `VM_CONTROL` protection operation rejects a simultaneous WRITE|EXECUTE
+request. This is an API-level check, not global physical W^X enforcement:
+inherited loader/map paths and writable aliases can still expose the same backing.
+A trusted image/JIT broker must control aliases and writes after publication.
+
 `THREAD_STACK_BOUNDS` (120) writes two `u64`s, low and exclusive high, for the
 current native ELF main stack or `THREAD_START` allocation. Guards are excluded.
-Raw caller-owned stacks without registered bounds return `NotSupported`.
+Raw caller-owned stacks without registered bounds return `NotSupported`. These
+are allocation metadata, not proof of the current SP or current mappings.
 
 A service protocol must define when an operation stops using a shared buffer.
 Sending its handle does not remove existing writable mappings. A service requiring
