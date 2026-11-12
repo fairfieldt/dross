@@ -1,6 +1,6 @@
 # M2 Air hardware checklist
 
-Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-11
+Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Updated 2026-11-12
 on `port/apple-m2-20261110`; individual runs record exact source hashes. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
@@ -216,8 +216,14 @@ Remaining baseline acceptance:
   token. Seven wired captures and recovery pass. Input is scripted and pixels
   are checked in inherited framebuffer memory; this is no physical HID or
   optical panel-timing proof.
-- [ ] Ordinary browser launcher integration and longer mixed application/file/
-  network sessions. External browsing, TLS and persistent profiles remain open.
+- [x] Native83 repeats the scripted browser flow through the ordinary catalog's
+  `start=browser` path, genuine APPC registration and common fault supervisor.
+  The launcher receives its managed-child retirement acknowledgement, reaps its
+  children and exits zero. Six complete captures contain the flow; the final
+  capture times out before remote execution. Recovery passes. Launcher-palette
+  interaction and physical HID remain separate from this boot-start test.
+- [ ] Longer mixed application/file/network sessions. External browsing, TLS
+  and persistent profiles remain open.
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
@@ -238,13 +244,16 @@ Remaining baseline acceptance:
   Native68's damage candidate completes only348 callbacks before failure.
   Its warm median callback is472.226ms, including408.212ms accumulated host
   queue-submit time and47.956ms explicit waits. These are host intervals, not
-  shader durations. The damage candidate is also rejected for adoption. A
+  shader durations. The damage candidate is also rejected for adoption.
   Native73's replacement-only diagnostic captures two complete bounded samples.
   The whole-window callback makes87 Submit RPCs; their exchange round trips
-  consume326.863ms of its469.053ms host interval. Owner work, poll/scheduling
-  gaps and dependency waiting still need separation. The unchanged workload
-  again fails its120s bound. CPU damage remains the production path and GPU
-  applications retain their hardware renderer.
+  consume326.863ms of its469.053ms host interval. Native79 joins186 selected
+  requests to owner observations: every first dispatch occurs on the next pass,
+  with1.034ms median receive-to-dispatch. Pending kind4 means proven-unpublished
+  rejection `-16`, not an input-fence wait or GPU duration. The unchanged
+  workload again fails its120s bound. A bounded receive-before-poll candidate
+  is being tested; selected-request gains alone cannot qualify it. CPU damage
+  remains the production path and GPU applications retain hardware rendering.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
@@ -281,7 +290,8 @@ startup. Native64 separately qualifies the simple offscreen page on M2 hardware.
 The software window guest additionally checks DOM keyboard input, a click,
 resize,15 completed frames and clean close. Native72 establishes hardware
 window startup/publication; Native77 adds the bounded scripted interaction
-flow with14 completed frames and clean close. Ordinary launcher integration,
+flow with14 completed frames and clean close. Native83 adds the ordinary
+boot-start launcher and managed-child retirement route. Palette interaction,
 network/TLS and persistent SQLite remain separate gates.
 Evidence is in `results/apple-m2/20261110-preflight/servo-m2/native-page-1/`;
 the joint runtime/topology CPU checks are in `joint-servo-topology-0f9/`.
@@ -378,6 +388,18 @@ deadline after a fixed five-second startup allowance. CPU guests and loader
 controls pass; the combined-source packets and physical held trial remain
 separate gates. Platform restart via `phra` is an explicit architectural premise,
 not proof of DMA cessation, reset-domain coverage or reusable RAM.
+
+Native84's separately observed held graph retains47 original bootstrap slots,
+including two nonduplicable capabilities, without changing rights or opening
+descriptors. Init commits epoch1 and its14 known records/12 live owners before
+AGX IPC; real AGX sealing, a validated matching `CustodySealed`, and requester
+`ResetHeld` are captured in order. Three complete captures agree; one pre-exec
+timeout remains a capture failure. The earlier Native80 duplication refusal is
+preserved. This accepts retained custody and admission sealing for the admitted
+graph, not a kernel-wide census, firmware stop, DMA cessation, reclamation or
+reset. The actuator is absent; ordinary watchdog recovery supplies no restart
+causality proof. Evidence: `power-terminal-retained-next/agx-observed-held-native-2/`
+under the run's primary results.
 
 ## Audio
 
@@ -494,6 +516,13 @@ path does not poll a transaction-drain acknowledgement. An initial
 allocation-only scope must deny reclaim until a valid release boundary exists;
 current PrivateDma WRITE authority also permits explicit reclaim. These are
 engineering constraints under the agreed retain-on-uncertainty policy.
+The RAM-only permanent16KiB RootPin and authenticated PMGR enrollment paths now
+pass CPU qualification. Native81 refuses in the preceding deny advance with
+call error `-12`, cached phase12/error5 and zero attempted stores; it captures no
+enrollment generation. Four complete logs and recovery pass. The refusal cause
+remains under investigation; DART publication, translation and DMA activation
+are unavailable. Evidence: `audio/sio-enrollment-native-1/acceptance.json` under
+the run's primary results.
 
 ## Internal storage
 
@@ -594,9 +623,15 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   and retains the deny-only state, with447-word before/after snapshots and
   1.390s left in the original2s budget. Progress observes kernel entry and
   successful terminal return; four wired captures and recovery pass. It runs
-  no topology or Passive1 and does not diagnose Native69. A topology-only
-  progress prefix is next. Core mutation, reset and RAM discovery still need
-  their own native gates.
+  no topology or Passive1 and does not diagnose Native69. Native78's separate
+  topology progress prefix captures the matching190-word EROM reread and
+  CR4/D11 observations with1.117s remaining; two captures are complete and two
+  fail transport. It runs no Passive1 stores. Native82's Passive1 cohort returns
+  early after41.707s without a usable guest log. A snapshot-helper return alone
+  proves neither its contents nor that BEGIN/topology/Passive1 was reached.
+  Installed recovery is verified; the cause remains unknown. The next paired
+  control changes only the mode to topology, with the same Image and actors.
+  Core mutation, reset and RAM discovery still need their own native gates.
 - [ ] Measure installed RAM after a qualified same-session passive sequence.
   EROM apertures are address windows, not capacity. The reference chip reset
   sequence must be reconciled with retained DMA ownership before core stores;
