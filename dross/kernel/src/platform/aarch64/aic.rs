@@ -154,6 +154,11 @@ pub fn dispatch_fiq_urgent() {
     dispatch_fiq_inner(true)
 }
 fn dispatch_fiq_inner(urgent: bool) {
+    // Deep-window delivery is CPU0 only. Terminal failures cannot format a
+    // panic or acquire ordinary locks held by the interrupted kernel work.
+    if urgent && crate::cpu::index() != 0 {
+        crate::cpu::halt_forever();
+    }
     let (ipi, timer) = fiq_sources();
     let mut handled = false;
     if timer & 7 == 5 {
@@ -174,6 +179,9 @@ fn dispatch_fiq_inner(urgent: bool) {
     }
     if !urgent {
         super::drain_deferred_fiq();
+    }
+    if urgent && !handled {
+        crate::cpu::halt_forever();
     }
     assert!(
         handled,

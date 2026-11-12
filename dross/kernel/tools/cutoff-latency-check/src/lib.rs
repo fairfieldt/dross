@@ -16,6 +16,13 @@ pub mod cpu {
     pub fn set(n: u32) {
         CPU.with(|v| v.set(n))
     }
+    #[derive(Debug)]
+    pub struct TerminalStop;
+    pub fn halt_forever() -> ! {
+        // RAM adapter for the real CPU primitive's I/F-masked WFI loop.
+        crate::DAIF.fetch_or(0xc0, ::core::sync::atomic::Ordering::AcqRel);
+        std::panic::panic_any(TerminalStop)
+    }
 }
 pub static NOW: AtomicU64 = AtomicU64::new(1);
 pub static IPIS: AtomicUsize = AtomicUsize::new(0);
