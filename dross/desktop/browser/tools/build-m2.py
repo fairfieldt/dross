@@ -97,7 +97,7 @@ def main():
                                    env, out, 1800)
         env.update(fetch.get('environment', {}))
         env['CARGO_NET_OFFLINE'] = 'true'
-        configuration = {'source':sources, 'lock':lock, 'cxx':sha256(archive),
+        configuration = {'source':{name:{key:record[key] for key in ['identity', 'state_sha256']} for name,record in sources.items()}, 'lock':lock, 'cxx':sha256(archive),
                          'provider_record':sha256(Path(env['DROSS_HONEYKRISP_RECORD']))}
         import hashlib
         env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()

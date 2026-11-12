@@ -83,7 +83,7 @@ def main():
                      'native-supervisor: child exit=0 faults=2 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
     inputs[str(kernel)] = sha(kernel)
-    source_paths = ['dross/kernel', 'dross/abi', 'dross/user/rt', 'dross/user/init',
+    source_paths = ['dross/Cargo.toml', 'dross/Cargo.lock', 'dross/.cargo', '.cargo', 'dross/kernel', 'dross/abi', 'dross/user/rt', 'dross/user/init',
                     'dross/user/user.ld', 'dross/desktop/supervisor',
                     'dross/toolchain/c-runtime', 'dross/toolchain/host',
                     'dross/toolchain/std', 'dross/toolchain/c-smoke',
