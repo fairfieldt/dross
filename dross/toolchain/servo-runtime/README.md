@@ -111,3 +111,26 @@ The script proof's host tests discriminate stale frames, forged acknowledgements
 wrong resize generations, missing close/peer retirement and bad backing bounds.
 These host/CPU gates do not establish native hardware interaction; Root owns that
 step. No fake private software GPU path or new browser service is introduced.
+
+
+The ordinary `oscar-launcher` now includes Browser when its engine and common
+native supervisor images are supplied. Its fixed local-page route requests one
+fresh restricted renderer, registers the ordinary named APPC window and installs
+fault supervision before child launch. It passes only the window, bounded RO
+font/CA assets and private controls. Catalog file/network reaches, generic
+`grant/`, file and argument inheritance are rejected or bypassed on this route.
+Normal launch opens `about:blank`; the cohort alone sets `browser-page=fixture`.
+The explicit software CPU fixture requires both `gpu-software=1` and that fixture;
+no missing-renderer condition enables a fallback. `start=browser` is the existing
+ordinary launcher's boot-start route, sharing its catalog/start/reap path with
+interactive selection. This cohort qualifies boot-start, not launcher-palette UI.
+
+`test-launcher.py` runs the real engine, launcher, production session/windowd and
+bounded controller through launch, DOM input, resize and title-bar close. The
+controller bridges the launcher's actual APPC endpoint without synthetic replies
+and requires its real managed-child retirement ACK before reporting done.
+`test-launcher-authority.py` separately discriminates invalid asset metadata and
+missing renderer, checks exact child roles against poisoned generic grants, and
+proves the renderer/window final peer closure and supervised exit. Its mocked
+transport is solely CPU authority evidence. No new public service or interface,
+network/files capability, browser default page, or compositor is introduced.
