@@ -1,4 +1,5 @@
-//! Fixed finite OnePlus6 qualification: one UTRD,8KiB isolated DMA, LUN0 metadata/GPT reads.
+//! Fixed finite OnePlus6 qualification: one UTRD,8KiB isolated DMA, metadata/GPT reads.
+//! Ordinary callers use LUN0; NvInventory exposes only fixed LUN5 metadata.
 //! No HCE/UIC/PHY reset, IS acknowledgement, descriptor write or block write,
 //! REPORT LUNS or boot-LUN request. Any uncertain DMA completion is terminal.
 use crate::{
@@ -32,6 +33,46 @@ pub struct GptReport {
     pub header: Header,
     pub partitions: Vec<Partition>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataLun { Os, Modem }
+impl MetadataLun {
+    fn number(self) -> u8 { match self { Self::Os => 0, Self::Modem => 5 } }
+}
+/// Separate fixed inventory of the Android-proven modem-state LUN. This does
+/// not expose a partition/data-read interface or change PhoneDisk admission.
+pub struct NvInventory<H: Hardware, C: DmaMemory>(Probe<H, C>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionIdentity {
+    /// Raw GPT byte order, paired with the same-index validated partition.
+    pub kind: [u8; 16],
+    pub unique: [u8; 16],
+    pub attributes: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NvReport {
+    pub table: GptReport,
+    pub identities: Vec<PartitionIdentity>,
+}
+impl<H: Hardware, C: DmaMemory> NvInventory<H, C> {
+    pub fn attach(hci: Hci<H>, control: C) -> Result<Self> {
+        Probe::attach_metadata(hci, control, MetadataLun::Modem).map(Self)
+    }
+    pub fn identify(&mut self) -> Result<Identification> { self.0.identify_metadata() }
+    pub fn read_gpt(&mut self) -> Result<NvReport> {
+        let (table, entries) = self.0.read_metadata_gpt_entries()?;
+        let identities = entries[..table.header.entry_count as usize * gpt::ENTRY_BYTES as usize]
+            .chunks_exact(gpt::ENTRY_BYTES as usize)
+            .filter(|entry| entry[..16].iter().any(|&b| b != 0))
+            .map(|entry| PartitionIdentity {
+                kind: entry[..16].try_into().unwrap(),
+                unique: entry[16..32].try_into().unwrap(),
+                attributes: u64::from_le_bytes(entry[48..56].try_into().unwrap()),
+            }).collect::<Vec<_>>();
+        if identities.len() != table.partitions.len() { return Err(Error::Malformed); }
+        Ok(NvReport { table, identities })
+    }
+    pub fn finish(&mut self) -> Result<()> { self.0.finish() }
+}
 pub struct Probe<H: Hardware, C: DmaMemory> {
     hci: Hci<H>,
     control: C,
@@ -41,12 +82,16 @@ pub struct Probe<H: Hardware, C: DmaMemory> {
     identified: Option<Identification>,
     pending_read: Option<(Cdb, usize)>,
     read_fence: Option<(u64, u64)>,
+    lun: MetadataLun,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Caller must acquire the actual kernel UFS power/stop lease and isolated
     /// SMMU domain before supplying this buffer. Hardware state corroborates
     /// those owners; it never substitutes for either of them.
     pub fn attach(hci: Hci<H>, control: C) -> Result<Self> {
+        Self::attach_metadata(hci, control, MetadataLun::Os)
+    }
+    fn attach_metadata(hci: Hci<H>, control: C, lun: MetadataLun) -> Result<Self> {
         let end = control
             .device_address()
             .checked_add(control.len() as u64)
@@ -79,6 +124,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             identified: None,
             pending_read: None,
             read_fence: None,
+            lun,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
         p.control.flush(0, CONTROL_BYTES);
@@ -210,7 +256,8 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         {
             return Err(Error::Refused(Refusal::Gate));
         }
-        let request = upiu::query(0, upiu::QUERY_READ, opcode, idn, 0, length);
+        let index = if idn == upiu::DESCRIPTOR_UNIT && opcode == upiu::OP_READ_DESCRIPTOR { self.lun.number() } else { 0 };
+        let request = upiu::query(0, upiu::QUERY_READ, opcode, idn, index, length);
         let response = self.transact(&request, 0)?;
         if response[0] != upiu::QUERY_RESPONSE || response[12..16] != request[12..16] {
             return self.fail(Error::Malformed);
@@ -234,8 +281,8 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         } else {
             Direction::FromDevice
         };
-        let response = self.transact(&upiu::command(0, 0, direction, bytes as u32, cdb), bytes)?;
-        if response[0] != upiu::RESPONSE || response[2] != 0 {
+        let response = self.transact(&upiu::command(0, self.lun.number(), direction, bytes as u32, cdb), bytes)?;
+        if response[0] != upiu::RESPONSE || response[2] != self.lun.number() {
             return self.fail(Error::Malformed);
         }
         if response[6] != 0 {
@@ -272,6 +319,10 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         }
     }
     pub fn identify_lun0(&mut self) -> Result<Identification> {
+        if self.lun != MetadataLun::Os { return Err(Error::Refused(Refusal::Gate)); }
+        self.identify_metadata()
+    }
+    fn identify_metadata(&mut self) -> Result<Identification> {
         self.identified = None;
         let response = self.transact(&upiu::nop_out(0), 0)?;
         if response[0] != upiu::NOP_IN || response[6] != 0 {
@@ -285,7 +336,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         if !(0x13..=255).contains(&length)
             || response[32] as usize != length
             || response[33] != upiu::DESCRIPTOR_UNIT
-            || response[34] != 0
+            || response[34] != self.lun.number()
         {
             return self.fail(Error::Malformed);
         }
@@ -293,7 +344,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             return Err(Error::Refused(Refusal::LunDisabled));
         }
         if response[36] != 0 {
-            return Err(Error::Refused(Refusal::BootLun(0)));
+            return Err(Error::Refused(Refusal::BootLun(self.lun.number())));
         }
         let unit_block = 1u32
             .checked_shl(response[42] as u32)
@@ -385,6 +436,13 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Both headers and both entry arrays must pass CRC/location/overlap checks.
     /// This never selects a writable area or sends a data-changing command.
     pub fn read_gpt_lun0(&mut self) -> Result<GptReport> {
+        if self.lun != MetadataLun::Os { return Err(Error::Refused(Refusal::Gate)); }
+        self.read_metadata_gpt()
+    }
+    fn read_metadata_gpt(&mut self) -> Result<GptReport> {
+        self.read_metadata_gpt_entries().map(|(report, _)| report)
+    }
+    fn read_metadata_gpt_entries(&mut self) -> Result<(GptReport, Vec<u8>)> {
         let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
         let bad = |e| Error::Refused(Refusal::BadGpt(e));
         let primary = gpt::parse_header(&self.read_one(1)?, 1, id.blocks, id.block_bytes).map_err(bad)?;
@@ -399,7 +457,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         if entries[..length] != other[..length] {
             return Err(bad(gpt::GptError::BackupMismatch));
         }
-        Ok(GptReport { identification: id, header: primary, partitions })
+        Ok((GptReport { identification: id, header: primary, partitions }, entries))
     }
     /// Stops only this admitted transfer engine; task engine was never started.
     /// Unknown completion never earns a stop/cleanup success or a fresh retry.
@@ -706,6 +764,79 @@ mod tests {
         r
     }
     fn cpu_window()->CpuTestWindow {CpuTestWindow(Rc::new(RefCell::new(alloc::vec![0xa5;65536])))}
+    fn nv_rig() -> Rig {
+        let r = rig();
+        r.fake.borrow_mut().luns.insert(5, fake::Lu::new(4096,256).with_table(&[
+            ("modemst1",6,59),("modemst2",60,119),("fsg",120,179),("fsc",180,199),
+        ]));
+        r
+    }
+    fn nv_attach(r: &Rig) -> NvInventory<Bus,fake::Shared> {
+        NvInventory::attach(r.hci(),r.control.clone()).unwrap()
+    }
+    #[test]
+    fn nv_inventory_is_fixed_lun5_gpt_only_and_preserves_all_media() {
+        let r=nv_rig();
+        let before:Vec<_>=r.fake.borrow().luns.iter().map(|(&n,v)|(n,v.data.clone())).collect();
+        let mut p=nv_attach(&r);let doors=r.fake.borrow().doorbells;
+        assert_eq!(p.read_gpt(),Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(p.0.identify_lun0(),Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(p.0.read_gpt_lun0(),Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(r.fake.borrow().doorbells,doors);
+        p.identify().unwrap();let report=p.read_gpt().unwrap();
+        assert_eq!(report.table.partitions.len(),4);
+        assert_eq!(report.identities.len(),4);
+        assert_eq!(report.identities[0].kind[0],0xaf);
+        assert_eq!(report.identities[0].unique[0],1);
+        assert_eq!(report.identities[3].unique[0],4);
+        assert_eq!(report.identities[0].attributes,0);
+        assert_eq!(reads(&r),[1,255,2,3,4,5,251,252,253,254].map(|b|(5,b,1)));
+        for e in &r.fake.borrow().log {
+            match e {
+                Event::Query{opcode,idn,index,..} => assert_eq!(*index,if *opcode==upiu::OP_READ_DESCRIPTOR&&*idn==upiu::DESCRIPTOR_UNIT{5}else{0}),
+                Event::Scsi{lun,opcode,..} => {assert_eq!(*lun,5);assert!([scsi::TEST_UNIT_READY,scsi::REQUEST_SENSE,scsi::INQUIRY,scsi::READ_CAPACITY_10,scsi::READ_10].contains(opcode));},
+                Event::Nop => {},
+            }
+        }
+        let doors=r.fake.borrow().doorbells;
+        assert!(matches!(p.0.seal_os_readonly(crate::phone_block::OsPartition::SystemA),Err(Error::Refused(Refusal::Gate))));
+        assert_eq!(p.0.scsi_raw(&scsi::read_write_10(scsi::WRITE_10,6,1).unwrap(),4096),Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(r.fake.borrow().doorbells,doors);
+        p.finish().unwrap();
+        for (n,data) in before {assert_eq!(r.fake.borrow().luns[&n].data,data);}
+        r.assert_clean();
+    }
+    #[test]
+    fn nv_inventory_refuses_boot_unit_before_any_scsi_command() {
+        let r=nv_rig();r.fake.borrow_mut().luns.get_mut(&5).unwrap().boot_lun=2;
+        let mut p=nv_attach(&r);
+        assert_eq!(p.identify(),Err(Error::Refused(Refusal::BootLun(5))));
+        assert!(!r.fake.borrow().log.iter().any(|e|matches!(e,Event::Scsi{..})));
+        p.finish().unwrap();r.assert_clean();
+    }
+    #[test]
+    fn nv_inventory_refuses_bad_backup_before_any_partition_payload() {
+        let r=nv_rig();r.fake.borrow_mut().luns.get_mut(&5).unwrap().data[255*4096+16]^=1;
+        let mut p=nv_attach(&r);p.identify().unwrap();
+        assert_eq!(p.read_gpt(),Err(Error::Refused(Refusal::BadGpt(gpt::GptError::HeaderCrc))));
+        assert_eq!(reads(&r),[(5,1,1),(5,255,1)]);
+        p.finish().unwrap();r.assert_clean();
+    }
+    #[test]
+    fn nv_inventory_timeout_is_terminal_without_retry_or_dma_stop() {
+        let r=nv_rig();let mut p=nv_attach(&r);p.identify().unwrap();
+        let before=r.fake.borrow().doorbells;
+        r.fake.borrow_mut().inject(Match::Scsi(scsi::READ_10),Fault::Hang);
+        assert_eq!(p.read_gpt(),Err(Error::Timeout));
+        let doors=r.fake.borrow().doorbells;
+        assert_eq!(doors,before+1);
+        let mut request=[0;32];r.control.read(UCD,&mut request);
+        assert_eq!((request[2],request[16]),(5,scsi::READ_10));
+        assert_eq!(&request[18..22],&1u32.to_be_bytes());
+        assert_eq!(p.read_gpt(),Err(Error::Poisoned));
+        assert_eq!(p.finish(),Err(Error::Poisoned));
+        assert_eq!(r.fake.borrow().doorbells,doors);
+    }
     #[test]
     fn readonly_os_view_offsets_and_last_partial_window_stay_within_both_fences() {
         use crate::{block::BlockDevice,phone_block::{PhoneDisk,OsPartition}};

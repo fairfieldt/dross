@@ -67,3 +67,10 @@ path = "src/bin/ufsd-sdm845-file-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-nv-inventory"
+path = "src/bin/ufsd-sdm845-nv-inventory.rs"
+required-features = ["native"]
+test = false
+bench = false

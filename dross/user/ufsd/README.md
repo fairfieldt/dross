@@ -184,3 +184,26 @@ checker requests only READ of `system/build.prop` or `build.prop`, reports its
 size/read CRC and never creates, writes, syncs or replays anything. Unsupported
 ext4 features or a dirty journal must be refused by fsd, preserving Android/ADB.
 The captured LUN0 GPT fully allocates usable blocks; no scratch area is selected.
+
+### Fixed modem-LUN metadata qualifier
+
+`ufsd-sdm845-nv-inventory` uses a separate `NvInventory` wrapper fixed to LUN5,
+identified by Android sysfs under UFS1d84000. It queries Unit5, refuses disabled
+or boot units before SCSI commands, matches INQUIRY/READ CAPACITY to the unit
+geometry, and reads only both GPT headers/entry arrays. The copied report keeps
+raw disk/type/unique GUID bytes, attributes, partition names and extents. There
+is no NV payload read, public block interface, arbitrary LUN argument or media
+write. Ordinary `Probe`/`PhoneDisk` remain LUN0 and system/odm only.
+
+The existing private8KiB DMA, scoped SMMU/power owner,500ms command/4s whole
+probe bounds and known-stop requirement apply unchanged. Unknown completion
+retains ownership until the independent finite boot reset. Host tests check
+exact Unit5/CDB/metadata-LBA scope, boot refusal, GPT CRC refusal, no writes and
+terminal timeout; the existing LUN0 suite remains required. These CPU tests do
+not establish the phone's actual LUN5 geometry or authorize NV backing.
+
+The test device model now echoes the SCSI request LUN in the response header,
+matching QEMU's `ufs_build_upiu_header`; its prior all-zero response only modeled
+LUN0. Source: https://raw.githubusercontent.com/qemu/qemu/master/hw/ufs/ufs.c.
+Test commands, source/artifact hashes and physical results are recorded under
+`results/oneplus-6/port-20261111/wifi/nv-lun5-*` in the primary checkout.

@@ -658,6 +658,8 @@ impl Fake {
     ) {
         response[0] = upiu::RESPONSE;
         let lun = request[2];
+        // QEMU ufs_build_upiu_header also retains the request's LUN.
+        response[2] = lun;
         let cdb: [u8; 16] = request[16..32].try_into().unwrap();
         let expected = u32::from_be_bytes(request[12..16].try_into().unwrap()) as usize;
         let flags = request[1];
