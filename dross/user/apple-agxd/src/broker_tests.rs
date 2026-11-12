@@ -460,3 +460,69 @@ fn fixed_global_connection_bound_counts_pending_and_quarantined_realms() {
     child(&mut b);
     assert_eq!(b.io.pairs, pairs + 1);
 }
+
+#[test]
+fn terminal_seal_freezes_factory_pending_open_reply_and_unknown_resource_custody() {
+    for unknown in [false, true] {
+        let (mut b, factory) = setup();
+        let (realm, ep) = child(&mut b);
+        b.backend.unknown_create = unknown;
+        b.io.busy_reply.insert(7);
+        b.io.call(
+            ep,
+            7,
+            Request::VmCreate {
+                kernel_start: (1 << 39) - (32 << 30),
+                kernel_end: 1 << 39,
+            },
+        );
+        drive(&mut b, 0);
+        assert!(!b.backend.all_released());
+        b.io.busy_open.insert(1);
+        b.io.input(1, Incoming::Connect);
+        b.step(0);
+        let admitted = b.admitted();
+        let reads = b.io.reads.clone();
+        let replies = b.io.replies.len();
+        let opens = b.io.opens.len();
+        let bytes = b.retained_rpc_bytes();
+        let pins = b.backend.pins.clone();
+        assert_eq!(b.terminal_seal(Some(0)), Err(-22));
+        assert_eq!(b.terminal_epoch(), None);
+        b.terminal_seal(Some(91)).unwrap();
+        assert_eq!(b.terminal_epoch(), Some(Some(91)));
+        assert_eq!(b.terminal_seal(Some(92)), Err(-16));
+        assert_eq!(b.add_factory(Endpoint(100)).err().unwrap().errno, -16);
+        b.backend.quiescent = true;
+        b.io.busy_open.clear();
+        b.io.busy_reply.clear();
+        b.io.closed.insert(ep);
+        b.io.input(1, Incoming::Connect);
+        for now in [0, SEND_NS + 1, u64::MAX] {
+            b.step(now);
+        }
+        assert_eq!(b.owner_release_after_quiescence(realm), Err(-16));
+        assert_eq!(b.owner_release_after_quiescence(factory), Err(-16));
+        assert_eq!(b.admitted(), admitted);
+        assert_eq!(b.retained_rpc_bytes(), bytes);
+        assert_eq!(b.io.reads, reads);
+        assert_eq!(b.io.replies.len(), replies);
+        assert_eq!(b.io.opens.len(), opens);
+        assert_eq!(b.backend.verifies, 0);
+        drop(b);
+        assert!(
+            pins.iter()
+                .all(|p| p.load(core::sync::atomic::Ordering::Acquire))
+        );
+        // Strong count proves retained backend/realm custody even after frame drop.
+        assert!(pins.iter().all(|p| alloc::sync::Arc::strong_count(p) >= 2));
+    }
+}
+#[test]
+fn terminal_private_peer_loss_seals_unknown_epoch_without_inventing_receipt() {
+    let (mut b, _) = setup();
+    b.terminal_seal(None).unwrap();
+    assert_eq!(b.terminal_epoch(), Some(None));
+    assert_eq!(b.terminal_seal(Some(1)), Err(-16));
+    assert_eq!(b.add_factory(Endpoint(100)).err().unwrap().errno, -16);
+}

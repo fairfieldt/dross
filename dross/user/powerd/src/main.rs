@@ -26,11 +26,40 @@ fn main(boot: Handle) -> i32 {
     let mut service = Service::new();
     // A complete, private bootstrap route is the only terminal authority. OPWR
     // status/control/Directory requests cannot obtain or select these handles.
-    let mut restart = match (b.handle("transition"),b.handle("supervisor"),b.handle("smc-restart")) {
-        (None,None,None)=>None,
-        (Some(control),Some(inventory),Some(smc))=>Some(powerd::restart::Service::new(control,inventory,smc).expect("private terminal routes")),
-        _=> { println!("powerd: incomplete terminal authority; custody retained"); loop {dross_rt::thread::sleep(Duration::from_secs(1));} },
+    let mut restart = match (
+        b.handle("transition"),
+        b.handle("supervisor"),
+        b.handle("smc-restart"),
+    ) {
+        (None, None, None) => None,
+        (Some(control), Some(inventory), Some(smc)) => Some(
+            powerd::restart::Service::new(control, inventory, smc)
+                .expect("private terminal routes"),
+        ),
+        _ => {
+            println!("powerd: incomplete terminal authority; custody retained");
+            loop {
+                dross_rt::thread::sleep(Duration::from_secs(1));
+            }
+        }
     };
+    let mut retained = match (
+        b.handle("terminal-control"),
+        b.handle("retained-supervisor"),
+    ) {
+        (None, None) => None,
+        (Some(control), Some(supervisor)) => Some(
+            powerd::retained::Service::new(control, supervisor).expect("private retained routes"),
+        ),
+        _ => loop {
+            dross_rt::thread::sleep(Duration::from_secs(1));
+        },
+    };
+    if restart.is_some() && retained.is_some() {
+        loop {
+            dross_rt::thread::sleep(Duration::from_secs(1));
+        }
+    }
     if let Some(lid) = take(&mut b, "lid") {
         service
             .set_lid_source(lid)
@@ -49,7 +78,7 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0 || restart.is_some(),
+        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
@@ -59,11 +88,23 @@ fn main(boot: Handle) -> i32 {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
     loop {
-        if let Some(restart)=&mut restart {
+        if let Some(retained) = &mut retained {
+            retained.step();
+            if retained.consumed() {
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(restart) = &mut restart {
             restart.step();
             if restart.consumed() {
-                println!("powerd: terminal request consumed; no completion or sleep proof; custody retained");
-                loop { dross_rt::thread::sleep(Duration::from_secs(1)); }
+                println!(
+                    "powerd: terminal request consumed; no completion or sleep proof; custody retained"
+                );
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
             }
         }
         let now = sys::clock();

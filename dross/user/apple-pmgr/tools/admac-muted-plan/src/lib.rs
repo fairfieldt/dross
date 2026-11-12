@@ -74,6 +74,7 @@ pub trait OwnerIo {
 pub struct Plan {
     pub phase: Phase,
     pub attempted_store: bool,
+    pub diagnostic_step: u64,
     used: bool,
     binding: Binding,
     before: [u32; 54],
@@ -87,6 +88,7 @@ impl Plan {
         Self {
             phase: Phase::PostDeny,
             attempted_store: false,
+            diagnostic_step: 0,
             used: false,
             binding,
             before,
@@ -157,6 +159,7 @@ impl Plan {
         result
     }
     fn run_inner(&mut self, io: &mut impl OwnerIo) -> Result<[u32; 2], Fault> {
+        self.diagnostic_step = 1;
         if !self.binding.valid() {
             return Err(Fault::Binding);
         }
@@ -169,9 +172,11 @@ impl Plan {
         if self.deadline > limit {
             return Err(Fault::Deadline);
         }
+        self.diagnostic_step = 2;
         self.guard(io)?;
         // Deny acceptance already requires these parents active. Refuse a
         // changed parent; do not expand this stage into a parent recovery path.
+        self.diagnostic_step = 3;
         for offset in &CLOSURE[..4] {
             self.guard(io)?;
             let raw = io.power(*offset)?;
@@ -180,6 +185,7 @@ impl Plan {
                 return Err(Fault::State);
             }
         }
+        self.diagnostic_step = 4;
         let raw = io.power(0x2a8)?;
         self.guard(io)?;
         if raw != self.before[8] {
@@ -192,20 +198,25 @@ impl Plan {
             .min(self.deadline);
         // Last checked operation before the store. No error path has
         // another store, retry, rollback, off, reset or release operation.
+        self.diagnostic_step = 5;
         self.guard(io)?;
         if self.last >= until {
             return Err(Fault::Deadline);
         }
         self.attempted_store = true;
         self.phase = Phase::Waking;
+        self.diagnostic_step = 6;
         io.store_power(0x2a8, (raw & !((1 << 28) | (3 << 8) | 15)) | 15, until)?;
         let mut awake = false;
         for _ in 0..MAX_POLLS {
+            self.diagnostic_step = 7;
             self.guard(io)?;
             if self.last >= until {
                 return Err(Fault::Deadline);
             }
+            self.diagnostic_step = 8;
             let raw = io.power(0x2a8)?;
+            self.diagnostic_step = 9;
             self.guard(io)?;
             if self.last >= until {
                 return Err(Fault::Deadline);
@@ -226,10 +237,14 @@ impl Plan {
         // Values are diagnostics, never idle/drained/capture/playback proof.
         let mut sizes = [0; 2];
         for (i, offset) in [0x94, 0x98].into_iter().enumerate() {
+            self.diagnostic_step = 10;
             self.guard(io)?;
+            self.diagnostic_step = 11;
             sizes[i] = io.read_admac(offset)?;
+            self.diagnostic_step = 12;
             self.guard(io)?;
         }
+        self.diagnostic_step = 13;
         Ok(sizes)
     }
 }
