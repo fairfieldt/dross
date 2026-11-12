@@ -274,6 +274,33 @@ impl State {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+enum InstallStage {
+    #[default]
+    Start,
+    Irq,
+    PrivateRegisters,
+    FirstAsidFlush,
+    SctlrEnable,
+    ForeignSnapshot,
+    RebindGuard,
+    S2crRebind,
+    FinalAsidFlush,
+    CompletionGuard,
+    Complete,
+}
+#[derive(Clone, Copy, Default)]
+struct InstallTrace {
+    stage: InstallStage,
+    reads: u32,
+    control: u32,
+    cbar: u32,
+    cba2r: u32,
+    sctlr: u32,
+    s2cr: u32,
+    smr: u32,
+    sync: u32,
+}
 pub struct Domain {
     group: Arc<Group>,
     binding: Binding,
@@ -281,17 +308,25 @@ pub struct Domain {
     state: Mutex<State>,
     clean: Option<Arc<handoff::Clean>>,
     installed: AtomicBool,
+    trace: Mutex<InstallTrace>,
 }
 impl Domain {
     pub fn attach(&self, _: u16) -> Result<(), Error> {
         Err(Error::NotSupported)
     }
     pub fn new_platform(index: u64) -> Result<Self, Error> {
-        let group = GROUPS.lock().get(index as usize).cloned().ok_or(Error::NotFound)?;
+        let group = GROUPS
+            .lock()
+            .get(index as usize)
+            .cloned()
+            .ok_or(Error::NotFound)?;
         if group.master == Master::Ufs && group.failed.load(Ordering::Acquire) {
             return Err(Error::AccessDenied);
         }
-        group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
+        group
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
         let _configuration = CONFIG.lock();
         let prepared = prepare(&group);
         let (binding, geometry, root, clean) = match prepared {
@@ -311,15 +346,20 @@ impl Domain {
             group: group.clone(),
             binding,
             geometry,
-            state: Mutex::new(State { tables: alloc::vec![root], mappings: Vec::new() }),
+            state: Mutex::new(State {
+                tables: alloc::vec![root],
+                mappings: Vec::new(),
+            }),
             clean,
             installed: AtomicBool::new(false),
+            trace: Mutex::new(InstallTrace::default()),
         };
         // Publish the exact binding before enabling its IRQ. From this point,
         // every failure pins tables and reserves this group until reboot.
         *group.active.lock() = Some(binding);
         let result = domain.install().and_then(|()| {
             if group.master == Master::Ufs {
+                domain.trace.lock().stage = InstallStage::CompletionGuard;
                 if group.failed.load(Ordering::Acquire) {
                     return Err(Error::AccessDenied);
                 }
@@ -330,16 +370,29 @@ impl Domain {
                 if io::read32(binding.cb + 0x58) & 0xc00001fe != 0 {
                     return Err(Error::AccessDenied);
                 }
-                group.guard.lock().as_mut().ok_or(Error::AccessDenied)?.complete_after_healthy_operation()?;
+                group
+                    .guard
+                    .lock()
+                    .as_mut()
+                    .ok_or(Error::AccessDenied)?
+                    .complete_after_healthy_operation()?;
             }
             Ok(())
         });
         if let Err(e) = result {
-            crate::println!("smmu: {:?} install context {} refused {e:?}", group.master, binding.bank);
+            if group.master == Master::Ufs {
+                domain.report_install_failure(e);
+            }
+            crate::println!(
+                "smmu: {:?} install context {} refused {e:?}",
+                group.master,
+                binding.bank
+            );
             group.failed.store(true, Ordering::Release);
             return Err(e);
         }
         // Never clear the asynchronous fault latch during publication.
+        domain.trace.lock().stage = InstallStage::Complete;
         domain.installed.store(true, Ordering::Release);
         crate::println!(
             "smmu: stream {:#x} mask {:#x}, context {}, 4KiB translated DMA",
@@ -356,10 +409,15 @@ impl Domain {
         if root >= 1u64 << self.geometry.physical_bits {
             return Err(Error::OutOfRange);
         }
+        self.trace.lock().stage = InstallStage::Irq;
         crate::irq::enable_iommu_irq(b.irq)?;
+        self.trace.lock().stage = InstallStage::PrivateRegisters;
         io::write32(gr1 + 0x800 + b.bank as u64 * 4, 1); // CBA2R.VA64
         io::write32(gr1 + b.bank as u64 * 4, (1 << 16) | (15 << 12) | (3 << 8)); // stage1, stage2 bypass only
-        io::write32(b.cb + 0x10, (7 << 15) | (1 << 4) | self.geometry.output_encoding);
+        io::write32(
+            b.cb + 0x10,
+            (7 << 15) | (1 << 4) | self.geometry.output_encoding,
+        );
         io::write32(b.cb + 0x30, (1 << 23) | (2 << 12) | 32); // TTBR0 32-bit input, 4KiB, NC table walk, TTBR1 disabled
         io::write64(b.cb + 0x20, root | ((b.asid as u64) << 48));
         io::write64(b.cb + 0x28, (b.asid as u64) << 48);
@@ -367,27 +425,54 @@ impl Domain {
         io::write32(b.cb + 0x3c, 0);
         // Apps has already completed initial VMID0-wide TLBIALL before any
         // Domain/table construction. This is only its private ASID maintenance.
+        self.trace.lock().stage = InstallStage::FirstAsidFlush;
         self.flush_owned()?;
         let control = (1 << 12) | (1 << 7) | (1 << 6) | (1 << 5) | (1 << 2) | (1 << 1) | 1;
+        self.trace.lock().stage = InstallStage::SctlrEnable;
         io::write32(b.cb, control);
-        if io::read32(b.cb) != control {
+        let observed = io::read32(b.cb);
+        {
+            let mut trace = self.trace.lock();
+            trace.sctlr = observed;
+            trace.reads |= 8;
+        }
+        if observed != control {
             return Err(Error::AccessDenied);
         }
         if let Some(clean) = &self.clean {
-            let mut reader = AppsRegisters { base: b.base, group: &self.group };
+            self.trace.lock().stage = InstallStage::ForeignSnapshot;
+            let mut reader = AppsRegisters {
+                base: b.base,
+                group: &self.group,
+            };
             // SAFETY: actual sole CONFIG/power/finite-guard owners are retained;
             // bank3 is the only changed context, all original stream words stay.
             unsafe { clean.verify_before_rebind(&mut reader) }.map_err(handoff_error)?;
+            self.trace.lock().stage = InstallStage::RebindGuard;
             apps_live_custody(&self.group)?; // fresh master/guard just before S2CR
             if clean.bank() != b.bank || clean.stream() != b.smr {
                 return Err(Error::AccessDenied);
             }
             let s2cr = stream_control(self.group.master, b.bank);
+            self.trace.lock().stage = InstallStage::S2crRebind;
             io::write32(b.base + 0xc00 + b.smr as u64 * 4, s2cr);
             device_fence();
-            if io::read32(b.base + 0xc00 + b.smr as u64 * 4) != s2cr
-                || io::read32(b.base + 0x800 + b.smr as u64 * 4) != clean.expected_smr()
+            let observed = io::read32(b.base + 0xc00 + b.smr as u64 * 4);
             {
+                let mut trace = self.trace.lock();
+                trace.s2cr = observed;
+                trace.reads |= 16;
+            }
+            if observed != s2cr {
+                return Err(Error::AccessDenied);
+            }
+            let observed = io::read32(b.base + 0x800 + b.smr as u64 * 4);
+            {
+                let mut trace = self.trace.lock();
+                trace.smr = observed;
+                trace.reads |= 32;
+            }
+            if observed != clean.expected_smr() {
                 return Err(Error::AccessDenied);
             }
             // Never invalidate/rewrite SMR5: it stays exact/valid throughout.
@@ -404,19 +489,74 @@ impl Domain {
                 return Err(Error::AccessDenied);
             }
         }
+        self.trace.lock().stage = InstallStage::FinalAsidFlush;
         self.flush_owned()
+    }
+    fn report_install_failure(&self, error: Error) {
+        let t = *self.trace.lock(); // Cached values only, no diagnostic MMIO.
+        crate::println!("smmu: stage {:?} {error:?} cached={:02x}", t.stage, t.reads);
+        crate::println!(
+            "smmu: mode={:08x} CBAR={:08x} CBA2R={:08x}",
+            t.control,
+            t.cbar,
+            t.cba2r
+        );
+        crate::println!(
+            "smmu: SCTLR={:08x} S2CR={:08x} SMR={:08x}",
+            t.sctlr,
+            t.s2cr,
+            t.smr
+        );
+        if let Some(clean) = &self.clean {
+            crate::println!(
+                "smmu: expect CBAR={:08x} CBA2R={:08x}",
+                clean.cbar(),
+                clean.cba2r()
+            );
+            crate::println!(
+                "smmu: expect SCTLR=000010e7 S2CR={:08x}",
+                stream_control(self.group.master, self.binding.bank)
+            );
+        }
+        if t.reads & 64 != 0 {
+            crate::println!("smmu: last SYNC={:08x}", t.sync);
+        }
     }
     fn owned_namespace_valid(&self) -> bool {
         if self.group.master != Master::Ufs {
             return true;
         }
-        self.clean.as_ref().is_some_and(|clean| {
-            clean.bank() == self.binding.bank
-                && clean.stream() == self.binding.smr
-                && io::read32(self.binding.base) & inventory::FORBIDDEN_CONTROL == 0
-                && io::read32(self.binding.base + 0x1000 + self.binding.bank as u64 * 4) == clean.cbar()
-                && io::read32(self.binding.base + 0x1800 + self.binding.bank as u64 * 4) == clean.cba2r()
-        })
+        let Some(clean) = self.clean.as_ref() else {
+            return false;
+        };
+        if clean.bank() != self.binding.bank || clean.stream() != self.binding.smr {
+            return false;
+        }
+        let control = io::read32(self.binding.base);
+        {
+            let mut t = self.trace.lock();
+            t.control = control;
+            t.reads |= 1;
+        }
+        if control & inventory::FORBIDDEN_CONTROL != 0 {
+            return false;
+        }
+        let cbar = io::read32(self.binding.base + 0x1000 + self.binding.bank as u64 * 4);
+        {
+            let mut t = self.trace.lock();
+            t.cbar = cbar;
+            t.reads |= 2;
+        }
+        if cbar != clean.cbar() {
+            return false;
+        }
+        let cba2r = io::read32(self.binding.base + 0x1800 + self.binding.bank as u64 * 4);
+        {
+            let mut t = self.trace.lock();
+            t.cba2r = cba2r;
+            t.reads |= 4;
+        }
+        cba2r == clean.cba2r()
     }
     fn flush_owned(&self) -> Result<(), Error> {
         if self.group.master == Master::Ufs && self.group.failed.load(Ordering::Acquire) {
@@ -426,7 +566,7 @@ impl Domain {
             self.group.failed.store(true, Ordering::Release);
             return Err(Error::AccessDenied);
         }
-        flush(self.binding)
+        flush(self.binding, Some(&self.trace))
     }
     fn healthy(&self) -> Result<(), Error> {
         if self.group.failed.load(Ordering::Acquire) {
@@ -869,18 +1009,28 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
     })?;
     Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq }, geometry, root, None))
 }
-fn flush(binding: Binding) -> Result<(), Error> {
+fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(), Error> {
     device_fence();
     io::write32(binding.cb + 0x610, binding.asid);
     io::write32(binding.cb + 0x7f0, 0);
     let start = crate::platform::ticks();
     let bound = (crate::time::tick_hz() / 10).max(1);
-    while io::read32(binding.cb + 0x7f4) & 1 != 0 {
+    let (last, result) = loop {
+        let status = io::read32(binding.cb + 0x7f4);
+        if status & 1 == 0 {
+            break (status, Ok(()));
+        }
         if crate::platform::ticks().wrapping_sub(start) >= bound {
-            return Err(Error::TimedOut);
+            break (status, Err(Error::TimedOut));
         }
         core::hint::spin_loop();
+    };
+    if let Some(diagnostic) = diagnostic {
+        let mut t = diagnostic.lock();
+        t.sync = last;
+        t.reads |= 64;
     }
+    result?;
     device_fence();
     Ok(())
 }
@@ -897,7 +1047,7 @@ impl Drop for Domain {
         // Never disable SCTLR or invalidate an SMR: unmatched/disabled state
         // may become firmware bypass. Retain the enabled empty context instead.
         if !uncertain_apps && power_ready(&self.group).is_ok() && self.owned_namespace_valid() {
-            let _ = flush(self.binding);
+            let _ = flush(self.binding, None);
         }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
         let mut pinned = QUARANTINE.lock();

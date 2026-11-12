@@ -12,6 +12,7 @@ use std::{
 mod smmu;
 use dross_abi::{Error, dma};
 static SERIAL: Mutex<()> = Mutex::new(());
+static CONSOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SMMU_MAPS: AtomicUsize = AtomicUsize::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,7 +178,7 @@ mod irq {
     }
 }
 #[macro_export]
-macro_rules! println {($($t:tt)*)=>{std::println!($($t)*)};}
+macro_rules! println {($($t:tt)*)=>{{let line = format!($($t)*); crate::CONSOLE.lock().unwrap().push(line.clone()); std::println!("{line}")}};}
 mod mem {
     pub fn map_mmio(physical: u64, len: u64) -> u64 {
         if physical == 0x15000000 {
@@ -275,6 +276,7 @@ fn read(physical: u64) -> u32 {
 fn setup() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     smmu::test_reset();
+    CONSOLE.lock().unwrap().clear();
     *hooks().lock().unwrap() = Hooks::default();
     bus().lock().unwrap().clear();
     assert!(ram().lock().unwrap().is_empty());
@@ -696,5 +698,30 @@ fn formerly_forbidden_global_mode_change_faults_before_any_map_or_drop_tlbi() {
         let after = trace().len();
         drop(d);
         assert_eq!(trace().len(), after);
+    }
+}
+
+#[test]
+fn cached_install_diagnostics_preserve_failed_read_short_circuit_and_report_exact_phase() {
+    for (at, phase, mask, raw) in [
+        (0x1500100c, "FirstAsidFlush", "03", "CBAR=00010000 CBA2R=00000000"),
+        (0x15043000, "SctlrEnable", "4f", "SCTLR=000000e0 S2CR=00000000 SMR=00000000"),
+        (0x15000c14, "S2crRebind", "5f", "SCTLR=000010e7 S2CR=00000002 SMR=00000000"),
+    ] {
+        let _guard = setup();
+        hooks().lock().unwrap().deny_write = Some(at);
+        assert!(matches!(open(), Err(Error::AccessDenied)));
+        let events = trace();
+        assert_eq!(events.last(), Some(&Event::Read(at)), "diagnostic added post-failure MMIO");
+        let text = CONSOLE.lock().unwrap().join("\n");
+        assert!(text.contains(&format!("stage {phase} AccessDenied cached={mask}")), "{text}");
+        assert!(text.contains(raw), "{text}");
+        assert!(text.contains("expect CBAR=0001f300 CBA2R=00000001"));
+        assert!(text.contains("expect SCTLR=000010e7 S2CR=02000003"));
+        if at == 0x1500100c {
+            assert!(!text.contains("last SYNC="));
+        } else {
+            assert!(text.contains("last SYNC=00000000"));
+        }
     }
 }
