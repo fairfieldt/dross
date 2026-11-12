@@ -20,6 +20,10 @@ full DCP control follows separately.
 - [x] Source-tested native m1n1 payload builder and required initrd alignment
   increment; bounded DROSSRV1 compatibility/corruption and root-service
   packaging tests. See [candidate and remaining gates](independent-boot.md).
+- [x] Full pinned m1n1 native build, current eleven-app software package,
+  read-only native SMC/PMIC RTC source path and real production Files/bootstrap
+  CPU qualification. RTC replies are injected; physical UTC remains unavailable
+  until hardware transport, counter/offset and ownership are accepted.
 - [ ] Installed cold boot without pinkerton or a development cable, with actual
   GPU/MTP/SMC metadata, fresh entropy, external data identity, persistent keys
   and settings, target UTC, and update/rollback acceptance. No media, bootstrap
