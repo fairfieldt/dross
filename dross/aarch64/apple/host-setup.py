@@ -81,6 +81,8 @@ def guard_symbols(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
+    parser.add_argument('--chainloading', action='store_true',
+                        help='installed stage 1: m1n1 that can chainload a file from a FAT partition on the internal SSD')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('This host setup currently supports Apple Silicon macOS.')
@@ -140,7 +142,7 @@ def main():
     linker = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld.lld'
     if not linker.is_file():
         parser.error(f'Missing Rust ELF linker: {linker}')
-    run('make', '-j4', f'LD={linker}', cwd=source)
+    run('make', '-j4', f'LD={linker}', *(['CHAINLOADING=1'] if args.chainloading else []), cwd=source)
     proxy_env = dict(os.environ, LLDDIR=str(linker.parent) + '/', PYTHONPATH=str(source / 'proxyclient'))
     run(python, '-c', 'from m1n1.asm import ARMAsm; '
         'stub = ARMAsm("ldr x1, =0x8020bc800; br x1", 0x800000000); '
@@ -157,6 +159,7 @@ def main():
         'dross_installed_boot': INSTALLED,
         'dross_installed_product': INSTALLED_PRODUCT,
         'dross_installed_gate_ms': GATE_MS,
+        'chainloading': args.chainloading,
         'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
