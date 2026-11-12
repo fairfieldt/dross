@@ -15,7 +15,7 @@ from module import compact
 from pack import encode, unpack
 from native_elf import inspect
 ROOT_PIN = 'ff680f894b1b84143cc444c3011009d0811bb35c'
-NATIVE_PIN = '94f30c69'
+NATIVE_PIN = '4196f81f'
 APP_PIN = NATIVE_PIN
 ROUTING_SHA = '8cee3397f801ac7999fe3692174e53ec7bcaec486787a9c3e9d50ba86f5cf83e'
 BASE = {
@@ -71,7 +71,7 @@ def main():
                  'production_init', 'browser']:
         setattr(a, name, owned(getattr(a, name)))
     checks = {}
-    for name in ['authority-1', 'vm-bgr-1', 'vm-rgb-1', 'vm-x2r10g10b10-1']:
+    for name in ['authority-2', 'vm-bgr-1', 'vm-rgb-1', 'vm-x2r10g10b10-1']:
         path = gates/name/'result.json'
         result = json.loads(path.read_text())
         assert result['passed'] and result['source_unchanged'], name
@@ -87,7 +87,7 @@ def main():
     assert json.loads(binding.read_text())['normal']['sha256'] == sha(a.normal_kernel)
     assert not git('diff', '--name-only', NATIVE_PIN, head, '--', 'dross/kernel', 'dross/abi',
                    'dross/user', 'dross/netstack3', 'dross/desktop/native',
-                   'dross/desktop/core', 'dross/desktop/supervisor', 'dross/Cargo.toml', 'dross/Cargo.lock')
+                   'dross/desktop/core', 'dross/desktop/launcher', 'dross/desktop/supervisor', 'dross/Cargo.toml', 'dross/Cargo.lock')
     app_file = a.app_build.resolve()/'build.json'
     app = json.loads(app_file.read_text())
     assert app['returncode'] == 0 and app['source_unchanged']
@@ -102,14 +102,14 @@ def main():
     desktop = a.desktop_root/'aarch64-unknown-none/release'
     launcher = desktop/'oscar-launcher'
     supervisor = desktop/'oscar-native-supervisor'
-    authority = json.loads((gates/'authority-1/inputs.json').read_text())
+    authority = json.loads((gates/'authority-2/inputs.json').read_text())
     assert authority['inputs'][str(launcher)]['sha256'] == sha(launcher)
     assert authority['inputs'][str(supervisor)]['sha256'] == sha(supervisor)
     window = json.loads((gates/'vm-x2r10g10b10-1/inputs.json').read_text())
     for path in [a.browser, desktop/'oscar-windowd', desktop/'oscar-session', desktop/'servo-window-script', supervisor, launcher]:
         assert window['inputs'][str(path)]['sha256'] == sha(path)
     cpu_image = owned(a.actor_root/'Image')
-    for name in ['authority-1','vm-bgr-1','vm-rgb-1','vm-x2r10g10b10-1']:
+    for name in ['authority-2','vm-bgr-1','vm-rgb-1','vm-x2r10g10b10-1']:
         inputs = json.loads((gates/name/'inputs.json').read_text())['inputs']
         for path in [cpu_image,a.production_init]:
             value = inputs[str(path)]
