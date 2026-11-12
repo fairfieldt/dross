@@ -71,8 +71,8 @@ python3 -B dross/kernel/tools/urgent-low-check/check.py \
   --evidence /absolute/primary/results/audio/urgent-low-next/discriminator
 ```
 
-The16host tests execute the exact observer/loop with RAM Memory/time/CPU/DAIF
-and FIQ/Low event adapters. Eight deliberate source controls must compile and
+The20host tests execute the exact observer/loop with RAM Memory/time/CPU/DAIF
+and FIQ/Low event adapters. Twelve deliberate source controls must compile and
 fail their intended assertions. Source wiring checks bind pre-dispatch capture,
 AIC timer bracketing, successful Low completion and original request order.
 These are modeled event tests, not delivered Apple FIQ. The retained cutoff
@@ -92,3 +92,14 @@ remote Gate bound, physical stack protection, MMIO/DSB completion or fault
 recovery follows. Apple routing/comparator behavior and raw-page GPIO/PMGR
 custody still need native review/measurement. Kernel118 SID2 deny, syscall122
 PCIe topology, PMGR guards and restart qualification source are unchanged.
+
+## CPU0 observer isolation
+
+Every observer entry point returns before any store on a secondary CPU, using
+exactly the timer path's `crate::cpu::index()` convention. The pre-entry capture,
+timer begin/end and completion guards protect the whole in-flight CPU0 witness,
+not only its DONE store. Run and prepare also admit only CPU0. Tests interleave
+a secondary ordinary timer after CPU0 capture and after CPU0 timer_begin, reject
+secondary-only events, and reject a secondary completion attempting to borrow a
+live CPU0 witness. Four guard-removal controls must fail those specific cases.
+Evidence: results/apple-m2/20261110-preflight/audio/urgent-low-next/cpu0-root0f9/.

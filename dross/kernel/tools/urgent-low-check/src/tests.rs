@@ -18,3 +18,25 @@ fn trial(mode:u64)->bool{reset();let work=prepare().unwrap();EVENT.store(mode,Re
 
 #[test]fn missing_enclosing_scope_cannot_pass(){assert!(!trial(16));}
 #[test]fn future_readback_or_regressed_clock_cannot_pass(){assert!(!trial(14));}
+
+fn armed_observer(){reset();ACTIVE.store(true,Relaxed);EPOCH.store(1,Relaxed);DUE.store(100_000_000,Relaxed);}
+fn low_completion(){completed(1,100_000_000,1,100_000_002,100_000_003,(1,0));}
+fn secondary_ordinary(){CPU.store(1,Relaxed);capture(0xbad,0x345,false);timer_begin(false,false,200_000_000);timer_end();CPU.store(0,Relaxed);}
+#[test]fn secondary_after_capture_cannot_erase_cpu0_witness(){
+ armed_observer();capture(0x1234,0x385,true);secondary_ordinary();
+ timer_begin(true,true,100_000_001);low_completion();timer_end();
+ assert!(DONE.load(Relaxed));assert_eq!(PC.load(Relaxed),0x1234);assert_eq!(IRQ_NS.load(Relaxed),100_000_001);
+}
+#[test]fn secondary_after_timer_begin_cannot_erase_cpu0_witness(){
+ armed_observer();capture(0x1234,0x385,true);timer_begin(true,true,100_000_001);secondary_ordinary();
+ low_completion();timer_end();assert!(DONE.load(Relaxed));assert_eq!(PC.load(Relaxed),0x1234);assert_eq!(IRQ_NS.load(Relaxed),100_000_001);
+}
+#[test]fn secondary_only_cannot_mutate_or_complete(){
+ armed_observer();CPU.store(1,Relaxed);capture(0xbad,0x385,true);timer_begin(true,true,100_000_001);low_completion();timer_end();
+ assert!(!FRAME_VALID.load(Relaxed));assert!(!IN_TIMER.load(Relaxed));assert!(!DONE.load(Relaxed));assert_eq!(PC.load(Relaxed),0);assert_eq!(IRQ_NS.load(Relaxed),0);
+}
+#[test]fn secondary_completion_cannot_borrow_live_cpu0_witness(){
+ armed_observer();capture(0x1234,0x385,true);timer_begin(true,true,100_000_001);
+ CPU.store(1,Relaxed);low_completion();assert!(!DONE.load(Relaxed));assert!(IN_TIMER.load(Relaxed));
+ CPU.store(0,Relaxed);low_completion();timer_end();assert!(DONE.load(Relaxed));
+}

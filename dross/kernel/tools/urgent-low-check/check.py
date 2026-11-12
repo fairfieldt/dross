@@ -20,7 +20,7 @@ def main():
   with(ev/(name+'.log')).open('w')as f:r=subprocess.run(cmd,cwd=ROOT,env=dict(os.environ,**env),stdout=f,stderr=subprocess.STDOUT)
   expect=101 if source else 0;records.append(dict(name=name,argv=cmd,env=env,status=r.returncode,expected=expect,source_sha256=sha(source or src)));(ev/'commands.json').write_text(json.dumps(records,indent=2)+'\n')
   log=(ev/(name+'.log')).read_text();assert r.returncode==expect
-  assert ('test result: FAILED. 0 passed; 1 failed'in log)if source else('16 passed; 0 failed'in log)
+  assert ('test result: FAILED. 0 passed; 1 failed'in log)if source else('20 passed; 0 failed'in log)
  run('host')
  controls=[
  ('marker',' && marker','', 'missing_preentry_marker_cannot_pass'),
@@ -34,6 +34,13 @@ def main():
  ]
  for name,old,new,test in controls:
   assert old in text;source=work/(name+'.rs');source.write_text(text.replace(old,new));run(name,test,source)
+ for fn,test in [
+  ('capture','secondary_after_capture_cannot_erase_cpu0_witness'),
+  ('timer_begin','secondary_after_timer_begin_cannot_erase_cpu0_witness'),
+  ('timer_end','secondary_after_capture_cannot_erase_cpu0_witness'),
+  ('completed','secondary_completion_cannot_borrow_live_cpu0_witness')]:
+  begin=text.index('pub(crate) fn '+fn+'(');guard=text.index('    if crate::cpu::index() != 0 { return; }',begin)
+  source=work/('secondary-'+fn+'.rs');source.write_text(text[:guard]+text[guard:].replace('    if crate::cpu::index() != 0 { return; }','',1));run('secondary-'+fn,test,source)
  # Source wiring is reviewed as well as the observer, never inferred from RAM adapters.
  trap=(ROOT/'dross/kernel/src/arch/aarch64/interrupts.rs').read_text();assert trap.index('urgent::capture')<trap.index('crate::irq::dispatch_fiq_urgent();')
  aic=(ROOT/'dross/kernel/src/platform/aarch64/aic.rs').read_text();branch=aic[aic.index('if timer & 7 == 5 {'):aic.index('if ipi & 1 != 0 {')]
@@ -41,5 +48,5 @@ def main():
  low=(ROOT/'dross/kernel/src/platform/aarch64/audio_cutoff/low.rs').read_text();assert low.count('urgent::completed')==1;assert low.index('self.last_ns = w.completed_ns;')<low.index('urgent::completed')
  mod=(ROOT/'dross/kernel/src/platform/aarch64/audio_cutoff/mod.rs').read_text();assert 'if op == abi::LOW_CHECK && epoch == 1' in mod;assert mod.index('urgent::prepare()?')<mod.index('let result = controller.request')<mod.index('urgent::run(trial, epoch, due)')
  assert src.read_text()==text
- (ev/'acceptance.json').write_text(json.dumps(dict(passed=True,host=16,rejected_controls=len(controls),actual_source_sha256=sha(src),scope='Exact observer/loop with RAM Memory, time, CPU, DAIF and FIQ/Low event adapters; no actual Apple FIQ or MMIO. Terminal is a host unwind adapter. Cross/CPU/codegen checks recorded separately.'),indent=2)+'\n')
+ (ev/'acceptance.json').write_text(json.dumps(dict(passed=True,host=20,rejected_controls=len(controls)+4,actual_source_sha256=sha(src),scope='Exact observer/loop with RAM Memory, time, CPU, DAIF and FIQ/Low event adapters; no actual Apple FIQ or MMIO. Terminal is a host unwind adapter. Cross/CPU/codegen checks recorded separately.'),indent=2)+'\n')
 if __name__=='__main__':main()

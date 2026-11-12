@@ -56,7 +56,10 @@ pub(crate) fn prepare() -> Result<Trial, Error> {
 /// Only scalar atomics cross the interruption; no borrowed mutable report.
 #[inline(always)]
 pub(crate) fn capture(pc: u64, pstate: u64, marker: bool) {
-    let valid = ACTIVE.load(Relaxed) && !DONE.load(Relaxed) && crate::cpu::index() == 0 && marker
+    // Match timer_irq's CPU identity convention. Secondary ordinary timers
+    // must not clear any part of CPU0's in-flight observation.
+    if crate::cpu::index() != 0 { return; }
+    let valid = ACTIVE.load(Relaxed) && !DONE.load(Relaxed) && marker
         && pstate & 0xf == 5 && pstate & 0xc0 == 0x80;
     FRAME_VALID.store(valid, Relaxed);
     if valid { PC.store(pc, Relaxed); PSTATE.store(pstate, Relaxed); }
@@ -64,16 +67,20 @@ pub(crate) fn capture(pc: u64, pstate: u64, marker: bool) {
 /// Called exclusively by the actual AIC timer-source branch, never an IPI.
 #[inline(always)]
 pub(crate) fn timer_begin(urgent: bool, enclosing: bool, irq_ns: u64) {
+    if crate::cpu::index() != 0 { return; }
     let valid = urgent && enclosing && FRAME_VALID.load(Relaxed) && ACTIVE.load(Relaxed) && !DONE.load(Relaxed);
     IN_TIMER.store(valid, Relaxed);
     if valid { IRQ_NS.store(irq_ns, Relaxed); }
 }
 #[inline(always)]
-pub(crate) fn timer_end() { IN_TIMER.store(false, Relaxed); FRAME_VALID.store(false, Relaxed); }
+pub(crate) fn timer_end() {
+    if crate::cpu::index() != 0 { return; }
+    IN_TIMER.store(false, Relaxed); FRAME_VALID.store(false, Relaxed); }
 /// Called only after successful Low::timer store/readback and clock checks.
 /// Owner-loss/revoke/failure writes and QUERY/pending service cannot credit it.
 #[inline(always)]
 pub(crate) fn completed(epoch: u64, due: u64, generation: u64, start: u64, end: u64, counts: (u64,u64)) {
+    if crate::cpu::index() != 0 { return; }
     if IN_TIMER.load(Relaxed) && ACTIVE.load(Relaxed) && !DONE.load(Relaxed)
         && epoch == EPOCH.load(Relaxed) && due == DUE.load(Relaxed) && generation == 1
         && IRQ_NS.load(Relaxed) >= due && start >= IRQ_NS.load(Relaxed) && end >= start
@@ -86,7 +93,7 @@ pub(crate) fn run(mut trial: Trial, epoch: u64, due: u64) {
     let start = crate::time::now_ns();
     // One original 100ms deadline, no replacement/rearm or QUERY. Wrong/late
     // admission parks without freeing uncertain work or attempting another Low.
-    if !masked() || epoch != 1 || due <= start || due - start > dross_abi::audio_cutoff::LOW_CHECK_NS { stop(); }
+    if crate::cpu::index() != 0 || !masked() || epoch != 1 || due <= start || due - start > dross_abi::audio_cutoff::LOW_CHECK_NS { stop(); }
     let Some(until) = due.checked_add(SLACK_NS) else { stop() };
     EPOCH.store(epoch, Relaxed); DUE.store(due, Relaxed); ACTIVE.store(true, Relaxed);
     let mut last = start;
