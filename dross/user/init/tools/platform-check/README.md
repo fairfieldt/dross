@@ -50,3 +50,29 @@ the CPU guest has a synthetic collection and does not execute that physical
 platform branch. Root separately qualifies the combined kernel and native
 hardware startup. Delete task-owned build/images after the final consumer;
 retain primary evidence.
+
+`check-transfer.py` builds the current production init, an ordinary `audit-test`
+kernel, and inert channel witnesses. It runs the existing collection checks and
+one-shot routing on one and four CPUs. The descriptor has exactly
+READ|WAIT|TRANSFER; WRITE and DUPLICATE remain denied. The test exercises a real
+reused numeric slot, second-handoff refusal, preparation/send/native-spawn/Linux-spawn
+failure cleanup while init is still alive, and ordinary module and retained
+service routing. Tested child inits hold only a fake System Channel.
+
+Reserved System and I/O-port slots are refused by raw identity, including
+alternate bootstrap names. A native witness checks actual System authority
+after numeric-slot reuse; the production init must then finish through its
+original cached System resource. I/O-slot identity checks use inert Channels.
+An actual broker child receives the same executable capability that init borrowed
+to launch it, proving that the broker's independent image duplicate precedes transfer.
+
+The immutable c6c init, immutable4800 without pinned-slot protection, and a
+mutation retaining raw aliases must fail the native test. Alias and pinned-guard
+mutations must also fail host assertions. No audio, syscall118,
+device, or physical owner operation is used.
+
+```sh
+python3 -B dross/user/init/tools/platform-check/check-transfer.py \
+  --work target/init-bootstrap-transfer/qualified \
+  --evidence <primary-results-directory>
+```

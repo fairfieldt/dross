@@ -7,6 +7,7 @@ mod graphics;
 mod vfct;
 mod platform;
 mod terminal;
+mod routing;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -115,7 +116,7 @@ fn main(boot: Handle) -> i32 {
     // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
     // the names its rules list. KIND is network or files.
     for w in all.iter().filter(|w| w[0] == "broker") {
-        ok &= start_broker(&b, &mut channels, &w[1..]);
+        ok &= start_broker(&mut b, &mut channels, &w[1..]);
     }
 
     // pcid gets the ECAM, physical memory for BARs, interrupts and the IOMMU; each driver a channel to it.
@@ -163,7 +164,7 @@ fn main(boot: Handle) -> i32 {
     let mut li = 0;
     for words in &all[..early] {
         if matches!(words[0], "start" | "native") {
-            ok &= start(&b, &mut channels, words, ends[li].take());
+            ok &= start(&mut b, &mut channels, words, ends[li].take());
         }
         li += matches!(words[0], "start" | "native" | "check" | "native-check") as usize;
     }
@@ -295,7 +296,7 @@ fn main(boot: Handle) -> i32 {
                 }
             }
             "start" | "native" if i > early => {
-                ok &= start(&b, &mut channels, words, ends[li].take());
+                ok &= start(&mut b, &mut channels, words, ends[li].take());
                 li += 1;
             }
             "sleep" => sleep(words),
@@ -309,7 +310,7 @@ fn main(boot: Handle) -> i32 {
             }
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
-            "include" if words.len() == 2 => ok &= include(&b, &mut channels, words[1]),
+            "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
@@ -318,7 +319,7 @@ fn main(boot: Handle) -> i32 {
                 let want = words.get(2).and_then(|c| c.parse::<i64>().ok());
                 let mut words_argv = alloc::vec![words[1]];
                 words_argv.extend_from_slice(&words[3..]);
-                let args = take_ends(&b, &mut channels, &words_argv);
+                let args = take_ends(&mut b, &mut channels, &words_argv);
                 let process = if words[0] == "native-check" {
                     launch_native(&b, &args, end)
                 } else {
@@ -437,10 +438,30 @@ struct Args {
     argv: alloc::vec::Vec<alloc::string::String>,
     handles: alloc::vec::Vec<(alloc::string::String, Handle)>,
     values: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>,
+    // Only explicit bootstrap moves acquire ownership here. Existing raw
+    // duplicate/channel routing keeps its current behavior. Failed preparation
+    // or send drops these owners; accepted sends consume the slots atomically.
+    moves: core::cell::RefCell<alloc::vec::Vec<dross_rt::owned::OwnedHandle>>,
+}
+impl Args {
+    fn send(&self, builder: Builder) -> sys::Result<Handle> {
+        let channel = builder.send()?;
+        for owned in self.moves.borrow_mut().drain(..) { let _ = owned.into_raw(); }
+        Ok(channel)
+    }
+    fn own(&self, handle: Handle) -> dross_rt::owned::OwnedHandle {
+        let mut moves = self.moves.borrow_mut();
+        if let Some(index) = moves.iter().position(|owner| owner.as_handle().as_raw() == handle) {
+            moves.swap_remove(index)
+        } else {
+            // SAFETY: ordinary take_ends routing made this handle for this line.
+            unsafe { dross_rt::owned::OwnedHandle::from_raw(handle) }
+        }
+    }
 }
 
 /// A `start` or `native` line: runs the program; false if it could not be started.
-fn start(b: &Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
+fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let args = take_ends(b, channels, &words[1..]);
     let started = if words[0] == "native" { launch_native(b, &args, pci).is_some() } else { launch(b, &args, pci).is_some() };
     if !started && words[0] == "native" && args.argv.first().is_some_and(|name| name == "gpud")
@@ -481,7 +502,7 @@ fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
 }
 
 /// Runs the lines of a file on the root. False if it's missing or any of them failed, and the rest still run.
-fn include(b: &Bootstrap, channels: &mut Channels, path: &str) -> bool {
+fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
     let Some(memory) = from_file(b, path) else {
         return false;
     };
@@ -546,9 +567,11 @@ fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
 
 /// A line's arguments: `@NAME=HANDLE` passes the next free end of channel NAME, or else a duplicate of init's
 /// own handle NAME (`module/...`, `display`), or for `@/PATH=HANDLE` a file on the root as memory, whose bytes
-/// mustn't be changed in place, as bootstrap handle HANDLE; `%KEY=VALUE` passes a value, and
+/// mustn't be changed in place. `@!NAME=HANDLE` instead consumes one bootstrap handle, removing all raw aliases
+/// before sending; it cannot be routed again, including after a failed launch. It does not use named channels.
+/// Each is named HANDLE in the child's bootstrap. `%KEY=VALUE` passes a value, and
 /// `%KEY=$NAME` init's own value NAME (the kernel's `display-width` and so on); the rest are arguments.
-fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
+fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
     let mut args = Args::default();
     for a in words {
         if let Some((k, v)) = a.strip_prefix('%').and_then(|kv| kv.split_once('=')) {
@@ -563,6 +586,18 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
                 None => v,
             };
             args.values.push((alloc::string::String::from(k), alloc::string::String::from(v)));
+        } else if let Some((source, name)) = a.strip_prefix("@!").and_then(|r| r.split_once('=')) {
+            let name = alloc::string::String::from(name);
+            args.handles.reserve(1);
+            args.moves.get_mut().reserve(1);
+            match routing::take_bootstrap(b, source) {
+                Some(owner) => {
+                    let handle = owner.as_handle().as_raw();
+                    args.moves.get_mut().push(owner);
+                    args.handles.push((name, handle));
+                },
+                None => println!("init.conf: no unambiguous bootstrap handle {source} to transfer"),
+            }
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
             if (chan, name) == ("acpi-vfct", "vfct") {
                 match acpi_vfct(b) {
@@ -605,7 +640,7 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
     args
 }
 
-fn start_broker(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
+fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
     use dross_rt::owned::OwnedHandle;
     use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
     let Some(image) = b.handle("module/serviced") else {
@@ -615,8 +650,7 @@ fn start_broker(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> bool 
     let args = take_ends(b, channels, words);
     let mut seed = Seed::new();
     for (name, handle) in &args.handles {
-        // SAFETY: take_ends made this handle for this line.
-        let handle = unsafe { OwnedHandle::from_raw(*handle) };
+        let handle = args.own(*handle);
         if seed.try_handle(name, schema::PROTOCOL_DIRECTORY, handle).is_err() {
             println!("init.conf: broker: bad name {name}");
             return false;
@@ -688,9 +722,10 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
         return None;
     }
     let private = if managed.is_some() { Some(sys::channel_create().ok()?) } else { None };
+    let moved = !args.moves.borrow().is_empty();
     let mut seed = builder(args, pci);
     if let Some((_, child)) = private { seed = seed.handle("control", child); }
-    let boot = match seed.send() {
+    let boot = match args.send(seed) {
         Ok(boot) => boot,
         Err(_) => {
             if let Some((parent, child)) = private { let _ = sys::close(parent); let _ = sys::close(child); }
@@ -710,6 +745,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             Some(p)
         },
         Err(e) => {
+            if moved { let _ = sys::close(boot); }
             if let Some((control, _)) = private { let _ = sys::close(control); }
             println!("{}: {e:?}", argv.join(" "));
             None
@@ -768,7 +804,15 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         boot = core::mem::take(&mut boot).handle(name, child);
         parent
     });
-    match bootstrap::spawn(img, name, boot, cpu) {
+    let spawned = match args.send(boot) {
+        Ok(channel) => {
+            let process = sys::spawn(img, name, Some(channel), cpu);
+            if process.is_err() { let _ = sys::close(channel); }
+            process
+        },
+        Err(error) => Err(error),
+    };
+    match spawned {
         Ok(process) => {
             terminal::record(&args.argv[0],process);
             if retained_agx {
