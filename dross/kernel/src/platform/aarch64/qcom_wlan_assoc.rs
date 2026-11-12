@@ -9,11 +9,13 @@
 //!   EAPOL 4-way handshake over HTT data TX/RX (wpa_supplicant's wpa.c:
 //!   SNonce, PTK, message 2, message 3 MIC/replay/ANonce/RSN checks and GTK
 //!   unwrap, message 4), then ath10k_set_key for the pairwise and group keys
-//!   and ath10k_station_authorize.
+//!   and ath10k_station_authorize;
+//! - then DHCP, ARP for the gateway and one ICMP echo (qcom_wlan_net.rs).
 //! Without a key module a successful association ends with a deauthentication.
 //! No key material is printed.
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use dross_abi::Error;
+use super::net::Net;
 use wcn3990::{eapol, htt_tx, ieee80211 as f, wifi_key::NetworkKey, wmi, wmi_scan as s, wmi_sta as t, wpa};
 
 /// The network to join when no key module names one (stage 1 builds).
@@ -29,9 +31,7 @@ const STEP_NS: u64 = 1_000_000_000;
 const LEAVE_NS: u64 = 300_000_000;
 /// Waits for EAPOL messages 1 and 3 from the AP (its own retry period is ~1 s).
 const EAPOL_NS: u64 = 3_000_000_000;
-/// Message 4 TX completion before the pairwise key goes in, then each
-/// install-key completion (ath10k_install_key waits 3 s).
-const MSG4_NS: u64 = 300_000_000;
+/// Each install-key completion (ath10k_install_key waits 3 s).
 const KEY_NS: u64 = 3_000_000_000;
 
 /// The strongest BSS of the target network seen in the scan.
@@ -44,8 +44,8 @@ pub(super) enum Action {
     Wmi(&'static str, Vec<u8>),
     /// A management frame for WMI management TX with its descriptor ID.
     Mgmt(&'static str, u32, Vec<u8>),
-    /// A native-wifi data frame for HTT TX with its MSDU ID, sent unencrypted.
-    Data(&'static str, u16, Vec<u8>),
+    /// A native-wifi data frame for HTT TX with its MSDU ID; true: unencrypted.
+    Data(&'static str, u16, Vec<u8>, bool),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -55,9 +55,9 @@ enum State {
     Assoc,
     Msg1,
     Msg3,
-    Msg4,
     KeyPairwise,
     KeyGroup,
+    Net,
     Leave,
     Done,
 }
@@ -89,6 +89,8 @@ pub(super) struct Assoc {
     way: Option<FourWay>,
     eapol_rx: u32,
     authorized: bool,
+    net: Option<Net>,
+    pinged: bool,
 }
 fn mac_text(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -152,6 +154,8 @@ impl Assoc {
             way: None,
             eapol_rx: 0,
             authorized: false,
+            net: None,
+            pinged: false,
         })
     }
     pub(super) fn next_action(&mut self) -> Option<Action> {
@@ -162,6 +166,9 @@ impl Assoc {
     }
     pub(super) fn authorized(&self) -> bool {
         self.authorized
+    }
+    pub(super) fn pinged(&self) -> bool {
+        self.pinged
     }
     fn fail(&mut self, why: &str, e: Error) {
         crate::println!(
@@ -183,8 +190,19 @@ impl Assoc {
     fn data(&mut self, name: &'static str, eapol: &[u8]) -> u16 {
         let id = self.next_msdu;
         self.next_msdu = self.next_msdu.wrapping_add(1);
-        self.actions.push_back(Action::Data(name, id, htt_tx::eapol_frame(self.bssid, self.mac, eapol)));
+        self.actions.push_back(Action::Data(name, id, htt_tx::eapol_frame(self.bssid, self.mac, eapol), true));
         id
+    }
+    /// Any data frame from HTT RX: EAPOL to the handshake, the rest to the
+    /// network stage once the port is open.
+    pub(super) fn data_rx(&mut self, frame: &[u8], now: u64) {
+        let Some(l) = htt_tx::llc_payload(frame) else { return };
+        if l.ethertype == eapol::ETHERTYPE {
+            return self.eapol(l.payload, now);
+        }
+        if let Some(net) = self.net.as_mut() {
+            net.rx(l, now);
+        }
     }
     fn send_auth(&mut self, now: u64) {
         self.state = State::Auth;
@@ -440,15 +458,22 @@ impl Assoc {
         w.msg4 = Some(id);
         self.way = Some(w);
         crate::println!("wlan-4way: msg4 queued msdu={id}");
-        self.state = State::Msg4;
-        self.since = now;
+        // wpa_supplicant_process_3_of_4 installs the PTK right after sending
+        // message 4, without waiting for its TX status; message 4 carries
+        // NO_ENCRYPT, so the new key cannot apply to it.
+        self.install_pairwise(now);
     }
     /// HTT TX completion for data frames.
     pub(super) fn tx_done(&mut self, c: &htt_tx::TxCompl, now: u64) {
-        crate::println!("wlan-4way: htt tx status={} msdus={:?} t={}ms", c.status, c.msdu_ids, ms(now));
-        if self.state == State::Msg4 && self.way.as_ref().and_then(|w| w.msg4).is_some_and(|id| c.msdu_ids.contains(&id)) {
-            self.install_pairwise(now);
-        }
+        let msg4 = self.way.as_ref().and_then(|w| w.msg4);
+        let late = msg4.is_some_and(|id| c.msdu_ids.contains(&id));
+        crate::println!(
+            "wlan-4way: htt tx status={} msdus={:?}{} t={}ms",
+            c.status,
+            c.msdu_ids,
+            if late { " (msg4)" } else { "" },
+            ms(now)
+        );
     }
     /// ath10k_set_key (SET_KEY, pairwise): the TK for the AP peer.
     fn install_pairwise(&mut self, now: u64) {
@@ -484,8 +509,9 @@ impl Assoc {
                 crate::println!("wlan-4way: pairwise and group keys installed; port authorized t={}ms", ms(now));
                 self.authorized = true;
                 self.way = None;
-                self.state = State::Done;
-                self.outcome = Some(Ok(self.aid));
+                self.state = State::Net;
+                self.since = now;
+                self.net = Some(Net::new(self.mac, self.bssid, now));
             }
             _ => {}
         }
@@ -508,9 +534,30 @@ impl Assoc {
             }
             State::Msg1 if waited > EAPOL_NS => self.fail("no EAPOL message 1", Error::TimedOut),
             State::Msg3 if waited > EAPOL_NS => self.fail("no EAPOL message 3", Error::TimedOut),
-            State::Msg4 if waited > MSG4_NS => {
-                crate::println!("wlan-4way: no TX completion for msg4; installing keys");
-                self.install_pairwise(now);
+            State::Net => {
+                if let Some(net) = self.net.as_mut() {
+                    net.poll(now);
+                    while let Some((name, mut frame)) = net.next_frame() {
+                        // mac80211 marks frames it hands to hardware crypto
+                        // Protected; the firmware adds the CCMP header and MIC.
+                        frame[1] |= 0x40;
+                        let id = self.next_msdu;
+                        self.next_msdu = self.next_msdu.wrapping_add(1);
+                        self.actions.push_back(Action::Data(name, id, frame, false));
+                    }
+                    match net.outcome() {
+                        Some(Ok(())) => {
+                            self.pinged = true;
+                            self.state = State::Done;
+                            self.outcome = Some(Ok(self.aid));
+                        }
+                        Some(Err(e)) => {
+                            self.state = State::Done;
+                            self.outcome = Some(Err(e));
+                        }
+                        None => {}
+                    }
+                }
             }
             State::KeyPairwise | State::KeyGroup if waited > KEY_NS => self.fail("no install key completion", Error::TimedOut),
             State::Leave if waited > LEAVE_NS => {
