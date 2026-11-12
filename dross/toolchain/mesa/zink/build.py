@@ -38,7 +38,8 @@ def prepare_source(root, qualified, original, out):
         raise ValueError('changed pinned Mesa source archive')
     order = ['mesa/patches/mesa-26.1.6.patch', 'gl/patches/native-platform.patch',
              'mesa/patches/mesa-26.1.6-asahi-host-tools.patch',
-             'mesa/patches/mesa-26.1.6-asahi-native.patch']
+             'mesa/patches/mesa-26.1.6-asahi-native.patch',
+             'mesa/patches/mesa-26.1.6-asahi-batch.patch']
     patches = [SDK / p for p in order]
     for name, path in zip(order, patches):
         if tools.sha(path) != mesa['patches'][name]:

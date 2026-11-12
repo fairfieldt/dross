@@ -37,7 +37,11 @@ record includes thin-archive member hashes, not just archive headers.
 The native patch provides a source/runtime build identity for the static entry,
 empty loader-layer enumeration and internal image modifier storage. It leaves
 Linux fd import/export and placed-map extensions unavailable. Display WSI and
-KMS are not enabled. Native device admission accepts Asahi; virtio's socket
+KMS are not enabled. `mesa-26.1.6-asahi-batch.patch` submits up to 64
+commands per ioctl on dross (Linux keeps `HK_PERFTEST=batch` opt-in): agxd runs
+a submission's render commands one at a time and compute in ring order, as it
+does separate submits, so batching only removes per-command owner round trips.
+Native device admission accepts Asahi; virtio's socket
 transport is unavailable. GPU-owned staging readback followed by a CPU copy
 into Oscar Memory is the first presentation path. Wait for successful GPU
 completion before copying and honor `FrameDone` before reusing window pixels.
