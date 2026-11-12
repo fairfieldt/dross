@@ -179,3 +179,52 @@ fn cached_diagnostics_preserve_exact_reads_and_locate_refusal() {
     assert_eq!(diagnostic.phase, Phase::LockRelease); assert!(!diagnostic.released);
     assert!(LOCAL_LOCK.load(Ordering::Acquire)); reset(0, false);
 }
+
+#[test]
+fn observed_disjoint_footer_declaration_preserves_selected_partition_bounds() {
+    use super::super::qcom_adsp_inventory_model::{Diagnostic, Phase};
+    // Hardware inventory2 observed TOC15, index0 footer1ff000+1000,
+    // hostsffff/ffff flags1, and host0/2 geometry1a7000+30000 line32.
+    // Item/header contents here remain synthetic; no live payload is retained.
+    fn observed() -> Fixture {
+        let mut f = Fixture::new(false); let previous = f.partition;
+        let low = f.low; let used = f.bytes()[previous..previous + low].to_vec();
+        f.partition = 0x1a7000;
+        let new = f.partition; f.bytes()[new..new + used.len()].copy_from_slice(&used);
+        for at in &mut f.headers { *at = *at - previous + new; }
+        f.word(new + 8, 0x30000); f.word(new + 16, 0x30000);
+        f.bytes()[0x1ff000 + 32..].fill(0); f.word(0x1ff000 + 8, 15);
+        f.partition_entry(0x1ff000 + 32, 0x1ff000, 0x1000, 0xffff);
+        f.half(0x1ff000 + 32 + 12, 0xffff); f.word(0x1ff000 + 32 + 8, 1);
+        f.partition_entry(0x1ff000 + 80, 0xb9000, 0x7c000, 1);
+        f.partition_entry(0x1ff000 + 32 + 14 * 48, new, 0x30000, 2);
+        f
+    }
+    for hosts in [(0xffff,0xffff),(7,8)] {
+        reset(0, false); let mut f = observed();
+        f.half(0x1ff000 + 32 + 12, hosts.0); f.half(0x1ff000 + 32 + 14, hosts.1);
+        let allowed = f.allowed(); let map = f.mapping(); let mut diagnostic = Diagnostic::default();
+        let snapshot = adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap();
+        assert_eq!((snapshot.partition_offset, snapshot.partition_bytes, snapshot.cacheline), (0x1a7000,0x30000,32));
+        assert_eq!(diagnostic.phase, Phase::Complete); assert!(diagnostic.released);
+        assert!(READS.lock().iter().all(|at| allowed.contains(at)));
+        assert_eq!(snapshot.captured_bytes, 4448);
+    }
+    for variant in 0..3 {
+        reset(0, false); let mut f = observed();
+        match variant {
+            // Nonselected range extending beyond the actual SMEM reservation.
+            0 => f.word(0x1ff000 + 32 + 4, 0x1001),
+            // In-bounds nonselected declaration overlapping the selected pair.
+            1 => f.word(0x1ff000 + 32, 0x1a7100),
+            // Selected pair itself crossing into the footer is still refused.
+            _ => f.word(0x1ff000 + 32 + 14 * 48 + 4, 0x59000),
+        }
+        let map = f.mapping(); let mut diagnostic = Diagnostic::default();
+        let error = adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap_err();
+        assert_eq!(error, match variant {0=>dross_abi::Error::OutOfRange,1=>dross_abi::Error::AccessDenied,_=>dross_abi::Error::InvalidArgs});
+        assert_eq!(*READS.lock(), (0..208).step_by(4).chain((0x1ff000..0x200000).step_by(4)).collect::<Vec<_>>());
+        assert!(diagnostic.released); assert!(!LOCAL_LOCK.load(Ordering::Acquire));
+    }
+    reset(0, false);
+}

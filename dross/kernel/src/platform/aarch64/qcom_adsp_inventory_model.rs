@@ -120,7 +120,10 @@ fn isolated_partition(data: &[u8], selected: wcn3990::smem::Partition, diagnosti
         diagnostic.entry_hosts = (half(data, at + 12), half(data, at + 14));
         diagnostic.entry_flags = word(data, at + 8);
         if start == 0 || bytes == 0 { continue; }
-        let limit = start.checked_add(bytes).filter(|&n| n <= footer).ok_or(Error::OutOfRange)?;
+        // Other declarations may describe the TOC footer itself. Bound them
+        // by the complete SMEM reservation, while the selected readable host
+        // partition above must still end before the footer. No host exception.
+        let limit = start.checked_add(bytes).filter(|&n| n <= wire::SMEM_BYTES).ok_or(Error::OutOfRange)?;
         let hosts = (half(data, at + 12), half(data, at + 14));
         if start == selected.offset && bytes == selected.size && hosts == (selected.host0, selected.host1) {
             matching += 1;
