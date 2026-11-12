@@ -65,3 +65,17 @@ and a rejected control that restores urgent formatting: 52 host tests and nine
 negative controls. Synchronous hardware/RAM faults still use the independent
 existing panic stack/reporting policy. That is not a proven lock-free urgent
 fault policy; the candidate remains held for parent review of that boundary.
+
+## Synchronous terminal successor
+
+[CODEGEN-SYNC-TERMINAL-AUDIT.md](CODEGEN-SYNC-TERMINAL-AUDIT.md) supersedes the
+145fc247 synchronous-fatal hold for the specific LOW-only source/CPU prototype.
+A private CPU-local lifetime marker routes synchronous exceptions in guarded
+windows/urgent work to a stackless terminal gate before panic reporting. An
+early transient CPU-pointer tag handles nested aborts without another load.
+`check-sync-faults.py` checks actual CPU BRK/nested-abort paths while holding
+the heap lock, exact SP/DAIF state, unchanged ordinary reporting, and a rejected
+private ELF gate-removal control. No Low completion or MMIO speaker-safety
+property follows; the prototype still requires parent source review and later
+physical latency measurement. The historical integrated/standalone reports
+remain bound to their earlier ELFs.
