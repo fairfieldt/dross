@@ -28,6 +28,11 @@ dross_rt::main!(main);
 fn limit() -> Deadline {
     Deadline::from_now(Duration::from_secs(1))
 }
+fn native() -> Native {
+    Native {
+        event: sys::notify_create().unwrap(),
+    }
+}
 fn pump(b: &mut Broker<Cpu>, n: usize) {
     for _ in 0..n {
         b.step(sys::clock());
@@ -36,7 +41,7 @@ fn pump(b: &mut Broker<Cpu>, n: usize) {
 fn setup() -> (Broker<Cpu>, Channel) {
     let mut cpu = Cpu::new();
     cpu.native_memory = true;
-    let mut b = Broker::new(cpu, Native).ok().unwrap();
+    let mut b = Broker::new(cpu, native()).ok().unwrap();
     let (client, server) = Channel::pair().unwrap();
     b.add_factory(Native::adopt(server.into_untyped()).ok().unwrap())
         .ok()
@@ -137,10 +142,37 @@ fn cap_checks() {
     assert_eq!(failure.errno, -22);
     let mut cpu = Cpu::new();
     cpu.ready = false;
-    let mut b = Broker::new(cpu, Native).ok().unwrap();
+    let mut b = Broker::new(cpu, native()).ok().unwrap();
     assert_eq!(b.add_factory(server).err().unwrap().errno, -95);
     assert_eq!(b.admitted(), 0);
     sys::log("agx broker: actual bootstrap type/rights and operational admission passed");
+}
+/// The owner sleeps on one notification between passes. A factory CONNECT, and
+/// a renderer endpoint's closure, must each end that sleep without a timed pass.
+fn arrivals_wake_the_owner() {
+    let event = sys::notify_create().unwrap();
+    let mut cpu = Cpu::new();
+    cpu.native_memory = true;
+    let mut b = Broker::new(cpu, Native { event }).ok().unwrap();
+    let (factory, server) = Channel::pair().unwrap();
+    b.add_factory(Native::adopt(server.into_untyped()).ok().unwrap())
+        .ok()
+        .unwrap();
+    assert_eq!(sys::notify_wait(event, sys::clock()), Err(Error::TimedOut));
+    factory
+        .try_send(Message::try_from_bytes(&[11, 0, 0, 0, 0, 0, 0, 0]).unwrap())
+        .unwrap();
+    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1));
+    pump(&mut b, 1);
+    let mut reply = factory.receive(limit()).unwrap();
+    let renderer = Native::adopt(reply.take_handle(0).unwrap()).ok().unwrap();
+    let _ = sys::notify_wait(event, sys::clock());
+    assert!(!b.has_pending_work());
+    drop(renderer);
+    assert_eq!(sys::notify_wait(event, sys::clock()), Ok(1));
+    pump(&mut b, 2);
+    cleanup(&mut b);
+    sys::log("agx broker: endpoint arrivals and closure wake the owner");
 }
 fn namespaces_and_waits() {
     let (mut b, factory) = setup();
@@ -361,7 +393,7 @@ fn backpressure_and_failure() {
     );
 }
 fn connect_failure_and_roles() {
-    let mut b = Broker::new(Cpu::new(), Native).ok().unwrap();
+    let mut b = Broker::new(Cpu::new(), native()).ok().unwrap();
     let (client, server) = Channel::pair().unwrap();
     let filler = server.try_duplicate(rights::ALL).unwrap();
     b.add_factory(server).ok().unwrap();
@@ -436,6 +468,7 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(message.handle_count(), 4);
     let system = message.take_handle(1).unwrap();
     cap_checks();
+    arrivals_wake_the_owner();
     namespaces_and_waits();
     memory_grants();
     backpressure_and_failure();

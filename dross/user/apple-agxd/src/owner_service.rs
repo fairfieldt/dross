@@ -15,6 +15,11 @@ use dross_rt::{
     println, sys,
 };
 
+/// Longest wait between passes with nothing outstanding; arriving calls end it early.
+const IDLE_POLL_NS: u64 = 1_000_000;
+/// Wait between passes while calls are deferred or GPU jobs are in flight.
+const BUSY_POLL_NS: u64 = 100_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
     realm: u64,
@@ -55,7 +60,7 @@ fn park<T>(event: Handle, custody: &T) -> ! {
 }
 
 fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: Option<crate::terminal_owner::Endpoint>) -> Result<(), Error> {
-    let mut broker = Broker::new(hardware, Native).map_err(|_| Error::NoMemory)?;
+    let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
         .map_err(|_| Error::AccessDenied)?;
@@ -145,9 +150,11 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             );
             println!("agx service: broker timing {:?}", broker.timings());
         }
-        // The hardware path initially polls. Every pass remains bounded; no
-        // client endpoint or firmware wait can block another connection.
-        let _ = sys::notify_wait(event, sys::after_ms(1));
+        // Endpoints wake this wait when a call arrives. GPU completion is still
+        // polled, so poll sooner while work is outstanding. Every pass remains
+        // bounded; no client endpoint or firmware wait can block another one.
+        let wait = if broker.has_pending_work() { BUSY_POLL_NS } else { IDLE_POLL_NS };
+        let _ = sys::notify_wait(event, sys::clock().saturating_add(wait));
     }
 }
 
