@@ -199,7 +199,7 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
     let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
     let sid = u32::from_be_bytes(iommu[4..].try_into().unwrap());
-    let group = crate::iommu::register_asc(asc.starting_address as u64 + 0x44, (dart_base, sid), interrupt_of(&dart).expect("MTP fault IRQ"));
+    let Ok(group) = crate::iommu::register_asc(asc.starting_address as u64 + 0x44, (dart_base, sid), interrupt_of(&dart).expect("MTP fault IRQ")) else { return; };
     let mut physical = |name: &str, base: u64, size: u64| {
         assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
         WINDOWS.lock().push((base, size));
@@ -259,7 +259,7 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
                 let register = pmgr.children().find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(power as usize))?;
                 Some(pmgr.reg()?.next()?.starting_address as u64 + register.reg()?.next()?.starting_address as u64)
             }).expect("USB PMGR register");
-        let group = crate::iommu::register(base, power, streams, fault_irq.unwrap());
+        let Ok(group) = crate::iommu::register(base, power, streams, fault_irq.unwrap()) else { continue; };
         WINDOWS.lock().push((base, 0x10000));
         text.push_str(&format!("@resource/apple-usb-{index}-mmio\n@resource/apple-usb-{index}-irq\n@resource/apple-usb-{index}-dma\napple-usb-{index}-base {base}\napple-usb-{index}-irq {source}\napple-usb-{index}-dma {group}\napple-usb-{index}-granule 16384\n"));
         handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size: 0x10000 }))));

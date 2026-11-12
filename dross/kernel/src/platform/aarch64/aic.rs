@@ -8,6 +8,10 @@ use crate::ipc::Notification;
 use dross_abi::{Error, io};
 use spin::{Mutex, Once};
 
+#[path = "aic_sio.rs"]
+mod sio_source;
+pub(crate) use sio_source::SioFaultSource;
+
 const IRQ_CFG: u64 = 0x2000;
 struct Controller {
     base: u64,
@@ -16,6 +20,7 @@ struct Controller {
     sw_clear: u64,
     mask_set: u64,
     mask_clear: u64,
+    sio_fault: Option<SioFaultSource>,
 }
 static CONTROLLER: Once<Controller> = Once::new();
 struct Binding {
@@ -45,7 +50,8 @@ pub fn init(node: fdt::node::FdtNode<'_, '_>) {
     let bitmap_bytes = maximum as u64 / 8;
     let sw_set = IRQ_CFG + 4 * maximum as u64;
     let ic = Controller { base, event, sources, sw_clear: sw_set + bitmap_bytes,
-        mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3 };
+        mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3,
+        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources) };
     assert!(ic.mask_clear + bitmap_bytes <= core_bytes, "AIC register range");
     BINDINGS.lock().resize_with(sources as usize, || None);
     for word in 0..sources.div_ceil(32) as u64 {
@@ -179,3 +185,5 @@ pub fn send_ipi(affinity: u32, sgi: u64) {
         }
     }
 }
+
+pub(crate) fn sio_fault_source() -> Option<SioFaultSource> { controller().sio_fault }

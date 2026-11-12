@@ -70,7 +70,7 @@ These software limits cannot recover a stalled MMIO access or prove an IRQ bound
 
 Distinct syscall118 (`SIO_ADMAC_DENY`), never AP88 syscall117, accepts only
 CLAIM/ADVANCE/QUERY with exact zero/exact-size operands. QUERY copies a536-byte
-encoded receipt outside Gate; it does not refresh hardware. Kind::SioAdmacDeny
+encoded receipt outside Gate; its tail observes only the reserved AIC fault level. Kind::SioAdmacDeny
 has exact scope0x81120200,size1; RESOURCE_SUB refuses it. Its sole initial grant
 is READ|WRITE|TRANSFER, without DUPLICATE/MAP/DMA/IRQ. After CLAIM the exact slot
 is READ|WRITE. The outer descriptor is READ|WAIT|TRANSFER. No raw DART MMIO or IRQ
@@ -78,15 +78,41 @@ is exported. The existing twenty-page transport reporter remains RO and trusted;
 its source and grant bytes are unchanged. New MEM_PHYSICAL requests overlapping
 the whole SIO DART0x4000 aperture are denied while this owner is reserved.
 
-A preallocated static fault latch and 769/760 ownership publish before MMIO maps
-or owner construction. Both sources are masked with the existing reserved AIC
-helper. AIC event acknowledgement masks delivery before `handle_fault`; audio
-only records the first source/time and duplicate bit. It never reads/clears DART
-ERROR/ERROR_MASK, acknowledges another SID, unmasks, allocates, logs or takes Gate
-in the IRQ handler. Any shared769 fault, including another SID, permanently
-refuses further transaction work.760 remains reserved/masked; this is not an
-ADMAC IRQ handler or proof of an idle channel. IRQs before the admitted reservation
-are outside this owner; the two guarded preimages still require no ERROR FLAG.
+A preallocated static fault latch and 769/760 ownership publish before device
+maps or owner construction. Both sources remain masked throughout; no arm or
+rearm transition can reopen a faulted source. The fixed AICv2 HW_STATE view is
+created from the already mapped controller at boot, with range/source checks.
+It reads only source 769 before/after every native read/store/barrier, at clock
+checks, and before an ADVANCE/QUERY receipt. It records the first source/time,
+then refuses further raw actions permanently, without another device read.
+No DART ERROR reread/ack, global clear, foreign event dispatch, per-call mapping,
+allocation, IRQ routing change, or DAIF modification occurs. Controller device
+Gate acquisition is nonblocking; no AIC observation occurs under handle, binding,
+or registry locks. The existing event handler still accepts an already-delivered
+reserved event without locking or MMIO. Source 760 stays reserved/masked.
+
+The geometry follows Linux `067c5c24cef23d913b67eaaf71ae67e7169a6620`
+[irq-apple-aic.c](https://github.com/torvalds/linux/blob/067c5c24cef23d913b67eaaf71ae67e7169a6620/drivers/irqchip/irq-apple-aic.c#L132):
+HW_STATE starts at `0x2000 + 4*MAX_IRQ + 4*(MAX_IRQ/8)`, with word
+`769/32`, bit `769%32`. The pinned J413 DT declares IRQ769 level-high (4).
+The pinned `apple-dart.c` T8110 handler tests ERROR_FLAG and explicitly writes
+ERROR and ERROR_STREAMS to acknowledge; the deny owner never does either.
+These are source evidence for a retained level, not physical proof of its
+persistence or masked visibility on this chip. HW_STATE observes a level, not a
+history of pulses. Short pulses between samples, signal propagation, physical
+latency and stalled MMIO remain unqualified. Success is a completed sampled
+transaction, never an atomic liveness-to-IPC guarantee or DMA/wake/high authority.
+
+Bootstrap checks the actual legacy DART registry, then reserves the complete
+`0x235004000..0x235008000` aperture and IRQ769/760 under that same registry lock
+before grant publication. Existing conflicts refuse the grant; subsequent USB or
+ASC registration conflicts return AccessDenied, including a different SID or
+partially overlapping aperture. LegacyDomain lookup uses the same exclusion
+before any device construction. Nonconflicting groups retain their behavior.
+This is initial boot resource registration, before user IRQ bindings exist;
+there is no claim of atomic runtime AIC binding versus reservation. The registry
+never calls AIC or a native owner while holding its lock; fault fast paths reach
+SIO/PCIe before the legacy GROUPS lock.
 
 Exact strong Process/resource identities and permanent admission/closing bits
 survive handle reuse and owner death. The original Process dying flag has Release

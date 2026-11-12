@@ -44,10 +44,11 @@ fn phandles_valid(tree: &fdt::Fdt<'_>) -> bool {
 pub(super) fn admitted(tree: &fdt::Fdt<'_>) -> bool {
     inventory::inspect(tree, crate::mem::overlaps_ram).is_ok()
         && phandles_valid(tree)
+        && crate::iommu::sio_available()
         && !crate::mem::overlaps_ram(0x235004000, 0x4000)
 }
 pub(crate) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
-    if !admitted(tree) {
+    if !admitted(tree) || !crate::iommu::reserve_sio() {
         return;
     }
     if ISSUED
@@ -56,7 +57,7 @@ pub(crate) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     {
         return;
     }
-    native::register();
+    if !native::register() { return; }
     let grant = Entry::with_rights(
         Object::Resource(Arc::new(Resource {
             kind: Kind::SioAdmacDeny,

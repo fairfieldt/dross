@@ -10,7 +10,8 @@ use spin::Once;
 static RESERVED: AtomicBool = AtomicBool::new(false);
 static FAULT: FaultLatch = FaultLatch::new();
 static OWNER: Once<Controller<Native>> = Once::new();
-pub(super) fn register() {
+pub(super) fn register() -> bool {
+    let Some(source) = crate::irq::sio_fault_source() else { return false; };
     // Preallocated once, before any DART access or CLAIM. Mappings, the owner
     // and both reservations persist until reboot. No DMA/page-table allocation.
     RESERVED.store(true, Ordering::Release);
@@ -21,6 +22,8 @@ pub(super) fn register() {
                     crate::mem::map_mmio(0x23b700000, 4096),
                     crate::mem::map_mmio(0x23c100000, 4096),
                     crate::mem::map_mmio(0x235004000, 8192),
+                    source,
+                    &FAULT,
                 )
             },
             &FAULT,
@@ -29,6 +32,10 @@ pub(super) fn register() {
     for source in [769, 760] {
         crate::irq::mask_reserved_dart_irq(source)
     }
+    // Never unmask either source. Observe the hardware level even during SVC,
+    // when exception masks prevent normal AIC delivery. No arm can reopen it.
+    if source.asserted() { handle_fault(769); }
+    true
 }
 pub(super) fn controller() -> Option<&'static Controller<Native>> {
     OWNER.get()
@@ -63,17 +70,28 @@ pub(super) struct Native {
     power: u64,
     gpio: u64,
     dart: u64,
+    source: crate::irq::SioFaultSource,
+    latch: &'static FaultLatch,
 }
 impl Native {
-    pub(super) unsafe fn from_admitted_views(power: u64, gpio: u64, dart: u64) -> Self {
-        Self { power, gpio, dart }
+    pub(super) unsafe fn from_admitted_views(power: u64, gpio: u64, dart: u64, source: crate::irq::SioFaultSource, latch: &'static FaultLatch) -> Self {
+        Self { power, gpio, dart, source, latch }
+    }
+    fn observe(&self) -> Result<(), ()> {
+        if !self.latch.pending() && self.source.asserted() {
+            self.latch.record(IrqRecord { source: 769, at_ns: crate::time::now_ns(), ..IrqRecord::default() });
+        }
+        if self.latch.pending() { Err(()) } else { Ok(()) }
     }
 }
 impl Io for Native {
+    fn observe_fault(&mut self) { let _ = self.observe(); }
     fn now(&mut self) -> u64 {
+        self.observe_fault();
         crate::time::now_ns()
     }
     fn read(&mut self, r: Read) -> Result<u32, ()> {
+        self.observe()?;
         let address = match r {
             Read::Power(o)
                 if [
@@ -99,9 +117,11 @@ impl Io for Native {
         io::device_fence();
         let v = io::read32(address);
         io::device_fence();
+        self.observe()?;
         Ok(v)
     }
     fn store(&mut self, s: Store) -> Result<(), ()> {
+        self.observe()?;
         let (offset, value) = match s {
             Store::DenySid2 => (0x1008, 0),
             Store::FlushSid2 => (0x80, 0x102),
@@ -111,9 +131,10 @@ impl Io for Native {
         io::device_fence();
         io::write32(self.dart + offset, value);
         io::device_fence();
-        Ok(())
+        self.observe()
     }
     fn barrier(&mut self, b: Barrier) -> Result<(), ()> {
+        self.observe()?;
         #[cfg(target_arch = "aarch64")]
         unsafe {
             match b {
@@ -130,6 +151,6 @@ impl Io for Native {
             let _ = b;
             io::device_fence();
         }
-        Ok(())
+        self.observe()
     }
 }

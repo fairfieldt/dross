@@ -29,7 +29,7 @@ def main():
  def run(name,cmd,env=None,expect=0,marker=None):
   t=time.monotonic();path=evidence/(name+'.log');env=dict(os.environ,**(env or{}))
   with path.open('w')as log:r=subprocess.run(list(map(str,cmd)),cwd=ROOT/'dross',env=env,stdout=log,stderr=subprocess.STDOUT,timeout=180)
-  record={'name':name,'argv':list(map(str,cmd)),'cwd':str(ROOT/'dross'),'returncode':r.returncode,'expected':expect,'seconds':time.monotonic()-t,'log_sha256':sha(path),'env':{k:v for k,v in env.items()if k in['SIO_DENY_DTB','SIO_DENY_CONTROL_SOURCE','DROSS_A64_INIT','DROSS_RV_INIT']}}
+  record={'name':name,'argv':list(map(str,cmd)),'cwd':str(ROOT/'dross'),'returncode':r.returncode,'expected':expect,'seconds':time.monotonic()-t,'log_sha256':sha(path),'env':{k:v for k,v in env.items()if k in['SIO_DENY_DTB','SIO_DENY_CONTROL_SOURCE','SIO_DENY_BOOTSTRAP_SOURCE','SIO_DENY_GROUP_SOURCE','DROSS_A64_INIT','DROSS_RV_INIT']}}
   records.append(record);(evidence/'commands.json').write_text(json.dumps(records,indent=2)+'\n')
   assert r.returncode==expect and(marker is None or marker in path.read_text()),name
  def core_test(name,text,test,marker):
@@ -47,7 +47,7 @@ def main():
  try:
   run('core-build',['rustc','--edition=2024','--test',here/'deny.rs','-o',work/'core-tests'])
   run('core-tests',[work/'core-tests','--test-threads=1'],marker='17 passed; 0 failed')
-  run('wrappers',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],env={'SIO_DENY_DTB':str(a.dtb.resolve())},marker='14 passed; 0 failed')
+  run('wrappers',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],env={'SIO_DENY_DTB':str(a.dtb.resolve())},marker='17 passed; 0 failed')
   core=(module/'core.rs').read_text()
   assert core.count('v[10..14] != PARAMS')==1
   core_test('weak-params',core.replace('v[10..14] != PARAMS','(v[10] >> 24 & 15 != 14 || v[13] & 0x1ff != 16)'), 'exact_four_params_reject_compatible_page_sid_but_other_unqualified_layouts','test result: FAILED. 0 passed; 1 failed')
@@ -66,6 +66,16 @@ def main():
   wrapper_test('omit-tail','control.rs',old,'// rejected control: post-unlock tail missing','tests::actual_handle_close_during_io_or_final_success_retains_and_suppresses_receipt')
   wrapper_test('late-reservation','native.rs','RESERVED.store(true, Ordering::Release);','// rejected control: no early reservation','tests::actual_native_reserves_and_latches_early_irq_before_mmio_views_publish')
   wrapper_test('omit-death-io-adapter','control.rs','&mut live,','io,','tests::published_process_death_inside_guard_stops_io_before_later_loss_hook')
+  wrapper_test('old-masked-fault-gap','native.rs','self.source.asserted()','false','native_fault_tests::actual_masked_level_path_catches_preclaim_final_audit_and_query_faults')
+  directory=work/'controls'/'old-group-admission';directory.mkdir(parents=True)
+  bootstrap=(module/'bootstrap.rs').read_text().replace('&& crate::iommu::sio_available()','').replace(' || !crate::iommu::reserve_sio()','').replace('#[path = "../audio_transport_inventory.rs"]','#[path = '+json.dumps(str(module.parent/'audio_transport_inventory.rs'))+']')
+  p=directory/'bootstrap.rs';p.write_text(bootstrap)
+  controls.append({'name':'old-group-admission','sources':{str(p.relative_to(work)):sha(p)}})
+  run('old-group-admission-rejected',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','bootstrap_tests::actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource','--','--exact','--test-threads=1'],env={'SIO_DENY_BOOTSTRAP_SOURCE':str(p),'SIO_DENY_DTB':str(a.dtb.resolve())},expect=101,marker='MTP -> SIO SID2 must exclude deny admission')
+  directory=work/'controls'/'later-registration';directory.mkdir(parents=True)
+  p=directory/'dart_groups.rs';old='if r.sio_reserved && conflicts(&streams, irq)';group=(module.parent/'dart_groups.rs').read_text();assert group.count(old)==1;p.write_text(group.replace(old,'if false && conflicts(&streams, irq)'))
+  controls.append({'name':'later-registration','sources':{str(p.relative_to(work)):sha(p)}})
+  run('later-registration-rejected',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','bootstrap_tests::actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource','--','--exact','--test-threads=1'],env={'SIO_DENY_GROUP_SOURCE':str(p),'SIO_DENY_DTB':str(a.dtb.resolve())},expect=101,marker='later MTP registration must not escape reservation')
   run('a64-core',['rustc','--edition=2024','--target','aarch64-unknown-none','--crate-type','rlib','--crate-name','sio_admac_deny',here/'a64.rs','-o',work/'deny.rlib'])
   # The existing exact RO capsule remains byte-compatible; actual grant tests
   # still prove no Physical/WRITE/IRQ/DMA rights in its twenty Memory grants.
