@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
 use oscar_wgpu::Gpu;
-use wgpu::util::DeviceExt;
+#[path = "composition_metrics.rs"]
+mod metrics;
+pub use metrics::Stages;
+use std::time::Instant;
 const MAX_WORDS: usize = oscar_desktop::server::TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 65536;
 const SHADER: &str = include_str!("composition.wgsl");
@@ -163,6 +166,34 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+fn init_buffer(
+    device: &wgpu::Device,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+    stages: &mut Stages,
+) -> wgpu::Buffer {
+    // Same mapped-at-creation staging path as DeviceExt::create_buffer_init.
+    let started = Instant::now();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: contents.len().max(4).next_multiple_of(4) as u64,
+        usage,
+        mapped_at_creation: true,
+    });
+    stages.resources_ns += started.elapsed().as_nanos();
+    let started = Instant::now();
+    buffer
+        .get_mapped_range_mut(..)
+        .expect("new buffer mapping")
+        .slice(..contents.len())
+        .copy_from_slice(contents);
+    stages.upload_fill_ns += started.elapsed().as_nanos();
+    let started = Instant::now();
+    buffer.unmap();
+    stages.unmap_ns += started.elapsed().as_nanos();
+    buffer
+}
+
 fn batch_end(draws: &[[u32; 12]], first: usize) -> usize {
     let mut end = first;
     let mut work = 0;
@@ -186,6 +217,7 @@ pub struct Renderer {
     width: u32,
     height: u32,
     pub max_submission_ns: u128,
+    pub stages: Stages,
 }
 impl Renderer {
     pub fn new(gpu: Gpu, width: u32, height: u32) -> Result<Self> {
@@ -276,23 +308,28 @@ impl Renderer {
             width,
             height,
             max_submission_ns: 0,
+            stages: Stages::default(),
         })
     }
     pub fn render(&mut self, frame: &Frame) -> Result<Vec<u32>> {
+        let whole = Instant::now();
+        self.stages = Stages::default();
         self.max_submission_ns = 0;
+        let packed = Instant::now();
         frame.check()?;
         ensure!(
             (frame.width, frame.height) == (self.width, self.height),
             "frame dimensions changed"
         );
         let device = &self.gpu.device;
-        let source = bytes(if frame.words.is_empty() {
+        let packed_source = bytes(if frame.words.is_empty() {
             &[0]
         } else {
             &frame.words
         });
         ensure!(
-            source.len() as u64 <= u64::from(device.limits().max_storage_buffer_binding_size),
+            packed_source.len() as u64
+                <= u64::from(device.limits().max_storage_buffer_binding_size),
             "snapshot storage limit"
         );
         let stride =
@@ -301,16 +338,22 @@ impl Renderer {
         for (i, d) in frame.draws.iter().enumerate() {
             params[i * stride..i * stride + 48].copy_from_slice(&bytes(d));
         }
-        let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: &source,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: &params,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        self.stages.pack_ns += packed.elapsed().as_nanos();
+        self.stages.upload_bytes = (packed_source.len() + params.len()) as u64;
+        let params_bytes = params;
+        let source = init_buffer(
+            device,
+            &packed_source,
+            wgpu::BufferUsages::STORAGE,
+            &mut self.stages,
+        );
+        let params = init_buffer(
+            device,
+            &params_bytes,
+            wgpu::BufferUsages::UNIFORM,
+            &mut self.stages,
+        );
+        let resource_started = Instant::now();
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
@@ -333,9 +376,11 @@ impl Renderer {
                 },
             ],
         });
+        self.stages.resources_ns += resource_started.elapsed().as_nanos();
         let mut first = 0;
         while first < frame.draws.len() {
             let end = batch_end(&frame.draws, first);
+            let encoded = Instant::now();
             let mut encoder = device.create_command_encoder(&Default::default());
             for i in first..end {
                 // Separate passes give overlapping draws a storage dependency.
@@ -345,34 +390,73 @@ impl Renderer {
                 let d = frame.draws[i];
                 pass.dispatch_workgroups(d[2].div_ceil(8), d[3].div_ceil(8), 1);
             }
-            let started = std::time::Instant::now();
-            self.gpu.wait(self.gpu.queue.submit([encoder.finish()]));
-            self.max_submission_ns = self.max_submission_ns.max(started.elapsed().as_nanos());
+            self.stages.encode_ns += encoded.elapsed().as_nanos();
+            self.stages.dispatches += (end - first) as u64;
+            let maximum = Instant::now();
+            let finished = Instant::now();
+            let command = encoder.finish();
+            self.stages.finish_ns += finished.elapsed().as_nanos();
+            let submitted = Instant::now();
+            let index = self.gpu.queue.submit([command]);
+            self.stages.submit_ns += submitted.elapsed().as_nanos();
+            let waited = Instant::now();
+            self.gpu.wait(index);
+            self.stages.wait_ns += waited.elapsed().as_nanos();
+            self.stages.submissions += 1;
+            self.max_submission_ns = self.max_submission_ns.max(maximum.elapsed().as_nanos());
             first = end;
         }
         let size = u64::from(self.width) * u64::from(self.height) * 4;
+        let encoded = Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, size);
-        let started = std::time::Instant::now();
-        let submission = self.gpu.queue.submit([encoder.finish()]);
+        self.stages.encode_ns += encoded.elapsed().as_nanos();
+        self.stages.readback_bytes = size;
+        let started = Instant::now();
+        let finished = Instant::now();
+        let command = encoder.finish();
+        self.stages.finish_ns += finished.elapsed().as_nanos();
+        let submitted = Instant::now();
+        let submission = self.gpu.queue.submit([command]);
+        self.stages.submit_ns += submitted.elapsed().as_nanos();
+        self.stages.submissions += 1;
+        let mapped = Instant::now();
         let (send, recv) = std::sync::mpsc::channel();
         self.readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = send.send(r);
             });
+        self.stages.map_ns += mapped.elapsed().as_nanos();
+        let waited = Instant::now();
         self.gpu.wait(submission);
+        self.stages.wait_ns += waited.elapsed().as_nanos();
         self.max_submission_ns = self.max_submission_ns.max(started.elapsed().as_nanos());
+        let mapped = Instant::now();
         recv.recv_timeout(std::time::Duration::from_millis(500))??;
         let data = self.readback.slice(..).get_mapped_range()?;
+        self.stages.map_ns += mapped.elapsed().as_nanos();
+        let decoded = Instant::now();
         let result = data
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| u32::from_le_bytes(*b))
             .collect();
+        self.stages.decode_ns += decoded.elapsed().as_nanos();
+        let unmapped = Instant::now();
         drop(data);
         self.readback.unmap();
+        self.stages.unmap_ns += unmapped.elapsed().as_nanos();
+        let retired = Instant::now();
+        drop(bindings);
+        drop(params);
+        drop(source);
+        drop(params_bytes);
+        drop(packed_source);
+        self.stages.retire_ns += retired.elapsed().as_nanos();
+        self.stages.max_submission_ns = self.max_submission_ns;
+        self.stages.total_ns = whole.elapsed().as_nanos();
         Ok(result)
     }
 }

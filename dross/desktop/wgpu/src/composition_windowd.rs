@@ -63,6 +63,8 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
     let started = Instant::now();
 
     let mut samples = Vec::with_capacity(8192);
+    let mut stage_samples = Vec::with_capacity(8192);
+    let mut reference_samples = Vec::with_capacity(8192);
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(
         b,
         oscar_desktop::server::TOTAL_PIXELS,
@@ -74,9 +76,11 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
             if !server.is_dirty() {
                 return Ok(());
             }
+            let reference_started = Instant::now();
             if let Some(c) = &mut reference {
                 server.paint_reference(c);
             }
+            reference_samples.push(reference_started.elapsed().as_nanos());
             let start = Instant::now();
             let (record_ns, render_ns, present_ns, max_submit_ns) =
                 if let Some(renderer) = &mut renderer {
@@ -89,6 +93,7 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
                         eprintln!("composition: {e:#}");
                         dross_rt::Error::InvalidArgs
                     })?;
+                    stage_samples.push(renderer.stages);
                     let rendered = Instant::now();
                     if let Some(c) = &reference {
                         if pixels != c.pixels() {
@@ -145,6 +150,17 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
     for (i, (elapsed, record, render, publish, total, max_submit)) in samples.iter().enumerate() {
         eprintln!(
             "composition-csv: {mode},{i},{elapsed},{record},{render},{publish},{total},{max_submit}"
+        );
+    }
+    eprintln!(
+        "composition-stages: frame,reference_ns,{}",
+        composition::Stages::HEADER
+    );
+    for (i, stage) in stage_samples.iter().enumerate() {
+        eprintln!(
+            "composition-stages: {i},{},{}",
+            reference_samples[i],
+            stage.csv()
         );
     }
     ensure!(
