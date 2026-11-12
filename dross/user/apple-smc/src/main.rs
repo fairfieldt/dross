@@ -7,7 +7,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
-use apple_smc::{lid, radio};
+use apple_smc::{lid, radio, restart};
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
@@ -287,6 +287,71 @@ impl lid::Source for Smc {
         command.decode(self.id, reply, metadata)
     }
 }
+impl restart::Source for Smc {
+    fn now(&mut self) -> u64 {
+        self.radio_now()
+    }
+    fn transaction(
+        &mut self,
+        command: restart::Command,
+        deadline: u64,
+    ) -> Result<restart::Completion, restart::Fault> {
+        self.radio_check(deadline);
+        self.id = self.id.wrapping_add(1) & 15;
+        let Some(message) = command.message(self.id) else {
+            self.retain_radio_fault("SMC: invalid fixed restart command; raw owner retained");
+        };
+        let payload = command
+            .payload()
+            .map(|b| (self.shared, u32::from_le_bytes(b)));
+        if command.action() == restart::Action::Restart {
+            println!("SMC restart: fixed MBSE phra publication attempt");
+        }
+        if let Err(error) =
+            self.rt
+                .send_checked(0x20, message, payload, &mut self.radio_clock, deadline)
+        {
+            self.radio_transport_fault(error);
+        }
+        let reply = loop {
+            self.radio_check(deadline);
+            if let Err(error) = self.rt.work_checked(&mut self.radio_clock, deadline) {
+                self.radio_transport_fault(error);
+            }
+            if let Some((ep, message)) = self.rt.receive() {
+                self.radio_check(deadline);
+                if ep != 0x20 {
+                    self.retain_radio_fault("SMC: restart unexpected endpoint; raw owner retained");
+                }
+                if message & 255 == 0x18 {
+                    if !lid::known_notification(message) {
+                        self.retain_radio_fault(
+                            "SMC: restart unknown notification; raw owner retained",
+                        );
+                    }
+                    continue;
+                }
+                break message;
+            }
+            sleep(1);
+        };
+        if (reply >> 12) & 15 != self.id as u64 {
+            self.retain_radio_fault("SMC: restart correlation failure; raw owner retained");
+        }
+        let metadata = if command.action() == restart::Action::Metadata && reply & 255 == 0 {
+            self.radio_check(deadline);
+            io::device_fence();
+            let info = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+            self.radio_check(deadline);
+            println!("SMC restart: MBSE metadata raw={info:02x?}");
+            Some(info)
+        } else {
+            None
+        };
+        self.radio_check(deadline);
+        command.decode(self.id, reply, metadata)
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
     let mailbox = mapping(&b, "mailbox");
@@ -335,6 +400,19 @@ fn main(boot: Handle) -> i32 {
     let mut hottest: Option<([u8; 4], f32)> = None;
     let mut valid_temperatures = 0;
     let mut power = b.handle("power");
+    let mut restart = b.handle("restart").and_then(|channel| {
+        if !restart::profile_matches(b.value_u64("chip"), b.value("board")) {
+            let _ = sys::close(channel);
+            return None;
+        }
+        match restart::Service::new(channel) {
+            Ok(service) => Some(service),
+            Err(_) => {
+                let _ = sys::close(channel);
+                None
+            }
+        }
+    });
     let mut battery_sampler = powerd::smc::Sampler::new();
     let mut radio = b.handle("radio").and_then(|channel| {
         if !radio::profile_matches(
@@ -377,6 +455,10 @@ fn main(boot: Handle) -> i32 {
     let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
     loop {
         smc.rt.work();
+        if let Some(restart)=&mut restart {
+            restart.step(&mut smc);
+            if restart.consumed() {smc.retain_radio_fault("SMC: terminal restart consumed; raw owner retained, no further SMC commands");}
+        }
         let mut mtp_reset = false;
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];

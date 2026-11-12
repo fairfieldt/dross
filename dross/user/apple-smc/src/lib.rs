@@ -3,3 +3,4 @@
 #![no_std]
 pub mod lid;
 pub mod radio;
+pub mod restart;

@@ -1,0 +1,35 @@
+[package]
+name = "power-restartcheck"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+autobins = false
+[workspace]
+[features]
+default = []
+native = ["dross-rt/runtime"]
+[dependencies]
+powerd = { path = "../..", default-features = false }
+apple-smc = { path = "../../../apple-smc", default-features = false }
+dross-rt = { path = "../../../rt", default-features = false }
+dross-abi = { path = "../../../../abi" }
+[[bin]]
+name = "power-restart-cpu"
+path = "../../fixtures/restart_native.rs"
+required-features = ["native"]
+test = false
+bench = false
+[[bin]]
+name = "power-restartcheck"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+[profile.release]
+panic = "abort"
+debug = 0
+[[bin]]
+name = "restart-codec-projection"
+path = "src/codec.rs"
+test = false
+bench = false

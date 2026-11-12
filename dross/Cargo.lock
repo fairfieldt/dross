@@ -415,6 +415,7 @@ dependencies = [
  "acpi-tables",
  "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]
