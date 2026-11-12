@@ -7,16 +7,20 @@ use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
 #[path = "../power.rs"]
 mod power;
 fn main() {
-    #[cfg(target_os = "dross")]
+    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
     let b = dross_native_mesa::take_bootstrap().expect("windowd bootstrap");
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    let b = dross_native_vulkan::take_bootstrap().expect("windowd bootstrap");
     #[cfg(not(target_os = "dross"))]
     let b = {
         let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
         let _ = sys::close(Handle(1));
         b
     };
-    #[cfg(target_os = "dross")]
+    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
     dross_native_mesa::initialize(&b).expect("native compositor GPU connection");
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
     let width = b
         .value_u64("width")
         .and_then(|v| u32::try_from(v).ok())

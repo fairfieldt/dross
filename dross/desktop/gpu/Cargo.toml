@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+default = ["honeykrisp"]
+honeykrisp = ["dross-native-vulkan/honeykrisp"]
+turnip = ["dross-native-vulkan/turnip", "dep:dross-native-turnip"]
+
 [dependencies]
 anyhow = "1"
 ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
@@ -15,8 +20,17 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 
 [target.'cfg(not(target_os = "dross"))'.dependencies]
 ash = { version = "0.38", features = ["loaded"] }
-[target.'cfg(target_os = "dross")'.dependencies]
+[target.'cfg(all(target_os = "dross", not(target_arch = "aarch64")))'.dependencies]
 dross-native-mesa = { path = "../../toolchain/native-mesa" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+dross-native-vulkan = { path = "../../toolchain/native-vulkan", default-features = false }
+dross-native-turnip = { path = "../../toolchain/native-turnip", optional = true }
+
+[[bin]]
+name = "oscar-adreno-compositorcheck"
+path = "src/bin/oscar-adreno-compositorcheck.rs"
+required-features = ["turnip"]

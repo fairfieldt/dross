@@ -1499,6 +1499,8 @@ dependencies = [
  "ash",
  "dross-abi",
  "dross-native-mesa",
+ "dross-native-turnip",
+ "dross-native-vulkan",
  "dross-rt",
  "noto-sans-mono-bitmap",
  "oscar-desktop",
