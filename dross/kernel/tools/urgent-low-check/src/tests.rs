@@ -1,6 +1,6 @@
 use crate::*;use super::*;
 fn reset(){for b in [&USED,&ACTIVE,&FRAME_VALID,&IN_TIMER,&DONE,&RUNNING,&FIRED]{b.store(false,Relaxed)}for a in [&EPOCH,&DUE,&PC,&PSTATE,&IRQ_NS,&START,&END,&CPU,&CLOCK,&EVENT]{a.store(0,Relaxed)}}
-fn trial(mode:u64)->bool{reset();let work=prepare().unwrap();EVENT.store(mode,Relaxed);RUNNING.store(true,Relaxed);std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run(work,1,100_000_000))).is_ok()}
+fn trial(mode:u64)->bool{reset();let work=prepare().unwrap();EVENT.store(mode,Relaxed);RUNNING.store(true,Relaxed);match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run(work,1,100_000_000))){Ok(())=>true,Err(p)=>{assert_eq!(p.downcast_ref::<&str>(),Some(&"terminal"));false}}}
 #[test]fn same_original_epoch_urgent_timer_completes_before_freeze(){assert!(trial(1));assert!(DONE.load(Relaxed));assert_eq!(PC.load(Relaxed),0x1234);assert_eq!(PSTATE.load(Relaxed),0x385);assert_eq!(END.load(Relaxed),100_000_003);assert!(!ACTIVE.load(Relaxed));assert!(!IN_TIMER.load(Relaxed));assert!(prepare().is_err());}
 #[test]fn ordinary_delivery_cannot_pass(){assert!(!trial(2));}
 #[test]fn missing_preentry_marker_cannot_pass(){assert!(!trial(3));}

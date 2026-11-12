@@ -12,12 +12,14 @@ accepted only for CPU/source checks and does not supply Apple evidence. Loader
 support and a physical packet are intentionally left for review.
 
 The existing native low capability, resource, process, handle and epoch are
-unchanged. Before the first LOW_CHECK, the private wrapper consumes its boot
+unchanged. Before the first epoch1 LOW_CHECK, the private wrapper consumes its boot
 one-shot and allocates, initializes and pre-reads a private nonpaged4KiB Memory
 and a heap output buffer. No new descriptor, arbitrary operand, timing duration,
 address or MMIO control is exposed. It calls the original controller request
 unchanged. Allocation failure consumes the shot before arming. Request failure
-parks with the Trial retained. Later LOW_CHECK attempts are refused.
+parks with the Trial retained. Later epoch1 LOW_CHECK attempts are refused. Invalid epochs follow the existing
+controller rejection without consuming the trial, preserving the low client's
+pre-arm epoch0 negative check. Epoch1 still receives the original controller's full process/resource/slot/lease validation before any arm.
 
 After the original successful arm, CPU0 keeps I/F masked and repeatedly calls
 that same Memory::read. Only its existing copy leaf opens F. The private loop
@@ -46,7 +48,10 @@ Immediately after the successful read remasks, the hook freezes without a Gate
 query or pending service. It verifies freeze>=readback and reports one
 `URGENT_LOW_WINDOW_OBSERVED` line containing epoch, original deadline, actual
 interrupted PC/PSTATE, IRQ/action/readback/freeze times and copy count. Its PC
-must be compared with the exact ELF's admitted read/leaf intervals. This is
+must be compared with the exact ELF's admitted read/leaf intervals.
+`classify.py --audit-dir DIR --elf ELF --serial LOG` enforces this binding,
+the single receipt, timestamp order, first epoch and bounded copy count. It
+accepts read-scope PCs or its no-stack memcpy body; other windows are rejected. This is
 stronger than the ordinary userspace Sleep/query observation: success cannot be
 manufactured by a later query completing pending work. The existing low client
 may still perform its ordinary checks afterward, but they are separate receipts.

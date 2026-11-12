@@ -146,7 +146,7 @@ pub(crate) fn request(
     }
     let controller = NATIVE.get().ok_or(Error::NotSupported)?;
     #[cfg(feature="apple-urgent-low-qualification")]
-    let trial = if op == abi::LOW_CHECK { Some(urgent::prepare()?) } else { None };
+    let trial = if op == abi::LOW_CHECK && epoch == 1 { Some(urgent::prepare()?) } else { None };
     let result = controller.request(p, h, op, epoch, feedback);
     #[cfg(feature="apple-urgent-low-qualification")]
     if let Some(trial) = trial {

@@ -39,7 +39,7 @@ def main():
  aic=(ROOT/'dross/kernel/src/platform/aarch64/aic.rs').read_text();branch=aic[aic.index('if timer & 7 == 5 {'):aic.index('if ipi & 1 != 0 {')]
  assert branch.index('urgent::timer_begin')<branch.index('generic_timer::fired')<branch.index('audio_cutoff::timer_irq')<branch.index('urgent::timer_end')
  low=(ROOT/'dross/kernel/src/platform/aarch64/audio_cutoff/low.rs').read_text();assert low.count('urgent::completed')==1;assert low.index('self.last_ns = w.completed_ns;')<low.index('urgent::completed')
- mod=(ROOT/'dross/kernel/src/platform/aarch64/audio_cutoff/mod.rs').read_text();assert mod.index('urgent::prepare()?')<mod.index('let result = controller.request')<mod.index('urgent::run(trial, epoch, due)')
+ mod=(ROOT/'dross/kernel/src/platform/aarch64/audio_cutoff/mod.rs').read_text();assert 'if op == abi::LOW_CHECK && epoch == 1' in mod;assert mod.index('urgent::prepare()?')<mod.index('let result = controller.request')<mod.index('urgent::run(trial, epoch, due)')
  assert src.read_text()==text
  (ev/'acceptance.json').write_text(json.dumps(dict(passed=True,host=16,rejected_controls=len(controls),actual_source_sha256=sha(src),scope='Exact observer/loop with RAM Memory, time, CPU, DAIF and FIQ/Low event adapters; no actual Apple FIQ or MMIO. Terminal is a host unwind adapter. Cross/CPU/codegen checks recorded separately.'),indent=2)+'\n')
 if __name__=='__main__':main()
