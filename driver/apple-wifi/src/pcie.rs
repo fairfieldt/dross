@@ -158,6 +158,10 @@ const RING_ITEM_PRE_V7: [u16; 5] = [40, 32, 24, 16, 32];
 const RX_BUFFERS: usize = 64;
 const RX_BUFFER_BYTES: usize = 2048;
 const CTL_BUFFERS: usize = 8;
+const TX_BUFFERS: usize = 64;
+const TX_BUFFER_BYTES: usize = 2048;
+const FLOW_ITEMS: u16 = 512;
+const FLOW_ITEM_BYTES: u16 = 48;
 const CTL_BUFFER_BYTES: usize = 8192;
 const IOCTL_PKTID: u32 = 0xfffe;
 const IOCTL_MAX: usize = 1518;
@@ -225,6 +229,16 @@ pub struct Device<B: Bus> {
     pending_resp: Option<(u16, i16, Vec<u8>)>,
     pub events: Vec<FwEvent>,
     pub rx_frames: Vec<Vec<u8>>,
+    /// Flow-ring index slots after the two common H2D rings.
+    flow_w_idx: u32,
+    flow_r_idx: u32,
+    idx_stride: u32,
+    flow: Option<Ring>,
+    flow_created: Option<i16>,
+    tx_bufs: usize,
+    tx_busy: [bool; TX_BUFFERS],
+    pub tx_status_errors: u32,
+    pub mac: [u8; 6],
 }
 
 struct Chip<'a, B: Bus> {
@@ -470,6 +484,7 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     let event_bufs = dma.alloc(CTL_BUFFERS * CTL_BUFFER_BYTES, 4096)?;
     let rx_bufs = dma.alloc(RX_BUFFERS * RX_BUFFER_BYTES, 4096)?;
     let ioctl_buf = dma.alloc(4096, 4096)?;
+    let tx_bufs = dma.alloc(TX_BUFFERS * TX_BUFFER_BYTES, 4096)?;
     let mut device = Device {
         bus,
         dma,
@@ -494,6 +509,15 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
         pending_resp: None,
         events: Vec::new(),
         rx_frames: Vec::new(),
+        flow_w_idx: 0,
+        flow_r_idx: 0,
+        idx_stride: 0,
+        flow: None,
+        flow_created: None,
+        tx_bufs,
+        tx_busy: [false; TX_BUFFERS],
+        tx_status_errors: 0,
+        mac: fw.mac,
     };
     device.init_shared()?;
     device.console();
@@ -637,6 +661,9 @@ impl<B: Bus> Device<B> {
             *r += stride;
             mem += 16;
         }
+        self.flow_w_idx = h2d_w;
+        self.flow_r_idx = h2d_r;
+        self.idx_stride = stride;
         // brcmf_pcie_init_scratchbuffers
         let scratch = self.dma.alloc(8, 64)?;
         let ringupd = self.dma.alloc(1024, 64)?;
@@ -675,7 +702,7 @@ impl<B: Bus> Device<B> {
     /// Copy one item into an H2D ring and publish it.
     fn submit(&mut self, id: usize, item: &[u8]) -> Result<()> {
         let (depth, size, w, r_addr, base) = {
-            let ring = &self.rings[id];
+            let ring = if id == 5 { self.flow.as_ref().ok_or(Error::Stale)? } else { &self.rings[id] };
             (ring.depth, ring.item, ring.ours, ring.r_idx, ring.base)
         };
         let r = self.read_idx(r_addr);
@@ -688,9 +715,10 @@ impl<B: Bus> Device<B> {
             self.dma.w8(at + i, 0);
         }
         let next = (w + 1) % depth;
-        self.rings[id].ours = next;
+        let ring = if id == 5 { self.flow.as_mut().unwrap() } else { &mut self.rings[id] };
+        ring.ours = next;
+        let w_addr = ring.w_idx;
         self.bus.dma_release();
-        let w_addr = self.rings[id].w_idx;
         self.write_idx(w_addr, next);
         self.bus.dma_release();
         self.ring_bell();
@@ -785,6 +813,24 @@ impl<B: Bus> Device<B> {
                 self.event(&data);
             }
             0x0a => {} // IOCTLPTR_REQ_ACK
+            0x04 => {
+                // FLOW_RING_CREATE_CMPLT
+                let ring = u16::from_le_bytes(item[10..12].try_into().unwrap());
+                log!(self.bus, "wifi: flow ring {ring} create status {status}");
+                self.flow_created = Some(status);
+            }
+            0x10 => {
+                // TX_STATUS: request ID is the TX packet ID plus one.
+                let index = request.wrapping_sub(1) as usize;
+                if index >= TX_BUFFERS || !self.tx_busy[index] {
+                    log!(self.bus, "wifi: tx status for unknown packet {request}");
+                    return Err(Error::Malformed);
+                }
+                self.tx_busy[index] = false;
+                if status != 0 {
+                    self.tx_status_errors += 1;
+                }
+            }
             0x12 => {
                 // RX_CMPLT
                 let len = u16::from_le_bytes(item[14..16].try_into().unwrap()) as usize;
@@ -1003,6 +1049,83 @@ impl<B: Bus> Device<B> {
             }
             self.bus.sleep_us(1000);
         }
+    }
+
+    /// brcmf_msgbuf_flowring_create for the station's single priority-0 ring.
+    fn create_flow(&mut self, da: [u8; 6]) -> Result<()> {
+        let bytes = FLOW_ITEMS as usize * FLOW_ITEM_BYTES as usize;
+        let base = self.dma.alloc(bytes, 4096)?;
+        self.flow = Some(Ring {
+            base,
+            depth: FLOW_ITEMS,
+            item: FLOW_ITEM_BYTES,
+            ours: 0,
+            w_idx: self.flow_w_idx,
+            r_idx: self.flow_r_idx,
+        });
+        self.write_idx(self.flow_w_idx, 0);
+        let mut item = [0u8; 40];
+        item[0] = 0x03; // MSGBUF_TYPE_FLOW_RING_CREATE
+        item[8..14].copy_from_slice(&da);
+        item[14..20].copy_from_slice(&self.mac);
+        item[20] = 0; // tid for priority 0
+        item[22..24].copy_from_slice(&2u16.to_le_bytes()); // flowid 0 + FLOWRING_IDSTART
+        item[28..30].copy_from_slice(&FLOW_ITEMS.to_le_bytes());
+        item[30..32].copy_from_slice(&FLOW_ITEM_BYTES.to_le_bytes());
+        item[32..40].copy_from_slice(&self.dma.iova(base).to_le_bytes());
+        self.flow_created = None;
+        self.submit(0, &item)?;
+        let start = self.bus.now_ns();
+        while self.flow_created.is_none() {
+            self.poll()?;
+            if self.bus.now_ns() - start > 2_000_000_000 {
+                return Err(Error::TimedOut);
+            }
+            self.bus.sleep_us(200);
+        }
+        match self.flow_created {
+            Some(0) => Ok(()),
+            Some(status) => {
+                self.flow = None;
+                Err(Error::Firmware(status))
+            }
+            None => unreachable!(),
+        }
+    }
+
+    /// Queue one Ethernet II frame for transmission.
+    pub fn send(&mut self, frame: &[u8]) -> Result<()> {
+        if frame.len() < 14 || frame.len() > TX_BUFFER_BYTES {
+            return Err(Error::Malformed);
+        }
+        if self.flow.is_none() {
+            let mut da = [0u8; 6];
+            da.copy_from_slice(&frame[..6]);
+            self.create_flow(da)?;
+        }
+        let index = match self.tx_busy.iter().position(|b| !b) {
+            Some(i) => i,
+            None => {
+                self.poll()?;
+                self.tx_busy.iter().position(|b| !b).ok_or(Error::Busy)?
+            }
+        };
+        let at = self.tx_bufs + index * TX_BUFFER_BYTES;
+        self.dma.write(at, frame);
+        let mut item = [0u8; 48];
+        item[0] = 0x0f; // MSGBUF_TYPE_TX_POST
+        item[4..8].copy_from_slice(&(index as u32 + 1).to_le_bytes());
+        item[8..22].copy_from_slice(&frame[..14]);
+        item[22] = 0x01; // 802.3 frame, priority 0
+        item[23] = 1;
+        item[32..40].copy_from_slice(&self.dma.iova(at + 14).to_le_bytes());
+        item[42..44].copy_from_slice(&((frame.len() - 14) as u16).to_le_bytes());
+        self.tx_busy[index] = true;
+        if let Err(e) = self.submit(5, &item) {
+            self.tx_busy[index] = false;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Clear the DMA region tail used for scratch work. Exposes DMA for tests.

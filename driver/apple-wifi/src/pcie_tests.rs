@@ -33,6 +33,9 @@ struct Fake {
     h2d_read: [u16; 2],
     d2h_write: [u16; 3],
     log: Vec<String>,
+    flow: Option<(u64, u16)>,
+    flow_read: u16,
+    sent: Vec<Vec<u8>>,
     ioctls: Vec<(u32, Vec<u8>)>,
     seed_seen: bool,
 }
@@ -60,6 +63,9 @@ impl Fake {
             h2d_read: [0; 2],
             d2h_write: [0; 3],
             log: Vec::new(),
+            flow: None,
+            flow_read: 0,
+            sent: Vec::new(),
             ioctls: Vec::new(),
             seed_seen: false,
         }
@@ -200,12 +206,45 @@ impl Fake {
                 }
                 let id = u32::from_le_bytes(item[4..8].try_into().unwrap());
                 match item[0] {
+                    3 => {
+                        let addr = u64::from_le_bytes(item[32..40].try_into().unwrap());
+                        let depth = u16::from_le_bytes(item[28..30].try_into().unwrap());
+                        assert_eq!(u16::from_le_bytes(item[30..32].try_into().unwrap()), 48);
+                        assert_eq!(u16::from_le_bytes(item[22..24].try_into().unwrap()), 2);
+                        self.flow = Some((addr, depth));
+                        let mut c = [0u8; 24];
+                        c[0] = 4;
+                        c[10..12].copy_from_slice(&2u16.to_le_bytes());
+                        self.complete(0, &c);
+                    }
                     11 => self.resp_bufs.push((id, u64::from_le_bytes(item[16..24].try_into().unwrap()))),
                     13 => self.event_bufs.push((id, u64::from_le_bytes(item[16..24].try_into().unwrap()))),
                     9 => self.ioctl(&item),
                     other => panic!("unexpected control item {other:#x}"),
                 }
             }
+        }
+    }
+    fn flow_doorbell(&mut self) {
+        let Some((base, depth)) = self.flow else { return };
+        loop {
+            let w = self.idx(20, 2);
+            if w == self.flow_read {
+                break;
+            }
+            let item = self.dma_read(base + self.flow_read as u64 * 48, 48);
+            self.flow_read = (self.flow_read + 1) % depth;
+            self.set_idx(28, 2, self.flow_read);
+            assert_eq!(item[0], 0x0f);
+            let len = u16::from_le_bytes(item[42..44].try_into().unwrap()) as usize;
+            let addr = u64::from_le_bytes(item[32..40].try_into().unwrap());
+            let mut frame = item[8..22].to_vec();
+            frame.extend_from_slice(&self.dma_read(addr, len));
+            self.sent.push(frame);
+            let mut c = [0u8; 24];
+            c[0] = 0x10;
+            c[4..8].copy_from_slice(&item[4..8]);
+            self.complete(1, &c);
         }
     }
     fn ioctl(&mut self, item: &[u8]) {
@@ -292,6 +331,7 @@ impl Bus for Fake {
             self.pcie.insert(reg, value);
             if reg == H2D_MAILBOX_0_64 {
                 self.doorbell();
+                self.flow_doorbell();
             }
             assert_ne!(reg, H2D_MAILBOX_0, "DAR firmware needs the 64-bit doorbell");
             return;
@@ -400,6 +440,18 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(&ssid.1[..8], &[4, 0, 0, 0, b'h', b'o', b'm', b'e']);
     assert_eq!(&ssid.1[36..42], &[0xff; 6]);
     assert!(matches!(join(&mut dev, b"x", Security::Wpa2Psk(b"short"), 1), Err(Error::Malformed)));
+    let mut frame = vec![0u8; 14 + 300];
+    frame[..6].copy_from_slice(&[0xff; 6]);
+    frame[6..12].copy_from_slice(&[2, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    frame[20] = 0x42;
+    for _ in 0..100 {
+        dev.send(&frame).unwrap();
+        dev.poll().unwrap();
+    }
+    assert_eq!(dev.bus.sent.len(), 100);
+    assert!(dev.bus.sent.iter().all(|f| *f == frame));
+    assert_eq!(dev.tx_status_errors, 0);
     // Every control buffer was reposted after use.
     assert_eq!(dev.bus.resp_bufs.len(), CTL_BUFFERS);
     assert_eq!(dev.bus.event_bufs.len(), CTL_BUFFERS);
