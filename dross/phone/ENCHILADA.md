@@ -31,7 +31,12 @@ CPU presentation, not direct scanout. The finite native path has a qualified
 32 MiB NC pool and a separate fixed 24 MiB renderer aperture.
 The first public WGPU test admitted the real Turnip adapter but refused a
 submission-index wait; resources stayed held until automatic recovery
-(`gpu-wgpu-2/`). WGPU rendering and compositor integration remain unverified.
+(`gpu-wgpu-2/`). The native semaphore type lacked Mesa's required pending-wait
+contract. After correcting it for the synchronous owner, actual WGPU rendered
+its WGSL texture/depth scene and matched BGRA reference samples; all twelve BOs
+retired and CP/GMU stopped cleanly (`gpu-wgpu-3/`). The actual Mesa validator,
+negative control and CPU queue tests accompany that physical result.
+Compositor integration remains unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
