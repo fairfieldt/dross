@@ -15,7 +15,7 @@ from module import compact
 from pack import encode, unpack
 from native_elf import inspect
 ROOT_PIN = '4069b45b42bfb4a3864ef4712e7eea794c77c46c'
-NATIVE_PIN = '3dafca37'
+NATIVE_PIN = '3dafca377511281b97d69e25c3905ffa8ea150e6'
 APP_PIN = '8d4d9c5366f444f49d9b332cac04c9f413afb031'
 ROUTING_SHA = '8cee3397f801ac7999fe3692174e53ec7bcaec486787a9c3e9d50ba86f5cf83e'
 BASE = {
@@ -47,7 +47,8 @@ def git(*args):
 
 
 def source_unchanged(record):
-    for name, wanted in record['files'].items():
+    files = record['files'] if 'files' in record else record['source_files']
+    for name, wanted in files.items():
         assert sha(REPO/name) == wanted, name
 
 
@@ -237,9 +238,9 @@ def main():
             'No network/TLS/durable profile/WAL or AGX whole-owner stop qualification.'],
         'required_root_observations':['actual local-page window and readable public-font text',
             'pointer focus, exactly one a in DOM input, Apply changes marker blue',
-            'resize to600x500 changes marker yellow and publishes the replacement frame',
+            'resize to 600x500 changes marker yellow and publishes the replacement frame',
             'title-bar close completes final FrameDone and child0/faults0/failureNone'],
-        'retained_consumer':'Root1977 must manually hash-check copy before scripts. Task cleans after last-consumer receipt.',
+        'retained_consumer':'Root #1977 must manually hash-check copy before scripts. Task cleans after last-consumer receipt.',
     }
     for destination in [work/'manifest.json', evidence/'manifest.json']:
         destination.write_text(json.dumps(manifest, indent=2)+'\n')
