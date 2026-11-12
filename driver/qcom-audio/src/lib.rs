@@ -17,6 +17,7 @@ pub mod native;
 pub mod pas_prepare;
 pub mod power;
 pub mod q6core;
+pub mod speaker_bus;
 pub mod speaker_power;
 pub mod tone;
 

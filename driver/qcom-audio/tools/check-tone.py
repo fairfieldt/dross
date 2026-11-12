@@ -109,6 +109,12 @@ assert pads[90]['function'] == 3 and const('CTL_QUP4_90') == '3 << 2'
 assert all(pads[g]['function'] == 1 for g in (58, 59, 61))
 assert const('CTL_I2S_CLOCK') == '1 << 9 | 3 << 6 | 1 << 2' and const('CTL_I2S_DATA') == '3 << 6 | 1 << 2'
 assert 'const GPIO60' not in amp_rs and '0x393c000' not in amp_rs  # SD0, the amplifier's feedback line, is never touched
+# Every early exit of the amplifier set-up names its gate (tone-1 printed a bare
+# AccessDenied): inside prepare(), each `?` and each returned Err goes through `.at(`.
+body = amp_rs.split('pub(super) fn prepare(')[1].split('\nfn held()')[0]
+exits = [l.strip() for l in body.splitlines() if ('?' in l.split('//')[0] or 'return Err' in l) and 'println!' not in l]
+unnamed = [l for l in exits if '.at(' not in l and 'Refusal' not in l]
+assert exits and not unnamed, unnamed
 odts = pinned('linux', 'arch/arm64/boot/dts/qcom/sdm845.dtsi')
 assert re.search(r'quat_mi2s_active: quat-mi2s-active-state \{\s*pins = "gpio58", "gpio59";\s*function = "qua_mi2s";\s*drive-strength = <8>;\s*bias-disable;\s*output-high;', odts)
 assert re.search(r'quat_mi2s_sd1_active: quat-mi2s-sd1-active-state \{\s*pins = "gpio61";\s*function = "qua_mi2s";\s*drive-strength = <8>;\s*bias-disable;', odts)

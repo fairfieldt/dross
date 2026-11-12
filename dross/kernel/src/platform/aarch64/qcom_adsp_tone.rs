@@ -147,10 +147,10 @@ impl RunningSession {
         let prepared = speaker::prepare(process, &check);
         let prepared = match prepared {
             Ok(p) => p,
-            Err(e) => {
+            Err(refusal) => {
                 let off = speaker::shutdown(process, &check);
-                crate::println!("qcom-tone: FAIL amplifier set-up {e:?}; amp off {off:?}; nothing played");
-                return Err(e);
+                crate::println!("qcom-tone: FAIL amplifier set-up {refusal}; amp off: {off}; nothing played");
+                return Err(refusal.error);
             }
         };
         crate::println!(
@@ -160,14 +160,14 @@ impl RunningSession {
         if let Err(e) = speaker::i2s_pads(true, &check) {
             let off = speaker::shutdown(process, &check);
             let _ = speaker::i2s_pads(false, &check);
-            crate::println!("qcom-tone: FAIL QUAT MI2S pads {e:?}; amp off {off:?}; nothing played");
+            crate::println!("qcom-tone: FAIL QUAT MI2S pads {e:?}; amp off: {off}; nothing played");
             return Err(e);
         }
 
         // 3. The APR sequence.
         let mut t = Tone::new(FIRST_TOKEN).map_err(kernel)?;
         let mut cause: Option<(&'static str, Error)> = None;
-        let mut amp_off: Option<Result<(), Error>> = None;
+        let mut amp_off: Option<speaker::Off> = None;
         let mut last_reply = None;
         let (mut polls, mut next_health) = (0u32, 0u64);
         let (mut run_at, mut eos_at) = (None, None);
@@ -257,12 +257,12 @@ impl RunningSession {
                         t.amplifier(amp(&r));
                     }
                     Ok(Some(Action::AmpOff)) => {
-                        let r = speaker::shutdown(process, &check);
+                        let off = speaker::shutdown(process, &check);
                         if t.rendered() {
                             eos_at = Some(now);
                         }
-                        t.amplifier(amp(&r));
-                        amp_off = Some(r);
+                        t.amplifier(if off.safe() { Ok(()) } else { Err(qcom_audio::Error::Active) });
+                        amp_off = Some(off);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -297,17 +297,19 @@ impl RunningSession {
         }
 
         // 4. Whatever happened: amplifier off and reset low, pads back.
-        if amp_off.as_ref().is_none_or(|r| r.is_err()) {
+        if amp_off.is_none_or(|o| !o.safe()) {
             let again = speaker::shutdown(process, &check);
-            if amp_off.is_none() || again.is_ok() {
+            if amp_off.is_none() || again.safe() {
                 amp_off = Some(again);
             }
         }
         let pads = speaker::i2s_pads(false, &check);
         let after = ms(crate::time::now_ns().saturating_sub(started));
-        let off = match &amp_off {
-            Some(Ok(())) => "amp off (GLOBAL_EN=0 SPK_EN=0 read back, reset low)",
-            _ => "AMP OFF NOT CONFIRMED over I2C (reset driven low)",
+        let safe = amp_off.is_some_and(|o| o.safe());
+        let off = match amp_off {
+            Some(o) if o.safe() => alloc::format!("amp off: {o}"),
+            Some(o) => alloc::format!("AMP OFF NOT CONFIRMED: {o}"),
+            None => alloc::string::String::from("AMP OFF NOT CONFIRMED"),
         };
         let (teardown, first) = t.cleanup_failures();
         let failure = t.failure();
@@ -320,7 +322,7 @@ impl RunningSession {
                 t.ignored
             );
         }
-        if played && teardown == 0 && matches!(amp_off, Some(Ok(()))) && pads.is_ok() && cause.is_none() {
+        if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
                 "qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms"
             );

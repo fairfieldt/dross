@@ -142,17 +142,27 @@ python3 driver/qcom-audio/tools/check-tone.py --reference target/phone-audio/ref
 
 Console lines after the APR stage, last on screen:
 
-- `speaker-power: N RPMh votes acknowledged`, `speaker-amp: pads before 89/90/69=... io69=... 58/59/61=...`
+- `speaker-power: N RPMh votes acknowledged`, `speaker-amp: pads before ctl/io/intr 89=.../.../... 90=... 69=... 58=... 59=... 61=...`
+  (CTL 1 is the TLMM reset value: GPIO, input, pull-down; no boot stage touches these pads)
+- `speaker-amp: SE4 fw=... if_disable=... dma=... gsi=... tx_param=... rx_param=... status=... txfifo=... rxfifo=...`, raw, before
+  Linux's FIFO-mode selection (i2c-qcom-geni.c probe, geni_se_io_set_mode: DMA mode bit and GSI events cleared)
 - `qcom-tone: SMMU stream 0x1821 CBn FSR=...; PCM 98304 bytes at 0x1_10000000; lifecycle left N ms`
 - `qcom-tone: amp rev 0xNN set up muted, speaker +3 dB, digital -16 dB, no feedback`
 - `qcom-tone: clock, QUAT I2S port, map 0x..., stream, COPP n, route, format, run after N ms; amp on`
 - `qcom-tone: 5 writes done and EOS rendered N ms after amp on; ignored packets N`
-- pass: `qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; amp off (GLOBAL_EN=0 SPK_EN=0 read back, reset low); stream, map, COPP, port and clock closed; N ms`,
+- pass: `qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; amp off: enables 0 read back, reset GPIO69 low (ctl ... io ...); stream, map, COPP, port and clock closed; N ms`,
   then `phone-adsp-tonecheck: PASS tone played; amplifier off; ADSP left running for the reboot`
 - fail: optional `qcom-tone: last reply at N ms, N bytes: <hex>` and `qcom-tone: smmu CBn FSR=... FAR=...`, then
-  `qcom-tone: FAIL [<cause> <error>, ]tone <error> at <stage>[ (write n)], played=0|1; amp off ...|AMP OFF NOT CONFIRMED over I2C (reset driven low); teardown failures K[ (first ...)]; pads Ok(()); N ms`
+  `qcom-tone: FAIL [<cause> <error>, ]tone <error> at <stage>[ (write n)], played=0|1; amp off: ...|AMP OFF NOT CONFIRMED: ...; teardown failures K[ (first ...)]; pads Ok(()); N ms`
   and `phone-adsp-tonecheck: FAIL tone: <error>; see the qcom-tone lines; rebooting`. Earlier failures print
-  `qcom-tone: FAIL SMMU ...`, `qcom-tone: FAIL PCM map ...`, `qcom-tone: FAIL amplifier set-up <error>; amp off <result>; nothing played`
-  (after `speaker-amp: bus <error>, refused write ...` when the bus failed) or `qcom-tone: FAIL QUAT MI2S pads ...`.
+  `qcom-tone: FAIL SMMU ...`, `qcom-tone: FAIL PCM map ...`, `qcom-tone: FAIL QUAT MI2S pads ...` or
+  `qcom-tone: FAIL amplifier set-up <error> at <gate>; amp off: <bus>, reset GPIO69 low|NOT LOW (ctl .. io ..); nothing played`.
+  Gates: FDT admission, second set-up, guard, IRQ637 claim, SE4 votes, SE4 clock source, pad interrupt routing,
+  guard (reset low|high), pad read-back, SE4 FIFO mode (protocol 3, FIFO interface, idle), SE4 FIFO depth 16, SE4 attach,
+  MAX98927 set-up, SE4 clock source after set-up. The SE4 gates print `speaker-amp: SE4 ... refused access ...` first, the
+  MAX98927 one `speaker-amp: bus <error>, refused access ...`. `<bus>` is `enables 0 read back`, `bus never attached, amp
+  never written` or `I2C disable <error>`. tone-1 printed only `AccessDenied` here: the old mapping turned every SE4
+  inventory/attach refusal (wrong protocol, FIFO interface off, DMA mode or GSI events left set, busy engine) and a fence
+  refusal into AccessDenied, and the console could not tell them apart.
   Causes: `timed out`, `ADSP watchdog IRQ`, `ADSP restarted`, `ADSP fatal or item lost`, `custody`, `APR send`,
   `APR receive`, `APR reply`, `SMEM`, `SMP2P acknowledge`, `LPASS IRQ state`.

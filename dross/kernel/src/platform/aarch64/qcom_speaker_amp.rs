@@ -23,7 +23,7 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
 use dross_abi::{Error, io};
-use qcom_audio::max98927;
+use qcom_audio::{max98927, speaker_bus::{self, Fence}};
 use qcom_geni::{I2c, i2c};
 use qcom_platform::{
     self as common, Registers,
@@ -133,93 +133,48 @@ pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     PADS.iter().map(|&p| (p, 4096)).chain([(SE, 0x4000), (0x117000, 4096)]).any(|(p, n)| base < p + n && end > p)
 }
 
-/// GENI4 register access with a fixed allowlist: the controller set-up the
-/// qcom-geni engine performs, 2-byte register pointers the tone path reads and
-/// 3-byte writes from max98927's tone fence, nothing else.
+/// GENI4 register access through qcom_audio::speaker_bus's fence (host-tested
+/// against the real qcom-geni engine in tests/speaker_bus.rs).
 struct Pio<'a> {
     se: u64,
     check: &'a dyn Fn() -> Result<(), Error>,
     irq: &'a crate::irq::MaskedInterrupt,
-    tx: Cell<u32>,
-    rx: Cell<u32>,
-    cgc: Cell<Option<u32>>,
-    dma: Cell<Option<u32>>,
-    /// The last write the allowlist refused, for the failure line.
+    fence: Cell<Fence>,
+    /// The last access the fence refused, for the failure line.
     refused: &'a Cell<Option<(u32, u32)>>,
 }
-fn pio_read(o: u32) -> bool {
-    [0x28, 0x40, 0x48, 0x64, 0x68, 0x7c, 0x258, 0x610, 0x780, 0x800, 0x804, 0xe18, 0xe24, 0xe28, 0xe30].contains(&o)
-}
-fn fifo_word(v: u32, tx: u32) -> bool {
-    let [hi, lo, value, top] = v.to_le_bytes();
-    let register = u16::from_be_bytes([hi, lo]);
-    match tx {
-        2 => value == 0 && top == 0 && max98927::tone_read_allowed(register),
-        3 => top == 0 && max98927::tone_write_allowed(register, value),
-        _ => false,
+impl<'a> Pio<'a> {
+    fn new(check: &'a dyn Fn() -> Result<(), Error>, irq: &'a crate::irq::MaskedInterrupt, refused: &'a Cell<Option<(u32, u32)>>) -> Self {
+        Self { se: crate::mem::map_mmio(SE, 0x4000), check, irq, fence: Cell::new(Fence::default()), refused }
     }
-}
-fn pio_write(o: u32, v: u32, tx: u32, rx: u32, cgc: Option<u32>, dma: Option<u32>) -> bool {
-    match o {
-        0x28 => cgc.is_some_and(|old| v == old | 0x7f),
-        0xe30 => dma.is_some_and(|old| v == old | 0xf),
-        0x20 => v == 1,
-        0x24 => v == 0x7f,
-        0x254 => v == 0,
-        0x260 | 0x284 => v == 0xfe | 0x1fe << 10,
-        0x264 | 0x288 => v == 0x2fe | 0x3ff << 10,
-        0x7c => v == 0,
-        0x48 => v == 0x21,
-        0x278 => v == 5 << 20 | 12 << 10 | 24,
-        0x26c => v == 2 || v == 3,
-        0x270 => v == 1,
-        0x80c => v <= 1,
-        0x810 => v == 1,
-        0x814 => v == 16,
-        0x614 => v == 0x7f00342f,
-        0x618 => true,
-        0xe1c => v == 4,
-        0x604 => v == 2,
-        // write with hold (register pointer), plain write, read; slave 0x3a only
-        0x600 => v == 0x08007404 && tx == 2 || v == 0x08007400 && tx == 3 || v == 0x10007400 && rx == 1,
-        0x700 => fifo_word(v, tx),
-        _ => false,
-    }
-}
-impl Pio<'_> {
     fn guard(&self) -> qcom_geni::Result<()> {
         (self.check)().and_then(|()| self.irq.verify_disabled()).map_err(|_| qcom_geni::Error::Timeout)
     }
 }
 impl qcom_geni::Registers for Pio<'_> {
     fn read32(&self, o: u32) -> qcom_geni::Result<u32> {
-        if !pio_read(o) {
+        if !speaker_bus::read_allowed(o) {
+            self.refused.set(Some((o, 0)));
             return Err(qcom_geni::Error::Mapping);
         }
         self.guard()?;
         io::device_fence();
         let v = io::read32(self.se + u64::from(o));
         io::device_fence();
-        if o == 0x28 {
-            self.cgc.set(Some(v))
-        }
-        if o == 0xe30 {
-            self.dma.set(Some(v))
-        }
+        let mut fence = self.fence.get();
+        fence.read(o, v);
+        self.fence.set(fence);
         Ok(v)
     }
     fn write32(&mut self, o: u32, v: u32) -> qcom_geni::Result<()> {
-        if !pio_write(o, v, self.tx.get(), self.rx.get(), self.cgc.get(), self.dma.get()) {
+        let mut fence = self.fence.get();
+        let allowed = fence.write(o, v);
+        self.fence.set(fence);
+        if !allowed {
             self.refused.set(Some((o, v)));
             return Err(qcom_geni::Error::Mapping);
         }
         self.guard()?;
-        if o == 0x26c {
-            self.tx.set(v)
-        }
-        if o == 0x270 {
-            self.rx.set(v)
-        }
         io::write32(self.se + u64::from(o), v);
         io::device_fence();
         Ok(())
@@ -236,11 +191,10 @@ impl qcom_geni::Registers for Pio<'_> {
 /// values found at boot. Pinned in a static until reset; never dropped.
 struct Held {
     irq: crate::irq::MaskedInterrupt,
+    /// None until the controller attached: no amplifier register was written.
     protocol: Option<i2c::ControllerState>,
     /// CTL and IO of GPIO58, 59, 61 before qua_mi2s.
     i2s: [[u32; 2]; 3],
-    i2s_active: bool,
-    failed: bool,
 }
 static HELD: Mutex<Option<Arc<Mutex<Held>>>> = Mutex::new(None);
 
@@ -248,15 +202,46 @@ static HELD: Mutex<Option<Arc<Mutex<Held>>>> = Mutex::new(None);
 pub(super) struct Prepared {
     pub revision: u8,
 }
+/// The step that refused, named on the console.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Refusal {
+    pub gate: &'static str,
+    pub error: Error,
+}
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?} at {}", self.error, self.gate)
+    }
+}
+trait Gate<T> {
+    fn at(self, gate: &'static str) -> Result<T, Refusal>;
+}
+impl<T> Gate<T> for Result<T, Error> {
+    fn at(self, gate: &'static str) -> Result<T, Refusal> {
+        self.map_err(|error| Refusal { gate, error })
+    }
+}
 fn ce(e: common::Error) -> Error {
     match e {
         common::Error::Timeout(..) | common::Error::ControllerTimeout(..) => Error::TimedOut,
         _ => Error::Busy,
     }
 }
+/// GENI engine refusals keep their kind (the old mapping turned all but a
+/// timeout into AccessDenied, which hid which condition refused).
+fn geni(e: qcom_geni::Error) -> Error {
+    match e {
+        qcom_geni::Error::Timeout => Error::TimedOut,
+        qcom_geni::Error::Unsupported => Error::NotSupported,
+        qcom_geni::Error::Busy => Error::Busy,
+        qcom_geni::Error::Mapping => Error::AccessDenied,
+        _ => Error::InvalidArgs,
+    }
+}
 fn ge(e: qcom_audio::Error) -> Error {
     match e {
-        qcom_audio::Error::Transport(qcom_geni::Error::Timeout) | qcom_audio::Error::Timeout => Error::TimedOut,
+        qcom_audio::Error::Transport(t) => geni(t),
+        qcom_audio::Error::Timeout => Error::TimedOut,
         qcom_audio::Error::Active => Error::Busy,
         _ => Error::AccessDenied,
     }
@@ -278,7 +263,7 @@ fn delay(ms: u64, check: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
     Err(Error::TimedOut)
 }
 /// SE4 clock source: selector 0, 19.2 MHz CXO, controller running (as the
-/// muted probe and the touch controller require before attaching).
+/// touch controller requires before attaching).
 fn source_ok(gcc: &impl Registers) -> Result<(), Error> {
     let se = crate::mem::map_mmio(SE, 0x4000);
     let root = common::geni::observe_clock(gcc, Engine::Speaker4).map_err(ce)?;
@@ -301,32 +286,29 @@ fn source_ok(gcc: &impl Registers) -> Result<(), Error> {
     }
     Ok(())
 }
-/// Run `f` on the amplifier bus; `check` (the caller's guard) runs before
-/// every register access.
+/// The SE4 fields attach depends on, read raw (fenced reads only).
+fn se4_state(pio: &Pio<'_>) -> alloc::string::String {
+    use qcom_geni::Registers;
+    let r = |o| pio.read32(o).map_or(alloc::format!("{o:#x}?"), |v| alloc::format!("{v:x}"));
+    alloc::format!(
+        "fw={} if_disable={} dma={} gsi={} tx_param={} rx_param={} status={} txfifo={} rxfifo={}",
+        r(0x68), r(0x64), r(0x258), r(0xe18), r(0xe24), r(0xe28), r(0x40), r(0x800), r(0x804)
+    )
+}
+/// Run `f` on the attached amplifier bus; `check` (the caller's guard) runs
+/// before every register access. Busy if the controller never attached.
 fn with_bus<T>(
     held: &mut Held,
     check: &dyn Fn() -> Result<(), Error>,
     f: impl FnOnce(&mut dyn I2c) -> qcom_audio::Result<T>,
 ) -> Result<T, Error> {
-    let Held { irq, protocol, failed, .. } = held;
+    let Held { irq, protocol, .. } = held;
     let refused = Cell::new(None);
-    if *failed {
-        return Err(Error::Busy);
-    }
-    let pio = Pio {
-        se: crate::mem::map_mmio(SE, 0x4000),
-        check,
-        irq,
-        tx: Cell::new(0),
-        rx: Cell::new(0),
-        cgc: Cell::new(None),
-        dma: Cell::new(None),
-        refused: &refused,
-    };
-    let mut bus = protocol.as_mut().ok_or(Error::Busy)?.with_io(pio);
+    let state = protocol.as_mut().ok_or(Error::Busy)?;
+    let mut bus = state.with_io(Pio::new(check, irq, &refused));
     let result = f(&mut bus);
     if let Err(e) = &result {
-        crate::println!("speaker-amp: bus {e:?}, refused write {:x?}", refused.get());
+        crate::println!("speaker-amp: bus {e:?}, refused access {:x?}", refused.get());
     }
     result.map_err(ge)
 }
@@ -341,88 +323,92 @@ impl I2c for Dyn<'_> {
 }
 
 /// Speaker power, pads, reset pulse, GENI controller and the muted R11 setup.
-/// Once per boot, under the process's ADSP lease and the caller's guard.
-pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<Prepared, Error> {
+/// Once per boot, under the process's ADSP lease and the caller's guard. The
+/// refusal names the step.
+pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<Prepared, Refusal> {
     if ADMITTED.lock().is_none() {
-        return Err(Error::NotSupported);
+        return Err(Error::NotSupported).at("FDT admission");
     }
     if HELD.lock().is_some() {
-        return Err(Error::Busy);
+        return Err(Error::Busy).at("second set-up");
     }
-    check()?;
-    let irq = crate::irq::MaskedInterrupt::claim(SOURCE, check)?;
-    super::qcom_power::adsp_speaker_hold(process)?;
+    check().at("guard")?;
+    let irq = crate::irq::MaskedInterrupt::claim(SOURCE, check).at("IRQ637 claim")?;
+    super::qcom_power::adsp_speaker_hold(process).at("SE4 votes")?;
     let gcc = super::qcom_power::KernelRegisters;
-    {
-        source_ok(&gcc)?;
-        let mut pads = [[0u32; 3]; 6];
-        for (i, &base) in PADS.iter().enumerate() {
-            for (j, o) in [0u64, 4, 8].into_iter().enumerate() {
-                check()?;
-                pads[i][j] = io::read32(pad(base, o));
-            }
+    source_ok(&gcc).at("SE4 clock source")?;
+    let mut pads = [[0u32; 3]; 6];
+    for (i, &base) in PADS.iter().enumerate() {
+        for (j, o) in [0u64, 4, 8].into_iter().enumerate() {
+            check().at("guard")?;
+            pads[i][j] = io::read32(pad(base, o));
         }
-        crate::println!(
-            "speaker-amp: pads before 89/90/69={:x}/{:x}/{:x} io69={:x} 58/59/61={:x}/{:x}/{:x}",
-            pads[0][0], pads[1][0], pads[2][0], pads[2][1], pads[3][0], pads[4][0], pads[5][0]
-        );
-        // R11 PINGROUP intr_enable_bit 0 and dir_conn_en_bit 8: never take a routed pad.
-        if pads.iter().any(|p| p[2] & 0x101 != 0) {
-            return Err(Error::Busy);
-        }
-        let held = Arc::new(Mutex::new(Held {
-            irq,
-            protocol: None,
-            i2s: [[pads[3][0], pads[3][1]], [pads[4][0], pads[4][1]], [pads[5][0], pads[5][1]]],
-            i2s_active: false,
-            failed: true,
-        }));
-        *HELD.lock() = Some(held.clone());
-        let mut h = held.lock();
-        // I2C pads: function qup4, 2 mA, no bias; OE kept.
-        check()?;
-        io::write32(pad(GPIO89, 0), (pads[0][0] & !0x1ff) | CTL_QUP4_89);
-        io::write32(pad(GPIO90, 0), (pads[1][0] & !0x1ff) | CTL_QUP4_90);
-        io::device_fence();
-        // R11 max98927_reset: output low 10 ms, then high 5 ms.
-        io::write32(pad(GPIO69, 4), 0);
-        io::write32(pad(GPIO69, 0), CTL_RESET);
-        io::device_fence();
-        delay(10, check)?;
-        io::write32(pad(GPIO69, 4), 2);
-        io::device_fence();
-        delay(5, check)?;
-        if io::read32(pad(GPIO89, 0)) & 0x3ff != CTL_QUP4_89
-            || io::read32(pad(GPIO90, 0)) & 0x3ff != CTL_QUP4_90
-            || io::read32(pad(GPIO69, 0)) & 0x3ff != CTL_RESET
-            || io::read32(pad(GPIO69, 4)) & 2 == 0
-        {
-            return Err(Error::Busy);
-        }
-        // GENI FIFO controller, as the touch path attaches it.
-        let refused = Cell::new(None);
-        let pio = Pio {
-            se: crate::mem::map_mmio(SE, 0x4000),
-            check,
-            irq: &h.irq,
-            tx: Cell::new(0),
-            rx: Cell::new(0),
-            cgc: Cell::new(None),
-            dma: Cell::new(None),
-            refused: &refused,
-        };
-        let inventory = i2c::inventory(&pio).map_err(|e| ge(e.into()))?;
-        if inventory.tx_depth != 16 || inventory.rx_depth != 16 {
-            return Err(Error::NotSupported);
-        }
-        let controller = i2c::Controller::attach_powered(pio, I2C_SOURCE_HZ).map_err(|e| ge(e.into()))?;
-        let (_, state) = controller.into_parts();
-        h.protocol = Some(state);
-        h.failed = false;
-        let revision = with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus)))?;
-        source_ok(&gcc)?;
-        Ok(Prepared { revision })
     }
+    // CTL 0x1 (GPIO, input, 2 mA, pull-down) is the TLMM reset value: no boot
+    // stage touches these pads; Android's kernel muxes them.
+    crate::println!(
+        "speaker-amp: pads before ctl/io/intr 89={:x}/{:x}/{:x} 90={:x}/{:x}/{:x} 69={:x}/{:x}/{:x} 58={:x} 59={:x} 61={:x}",
+        pads[0][0], pads[0][1], pads[0][2], pads[1][0], pads[1][1], pads[1][2], pads[2][0], pads[2][1], pads[2][2],
+        pads[3][0], pads[4][0], pads[5][0]
+    );
+    // R11 PINGROUP intr_enable_bit 0 and dir_conn_en_bit 8: never take a routed pad.
+    if pads.iter().any(|p| p[2] & 0x101 != 0) {
+        return Err(Error::Busy).at("pad interrupt routing");
+    }
+    let held = Arc::new(Mutex::new(Held {
+        irq,
+        protocol: None,
+        i2s: [[pads[3][0], pads[3][1]], [pads[4][0], pads[4][1]], [pads[5][0], pads[5][1]]],
+    }));
+    *HELD.lock() = Some(held.clone());
+    let mut h = held.lock();
+    // I2C pads: function qup4, 2 mA, no bias; OE kept.
+    check().at("guard")?;
+    io::write32(pad(GPIO89, 0), (pads[0][0] & !0x1ff) | CTL_QUP4_89);
+    io::write32(pad(GPIO90, 0), (pads[1][0] & !0x1ff) | CTL_QUP4_90);
+    io::device_fence();
+    // R11 max98927_reset: output low 10 ms, then high 5 ms.
+    io::write32(pad(GPIO69, 4), 0);
+    io::write32(pad(GPIO69, 0), CTL_RESET);
+    io::device_fence();
+    delay(10, check).at("guard (reset low)")?;
+    io::write32(pad(GPIO69, 4), 2);
+    io::device_fence();
+    delay(5, check).at("guard (reset high)")?;
+    if io::read32(pad(GPIO89, 0)) & 0x3ff != CTL_QUP4_89
+        || io::read32(pad(GPIO90, 0)) & 0x3ff != CTL_QUP4_90
+        || io::read32(pad(GPIO69, 0)) & 0x3ff != CTL_RESET
+        || io::read32(pad(GPIO69, 4)) & 2 == 0
+    {
+        return Err(Error::Busy).at("pad read-back");
+    }
+    // GENI FIFO controller: Linux's FIFO-mode selection, then the touch path's attach.
+    let refused = Cell::new(None);
+    let mut pio = Pio::new(check, &h.irq, &refused);
+    crate::println!("speaker-amp: SE4 {}", se4_state(&pio));
+    let selected = i2c::select_fifo_mode(&mut pio).map_err(geni);
+    let inventory = match selected {
+        Ok(inventory) => inventory,
+        Err(e) => {
+            crate::println!("speaker-amp: SE4 refused FIFO mode, refused access {:x?}", refused.get());
+            return Err(e).at("SE4 FIFO mode (protocol 3, FIFO interface, idle)");
+        }
+    };
+    if inventory.tx_depth != 16 || inventory.rx_depth != 16 {
+        return Err(Error::NotSupported).at("SE4 FIFO depth 16");
+    }
+    let controller = match i2c::Controller::attach_powered(pio, I2C_SOURCE_HZ) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::println!("speaker-amp: SE4 attach refused, refused access {:x?}", refused.get());
+            return Err(geni(e)).at("SE4 attach");
+        }
+    };
+    let (_, state) = controller.into_parts();
+    h.protocol = Some(state);
+    let revision = with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus))).at("MAX98927 set-up")?;
+    source_ok(&gcc).at("SE4 clock source after set-up")?;
+    Ok(Prepared { revision })
 }
 fn held() -> Result<Arc<Mutex<Held>>, Error> {
     HELD.lock().clone().ok_or(Error::Busy)
@@ -431,7 +417,7 @@ fn held() -> Result<Arc<Mutex<Held>>, Error> {
 /// or back to the values found at boot.
 pub(super) fn i2s_pads(active: bool, check: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
     let held = held()?;
-    let mut h = held.lock();
+    let h = held.lock();
     check()?;
     for (i, base) in [GPIO58, GPIO59, GPIO61].into_iter().enumerate() {
         let (ctl, out) = match (active, i) {
@@ -446,7 +432,6 @@ pub(super) fn i2s_pads(active: bool, check: &dyn Fn() -> Result<(), Error>) -> R
             return Err(Error::Busy);
         }
     }
-    h.i2s_active = active;
     Ok(())
 }
 /// SPK_EN then GLOBAL_EN, gains checked first (max98927::enable).
@@ -456,24 +441,69 @@ pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() ->
     let mut h = held.lock();
     with_bus(&mut h, check, |bus| max98927::enable(&mut Dyn(bus)))
 }
-/// GLOBAL_EN and SPK_EN cleared and read back as 0, then reset held low.
-/// Returns whether both enables read back as 0. The reset pad is driven low
-/// even when the bus fails.
-pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
-    let held = held()?;
+/// How the amplifier was turned off.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Bus {
+    /// GLOBAL_EN and SPK_EN cleared and read back as 0.
+    Disabled,
+    /// The controller never attached, so no amplifier register was ever
+    /// written: the amplifier is as its reset left it (both enables 0).
+    NeverWritten,
+    Failed(Error),
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Off {
+    pub bus: Bus,
+    /// GPIO69 CTL/IO after driving it low; None if the pads were never claimed.
+    pub reset: Option<(u32, u32)>,
+}
+impl Off {
+    /// Safe: the enables are 0 (read back, or never written) and the reset
+    /// pad reads back as an output driving low.
+    pub fn safe(&self) -> bool {
+        matches!(self.bus, Bus::Disabled | Bus::NeverWritten)
+            && self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0)
+    }
+}
+impl core::fmt::Display for Off {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.bus {
+            Bus::Disabled => f.write_str("enables 0 read back")?,
+            Bus::NeverWritten => f.write_str("bus never attached, amp never written")?,
+            Bus::Failed(e) => write!(f, "I2C disable {e:?}")?,
+        }
+        match self.reset {
+            Some((ctl, io)) if ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0 => write!(f, ", reset GPIO69 low (ctl {ctl:x} io {io:x})"),
+            Some((ctl, io)) => write!(f, ", reset GPIO69 NOT LOW (ctl {ctl:x} io {io:x})"),
+            None => f.write_str(", pads never claimed"),
+        }
+    }
+}
+/// GLOBAL_EN then SPK_EN cleared and read back (if the bus ever attached),
+/// then GPIO69 driven low as an output and read back, whatever the bus did.
+pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Off {
+    let Ok(held) = held() else { return Off { bus: Bus::NeverWritten, reset: None } };
     // Turning the amplifier off is attempted even if the lease check fails:
     // it is the safe direction and the SE4 votes stay held until reset.
-    let lease = super::qcom_power::verify_adsp_speaker(process);
-    let result = {
-        let mut h = held.lock();
-        with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus)))
-    };
-    if let Err(e) = lease {
+    if let Err(e) = super::qcom_power::verify_adsp_speaker(process) {
         crate::println!("speaker-amp: lease check {e:?} at shutdown");
     }
+    let bus = {
+        let mut h = held.lock();
+        if h.protocol.is_none() {
+            Bus::NeverWritten
+        } else {
+            match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
+                Ok(()) => Bus::Disabled,
+                Err(e) => Bus::Failed(e),
+            }
+        }
+    };
     // R11 never asserts reset after probe; the tone image does, so the
     // amplifier is in hardware shutdown until the reboot resets the pad.
     io::write32(pad(GPIO69, 4), 0);
+    io::write32(pad(GPIO69, 0), CTL_RESET);
     io::device_fence();
-    result
+    let reset = Some((io::read32(pad(GPIO69, 0)), io::read32(pad(GPIO69, 4))));
+    Off { bus, reset }
 }
