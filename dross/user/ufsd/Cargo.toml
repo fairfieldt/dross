@@ -10,6 +10,7 @@ native = ["dep:dross-abi", "dep:dross-rt", "dross-rt/runtime"]
 [dependencies]
 dma-memory = { path = "../dma-memory" }
 qcom-rmtfs = { path = "../../../driver/qcom-rmtfs" }
+sha2 = { version = "0.10", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 dross-rt = { path = "../rt", default-features = false, optional = true }
 
@@ -93,6 +94,34 @@ bench = false
 [[bin]]
 name = "ufsd-sdm845-os-inventory"
 path = "src/bin/ufsd-sdm845-os-inventory.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-scratch-provision"
+path = "src/bin/ufsd-sdm845-scratch-provision.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-scratch"
+path = "src/bin/ufsd-sdm845-scratch.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-scratch-file-check"
+path = "src/bin/ufsd-sdm845-scratch-file-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-scratch-file-verify"
+path = "src/bin/ufsd-sdm845-scratch-file-verify.rs"
 required-features = ["native"]
 test = false
 bench = false

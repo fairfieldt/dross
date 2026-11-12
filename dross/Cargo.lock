@@ -962,6 +962,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "qcom-rmtfs",
+ "sha2",
 ]
 
 [[package]]

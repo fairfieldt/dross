@@ -148,6 +148,13 @@ pub struct Lu {
     pub not_ready: u32,
     /// What READ CAPACITY claims instead of the truth.
     pub capacity_lie: Option<u32>,
+    /// Test-only real phone geometry without allocating its entire medium.
+    pub sparse: Option<SparseLu>,
+}
+pub struct SparseLu {
+    pub blocks: u64,
+    pub data: BTreeMap<u64, Vec<u8>>,
+    pub stable: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Lu {
@@ -157,6 +164,7 @@ impl Lu {
             block_size,
             stable: data.clone(),
             data,
+            sparse: None,
             boot_lun: 0,
             write_protect: 0,
             enabled: true,
@@ -176,7 +184,11 @@ impl Lu {
         self
     }
     pub fn blocks(&self) -> u64 {
-        (self.data.len() / self.block_size) as u64
+        self.sparse.as_ref().map_or((self.data.len() / self.block_size) as u64, |s|s.blocks)
+    }
+    pub fn sparse(block_size: usize, blocks:u64)->Self {
+        let mut lu=Self::new(block_size,0);
+        lu.sparse=Some(SparseLu{blocks,data:BTreeMap::new(),stable:BTreeMap::new()});lu
     }
 }
 
@@ -745,6 +757,20 @@ impl Fake {
                 self.deliver(regions, &data);
             }
             scsi::READ_10 | scsi::WRITE_10 => {
+                if let Some(sparse)=&lu.sparse {
+                    if lba+u64::from(count)>sparse.blocks || expected!=count as usize*block_size {return Self::check_condition(response,Some((5,0x21,0)));}
+                    if cdb[0]==scsi::WRITE_10&&lu.write_protect!=0{return Self::check_condition(response,Some((7,0x27,0)));}
+                    if cdb[0]==scsi::READ_10 {
+                        let mut data=vec![0;expected];
+                        for (i,chunk) in data.chunks_mut(block_size).enumerate(){let at=lba+i as u64;if let Some(b)=sparse.data.get(&at){chunk.copy_from_slice(b)}else{chunk.fill((at%251)as u8+1)}}
+                        self.deliver(regions,&data);
+                    }else{
+                        let mut data=vec![0;total];self.collect(regions,&mut data);
+                        let sparse=self.luns.get_mut(&lun).unwrap().sparse.as_mut().unwrap();
+                        for (i,chunk) in data.chunks_exact(block_size).enumerate(){sparse.data.insert(lba+i as u64,chunk.to_vec());}
+                    }
+                    return;
+                }
                 let (start, end) = (lba as usize * block_size, (lba as usize + count as usize) * block_size);
                 if end > lu.data.len() {
                     return Self::check_condition(response, Some((5, 0x21, 0)));
@@ -766,6 +792,7 @@ impl Fake {
             }
             scsi::SYNCHRONIZE_CACHE_10 => {
                 lu.stable = lu.data.clone();
+                if let Some(s)=&mut lu.sparse {s.stable=s.data.clone();}
             }
             other => {
                 self.violation(format!("SCSI command {other:#x}"));

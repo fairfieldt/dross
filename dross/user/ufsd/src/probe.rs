@@ -15,6 +15,8 @@ pub const CONTROL_BYTES: usize = 8192;
 #[path = "nv_snapshot.rs"]
 mod nv_snapshot;
 pub use nv_snapshot::{NvSnapshot, NvStaging, PAYLOAD_BLOCKS};
+#[path = "scratch.rs"]
+pub mod scratch;
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;
@@ -104,6 +106,8 @@ pub struct Probe<H: Hardware, C: DmaMemory> {
     lun: MetadataLun,
     // Copied from already-read headers, published only after both copies pass.
     header_crcs: Option<[u32; 2]>,
+    // Actual descriptor byte5, cached without adding queries or changing reads.
+    unit_write_protect: Option<u8>,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Caller must acquire the actual kernel UFS power/stop lease and isolated
@@ -148,6 +152,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             nv_next: None,
             lun,
             header_crcs: None,
+            unit_write_protect: None,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
         p.control.flush(0, CONTROL_BYTES);
@@ -347,6 +352,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     }
     fn identify_metadata(&mut self) -> Result<Identification> {
         self.identified = None;
+        self.unit_write_protect = None;
         let response = self.transact(&upiu::nop_out(0), 0)?;
         if response[0] != upiu::NOP_IN || response[6] != 0 {
             return self.fail(Error::Malformed);
@@ -369,6 +375,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         if response[36] != 0 {
             return Err(Error::Refused(Refusal::BootLun(self.lun.number())));
         }
+        self.unit_write_protect = Some(response[37]);
         let unit_block = 1u32
             .checked_shl(response[42] as u32)
             .ok_or(Error::Malformed)?;

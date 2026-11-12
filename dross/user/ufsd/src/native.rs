@@ -202,3 +202,7 @@ impl crate::phone_block::Window for CpuWindow {
         }
     }
 }
+
+impl crate::probe::scratch::ScratchWindow for CpuWindow {
+    fn read(&self,offset:usize,bytes:&mut[u8]) { CpuWindow::read(self,offset,bytes) }
+}
