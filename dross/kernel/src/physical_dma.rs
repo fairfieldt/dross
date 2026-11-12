@@ -80,8 +80,12 @@ pub fn allocate(size: u64) -> Result<Allocation, Error> {
         })
         .map_err(|_| Error::NoResources)?;
     let reservation = Reservation(&BYTES, size);
-    // Below 4 GiB serves both 32- and 64-bit controllers on the identity bus.
-    let memory = Arc::new(Memory::anonymous(size, true, true)?);
+    // Below 4 GiB serves both 32- and 64-bit controllers on the identity bus, where the board has memory there.
+    #[cfg(target_arch = "x86_64")]
+    let below_4g = true;
+    #[cfg(not(target_arch = "x86_64"))]
+    let below_4g = crate::board::physical_dma_below_4g();
+    let memory = Arc::new(Memory::anonymous(size, true, below_4g)?);
     let mut pinned = PINNED.lock();
     if pinned.len() >= MAX_BUFFERS {
         return Err(Error::NoResources);
