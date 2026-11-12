@@ -97,10 +97,29 @@ This patch can retain the read-only BAR0 capability and can be CPU-tested
 without claiming passive state or changing `main.rs` hardware behavior.
 
 Before any passive/core store patch, resolve the PCIe watchdog sequence against
-the kernel's one-use initial DMA contract: either qualify that source reset
-before CREATE with a complete post-reset config/BAR/identity audit, or provide
-pinned evidence for a narrower reset-free cold path. A pre-reset receipt may
-not authorize post-reset access. Do not replay CREATE/MAP or rebase deadlines.
+the kernel's one-use initial DMA contract. The pinned source does not establish
+a reset-free BCM4387 path. It also sets PCI bus mastering before recognition,
+so it does not qualify our proposed BME-clear reset adaptation.
+
+Current CREATE installs an empty translated SID0 root and immediately permits
+MAP. Other streams are disabled; that is not an all-requester deny guarantee.
+The preferred next design is a separate cold `DenyOnly` state: establish a
+source-qualified blocked configuration for every advertised SID, retain zero
+mappings, and refuse MAP before any endpoint reset. A typed reset/passive
+sequence would retain that same owner and containment, then compare complete
+post-reset config/BAR, power, routing, DART and fresh topology observations
+against explicit permitted transitions before admitting MAP. Neither this
+new state nor continuous enforcement through reset is physically qualified.
+Unmatched requester behavior and upstream routing coverage remain open.
+
+Reset before CREATE is another unqualified design: it would extend the trusted
+initial-boot premise across endpoint mutation. BME-clear, inactive tables and
+post-reset equality alone do not prove absence of transient DMA. Neither route
+authorizes stores today; never reset the already-mapped ticket50 epoch.
+Pre-reset receipts must not authorize post-reset access. Do not replay
+CREATE/MAP or rebase deadlines. Existing kernel CREATE/MAP use independent
+two-second budgets, so a new transaction must also enforce the caller's original
+absolute deadline before and after each operation.
 
 Then add a narrow typed operation service at the trusted native/kernel owner
 boundary. It must check the same process/epoch and retained fault closure at
