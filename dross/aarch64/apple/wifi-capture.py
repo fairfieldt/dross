@@ -94,7 +94,7 @@ def main():
                 f.write(f'\n### attempt {attempt} at +{started - armed:.1f}s\n'.encode())
                 f.flush()
                 try:
-                    subprocess.run(ssh, stdout=f, stderr=subprocess.DEVNULL, timeout=600)
+                    subprocess.run(ssh, stdout=f, stderr=subprocess.STDOUT, timeout=600)
                 except subprocess.TimeoutExpired:
                     pass
                 f.write(f'\n### attempt {attempt} ended at +{time.monotonic() - armed:.1f}s\n'.encode())

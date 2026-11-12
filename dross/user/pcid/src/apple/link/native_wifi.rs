@@ -9,9 +9,9 @@ const DMA_IOVA: u64 = 0x100000;
 const DMA_BYTES: u64 = 1 << 20;
 /// Start chip operations no earlier than this uptime, so a wired log reader can
 /// attach first and a stall still leaves a trail.
-const START_NS: u64 = 16_000_000_000;
-/// Pause after announcing each early chip step (see `Bus::step`).
-const STEP_PAUSE_MS: u64 = 2200;
+const START_NS: u64 = 14_000_000_000;
+/// Pause after announcing each early step (see `Bus::step`).
+const STEP_PAUSE_MS: u64 = 1500;
 
 pub(super) struct Window {
     view: Mapping,
@@ -164,6 +164,11 @@ impl Bus for WifiBus<'_> {
     }
 }
 
+fn pause(what: &str) {
+    println!("wifi: step {what}");
+    dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+}
+
 /// Halfword COMMAND store; `value` keeps memory decoding on.
 unsafe fn command_store(address: u64, value: u16) {
     // SAFETY: caller passes the mapped COMMAND halfword of an owned function.
@@ -192,6 +197,11 @@ impl<P: PinCtrl> Native<P> {
             .map_err(|_| Error::InvalidArgs)?;
             sys::channel_write(channel.as_handle().as_raw(), &info, &[])?;
         }
+        let now = sys::clock();
+        if now < START_NS {
+            println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
+            dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
+        }
         let parts = [1, 2, 3, 4, 5, 6].map(|k| module.part(k));
         let [Some(code), Some(nvram), Some(clm), txcap, calibration, Some(mac)] = parts else {
             println!("apple-pcie-link: Wi-Fi firmware module incomplete");
@@ -214,19 +224,18 @@ impl<P: PinCtrl> Native<P> {
         if windows.len() != 2 {
             return Err(Error::NotFound);
         }
+        pause("map BAR2");
         let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
+        pause("map BAR0");
         let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
         // All DART mappings precede bus mastering; MAP compares the whole
         // config inventory with its creation baseline.
+        pause("allocate DMA region");
         let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
         let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+        pause("DART map DMA region");
         self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
         println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
-        let now = sys::clock();
-        if now < START_NS {
-            println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
-            dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
-        }
         println!("wifi: step enable bus mastering");
         dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
         let root = self.pages[2].view.address();
