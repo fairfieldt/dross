@@ -192,3 +192,12 @@ pub(crate) fn timer_irq(irq_entry_ns: u64) {
     #[cfg(feature = "audio-cutoff-fixture")]
     fixture::timer_irq(irq_entry_ns);
 }
+
+/// Scope admission only; does not create a native high profile.
+pub(crate) fn armed()->bool{NATIVE.get().is_some_and(|c|c.armed())}
+pub(crate) fn service_pending(){
+    if crate::cpu::index()!=0{return}
+    if let Some(c)=NATIVE.get(){c.service_pending()}
+    #[cfg(feature="audio-cutoff-fixture")]
+    fixture::service_pending();
+}

@@ -144,15 +144,17 @@ evidence is explicit. A native abort or stalled load may still prevent normal
 completion/export, and no persistence across reset is promised. The separate
 pending-error clear bitmap is not read; stream identity comes from legacy ERR.
 
-## Experimental cold deny-only CPU transaction
+## Native cold deny-only transaction
 
-`ColdDenyOnlyV1::consume(group, process, SCOPE, original_deadline)` is a separate
-internal typed protocol. There is no new syscall, native executor, reset, radio
-operation or route from this view to MAP. The native fault Boundary refuses it;
-only the CPU/no-device Boundary admits it. Existing CREATE/MAP, their ABI and
-hardware50 acceptance remain unchanged. The same Group CAS consumes the whole
-controller once, binding the exact Process allocation and epoch1. Registry and
-whole-controller reservation are unchanged.
+`ColdDenyOnlyV1` is separate from MAP-capable View. The exact `PcieColdDeny`
+factory enters syscall122 through its own Process/resource/slot-bound
+controller and the same one-use Group as legacy CREATE/MAP. No operation
+converts it into a Domain or grants endpoint/RAM/reset/radio authority.
+The explicit prepared-link command calls it immediately after the same user
+Engine's chip identification, with the unchanged original <=2s deadline;
+legacy CREATE/MAP and hardware50 acceptance remain separate.
+See [COLD_NATIVE.md](COLD_NATIVE.md) for the ABI, lifetime, cached evidence,
+static-init route, factory-only negative probe and physical limits.
 
 Only the exact J413 profile (16 SIDs, one port) is supported. Complete inherited
 configuration, power/routing, geometry, protection, error-mask, inactive TCR1 /

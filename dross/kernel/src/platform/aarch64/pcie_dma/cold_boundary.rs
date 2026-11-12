@@ -105,6 +105,18 @@ impl<I: Io> Controller<I> {
     pub fn evidence(&self) -> Option<Evidence> {
         self.state.lock().event
     }
+    pub fn cached_fault_word(&self, index: u64) -> Result<u64, Error> {
+        let e = self.evidence().ok_or(Error::NotFound)?;
+        match index {
+            0 => Ok(e.source as u64),
+            1 => Ok(e.event_ns),
+            2 => Ok(e.sampled_ns),
+            3 => Ok(e.valid),
+            4 => Ok(e.attempted as u64),
+            5..=44 => Ok(e.raw[index as usize - 5] as u64),
+            _ => Err(Error::OutOfRange),
+        }
+    }
     /// No MMIO or cleanup. Caller poisons the reserved AIC scope first.
     pub fn close(&self) {
         self.state.lock().closed = true;

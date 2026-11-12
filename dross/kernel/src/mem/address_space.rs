@@ -1464,6 +1464,7 @@ impl AddressSpace {
                 self.unshare(at).map_err(|_| Error::InvalidArgs)?;
                 continue;
             }
+            // The callback may wake an indirect Waiter; its stack is not a closed leaf.
             return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }

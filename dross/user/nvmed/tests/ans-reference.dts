@@ -1,0 +1,23 @@
+/dts-v1/;
+// Source-derived topology fixture, NOT a personalized or captured FDT.
+/ {
+ compatible="apple,j413", "apple,t8112", "apple,arm-platform";
+ #address-cells=<2>; #size-cells=<2>;
+ soc {
+  compatible="simple-bus"; #address-cells=<2>; #size-cells=<2>; ranges;
+  aic: interrupt-controller@23b0c0000 {compatible="apple,t8112-aic", "apple,aic2"; interrupt-controller; #interrupt-cells=<3>; phandle=<1>;};
+  power-management@23b700000 {reg=<2 0x3b700000 0 0x14000>; compatible="apple,t8112-pmgr", "apple,pmgr"; #address-cells=<1>; #size-cells=<1>;
+  ans: power-controller@428 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x428 4>; label="ans"; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<2>;};
+  apcie: power-controller@450 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x450 4>; label="apcie_st"; #power-domain-cells=<0>; phandle=<3>;};
+  };
+  mbox: mbox@277408000 {compatible="apple,t8112-asc-mailbox", "apple,asc-mailbox-v4"; reg=<2 0x77408000 0 0x4000>; #mbox-cells=<0>; phandle=<4>;
+   interrupt-parent=<&aic>; interrupts=<0 717 4>,<0 718 4>,<0 719 4>,<0 720 4>;
+   interrupt-names="send-empty","send-not-empty","recv-empty","recv-not-empty"; power-domains=<&ans>;
+  };
+  sart: sart@27bc50000 {compatible="apple,t8112-sart", "apple,t6000-sart"; reg=<2 0x7bc50000 0 0x10000>; power-domains=<&ans>; phandle=<5>;};
+  nvme@27bcc0000 {compatible="apple,t8112-nvme-ans2", "apple,nvme-ans2"; reg=<2 0x7bcc0000 0 0x40000>,<2 0x77400000 0 0x4000>;reg-names="nvme","ans";
+   interrupt-parent=<&aic>; interrupts=<0 724 4>;mboxes=<&mbox>;apple,sart=<&sart>;
+   power-domains=<&ans>,<&apcie>;power-domain-names="ans","apcie0";resets=<&ans>;
+  };
+ };
+};

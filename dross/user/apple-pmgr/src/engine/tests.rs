@@ -3,25 +3,25 @@ use super::*;
 use std::vec::Vec;
 
 struct Fake {
-    values: [u32; 9],
+    values: [u32; 12],
     writes: Vec<(usize, u32)>,
     now: u64,
     stuck: Option<usize>,
     fail_write: Option<usize>,
     regress_parent: bool,
-    reads: [usize; 9],
+    reads: [usize; 12],
     regress_selected_at: Option<usize>,
 }
 impl Fake {
     fn off() -> Self {
         Self {
-            values: [0; 9],
+            values: [0; 12],
             writes: Vec::new(),
             now: 1,
             stuck: None,
             fail_write: None,
             regress_parent: false,
-            reads: [0; 9],
+            reads: [0; 12],
             regress_selected_at: None,
         }
     }
@@ -96,7 +96,7 @@ fn shared_parents_are_kept_on_and_already_stable_nodes_are_not_written() {
 #[test]
 fn auto_is_disabled_history_is_not_acknowledged_and_unrelated_controls_survive() {
     let mut fake = Fake::off();
-    fake.values = [AUTO_ENABLE | FLAGS | (7 << 16) | (5 << 24) | 0xff; 9];
+    fake.values = [AUTO_ENABLE | FLAGS | (7 << 16) | (5 << 24) | 0xff; 12];
     let mut engine = Engine::new(fake);
     engine.ensure_on(Domain::I2c1, 1_000_000_000).unwrap();
     for &(_, written) in &engine.registers().writes {

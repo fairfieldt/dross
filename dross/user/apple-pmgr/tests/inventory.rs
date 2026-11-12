@@ -77,7 +77,7 @@ impl Tree {
 
 fn tree(change: &str) -> Vec<u8> {
     // This literal is deliberately separate from the owner's shared topology.
-    let nodes: [(&str, u32, &[u32], bool); 9] = [
+    let nodes: [(&str, u32, &[u32], bool); 12] = [
         ("sio_busif", 0x1b0, &[], false),
         ("sio", 0x1b8, &[1], true),
         ("i2c1", 0x1e8, &[2], false),
@@ -87,6 +87,9 @@ fn tree(change: &str) -> Vec<u8> {
         ("apcie", 0x348, &[6, 5], false),
         ("apcie_gp", 0x400, &[7], true),
         ("gpio", 0x120, &[], false),
+        ("spi_p", 0x208, &[2], false),
+        ("audio_p", 0x218, &[2], false),
+        ("sio_adma", 0x2a8, &[10, 11], false),
     ];
     let mut b = Tree::new();
     b.begin("");
@@ -122,6 +125,9 @@ fn tree(change: &str) -> Vec<u8> {
     b.cells("#address-cells", &[1]);
     b.cells("#size-cells", &[1]);
     for (i, (label, offset, parents, always)) in nodes.into_iter().enumerate() {
+        if change == "admac-missing" && i == 11 {
+            continue;
+        }
         b.begin(&format!("power-controller@{offset:x}"));
         b.property(
             "compatible",
@@ -131,7 +137,7 @@ fn tree(change: &str) -> Vec<u8> {
         b.cells(
             "reg",
             &[
-                if change == "cpu-start" && i == 2 {
+                if change == "cpu-start" && i == 2 || change == "admac-offset" && i == 11 {
                     0x34000
                 } else {
                     offset
@@ -166,7 +172,13 @@ fn tree(change: &str) -> Vec<u8> {
         if !parents.is_empty() {
             b.cells(
                 "power-domains",
-                if change == "cycle" && i == 2 {
+                if change == "admac-parent" && i == 11 {
+                    &[10, 2]
+                } else if change == "spi-parent" && i == 9 {
+                    &[1]
+                } else if change == "audio-parent" && i == 10 {
+                    &[1]
+                } else if change == "cycle" && i == 2 {
                     &[3]
                 } else if change == "wrong-parent" && i == 2 {
                     &[6]
@@ -193,6 +205,11 @@ fn actual_kernel_validator_accepts_exact_domain_inventory() {
 #[test]
 fn other_board_extent_cpu_start_and_dependency_changes_receive_no_capsule() {
     for change in [
+        "admac-missing",
+        "admac-offset",
+        "admac-parent",
+        "spi-parent",
+        "audio-parent",
         "board",
         "base",
         "extent",

@@ -7,6 +7,32 @@ import struct
 import time
 
 
+def unpack(data):
+    """Validate the unchanged DROSSRV1 wire format before host-side repackaging."""
+    if len(data) < 4096 or data[:8] != b'DROSSRV1':
+        raise ValueError('expected DROSSRV1 bundle')
+    count = struct.unpack_from('<Q', data, 8)[0]
+    if not 0 < count <= 48:
+        raise ValueError('invalid module count')
+    entries, ranges = {}, []
+    for i in range(count):
+        at = 16 + i * 80
+        raw = data[at:at+64]
+        name, separator, padding = raw.partition(b'\0')
+        if (not separator or any(padding) or not name or
+                any(b not in b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-' for b in name)):
+            raise ValueError('invalid module name')
+        name = name.decode('ascii')
+        offset, size = struct.unpack_from('<QQ', data, at+64)
+        end = offset + (size + 4095) // 4096 * 4096
+        if (name in entries or offset < 4096 or offset % 4096 or not size or end > len(data)
+                or any(offset < hi and end > lo for lo, hi in ranges)):
+            raise ValueError('invalid module extent or duplicate name')
+        entries[name] = data[offset:offset+size]
+        ranges.append((offset, end))
+    return entries
+
+
 def pack(output, modules, *, include_entropy=True):
     entries = [(name, Path(path).read_bytes()) for name, path in modules]
     if include_entropy:
@@ -14,7 +40,16 @@ def pack(output, modules, *, include_entropy=True):
     elif any(name == 'entropy.seed' for name, _ in entries):
         raise ValueError('external entropy must come from the boot loader')
     entries.append(('boot-epoch', str(int(time.time())).encode()))
-    if len(entries) > 48 or len({name for name, _ in entries}) != len(entries):
+    encoded = encode(entries)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + '.tmp')
+    temporary.write_bytes(encoded)
+    temporary.replace(output)
+
+
+def encode(entries):
+    entries = list(entries)
+    if not 0 < len(entries) <= 48 or len({name for name, _ in entries}) != len(entries):
         raise ValueError('too many modules or duplicate names')
     header = bytearray(4096)
     header[:8] = b'DROSSRV1'
@@ -29,10 +64,7 @@ def pack(output, modules, *, include_entropy=True):
         struct.pack_into('<QQ', header, at+64, 4096+len(payload), len(data))
         payload.extend(data)
         payload.extend(bytes(-len(payload) % 4096))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(output.suffix + '.tmp')
-    temporary.write_bytes(header + payload)
-    temporary.replace(output)
+    return bytes(header + payload)
 
 
 if __name__ == '__main__':

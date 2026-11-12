@@ -10,6 +10,7 @@ static CLOSES: AtomicUsize = AtomicUsize::new(0);
 static QUALIFIES: AtomicUsize = AtomicUsize::new(0);
 static REPORTS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) mod irq {
+    pub struct Interrupt;
     use super::*;
     pub fn poison_pcie(_: &crate::board::aic_bindings::Scope) {
         CLOSES.fetch_add(1, Ordering::SeqCst);
@@ -45,6 +46,9 @@ mod carrier {
     static FAULT: Once<LegacyFaultStub> = Once::new();
     struct ColdStub;
     impl ColdStub {
+        fn cached_fault_word(&self, _: u64) -> Result<u64, Error> {
+            Err(Error::NotFound)
+        }
         fn close(&self) {
             panic!("closed native cold opt-in")
         }
@@ -76,7 +80,7 @@ fn actual_native_surface_refuses_cold_before_claim_or_io_and_preserves_legacy_ma
         for scope in [policy::SCOPE, 0, policy::SCOPE + 1] {
             for deadline in [0, 1_000_000_000, u64::MAX] {
                 assert!(matches!(
-                    owner::ColdDenyOnlyV1::consume(group, p, scope, deadline),
+                    owner::ColdDenyOnlyV1::consume(group, p, scope, deadline, 0),
                     Err(Error::NotSupported)
                 ));
                 assert_eq!(tests::io_counts(&device), (0, 0));
@@ -108,7 +112,7 @@ fn actual_native_surface_refuses_cold_before_claim_or_io_and_preserves_legacy_ma
     assert_eq!(REPORTS.load(Ordering::SeqCst), 0);
     let before = tests::io_counts(&device);
     assert!(matches!(
-        owner::ColdDenyOnlyV1::consume(group, &process, policy::SCOPE, 1_000_000_000),
+        owner::ColdDenyOnlyV1::consume(group, &process, policy::SCOPE, 1_000_000_000, 0),
         Err(Error::NotSupported)
     ));
     assert_eq!(tests::io_counts(&device), before);

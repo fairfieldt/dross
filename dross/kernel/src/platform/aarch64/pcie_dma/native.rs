@@ -14,14 +14,19 @@ static FAULT:Once<fault::Fault<Views>>=Once::new();
 static COLD:Once<super::cold_boundary::Controller<ColdIo>>=Once::new();
 struct Boundary;static BOUNDARY:Boundary=Boundary;
 impl owner::Boundary for Boundary{
+ fn cold_supported(&self)->bool{COLD.get().is_some()&&crate::iommu::pcie_reserved_exclusive()}
  fn available(&self)->bool{!IRQ_SCOPE.poisoned()}
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
  fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
  fn cold_faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.event(source,now)}}
 }
 static GROUP: Once<owner::Group<Native>> = Once::new();
+static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
+pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}result}
+pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.
     let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
@@ -29,9 +34,10 @@ pub(super) fn register() {
     crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
     let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
     // Views and source observer only. No new read, store, arming, capability
-    // or opt-in: Boundary still refuses native cold admission before CAS.
+    // or hardware action. The distinct exact factory admits the cold path.
     if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources},&IRQ_SCOPE));}
-    GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
+    let group=GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
+    CONTROL.call_once(||super::cold_control::Controller::new(group));
     for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
 }
 pub fn present()->bool{FAULT.get().is_some()}
