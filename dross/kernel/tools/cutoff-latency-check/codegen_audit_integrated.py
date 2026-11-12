@@ -58,7 +58,7 @@ selectors = {
 selected = {}
 for role, select in selectors.items():
     names = [n for n in functions if select(n)]
-    if not names and role not in ('trap','dispatch','time_now','gate','low_timer','force_low','udiv','u128_div_rem'):continue
+    if not names and role not in ('trap','dispatch','gate','udiv','u128_div_rem'):continue
     assert len(names) == 1, (role, names)
     selected[role] = names[0]
 roles = {functions[n]['address']: role for role, n in selected.items()}
@@ -147,7 +147,7 @@ for role, function in report.items():
         elif edge['role'] is None:
             classification = 'UNRESOLVED'
         edges.append({'from': role, **edge, 'classification': classification, 'reason': reason})
-assembly = {n: inspect(n) for n in ['a64_vectors', 'a64_kernel_sync', 'trap_common', 'trap_return', 'a64_panic_stop']}
+assembly = {n: inspect(n) for n in ['a64_vectors', 'a64_kernel_sync', 'trap_common', 'trap_return', 'a64_panic_stop', 'a64_cutoff_fault_stop']}
 windows = {}
 for name, function in functions.items():
     if 'DAIFClr, #0x1' in function['text']:
@@ -249,6 +249,7 @@ for name, info in windows.items():
             assert not (re.match(r'sp,', code) and op in ('sub', 'add', 'mov', 'and')), (name, hex(pc), op, code)
             assert not re.search(r'\[sp[^\]]*\]!|\[sp\],', code), (name, hex(pc), op, code)
             assert not fp_register.search(code) and not op.startswith('f'), (name, hex(pc), op, code)
+            assert not(op=='strb'and'#0x48]'in code),(name,hex(pc),'active marker changed with F open')
             if op == 'msr':
                 assert code == 'DAIFSet, #0x1', (name, hex(pc), code)
                 closes.add(pc)
@@ -263,13 +264,16 @@ for name, info in windows.items():
                 todo.append((target(code), constants.copy()))
                 continue
             elif op.startswith('b.'):
-                todo.append((target(code), constants.copy()))
+                equal=constants.get('$eq')
+                taken=None if equal is None or op not in ('b.eq','b.ne') else bool(equal)==(op=='b.eq')
+                if taken is not False:todo.append((target(code), constants.copy()))
+                if taken is True:continue
             elif op in ('cbz', 'cbnz', 'tbz', 'tbnz'):
                 pieces = [v.strip() for v in code.split(',')]
                 reg = register(pieces[0])
                 value = constants.get(reg)
                 taken = None
-                if value is not None:
+                if isinstance(value,int):
                     if op in ('cbz', 'cbnz'):
                         taken = (value == 0) == (op == 'cbz')
                     else:
@@ -279,7 +283,18 @@ for name, info in windows.items():
                     todo.append((target(code), constants.copy()))
                 if taken is True:
                     continue
+            elif op == 'cmp':
+                pieces=[v.strip()for v in code.split(',')]
+                value=constants.get(register(pieces[0]));rhs=int(pieces[1][1:],0) if pieces[1].startswith('#') else constants.get(register(pieces[1]))
+                if isinstance(value,int)and isinstance(rhs,int):constants['$eq']=int(value==rhs)
+                elif value=='bool01'and isinstance(rhs,int)and rhs not in (0,1):constants['$eq']=0
+                else:constants.pop('$eq',None)
+            elif op == 'cset':
+                # CSET is always 0/1. An opened Option<bool> cannot equal its
+                # discriminant2(None); this proves its remask branch is taken.
+                constants[register(code.split(',')[0].strip())]='bool01'
             else:
+                if op in ('cmn','tst','adds','subs','ands','ccmp'):constants.pop('$eq',None)
                 # Only known scalar MOV immediates create constants. Any other
                 # destination write invalidates a possible boolean fact.
                 pieces = [v.strip() for v in code.split(',')]
@@ -310,6 +325,14 @@ for name, info in windows.items():
         assert scope_receipts[-1]['guard_floor_additions']
         assert scope_receipts[-1]['guard_overflow_checks']
 assert len(scope_receipts) == 7, scope_receipts
+for scope in scope_receipts:
+    instructions=functions[scope['function']]['instructions'];i=next(i for i,x in enumerate(instructions)if hex(x[0])==scope['opening'])
+    before=instructions[max(0,i-8):i]
+    stores=[x for x in before if x[1]=='strb'and'#0x48]'in x[2]]
+    assert len(stores)==1,(scope['function'],before)
+    scope['active_marker_store_before_F_clear']=[hex(stores[0][0]),stores[0][1],stores[0][2]]
+    assert any(x[1]=='ldrb'and'#0x48]'in x[2]for x in before),(scope['function'],before)
+
 result['guarded_scope_cfg'] = scope_receipts
 result['zero_stack_leaf_bodies'] = leaves
 result['all_emitted_f_only_openings_covered'] = 7
@@ -372,4 +395,20 @@ result['whole_admission_claim']='HELD for parent source-invariant/fatal-fault-po
 result['stack']['terminal_loop_live_bytes']=288+report['dispatch']['metadata_max_frame']
 result['stack']['terminal_entry_peak_bytes']=288+max(report['trap']['metadata_max_frame'],report['dispatch']['metadata_max_frame'])
 result['static_extraction_completed']=True
+(evidence/'audit.json').write_text(json.dumps(result,indent=2)+'\n')
+
+# Exact emitted early synchronous entry: active faults branch before any SP
+# access; the tagged nested path makes no memory access at all.
+sync=functions['a64_kernel_sync']['instructions'];stop=functions['a64_cutoff_fault_stop']['address']
+expected=[('msr','SP_EL0, x0'),('mrs','x0, TPIDR_EL1'),('tbnz',None),('orr','x0, x0, #0x1'),('msr','TPIDR_EL1, x0'),('isb',''),('sub','x0, x0, #0x1'),('ldrb','w0, [x0, #0x48]'),('cbnz',None)]
+for (pc,op,args),(want,operands) in zip(sync,expected):
+    assert op==want and(operands is None or args==operands),(hex(pc),op,args,want,operands)
+assert target(sync[2][2])==stop and target(sync[8][2])==stop
+assert not any(x[1]in('bl','blr','str','stp')or re.search(r'\bsp\b',x[2],re.I)for x in sync[:9])
+terminal_body=functions['a64_cutoff_fault_stop']['instructions']
+assert [x[1:]for x in terminal_body[:3]]==[('msr','DAIFSet, #0x3'),('isb',''),('wfi','')]
+assert terminal_body[3][1]=='b'and target(terminal_body[3][2])==terminal_body[2][0]
+result['synchronous_terminal_entry']={'active_path':[(hex(pc),op,args)for pc,op,args in sync[:9]],'active_path_instruction_count_to_terminal':9,'tagged_nested_path_instruction_count_to_terminal':3,'additional_stack_bytes':0,'memory_reads_on_active_probe':1,'memory_reads_on_tagged_nested_probe':0,'terminal':[(hex(pc),op,args)for pc,op,args in terminal_body],'normal_fatal_pointer_restored_before_Rust':True}
+result['whole_admission_claim']='Scoped source/CPU synchronous-terminal prototype qualified for parent review only; no physical fault tolerance, Low completion, high admission or universal timing bound.'
+result['sync_fault_limit']='Terminal handling depends on executing the mapped exception vector/CPU entry code. A hanging or aborting MMIO can prevent Low; no recovery, force-Low guarantee or physical fault tolerance follows. Asynchronous SError/debug policy remains separate.'
 (evidence/'audit.json').write_text(json.dumps(result,indent=2)+'\n')

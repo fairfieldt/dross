@@ -49,6 +49,7 @@ a64_kernel_sync:
     tbnz x0, #0, a64_cutoff_fault_stop
     orr x0, x0, #1
     msr tpidr_el1, x0
+    isb
     sub x0, x0, #1
     ldrb w0, [x0, #{CUTOFF_ACTIVE}]
     cbnz w0, a64_cutoff_fault_stop
@@ -70,6 +71,7 @@ a64_kernel_sync:
     mrs x0, tpidr_el1
     sub x0, x0, #1
     msr tpidr_el1, x0
+    isb
     mrs x0, sp_el0
     sub sp, sp, #288
     stp x0, x1, [sp, #0]
