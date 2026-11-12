@@ -2,6 +2,7 @@
 """Link the private native cohort from cache-local qualified inputs; never run it."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,13 @@ def main():
     relocated = cache/'coherent-relocated.json'
     relocated.write_text(json.dumps(record, indent=2)+'\n')
     sdk = cache/'mesa-integration/sdk'
+    # The receipt qualifies Mesa/C archives. Refresh the private Rust overlay from
+    # this source union: older copied SDKs lack current std::os::dross adapters.
+    spec = importlib.util.spec_from_file_location('composition_std_prepare', ROOT/'dross/toolchain/prepare.py')
+    prepare = importlib.util.module_from_spec(spec); spec.loader.exec_module(prepare)
+    prepare.OUT = sdk
+    prepare.prepare()
+    overlay_flags = prepare.overlay_rustflags()
     # A full cache-local SDK digest supplements the qualified archive checks.
     sdk_files = {str(p.relative_to(sdk)): sha(p) for p in sorted(sdk.rglob('*')) if p.is_file()}
     (evidence/'sdk-sha256.json').write_text(json.dumps(sdk_files, indent=2)+'\n')
@@ -59,7 +67,7 @@ def main():
                DROSS_HONEYKRISP_ROOT=str(cache/'native-zink'),
                DROSS_HONEYKRISP_RECORD=str(relocated), RUSTC_BOOTSTRAP='1',
                __CARGO_TESTS_ONLY_SRC_ROOT=str(sdk/'rust/library'),
-               RUSTFLAGS=f'--check-cfg=cfg(target_os,values("dross")) -C link-arg=-T{ROOT}/dross/user/user.ld',
+               RUSTFLAGS=f'--check-cfg=cfg(target_os,values("dross")) {overlay_flags} -C link-arg=-T{ROOT}/dross/user/user.ld',
                DROSS_SOURCE_SHA=source, PYTHONDONTWRITEBYTECODE='1')
     command = ['cargo', 'build', '--release', '--manifest-path', str(ROOT/'dross/desktop/Cargo.toml'),
                '-p', 'oscar-wgpu', '--message-format=json-render-diagnostics', '--target', str(sdk/'aarch64-unknown-dross.json'),
