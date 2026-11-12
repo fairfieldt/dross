@@ -46,6 +46,8 @@ mod carrier {
     static FAULT: Once<LegacyFaultStub> = Once::new();
     struct ColdStub;
     impl ColdStub {
+        fn passive_word(&self, _:u64)->Result<u64,Error>{Err(Error::NotFound)}
+        fn topology_word(&self, _: u64) -> Result<u64, Error> { Err(Error::NotFound) }
         fn cached_fault_word(&self, _: u64) -> Result<u64, Error> {
             Err(Error::NotFound)
         }

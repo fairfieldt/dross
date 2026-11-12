@@ -122,7 +122,8 @@ def main():
             parser.error('Inputs and output must be under this checkout\'s target/.')
     manifest = json.loads((args.tools / 'host-tools.json').read_text())
     if (manifest['m1n1_revision'] != M1N1 or manifest['personalized'] is not False
-            or manifest.get('dross_initrd_alignment') != 16384):
+            or manifest.get('dross_initrd_alignment') != 16384
+            or manifest.get('dross_native_rtc') != 'smc-clkm-pmic-offset-v1'):
         parser.error('Require pinned m1n1 and an unpersonalized DTB template.')
     boot = (args.tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
     dtb = (args.tools / 't8112-j413.dtb').read_bytes()
@@ -151,7 +152,7 @@ def main():
                'elf_modules': module_inventory(unpack(bundle)),
                'boot_sha256': hashlib.sha256(candidate).hexdigest(), 'boot_bytes': len(candidate),
                'qualification': 'source-tested candidate; no physical boot qualification',
-               'clock': 'no host epoch; target RTC/time synchronization remains required'}
+               'clock': 'native CLKM plus FDT-selected PMIC offset; compiled/injected CPU qualified, physical RTC unqualified'}
     (args.out / 'manifest.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
 

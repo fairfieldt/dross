@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use apple_pmgr::muted::{Outcome, Request, SNAPSHOT_BYTES, decode_snapshot};
+use apple_pmgr::muted::{DIAGNOSTIC_BYTES, Outcome, Request, decode_diagnostic};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
 fn main(boot: Handle) -> i32 {
@@ -21,14 +21,45 @@ fn main(boot: Handle) -> i32 {
             .expect("deadline"),
     };
     sys::channel_write(channel, &r.encode(), &[]).expect("muted request");
-    let mut bytes = [0; SNAPSHOT_BYTES];
+    let mut bytes = [0; DIAGNOSTIC_BYTES];
     let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
     let result = sys::channel_read(channel, &mut bytes, &mut handles, r.deadline);
     let outcome = result
         .ok()
-        .and_then(|(n, h)| decode_snapshot(&bytes[..n], h, r, started, sys::clock()));
+        .and_then(|(n, h)| decode_diagnostic(&bytes[..n], h, r, started, sys::clock()));
+    if let Some((_, _, d)) = outcome {
+        println!(
+            "admac-muted: diagnostic site={:?} step={} kernel_cache={} call_error={} cache_query_error={} advances={} last_phase={} word_index={} raw_available={} reference={:x} raw={:x}",
+            d.site,
+            d.policy,
+            d.flags & 1 != 0,
+            d.call_error as i64,
+            d.query_error as i64,
+            d.advances,
+            d.advance_phase,
+            d.word as i64 - 1,
+            d.flags & 2 != 0,
+            d.reference,
+            d.raw
+        );
+        if d.flags & 1 != 0 {
+            println!(
+                "admac-muted: cached-deny epoch={} phase={} error={} irq_seen={} irq_at={} irq_duplicate={} irq_source={} attempted_store={}",
+                d.epoch,
+                d.phase,
+                d.error,
+                d.irq_seen,
+                d.irq_at,
+                d.irq_duplicate,
+                d.irq_source,
+                d.attempted_store
+            );
+        } else {
+            println!("admac-muted: cached-deny unavailable");
+        }
+    }
     match outcome {
-        Some((Outcome::PoweredReadOnly { sizes }, capture)) => {
+        Some((Outcome::PoweredReadOnly { sizes }, capture, _)) => {
             println!(
                 "admac-muted: powered RO sizes={} {} capture={}..{} sequence={}; no DMA proof",
                 sizes[0], sizes[1], capture.started, capture.finished, capture.sequence
@@ -45,6 +76,7 @@ fn main(boot: Handle) -> i32 {
                 attempted_store,
                 fault,
             },
+            _,
             _,
         )) => println!(
             "admac-muted: retained failure store={} fault={}",

@@ -48,6 +48,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
  "sha2",
 ]
 
@@ -72,6 +73,13 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "fdt",
+]
+
+[[package]]
+name = "apple-boot-state"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]
@@ -333,6 +341,7 @@ dependencies = [
  "pmm",
  "rand_chacha",
  "rand_core",
+ "sha2",
  "spin",
  "x86_64",
 ]
@@ -510,6 +519,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "fdt",
+ "sha2",
 ]
 
 [[package]]

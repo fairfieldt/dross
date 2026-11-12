@@ -19,6 +19,7 @@ mod hardware;
 mod memory;
 mod owner;
 mod owner_service;
+mod terminal_owner;
 mod payload;
 mod rpc;
 mod service;

@@ -508,6 +508,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
     let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
+    #[cfg(feature="cold-progress-fixture")]
+    pcie_dma::progress_fixture::assert_qemu(&fdt);
     let hz: u64;
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) hz);
@@ -541,6 +543,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     crate::println!("DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1");
     #[cfg(feature = "apple-restart-qualification")]
     restart_qualification::admit(&fdt);
+    #[cfg(feature="apple-urgent-low-qualification")]
+    audio_cutoff::urgent::admit(&fdt);
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
     let mpidr: u64;
     unsafe {

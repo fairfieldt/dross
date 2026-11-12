@@ -7,6 +7,8 @@ license = "MIT"
 [features]
 default = ["native"]
 native = ["dross-rt/runtime"]
+# Private QEMU CPU fixture; never a physical qualification module.
+cold-progress-cpu-fixture = []
 
 [[bin]]
 name = "pcid"
@@ -48,5 +50,12 @@ apple-smc = { path = "../apple-smc", default-features = false }
 name = "apple-pcie-deny"
 path = "src/apple/link/cold_main.rs"
 required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "apple-pcie-progress-cpu"
+path = "src/apple/link/progress_cpu.rs"
+required-features = ["native", "cold-progress-cpu-fixture"]
 test = false
 bench = false

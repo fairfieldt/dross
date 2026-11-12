@@ -54,7 +54,7 @@ fn park<T>(event: Handle, custody: &T) -> ! {
     }
 }
 
-fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), Error> {
+fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: Option<crate::terminal_owner::Endpoint>) -> Result<(), Error> {
     let mut broker = Broker::new(hardware, Native).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -68,6 +68,10 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
     let mut next_retirement = 0;
     let mut next_diagnostics = 0;
     loop {
+        if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
+            sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
+            park(event,&(&broker,&terminal));
+        }
         let now = sys::clock();
         if let Err(error) = broker.backend_mut().owner_step(now) {
             println!(
@@ -149,6 +153,7 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
 
 pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
+    let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     let endpoint = factory(boot)?;
     let report = owner::preflight(boot);
     let mut epoch = report
@@ -159,7 +164,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
         epoch.identity().and_then(|identity| {
             epoch.with_ready(|space, graph, kit| {
                 let hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
-                run(hardware, endpoint, event)
+                run(hardware, endpoint, event, terminal)
             })
         })
     } else {

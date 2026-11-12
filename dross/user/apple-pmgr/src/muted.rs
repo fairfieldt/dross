@@ -254,3 +254,36 @@ pub fn decode_snapshot(
     }
     Some((outcome, c))
 }
+
+pub const DIAGNOSTIC_BYTES: usize = SNAPSHOT_BYTES + crate::diagnostic::Diagnostic::BYTES;
+pub fn diagnostic_reply(
+    r: Request,
+    epoch: u64,
+    result: Result<[u32; 2], Fault>,
+    store: bool,
+    finished: u64,
+    c: Capture,
+    d: crate::diagnostic::Diagnostic,
+) -> [u8; DIAGNOSTIC_BYTES] {
+    let mut b = [0; DIAGNOSTIC_BYTES];
+    b[..SNAPSHOT_BYTES].copy_from_slice(&snapshot_reply(r, epoch, result, store, finished, c));
+    b[SNAPSHOT_BYTES..].copy_from_slice(&d.encode());
+    b
+}
+pub fn decode_diagnostic(
+    b: &[u8],
+    handles: usize,
+    r: Request,
+    start: u64,
+    now: u64,
+) -> Option<(Outcome, Capture, crate::diagnostic::Diagnostic)> {
+    if b.len() != DIAGNOSTIC_BYTES {
+        return None;
+    }
+    let (outcome, c) = decode_snapshot(&b[..SNAPSHOT_BYTES], handles, r, start, now)?;
+    Some((
+        outcome,
+        c,
+        crate::diagnostic::Diagnostic::decode(&b[SNAPSHOT_BYTES..])?,
+    ))
+}

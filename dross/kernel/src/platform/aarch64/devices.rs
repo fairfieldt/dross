@@ -46,6 +46,8 @@ const GPU_DEVICE: u32 = 16;
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    #[cfg(feature="cold-progress-fixture")]
+    super::pcie_dma::progress_fixture::resources(fdt,text,handles);
     if fdt.find_node("/").is_some_and(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112"))) {
         // Module bundles and platform grants share one bounded startup message.
         // Keep the platform collection in its own message as owners are added;

@@ -34,7 +34,18 @@ pub mod stream_rights {
     pub const SHUTDOWN_SEND: u32 = 16;
     pub const SHUTDOWN_RECEIVE: u32 = 32;
     pub const ABORT: u32 = 64;
-    pub const ALL: u32 = 127;
+    /// Change TCP protocol options. Kept separate from sending bytes.
+    pub const CONFIGURE: u32 = 128;
+    pub const ALL: u32 = 255;
+}
+/// TCP option IDs shared with the network engine. Boolean values are 0 or 1.
+pub mod tcp_option {
+    pub const KEEPALIVE: u32 = 0;
+    pub const KEEPALIVE_IDLE_SECONDS: u32 = 1;
+    pub const KEEPALIVE_INTERVAL_SECONDS: u32 = 2;
+    pub const KEEPALIVE_PROBES: u32 = 3;
+    pub const NO_DELAY: u32 = 4;
+    pub const IPV4_TYPE_OF_SERVICE: u32 = 5;
 }
 pub mod listener_rights {
     pub const ACCEPT: u32 = 1;
@@ -239,12 +250,23 @@ pub enum Operation<'a> {
     Read {
         maximum: u32,
     },
+    Peek {
+        maximum: u32,
+    },
     Write {
         bytes: &'a [u8],
     },
     ShutdownSend,
     ShutdownReceive,
     Abort,
+    TakeError,
+    GetOption {
+        option: u32,
+    },
+    SetOption {
+        option: u32,
+        value: u32,
+    },
     Info,
     Observe {
         mask: u32,
@@ -312,12 +334,18 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             valid_rights(rights, stream_rights::ALL)?;
             Operation::Accept { rights }
         }
-        (PROTOCOL_TCP_STREAM, TCP_STREAM_READ) if b.len() == 8 && get32(b, 4) == 0 => {
+        (PROTOCOL_TCP_STREAM, TCP_STREAM_READ | TCP_STREAM_PEEK)
+            if b.len() == 8 && get32(b, 4) == 0 =>
+        {
             let maximum = get32(b, 0);
             if maximum == 0 || maximum as usize > MAX_INLINE {
                 return Err(ProtocolError::Limit);
             }
-            Operation::Read { maximum }
+            if h.ordinal == TCP_STREAM_PEEK {
+                Operation::Peek { maximum }
+            } else {
+                Operation::Read { maximum }
+            }
         }
         (PROTOCOL_TCP_STREAM, TCP_STREAM_WRITE) if b.len() >= 8 && get32(b, 4) == 0 => {
             let n = get32(b, 0) as usize;
@@ -331,6 +359,29 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             Operation::ShutdownReceive
         }
         (PROTOCOL_TCP_STREAM, TCP_STREAM_ABORT) if b.is_empty() => Operation::Abort,
+        (PROTOCOL_TCP_STREAM, TCP_STREAM_TAKE_ERROR) if b.is_empty() => Operation::TakeError,
+        (PROTOCOL_TCP_STREAM, TCP_STREAM_GET_OPTION) if b.len() == 8 && get32(b, 4) == 0 => {
+            if get32(b, 0) > tcp_option::IPV4_TYPE_OF_SERVICE {
+                return Err(ProtocolError::Unsupported);
+            }
+            Operation::GetOption {
+                option: get32(b, 0),
+            }
+        }
+        (PROTOCOL_TCP_STREAM, TCP_STREAM_SET_OPTION) if b.len() == 8 => {
+            let option = get32(b, 0);
+            let value = get32(b, 4);
+            match option {
+                tcp_option::KEEPALIVE | tcp_option::NO_DELAY if value <= 1 => {}
+                tcp_option::KEEPALIVE_IDLE_SECONDS | tcp_option::KEEPALIVE_INTERVAL_SECONDS
+                    if (1..=32767).contains(&value) => {}
+                tcp_option::KEEPALIVE_PROBES if (1..=127).contains(&value) => {}
+                tcp_option::IPV4_TYPE_OF_SERVICE if value <= 255 => {}
+                0..=5 => return Err(ProtocolError::Malformed),
+                _ => return Err(ProtocolError::Unsupported),
+            }
+            Operation::SetOption { option, value }
+        }
         (PROTOCOL_TCP_STREAM | PROTOCOL_TCP_LISTENER, 4) if b.is_empty() => Operation::Info,
         (PROTOCOL_TCP_STREAM | PROTOCOL_TCP_LISTENER, 5) if b.len() == 16 && get32(b, 4) == 0 => {
             let mask = get32(b, 0);
@@ -357,7 +408,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
             }
         }
         (PROTOCOL_NETWORK, 0..=2)
-        | (PROTOCOL_TCP_STREAM, 1..=9)
+        | (PROTOCOL_TCP_STREAM, 1..=13)
         | (PROTOCOL_TCP_LISTENER, 1 | 4..=7) => return Err(ProtocolError::Malformed),
         _ => return Err(ProtocolError::Unsupported),
     };
@@ -722,6 +773,11 @@ pub(crate) struct Rpc {
 // calls keep one reader; moving it to another thread doesn't add one.
 unsafe impl Send for Rpc {}
 impl Rpc {
+    pub(crate) fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
+        self.endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.as_handle().as_untyped())
+    }
     pub(crate) fn new(endpoint: OwnedHandle, protocol: u32) -> Result<Self, NetworkError> {
         let cookie = NEXT_COOKIE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
@@ -856,7 +912,12 @@ impl Rpc {
         }
         self.reply(ordinal, id, deadline)
     }
-    fn reply(&mut self, ordinal: u32, id: u64, deadline: Deadline) -> Result<Message, NetworkError> {
+    fn reply(
+        &mut self,
+        ordinal: u32,
+        id: u64,
+        deadline: Deadline,
+    ) -> Result<Message, NetworkError> {
         let endpoint = self.endpoint.as_ref().unwrap();
         let reply = match owned::receive(endpoint.as_handle(), deadline) {
             Ok(m) => m,
@@ -1186,12 +1247,34 @@ impl TcpStream {
         self.rpc.info(deadline)
     }
     pub fn read(&mut self, maximum: usize, deadline: Deadline) -> Result<ReadResult, NetworkError> {
+        self.read_or_peek(maximum, false, deadline)
+    }
+    /// Copy queued input without consuming it in the service. Readiness stays
+    /// asserted while those bytes remain available to any reader.
+    pub fn peek(&mut self, maximum: usize, deadline: Deadline) -> Result<ReadResult, NetworkError> {
+        self.read_or_peek(maximum, true, deadline)
+    }
+    fn read_or_peek(
+        &mut self,
+        maximum: usize,
+        peek: bool,
+        deadline: Deadline,
+    ) -> Result<ReadResult, NetworkError> {
         if maximum == 0 || maximum > MAX_INLINE {
             return Err(ProtocolError::Limit.into());
         }
         let mut tail = [0; 8];
         tail[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
-        let m = self.rpc.call(TCP_STREAM_READ, &[&tail], None, deadline)?;
+        let m = self.rpc.call(
+            if peek {
+                TCP_STREAM_PEEK
+            } else {
+                TCP_STREAM_READ
+            },
+            &[&tail],
+            None,
+            deadline,
+        )?;
         match decode_read_reply(&m.bytes()[32..], m.handle_count(), maximum) {
             Ok(ReadReply::Data(_)) => Ok(ReadResult::Data(ReadData { message: m })),
             Ok(ReadReply::Eof) => Ok(ReadResult::Eof),
@@ -1201,7 +1284,10 @@ impl TcpStream {
     }
     /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_*` for as long as they hold.
     pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
-        self.rpc.endpoint.as_ref().map(|e| e.as_handle().as_untyped())
+        self.rpc
+            .endpoint
+            .as_ref()
+            .map(|e| e.as_handle().as_untyped())
     }
     /// A `read` that doesn't wait for its reply: `events` reports `key` when it is there, and `finish_read` returns what
     /// it read. Until then, no other call can be made on this stream, and it shouldn't be closed.
@@ -1217,7 +1303,8 @@ impl TcpStream {
         }
         let mut tail = [0; 8];
         tail[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
-        self.rpc.begin(events, TCP_STREAM_READ, &[&tail], deadline, key)?;
+        self.rpc
+            .begin(events, TCP_STREAM_READ, &[&tail], deadline, key)?;
         self.reading = maximum;
         Ok(())
     }
@@ -1318,6 +1405,60 @@ impl TcpStream {
     pub fn shutdown_send(&mut self, deadline: Deadline) -> Result<(), NetworkError> {
         self.rpc.simple(TCP_STREAM_SHUTDOWN_SEND, deadline)
     }
+    /// Consume the pending asynchronous socket error atomically. INFO still
+    /// describes current readiness; a transport failure is returned separately.
+    pub fn take_error(&mut self, deadline: Deadline) -> Result<Option<NetworkError>, NetworkError> {
+        let m = self.rpc.call(TCP_STREAM_TAKE_ERROR, &[], None, deadline)?;
+        if m.bytes().len() != 40 || m.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        let status = get32(m.bytes(), 36) as i32;
+        if !status_valid(status) {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        Ok((status != 0).then(|| status_error(status)))
+    }
+    pub fn tcp_option(&mut self, option: u32, deadline: Deadline) -> Result<u32, NetworkError> {
+        if option > tcp_option::IPV4_TYPE_OF_SERVICE {
+            return Err(NetworkError::Unsupported);
+        }
+        let mut b = [0; 8];
+        b[..4].copy_from_slice(&option.to_le_bytes());
+        let m = self
+            .rpc
+            .call(TCP_STREAM_GET_OPTION, &[&b], None, deadline)?;
+        if m.bytes().len() != 40 || m.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        Ok(get32(m.bytes(), 36))
+    }
+    pub fn set_tcp_option(
+        &mut self,
+        option: u32,
+        value: u32,
+        deadline: Deadline,
+    ) -> Result<(), NetworkError> {
+        let mut b = [0; 8];
+        b[..4].copy_from_slice(&option.to_le_bytes());
+        b[4..].copy_from_slice(&value.to_le_bytes());
+        // Validate the same bounded option vocabulary as the receiving codec.
+        let request = request_message(
+            PROTOCOL_TCP_STREAM,
+            TCP_STREAM_SET_OPTION,
+            1,
+            deadline,
+            &[&b],
+            0,
+        )?;
+        decode_request(request.bytes(), 0)?;
+        let m = self
+            .rpc
+            .call(TCP_STREAM_SET_OPTION, &[&b], None, deadline)?;
+        if m.bytes().len() != 36 || m.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        Ok(())
+    }
     pub fn shutdown_receive(&mut self, deadline: Deadline) -> Result<(), NetworkError> {
         self.rpc.simple(TCP_STREAM_SHUTDOWN_RECEIVE, deadline)
     }
@@ -1352,7 +1493,10 @@ impl TcpStream {
 impl TcpListener {
     /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_READABLE` while one can be accepted.
     pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
-        self.rpc.endpoint.as_ref().map(|e| e.as_handle().as_untyped())
+        self.rpc
+            .endpoint
+            .as_ref()
+            .map(|e| e.as_handle().as_untyped())
     }
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {

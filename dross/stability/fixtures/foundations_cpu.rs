@@ -33,6 +33,60 @@ fn main(boot: Handle) -> i32 {
             println!("foundation identity: {} root image and grant SHA256 PASS", b.value("expected").unwrap());
             0
         }
+        Some("bootstrap-observe") => {
+            use dross_rt::{boot_state,deadline::{Deadline,Duration},owned::OwnedHandle,
+                protocol::{directory::{Client,ENDPOINT_RIGHTS},schema::PROTOCOL_FILES,filesystem::{Directory,open_flags}}};
+            let deadline=Deadline::from_now(Duration::from_secs(30));
+            let mut broker=Client::new(unsafe {OwnedHandle::from_raw(b.handle("services").unwrap())});
+            let endpoint=broker.connect("files",PROTOCOL_FILES,ENDPOINT_RIGHTS,deadline).unwrap().endpoint;
+            let mut files=Directory::new(endpoint).unwrap();
+            let mut directory=files.open_directory(".dross-boot",true,deadline).unwrap();
+            let state=boot_state::load(&mut directory,deadline).unwrap();
+            assert_ne!(state.identity(),&[0;32]);assert!(state.settings().is_empty());
+            if b.value("phase")==Some("before") {
+                let mut saved=directory.open("expected-id",open_flags::WRITE|open_flags::CREATE|open_flags::EXCLUSIVE,deadline).unwrap();
+                saved.write_all(0,state.identity(),deadline).unwrap();saved.sync(deadline).unwrap();
+            } else {
+                let mut saved=directory.open("expected-id",open_flags::READ,deadline).unwrap();
+                assert_eq!(&saved.read_to_end(32,deadline).unwrap(),state.identity());
+                let mut corrupt=directory.open("bootstrap.state",open_flags::WRITE|open_flags::TRUNCATE,deadline).unwrap();
+                corrupt.write_all(0,b"corrupt",deadline).unwrap();corrupt.sync(deadline).unwrap();
+            }
+            println!("boot state: actual broker/bootstrap {} PASS",b.value("phase").unwrap());0
+        }
+        Some("boot-state") => {
+            assert_eq!(b.value_u64("boot-epoch"),Some(1700000000));
+            use dross_rt::{boot_state, deadline::{Deadline,Duration}, owned::OwnedHandle,
+                protocol::filesystem::{Directory,FileError,open_flags}};
+            let deadline = Deadline::from_now(Duration::from_secs(30));
+            let mut root = Directory::new(unsafe {OwnedHandle::from_raw(b.handle("files").unwrap())}).unwrap();
+            root.create_directory("state",deadline).unwrap();
+            let mut directory = root.open_directory("state",true,deadline).unwrap();
+            let mut first = boot_state::load_or_create(&mut directory,deadline,|bytes| {
+                sys::random(bytes).map_err(|_|FileError::Failed)
+            }).unwrap();
+            let id = *first.identity();
+            boot_state::save_settings(&mut directory,&mut first,b"locale=en-US\nscale=2\n",deadline).unwrap();
+            drop(directory);
+            let mut directory = root.open_directory("state",true,deadline).unwrap();
+            let next = boot_state::load_or_create(&mut directory,deadline,|_|panic!("identity regenerated")).unwrap();
+            assert_eq!(next.identity(),&id);assert_eq!(next.settings(),b"locale=en-US\nscale=2\n");
+            assert_eq!(directory.info("bootstrap.state",deadline).unwrap().mode & 0o777,0o600);
+            let mut pending = directory.open("bootstrap.pending",open_flags::WRITE|open_flags::CREATE|open_flags::EXCLUSIVE,deadline).unwrap();
+            pending.write_all(0,b"interrupted",deadline).unwrap();drop(pending);
+            assert_eq!(boot_state::save_settings(&mut directory,&mut first,b"changed",deadline),Err(FileError::Exists));
+            assert_eq!(boot_state::load(&mut directory,deadline).unwrap(),next);
+            directory.remove("bootstrap.pending",deadline).unwrap();
+            let mut readonly = root.open_directory("state",false,deadline).unwrap();
+            assert_eq!(boot_state::load(&mut readonly,deadline).unwrap(),next);
+            assert_eq!(boot_state::save_settings(&mut readonly,&mut first,b"changed",deadline),Err(FileError::Denied));
+            root.create_directory("corrupt",deadline).unwrap();
+            let mut corrupt = root.open_directory("corrupt",true,deadline).unwrap();
+            corrupt.open("bootstrap.state",open_flags::WRITE|open_flags::CREATE,deadline).unwrap().write_all(0,b"bad",deadline).unwrap();
+            assert_eq!(boot_state::load_or_create(&mut corrupt,deadline,|_|panic!("corruption regenerated identity")),Err(FileError::Invalid));
+            println!("boot state: production Files reopen identity/settings, permissions, stale pending, readonly and corruption PASS");
+            0
+        }
         Some("ram-block") => {
             assert_eq!(b.handles.len(), 3);
             let source = bytes(b.handle("image").unwrap());

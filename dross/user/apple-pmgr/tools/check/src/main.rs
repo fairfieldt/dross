@@ -234,6 +234,7 @@ fn muted_initialization_controls() {
                     deny: Some(deny),
                     transport: if timeout { Some(transport) } else { None },
                     boot: 7,
+                    diagnostic: Default::default(),
                 },
             )
             .unwrap();
@@ -269,11 +270,22 @@ fn muted_initialization_controls() {
         };
         let stores = STORE_COUNT.load(Ordering::SeqCst);
         sys::channel_write(requester, &request.encode(), &[]).unwrap();
-        let mut bytes = [0; muted::SNAPSHOT_BYTES];
+        let mut bytes = [0; muted::DIAGNOSTIC_BYTES];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
         let (n, h) =
             sys::channel_read(requester, &mut bytes, &mut handles, sys::after_ms(500)).unwrap();
-        assert_eq!((n, h), (muted::SNAPSHOT_BYTES, 0));
+        assert_eq!((n, h), (muted::DIAGNOSTIC_BYTES, 0));
+        let diagnostic =
+            apple_pmgr::diagnostic::Diagnostic::decode(&bytes[muted::SNAPSHOT_BYTES..]).unwrap();
+        assert_eq!(
+            diagnostic.site,
+            if timeout {
+                apple_pmgr::diagnostic::Site::DenyDescriptor
+            } else {
+                apple_pmgr::diagnostic::Site::Capsules
+            }
+        );
+        assert_eq!(diagnostic.flags & 1, 0); // no kernel deny handle was claimed in this fixture
         assert_eq!(bytes[80], 0);
         assert_eq!(bytes[81], 0);
         assert_eq!(
@@ -305,6 +317,9 @@ fn muted_initialization_controls() {
         sys::channel_write(requester, &request.encode(), &[]).unwrap(); // consumed attempt cannot reopen
         worker.join().unwrap();
     }
+    sys::log(
+        "PMGR CPU: private diagnostic envelope distinguishes missing capsules from descriptor timeout; kernel cache unavailable PASS",
+    );
     sys::log(
         "PMGR CPU: real muted NativeBackend missing-transport/deadline failures retain capabilities, reply, keep Audio/Wifi/Observe responsive and make zero stores PASS",
     );

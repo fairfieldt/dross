@@ -1425,6 +1425,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-browser-shell"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-ui",
+]
+
+[[package]]
 name = "oscar-chat"
 version = "0.1.0"
 dependencies = [
@@ -1594,10 +1607,19 @@ name = "oscar-msgc"
 version = "0.1.0"
 
 [[package]]
-name = "oscar-notepad"
+name = "oscar-native-supervisor"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
+]
+
+[[package]]
+name = "oscar-notepad"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop-native",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",

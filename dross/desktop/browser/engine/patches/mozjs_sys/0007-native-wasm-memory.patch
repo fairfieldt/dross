@@ -1,0 +1,65 @@
+--- a/mozjs/js/src/vm/ArrayBufferObject.cpp
++++ b/mozjs/js/src/vm/ArrayBufferObject.cpp
+@@ -68,6 +68,10 @@
+ using mozilla::Some;
+ 
+ using namespace js;
++
++#ifdef XP_DROSS
++#  include <dross/native_vm.h>
++#endif
+ 
+ // Wasm allows large amounts of memory to be reserved at a time. On 64-bit
+ // platforms (with "huge memories") we reserve around 4GB of virtual address
+@@ -203,6 +207,17 @@
+   }
+ 
+   gc::RecordMemoryAlloc(initialCommittedSize);
++#elif defined(XP_DROSS)
++  void* data = dross_vm_reserve(nullptr, mappedSize);
++  if (!data) {
++    return nullptr;
++  }
++  if (dross_vm_commit(data, initialCommittedSize,
++                        DROSS_VM_READ | DROSS_VM_WRITE) != 0) {
++    MOZ_RELEASE_ASSERT(dross_vm_release(data, mappedSize) == 0);
++    return nullptr;
++  }
++  gc::RecordMemoryAlloc(initialCommittedSize);
+ #elif defined(__wasi__)
+   void* data = nullptr;
+   if (int err = posix_memalign(&data, gc::SystemPageSize(), mappedSize)) {
+@@ -248,6 +263,10 @@
+   if (!VirtualAlloc(dataEnd, delta, MEM_COMMIT, PAGE_READWRITE)) {
+     return false;
+   }
++#elif defined(XP_DROSS)
++  if (dross_vm_commit(dataEnd, delta, DROSS_VM_READ | DROSS_VM_WRITE) != 0) {
++    return false;
++  }
+ #elif defined(__wasi__)
+   // posix_memalign'd memory is already committed
+   return true;
+@@ -274,6 +293,9 @@
+ 
+ #ifdef XP_WIN
+   VirtualFree(base, 0, MEM_RELEASE);
++  gc::RecordMemoryFree(committedSize);
++#elif defined(XP_DROSS)
++  MOZ_RELEASE_ASSERT(dross_vm_release(base, mappedSize) == 0);
+   gc::RecordMemoryFree(committedSize);
+ #elif defined(__wasi__)
+   free(base);
+@@ -1598,6 +1620,12 @@
+   if (!VirtualAlloc(addr, byteLen, MEM_COMMIT, PAGE_READWRITE)) {
+     MOZ_CRASH("wasm discard: decommitted memory but failed to recommit");
+   };
++#elif defined(XP_DROSS)
++  MOZ_RELEASE_ASSERT(dross_vm_decommit(addr, byteLen) == 0,
++                     "wasm discard: native decommit failed");
++  MOZ_RELEASE_ASSERT(
++      dross_vm_commit(addr, byteLen, DROSS_VM_READ | DROSS_VM_WRITE) == 0,
++      "wasm discard: native recommit failed");
+ #elif defined(__wasi__)
+   memset(addr, 0, byteLen);
+ #else  // !XP_WIN

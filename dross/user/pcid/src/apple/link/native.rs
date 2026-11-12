@@ -22,6 +22,8 @@ pub(crate) mod dma_call;
 mod retained_map;
 #[path = "native_topology.rs"]
 mod retained_topology;
+#[path = "native_progress.rs"]
+mod progress;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -94,7 +96,7 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        "mode" => value == "cold-deny",
+        "mode" => link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
 }
@@ -582,7 +584,7 @@ impl<P: PinCtrl> Native<P> {
                     None,
                 )
             }
-            (link::cold_deny::Mode::ColdDeny, None, Some(factory)) => (
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdDenyProgress | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdTopologyProgress | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
                 None,
                 None,
                 Some(link::cold_deny::Caller::new(
@@ -629,8 +631,30 @@ impl<P: PinCtrl> Native<P> {
             seen_registers: 0,
         })
     }
-    pub fn cold_mode(&self) -> bool {
-        self.mode == link::cold_deny::Mode::ColdDeny
+    pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
+    pub fn cold_mode(&self) -> bool { self.mode.cold() }
+    pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
+    pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
+    /// Header, sequence trace, fresh audit and failed sample are cached only.
+    pub fn print_cold_passive_evidence(&mut self){
+        let Some(owner)=&mut self.deny else{return};
+        println!("apple-pcie-link: cold passive1 cached phase={:?}",owner.info(4));
+        let events=owner.passive_word(1).unwrap_or(0).min(512);
+        let audit=owner.passive_word(2).unwrap_or(0).min(1024);
+        for index in (0..17).chain(32..32+events).chain(0x2000..0x2000+events)
+            .chain(1024..1024+audit).chain(0x10000..=0x10005){
+            println!("apple-pcie-link: cold passive1 cached index={index} word={:?}",owner.passive_word(index));
+        }
+    }
+    /// Every request here is cached; printing never checks time or hardware.
+    pub fn print_cold_topology_evidence(&mut self){
+        let Some(owner)=&mut self.deny else{return};
+        println!("apple-pcie-link: cold topology cached phase={:?}",owner.info(4));
+        let raw=owner.topology_word(2).unwrap_or(0).min(1024);
+        let audit=owner.topology_word(3).unwrap_or(0).min(1024);
+        for index in (0..14+raw+audit).chain(0x10000..=0x10005){
+            println!("apple-pcie-link: cold topology cached index={index} word={:?}",owner.topology_word(index));
+        }
     }
     pub fn print_cold_evidence(&mut self) {
         let Some(owner) = &mut self.deny else { return };
@@ -732,10 +756,11 @@ impl<P: PinCtrl> Hardware for Native<P> {
         })
     }
     fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> {
-        let value = self
-            .pmgr
-            .ensure_on(apple_pmgr::Domain::PcieGp, deadline)
-            .map_err(|e| {
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureRequest, 0, 0);
+        let result = self.pmgr.ensure_on(apple_pmgr::Domain::PcieGp, deadline);
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureReturn, 0,
+            if result.is_ok() { 1 } else { 2 });
+        let value = result.map_err(|e| {
                 println!("apple-pcie-link: PMGR EnsureOn {e:?}");
                 Fault::Transport
             })?;
@@ -1012,6 +1037,41 @@ mod tests {
     #[test]
     fn explicit_cold_mode_requires_factory_and_refuses_dma_or_duplicate_authority() {
         let text = "@hardware\n@deny\n@pmgr\n@pinctrl\n@radio\nmode cold-deny\nprogram apple-pcie-link\nboot-epoch 1\n";
+        let topology=text.replace("cold-deny","cold-topology");
+        let tm=metadata(topology.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopology));
+        assert!(!seed_roles(&metadata(topology.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology}@deny\n").as_bytes(),6).is_err());
+        let topology_progress=text.replace("cold-deny","cold-topology-progress");
+        let tm=metadata(topology_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopologyProgress));
+        assert!(!seed_roles(&metadata(topology_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology_progress}@deny\n").as_bytes(),6).is_err());
+        let passive=text.replace("cold-deny","cold-passive1");
+        let pm=metadata(passive.as_bytes(),5).unwrap();
+        assert!(seed_values(&pm));assert!(seed_roles(&pm));
+        assert_eq!(seed_mode(&pm),Some(link::cold_deny::Mode::ColdPassive1));
+        assert!(!seed_roles(&metadata(passive.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{passive}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{passive}@deny\n").as_bytes(),6).is_err());
+        let diagnostic=text.replace("cold-deny","cold-passive1-progress");
+        let dm=metadata(diagnostic.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdPassive1Progress));
+        assert!(!seed_roles(&metadata(diagnostic.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{diagnostic}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{diagnostic}@deny\n").as_bytes(),6).is_err());
+        let deny_progress=text.replace("cold-deny","cold-deny-progress");
+        let dm=metadata(deny_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdDenyProgress));
+        assert!(!seed_roles(&metadata(deny_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{deny_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{deny_progress}@deny\n").as_bytes(),6).is_err());
         let m = metadata(text.as_bytes(), 5).unwrap();
         assert!(seed_values(&m));
         assert!(seed_roles(&m));
@@ -1066,5 +1126,13 @@ impl<P: PinCtrl> link::cold_deny::Hardware for Native<P> {
     }
     fn check(&mut self) -> Result<u64, Error> {
         self.deny.as_mut().ok_or(Error::AccessDenied)?.check()
+    }
+    fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        if !self.cold_topology_mode(){return Err(Error::AccessDenied)}
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.topology(floor,deadline)
+    }
+    fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        if !self.cold_passive1_mode(){return Err(Error::AccessDenied)}
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.passive1(floor,deadline)
     }
 }

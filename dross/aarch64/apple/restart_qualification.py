@@ -21,8 +21,22 @@ wait power-ready 5000
 native power-restartcheck @ctl=control
 '''
 CONTROL_CONF = CONF.replace('native power-restartcheck @ctl=control\n', 'native power-restartcheck @ctl=control %qualification-mode=no-request-control\n')
-COHORTS = {'fixed-request': CONF, 'no-request-control': CONTROL_CONF}
+# These are independent exact configurations, not additions to the RAM graph.
+AGX_CONF = CONF.replace('channel reset\n','').replace('@reset=restart ','').replace('channel power-ready\n','channel power-ready\nchannel agx\n').replace('native powerd @state=smc @reset=smc-restart @ctl=transition','native powerd @state=smc @ctl=terminal-control').replace('native power-restartcheck @ctl=control\n','native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve\nnative power-terminalcheck @ctl=control %qualification-profile=agx-five-elf-v1\n')
+AGX_CONTROL_CONF = AGX_CONF.replace('%qualification-profile=agx-five-elf-v1\n','%qualification-profile=agx-five-elf-v1 %qualification-mode=no-request-control\n')
+AGX_RESET_CONF = AGX_CONF.replace('channel state\n','channel state\nchannel sealed-reset\n').replace('@state=power ','@state=power @sealed-reset=restart ').replace('@ctl=terminal-control ','@ctl=terminal-control @sealed-reset=sealed-smc-restart ')
+AGX_RESET_CONTROL_CONF = AGX_RESET_CONF.replace('%qualification-profile=agx-five-elf-v1\n','%qualification-profile=agx-five-elf-v1 %qualification-mode=no-request-control\n')
+AGX_COHORTS = {'agx-retained': AGX_CONF, 'agx-retained-no-request-control': AGX_CONTROL_CONF,
+               'agx-reset-after-seal': AGX_RESET_CONF, 'agx-reset-after-seal-no-request-control': AGX_RESET_CONTROL_CONF}
+COHORTS = {'fixed-request': CONF, 'no-request-control': CONTROL_CONF, **AGX_COHORTS}
 MODULES = {'init', 'apple-smc', 'powerd', 'power-restartcheck', 'init.conf', 'boot-epoch'}
+AGX_MODULES = {'init', 'apple-smc', 'powerd', 'apple-agxd', 'power-terminalcheck', 'init.conf', 'boot-epoch'}
+ARCHITECTURAL_PREMISE = 'mbse-phra-platform-restart-retain-old-epoch-v1'
+def cohort_contract(cohort):
+    if cohort not in AGX_COHORTS: return {}
+    return {'terminal_contract':'admission-custody-only-v1', 'architectural_premise':ARCHITECTURAL_PREMISE,
+            'startup_allowance_seconds':5, 'request_deadline_ns':2_000_000_000,
+            'actuator': 'sole-smc-after-matching-seal' if cohort.startswith('agx-reset-after-seal') else 'absent'}
 LOADERS = ('probe.py', 'run.py', 'restart_qualification.py')
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -32,7 +46,8 @@ def modules(data, cohort='fixed-request'):
     if data[:8] != b'DROSSRV1' or len(data) < 4096:
         raise ValueError('Invalid qualification bundle')
     count = struct.unpack_from('<Q', data, 8)[0]
-    if count != len(MODULES): raise ValueError('Qualification requires the exact minimal module set')
+    allowed = AGX_MODULES if cohort in AGX_COHORTS else MODULES
+    if count != len(allowed): raise ValueError('Qualification requires the exact minimal module set')
     result = {}
     end = 4096
     for i in range(count):
@@ -43,11 +58,11 @@ def modules(data, cohort='fixed-request'):
             raise ValueError('Invalid qualification module layout')
         result[name] = data[offset:offset+size]
         end = (offset+size+4095)//4096*4096
-    if set(result) != MODULES or end != len(data) or result['init.conf'] != COHORTS[cohort].encode():
+    if set(result) != allowed or end != len(data) or result['init.conf'] != COHORTS[cohort].encode():
         raise ValueError('Qualification bundle/configuration differs from the exact minimal graph')
     if not re.fullmatch(rb'[0-9]{1,16}', result['boot-epoch']):
         raise ValueError('Invalid bundle epoch')
-    for name in MODULES - {'init.conf', 'boot-epoch'}:
+    for name in allowed - {'init.conf', 'boot-epoch'}:
         value = result[name]
         if value[:6] != b'\x7fELF\x02\x01' or len(value) < 64 or struct.unpack_from('<H',value,18)[0] != 183:
             raise ValueError('Qualification requires native A64 ELF modules')
@@ -60,6 +75,7 @@ def admit(image, bundle, receipt=None, runtime=0):
     if not marked:
         if receipt is not None: raise ValueError('Qualification manifest requires a marked qualification Image')
         return None
+    if NORMAL_MARKER in image_bytes: raise ValueError('Qualification Image contains normal fallback identity')
     if len(image_bytes)<64 or image_bytes[56:60]!=b'ARM\x64' or struct.unpack_from('<Q',image_bytes,24)[0]>>1&3!=1:
         raise ValueError('Qualification requires a 4 KiB AArch64 Image')
     if receipt is None: raise ValueError('Qualification Image requires --restart-qualification MANIFEST')
@@ -75,6 +91,8 @@ def admit(image, bundle, receipt=None, runtime=0):
         raise ValueError('Qualification Image/bundle hash mismatch')
     cohort = value.get('cohort')
     if cohort not in COHORTS: raise ValueError('Manifest requires an exact qualification cohort')
+    if any(value.get(key) != expected for key, expected in cohort_contract(cohort).items()):
+        raise ValueError('Five-ELF qualification contract/premise differs')
     parts = modules(Path(bundle).read_bytes(), cohort)
     if value.get('configuration_sha256') != hashlib.sha256(parts['init.conf']).hexdigest():
         raise ValueError('Qualification configuration hash mismatch')

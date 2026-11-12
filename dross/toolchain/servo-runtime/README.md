@@ -1,0 +1,113 @@
+# Servo native runtime acceptance
+
+The M2 cohort is a real Servo WebView embedding at
+`dross/desktop/browser/engine/m2`, built with all pinned default features.
+Its local data page runs JavaScript, changes the title and background, then
+requires a complete 128 by 96 green RGBA readback before clean shutdown.
+`--software` explicitly selects Mesa software rendering for a CPU guest.
+`--hardware` requires the shared native Honeykrisp provider and has no fallback.
+A CPU guest pass does not establish M2 GPU rendering or window integration.
+
+`dross/desktop/browser/tools/build-m2.py --out EVIDENCE_DIRECTORY` builds and
+verifies the real AArch64 ELF. Run from an owned checkout with the pinned Rust
+and Zig toolchains. Check free space first. Set `DROSS_AGX_MESA_ROOT`,
+`DROSS_HONEYKRISP_ROOT` and `DROSS_HONEYKRISP_RECORD` to checked, task-owned
+provider copies under that checkout. The shared provider verifier remains
+mandatory. Keep source/destination hashes when copying SDK inputs. Build scripts
+must not read another checkout's target directory.
+
+The builder authenticates the pinned upstream source, applies recorded patches,
+uses the exact native external lock identities, builds offline after dependency
+preparation, and records actual Servo features, owned input hashes and ELF hash.
+Use the prepared directory-source Cargo home for offline lock authoring:
+`tools/refresh-native-lock.py` permits local path packages, but rejects added or
+changed external identities. Its CARGO_HOME must point to that owned prepared
+home; a bare archive cache is insufficient without its Cargo registry index.
+
+`test-vm.py --help` lists the primitive executables and paths needed for a
+four-CPU AArch64 guest. Add `--servo SERVO_ELF --supervisor SUPERVISOR_ELF` to
+run the real page as a supervised child with the explicit `--software` argument.
+Also pass `--tls-roots OWN_PUBLIC_CA_PEM` to delegate a bounded, hashed readonly
+Memory asset before Servo resource workers start. This startup gate does not
+qualify TLS/network behavior. The recorded CPU fixture copies the root-owned
+system public CA bundle into its own cache with source/destination hashes.
+`--servo-profile-denied` checks that an explicit inaccessible profile stops
+startup with supervised exit 101 and cannot reach paint success.
+No files, network or GPU capabilities are delegated in that mode. The real
+SQLite VFS first rejects unconfigured initialization, then the fixture explicitly
+enables memory-only SQL and verifies that file-backed opens still fail. Native
+no-profile storage uses Servo's existing memory engines without ambient /tmp.
+Persistent SQLite storage requires a qualified Files service and is not covered
+by this cohort. Font-free local content is the initial acceptance target.
+
+The engine-only gate uses `tools/build-native.py --arch aarch64 --debug-checks
+--out EVIDENCE_DIRECTORY` for optimized SpiderMonkey with DEBUG and protected
+data assertions. Pass its ELF as `--engine` instead of `--servo`. The gate
+executes actual Ion, GC, Wasm out-of-bounds and illegal-instruction traps on both
+main and child-runtime owner threads. A dedicated fault worker may access the
+owner context only while its kernel fault is stopped; callback state must not
+require a lock held by that owner. Handler TLS is not faulting-thread TLS.
+
+VM_CONTROL's new protection API rejects simultaneous write and execute. This
+is not a global physical W^X guarantee: inherited map/loader/writable-alias
+paths require a trusted broker. Registered stack bounds are allocation metadata,
+not proof of current SP or present mappings. See API.md and MEMORY.md.
+
+Retain commands, source hashes and logs in primary results; keep rebuildable
+sources, SDK copies, ELFs and guests under the owned target directories and
+remove them after their last consumer. Root owns integration and M2 hardware
+acceptance. No remote publication is part of this handoff.
+
+
+The next local-page window cohort builds with `browser/tools/build-m2.py
+--bin oscar-browser-window --out EVIDENCE`. It reuses the pinned D700 shell,
+navigation, input and sole Servo/GL owner thread from 7913ded33e. Its normal
+homepage stays `about:blank`; `--window-fixture` selects a deterministic page
+with text, an input and a button. This cohort initializes only real ephemeral
+SQLite and receives no files, resolver or network connection.
+
+`oscar-servo-window-cohort` accepts exactly a child image, private control,
+factory connection, ordinary window channel, and bounded readonly snapshots
+named `font/noto-sans`, `font/noto-sans-bold` and `asset/tls-roots`. Lengths
+must be 1..1048576 and digests must be 64 hexadecimal bytes. The consumers
+verify each completed snapshot before font/root registration. The carrier
+closes its original window/factory/renderer slots before launch121. The child
+never receives display, seat, device, system or factory authority.
+
+`test-window-authority.py` uses actual init/syscalls and eleven rejected-launch
+controls. Mock CONNECT/window transport proves grant attenuation and final peer
+closure while the child is still alive; it is not engine or GPU evidence.
+`test-window.py` separately runs the real WebView and production CPU damage
+windowd with an in-memory framebuffer. The trusted controller alone holds the
+display/seat handles. It requires visible page-font pixels, pointer focus and
+DOM keyboard edits, a DOM button click, a real Configure/resize frame, title-bar
+close, final FrameDone and clean supervised JS/context/fault-worker destruction.
+This CPU test explicitly selects software rendering; Root alone tests native
+Honeykrisp GL with the same shell. No window hardware acceptance is implied by
+these CPU controls, and no network/TLS/profile/WAL behavior is qualified.
+
+
+The scripted native-window increment uses `servo-window-script` as a trusted
+private acceptance actor. It relays the real OSCR window protocol unchanged,
+retaining bounded owned messages across ShouldWait, and never creates a server
+reply. It checks real FrameDone serials, DOM titles and framebuffer colors;
+resize additionally requires the matching Configure/PresentConfigured/FrameDone.
+It requests close through the real title bar and requires Closed plus browser
+peer retirement with no outstanding frame. Only then does it send its private
+`servo-window-interaction-v1` done token. Init also requires private-carrier exit0.
+
+The actor's five roles are ordinary browser/windowd relay channels, a write-only
+seat endpoint, a write-only done endpoint and a read-only framebuffer view. The
+browser keeps its existing seven roles and receives none of this authority.
+The display view validates stride, offset, current RGB/BGR/10-bit encoding and
+backing bounds before raw volatile reads; it never writes display memory.
+
+The controlled hardware graph adds one seat sender, starting the script before
+the production `oscar-session` consumes the receiver. All physical recovery
+actors and the sole Apple AGX owner remain unchanged. The software gate runs
+this same script and production session/windowd with real software Servo, a
+padded stride/nonzero framebuffer offset and each current pixel encoding.
+The script proof's host tests discriminate stale frames, forged acknowledgements,
+wrong resize generations, missing close/peer retirement and bad backing bounds.
+These host/CPU gates do not establish native hardware interaction; Root owns that
+step. No fake private software GPU path or new browser service is introduced.

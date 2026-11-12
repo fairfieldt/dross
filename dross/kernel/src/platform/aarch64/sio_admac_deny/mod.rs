@@ -5,6 +5,13 @@ mod bootstrap;
 mod control;
 mod core;
 mod native;
+mod empty;
+mod empty_bridge;
+mod empty_guard;
+#[cfg(feature="audit-test")]
+mod empty_fixture;
+#[cfg(feature="audit-test")]
+pub(crate) use empty_fixture::run as audit_empty_custody;
 use crate::{object::Entry, process::Process};
 use alloc::sync::Arc;
 pub(crate) use bootstrap::resources;

@@ -72,6 +72,7 @@ fn main(boot: Handle) -> i32 {
             apple_pmgr::muted_service::NativeBackend {
                 channel,
                 boot: boot_epoch,
+                diagnostic: Default::default(),
                 deny: b.handle("deny"),
                 transport: b.handle("transport"),
             },

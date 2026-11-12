@@ -1,0 +1,22 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -67,7 +67,7 @@
+ version = "0.2.6"
+ 
+ [dependencies.icu_capi]
+-version = "=2.1.2"
++version = "=2.4.0"
+ features = [
+     "any_provider",
+     "compiled_data",
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -43,7 +43,7 @@
+ encoding_c = "0.9.8"
+ encoding_c_mem = "0.2.6"
+ # keep in sync with intl/icu_capi/Cargo.toml
+-icu_capi = { version = "=2.1.2", default-features = false, features = [
++icu_capi = { version = "=2.4.0", default-features = false, features = [
+   "any_provider",
+   "compiled_data",
+   "segmenter",

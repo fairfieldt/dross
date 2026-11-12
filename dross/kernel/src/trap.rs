@@ -33,6 +33,8 @@ pub trait UserFrame {
 
 /// A system call from user mode: forwarded to the process's supervisor, or run natively.
 pub fn handle_syscall(f: &mut Frame) {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::svc();
     let number = f.syscall_number();
     crate::cpu::this().sched.last_syscall.store(number, Ordering::Relaxed);
     if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {

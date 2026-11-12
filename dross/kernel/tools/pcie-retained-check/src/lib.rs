@@ -6,6 +6,8 @@ pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie,
 #[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
 pub use policy as core;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_topology.rs"]pub mod cold_topology;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_passive.rs"]pub mod cold_passive;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
 #[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
 #[path="../../../src/platform/aarch64/pcie_dma/fault.rs"]pub mod fault;
@@ -25,7 +27,7 @@ pub mod process{
 }
 pub use process::Process;
 #[cfg(test)]std::thread_local!{pub(crate) static CURRENT: ::core::cell::RefCell<Option<alloc::sync::Arc<Process>>>=const{::core::cell::RefCell::new(None)};}
-pub mod sched{pub struct Thread;pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{
+pub mod sched{pub struct Thread;pub fn try_current_process_nonblocking()->Result<Option<alloc::sync::Arc<crate::Process>>,dross_abi::Error>{Ok(try_current_process())}pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{
  #[cfg(test)]{return crate::CURRENT.with(|p|p.borrow().clone())}
  #[cfg(not(test))]{None}
 }}
@@ -70,4 +72,4 @@ include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 }
 #[cfg(test)]pub fn allocation_count(f:impl FnOnce())->usize{allocation_probe::count(f)}
 
-#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}}
+#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_progress,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}}

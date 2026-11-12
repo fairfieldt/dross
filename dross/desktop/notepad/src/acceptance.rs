@@ -1,13 +1,14 @@
-//! Private model driver: real Notepad UI/requests; synthetic input, no window server.
+//! Private acceptance driver: real Notepad UI/requests with synthetic input.
+//! The caller supplies either Headless or the ordinary native window backend.
 extern crate alloc;
 use alloc::string::String;
 use oscar_notepad::{Failure, Notepad, Request};
-use oscar_ui::{Event, Headless, Input, Key, Mods, Role, Ui};
+use oscar_ui::{Backend, Event, Input, Key, Mods, Role, Ui};
 
-pub fn settle(ui: &mut Ui<Headless>, app: &mut Notepad) -> Result<(), &'static str> {
+pub fn settle<B: Backend>(ui: &mut Ui<B>, app: &mut Notepad) -> Result<(), &'static str> {
     // Bound both time-independent event churn and each scenario's work.
     for _ in 0..4096 {
-        match ui.wait(ui.backend().clock).map_err(|_| "UI wait")? {
+        match ui.wait(ui.backend().now()).map_err(|_| "UI wait")? {
             Event::Timeout => return Ok(()),
             event => {
                 app.handle(ui, event);
@@ -16,18 +17,18 @@ pub fn settle(ui: &mut Ui<Headless>, app: &mut Notepad) -> Result<(), &'static s
     }
     Err("event limit")
 }
-fn ctrl(ui: &mut Ui<Headless>, c: char) {
+fn ctrl<B: Backend>(ui: &mut Ui<B>, c: char) {
     ui.input(Input::press(Key::Character(c), Mods(Mods::CTRL)));
 }
-fn value(ui: &mut Ui<Headless>) -> Result<String, &'static str> {
+fn value<B: Backend>(ui: &mut Ui<B>) -> Result<String, &'static str> {
     ui.find(Role::TextField, "Document")
         .map(|n| n.value)
         .ok_or("document missing")
 }
 /// Every callback follows a UI-generated request, including Save/Open path prompts.
 /// The caller must destroy the saved UI before constructing the open UI.
-pub fn save(
-    ui: &mut Ui<Headless>,
+pub fn save<B: Backend>(
+    ui: &mut Ui<B>,
     app: &mut Notepad,
     path: &str,
     text: &str,
@@ -63,8 +64,8 @@ pub fn save(
     }
     Ok(())
 }
-pub fn open(
-    ui: &mut Ui<Headless>,
+pub fn open<B: Backend>(
+    ui: &mut Ui<B>,
     app: &mut Notepad,
     path: &str,
     expected: &str,

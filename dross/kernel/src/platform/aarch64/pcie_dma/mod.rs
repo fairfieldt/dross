@@ -8,7 +8,11 @@ mod fault;
 mod cold_boundary;
 mod cold_native;
 mod cold_control;
-pub(crate) use native::{cold_request,cold_handle_closed};
+#[cfg(feature="cold-progress-fixture")]
+pub(crate) mod progress_fixture;
+mod cold_topology;
+mod cold_passive;
+pub(crate) use native::{cold_request,cold_progress,cold_handle_closed};
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;

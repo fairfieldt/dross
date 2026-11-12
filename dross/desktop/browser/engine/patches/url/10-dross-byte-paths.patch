@@ -1,0 +1,113 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2546,7 +2546,8 @@
+             windows,
+             target_os = "redox",
+             target_os = "wasi",
+-            target_os = "hermit"
++            target_os = "hermit",
++            target_os = "dross"
+         )
+     ))]
+     #[allow(clippy::result_unit_err)]
+@@ -2594,7 +2595,8 @@
+             windows,
+             target_os = "redox",
+             target_os = "wasi",
+-            target_os = "hermit"
++            target_os = "hermit",
++            target_os = "dross"
+         )
+     ))]
+     #[allow(clippy::result_unit_err)]
+@@ -2719,7 +2721,8 @@
+             windows,
+             target_os = "redox",
+             target_os = "wasi",
+-            target_os = "hermit"
++            target_os = "hermit",
++            target_os = "dross"
+         )
+     ))]
+     #[allow(clippy::result_unit_err)]
+@@ -2941,6 +2944,80 @@
+     }
+ }
+ 
++#[cfg(all(feature = "std", target_os = "dross"))]
++use dross_file_paths::{file_url_segments_to_pathbuf, path_to_file_url_segments};
++
++#[cfg(all(feature = "std", target_os = "dross"))]
++mod dross_file_paths {
++    use super::*;
++
++    pub(super) fn path_to_file_url_segments(
++        path: &Path,
++        serialization: &mut String,
++    ) -> Result<(u32, HostInternal), ()> {
++        use crate::parser::SPECIAL_PATH_SEGMENT;
++        use percent_encoding::percent_encode;
++
++        // Native Dross paths are slash-separated byte OsStr values. A NUL
++        // cannot name a filesystem object and must not become a URL filename.
++        if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
++            return Err(());
++        }
++        let host_end = to_u32(serialization.len()).unwrap();
++        let mut empty = true;
++        for component in path.components().skip(1) {
++            empty = false;
++            serialization.push('/');
++            serialization.extend(percent_encode(
++                component.as_os_str().as_encoded_bytes(),
++                SPECIAL_PATH_SEGMENT,
++            ));
++        }
++        if empty {
++            serialization.push('/');
++        }
++        Ok((host_end, HostInternal::None))
++    }
++
++    pub(super) fn file_url_segments_to_pathbuf(
++        estimated_capacity: usize,
++        host: Option<&str>,
++        segments: str::Split<'_, char>,
++    ) -> Result<PathBuf, ()> {
++        use alloc::vec::Vec;
++        use percent_encoding::percent_decode;
++        use std::ffi::OsString;
++
++        if host.is_some() {
++            return Err(());
++        }
++        let mut bytes = Vec::new();
++        bytes.try_reserve(estimated_capacity).map_err(|_| ())?;
++        for segment in segments {
++            bytes.push(b'/');
++            bytes.extend(percent_decode(segment.as_bytes()));
++        }
++        if bytes.contains(&0) {
++            return Err(());
++        }
++        // Retain the pinned file-URL drive-letter normalization. This is URL
++        // syntax compatibility, not a native drive or remote-host namespace.
++        if bytes.len() > 2
++            && bytes[bytes.len() - 2].is_ascii_alphabetic()
++            && matches!(bytes[bytes.len() - 1], b':' | b'|')
++        {
++            bytes.push(b'/');
++        }
++        // SAFETY: Dross std uses byte OsString storage, in which every byte
++        // sequence is valid. Percent decoding preserves arbitrary native bytes.
++        let path = PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(bytes) });
++        if !path.is_absolute() {
++            return Err(());
++        }
++        Ok(path)
++    }
++}
++
+ #[cfg(all(
+     feature = "std",
+     any(unix, target_os = "redox", target_os = "wasi", target_os = "hermit")
