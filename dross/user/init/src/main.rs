@@ -18,6 +18,8 @@ use dross_rt::{println, sys, Handle};
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// init's end of unixd's native-shutdown channel (0: none), so a `sleep` can answer a reboot.
+static SHUTDOWN_LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
@@ -59,6 +61,9 @@ fn main(boot: Handle) -> i32 {
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
+    if let Some((listener, _)) = shutdown {
+        SHUTDOWN_LISTENER.store(listener.0, core::sync::atomic::Ordering::Relaxed);
+    }
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -558,7 +563,24 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
 
 fn sleep(words: &[&str]) {
     let ms = words.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
+    let end = sys::after_ms(ms);
+    // A reboot (unixd's reset) asks init to drain native graphics and waits for the
+    // answer, so a configured sleep must serve that request rather than outlast it.
+    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
+    while listener.0 != 0 && sys::clock() < end {
+        let mut request = [0u8; 4];
+        match sys::channel_read(listener, &mut request, &mut [], end) {
+            Ok((4, 0)) if &request == b"stop" => {
+                let status = if drain_graphics() { 0i64 } else { -16i64 };
+                let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if sys::clock() < end {
+        let _ = sys::notify_wait(sys::notify_create().unwrap(), end);
+    }
 }
 
 /// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.

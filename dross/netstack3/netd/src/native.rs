@@ -17,7 +17,7 @@ use dross_rt::{
 use oscar_netstack3_engine::{
     Endpoint, Endpoint6, Error as NetError, Family, IpEndpoint, Shutdown,
 };
-const STREAM_ALL: u32 = 127;
+const STREAM_ALL: u32 = wire::stream_rights::ALL;
 const LISTENER_ALL: u32 = 7;
 const DATAGRAM_ALL: u32 = 15;
 pub fn status(e: NetError) -> i32 {
@@ -133,9 +133,9 @@ pub(crate) fn body_error(m: &Message) -> Option<i32> {
 fn known(protocol: u32, op: u32) -> bool {
     match protocol {
         PROTOCOL_NETWORK => op <= 3,
-        PROTOCOL_TCP_STREAM => (1..=9).contains(&op),
+        PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
         PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7].contains(&op),
-        PROTOCOL_DATAGRAM_SOCKET => [1, 2, 4, 5, 6, 7].contains(&op),
+        PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op),
         _ => false,
     }
 }
@@ -308,7 +308,9 @@ pub fn providers(d: &mut Daemon) {
                     offer_reply(id, 0).ok()
                 });
                 // The broker gives up on a provider that doesn't answer properly: so does this.
-                let answered = accepted.is_some_and(|m| owned::try_send(d.providers[i].endpoint.as_handle(), m).is_ok());
+                let answered = accepted.is_some_and(|m| {
+                    owned::try_send(d.providers[i].endpoint.as_handle(), m).is_ok()
+                });
                 if !answered {
                     d.providers.remove(i);
                 }
@@ -436,7 +438,7 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
         let need = if matches!(c.role, Role::Datagram { .. }) {
             match h.ordinal {
                 1 => 1,
-                2 => 2,
+                2 | 3 => 2,
                 4 => 8,
                 _ => 4,
             }
@@ -454,13 +456,16 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 4 => 8,
                 8 => 32,
                 9 => 64,
+                10 => wire::stream_rights::READ,
+                11 | 12 => wire::stream_rights::INFO,
+                13 => wire::stream_rights::CONFIGURE,
                 _ => 4,
             }
         };
         if rights & need == 0 {
             return Err(STATUS_DENIED);
         }
-        if matches!(c.role, Role::Datagram { .. }) && matches!(h.ordinal, 1 | 2) {
+        if matches!(c.role, Role::Datagram { .. }) && matches!(h.ordinal, 1 | 2 | 3) {
             return datagram(d, c, &m, h);
         }
         match h.ordinal {
@@ -483,8 +488,14 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 let mut out = reply(h, 16, 0).map_err(|_| STATUS_LIMIT)?;
                 let id = d.observer_id().map_err(|_| STATUS_LIMIT)?;
                 let sink = m.take_handle(0).ok_or(STATUS_MALFORMED)?;
-                let observer =
-                    Observer::register(sink, d.queue.as_handle().as_raw(), id, key, mask, u64::from(c.slot) + 1)?;
+                let observer = Observer::register(
+                    sink,
+                    d.queue.as_handle().as_raw(),
+                    id,
+                    key,
+                    mask,
+                    u64::from(c.slot) + 1,
+                )?;
                 out.bytes_mut()[40..48].copy_from_slice(&id.to_le_bytes());
                 c.observer = Some(observer);
                 Ok(out)
@@ -526,12 +537,16 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 }
                 Ok(out)
             }
-            TCP_STREAM_READ => {
+            TCP_STREAM_READ | TCP_STREAM_PEEK => {
                 let max = u32at(b, 8) as usize;
                 let mut out = reply(h, 16 + max, 0).map_err(|_| STATUS_LIMIT)?;
                 let count = if c.engine_alive {
                     d.engine
-                        .read(c.socket, &mut out.bytes_mut()[48..], false)
+                        .read(
+                            c.socket,
+                            &mut out.bytes_mut()[48..],
+                            h.ordinal == TCP_STREAM_PEEK,
+                        )
                         .map_err(status)?
                 } else {
                     return Err(c.error.map(status).unwrap_or(STATUS_CLOSED));
@@ -540,6 +555,44 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 out.bytes_mut()[40..44].copy_from_slice(&(count as u32).to_le_bytes());
                 out.truncate_bytes(48 + count);
                 out.bytes_mut()[12..16].copy_from_slice(&((16 + count) as u32).to_le_bytes());
+                Ok(out)
+            }
+            TCP_STREAM_TAKE_ERROR => {
+                let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
+                c.refresh(&mut d.engine);
+                let engine_error = if c.engine_alive {
+                    d.engine.take_error(c.socket).map_err(status)?
+                } else {
+                    None
+                };
+                let value = c.error.take().or(engine_error).map(status).unwrap_or(0);
+                out.bytes_mut()[36..40].copy_from_slice(&value.to_le_bytes());
+                if c.engine_alive {
+                    c.refresh(&mut d.engine);
+                } else if c.snapshot.error != 0 {
+                    c.snapshot.error = 0;
+                    c.snapshot.signals &= !wire::signals::ERROR;
+                    c.revision = c.revision.checked_add(1).ok_or(STATUS_LIMIT)?;
+                }
+                Ok(out)
+            }
+            TCP_STREAM_GET_OPTION => {
+                let mut out = reply(h, 8, 0).map_err(|_| STATUS_LIMIT)?;
+                if !c.engine_alive {
+                    return Err(STATUS_CLOSED);
+                }
+                let value = d.engine.tcp_option(c.socket, u32at(b, 8)).map_err(status)?;
+                out.bytes_mut()[36..40].copy_from_slice(&value.to_le_bytes());
+                Ok(out)
+            }
+            TCP_STREAM_SET_OPTION => {
+                let out = reply(h, 4, 0).map_err(|_| STATUS_LIMIT)?;
+                if !c.engine_alive {
+                    return Err(STATUS_CLOSED);
+                }
+                d.engine
+                    .set_tcp_option(c.socket, u32at(b, 8), u32at(b, 12))
+                    .map_err(status)?;
                 Ok(out)
             }
             TCP_STREAM_WRITE => {
@@ -607,7 +660,7 @@ fn datagram(d: &mut Daemon, c: &mut Connection, m: &Message, h: Header) -> Resul
             out.bytes_mut()[36..40].copy_from_slice(&(count as u32).to_le_bytes());
             Ok(out)
         }
-        udp::Operation::Receive { maximum } => {
+        udp::Operation::Receive { maximum } | udp::Operation::Peek { maximum } => {
             let max = maximum as usize;
             let mut out = reply(h, udp::RECEIVE_HEADER_BYTES + max, 0).map_err(|_| STATUS_LIMIT)?;
             let read = d
@@ -615,7 +668,7 @@ fn datagram(d: &mut Daemon, c: &mut Connection, m: &Message, h: Header) -> Resul
                 .recv_from(
                     c.socket,
                     &mut out.bytes_mut()[32 + udp::RECEIVE_HEADER_BYTES..],
-                    false,
+                    h.ordinal == DATAGRAM_SOCKET_PEEK,
                 )
                 .map_err(status)?;
             let metadata = udp::encode_metadata(udp::Metadata {

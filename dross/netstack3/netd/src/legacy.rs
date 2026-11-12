@@ -92,7 +92,11 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     if d.admit(Connection::new(
         endpoint,
         socket,
-        Role::Legacy(if datagram { Phase::DatagramNew } else { Phase::New }),
+        Role::Legacy(if datagram {
+            Phase::DatagramNew
+        } else {
+            Phase::New
+        }),
         wait,
     ))
     .is_err()
@@ -103,20 +107,44 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
 }
 /// Whether answering this left the stack as it was: a call that would have to wait.
 pub fn left_unchanged(op: Option<u32>, reply: Option<&Message>) -> bool {
-    let status = reply.and_then(|m| m.bytes().get(..8)).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let status = reply
+        .and_then(|m| m.bytes().get(..8))
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()));
     matches!(op, Some(4 | 5 | 6 | 12 | 13)) && status == Some(-11)
 }
 /// A socket's state as its client's kernel sees it, on its channel.
 pub fn publish(c: &mut Connection) {
     use dross_abi::event::{SOCKET_ERROR, SOCKET_HANGUP, SOCKET_READABLE, SOCKET_WRITABLE, USER};
-    use dross_rt::protocol::network::{listener_rights, stream_rights};
-    let listening = (if c.snapshot.signals & 8 != 0 { SOCKET_READABLE } else { 0 })
-        | if c.snapshot.signals & 16 != 0 { SOCKET_HANGUP } else { 0 }
-        | if c.error.is_some() { SOCKET_ERROR } else { 0 };
-    let connected = (if c.snapshot.signals & 1 != 0 { SOCKET_READABLE } else { 0 })
-        | if c.snapshot.signals & 2 != 0 { SOCKET_WRITABLE } else { 0 }
-        | if c.snapshot.signals & 16 != 0 { SOCKET_HANGUP } else { 0 }
-        | if c.error.is_some() { SOCKET_ERROR | SOCKET_WRITABLE } else { 0 };
+    use dross_rt::protocol::{
+        datagram::rights as datagram_rights,
+        network::{listener_rights, stream_rights},
+    };
+    let listening = (if c.snapshot.signals & 8 != 0 {
+        SOCKET_READABLE
+    } else {
+        0
+    }) | if c.snapshot.signals & 16 != 0 {
+        SOCKET_HANGUP
+    } else {
+        0
+    } | if c.error.is_some() { SOCKET_ERROR } else { 0 };
+    let connected = (if c.snapshot.signals & 1 != 0 {
+        SOCKET_READABLE
+    } else {
+        0
+    }) | if c.snapshot.signals & 2 != 0 {
+        SOCKET_WRITABLE
+    } else {
+        0
+    } | if c.snapshot.signals & 16 != 0 {
+        SOCKET_HANGUP
+    } else {
+        0
+    } | if c.error.is_some() {
+        SOCKET_ERROR | SOCKET_WRITABLE
+    } else {
+        0
+    };
     let bits = match c.role {
         Role::Legacy(Phase::New | Phase::DatagramNew) => SOCKET_WRITABLE,
         Role::Legacy(Phase::Listen) => listening & SOCKET_READABLE,
@@ -124,6 +152,7 @@ pub fn publish(c: &mut Connection) {
         // A native handle sees this with the right to observe it, as its observers do.
         Role::Stream { rights } if rights & stream_rights::OBSERVE != 0 => connected,
         Role::Listener { rights, .. } if rights & listener_rights::OBSERVE != 0 => listening,
+        Role::Datagram { rights } if rights & datagram_rights::OBSERVE != 0 => connected,
         _ => return,
     };
     if c.published != Some(bits) {
@@ -156,21 +185,32 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 }
             }
             1 if matches!(c.role, Role::Legacy(Phase::DatagramNew)) => {
-                d.engine.udp_bind(c.socket, IpEndpoint::V4(endpoint(arg)?))?;
+                d.engine
+                    .udp_bind(c.socket, IpEndpoint::V4(endpoint(arg)?))?;
                 c.role = Role::Legacy(Phase::Datagram);
             }
             // send to: an address, then the datagram. The first send gives an unbound socket a port.
             12 => {
-                if arg.len() < 16 || !matches!(c.role, Role::Legacy(Phase::DatagramNew | Phase::Datagram)) {
+                if arg.len() < 16
+                    || !matches!(c.role, Role::Legacy(Phase::DatagramNew | Phase::Datagram))
+                {
                     return Err(NetError::Invalid);
                 }
                 let destination = endpoint(&arg[..16])?;
                 if matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
-                    d.engine.udp_bind(c.socket, IpEndpoint::V4(Endpoint { address: [0; 4], port: 0 }))?;
+                    d.engine.udp_bind(
+                        c.socket,
+                        IpEndpoint::V4(Endpoint {
+                            address: [0; 4],
+                            port: 0,
+                        }),
+                    )?;
                     c.role = Role::Legacy(Phase::Datagram);
                 }
                 let bytes = &arg[16..];
-                let count = d.engine.send_to(c.socket, bytes, Some(IpEndpoint::V4(destination)))?;
+                let count = d
+                    .engine
+                    .send_to(c.socket, bytes, Some(IpEndpoint::V4(destination)))?;
                 scalar.bytes_mut()[..8].copy_from_slice(&(count as i64).to_le_bytes());
             }
             // receive from: the count, the sender's address, then the datagram, cut to the maximum.
@@ -183,9 +223,14 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 }
                 let max = (u32::from_le_bytes(arg[..4].try_into().unwrap()) as usize).min(MAX_IO);
                 let peek = u32::from_le_bytes(arg[4..].try_into().unwrap()) != 0;
-                let mut response = message_with_space(24 + max).map_err(|_| NetError::NoResources)?;
-                let read = d.engine.recv_from(c.socket, &mut response.bytes_mut()[24..], peek)?;
-                let IpEndpoint::V4(sender) = read.sender else { return Err(NetError::Unsupported) };
+                let mut response =
+                    message_with_space(24 + max).map_err(|_| NetError::NoResources)?;
+                let read = d
+                    .engine
+                    .recv_from(c.socket, &mut response.bytes_mut()[24..], peek)?;
+                let IpEndpoint::V4(sender) = read.sender else {
+                    return Err(NetError::Unsupported);
+                };
                 response.truncate_bytes(24 + read.copied);
                 response.bytes_mut()[..8].copy_from_slice(&(read.copied as i64).to_le_bytes());
                 response.bytes_mut()[8..24].copy_from_slice(&sockaddr(sender));
@@ -314,7 +359,10 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     return Err(NetError::Invalid);
                 }
                 let ep = if op == 9 && matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
-                    Endpoint { address: [0; 4], port: 0 }
+                    Endpoint {
+                        address: [0; 4],
+                        port: 0,
+                    }
                 } else if op == 9 {
                     d.engine.local_addr(c.socket)?
                 } else {
