@@ -20,21 +20,6 @@ use oscar_browser_shell::window::BrowserWindow;
 use servo::{EventLoopWaker, PrefValue, Preferences};
 use url::Url;
 
-/// Engine warnings and errors go to the system log, such as why a page failed to load.
-struct Log;
-impl log::Log for Log {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!("browser: {} {}: {}", record.level(), record.target(), record.args());
-        }
-    }
-    fn flush(&self) {}
-}
-static LOG: Log = Log;
-
 #[derive(Clone, Default)]
 struct Waker(WakeSignal);
 
@@ -50,8 +35,11 @@ impl EventLoopWaker for Waker {
 fn main() {
     let mut boot = dross_host::take_bootstrap().expect("browser bootstrap");
     dross_c_runtime::link();
-    if log::set_logger(&LOG).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+    // Servo's own logger reads RUST_LOG. Engine warnings, such as why a page failed
+    // to load, go to the system log unless the launch environment says otherwise.
+    if std::env::var_os("RUST_LOG").is_none() {
+        // SAFETY: no other thread has started yet.
+        unsafe { std::env::set_var("RUST_LOG", "warn") };
     }
     let mut control = boot
         .handles

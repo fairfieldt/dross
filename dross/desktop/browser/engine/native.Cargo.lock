@@ -6604,7 +6604,6 @@ dependencies = [
  "gleam",
  "glow",
  "image",
- "log",
  "oscar-browser-shell",
  "oscar-desktop",
  "oscar-desktop-native",
