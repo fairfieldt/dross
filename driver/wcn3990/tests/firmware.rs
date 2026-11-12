@@ -327,3 +327,41 @@ fn a_run_sees_the_services_of_a_peer_that_is_the_modems_own_node() {
         "a census from node 0 is a census; a run that cannot see it has no peer to talk to"
     );
 }
+
+/// A run that has been let to talk still waits for its peer to use it.
+///
+/// This is what a peer that only greets and announces is worth, and it is not
+/// nothing: the run advertises all four of its services, its queues drain, and
+/// it still refuses to report the WLFW server it can see. That is by design and
+/// it is the design worth pinning - a phone does not fetch its firmware from us
+/// because we announced we have it, and a run that published on the strength of
+/// a census would have started a WLFW handshake against a modem that had never
+/// asked for anything.
+///
+/// It also says, plainly, what the rest of this fixture has to do. The publish
+/// is gated on the peer *using* the services: an RMTFS request, a firmware
+/// transfer, and then the WLFW announcement arriving over a link that has done
+/// real work. A fixture that stops here has tested the announcement path and not
+/// the decision.
+#[test]
+fn a_run_waits_for_its_peer_to_use_the_services_it_announced() {
+    let (mut firmware, mut pipe) = handshake();
+    let mut published = None;
+    for (service, version) in [(1u32, 1u32), (4u32, 1u32), (16u32, 2u32), (18u32, 1u32), (69u32, 1u32)] {
+        inject(&mut pipe, command(14, 7, 55));
+        data(&mut pipe, control(4, service, version));
+        for _ in 0..8 {
+            if firmware.poll(&mut pipe).expect("a step is not a fault").is_some() {
+                published = Some(());
+                break;
+            }
+        }
+    }
+    let observed = firmware.observed();
+    let report = firmware.firmware_observed();
+    assert!(published.is_none(), "a census alone is not a request for our firmware");
+    assert!(report.advertised && report.rmtfs_advertised && report.rfsa_advertised && report.locator_advertised,
+        "the run had said what it offers, which is all a silent peer lets it do");
+    assert_eq!(report.stray, 0, "a normal census is not a stray");
+    assert!(observed.wlfw.is_some(), "and it saw the service, and still waited");
+}
