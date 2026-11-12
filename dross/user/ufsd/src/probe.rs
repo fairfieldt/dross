@@ -1,5 +1,5 @@
-//! Fixed finite OnePlus6 qualification: one UTRD,8KiB control DMA, LUN0 metadata only.
-//! No HCE/UIC/PHY reset, IS acknowledgement, descriptor write, block read/write,
+//! Fixed finite OnePlus6 qualification: one UTRD,8KiB isolated DMA, LUN0 metadata/GPT reads.
+//! No HCE/UIC/PHY reset, IS acknowledgement, descriptor write or block write,
 //! REPORT LUNS or boot-LUN request. Any uncertain DMA completion is terminal.
 use crate::{
     Error, Refusal, Result,
@@ -8,13 +8,15 @@ use crate::{
     upiu::{self, Direction},
 };
 use dma_memory::DmaMemory;
+use alloc::vec::Vec;
+use crate::gpt::{self, Header, Partition};
 pub const CONTROL_BYTES: usize = 8192;
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;
 const PRDT: usize = 3072;
 const SMALL: usize = 4096;
-const SMALL_BYTES: usize = 512;
+const SMALL_BYTES: usize = 4096;
 const BAD_IS: u32 = is::FATAL | is::UE;
 const REQUEST_MS: u64 = 500;
 const WHOLE_MS: u64 = 4000;
@@ -24,12 +26,20 @@ pub struct Identification {
     pub block_bytes: u32,
     pub inquiry: [u8; 36],
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GptReport {
+    pub identification: Identification,
+    pub header: Header,
+    pub partitions: Vec<Partition>,
+}
 pub struct Probe<H: Hardware, C: DmaMemory> {
     hci: Hci<H>,
     control: C,
     deadline: u64,
     uncertain: bool,
     started: bool,
+    identified: Option<Identification>,
+    pending_read: Option<(Cdb, usize)>,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Caller must acquire the actual kernel UFS power/stop lease and isolated
@@ -65,6 +75,8 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             deadline,
             uncertain: false,
             started: false,
+            identified: None,
+            pending_read: None,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
         p.control.flush(0, CONTROL_BYTES);
@@ -210,7 +222,8 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         let admitted = (*cdb == scsi::test_unit_ready() && bytes == 0)
             || (*cdb == scsi::inquiry() && bytes == 36)
             || (*cdb == scsi::read_capacity() && bytes == 8)
-            || (*cdb == scsi::request_sense() && bytes == 18);
+            || (*cdb == scsi::request_sense() && bytes == 18)
+            || self.pending_read.as_ref().is_some_and(|(expected, length)| expected == cdb && *length == bytes);
         if !admitted {
             return Err(Error::Refused(Refusal::Gate));
         }
@@ -257,6 +270,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         }
     }
     pub fn identify_lun0(&mut self) -> Result<Identification> {
+        self.identified = None;
         let response = self.transact(&upiu::nop_out(0), 0)?;
         if response[0] != upiu::NOP_IN || response[6] != 0 {
             return self.fail(Error::Malformed);
@@ -318,11 +332,54 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         {
             return Err(Error::Refused(Refusal::Geometry));
         }
-        Ok(Identification {
-            blocks,
-            block_bytes,
-            inquiry,
-        })
+        let identification = Identification { blocks, block_bytes, inquiry };
+        self.identified = Some(identification);
+        Ok(identification)
+    }
+    // No public arbitrary block API: this finite qualification reads GPT metadata
+    // only. The private one-command gate is derived from matched Unit0/capacity,
+    // then cleared even on error. Count1 keeps DMA within its own4KiB cache unit.
+    fn read_one(&mut self, lba: u64) -> Result<Vec<u8>> {
+        let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
+        if lba >= id.blocks || self.pending_read.is_some() {
+            return Err(Error::OutOfRange);
+        }
+        let cdb = scsi::read_write_10(scsi::READ_10, lba, 1).ok_or(Error::OutOfRange)?;
+        self.pending_read = Some((cdb, id.block_bytes as usize));
+        let result = self.scsi(&cdb, id.block_bytes as usize);
+        self.pending_read = None;
+        result?;
+        let mut bytes = alloc::vec![0; id.block_bytes as usize];
+        self.control.read(SMALL, &mut bytes);
+        Ok(bytes)
+    }
+    fn read_entries(&mut self, header: &Header, block_bytes: u32) -> Result<Vec<u8>> {
+        let count = header.entries_blocks(block_bytes);
+        let mut bytes = Vec::with_capacity(count as usize * block_bytes as usize);
+        for i in 0..count {
+            bytes.extend(self.read_one(header.entries_at + i as u64)?);
+        }
+        Ok(bytes)
+    }
+    /// READ10 of primary/backup GPT metadata only, after exact Unit0 identity.
+    /// Both headers and both entry arrays must pass CRC/location/overlap checks.
+    /// This never selects a writable area or sends a data-changing command.
+    pub fn read_gpt_lun0(&mut self) -> Result<GptReport> {
+        let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
+        let bad = |e| Error::Refused(Refusal::BadGpt(e));
+        let primary = gpt::parse_header(&self.read_one(1)?, 1, id.blocks, id.block_bytes).map_err(bad)?;
+        let last = id.blocks.checked_sub(1).ok_or(Error::OutOfRange)?;
+        let backup = gpt::parse_header(&self.read_one(last)?, last, id.blocks, id.block_bytes).map_err(bad)?;
+        gpt::check_copies(&primary, &backup, id.blocks).map_err(bad)?;
+        let entries = self.read_entries(&primary, id.block_bytes)?;
+        let partitions = gpt::parse_entries(&entries, &primary).map_err(bad)?;
+        let other = self.read_entries(&backup, id.block_bytes)?;
+        gpt::parse_entries(&other, &backup).map_err(bad)?;
+        let length = primary.entry_count as usize * gpt::ENTRY_BYTES as usize;
+        if entries[..length] != other[..length] {
+            return Err(bad(gpt::GptError::BackupMismatch));
+        }
+        Ok(GptReport { identification: id, header: primary, partitions })
     }
     /// Stops only this admitted transfer engine; task engine was never started.
     /// Unknown completion never earns a stop/cleanup success or a fresh retry.
@@ -529,6 +586,93 @@ mod tests {
             .contains(&a.1))
         );
     }
+    fn reads(r: &Rig) -> Vec<(u8, u64, u32)> {
+        r.fake.borrow().log.iter().filter_map(|event| match event {
+            Event::Scsi { lun, opcode: scsi::READ_10, lba, count } => Some((*lun, *lba, *count)),
+            _ => None,
+        }).collect()
+    }
+    #[test]
+    fn gpt_read_requires_matched_nonboot_identity_and_never_changes_media() {
+        let r = rig();
+        let before: Vec<_> = r.fake.borrow().luns.iter().map(|(&lun, unit)| (lun, unit.data.clone())).collect();
+        let (mut p, access) = attach(&r);
+        let doors = r.fake.borrow().doorbells;
+        assert_eq!(p.read_gpt_lun0(), Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(r.fake.borrow().doorbells, doors);
+        p.identify_lun0().unwrap();
+        let report = p.read_gpt_lun0().unwrap();
+        assert_eq!(report.partitions.iter().find(|p| p.name == "userdata").map(|p| (p.first,p.last)), Some((30,199)));
+        assert_eq!(reads(&r), [1,255,2,3,4,5,251,252,253,254].map(|lba| (0,lba,1)));
+        assert!(p.pending_read.is_none());
+        p.finish().unwrap();
+        for (lun, bytes) in before { assert_eq!(r.fake.borrow().luns[&lun].data, bytes); }
+        for event in &r.fake.borrow().log { if let Event::Scsi { opcode, .. } = event { assert_ne!(*opcode,scsi::WRITE_10); } }
+        assert!(!access.borrow().iter().any(|&(write,o,_)| write && [reg::HCE,reg::IS,reg::UTRLCLR,reg::UICCMD].contains(&o)));
+        r.assert_clean();
+    }
+    #[test]
+    fn bad_primary_or_backup_gpt_header_refuses_before_entry_reads() {
+        for block in [1,255] {
+            let r = rig();
+            r.fake.borrow_mut().luns.get_mut(&0).unwrap().data[block*4096+16] ^= 1;
+            let (mut p, _) = attach(&r);
+            p.identify_lun0().unwrap();
+            assert_eq!(p.read_gpt_lun0(), Err(Error::Refused(Refusal::BadGpt(gpt::GptError::HeaderCrc))));
+            assert_eq!(reads(&r).len(), if block==1 {1} else {2});
+            p.finish().unwrap();
+        }
+    }
+    #[test]
+    fn either_entry_crc_failure_refuses_without_any_data_write() {
+        for block in [2,251] {
+            let r = rig();
+            r.fake.borrow_mut().luns.get_mut(&0).unwrap().data[block*4096] ^= 1;
+            let (mut p, _) = attach(&r);
+            p.identify_lun0().unwrap();
+            assert_eq!(p.read_gpt_lun0(), Err(Error::Refused(Refusal::BadGpt(gpt::GptError::EntriesCrc))));
+            assert_eq!(reads(&r).len(), if block==2 {6} else {10});
+            p.finish().unwrap();
+        }
+    }
+    #[test]
+    fn read_timeout_retains_dma_no_retry_stop_or_clear() {
+        let r = rig();
+        let (mut p, access) = attach(&r);
+        p.identify_lun0().unwrap();
+        let doors = r.fake.borrow().doorbells;
+        r.fake.borrow_mut().inject(Match::Scsi(scsi::READ_10), Fault::Hang);
+        assert_eq!(p.read_gpt_lun0(),Err(Error::Timeout));
+        assert!(p.pending_read.is_none());
+        let before = access.borrow().iter().filter(|a|a.0).count();
+        assert_eq!(p.finish(),Err(Error::Poisoned));
+        assert_eq!(p.read_gpt_lun0(),Err(Error::Poisoned));
+        assert_eq!(before,access.borrow().iter().filter(|a|a.0).count());
+        assert_eq!(r.fake.borrow().doorbells, doors + 1);
+    }
+    #[test]
+    fn identity_never_opens_an_arbitrary_or_write_cdb() {
+        let r = rig();
+        let (mut p, _) = attach(&r);
+        p.identify_lun0().unwrap();
+        let doors = r.fake.borrow().doorbells;
+        for opcode in [scsi::READ_10,scsi::WRITE_10] {
+            assert_eq!(p.scsi_raw(&scsi::read_write_10(opcode,30,1).unwrap(),4096),Err(Error::Refused(Refusal::Gate)));
+        }
+        assert_eq!(p.read_one(256),Err(Error::OutOfRange));
+        assert_eq!(r.fake.borrow().doorbells,doors);
+        p.finish().unwrap();
+    }
+    #[test]
+    fn gpt_reads_need_actual_post_dma_cache_invalidation() {
+        let r = rig();
+        let (mut p, _) = attach(&r);
+        p.identify_lun0().unwrap();
+        r.control.skip_invalidate(SMALL,SMALL_BYTES);
+        assert!(p.read_gpt_lun0().is_err());
+        assert_eq!(reads(&r).len(),1);
+    }
+
 }
 
 #[cfg(test)]

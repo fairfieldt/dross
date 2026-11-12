@@ -39,3 +39,10 @@ path = "src/bin/ufsd-sdm845-scsi-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-gpt-check"
+path = "src/bin/ufsd-sdm845-gpt-check.rs"
+required-features = ["native"]
+test = false
+bench = false
