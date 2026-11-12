@@ -27,6 +27,11 @@ fn colored(d:&Display,at:u64,phase:Phase)->bool {
     let (r,g,b)=match phase{Phase::Initial=>(255,0,0),Phase::Key=>(0,255,0),Phase::Click=>(0,0,255),Phase::Resize=>(255,255,0),_=>return false};
     (190..230).all(|y|(34..74).all(|x|d.color(sample(d,at,PAGE_X+x,PAGE_Y+y),r,g,b)))
 }
+/// Any page: how many sampled points of its area differ from its bottom corner's background.
+fn drawn(d:&Display,at:u64)->usize {
+    let background=sample(d,at,PAGE_X+400,PAGE_Y+400);
+    (0..300).step_by(2).flat_map(|y|(0..700).step_by(2).map(move|x|(x,y))).filter(|&(x,y)|sample(d,at,PAGE_X+x,PAGE_Y+y)!=background).count()
+}
 // Observe the ordinary launcher's real APPC registration. Replace only its
 // transferred endpoint with a connected relay pair; retain both genuine ends.
 // ACTV replies and all other launcher packets are forwarded unchanged.
@@ -89,7 +94,7 @@ fn main(h:Handle)->i32 {
         let pair=launched(&server,&launcher);links=Some((server,launcher));pair
     }else{(channel(&mut b,"browser",rw),server)};
     assert!(b.handles.is_empty());let mut state=Proof::new();
-    if let Some(title)=b.value("page-title"){assert!(!title.is_empty()&&title.len()<=128,"script page title");state.expected=title.into();}
+    if let Some(title)=b.value("page-title"){assert!(!title.is_empty()&&title.len()<=128,"script page title");state.expected=title.replace("%20"," ");}
     state.load_only=match b.value("flow"){None|Some("full")=>false,Some("load")=>true,_=>panic!("script flow")};
     println!("servo-script: expecting page title={:?} flow={}",state.expected,if state.load_only{"load"}else{"full"});let(mut to_server,mut to_client,mut inputs)=(VecDeque::new(),VecDeque::new(),VecDeque::new());
     let mut peer_closed=false;let started=sys::clock();let mut deadline=sys::after_ms(20000);let mut stable=0;
@@ -109,15 +114,12 @@ fn main(h:Handle)->i32 {
             state.finish(peer_closed).unwrap();println!("servo-script: title-bar close and final FrameDone PASS acks={} configured_acks={}",state.acknowledgements,state.resize_acknowledgements);
             break;
         }
-        if state.ready() && (state.load_only || colored(&display,at,state.phase)) && inputs.is_empty(){stable+=1;}else{stable=0;}
+        if state.ready() && (if state.load_only {drawn(&display,at)>100} else {colored(&display,at,state.phase)}) && inputs.is_empty(){stable+=1;}else{stable=0;}
         if stable>=3 {
             let phase=state.phase;
             match phase {
                 Phase::Initial if state.load_only=>{
-                    // Any page: something besides the background has been drawn in its area.
-                    let background=sample(&display,at,PAGE_X+400,PAGE_Y+500);
-                    let ink=(0..300).step_by(2).flat_map(|y|(0..700).step_by(2).map(move|x|(x,y))).filter(|&(x,y)|sample(&display,at,PAGE_X+x,PAGE_Y+y)!=background).count();
-                    assert!(ink>100,"script page content absent");
+                    let ink=drawn(&display,at);
                     println!("servo-script: page title {:?} and completed frame PASS ink={ink}",state.title);
                     click(&mut inputs,78+state.width() as i32+6-13,42+10);
                 }

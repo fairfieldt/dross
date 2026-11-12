@@ -15,11 +15,12 @@ def main():
   p.add_argument('--'+key,type=Path,required=True)
  p.add_argument('--format',choices=['bgr','rgb','x2r10g10b10'],default='bgr')
  net=p.add_argument_group('network page','Load URL over the guest network (QEMU user networking: the host is 10.0.2.2) instead of the built-in page.')
- net.add_argument('--url');net.add_argument('--title',help='The page title the script waits for')
+ net.add_argument('--url');net.add_argument('--title',help='The page title the script waits for; write a space as %%20')
  net.add_argument('--flow',choices=['full','load'],default='full',help='full: the fixture page interaction; load: load, then close')
  for key in ['virtiod','netd','serviced']:net.add_argument('--'+key,type=Path)
  a=p.parse_args()
- if a.url:assert a.title and a.virtiod and a.netd and a.serviced,'a network page needs --title, --virtiod, --netd and --serviced';work=a.work.resolve();out=a.out.resolve();work.mkdir(exist_ok=False);out.mkdir(exist_ok=False)
+ if a.url:assert a.title and a.virtiod and a.netd and a.serviced,'a network page needs --title, --virtiod, --netd and --serviced'
+ work=a.work.resolve();out=a.out.resolve();work.mkdir(exist_ok=False);out.mkdir(exist_ok=False)
  modules=[];inputs={}
  extra=[('virtiod',a.virtiod),('unix-netd',a.netd),('serviced',a.serviced)] if a.url else []
  for name,path in extra+[('init',a.init),('oscar-windowd',a.windowd),('oscar-session',a.session),('servo-window-script',a.script),('oscar-native-supervisor',a.supervisor),('oscar-browser-window',a.browser),('servo-launcher-check',a.controller),('oscar-launcher',a.launcher)]:
@@ -64,8 +65,8 @@ def main():
   'servo-script: ordinary launcher supervised retirement PASS',
   'launcher: started oscar-browser-window supervised',
   'launcher: owned session children reaped PASS',
-  *(interaction if a.flow=='full' else [f'servo-script: page title {a.title!r} and completed frame PASS'.replace("'",'"')]),
-  *([f'servo-script: expecting page title="{a.title}" flow={a.flow}'] if a.url else []),
+  *(interaction if a.flow=='full' else [f'servo-script: page title "{a.title.replace("%20"," ")}" and completed frame PASS']),
+  *([f'servo-script: expecting page title="{a.title.replace("%20"," ")}" flow={a.flow}'] if a.url else []),
   'servo-script: title-bar close and final FrameDone PASS',
   'servo-script: bounded interaction acceptance PASS',
   'servo-launcher: ordinary launcher, real Servo, production session/windowd, final FrameDone and cleanup PASS format='+a.format,
