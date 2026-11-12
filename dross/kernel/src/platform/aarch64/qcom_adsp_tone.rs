@@ -35,13 +35,6 @@ const FIRST_TOKEN: u32 = 0x100;
 fn kernel(e: qcom_audio::Error) -> Error {
     audio_error(e)
 }
-/// The amplifier result as the pure sequence sees it.
-fn amp(r: &Result<(), Error>) -> qcom_audio::Result<()> {
-    r.map_err(|e| match e {
-        Error::TimedOut => qcom_audio::Error::Timeout,
-        _ => qcom_audio::Error::Readback,
-    })
-}
 struct Faults<'a>(&'a iommu::SmmuDomain);
 impl core::fmt::Display for Faults<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -168,6 +161,7 @@ impl RunningSession {
         let mut t = Tone::new(FIRST_TOKEN).map_err(kernel)?;
         let mut cause: Option<(&'static str, Error)> = None;
         let mut amp_off: Option<speaker::Off> = None;
+        let mut amp_on_fault: Option<speaker::Fault> = None;
         let mut last_reply = None;
         let (mut polls, mut next_health) = (0u32, 0u64);
         let (mut run_at, mut eos_at) = (None, None);
@@ -243,18 +237,29 @@ impl RunningSession {
                     },
                     Ok(Some(Action::AmpOn)) => {
                         run_at = Some(now);
-                        let r = speaker::enable(process, &check);
-                        if r.is_err() {
-                            amp_off = Some(speaker::shutdown(process, &check));
-                        } else {
-                            crate::println!(
-                                "qcom-tone: clock, QUAT I2S port, map {:#x}, stream, COPP {}, route, format, run after {} ms; amp on",
-                                t.map_handle().unwrap_or(0),
-                                t.copp().unwrap_or(0xffff),
-                                ms(now.saturating_sub(started))
-                            );
+                        // The ADSP has acknowledged every command up to RUN:
+                        // the AFE port is started, so BCLK/LRCLK should be on 58/59.
+                        crate::println!(
+                            "qcom-tone: clock, QUAT I2S port, map {:#x}, stream, COPP {}, route, format, run acknowledged after {} ms; amp on next",
+                            t.map_handle().unwrap_or(0),
+                            t.copp().unwrap_or(0xffff),
+                            ms(now.saturating_sub(started))
+                        );
+                        match speaker::enable(process, &check) {
+                            Ok(on) => {
+                                crate::println!(
+                                    "qcom-tone: amp on, enables and gains read back after {} recoveries; raw status before {:02x?} after {:02x?}",
+                                    on.retries, on.before, on.after
+                                );
+                                t.amplifier(Ok(()));
+                            }
+                            Err(fault) => {
+                                amp_on_fault = Some(fault);
+                                amp_off = Some(speaker::shutdown(process, &check));
+                                // The real cause, not a mapped one: NACK vs read-back.
+                                t.amplifier(Err(fault.error));
+                            }
                         }
-                        t.amplifier(amp(&r));
                     }
                     Ok(Some(Action::AmpOff)) => {
                         let off = speaker::shutdown(process, &check);
@@ -328,8 +333,12 @@ impl RunningSession {
             );
             return Ok(());
         }
+        if let Some(fault) = amp_on_fault {
+            crate::println!("qcom-tone: amp on failed: {fault}");
+        }
         if let Some(r) = last_reply {
-            crate::println!("qcom-tone: last reply at {} ms, {} bytes: {}", r.at_us, r.len, Hex(r.bytes()));
+            crate::println!("qcom-tone: last reply at {} ms: {}", r.at_us, tone::Described(r.bytes()));
+            crate::println!("qcom-tone: last reply {} bytes: {}", r.len, Hex(r.bytes()));
         }
         crate::println!("qcom-tone: smmu {}", Faults(&domain));
         let at = match failure {

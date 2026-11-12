@@ -337,6 +337,7 @@ struct Bus {
     regs: BTreeMap<u16, u8>,
     writes: Vec<(u16, u8)>,
     stuck: Option<u16>,
+    log: Vec<max98927::Access>,
 }
 struct Amp<'a>(&'a RefCell<Bus>);
 impl qcom_geni::I2c for Amp<'_> {
@@ -346,6 +347,7 @@ impl qcom_geni::I2c for Amp<'_> {
         let r = u16::from_be_bytes([b[0], b[1]]);
         assert!(max98927::tone_write_allowed(r, b[2]), "write {r:#x}={:#x} outside the fence", b[2]);
         let mut s = self.0.borrow_mut();
+        s.log.push(max98927::Access::Write(r, b[2]));
         s.writes.push((r, b[2]));
         if s.stuck != Some(r) {
             s.regs.insert(r, b[2]);
@@ -356,6 +358,7 @@ impl qcom_geni::I2c for Amp<'_> {
         assert_eq!(address, 0x3a);
         let r = u16::from_be_bytes([b[0], b[1]]);
         assert!(max98927::tone_read_allowed(r), "read {r:#x} outside the fence");
+        self.0.borrow_mut().log.push(max98927::Access::Read(r));
         v[0] = *self.0.borrow().regs.get(&r).unwrap_or(&0);
         Ok(())
     }
@@ -395,6 +398,7 @@ fn amplifier_enable_checks_gains_and_disable_clears_both() {
     assert_eq!((bus.borrow().regs[&0x3a], bus.borrow().regs[&0xff]), (1, 1));
     let n = bus.borrow().writes.len();
     assert_eq!(bus.borrow().writes[n - 2..], [(0x3a, 1), (0xff, 1)]);
+    max98927::enabled(&mut Amp(&bus)).unwrap();
     max98927::disable(&mut Amp(&bus)).unwrap();
     assert_eq!(bus.borrow().writes[n..], [(0xff, 0), (0x3a, 0)]);
     // Gain changed behind its back: no enable.
@@ -406,6 +410,29 @@ fn amplifier_enable_checks_gains_and_disable_clears_both() {
     bus.borrow_mut().regs.insert(0xff, 1);
     assert_eq!(max98927::disable(&mut Amp(&bus)), Err(Error::Active));
     assert_eq!(bus.borrow().writes, [(0xff, 0), (0x3a, 0)]);
+}
+#[test]
+fn enable_follows_r11_cached_update_bits_with_no_read_right_after_power_up() {
+    use max98927::Access::{Read, Write};
+    let bus = RefCell::new(Bus::default());
+    max98927::prepare_tone(&mut Amp(&bus)).unwrap();
+    bus.borrow_mut().log.clear();
+    max98927::enable(&mut Amp(&bus)).unwrap();
+    assert_eq!(
+        bus.borrow().log,
+        [Read(0x3c), Read(0x36), Read(0x3a), Write(0x3a, 1), Read(0xff), Write(0xff, 1)],
+        "nothing is read after GLOBAL_EN is set"
+    );
+    max98927::enabled(&mut Amp(&bus)).unwrap();
+    assert_eq!(max98927::raw_status(&mut Amp(&bus)), Ok([0, 0, 0]));
+    // A traced bus names the failing access.
+    let bus = RefCell::new(Bus { stuck: Some(0xff), ..Default::default() });
+    max98927::prepare_tone(&mut Amp(&bus)).unwrap();
+    let mut traced = max98927::Traced::new(Amp(&bus));
+    max98927::enable(&mut traced).unwrap();
+    assert_eq!(max98927::enabled(&mut traced), Err(Error::Readback));
+    assert_eq!(traced.last, Some(Read(0xff)));
+    assert_eq!(format!("{}", Write(0xff, 1)), "write 0x00ff=0x01");
 }
 #[test]
 fn the_fence_refuses_other_amplifier_writes() {
@@ -504,4 +531,19 @@ fn silent_dsp_over_the_apr_channel_still_ends_with_the_amplifier_off() {
     assert_eq!(t.cleanup_failures().0, 1);
     let ops: Vec<u32> = peer.audio.unwrap().requests.iter().map(|r| word(r, 16)).collect();
     assert_eq!(ops[14..], [0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
+}
+#[test]
+fn tone_2_last_reply_decodes_as_the_clock_off_success() {
+    // results/oneplus-6/port-20261111/tone-2 console (OCR): the 40-byte reply at 81 ms.
+    let b = hex("8101280004040000040500000d010000e8100100020f0004226ba40000000000f300010000000000");
+    let text = format!("{}", tone::Described(&b));
+    assert_eq!(text, "AFE APR_BASIC_RSP_RESULT token 0x10d for AFE_SVC_CMD_SET_PARAM (0x100f3) status 0x0");
+    // From the kernel's first token 0x100, token 0x10d is the 14th command:
+    // ClockOn..Run (9), then the teardown after a failed amplifier-on: Close,
+    // Unmap, CoppClose, PortStop, ClockOff. Replay that order from token 100.
+    let (t, seen) = drive(None, None, Some(Stage::AmpOn));
+    let tx: Vec<_> = seen.iter().filter_map(|s| if let Seen::Tx(stage, b) = s { Some((*stage, word(b, 12))) } else { None }).collect();
+    assert_eq!(tx.len(), 14);
+    assert_eq!(tx.last(), Some(&(Stage::ClockOff, 100 + 13)));
+    assert_eq!(t.cleanup_failures().0, 0);
 }

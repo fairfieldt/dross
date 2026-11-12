@@ -297,20 +297,62 @@ fn se4_state(pio: &Pio<'_>) -> alloc::string::String {
 }
 /// Run `f` on the attached amplifier bus; `check` (the caller's guard) runs
 /// before every register access. Busy if the controller never attached.
+/// An amplifier bus failure: the engine/amplifier error and the access in
+/// flight (an I2C NACK or engine error on that transfer, or a read-back that
+/// disagreed, as `error` says).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fault {
+    pub error: qcom_audio::Error,
+    pub access: Option<max98927::Access>,
+    pub transfer: u32,
+}
+impl core::fmt::Display for Fault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use qcom_audio::Error as E;
+        let what = match self.error {
+            E::Transport(qcom_geni::Error::Nack) => "I2C NACK",
+            E::Transport(qcom_geni::Error::Poisoned) => "bus poisoned by an earlier failure",
+            E::Transport(_) => "I2C transfer failed",
+            E::Readback => "read-back disagreed",
+            E::Active => "enable bit still set",
+            _ => "amplifier",
+        };
+        write!(f, "{what} ({:?})", self.error)?;
+        match self.access {
+            Some(a) => write!(f, " on {a}, transfer {}", self.transfer),
+            None => f.write_str(", no transfer"),
+        }
+    }
+}
+impl Fault {
+    fn kernel(&self) -> Error {
+        ge(self.error)
+    }
+}
 fn with_bus<T>(
     held: &mut Held,
     check: &dyn Fn() -> Result<(), Error>,
     f: impl FnOnce(&mut dyn I2c) -> qcom_audio::Result<T>,
-) -> Result<T, Error> {
+) -> Result<T, Fault> {
+    let Held { irq, protocol, .. } = held;
+    let refused = Cell::new(None);
+    let state = protocol.as_mut().ok_or(Fault { error: qcom_audio::Error::Busy, access: None, transfer: 0 })?;
+    let mut bus = max98927::Traced::new(state.with_io(Pio::new(check, irq, &refused)));
+    let result = f(&mut bus);
+    result.map_err(|error| {
+        let fault = Fault { error, access: bus.last, transfer: bus.accesses };
+        crate::println!("speaker-amp: bus {fault}, refused access {:x?}", refused.get());
+        fault
+    })
+}
+/// Linux-style engine recovery after a failed transfer (qcom-geni recover).
+fn recover(held: &mut Held, check: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
     let Held { irq, protocol, .. } = held;
     let refused = Cell::new(None);
     let state = protocol.as_mut().ok_or(Error::Busy)?;
-    let mut bus = state.with_io(Pio::new(check, irq, &refused));
-    let result = f(&mut bus);
-    if let Err(e) = &result {
-        crate::println!("speaker-amp: bus {e:?}, refused access {:x?}", refused.get());
-    }
-    result.map_err(ge)
+    let result = state.with_io(Pio::new(check, irq, &refused)).recover().map_err(geni);
+    crate::println!("speaker-amp: GENI4 recovery {result:?}, refused access {:x?}", refused.get());
+    result
 }
 struct Dyn<'a>(&'a mut dyn I2c);
 impl I2c for Dyn<'_> {
@@ -406,7 +448,8 @@ pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -
     };
     let (_, state) = controller.into_parts();
     h.protocol = Some(state);
-    let revision = with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus))).at("MAX98927 set-up")?;
+    let revision =
+        with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus))).map_err(|f| f.kernel()).at("MAX98927 set-up")?;
     source_ok(&gcc).at("SE4 clock source after set-up")?;
     Ok(Prepared { revision })
 }
@@ -434,12 +477,46 @@ pub(super) fn i2s_pads(active: bool, check: &dyn Fn() -> Result<(), Error>) -> R
     }
     Ok(())
 }
-/// SPK_EN then GLOBAL_EN, gains checked first (max98927::enable).
-pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<(), Error> {
-    let held = held()?;
-    super::qcom_power::verify_adsp_speaker(process)?;
+/// Amplifier power-up wait before the first read after GLOBAL_EN. R11 and
+/// Linux never read the amplifier right after enabling it (cached regmap);
+/// this waits before checking, and retries a NACKed check after recovery.
+const POWER_UP_MS: u64 = 10;
+const CHECK_ATTEMPTS: u32 = 3;
+const RETRY_MS: u64 = 5;
+#[derive(Clone, Copy, Debug)]
+pub(super) struct On {
+    /// Interrupt_Raw_1..3 before SPK_EN and after the check.
+    pub before: [u8; 3],
+    pub after: [u8; 3],
+    /// Checks NACKed and recovered before one read back.
+    pub retries: u32,
+}
+/// Interrupt_Raw_1..3 (clock start/stop, power-up done/fail), SPK_EN then
+/// GLOBAL_EN as R11 (max98927::enable), the power-up wait, then both enables
+/// and the gains read back, recovering the engine after a NACKed check.
+pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<On, Fault> {
+    let none = |error| Fault { error, access: None, transfer: 0 };
+    let held = held().map_err(|_| none(qcom_audio::Error::Busy))?;
+    super::qcom_power::verify_adsp_speaker(process).map_err(|_| none(qcom_audio::Error::Poisoned))?;
     let mut h = held.lock();
-    with_bus(&mut h, check, |bus| max98927::enable(&mut Dyn(bus)))
+    let before = with_bus(&mut h, check, |bus| max98927::raw_status(&mut Dyn(bus)))?;
+    with_bus(&mut h, check, |bus| max98927::enable(&mut Dyn(bus)))?;
+    delay(POWER_UP_MS, check).map_err(|_| none(qcom_audio::Error::Timeout))?;
+    let mut retries = 0;
+    loop {
+        match with_bus(&mut h, check, |bus| {
+            max98927::enabled(&mut Dyn(bus))?;
+            max98927::raw_status(&mut Dyn(bus))
+        }) {
+            Ok(after) => return Ok(On { before, after, retries }),
+            Err(fault) if matches!(fault.error, qcom_audio::Error::Transport(_)) && retries + 1 < CHECK_ATTEMPTS => {
+                retries += 1;
+                recover(&mut h, check).map_err(|_| fault)?;
+                delay(RETRY_MS, check).map_err(|_| fault)?;
+            }
+            Err(fault) => return Err(fault),
+        }
+    }
 }
 /// How the amplifier was turned off.
 #[derive(Clone, Copy, Debug)]
@@ -449,7 +526,9 @@ pub(super) enum Bus {
     /// The controller never attached, so no amplifier register was ever
     /// written: the amplifier is as its reset left it (both enables 0).
     NeverWritten,
-    Failed(Error),
+    /// The disable failed, the engine was recovered and the one retry worked.
+    DisabledOnRetry(Fault),
+    Failed(Fault),
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Off {
@@ -461,7 +540,7 @@ impl Off {
     /// Safe: the enables are 0 (read back, or never written) and the reset
     /// pad reads back as an output driving low.
     pub fn safe(&self) -> bool {
-        matches!(self.bus, Bus::Disabled | Bus::NeverWritten)
+        matches!(self.bus, Bus::Disabled | Bus::DisabledOnRetry(_) | Bus::NeverWritten)
             && self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0)
     }
 }
@@ -470,7 +549,8 @@ impl core::fmt::Display for Off {
         match self.bus {
             Bus::Disabled => f.write_str("enables 0 read back")?,
             Bus::NeverWritten => f.write_str("bus never attached, amp never written")?,
-            Bus::Failed(e) => write!(f, "I2C disable {e:?}")?,
+            Bus::DisabledOnRetry(first) => write!(f, "enables 0 read back on the retry after recovery (first: {first})")?,
+            Bus::Failed(e) => write!(f, "I2C disable failed after recovery and one retry: {e}")?,
         }
         match self.reset {
             Some((ctl, io)) if ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0 => write!(f, ", reset GPIO69 low (ctl {ctl:x} io {io:x})"),
@@ -495,7 +575,16 @@ pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() 
         } else {
             match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
                 Ok(()) => Bus::Disabled,
-                Err(e) => Bus::Failed(e),
+                // Linux geni i2c: a NACK leaves the engine usable after the
+                // command ends; recover it and retry the disable once.
+                Err(first) => {
+                    let _ = recover(&mut h, check);
+                    let _ = delay(RETRY_MS, check);
+                    match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
+                        Ok(()) => Bus::DisabledOnRetry(first),
+                        Err(second) => Bus::Failed(second),
+                    }
+                }
             }
         }
     };

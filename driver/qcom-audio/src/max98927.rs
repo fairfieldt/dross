@@ -203,9 +203,13 @@ pub fn tone_write_allowed(register: u16, value: u8) -> bool {
         || TONE_SERIAL.iter().any(|&(r, m, v)| r == register && value & m == v)
         || ([AMPLIFIER, GLOBAL].contains(&register) && value & !1 == 0)
 }
+/// Interrupt_Raw_1..3 (R11 max98927.h): live thermal/brownout, clock
+/// start/stop, power-up done/fail and boost status. Read only.
+pub const RAW_STATUS: [u16; 3] = [0x0001, 0x0002, 0x0003];
 /// Registers the tone path reads.
 pub fn tone_read_allowed(register: u16) -> bool {
     [REVISION, GLOBAL, AMPLIFIER].contains(&register)
+        || RAW_STATUS.contains(&register)
         || TONE_SETUP.iter().any(|&(r, _, _)| r == register)
         || TONE_SERIAL.iter().any(|&(r, _, _)| r == register)
 }
@@ -260,18 +264,72 @@ pub fn prepare_tone(bus: &mut impl I2c) -> Result<u8> {
     }
     Ok(revision)
 }
-/// R11 max98927_stream_mute(unmute), mono: SPK_EN then GLOBAL_EN, each read
-/// back, after checking the gains are still the lowest codes.
+/// R11 max98927_stream_mute(unmute), mono, after checking the gains are
+/// still the lowest codes: SPK_EN then GLOBAL_EN by regmap_update_bits. R11
+/// and Linux use a cached regmap in which neither register is volatile, so
+/// each is read at most once, before its write, and never right after the
+/// amplifier powers up; this does the same. `enabled` checks afterwards.
 pub fn enable(bus: &mut impl I2c) -> Result<()> {
     gains_lowest(bus)?;
     for register in [AMPLIFIER, GLOBAL] {
         let old = read(bus, register)?;
         write(bus, register, old | 1)?;
-        if read(bus, register)? & 1 != 1 {
-            return Err(Error::Readback);
-        }
     }
     Ok(())
+}
+/// Both enables set and the gains still the lowest codes, read back after
+/// the caller's power-up wait.
+pub fn enabled(bus: &mut impl I2c) -> Result<()> {
+    if read(bus, GLOBAL)? & 1 != 1 || read(bus, AMPLIFIER)? & 1 != 1 {
+        return Err(Error::Readback);
+    }
+    gains_lowest(bus)
+}
+/// Interrupt_Raw_1..3.
+pub fn raw_status(bus: &mut impl I2c) -> Result<[u8; 3]> {
+    Ok([read(bus, RAW_STATUS[0])?, read(bus, RAW_STATUS[1])?, read(bus, RAW_STATUS[2])?])
+}
+/// One amplifier register access, for naming the one that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read(u16),
+    Write(u16, u8),
+}
+impl core::fmt::Display for Access {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Access::Read(r) => write!(f, "read {r:#06x}"),
+            Access::Write(r, v) => write!(f, "write {r:#06x}={v:#04x}"),
+        }
+    }
+}
+/// A bus that remembers the access in flight (the failed one, on error) and
+/// how many transfers it started.
+pub struct Traced<I> {
+    pub bus: I,
+    pub last: Option<Access>,
+    pub accesses: u32,
+}
+impl<I: I2c> Traced<I> {
+    pub fn new(bus: I) -> Self {
+        Self { bus, last: None, accesses: 0 }
+    }
+}
+impl<I: I2c> I2c for Traced<I> {
+    fn write(&mut self, address: u8, bytes: &[u8]) -> qcom_geni::Result<()> {
+        if let [hi, lo, value] = *bytes {
+            self.last = Some(Access::Write(u16::from_be_bytes([hi, lo]), value));
+        }
+        self.accesses += 1;
+        self.bus.write(address, bytes)
+    }
+    fn write_read(&mut self, address: u8, bytes: &[u8], response: &mut [u8]) -> qcom_geni::Result<()> {
+        if let [hi, lo] = *bytes {
+            self.last = Some(Access::Read(u16::from_be_bytes([hi, lo])));
+        }
+        self.accesses += 1;
+        self.bus.write_read(address, bytes, response)
+    }
 }
 /// R11 max98927_stream_mute(mute): GLOBAL_EN then SPK_EN cleared (bit 0 only;
 /// the stock callback's mask bug is not copied), both read back as 0. Both

@@ -22,6 +22,8 @@ struct Model {
     time: u64,
     refused: Vec<(u32, u32)>,
     writes: Vec<(u32, u32)>,
+    /// NACK the next command, as the amplifier did on tone-2.
+    nack_next: bool,
 }
 impl Model {
     /// SE4 as it may be found: I2C firmware, 16-deep 32-bit FIFOs, idle.
@@ -42,6 +44,15 @@ impl Model {
             0x618 => {
                 let old = self.se.get(&0x610).copied().unwrap_or(0);
                 self.se.insert(0x610, old & !v);
+            }
+            0x600 if self.nack_next => {
+                self.nack_next = false;
+                self.se.insert(0x610, 1 << 10 | 1);
+                self.se.insert(0x40, 0);
+            }
+            0x604 if v == 2 => {
+                self.se.insert(0x610, 1 << 5);
+                self.se.insert(0x40, 0);
             }
             0x600 => {
                 let write = v >> 27 == 1;
@@ -94,7 +105,11 @@ impl Registers for Fenced {
             return Err(qcom_geni::Error::Mapping);
         }
         let mut m = self.model.borrow_mut();
-        let v = if o == 0x780 { m.rx.pop_front().unwrap_or(0) } else { m.se.get(&o).copied().unwrap_or(0) };
+        let v = match o {
+            0x780 => m.rx.pop_front().unwrap_or(0),
+            0x804 if m.rx.is_empty() => 0,
+            _ => m.se.get(&o).copied().unwrap_or(0),
+        };
         self.fence.borrow_mut().read(o, v);
         Ok(v)
     }
@@ -160,4 +175,25 @@ fn the_fence_refuses_dma_mode_set_gsi_events_and_other_writes() {
     assert!(!f.write(0x700, u32::from_le_bytes([0, 0x3c, 0x05, 0])), "speaker gain +15 dB");
     assert!(f.write(0x700, u32::from_le_bytes([0, 0x3c, 0x01, 0])));
     assert!(!f.write(0x600, 0x08007600), "other slave address");
+}
+#[test]
+fn after_a_nack_the_engine_recovers_and_the_disable_goes_through_the_fence() {
+    let m = Rc::new(RefCell::new(Model::se4(1, 0xf)));
+    i2c::select_fifo_mode(&mut fenced(&m)).unwrap();
+    let (_, mut state) = i2c::Controller::attach_powered(fenced(&m), 19_200_000).unwrap().into_parts();
+    max98927::prepare_tone(&mut state.with_io(fenced(&m))).unwrap();
+    max98927::enable(&mut state.with_io(fenced(&m))).unwrap();
+    // The verification read is NACKed: the engine poisons itself.
+    m.borrow_mut().nack_next = true;
+    let mut traced = max98927::Traced::new(state.with_io(fenced(&m)));
+    assert_eq!(max98927::enabled(&mut traced), Err(qcom_audio::Error::Transport(qcom_geni::Error::Nack)));
+    assert_eq!(traced.last, Some(max98927::Access::Read(0xff)));
+    drop(traced);
+    assert_eq!(max98927::disable(&mut state.with_io(fenced(&m))), Err(qcom_audio::Error::Transport(qcom_geni::Error::Poisoned)));
+    // Linux-style recovery, then the one retry turns the amplifier off.
+    state.with_io(fenced(&m)).recover().unwrap();
+    max98927::disable(&mut state.with_io(fenced(&m))).unwrap();
+    let m = m.borrow();
+    assert!(m.refused.is_empty(), "fence refused {:x?}", m.refused);
+    assert_eq!((m.amp[&0x3a], m.amp[&0xff]), (0, 0));
 }

@@ -707,3 +707,62 @@ pub fn fill_pcm(out: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Name of an opcode this sequence sends or receives.
+pub fn opcode_name(opcode: u32) -> &'static str {
+    match opcode {
+        AFE_SVC_CMD_SET_PARAM => "AFE_SVC_CMD_SET_PARAM",
+        AFE_PORT_CMD_SET_PARAM_V2 => "AFE_PORT_CMD_SET_PARAM_V2",
+        AFE_PORT_CMD_DEVICE_START => "AFE_PORT_CMD_DEVICE_START",
+        AFE_PORT_CMD_DEVICE_STOP => "AFE_PORT_CMD_DEVICE_STOP",
+        ASM_CMD_SHARED_MEM_MAP_REGIONS => "ASM_CMD_SHARED_MEM_MAP_REGIONS",
+        ASM_CMDRSP_SHARED_MEM_MAP_REGIONS => "ASM_CMDRSP_SHARED_MEM_MAP_REGIONS",
+        ASM_CMD_SHARED_MEM_UNMAP_REGIONS => "ASM_CMD_SHARED_MEM_UNMAP_REGIONS",
+        ASM_STREAM_CMD_OPEN_WRITE_V3 => "ASM_STREAM_CMD_OPEN_WRITE_V3",
+        ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 => "ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2",
+        ASM_SESSION_CMD_RUN_V2 => "ASM_SESSION_CMD_RUN_V2",
+        ASM_DATA_CMD_WRITE_V2 => "ASM_DATA_CMD_WRITE_V2",
+        ASM_DATA_EVENT_WRITE_DONE_V2 => "ASM_DATA_EVENT_WRITE_DONE_V2",
+        ASM_DATA_CMD_EOS => "ASM_DATA_CMD_EOS",
+        ASM_DATA_EVENT_RENDERED_EOS => "ASM_DATA_EVENT_RENDERED_EOS",
+        ASM_STREAM_CMD_CLOSE => "ASM_STREAM_CMD_CLOSE",
+        ADM_CMD_DEVICE_OPEN_V5 => "ADM_CMD_DEVICE_OPEN_V5",
+        ADM_CMDRSP_DEVICE_OPEN_V5 => "ADM_CMDRSP_DEVICE_OPEN_V5",
+        ADM_CMD_DEVICE_CLOSE_V5 => "ADM_CMD_DEVICE_CLOSE_V5",
+        ADM_CMD_MATRIX_MAP_ROUTINGS_V5 => "ADM_CMD_MATRIX_MAP_ROUTINGS_V5",
+        BASIC_RESULT => "APR_BASIC_RSP_RESULT",
+        ACCEPTED => "APR_RSP_ACCEPTED",
+        RESET_EVENTS => "APR_RESET_EVENTS",
+        _ => "?",
+    }
+}
+/// One received APR packet, for the console: service, opcode name, token
+/// and, for a basic result, the command it answers and its status (0 is
+/// success; others are ADSP_E* codes).
+pub struct Described<'a>(pub &'a [u8]);
+impl core::fmt::Display for Described<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Ok(h) = Header::parse(self.0) else { return write!(f, "unparsable {} bytes", self.0.len()) };
+        let service = match h.source_service {
+            AFE => "AFE",
+            ASM => "ASM",
+            ADM => "ADM",
+            _ => "svc?",
+        };
+        let p = h.payload(self.0);
+        write!(f, "{service} {} token {:#x}", opcode_name(h.opcode), h.token)?;
+        match h.opcode {
+            BASIC_RESULT | ACCEPTED if p.len() >= 4 => {
+                write!(f, " for {} ({:#x})", opcode_name(get32(p, 0)), get32(p, 0))?;
+                if p.len() >= 8 {
+                    write!(f, " status {:#x}", get32(p, 4))?;
+                }
+                Ok(())
+            }
+            ADM_CMDRSP_DEVICE_OPEN_V5 if p.len() >= 8 => write!(f, " status {:#x} COPP {}", get32(p, 0), get16(p, 4)),
+            ASM_CMDRSP_SHARED_MEM_MAP_REGIONS if p.len() >= 4 => write!(f, " handle {:#x}", get32(p, 0)),
+            ASM_DATA_EVENT_WRITE_DONE_V2 if p.len() >= 16 => write!(f, " buffer {:#x} status {:#x}", get32(p, 0), get32(p, 12)),
+            _ => Ok(()),
+        }
+    }
+}

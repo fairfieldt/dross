@@ -148,7 +148,11 @@ Console lines after the APR stage, last on screen:
   Linux's FIFO-mode selection (i2c-qcom-geni.c probe, geni_se_io_set_mode: DMA mode bit and GSI events cleared)
 - `qcom-tone: SMMU stream 0x1821 CBn FSR=...; PCM 98304 bytes at 0x1_10000000; lifecycle left N ms`
 - `qcom-tone: amp rev 0xNN set up muted, speaker +3 dB, digital -16 dB, no feedback`
-- `qcom-tone: clock, QUAT I2S port, map 0x..., stream, COPP n, route, format, run after N ms; amp on`
+- `qcom-tone: clock, QUAT I2S port, map 0x..., stream, COPP n, route, format, run acknowledged after N ms; amp on next`
+- `qcom-tone: amp on, enables and gains read back after R recoveries; raw status before [..] after [..]` (Interrupt_Raw_1..3:
+  thermal/brownout; clock stop/start, power-up done; power-up fail, boost UVLO). The amplifier is enabled as R11 does it
+  (SPK_EN, GLOBAL_EN, no read in between) and checked after a 10 ms power-up wait; a NACKed check is retried twice after
+  GENI4 recovery.
 - `qcom-tone: 5 writes done and EOS rendered N ms after amp on; ignored packets N`
 - pass: `qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; amp off: enables 0 read back, reset GPIO69 low (ctl ... io ...); stream, map, COPP, port and clock closed; N ms`,
   then `phone-adsp-tonecheck: PASS tone played; amplifier off; ADSP left running for the reboot`
@@ -157,11 +161,16 @@ Console lines after the APR stage, last on screen:
   and `phone-adsp-tonecheck: FAIL tone: <error>; see the qcom-tone lines; rebooting`. Earlier failures print
   `qcom-tone: FAIL SMMU ...`, `qcom-tone: FAIL PCM map ...`, `qcom-tone: FAIL QUAT MI2S pads ...` or
   `qcom-tone: FAIL amplifier set-up <error> at <gate>; amp off: <bus>, reset GPIO69 low|NOT LOW (ctl .. io ..); nothing played`.
+  An amplifier-on failure prints `qcom-tone: amp on failed: I2C NACK|read-back disagreed|... (<error>) on read|write 0xRRRR[=0xVV], transfer n`.
+  Every bus failure prints `speaker-amp: bus <same>`; recoveries print `speaker-amp: GENI4 recovery <result>`.
+  The last APR reply is printed decoded (`qcom-tone: last reply at N ms: AFE APR_BASIC_RSP_RESULT token 0x.. for <command> (0x..) status 0x..`)
+  and raw.
   Gates: FDT admission, second set-up, guard, IRQ637 claim, SE4 votes, SE4 clock source, pad interrupt routing,
   guard (reset low|high), pad read-back, SE4 FIFO mode (protocol 3, FIFO interface, idle), SE4 FIFO depth 16, SE4 attach,
   MAX98927 set-up, SE4 clock source after set-up. The SE4 gates print `speaker-amp: SE4 ... refused access ...` first, the
-  MAX98927 one `speaker-amp: bus <error>, refused access ...`. `<bus>` is `enables 0 read back`, `bus never attached, amp
-  never written` or `I2C disable <error>`. tone-1 printed only `AccessDenied` here: the old mapping turned every SE4
+  MAX98927 one `speaker-amp: bus <error>, refused access ...`. `<bus>` is `enables 0 read back`, `enables 0 read back on the retry
+  after recovery (first: <fault>)`, `bus never attached, amp never written` or `I2C disable failed after recovery and one
+  retry: <fault>`; the disable is retried once after Linux-style GENI4 recovery before the reset-low fallback. tone-1 printed only `AccessDenied` here: the old mapping turned every SE4
   inventory/attach refusal (wrong protocol, FIFO interface off, DMA mode or GSI events left set, busy engine) and a fence
   refusal into AccessDenied, and the console could not tell them apart.
   Causes: `timed out`, `ADSP watchdog IRQ`, `ADSP restarted`, `ADSP fatal or item lost`, `custody`, `APR send`,
