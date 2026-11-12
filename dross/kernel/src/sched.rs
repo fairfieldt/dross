@@ -1232,6 +1232,17 @@ impl<T> WaitCell<T> {
         r
     }
 
+    /// Wake every waiter and release the registration buffer. Global completion
+    /// cells have no owner whose destruction would otherwise free this storage.
+    /// Keep the cell locked through notification, as in `update`, so concurrent
+    /// registrations belong to the next wake and cannot be discarded.
+    pub fn wake_all_and_reclaim(&self) {
+        let mut g = self.inner.lock();
+        for t in core::mem::take(&mut g.1) {
+            t.notify();
+        }
+    }
+
     /// Changes the state and wakes one waiter, for state any one of them can consume. One on this CPU runs as soon as
     /// the caller blocks, with no interrupt to wake that CPU; otherwise the one that waited last has the warmest cache.
     pub fn update_one<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
