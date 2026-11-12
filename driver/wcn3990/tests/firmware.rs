@@ -209,3 +209,121 @@ fn a_firmware_run_can_be_built_and_begun_without_a_phone() {
         .expect("the first step is not an error");
     assert!(!pipe.tx.is_empty(), "a begun run puts its channel open on the wire");
 }
+
+/// The GLINK handshake, in the order the modem does it.
+fn command(c: u16, ch: u16, v: u32) -> Vec<u8> {
+    glink::Header { command: c, channel: ch, value: v }.encode()
+}
+
+fn inject(p: &mut Pipe, b: Vec<u8>) {
+    p.rx.extend(b)
+}
+
+fn intent(p: &mut Pipe) {
+    let mut b = command(5, 7, 1);
+    b.extend_from_slice(&1024u32.to_le_bytes());
+    b.extend_from_slice(&55u32.to_le_bytes());
+    inject(p, b)
+}
+
+/// A control record from the modem's own node.
+///
+/// The node is deliberately 0 and not the tidy 5 a unit test would pick: on
+/// this device the modem *is* node 0, and a fixture that invented a different
+/// one would have agreed with the filter that hid the census from a run for a
+/// whole gate.
+fn control(kind: u32, service: u32, version: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    // The record's own node id, not just the header's: a QRTR announcement
+    // names the node it speaks for, and on this device that is 0.
+    for w in [kind, service, version, 0, 42] {
+        body.extend_from_slice(&w.to_le_bytes())
+    }
+    let mut b = qrtr::Packet {
+        kind,
+        source: qrtr::Address { node: 0, port: qrtr::CONTROL_PORT },
+        destination: qrtr::Address { node: 1, port: qrtr::CONTROL_PORT },
+        confirm_rx: false,
+        body: &body,
+    }
+    .encode()
+    .unwrap();
+    b[12..16].copy_from_slice(&0xffffu32.to_le_bytes());
+    b[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
+    if kind == 2 {
+        b[24..28].copy_from_slice(&0u32.to_le_bytes());
+    }
+    b
+}
+
+fn data(p: &mut Pipe, packet: Vec<u8>) {
+    let mut b = command(9, 7, 1);
+    b.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend(packet);
+    b.resize((b.len() + 7) & !7, 0);
+    inject(p, b)
+}
+
+fn step(f: &mut Firmware, p: &mut Pipe) {
+    for _ in 0..64 {
+        let _ = f.poll(p).expect("a step of the run is not a fault");
+        if p.rx.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Brings a run to the state a phone reaches in the first few hundred
+/// milliseconds: the channel is open, the peer has said who it is, and its
+/// service table has arrived.
+fn handshake() -> (Firmware, Pipe) {
+    let (mut firmware, mut pipe) = run();
+    firmware.begin().expect("begin queues the open");
+    step(&mut firmware, &mut pipe);
+    inject(&mut pipe, command(1, 1, 1));
+    let mut name = command(2, 7, 7);
+    name.extend_from_slice(b"IPCRTR\0");
+    name.resize(16, 0);
+    inject(&mut pipe, name);
+    inject(&mut pipe, command(4, 1, 0));
+    step(&mut firmware, &mut pipe);
+    intent(&mut pipe);
+    step(&mut firmware, &mut pipe);
+    inject(&mut pipe, command(14, 7, 55));
+    data(&mut pipe, control(2, 0, 0));
+    step(&mut firmware, &mut pipe);
+    (firmware, pipe)
+}
+
+/// The first thing the fixture exists to check: a run driven by a peer on the
+/// modem's real node sees the peer's services.
+///
+/// This is the node-0 fault, one level up from the router test that pins it.
+/// That test drives a router with a hand-made census; this one drives a run,
+/// which is the thing that then decides whether to publish - and the fault that
+/// cost a gate was a run that had every announcement and reported nothing.
+#[test]
+fn a_run_sees_the_services_of_a_peer_that_is_the_modems_own_node() {
+    let (mut firmware, mut pipe) = handshake();
+    assert!(
+        firmware.observed().hello,
+        "a run that was greeted answers its greeting, or it has no peer"
+    );
+
+    // The table this device actually announces, WLFW last-but-two, as the modem
+    // sends it. A fixture that announced only the service it wanted would not
+    // have walked past the things that broke.
+    for (service, version) in [(1u32, 1u32), (4u32, 1u32), (16u32, 2u32), (18u32, 1u32), (69u32, 1u32)] {
+        inject(&mut pipe, command(14, 7, 55));
+        data(&mut pipe, control(4, service, version));
+        step(&mut firmware, &mut pipe);
+    }
+
+    let observed = firmware.observed();
+    assert_eq!(
+        observed.wlfw,
+        Some(qrtr::Server { service: 69, instance: 1, address: qrtr::Address { node: 0, port: 42 } }),
+        "a census from node 0 is a census; a run that cannot see it has no peer to talk to"
+    );
+}
