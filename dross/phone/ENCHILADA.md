@@ -149,6 +149,29 @@ Ctrl8 offset0/size15, Ctrl20 offset6/size3, Data1 offset0/size80 and Data15
 offset3/size2. Ctrl20 is010100. All checks passed and authorized ADB returned
 after 41.46 seconds. No F01/F12 configuration or contact polling occurred.
 
+The first reporting candidate reached the F01 control readback and refused
+before the interrupt mask or seed frame (`touch-reporting-1/`). The write was
+0x84 and the readback 0x04. Synaptics specification PN511-000136-01 Rev.E
+section 3.2.1 specifies that this bit always reads zero. The corrected candidate
+will check the exact documented readback and retain the mandatory status-clear
+proof before enabling reports. The retained owner was not retried, and authorized ADB returned
+after 40.03 seconds. Live contacts and GUI input remain unverified.
+
+A separate fixed LUN5 metadata wrapper passed twice (`ufs-nv-lun5-1/`,
+`ufs-nv-lun5-2/`) without reading NV payload or writing media. Both GPT copies
+agree on 8192 4096-byte blocks, 32 entries and entry CRC 8f7d11bd. The five
+partitions are ALIGN_TO_128K_2 at 6..31, modemst1 at 32..543, modemst2 at 544..1055,
+fsg at 1056..1567 and fsc at 1568..1599. The second capture prints raw GUIDs
+with individual CRC32s; all eleven GUID checksums were independently verified.
+Unprinted name tails and unused entry bytes were not reconstructed. The ordinary
+LUN0 filesystem service is unchanged. Both tests stopped their command lists
+and returned authorized ADB after 40.80/41.11 seconds.
+
+The isolated `driver/qcom-rmtfs` foundation passes twelve CPU tests, an AArch64
+check and fourteen request/reply plus RAM-effect comparisons against the pinned
+C handlers. It has no provider, NV reader, kernel registration or secure-memory
+assignment. Functional modem backing and Wi-Fi service 45 remain unverified.
+
 Fixed syscall124 qualified a separate read-only Normal-NC ADSP metadata view.
 An initial strict isolation check incorrectly rejected the disjoint reserved
 footer record (`adsp-inventory-1/`, `adsp-inventory-2/`). After bounding only
