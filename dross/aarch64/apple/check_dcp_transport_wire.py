@@ -16,6 +16,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 import dcp_native_capture as adapter
+import ans_native_capture as ans_adapter
 from test_dcp_handoff import fixture, boot, BASE, RAM
 
 SOURCE = None
@@ -178,6 +179,26 @@ class Regression(unittest.TestCase):
                 adapter.capture(config(),Path(tmp),lambda source,port:transport(wire),lambda c,d:SOURCE)
             self.assertEqual((Path(tmp)/'revision-header.bin').stat().st_size,0)
             self.assertFalse((Path(tmp)/'adt.bin').exists())
+
+    def test_ans_adapter_uses_same_negotiated_wire_and_checked_header(self):
+        for supported in [0,1]:
+            with self.subTest(supported=supported),tempfile.TemporaryDirectory() as tmp:
+                wire=Wire(supported)
+                c=config();c['normal_ram']=ans_adapter.NORMAL_RAM
+                result=ans_adapter.capture(c,Path(tmp),lambda s,p:transport(wire),lambda c,d:SOURCE)
+                self.assertFalse(result['ownership_open']);self.assertFalse(result['fdt_supplied'])
+                self.assertEqual(wire.commands[:4],[('transport-nop',supported),('proxy',PROXY.M1N1Proxy.P_NOP),
+                                 ('proxy',PROXY.M1N1Proxy.P_GET_CHIPID),('proxy',PROXY.M1N1Proxy.P_GET_BOOTARGS)])
+                self.assertEqual(wire.commands[4],('read',BASE,2))
+                self.assertEqual(wire.rx,b'')
+                self.assertEqual((Path(tmp)/'adt.bin').read_bytes(),wire.adt)
+        wire=Wire(corrupt_sentinel=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            c=config();c['normal_ram']=ans_adapter.NORMAL_RAM
+            with self.assertRaises(PROXY.UartChecksumError):
+                ans_adapter.capture(c,Path(tmp),lambda s,p:transport(wire),lambda c,d:SOURCE)
+            self.assertEqual((Path(tmp)/'revision-header.bin').stat().st_size,0)
+            self.assertFalse((Path(tmp)/'bootargs.bin').exists())
 
 
 def main():

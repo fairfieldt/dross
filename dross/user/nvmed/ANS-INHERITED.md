@@ -86,26 +86,51 @@ input is rejected. Model and native execution remain separate.
 
 ## Root's next bounded collection and activation prerequisites
 
-`aarch64/apple/ans-inventory.py` is a Root-executable collector. It checks exact
-installed m1n1 source/USB identity, board/chip, RAM bounds and ADT size before
-reading bootargs and at most 2 MiB of ADT RAM. It records selected ANS/SART ADT
-properties/translated reg entries, firmware/boot identity and hashes. It never
-imports m1n1 setup, initializes ASC/RTKit or reads device registers. A 30-second
-process alarm bounds normal serial operations. It was not connected to hardware
-in this task; CPU tests cover RAM/FDT bounds and the proxy-call allowlist.
+`aarch64/apple/ans-inventory.py` now delegates to `ans_native_capture.py`,
+using Root's corrected `dcp_native_capture.py` transport, source verifier,
+checked read schedule and independent subprocess supervisor. Before REQ_MEMREAD
+it executes a bounded transport `REQ_NOP` feature negotiation, then proxy NOP,
+chip ID and the non-dereferencing `get_bootargs`. It checks the returned pointer
+against Root's fixed 24 GiB envelope at `0x800000000` BEFORE reading the two-byte
+revision header. It never calls `get_bootargs_rev` or its implicit read8.
+BootArgs/ADT extents are then checked, captured in 64 KiB chunks and repeated
+for stability, with the shared maximum of 67 reads / 4,196,610 requested bytes.
+There are no MMIO or payload reads, prepare/boot calls, mailbox operations or
+port scans. Per-call bounds are 3 seconds; the independent worker deadline
+(default 20 seconds, maximum 60) also includes imports/open/close and kills only
+its own host worker process group. These are host transport bounds, not a
+hardware/DMA stop proof.
 
-Root can run, under its existing controller ownership, with verified local paths:
+Root can run with its verified same-session proxy and private provenance:
 
 ```sh
-python3 dross/aarch64/apple/ans-inventory.py --tools OWN_PINNED_HOST_TOOLS --port VERIFIED_PROXY --out PRIMARY_RESULTS/internal-ssd/next-inventory/capture-1.json
+python3 -B dross/aarch64/apple/ans-inventory.py --tools OWN_PINNED_HOST_TOOLS --port VERIFIED_PROXY --source-identity ROOT_COMMIT --session-receipt PRIVATE_SAME_SESSION_RECEIPT --private-out NEW_PRIVATE_DIRECTORY
 ```
 
-If Root has a known loader-final FDT address still valid in RAM, add
-`--final-fdt-address 0xADDRESS`. The collector never guesses it. It bounds the
-header/total size (2 MiB), retains a sibling `.dtb` and SHA-256, and labels it
-unqualified until the offline validator runs. Do not supply a stale address
-from another boot. Root may instead retain the final FDT directly at loader
-handoff. This RAM-only capture does not authorize device register reads.
+The new output directory is 0700; worker source/serial diagnostics, raw
+BootArgs/ADT, caller receipt and detailed register observations are 0600.
+Only the supervisor prints constructed status/presence booleans. Raw serial,
+MAC, calibration data, addresses, paths and exceptions never enter its public
+receipt. The receipt identifies caller-supplied provenance, not runtime build
+attestation or hardware-owner authority. The installed source/binary pins and
+source commit are checked/recorded through the common verifier; the ANS hook
+also records its own source hash in the private descriptor.
+
+The former `--final-fdt-address` option is removed. This collector captures ADT
+only, labels FDT `not-captured`, and rejects prepared/final FDT pointer config
+before source verification or serial construction. BootArgs' ADT address is
+never treated as a prepared-FDT address. Any later prepared-FDT capture must
+require Root's verified prepare-result pointer and matching source/session
+provenance from that SAME live session; an arbitrary address or a receipt from
+an earlier boot is insufficient. This patch performs no extra prepare and
+admits no prepared pointer, even one asserted by a caller. Keep any existing
+prepared-FDT artifact/provenance separate from the ADT record.
+
+CPU tests exercise the actual ANS adapter through fake transports and worker
+processes. The shared pinned-wire regression imports the hash-pinned actual
+m1n1 proxy and a fake serial object: retained DISABLE_DATA_CSUMS mode, both
+negotiated feature modes, corrupt sentinel rejection, and the original missing-
+handshake negative control all run without opening a device.
 
 Before activating the dormant native producer/probe, Root must review the actual
 final FDT, ANS/SART ADT windows and inherited power/clock/reset accessibility,
@@ -130,7 +155,9 @@ cargo check --manifest-path dross/Cargo.toml -p nvmed --lib --target aarch64-unk
 cargo build --manifest-path dross/Cargo.toml -p nvmed --features native --bins --target aarch64-unknown-none --target-dir target/ans-next/build
 cargo build --manifest-path dross/Cargo.toml -p nvmed --example ans-layout --target aarch64-apple-darwin --target-dir target/ans-next/build
 python3 dross/user/nvmed/test-ans-inventory.py --validator target/ans-next/build/aarch64-apple-darwin/debug/examples/ans-layout --out target/ans-next/fixtures
-python3 dross/aarch64/apple/test-ans-inventory.py
+python3 -B dross/aarch64/apple/test-ans-inventory.py
+python3 -B -m unittest discover -s dross/aarch64/apple -p test_dcp_native_capture.py
+OWN_WIRE_VENV/bin/python -B dross/aarch64/apple/check_dcp_transport_wire.py --m1n1 OWN_PINNED_M1N1_SOURCE
 ```
 
 AArch64 kernel cargo-check additionally uses `DROSS_A64_INIT` pointing at a
