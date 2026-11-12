@@ -67,7 +67,7 @@ def main():
         subprocess.run(command, cwd=ROOT, check=True, env={**os.environ, **(env or {})})
 
     run(['cargo', 'build', '--locked', '--offline', '--release', '--target', 'aarch64-unknown-none',
-         *[a for p in PROGRAMS for a in ('-p', p)]])
+         *[a for p in PROGRAMS if p != 'power-cpuload' for a in ('-p', p)]])
     modules = {}
     for name in PROGRAMS:
         path = out / 'modules' / name
