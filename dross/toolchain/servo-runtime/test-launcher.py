@@ -14,9 +14,15 @@ def main():
  for key in ['kernel','init','windowd','session','script','supervisor','browser','controller','launcher','font','font-bold','tls-roots','work','out']:
   p.add_argument('--'+key,type=Path,required=True)
  p.add_argument('--format',choices=['bgr','rgb','x2r10g10b10'],default='bgr')
- a=p.parse_args();work=a.work.resolve();out=a.out.resolve();work.mkdir(exist_ok=False);out.mkdir(exist_ok=False)
+ net=p.add_argument_group('network page','Load URL over the guest network (QEMU user networking: the host is 10.0.2.2) instead of the built-in page.')
+ net.add_argument('--url');net.add_argument('--title',help='The page title the script waits for')
+ net.add_argument('--flow',choices=['full','load'],default='full',help='full: the fixture page interaction; load: load, then close')
+ for key in ['virtiod','netd','serviced']:net.add_argument('--'+key,type=Path)
+ a=p.parse_args()
+ if a.url:assert a.title and a.virtiod and a.netd and a.serviced,'a network page needs --title, --virtiod, --netd and --serviced';work=a.work.resolve();out=a.out.resolve();work.mkdir(exist_ok=False);out.mkdir(exist_ok=False)
  modules=[];inputs={}
- for name,path in [('init',a.init),('oscar-windowd',a.windowd),('oscar-session',a.session),('servo-window-script',a.script),('oscar-native-supervisor',a.supervisor),('oscar-browser-window',a.browser),('servo-launcher-check',a.controller),('oscar-launcher',a.launcher)]:
+ extra=[('virtiod',a.virtiod),('unix-netd',a.netd),('serviced',a.serviced)] if a.url else []
+ for name,path in extra+[('init',a.init),('oscar-windowd',a.windowd),('oscar-session',a.session),('servo-window-script',a.script),('oscar-native-supervisor',a.supervisor),('oscar-browser-window',a.browser),('servo-launcher-check',a.controller),('oscar-launcher',a.launcher)]:
   path=path.resolve();dst=work/name;dst.write_bytes(compact(path.read_bytes()));modules.append((name,dst));inputs[str(path)]={'sha256':sha(path),'module_sha256':sha(dst)}
  grants=' @module/oscar-launcher=launcher @module/oscar-session=session @module/servo-window-script=script @module/oscar-windowd=windowd @module/oscar-native-supervisor=supervisor @module/oscar-browser-window=browser'
  values=' %format='+a.format
@@ -28,9 +34,18 @@ def main():
   dst=work/module;dst.write_bytes(path.read_bytes());assert sha(dst)==sha(path)
   modules.append((module,dst));inputs[str(path)]={'sha256':sha(path),'bytes':path.stat().st_size}
   grants+=f' @module/{module}={role}';values+=f' %{length}={path.stat().st_size} %{digest}={sha(path)}'
- config=work/'init.conf';config.write_text('check-timeout 90000\nnative-check servo-launcher-check 0'+grants+values+'\nreboot\n');modules.append(('init.conf',config));bundle=work/'modules.bundle';pack(bundle,modules)
+ network=''
+ if a.url:
+  network=('channel services\nchannel ethernet\nchannel netready\nchannel netadmin\nchannel resolver\n'
+   'broker @netadmin=admin/net @services=view/desktop %rules/desktop=net/connect:network\n'
+   'native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @ethernet=ethernet %base=$virtio-base %count=$virtio-count %irq=$virtio-irq\n'
+   'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @resolver=native/resolver %dns-server=10.0.2.3\n'
+   'require netready 30000 7265616479\n')
+  grants+=' @services=services @resolver=resolver';values+=f' %browser-url={a.url} %page-title={a.title} %flow={a.flow}'
+  assert ' ' not in a.url+a.title,'init.conf words cannot contain spaces'
+ config=work/'init.conf';config.write_text('check-timeout 90000\n'+network+'native-check servo-launcher-check 0'+grants+values+'\nreboot\n');modules.append(('init.conf',config));bundle=work/'modules.bundle';pack(bundle,modules)
  kernel=a.kernel.resolve();inputs[str(kernel)]={'sha256':sha(kernel)}
- command=['qemu-system-aarch64','-name','Servo real window CPU gate','-machine','virt,gic-version=3','-accel','hvf' if platform.system()=='Darwin' else 'kvm','-cpu','host','-smp','4','-m','1G','-kernel',str(kernel),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']
+ command=['qemu-system-aarch64','-name','Servo real window CPU gate','-machine','virt,gic-version=3','-accel','hvf' if platform.system()=='Darwin' else 'kvm','-cpu','host','-smp','4','-m','1G','-kernel',str(kernel),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']+(['-global','virtio-mmio.force-legacy=false','-netdev','user,id=net','-device','virtio-net-device,netdev=net'] if a.url else [])
  scopes=['dross/kernel','dross/abi','dross/user/rt','dross/user/init','dross/toolchain','dross/desktop/native','dross/desktop/launcher','dross/desktop/core','dross/desktop/supervisor','dross/desktop/browser','dross/desktop/text','dross/desktop/ui','dross/desktop/intl','dross/desktop/msgc']
  names=subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','--',*scopes],cwd=REPO,text=True).splitlines();sources={n:sha(REPO/n) for n in sorted(set(names)) if (REPO/n).is_file() and 'target' not in Path(n).parts}
  (out/'source.json').write_text(json.dumps({'head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip(),'files':sources},indent=2)+'\n')
@@ -39,19 +54,22 @@ def main():
  with (out/'serial.log').open('w') as log:
   try:code=subprocess.run(command,cwd=REPO,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,timeout=95).returncode
   except subprocess.TimeoutExpired:code=-1;timed_out=True
- text=(out/'serial.log').read_text();required=[
+ text=(out/'serial.log').read_text();interaction=[
+  'servo-script: real page text and initial FrameDone PASS',
+  'servo-script: DOM exact keyboard a and completed green frame PASS',
+  'servo-script: DOM pointer click and completed blue frame PASS',
+  'servo-script: real Configure 600x500, PresentConfigured/FrameDone and yellow frame PASS','browser: resize=600x500']
+ required=[
   'servo-script: ordinary launcher APPC registration PASS',
   'servo-script: ordinary launcher supervised retirement PASS',
   'launcher: started oscar-browser-window supervised',
   'launcher: owned session children reaped PASS',
-  'servo-script: real page text and initial FrameDone PASS',
-  'servo-script: DOM exact keyboard a and completed green frame PASS',
-  'servo-script: DOM pointer click and completed blue frame PASS',
-  'servo-script: real Configure 600x500, PresentConfigured/FrameDone and yellow frame PASS',
+  *(interaction if a.flow=='full' else [f'servo-script: page title {a.title!r} and completed frame PASS'.replace("'",'"')]),
+  *([f'servo-script: expecting page title="{a.title}" flow={a.flow}'] if a.url else []),
   'servo-script: title-bar close and final FrameDone PASS',
   'servo-script: bounded interaction acceptance PASS',
   'servo-launcher: ordinary launcher, real Servo, production session/windowd, final FrameDone and cleanup PASS format='+a.format,
-  'browser: resize=600x500','snapshot_pending=0','browser: close requested','browser: stopped frames=',
+  'snapshot_pending=0','browser: close requested','browser: stopped frames=',
   'native-supervisor: child exit=0 faults=0 failure=None',
   'servo-launcher-check exited with Ok(0)','all checks passed','aarch64: shutdown (success)']
  checks={v:v in text for v in required};unchanged=all(sha(REPO/n)==h for n,h in sources.items())

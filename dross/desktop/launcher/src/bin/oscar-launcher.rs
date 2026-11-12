@@ -709,9 +709,14 @@ impl Desktop<'_> {
         let fixture = match b.value("browser-page") {
             None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
         };
+        // An explicit start page; the browser parses it again and refuses what it can't load.
+        let url = b.value("browser-url");
+        if url.is_some_and(|url| fixture || !browser_url(url)) {
+            return Err(Error::InvalidArgs);
+        }
         let software = b.value("gpu-software") == Some("1");
-        // Explicit CPU fixtures are useful tests, never an automatic fallback.
-        if software && !fixture { return Err(Error::InvalidArgs); }
+        // Explicit CPU test pages are useful tests, never an automatic fallback.
+        if software && !fixture && url.is_none() { return Err(Error::InvalidArgs); }
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
         let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
         let mut owners: Vec<OwnedHandle> = Vec::new();
@@ -770,6 +775,26 @@ impl Desktop<'_> {
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
+        if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
+        // Each start gets a fresh connect-only factory from the broker. Without one the browser
+        // still runs local pages, so a missing network is reported, not fatal.
+        if let Some(broker) = self.services.as_mut() {
+            match broker.connect(NETWORK.1, NETWORK.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(10))) {
+                Ok(connection) => {
+                    println!("launcher: browser network connected");
+                    boot = boot.handle("network-tcp", connection.endpoint.as_handle().as_raw());
+                    owners.push(connection.endpoint);
+                }
+                Err(error) => println!("launcher: browser network: {error:?}"),
+            }
+        }
+        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
+            let (_, resolver) = self.grants.remove(at);
+            println!("launcher: browser resolver granted");
+            boot = boot.handle("resolver", resolver);
+            owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
         let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
@@ -1000,6 +1025,14 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     .collect();
     environment.push(String::from("DROSS_BOOTSTRAP=1"));
     environment
+}
+
+/// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
+fn browser_url(url: &str) -> bool {
+    url.len() <= 2048
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() > url.find("//").unwrap() + 2
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 dross_rt::main!(main);
