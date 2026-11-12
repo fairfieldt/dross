@@ -2,7 +2,7 @@
 //! No filesystem/packet selector is exposed through the kernel ABI.
 use super::*;
 use crate::{
-    servreg, rfs_request,
+    servreg, rfs_request, rmtfs_negative,
     tftp::{self, Ack, Block, ReadRequest, Reader},
     wlan_asset::{ImmutableSource, Verified},
 };
@@ -14,6 +14,8 @@ const ACTIVE_LIMIT: usize = 4;
 enum Sent {
     Advertisement,
     LocatorAdvertisement,
+    RmtfsAdvertisement,
+    RmtfsReply(rmtfs_negative::Ticket),
     LocatorReply(servreg::Ticket),
     Oack(usize),
     Data(usize, u16, usize),
@@ -42,6 +44,10 @@ pub struct FirmwareObserved {
     pub locator_requests: u32,
     pub locator_sent: u32,
     pub locator_query: Option<servreg::QueryObserved>,
+    pub rmtfs_advertised: bool,
+    pub rmtfs_requests: u32,
+    pub rmtfs_sent: u32,
+    pub rmtfs_query: Option<rmtfs_negative::Observed>,
     pub last_request: Option<rfs_request::Observed>,
     pub requests: u32,
     pub rejected: u32,
@@ -54,6 +60,7 @@ pub struct FirmwareDiscovery<S: ImmutableSource> {
     asset: Verified<S>,
     peer: Option<u32>,
     locator: Option<servreg::Ledger>,
+    rmtfs: Option<rmtfs_negative::Ledger>,
     advertisement_queued: bool,
     messages: VecDeque<Message>,
     message_bytes: usize,
@@ -68,6 +75,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             asset,
             peer: None,
             locator: None,
+            rmtfs: None,
             advertisement_queued: false,
             messages: VecDeque::new(),
             message_bytes: 0,
@@ -150,6 +158,16 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             bytes[offset..offset + 4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes())
         }
         self.message(bytes, Sent::LocatorAdvertisement)?;
+        let mut body = Vec::with_capacity(20);
+        for w in [4, rmtfs_negative::SERVICE, rmtfs_negative::RAW_INSTANCE, LOCAL.node, rmtfs_negative::LISTENER] {
+            body.extend_from_slice(&w.to_le_bytes())
+        }
+        let mut bytes = Packet { kind: 4,
+            source: Address { node: LOCAL.node, port: qrtr::CONTROL_PORT },
+            destination: Address { node: peer, port: qrtr::CONTROL_PORT },
+            confirm_rx: false, body: &body }.encode()?;
+        for offset in [12, 28] { bytes[offset..offset+4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes()); }
+        self.message(bytes, Sent::RmtfsAdvertisement)?;
         self.advertisement_queued = true;
         Ok(())
     }
@@ -157,6 +175,12 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         match sent {
             Sent::Advertisement => self.observed.advertised = true,
             Sent::LocatorAdvertisement => self.observed.locator_advertised = true,
+            Sent::RmtfsAdvertisement => self.observed.rmtfs_advertised = true,
+            Sent::RmtfsReply(ticket) => {
+                self.rmtfs.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
+                self.observed.rmtfs_query = self.rmtfs.as_ref().and_then(|l| l.last());
+                self.observed.rmtfs_sent = self.observed.rmtfs_sent.saturating_add(1);
+            }
             Sent::LocatorReply(ticket) => {
                 self.locator.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
                 self.observed.locator_query = self.locator.as_ref().and_then(|l| l.last_query());
@@ -361,6 +385,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
                 }
                 if self.peer.is_none() {
                     self.locator = Some(servreg::Ledger::new(peer));
+                    self.rmtfs = Some(rmtfs_negative::Ledger::new(peer));
                 }
                 self.peer = Some(peer);
                 self.advertise()?
@@ -391,6 +416,19 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
                     body,
                 }.encode()?;
                 self.message(bytes, Sent::LocatorReply(ticket))?;
+            }
+        } else if packet.destination.port == rmtfs_negative::LISTENER {
+            if !self.observed.rmtfs_advertised { return Err(Error::Correlation); }
+            let ledger = self.rmtfs.as_mut().ok_or(Error::Missing)?;
+            let ticket = ledger.receive(packet.source, packet.body)?;
+            self.observed.rmtfs_query = ledger.last();
+            self.observed.rmtfs_requests = self.observed.rmtfs_requests.saturating_add(1);
+            if let Some(ticket) = ticket {
+                let (peer, body) = ledger.begin(ticket)?;
+                let bytes = Packet { kind: 1,
+                    source: Address { node: LOCAL.node, port: rmtfs_negative::LISTENER },
+                    destination: peer, confirm_rx: false, body }.encode()?;
+                self.message(bytes, Sent::RmtfsReply(ticket))?;
             }
         } else if packet.destination.port == LISTENER {
             self.rrq(packet)?
@@ -427,6 +465,8 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         if available == 0 {
             if self.observed.advertised
                 && self.observed.locator_advertised
+                && self.observed.rmtfs_advertised
+                && self.rmtfs.as_ref().is_some_and(|l| l.drained())
                 && self.locator.as_ref().is_some_and(|l| l.drained())
                 && self.protocol.hello
                 && self.protocol.endpoint.state() == glink::State::Open
@@ -488,6 +528,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             self.observed.raw = Some(e);
             self.protocol.quarantine();
             if let Some(locator) = &mut self.locator { locator.quarantine(); }
+            if let Some(ledger) = &mut self.rmtfs { ledger.quarantine(); }
             for transfer in &mut self.transfers {
                 if let Some(reader) = &mut transfer.reader {
                     reader.quarantine()

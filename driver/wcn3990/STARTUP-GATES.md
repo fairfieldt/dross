@@ -83,10 +83,13 @@ boundary instrumented to return unavailable. It makes no partition, allocator,
 shared-memory or hardware access. `RMTFS-UPSTREAM.json` pins the inputs.
 
 A future14/v1 discovery or storage provider needs separate root review and
-an actual remote request/service gate. No new RMTFS service, successful OPEN,
-NV read, RAM shadow, buffer allocation, caller_id or physical address is
-implemented or authorized by these source checks. Existing6s discovery and
-actual45 readiness requirements remain unchanged.
+an actual remote request/service gate. Root subsequently approved the temporary bounded negative-response evidence
+provider described in [RMTFS-NEGATIVE.md](RMTFS-NEGATIVE.md). It reports only
+unavailable backing, never a successful OPEN. No NV read, RAM shadow, buffer
+allocation, caller_id or physical address is implemented or authorized by these
+source checks. Existing6s discovery and actual45 readiness requirements remain
+unchanged. A physical OPEN would establish only that a client reached/used14;
+it would not by itself establish WLAN-blocking causality.
 
 Evidence and exact commands are in primary
 `results/oneplus-6/port-20261111/wifi/policy-source-qualification.json`,

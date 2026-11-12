@@ -49,3 +49,6 @@ pub mod wlan_asset;
 
 pub mod servreg;
 pub mod rfs_request;
+
+// Temporary bounded dependency-evidence provider; no backing/storage access.
+pub mod rmtfs_negative;

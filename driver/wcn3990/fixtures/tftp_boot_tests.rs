@@ -65,6 +65,16 @@ struct Pipe {
     policy_answered: bool,
     locator_fault: bool,
     locator_ad_fault: bool,
+    rmtfs_open: bool,
+    rmtfs_advertised: bool,
+    rmtfs_answered: bool,
+    rmtfs_ad_fault: bool,
+    rmtfs_reply_fault: bool,
+    rmtfs_bad_peer: bool,
+    rmtfs_bad_destination: bool,
+    block_rmtfs_ad: bool,
+    block_rmtfs_reply: bool,
+    rmtfs_blocked: usize,
     server_check: bool,
     full: bool,
     bad_peer: bool,
@@ -97,6 +107,16 @@ impl Pipe {
             policy_answered: false,
             locator_fault: false,
             locator_ad_fault: false,
+            rmtfs_open: false,
+            rmtfs_advertised: false,
+            rmtfs_answered: false,
+            rmtfs_ad_fault: false,
+            rmtfs_reply_fault: false,
+            rmtfs_bad_peer: false,
+            rmtfs_bad_destination: false,
+            block_rmtfs_ad: false,
+            block_rmtfs_reply: false,
+            rmtfs_blocked: 0,
             server_check: false,
             full,
             bad_peer: false,
@@ -190,6 +210,20 @@ impl Pipe {
             if p.kind == 4 {
                 assert_eq!(&raw[12..16], &0xffffu32.to_le_bytes());
                 let words: Vec<_> = p.body.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                if words[1] == 14 {
+                    assert_eq!(words, vec![4,14,1,1,68]);
+                    if self.rmtfs_ad_fault { return Err(Error::Uncertain); }
+                    self.rmtfs_advertised = true;
+                    if self.rmtfs_open {
+                        let mut query=qmi::Builder::new(qmi::Kind::Request,0x55,1);
+                        query.field(1,b"/boot/modem_fs1")?;
+                        let mut request=packet(1,77,68,&query.finish());
+                        if self.rmtfs_bad_peer { request[8..12].copy_from_slice(&3u32.to_le_bytes()); }
+                        if self.rmtfs_bad_destination { request[28..32].copy_from_slice(&69u32.to_le_bytes()); }
+                        self.peer(request);
+                    }
+                    return Ok(());
+                }
                 if words[1] == 64 {
                     assert_eq!(words, vec![4, 64, 257, 1, 67]);
                     if self.locator_ad_fault { return Err(Error::Uncertain); }
@@ -216,6 +250,17 @@ impl Pipe {
                 // The real OEM loader waits on locator metadata before RFS.
             }
             if p.kind == 1 {
+                if p.source.port == 68 {
+                    assert!(self.rmtfs_advertised);
+                    assert_eq!(p.destination,qrtr::Address{node:0,port:77});
+                    let mut query=qmi::Builder::new(qmi::Kind::Request,0x55,1);
+                    query.field(1,b"/boot/modem_fs1")?;
+                    assert_eq!(p.body,rmtfs_negative::unavailable(&query.finish())?);
+                    assert_eq!(qmi::Message::parse(p.body)?.status(),Err(Error::Remote{result:1,error:1}));
+                    if self.rmtfs_reply_fault { return Err(Error::Uncertain); }
+                    self.rmtfs_answered = true;
+                    return Ok(());
+                }
                 if p.source.port == 67 {
                     assert!(self.locator_advertised);
                     if self.policy_first && !self.policy_answered {
@@ -283,12 +328,22 @@ impl Pipe {
 }
 impl Edge for Pipe {
     fn write(&mut self, b: &[u8]) -> Result<()> {
+        let h=glink::Header::parse(b)?;
+        if h.command==9 && b.len()>=16 {
+            let n=u32::from_le_bytes(b[8..12].try_into().unwrap())as usize;
+            if let Ok(p)=qrtr::Packet::parse(&b[16..16+n]) {
+                let ad=p.kind==4&&p.body.get(4..8)==Some(&14u32.to_le_bytes());
+                if (self.block_rmtfs_ad&&ad)||(self.block_rmtfs_reply&&p.kind==1&&p.source.port==68) {
+                    self.rmtfs_blocked+=1;return Err(Error::Busy);
+                }
+            }
+        }
         self.tx.push(b.to_vec());
         self.receive(b)
     }
     fn read_notification(&mut self) -> Result<()> {
         self.notified += 1;
-        Ok(())
+        if self.block_rmtfs_ad || self.block_rmtfs_reply { Err(Error::Busy) } else { Ok(()) }
     }
     fn available(&mut self) -> Result<usize> {
         Ok(self.rx.len())
@@ -451,4 +506,58 @@ fn empty_policy_reply_does_not_block_next_query_or_wrq_without_interrupt_deliver
     assert_eq!((o.requests, o.rejected, o.sent_bytes, o.finished), (1, 1, 0, 0));
     assert_eq!(o.last_request.unwrap().path, rfs_request::Path::ServerCheck);
     assert_eq!(reads.load(Acquire), hashed); assert_eq!(b.server(), None);
+}
+
+#[test]
+fn fixed_negative_rmtfs_open_is_real_failure_and_does_not_read_asset_or_make_ready() {
+    let (mut b,reads,_) = boot();let hashed=reads.load(Acquire);
+    let mut p=Pipe::new(false);p.rmtfs_open=true;p.server_check=true;
+    assert_eq!(run(&mut b,&mut p).unwrap(),None);
+    let o=b.firmware_observed();assert!(p.rmtfs_answered&&o.rmtfs_advertised);
+    assert_eq!((o.rmtfs_requests,o.rmtfs_sent),(1,1));
+    let q=o.rmtfs_query.unwrap();assert_eq!(q.path,rmtfs_negative::Path::Fs1);
+    assert!(q.sent);assert_eq!(q.transaction,0x55);assert_eq!(q.unknown_hash,0);
+    assert_eq!(reads.load(Acquire),hashed);assert_eq!(b.server(),None);assert!(p.data.is_empty());
+}
+#[test]
+fn negative_rmtfs_cannot_bypass_actual_firmware_transfer_and_service_advertisement() {
+    let(mut b,_,bytes)=boot();let mut p=Pipe::new(true);p.rmtfs_open=true;
+    assert_eq!(run(&mut b,&mut p).unwrap().unwrap().service,0x45);
+    assert!(p.rmtfs_answered);assert_eq!(p.data,bytes);assert_eq!(b.firmware_observed().finished,1);
+}
+#[test]
+fn rmtfs_advertisement_reply_and_wrong_peer_failures_quarantine_without_ready() {
+    for mode in 0..4 {
+        let(mut b,reads,_)=boot();let hashed=reads.load(Acquire);let mut p=Pipe::new(false);
+        p.rmtfs_open=true;p.rmtfs_ad_fault=mode==0;p.rmtfs_reply_fault=mode==1;p.rmtfs_bad_peer=mode==2;p.rmtfs_bad_destination=mode==3;
+        assert!(run(&mut b,&mut p).is_err());let o=b.firmware_observed();
+        if mode==0 {assert!(!o.rmtfs_advertised);}
+        assert_eq!(o.rmtfs_sent,0);assert_eq!(b.server(),None);
+        let before=p.tx.len();assert_eq!(b.poll(&mut p),Err(Error::Uncertain));assert_eq!(p.tx.len(),before);
+        assert_eq!(reads.load(Acquire),hashed);assert!(p.data.is_empty());
+    }
+}
+
+#[test]
+fn known_busy_advertisement_cannot_mark_published_or_complete_early_service() {
+    let(mut b,_,_)=boot();let mut p=Pipe::new(false);p.block_rmtfs_ad=true;b.begin().unwrap();
+    for _ in 0..300{assert_eq!(b.poll(&mut p).unwrap(),None);if p.rmtfs_blocked>0{break;}}
+    assert!(p.rmtfs_blocked>0);assert!(!b.firmware_observed().rmtfs_advertised);
+    p.peer(control(4,0x45,1));
+    for _ in 0..100{assert_eq!(b.poll(&mut p).unwrap(),None);}
+    assert!(!b.firmware_observed().rmtfs_advertised);assert_eq!(b.state(),discovery::State::Looking);
+    p.block_rmtfs_ad=false;let mut ready=false;
+    for _ in 0..2000{if b.poll(&mut p).unwrap().is_some(){ready=true;break;}}
+    assert!(ready);assert!(b.firmware_observed().rmtfs_advertised);
+}
+#[test]
+fn known_busy_open_reply_has_no_sent_receipt_and_retains_before_ready() {
+    let(mut b,_,_)=boot();let mut p=Pipe::new(false);p.rmtfs_open=true;p.block_rmtfs_reply=true;p.server_check=true;b.begin().unwrap();
+    for _ in 0..300{assert_eq!(b.poll(&mut p).unwrap(),None);if p.rmtfs_blocked>0{break;}}
+    assert!(p.rmtfs_blocked>0);let o=b.firmware_observed();assert!(o.rmtfs_advertised);assert_eq!((o.rmtfs_requests,o.rmtfs_sent),(1,0));assert!(!o.rmtfs_query.unwrap().sent);
+    p.peer(control(4,0x45,1));for _ in 0..100{assert_eq!(b.poll(&mut p).unwrap(),None);}
+    assert_eq!(b.firmware_observed().rmtfs_sent,0);assert_eq!(b.state(),discovery::State::Looking);
+    p.block_rmtfs_reply=false;let mut ready=false;
+    for _ in 0..2000{if b.poll(&mut p).unwrap().is_some(){ready=true;break;}}
+    assert!(ready);let o=b.firmware_observed();assert_eq!(o.rmtfs_sent,1);assert!(o.rmtfs_query.unwrap().sent);
 }

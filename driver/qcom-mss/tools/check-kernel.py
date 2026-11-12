@@ -36,6 +36,7 @@ for name in modules:
  (out/(name+'.rs')).write_text(s)
 # The registered child is compiled unchanged; only its device boundaries use
 # the same refusal-only host owners as the parent MSS module.
+(out/'qcom_adsp_inventory_tests.rs').write_text((platform/'qcom_adsp_inventory_tests.rs').read_text())
 (out/'qcom_wlan_asset.rs').write_text((platform/'qcom_wlan_asset.rs').read_text())
 (out/'qcom_wlfw.rs').write_text((platform/'qcom_wlfw.rs').read_text()+r'''
 #[cfg(test)]mod wlfw_refusal_tests{
@@ -91,7 +92,7 @@ pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{MssStart,WlfwDiscovery,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub static TIME:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);pub fn now_ns()->u64{TIME.load(core::sync::atomic::Ordering::Acquire)}}
 pub mod mem{pub fn map_mmio(_:u64,_:u64)->u64{panic!("Physical MMIO prohibited in harness")}}
-pub mod paging {pub const DEVICE_MAP:u64=0xffff808000000000;pub mod mss{include!("reservations.rs");pub unsafe fn map_mss(_:MssRange,_:&Reservations)->Result<u64,Error>{panic!("Physical map prohibited in harness")}}}
+pub mod paging {pub mod smem_readonly {pub struct Mapping {base:u64}impl Mapping {pub fn base(&self)->u64{self.base}#[cfg(test)]pub unsafe fn fixture(base:u64)->Self{Self{base}}}}pub const DEVICE_MAP:u64=0xffff808000000000;pub mod mss{include!("reservations.rs");pub unsafe fn map_mss(_:MssRange,_:&Reservations)->Result<u64,Error>{panic!("Physical map prohibited in harness")}}}
 static MODE:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 static CALLS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 fn kick(mask:u32){assert_eq!(mask,1<<12)}
@@ -114,6 +115,7 @@ pub mod platform{
  pub mod qcom_watchdog_runtime{use super::super::*;pub struct FiniteGuard;pub fn borrow_mss()->Result<FiniteGuard,Error>{Err(Error::NotSupported)}pub fn borrow_wlfw_discovery()->Result<FiniteGuard,Error>{Err(Error::NotSupported)}impl FiniteGuard{pub fn deadline(&self)->u64{0}pub fn verify_deadline(&self,_:u64,_:u64)->Result<(),Error>{Err(Error::NotSupported)}pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}}
 '''
 source+='#[path='+json.dumps(str(platform/'qcom_scm_lock.rs'))+'] pub mod qcom_scm;\n'
+source+='#[path='+json.dumps(str(platform/'qcom_adsp_inventory_model.rs'))+'] mod qcom_adsp_inventory_model;\n'
 for name in modules:source+='#[path='+json.dumps(str(out/(name+'.rs')))+'] mod '+name+';\n'
 source+='''#[cfg(test)] mod tests{use super::*;
  #[test]fn actual_adapted_fdt_admits_but_stock_without_smem_nomap_does_not(){let current=include_bytes!("current.dtb");let stock=include_bytes!("stock.dtb");assert!(qcom_mss_io::admit(&fdt::Fdt::new(current).unwrap()).is_ok());assert!(qcom_mss_io::admit(&fdt::Fdt::new(stock).unwrap()).is_err());}
@@ -160,6 +162,6 @@ t=fdt.parse(current);t.find('/soc/qcom,mss@4080000/qcom,mba-mem@0').set('memory-
 
 t=fdt.parse(current);parent=t.find('/reserved-memory');mba=next(n for n in parent.children if n.props.get('reg')==(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));parent.children.remove(mba);t.find('/soc').children.append(mba)
 replacement=fdt.Node('test-unreferenced-mba@96600000');replacement.set('reg',(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));replacement.set('no-map',b'');parent.children.append(replacement);(out/'bad-moved.dtb').write_bytes(t.pack())
-subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host')],check=True)
+subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host'),'--','--test-threads=1'],check=True)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(out/'aarch64')],check=True)
-print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw','qcom_wlan_asset']},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
+print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw','qcom_wlan_asset']},'physical_calls':0,'boundary':'Actual ADSP read-only model and shared-lock CPU-fixture tests also execute;synthetic test-only Mapping is not native no-WB/admission proof. Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
