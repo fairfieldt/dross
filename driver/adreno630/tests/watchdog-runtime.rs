@@ -76,6 +76,7 @@ mod qcom_power {
     pub const UFS: u64 = 1;
     pub const GPU: u64 = 2;
     pub const MSS: u64 = 3;
+    pub const TOUCH: u64 = 4;
     pub unsafe trait OperationGuard: Send {
         fn complete_after_healthy_publication(&mut self) -> Result<(), dross_abi::Error>;
     }
@@ -292,7 +293,12 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_wlfw_discovery().is_err());
     ufs.complete_after_healthy_operation().unwrap();
     drop(ufs);
-    assert!(provider(4).is_err());
+    assert!(provider(5).is_err());
+    let mut touch_power = provider(qcom_power::TOUCH).unwrap();
+    assert!(provider(qcom_power::GPU).is_err());
+    assert!(runtime::borrow_wlfw_discovery().is_err());
+    touch_power.complete_after_healthy_publication().unwrap();
+    drop(touch_power);
     let mut mss_power = provider(qcom_power::MSS).unwrap();
     assert!(runtime::borrow_mss().is_err());
     mss_power.complete_after_healthy_publication().unwrap();

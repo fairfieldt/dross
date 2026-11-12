@@ -471,7 +471,12 @@ impl Drop for FiniteGuard {
     }
 }
 fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGuard>, Error> {
-    if ![super::qcom_power::UFS, super::qcom_power::GPU, super::qcom_power::MSS].contains(&profile) {
+    if ![
+        super::qcom_power::UFS,
+        super::qcom_power::GPU,
+        super::qcom_power::MSS,
+        super::qcom_power::TOUCH,
+    ].contains(&profile) {
         return Err(Error::InvalidArgs);
     }
     Ok(Box::new(borrow(Kind::Power(profile), POWER_BUDGET_NS)?))

@@ -28,6 +28,8 @@ use spin::Mutex;
 pub const UFS: u64 = 1;
 pub const GPU: u64 = 2;
 pub const MSS: u64 = 3;
+/// Fixed controller-only touch GENI qualification; no I2C or rail authority.
+pub const TOUCH: u64 = 4;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
