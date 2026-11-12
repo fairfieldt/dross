@@ -39,6 +39,27 @@ def archive():
 
 
 class Packaging(unittest.TestCase):
+    def test_hosted_pie_inventory_remains_compatible(self):
+        data = bytearray(native_elf())
+        struct.pack_into('<H', data, 16, 3)
+        struct.pack_into('<Q', data, 24, 128)
+        struct.pack_into('<QQ', data, 80, 0, 0)
+        from native_elf import inspect
+        self.assertEqual(inspect(bytes(data), native=False)['class'], 'hosted')
+        with self.assertRaises(ValueError):
+            inspect(bytes(data))
+        records = standalone.module_inventory({'init': native_elf(), 'linux-app': bytes(data), 'init.conf': b'start linux-app\n'})
+        self.assertEqual(records['linux-app']['class'], 'hosted')
+
+    def test_malformed_dtb_rejected(self):
+        good = tiny_dtb()
+        standalone.validate_dtb(good)
+        for offset, value in ((4, len(good)+1), (8, 4), (16, 3), (36, 2**32-1), (56, 99)):
+            bad = bytearray(good)
+            struct.pack_into('>I', bad, offset, value)
+            with self.assertRaises(ValueError):
+                standalone.validate_dtb(bytes(bad))
+
     def test_legacy_roundtrip_and_limits(self):
         entries = [(f'm{i}', bytes([i+1])) for i in range(48)]
         self.assertEqual(unpack(encode(entries)), dict(entries))

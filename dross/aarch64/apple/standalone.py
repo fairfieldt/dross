@@ -58,6 +58,16 @@ def validate_dtb(data):
     raise ValueError('missing DTB terminator')
 
 
+def module_inventory(modules):
+    native = {'init', 'unixd'}
+    for line in modules['init.conf'].decode('utf-8').splitlines():
+        words = line.split()
+        if len(words) >= 2 and words[0] in ('native', 'native-check') and not words[1].startswith('/'):
+            if words[1] not in modules:raise ValueError('missing native module: ' + words[1])
+            native.add(words[1])
+    return {name: inspect(data, native=name in native) for name, data in modules.items() if data.startswith(b'\x7fELF')}
+
+
 def payload(image, dtb, bundle):
     if len(image) < 64 or image[56:60] != b'ARM\x64':
         raise ValueError('expected Linux AArch64 Image')
@@ -72,9 +82,7 @@ def payload(image, dtb, bundle):
     if not {'init', 'init.conf'} <= modules.keys():
         raise ValueError('missing init bootstrap')
     inspect(modules['init'])
-    for name, data in modules.items():
-        if data.startswith(b'\x7fELF'):
-            inspect(data)
+    module_inventory(modules)
     # Packaging UTC is not boot UTC. Without a target RTC implementation the kernel reports zero.
     modules.pop('boot-epoch', None)
     bundle = encode(modules.items())
@@ -122,7 +130,7 @@ def main():
                'desktop_source': desktop_manifest['source'],
                'desktop_manifest_sha256': hashlib.sha256((args.desktop / 'manifest.json').read_bytes()).hexdigest(),
                'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
-               'native_modules': {name: inspect(data) for name, data in unpack(bundle).items() if data.startswith(b'\x7fELF')},
+               'elf_modules': module_inventory(unpack(bundle)),
                'boot_sha256': hashlib.sha256(candidate).hexdigest(), 'boot_bytes': len(candidate),
                'qualification': 'source-tested candidate; no physical boot qualification',
                'clock': 'no host epoch; target RTC/time synchronization remains required'}
