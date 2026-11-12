@@ -44,6 +44,7 @@ pub(super) struct Net {
     out: VecDeque<(&'static str, Vec<u8>)>,
     outcome: Option<Result<(), Error>>,
     rx: u32,
+    failed_step: &'static str,
 }
 fn ms(t: u64) -> u64 {
     t / 1_000_000
@@ -77,6 +78,7 @@ impl Net {
             out: VecDeque::new(),
             outcome: None,
             rx: 0,
+            failed_step: "net",
         };
         net.discover(now);
         net
@@ -87,7 +89,11 @@ impl Net {
     pub(super) fn outcome(&self) -> Option<Result<(), Error>> {
         self.outcome
     }
-    fn fail(&mut self, why: &str, e: Error) {
+    pub(super) fn failed_step(&self) -> &'static str {
+        self.failed_step
+    }
+    fn fail(&mut self, why: &'static str, e: Error) {
+        self.failed_step = why;
         crate::println!("wlan-net: failed {why} state={:?} rx={}", self.state, self.rx);
         self.state = State::Done;
         self.outcome = Some(Err(e));
@@ -135,7 +141,8 @@ impl Net {
     }
     /// A decrypted data frame from the AP.
     pub(super) fn rx(&mut self, l: Llc<'_>, now: u64) {
-        if l.dst != self.mac && l.dst != BROADCAST {
+        // Unicast to us, broadcast or multicast (group-key frames).
+        if l.dst != self.mac && l.dst[0] & 1 == 0 {
             return;
         }
         self.rx += 1;

@@ -65,6 +65,8 @@ enum Stage {
     HostMemory,
     WmiReady,
     Scan,
+    Associate,
+    Network,
 }
 
 struct Mmio {
@@ -562,7 +564,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                                         match rx_ring.pop_offload(&mut htt_arena, m) {
                                             Ok(o) => {
                                                 if let Some(a) = assoc_state.as_mut() {
-                                                    a.data_rx(&o.frame, crate::time::now_ns().saturating_sub(started));
+                                                    a.data_rx(&o.frame, None, crate::time::now_ns().saturating_sub(started));
                                                 }
                                             }
                                             Err(_) => seen.htt_errors += 1,
@@ -571,12 +573,12 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                                 }
                                 Ok(ind) => {
                                     for m in ind.msdus {
-                                        match rx_ring.pop(&mut htt_arena, m) {
-                                            Ok((bytes, _, rssi)) => {
+                                        match rx_ring.pop_desc(&mut htt_arena, m) {
+                                            Ok((bytes, info)) => {
                                                 if let Some(a) = assoc_state.as_mut() {
-                                                    a.data_rx(&bytes, crate::time::now_ns().saturating_sub(started));
+                                                    a.data_rx(&bytes, Some(info), crate::time::now_ns().saturating_sub(started));
                                                 } else if let Some(sc) = scan_state.as_mut() {
-                                                    sc.htt_frame(&bytes, rssi);
+                                                    sc.htt_frame(&bytes, info.rssi_comb);
                                                 }
                                             }
                                             Err(_) => seen.htt_errors += 1,
@@ -672,7 +674,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                         return ready_event.ok_or(Error::Busy);
                     }
                     Some(Err(e)) => {
-                        at = "assoc";
+                        at = a.failed_step();
                         return Err(e);
                     }
                     None => {}
@@ -701,7 +703,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                                 crate::time::now_ns().saturating_sub(started) / 1_000_000
                             );
                         }
+                        let sent = *name;
                         wmi_queue.pop_front();
+                        if let Some(a) = assoc_state.as_mut() {
+                            a.wmi_sent(sent, crate::time::now_ns().saturating_sub(started));
+                        }
                     }
                     Err(wcn3990::Error::Busy) => {}
                     Err(e) => return Err(convert(e)),
@@ -718,6 +724,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                 (htc::Stage::Started, true, false, false) => Stage::HostMemory,
                 (htc::Stage::Started, true, false, true) => Stage::WmiReady,
                 _ => Stage::HtcConnect,
+            };
+            let next = match assoc_state.as_ref() {
+                Some(a) if a.authorized() => Stage::Network,
+                Some(_) => Stage::Associate,
+                None => next,
             };
             if next != stage {
                 if stage == Stage::HtcReady {
@@ -763,6 +774,9 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
             line.push_str(&format!(" {kind:x}x{n}"));
         }
         crate::println!("{line} errors={} offload={}", seen.htt_errors, seen.htt_offload);
+    }
+    if let Some(a) = assoc_state.as_ref() {
+        a.rx_report();
     }
     match result {
         Ok(ready) => {

@@ -16,7 +16,7 @@
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use dross_abi::Error;
 use super::net::Net;
-use wcn3990::{eapol, htt_tx, ieee80211 as f, wifi_key::NetworkKey, wmi, wmi_scan as s, wmi_sta as t, wpa};
+use wcn3990::{eapol, htt_rx, htt_tx, ieee80211 as f, wifi_key::NetworkKey, wmi, wmi_scan as s, wmi_sta as t, wpa};
 
 /// The network to join when no key module names one (stage 1 builds).
 pub(super) const TARGET_SSID: Option<&str> = option_env!("DROSS_WIFI_SSID");
@@ -57,6 +57,7 @@ enum State {
     Msg3,
     KeyPairwise,
     KeyGroup,
+    Authorize,
     Net,
     Leave,
     Done,
@@ -91,6 +92,31 @@ pub(super) struct Assoc {
     authorized: bool,
     net: Option<Net>,
     pinged: bool,
+    failed_step: &'static str,
+    rx: RxStats,
+}
+/// Why received data MSDUs did or did not reach the handshake or the network stage.
+#[derive(Default)]
+struct RxStats {
+    msdus: u32,
+    decap: [u32; 4],
+    offload: u32,
+    not_data: u32,
+    short: u32,
+    no_llc: u32,
+    fcs: u32,
+    decrypt: u32,
+    mic: u32,
+    length: u32,
+    mcast: u32,
+    wrong_bssid: u32,
+    not_from_ds: u32,
+    wrong_da: u32,
+    eapol: u32,
+    ipv4: u32,
+    arp: u32,
+    other_type: u32,
+    dumped: u32,
 }
 fn mac_text(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
@@ -156,6 +182,8 @@ impl Assoc {
             authorized: false,
             net: None,
             pinged: false,
+            failed_step: "assoc",
+            rx: RxStats::default(),
         })
     }
     pub(super) fn next_action(&mut self) -> Option<Action> {
@@ -170,7 +198,24 @@ impl Assoc {
     pub(super) fn pinged(&self) -> bool {
         self.pinged
     }
-    fn fail(&mut self, why: &str, e: Error) {
+    /// The step that failed, for the start-up failure line.
+    pub(super) fn failed_step(&self) -> &'static str {
+        self.failed_step
+    }
+    /// Per-reason receive counts (printed at the end of WLAN start).
+    pub(super) fn rx_report(&self) {
+        let r = &self.rx;
+        crate::println!(
+            "wlan-rx: msdus={} decap raw/nwifi/eth/llc={}/{}/{}/{} offload={} not-data={} short={} no-llc={} fcs={} decrypt={} mic={} len={} mcast={}",
+            r.msdus, r.decap[0], r.decap[1], r.decap[2], r.decap[3], r.offload, r.not_data, r.short, r.no_llc, r.fcs, r.decrypt, r.mic, r.length, r.mcast
+        );
+        crate::println!(
+            "wlan-rx: wrong-bssid={} not-from-ds={} wrong-da={} eapol={} ipv4={} arp={} other-type={}",
+            r.wrong_bssid, r.not_from_ds, r.wrong_da, r.eapol, r.ipv4, r.arp, r.other_type
+        );
+    }
+    fn fail(&mut self, why: &'static str, e: Error) {
+        self.failed_step = why;
         crate::println!(
             "wlan-assoc: failed {why} state={:?} mgmt-rx={} eapol-rx={}",
             self.state,
@@ -195,13 +240,75 @@ impl Assoc {
     }
     /// Any data frame from HTT RX: EAPOL to the handshake, the rest to the
     /// network stage once the port is open.
-    pub(super) fn data_rx(&mut self, frame: &[u8], now: u64) {
-        let Some(l) = htt_tx::llc_payload(frame) else { return };
+    /// `info` is the rx descriptor's view; offloaded MSDUs have none and are
+    /// native wifi (ath10k_htt_rx_h_rx_offload).
+    pub(super) fn data_rx(&mut self, frame: &[u8], info: Option<htt_rx::RxInfo>, now: u64) {
+        let r = &mut self.rx;
+        r.msdus += 1;
+        let decap = info.map_or(htt_rx::DECAP_NATIVE_WIFI, |i| i.decap);
+        r.decap[usize::from(decap & 3)] += 1;
+        if let Some(i) = info {
+            let a = i.attention;
+            r.fcs += u32::from(a & htt_rx::ATTENTION_FCS_ERR != 0);
+            r.decrypt += u32::from(a & htt_rx::ATTENTION_DECRYPT_ERR != 0);
+            r.mic += u32::from(a & htt_rx::ATTENTION_TKIP_MIC_ERR != 0);
+            r.length += u32::from(a & htt_rx::ATTENTION_MPDU_LENGTH_ERR != 0);
+            r.mcast += u32::from(a & htt_rx::ATTENTION_MCAST_BCAST != 0);
+            if a & (htt_rx::ATTENTION_FCS_ERR | htt_rx::ATTENTION_DECRYPT_ERR | htt_rx::ATTENTION_TKIP_MIC_ERR) != 0 {
+                return;
+            }
+        } else {
+            r.offload += 1;
+        }
+        let l = match htt_tx::rx_llc(frame, decap) {
+            Ok(l) => l,
+            Err(d) => {
+                match d {
+                    htt_tx::RxDrop::NotData => r.not_data += 1,
+                    htt_tx::RxDrop::Short => r.short += 1,
+                    htt_tx::RxDrop::NoLlc => r.no_llc += 1,
+                }
+                return;
+            }
+        };
+        // 802.11 forms: from the AP (FromDS, addr2 BSSID).
+        if matches!(decap, htt_rx::DECAP_RAW | htt_rx::DECAP_NATIVE_WIFI) && frame.len() >= 16 {
+            if frame[1] & 3 != 2 {
+                r.not_from_ds += 1;
+            }
+            if frame[10..16] != self.bssid {
+                r.wrong_bssid += 1;
+            }
+        }
+        if l.dst != self.mac && l.dst[0] & 1 == 0 {
+            r.wrong_da += 1;
+        }
+        match l.ethertype {
+            eapol::ETHERTYPE => r.eapol += 1,
+            0x0800 => r.ipv4 += 1,
+            0x0806 => r.arp += 1,
+            _ => r.other_type += 1,
+        }
+        if l.ethertype != eapol::ETHERTYPE && self.authorized && r.dumped < 2 {
+            r.dumped += 1;
+            let head: String = frame.iter().take(32).map(|b| format!("{b:02x}")).collect();
+            crate::println!("wlan-rx: msdu decap={decap} len={} {head}", frame.len());
+        }
         if l.ethertype == eapol::ETHERTYPE {
             return self.eapol(l.payload, now);
         }
         if let Some(net) = self.net.as_mut() {
             net.rx(l, now);
+        }
+    }
+    /// A WMI command left the queue: the network stage starts only once the
+    /// AUTHORIZE peer parameter is out (ath10k_station_authorize before data).
+    pub(super) fn wmi_sent(&mut self, name: &str, now: u64) {
+        if self.state == State::Authorize && name == "authorize" {
+            crate::println!("wlan-4way: authorize sent; port open t={}ms", ms(now));
+            self.state = State::Net;
+            self.since = now;
+            self.net = Some(Net::new(self.mac, self.bssid, now));
         }
     }
     fn send_auth(&mut self, now: u64) {
@@ -506,12 +613,11 @@ impl Assoc {
                     "authorize",
                     wmi::command(t::cmd::PEER_SET_PARAM, &t::peer_set_param(VDEV, self.bssid, t::PEER_PARAM_AUTHORIZE, 1)),
                 ));
-                crate::println!("wlan-4way: pairwise and group keys installed; port authorized t={}ms", ms(now));
+                crate::println!("wlan-4way: pairwise and group keys installed; authorizing t={}ms", ms(now));
                 self.authorized = true;
                 self.way = None;
-                self.state = State::Net;
+                self.state = State::Authorize;
                 self.since = now;
-                self.net = Some(Net::new(self.mac, self.bssid, now));
             }
             _ => {}
         }
@@ -552,6 +658,7 @@ impl Assoc {
                             self.outcome = Some(Ok(self.aid));
                         }
                         Some(Err(e)) => {
+                            self.failed_step = net.failed_step();
                             self.state = State::Done;
                             self.outcome = Some(Err(e));
                         }
@@ -560,6 +667,7 @@ impl Assoc {
                 }
             }
             State::KeyPairwise | State::KeyGroup if waited > KEY_NS => self.fail("no install key completion", Error::TimedOut),
+            State::Authorize if waited > STEP_NS => self.fail("authorize not sent", Error::TimedOut),
             State::Leave if waited > LEAVE_NS => {
                 self.state = State::Done;
                 self.outcome = Some(Ok(self.aid));

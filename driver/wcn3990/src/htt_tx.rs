@@ -112,6 +112,61 @@ pub struct Llc<'a> {
     pub ethertype: u16,
     pub payload: &'a [u8],
 }
+/// Why a received MSDU carried no LLC payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RxDrop {
+    Short,
+    NotData,
+    NoLlc,
+}
+/// The LLC payload of one received MSDU by the rx descriptor's decap format
+/// (ath10k_htt_rx_h_undecap): raw 802.11 (QoS and CCMP header skipped),
+/// native wifi (802.11 header without QoS control; 4-address headers padded
+/// to 4 bytes, ath10k_htt_rx_nwifi_hdrlen), Ethernet II, or 802.3 + LLC/SNAP.
+pub fn rx_llc(frame: &[u8], decap: u8) -> core::result::Result<Llc<'_>, RxDrop> {
+    let mac = |b: &[u8]| -> [u8; 6] { [b[0], b[1], b[2], b[3], b[4], b[5]] };
+    match decap {
+        2 => {
+            let t = frame.get(12..14).ok_or(RxDrop::Short)?;
+            Ok(Llc { dst: mac(&frame[0..6]), src: mac(&frame[6..12]), ethertype: u16::from_be_bytes([t[0], t[1]]), payload: &frame[14..] })
+        }
+        3 => {
+            let llc = frame.get(14..22).ok_or(RxDrop::Short)?;
+            if llc[..6] != [0xaa, 0xaa, 0x03, 0, 0, 0] {
+                return Err(RxDrop::NoLlc);
+            }
+            Ok(Llc { dst: mac(&frame[0..6]), src: mac(&frame[6..12]), ethertype: u16::from_be_bytes([llc[6], llc[7]]), payload: &frame[22..] })
+        }
+        _ => {
+            let fc = le16(frame.get(..2).ok_or(RxDrop::Short)?).map_err(|_| RxDrop::Short)?;
+            if (fc >> 2) & 3 != 2 {
+                return Err(RxDrop::NotData);
+            }
+            let four = fc & 0x0300 == 0x0300;
+            let mut at: usize = if four { 30 } else { 24 };
+            if decap == 0 {
+                if fc & 0x0080 != 0 {
+                    at += 2;
+                }
+                if fc & 0x4000 != 0 {
+                    at += 8;
+                }
+            } else {
+                at = at.div_ceil(4) * 4;
+            }
+            let llc = frame.get(at..at + 8).ok_or(RxDrop::Short)?;
+            if llc[..6] != [0xaa, 0xaa, 0x03, 0, 0, 0] {
+                return Err(RxDrop::NoLlc);
+            }
+            let (dst, src) = match fc & 0x0300 {
+                0x0200 => (mac(&frame[4..10]), mac(&frame[16..22])),
+                0x0100 => (mac(&frame[16..22]), mac(&frame[10..16])),
+                _ => (mac(&frame[4..10]), mac(&frame[10..16])),
+            };
+            Ok(Llc { dst, src, ethertype: u16::from_be_bytes([llc[6], llc[7]]), payload: &frame[at + 8..] })
+        }
+    }
+}
 pub fn llc_payload(frame: &[u8]) -> Option<Llc<'_>> {
     let mac = |b: &[u8]| -> [u8; 6] { [b[0], b[1], b[2], b[3], b[4], b[5]] };
     let fc = le16(frame.get(..2)?).ok()?;
@@ -192,6 +247,28 @@ mod tests {
         assert_eq!((l.dst, l.src, l.ethertype, l.payload), ([0xff; 6], [9; 6], 0x0806, &[7][..]));
         let out = llc_frame([1; 6], [2; 6], [0xff; 6], 0x0800, &[4, 5]);
         assert_eq!((&out[16..22], &out[30..32], &out[32..]), (&[0xff; 6][..], &[0x08, 0x00][..], &[4, 5][..]));
+        // Native wifi with the QoS subtype but no QoS control; raw with QoS and CCMP header.
+        let mut nw = vec![0x88, 0x42, 0, 0];
+        nw.extend_from_slice(&[2; 6]);
+        nw.extend_from_slice(&[1; 6]);
+        nw.extend_from_slice(&[9; 6]);
+        nw.extend_from_slice(&[0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x00, 0x45]);
+        let l = rx_llc(&nw, 1).unwrap();
+        assert_eq!((l.dst, l.src, l.ethertype, l.payload), ([2; 6], [9; 6], 0x0800, &[0x45][..]));
+        let mut raw = nw[..24].to_vec();
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&[0; 8]);
+        raw.extend_from_slice(&nw[24..]);
+        assert_eq!(rx_llc(&raw, 0).unwrap().payload, &[0x45][..]);
+        let mut eth = vec![0xff; 6];
+        eth.extend_from_slice(&[9; 6]);
+        eth.extend_from_slice(&[0x08, 0x06, 1]);
+        assert_eq!(rx_llc(&eth, 2).unwrap().ethertype, 0x0806);
+        let mut llc = vec![0xff; 6];
+        llc.extend_from_slice(&[9; 6]);
+        llc.extend_from_slice(&[0, 9, 0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x06, 1]);
+        assert_eq!(rx_llc(&llc, 3).unwrap().payload, &[1][..]);
+        assert_eq!(rx_llc(&[0x80, 0, 0, 0], 1), Err(RxDrop::NotData));
         let mut ip = f.clone();
         ip[31] = 0x00;
         assert_eq!(eapol_payload(&ip), None);
