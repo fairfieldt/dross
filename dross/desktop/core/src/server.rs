@@ -519,12 +519,27 @@ pub struct Server {
     first_frame: bool,
     /// Whether `screen` holds the scene as of the last render. A renderer's own frame doesn't update it.
     screen_valid: bool,
+    paint_epoch: u64,
     keyboard: (u8, [u8; 6]),
     gamepad: Option<Input>,
     layout: Keyboard,
     composer: TestComposer,
     /// Keys held whose press this server took, so that their releases aren't heard either.
     taken: Vec<u8>,
+}
+/// Private in-process retained-painter cursor. No wire or GPU authority.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RetainedPaint {
+    last: Option<(u64, u64)>,
+}
+impl RetainedPaint {
+    pub fn invalidate(&mut self) {
+        self.last = None;
+    }
+    pub fn is_current(&self, server: &Server) -> bool {
+        self.last == Some((server.screen.id(), server.paint_epoch))
+    }
 }
 impl Server {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
@@ -559,6 +574,7 @@ impl Server {
             damage: Vec::new(),
             first_frame: true,
             screen_valid: false,
+            paint_epoch: 0,
             keyboard: (0, [0; 6]),
             gamepad: None,
             layout: Keyboard::default(),
@@ -1863,6 +1879,7 @@ impl Server {
     }
     /// Repaints what changed. Returns the screen and the rectangles that now differ.
     pub fn render_damage(&mut self) -> (&Canvas, Vec<Rect>) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         if !self.screen_valid {
             self.damage.clear();
             self.damage.push(self.screen.bounds());
@@ -1964,11 +1981,52 @@ impl Server {
             painter,
         );
         self.first_frame = false;
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
         self.screen_valid = false;
         self.damage.clear();
         Ok(())
     }
 
+    /// Private compositor experiment: consume the same damage list while a
+    /// caller-owned persistent target is current. CPU painting invalidates it;
+    /// first/replaced targets force a complete repaint. Existing CPU APIs stay intact.
+    #[doc(hidden)]
+    pub fn record_damage<P: Painter>(
+        &mut self,
+        painter: &mut P,
+        retained: &mut RetainedPaint,
+        mut clip: impl FnMut(&mut P, Rect),
+    ) -> Result<Vec<Rect>, Fault> {
+        if painter.bounds() != self.screen.bounds() {
+            return Err(Fault::Geometry);
+        }
+        let damage = if self.first_frame || !retained.is_current(self) {
+            self.damage.clear();
+            alloc::vec![self.screen.bounds()]
+        } else {
+            core::mem::take(&mut self.damage)
+        };
+        for rect in &damage {
+            clip(painter, *rect);
+            // Full painter order within each dirty rectangle rebases alpha on
+            // its opaque scene. Overlapping damage never accumulates coverage.
+            Self::paint_scene(
+                &self.windows,
+                self.focus,
+                self.pointer,
+                self.painted_cursor(),
+                &self.text_seat,
+                &self.desktop,
+                painter,
+            );
+        }
+        clip(painter, self.screen.bounds());
+        self.first_frame = false;
+        self.screen_valid = false;
+        self.paint_epoch = self.paint_epoch.wrapping_add(1);
+        retained.last = Some((self.screen.id(), self.paint_epoch));
+        Ok(damage)
+    }
     fn paint_scene(
         windows: &[Window],
         focus: Option<u32>,

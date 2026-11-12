@@ -1,8 +1,13 @@
 //! Private finite desktop cohort. All publication uses the existing Display adapter.
 #[path = "composition_session.rs"]
 mod admission;
+#[cfg(test)]
+#[path = "composition_cases.rs"]
+mod cases;
 #[path = "composition.rs"]
 mod composition;
+#[path = "composition_damage.rs"]
+mod damage;
 use anyhow::{Result, anyhow, ensure};
 use composition::{Frame, Renderer};
 use oscar_desktop::canvas::Canvas;
@@ -170,6 +175,136 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
     );
     eprintln!(
         "composition cohort: {mode} completed frames={} source={}",
+        samples.len(),
+        option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
+    );
+    Ok(())
+}
+
+/// Separate experimental executable, never chosen by production/default policy.
+pub fn run_damage(verify: bool) -> Result<()> {
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    let b = dross_native_honeykrisp::take_bootstrap().ok_or_else(|| anyhow!("bootstrap"))?;
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+    let b = dross_rt::bootstrap::Bootstrap::read(dross_rt::Handle(1))
+        .map_err(|e| anyhow!("bootstrap {e:?}"))?;
+    admission::check_child(
+        &b,
+        if verify {
+            admission::Mode::Verify
+        } else {
+            admission::Mode::Gpu
+        },
+    )
+    .map_err(|e| anyhow!("damage mode/authority {e:?}"))?;
+    #[cfg(target_os = "dross")]
+    oscar_wgpu::native::initialize(&b)?;
+    let width = b
+        .value_u64("width")
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("width"))?;
+    let height = b
+        .value_u64("height")
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow!("height"))?;
+    ensure!(
+        b.value("rotation").is_none() && b.value_u64("scale").unwrap_or(1) == 1,
+        "unrotated scale-one damage target"
+    );
+    let mut renderer =
+        damage::DamageRenderer::new(Gpu::new(Backend::Vulkan, None)?, width, height)?;
+    let mut frame = Frame::new(width, height)?;
+    let mut retained = oscar_desktop::server::RetainedPaint::default();
+    let mut reference = if verify {
+        Some(Canvas::new(width, height).map_err(|_| anyhow!("reference"))?)
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let mut samples = Vec::with_capacity(8192);
+    let code = oscar_desktop_native::windowd::run_with_dimensions_step(
+        b,
+        oscar_desktop::server::TOTAL_PIXELS,
+        (width, height),
+        |server, display| {
+            if started.elapsed() >= Duration::from_secs(150) || samples.len() == 8192 {
+                return Err(dross_rt::Error::TimedOut);
+            }
+            if !server.is_dirty() && retained.is_current(server) {
+                return Ok(());
+            }
+            let t = Instant::now();
+            if let Some(c) = &mut reference {
+                server.paint_reference(c);
+            }
+            let reference_ns = t.elapsed().as_nanos();
+            let whole = Instant::now();
+            frame.reset();
+            let damage = server
+                .record_damage(&mut frame, &mut retained, Frame::set_clip)
+                .map_err(|_| dross_rt::Error::InvalidArgs)?;
+            let record_ns = whole.elapsed().as_nanos();
+            renderer.render(&frame, &damage).map_err(|e| {
+                eprintln!("damage render {e:#}");
+                dross_rt::Error::InvalidArgs
+            })?;
+            let stages = renderer.stages;
+            let fallback = renderer.plan.fallback;
+            let t = Instant::now();
+            if let Some(c) = &reference {
+                if renderer.canvas.pixels() != c.pixels() {
+                    eprintln!("damage retained/readback mismatch frame={}", samples.len());
+                    return Err(dross_rt::Error::InvalidArgs);
+                }
+                let gpu = renderer.audit().map_err(|_| dross_rt::Error::InvalidArgs)?;
+                if gpu != c.pixels() {
+                    eprintln!("damage full GPU audit mismatch frame={}", samples.len());
+                    return Err(dross_rt::Error::InvalidArgs);
+                }
+            }
+            let audit_ns = t.elapsed().as_nanos();
+            let all_max_submission = renderer.stages.max_submission_ns;
+            let t = Instant::now();
+            display.present_damage(&renderer.canvas, &damage);
+            let publish_ns = t.elapsed().as_nanos();
+            samples.push((
+                dross_rt::sys::clock(),
+                reference_ns,
+                record_ns,
+                audit_ns,
+                publish_ns,
+                whole.elapsed().as_nanos(),
+                damage.len(),
+                fallback,
+                all_max_submission,
+                stages,
+            ));
+            Ok(())
+        },
+    );
+    // All submissions completed, including optional audits, before return.
+    drop(renderer);
+    let mode = if verify { "verify" } else { "gpu" };
+    eprintln!(
+        "damage-csv: mode,frame,timestamp_ns,reference_ns,record_ns,audit_ns,publish_ns,total_ns,rects,readback_fallback,all_max_submission_ns,{}",
+        composition::Stages::HEADER
+    );
+    for (i, (stamp, reference, record, audit, publish, total, rects, fallback, all_max, stages)) in
+        samples.iter().enumerate()
+    {
+        eprintln!(
+            "damage-csv: {mode},{i},{stamp},{reference},{record},{audit},{publish},{total},{rects},{},{all_max},{}",
+            u32::from(*fallback),
+            stages.csv()
+        );
+    }
+    ensure!(
+        code == 0 && !samples.is_empty(),
+        "damage cohort failed code={code} frames={}",
+        samples.len()
+    );
+    eprintln!(
+        "damage cohort: {mode} completed frames={} source={}",
         samples.len(),
         option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
     );

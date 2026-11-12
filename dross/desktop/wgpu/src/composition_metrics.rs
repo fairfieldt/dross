@@ -20,7 +20,7 @@ pub struct Stages {
     pub max_submission_ns: u128,
 }
 impl Stages {
-    pub const HEADER: &str = "pack_ns,resources_ns,upload_fill_ns,encode_ns,finish_ns,submit_ns,wait_ns,map_ns,decode_ns,unmap_ns,retire_ns,total_ns,submissions,dispatches,upload_bytes,readback_bytes,max_submission_ns";
+    pub const HEADER: &str = "pack_ns,resources_ns,upload_fill_ns,encode_ns,finish_ns,submit_ns,wait_ns,map_ns,decode_ns,unmap_ns,retire_ns,renderer_total_ns,submissions,dispatches,upload_bytes,readback_bytes,max_submission_ns";
     pub fn csv(self) -> String {
         format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",

@@ -8,16 +8,17 @@ use oscar_wgpu::Gpu;
 mod metrics;
 pub use metrics::Stages;
 use std::time::Instant;
-const MAX_WORDS: usize = oscar_desktop::server::TOTAL_PIXELS + 1024 * 1024;
-const MAX_DRAWS: usize = 65536;
+pub(super) const MAX_WORDS: usize = oscar_desktop::server::TOTAL_PIXELS + 1024 * 1024;
+pub(super) const MAX_DRAWS: usize = 65536;
 const SHADER: &str = include_str!("composition.wgsl");
 
 pub struct Frame {
-    width: u32,
-    height: u32,
-    words: Vec<u32>,
-    draws: Vec<[u32; 12]>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) words: Vec<u32>,
+    pub(super) draws: Vec<[u32; 12]>,
     failed: bool,
+    clip: Rect,
 }
 impl Frame {
     pub fn new(width: u32, height: u32) -> Result<Self> {
@@ -31,20 +32,28 @@ impl Frame {
             words: Vec::new(),
             draws: Vec::new(),
             failed: false,
+            clip: Rect::new(0, 0, width, height),
         })
     }
     pub fn reset(&mut self) {
+        self.clip = self.bounds();
         self.words.clear();
         self.draws.clear();
         self.failed = false;
     }
-    fn check(&self) -> Result<()> {
+    pub fn set_clip(&mut self, clip: Rect) {
+        self.clip = clip.intersect(self.bounds());
+    }
+    pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.failed, "recording budget exhausted");
         Ok(())
     }
     // Tight clipped snapshots bound upload cost and avoid signed arithmetic in the shader.
     fn record(&mut self, rect: Rect, clip: Rect, mode: u32, color: u32, source: Option<&[u32]>) {
-        let area = rect.intersect(clip).intersect(self.bounds());
+        let area = rect
+            .intersect(clip)
+            .intersect(self.bounds())
+            .intersect(self.clip);
         if area.w == 0 || area.h == 0 || self.failed {
             return;
         }
@@ -194,7 +203,7 @@ fn init_buffer(
     buffer
 }
 
-fn batch_end(draws: &[[u32; 12]], first: usize) -> usize {
+pub(super) fn batch_end(draws: &[[u32; 12]], first: usize) -> usize {
     let mut end = first;
     let mut work = 0;
     while end < draws.len() && end - first < 64 {
@@ -209,13 +218,13 @@ fn batch_end(draws: &[[u32; 12]], first: usize) -> usize {
 }
 
 pub struct Renderer {
-    gpu: Gpu,
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    output: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    width: u32,
-    height: u32,
+    pub(super) gpu: Gpu,
+    pub(super) pipeline: wgpu::ComputePipeline,
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) output: wgpu::Buffer,
+    pub(super) readback: wgpu::Buffer,
+    pub(super) width: u32,
+    pub(super) height: u32,
     pub max_submission_ns: u128,
     pub stages: Stages,
 }
@@ -462,43 +471,47 @@ impl Renderer {
 }
 
 #[cfg(test)]
+pub(super) fn model_apply(f: &Frame, out: &mut [u32]) {
+    f.check().unwrap();
+    for d in &f.draws {
+        for y in 0..d[3] {
+            for x in 0..d[2] {
+                let (px, py) = (d[0] + x, d[1] + y);
+                let at = (py * f.width + px) as usize;
+                let mode = d[7];
+                let mut v = d[9];
+                if mode == 1 || mode == 2 {
+                    v = f.words[(d[4] + y * d[5] + x) as usize];
+                }
+                if mode == 3 && py % 4 == 0 && px % 4 == py % 8 / 4 * 2 {
+                    v = 0x555d61;
+                }
+                if mode == 2 {
+                    let a = v >> 24;
+                    if a == 0 {
+                        continue;
+                    }
+                    v = [0, 8, 16]
+                        .into_iter()
+                        .map(|s| {
+                            ((((out[at] >> s) & 255) * (255 - a) + ((v >> s) & 255) * a) / 255) << s
+                        })
+                        .fold(0, |a, b| a | b);
+                }
+                out[at] = v;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     // CPU interpretation of the upload ABI, independent of Canvas's raster loops.
     // This tests recording, not actual GPU execution or its ordering guarantees.
     fn replay(f: &Frame) -> Vec<u32> {
-        f.check().unwrap();
         let mut out = vec![0; (f.width * f.height) as usize];
-        for d in &f.draws {
-            for y in 0..d[3] {
-                for x in 0..d[2] {
-                    let (px, py) = (d[0] + x, d[1] + y);
-                    let at = (py * f.width + px) as usize;
-                    let mode = d[7];
-                    let mut v = d[9];
-                    if mode == 1 || mode == 2 {
-                        v = f.words[(d[4] + y * d[5] + x) as usize];
-                    }
-                    if mode == 3 && py % 4 == 0 && px % 4 == py % 8 / 4 * 2 {
-                        v = 0x555d61;
-                    }
-                    if mode == 2 {
-                        let a = v >> 24;
-                        if a == 0 {
-                            continue;
-                        }
-                        v = [0, 8, 16]
-                            .into_iter()
-                            .map(|s| {
-                                ((((out[at] >> s) & 255) * (255 - a) + ((v >> s) & 255) * a) / 255)
-                                    << s
-                            })
-                            .fold(0, |a, b| a | b);
-                    }
-                    out[at] = v;
-                }
-            }
-        }
+        super::model_apply(f, &mut out);
         out
     }
     fn scene(p: &mut impl Painter) {

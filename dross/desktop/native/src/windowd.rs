@@ -1429,6 +1429,56 @@ mod seat_tests {
     }
 
     #[test]
+    fn retained_damage_publication_preserves_ten_bit_padding_and_untouched_words() {
+        let (width, height, stride, prefix) = (5usize, 4usize, 9usize, 2usize);
+        let mut canvas = Canvas::new(width as u32, height as u32).unwrap();
+        for (i, p) in canvas.pixels_mut().iter_mut().enumerate() {
+            *p = 0xa5123400 | i as u32;
+        }
+        let mut storage = vec![0xdeadbeef; prefix + stride * height + 2];
+        let mut display = Display {
+            notify: Handle(0),
+            frames: HeldFrames::default(),
+            present: None,
+            offset: 0,
+            bytes: (stride * height * 4) as u64,
+            at: storage.as_mut_ptr().wrapping_add(prefix),
+            stride,
+            format: bootinfo::PixelFormat::Bgr10,
+            width: width as u32,
+            height: height as u32,
+            scale: 1,
+        };
+        display.present_pixels(canvas.pixels(), width as u32);
+        let before = storage.clone();
+        let damage = [Rect::new(-1, 1, 4, 3), Rect::new(2, 2, 4, 5)];
+        for y in 0..height {
+            for x in 0..width {
+                if damage.iter().any(|r| r.contains(x as i32, y as i32)) {
+                    canvas.pixels_mut()[y * width + x] = 0xa5df7f1f;
+                }
+            }
+        }
+        display.present_damage(&canvas, &damage);
+        for i in 0..storage.len() {
+            let at = i.wrapping_sub(prefix);
+            let x = at % stride;
+            let y = at / stride;
+            let hit = i >= prefix
+                && y < height
+                && x < width
+                && damage.iter().any(|r| r.contains(x as i32, y as i32));
+            let expected = if hit {
+                let p = canvas.pixels()[y * width + x];
+                let c = |v: u32| ((v & 255) * 4) + (v & 255) / 64;
+                (c(p >> 16) << 20) | (c(p >> 8) << 10) | c(p)
+            } else {
+                before[i]
+            };
+            assert_eq!(storage[i], expected, "scanout word {i}");
+        }
+    }
+    #[test]
     fn completed_rgb_frames_publish_exact_ten_bit_words_and_preserve_padding() {
         // Independent golden conversion, through the actual adapter used by
         // both cohort compositors. This is ordinary host RAM, never scanout.

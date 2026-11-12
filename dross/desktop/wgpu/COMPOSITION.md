@@ -1,3 +1,7 @@
+> Full-frame candidate `b27aebd4` was rejected by native62. The existing
+> compute executables now serve diagnostics only. The separate unqualified
+> damage experiment and current packet recipe are documented in `DAMAGE.md`.
+
 # Private native composition cohort
 
 This is an experiment branch, not an adopted backend. No launcher selection,
