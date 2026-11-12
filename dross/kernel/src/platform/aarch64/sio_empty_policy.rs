@@ -447,10 +447,11 @@ impl Model {
                 }
             }
             (Intent::BarrierAfterFlush, Completion::Done) => {
-                self.flush_deadline = 0;
                 if self.stage == Stage::BarrierAfter1 {
+                    self.flush_deadline = 0;
                     Stage::Translate
                 } else {
+                    // The second flush includes FinalAudit's pre/post checks.
                     Stage::FinalAudit
                 }
             }
@@ -476,7 +477,10 @@ impl Model {
             (Intent::ReadSid2Translate, Completion::Read(v)) if v == T8110.translate => {
                 Stage::BarrierBefore2
             }
-            (Intent::FinalAudit, Completion::Done) => Stage::EmptyRetained,
+            (Intent::FinalAudit, Completion::Done) => {
+                self.flush_deadline = 0;
+                Stage::EmptyRetained
+            }
             (
                 Intent::ReadSid2Root | Intent::PollFlush | Intent::ReadSid2Translate,
                 Completion::Read(_),
