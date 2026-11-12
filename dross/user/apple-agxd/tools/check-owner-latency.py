@@ -23,8 +23,21 @@ sha2={{version="0.10",default-features=false}}
 ''')
  (h/'src/lib.rs').write_text('#![cfg_attr(not(test),no_std)]\n#![allow(dead_code)]\nextern crate alloc;\n'+''.join(f'#[path="{crate}/src/{name}.rs"]\nmod {name};\n'for name in ['rpc','service','broker','owner_latency']))
  commands=[]
- for name,cmd in [('host',['cargo','test','--offline','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target-dir',str(w/'cargo'),'--','--test-threads=1','--skip','diagnostic_preserves_next_pass_dispatch_and_correlates_the_reply']),('integration',['cargo','test','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target-dir',str(w/'cargo'),'--','--exact','broker::tests::diagnostic_preserves_next_pass_dispatch_and_correlates_the_reply','--test-threads=1']),('off',['cargo','check','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--target-dir',str(w/'cargo')]),('a64',['cargo','check','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target','aarch64-unknown-none','--lib','--target-dir',str(w/'cargo')])]:
+ for name,cmd in [('host',['cargo','test','--offline','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target-dir',str(w/'cargo'),'--','--test-threads=1','--skip','diagnostic_correlates_same_pass_ready_dispatch_and_one_reply']),('integration',['cargo','test','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target-dir',str(w/'cargo'),'--','--exact','broker::tests::diagnostic_correlates_same_pass_ready_dispatch_and_one_reply','--test-threads=1']),('off',['cargo','test','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--target-dir',str(w/'cargo'),'--','--test-threads=1']),('a64',['cargo','check','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target','aarch64-unknown-none','--lib','--target-dir',str(w/'cargo')])]:
   with (e/(name+'.log')).open('w')as f:r=subprocess.run(cmd,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
   commands.append({'label':name,'argv':cmd,'status':r.returncode});(e/'commands.json').write_text(json.dumps(commands,indent=2)+'\n');assert r.returncode==0,name
- print('Actual service/broker+bounded observer CPU and A64 checks passed')
+ # Discriminator: the actual native79 broker must fail the ready-first-pass
+ # fixture with current tests/service/transport, rather than merely compiling.
+ baseline=subprocess.check_output(['git','show','e3f62d522d000c85bfd19202200696b90785bcf0:dross/user/apple-agxd/src/broker.rs'],text=True,cwd=ROOT)
+ baseline=baseline.replace('#[path = "diagnostics.rs"]',f'#[path = "{crate}/src/diagnostics.rs"]').replace('#[path = "broker_tests.rs"]',f'#[path = "{crate}/src/broker_tests.rs"]')
+ (h/'src/baseline_broker.rs').write_text(baseline);lib=h/'src/lib.rs';current=lib.read_text()
+ try:
+  lib.write_text(current.replace(str(crate/'src/broker.rs'),str(h/'src/baseline_broker.rs')))
+  cmd=['cargo','test','--offline','--locked','--manifest-path',str(h/'Cargo.toml'),'--features','private-owner-latency','--target-dir',str(w/'cargo'),'--','--exact','broker::tests::ready_requests_use_same_pass_fifo_with_one_receive_per_peer','--test-threads=1']
+  log=e/'native79-discriminator.log'
+  with log.open('w')as f:r=subprocess.run(cmd,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT)
+  commands.append({'label':'native79-discriminator','argv':cmd,'status':r.returncode,'expected':'test failure, old broker emits no ready reply in first pass'});(e/'commands.json').write_text(json.dumps(commands,indent=2)+'\n')
+  assert r.returncode==101 and 'test broker::tests::ready_requests_use_same_pass_fifo_with_one_receive_per_peer ... FAILED' in log.read_text() and 'left: []' in log.read_text(),'baseline discriminator did not fail for the expected reason'
+ finally:lib.write_text(current)
+ print('Actual service/broker+bounded observer CPU/A64 checks and native79 discriminator passed')
 if __name__=='__main__':main()

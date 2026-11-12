@@ -24,6 +24,7 @@ struct Io {
     invalid: BTreeSet<u32>,
     reads: BTreeMap<u32, usize>,
     pairs: usize,
+    reply_attempts: BTreeMap<u64, usize>,
 }
 impl Io {
     fn new() -> Self {
@@ -39,6 +40,7 @@ impl Io {
             invalid: BTreeSet::new(),
             reads: BTreeMap::new(),
             pairs: 0,
+            reply_attempts: BTreeMap::new(),
         }
     }
     fn input(&mut self, server: u32, incoming: Incoming) {
@@ -85,6 +87,7 @@ impl Transport<Memory> for Io {
         Ok((answer.token, answer.packet))
     }
     fn send_reply(&mut self, reply: ReplyPacket) -> Result<(), SendFailure<ReplyPacket>> {
+        *self.reply_attempts.entry(reply.request_id).or_default() += 1;
         if self.fail_reply.contains(&reply.request_id) {
             return Err(SendFailure {
                 errno: LOST,
@@ -527,21 +530,276 @@ fn terminal_private_peer_loss_seals_unknown_epoch_without_inventing_receipt() {
     assert_eq!(b.add_factory(Endpoint(100)).err().unwrap().errno, -16);
 }
 
-#[cfg(feature="private-owner-latency")]
+#[cfg(feature = "private-owner-latency")]
 #[test]
 // Run in a fresh test process: production realm IDs intentionally never reset.
-fn diagnostic_preserves_next_pass_dispatch_and_correlates_the_reply() {
-    let (mut b,_) = setup();let (realm,endpoint)=child(&mut b);assert_eq!(realm.raw(),2);
+fn diagnostic_correlates_same_pass_ready_dispatch_and_one_reply() {
+    let (mut b, _) = setup();
+    let (realm, endpoint) = child(&mut b);
+    assert_eq!(realm.raw(), 2);
     crate::owner_latency::init();
-    b.io.call(endpoint,1365,Request::Hello);
+    b.io.call(endpoint, 1365, Request::Hello);
     for _ in 0..2 {
-        let now=crate::owner_latency::clock();crate::owner_latency::begin(now);
-        crate::owner_latency::owner_end();b.step(now);crate::owner_latency::broker_end();
-        crate::owner_latency::sleep_begin(now+1000);crate::owner_latency::sleep_end(0);
+        let now = crate::owner_latency::clock();
+        crate::owner_latency::begin(now);
+        crate::owner_latency::owner_end();
+        b.step(now);
+        crate::owner_latency::broker_end();
+        crate::owner_latency::sleep_begin(now + 1000);
+        crate::owner_latency::sleep_end(0);
     }
-    let row=crate::owner_latency::test_row(crate::owner_latency::Key{realm:2,id:1365,op:1}).unwrap();
-    assert_eq!(row.dispatch_pass,row.receive_pass+1);assert_eq!(row.sent_pass,row.dispatch_pass);
-    assert!(row.sent);assert_eq!(row.phases[0].calls,1);assert_eq!(row.phases[2].calls,1);assert_eq!(row.phases[3].calls,1);
-    assert_eq!(b.io.replies.iter().filter(|r|r.request_id==1365).count(),1);
+    let row = crate::owner_latency::test_row(crate::owner_latency::Key {
+        realm: 2,
+        id: 1365,
+        op: 1,
+    })
+    .unwrap();
+    assert_eq!(row.dispatch_pass, row.receive_pass);
+    assert_eq!(row.sent_pass, row.dispatch_pass);
+    assert!(row.sent);
+    assert_eq!(row.phases[0].calls, 1);
+    assert_eq!(row.phases[2].calls, 1);
+    assert_eq!(row.phases[3].calls, 1);
+    assert_eq!(
+        b.io.replies.iter().filter(|r| r.request_id == 1365).count(),
+        1
+    );
     crate::owner_latency::test_disable();
+}
+
+// These test the real Broker/Connection seam, with trace both enabled and absent.
+#[test]
+fn ready_requests_use_same_pass_fifo_with_one_receive_per_peer() {
+    let (mut b, _) = setup();
+    let (_, a) = child(&mut b);
+    let (_, c) = child(&mut b);
+    b.io.call(a, 900, Request::SyncCreate { signaled: false });
+    b.io.call(
+        a,
+        2,
+        Request::SyncSignal {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: 1,
+                value: 0
+            }],
+        },
+    );
+    b.io.call(
+        a,
+        701,
+        Request::SyncWait {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: 1,
+                value: 0
+            }],
+            flags: 3,
+            absolute_timeout_ns: 0,
+        },
+    );
+    b.io.call(c, 1001, Request::Hello);
+    let reads_a = b.io.reads.get(&a).copied().unwrap_or(0);
+    let reads_c = b.io.reads.get(&c).copied().unwrap_or(0);
+    b.step(1);
+    assert_eq!(b.io.reads[&a], reads_a + 1);
+    assert_eq!(b.io.reads[&c], reads_c + 1);
+    assert_eq!(
+        b.io.replies
+            .iter()
+            .map(|r| r.request_id)
+            .collect::<Vec<_>>(),
+        alloc::vec![900, 1001]
+    );
+    assert!(matches!(b.io.replies[0].result, Ok(Body::SyncCreated(1))));
+    b.step(2);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 2);
+    assert_eq!(b.io.replies.last().unwrap().result, Ok(Body::Empty));
+    b.step(3);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 701);
+    assert_eq!(
+        b.io.replies.last().unwrap().result,
+        Ok(Body::Wait { first_signaled: 0 })
+    );
+    for _ in 0..4 {
+        b.step(4);
+    }
+    assert_eq!(b.io.replies.len(), 4);
+    assert!(b.io.reply_attempts.values().all(|n| *n == 1));
+}
+#[test]
+fn pending_dependency_yields_while_same_realm_signal_and_other_peer_progress() {
+    let (mut b, _) = setup();
+    let (_, a) = child(&mut b);
+    let (_, c) = child(&mut b);
+    b.io.call(a, 10, Request::SyncCreate { signaled: false });
+    b.step(1);
+    assert_eq!(b.io.replies.len(), 1);
+    let Body::SyncCreated(sync) = b.io.replies[0].result.clone().unwrap() else {
+        panic!()
+    };
+    b.io.call(
+        a,
+        11,
+        Request::SyncWait {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: sync,
+                value: 0
+            }],
+            flags: 3,
+            absolute_timeout_ns: 100,
+        },
+    );
+    b.io.call(c, 20, Request::Hello);
+    b.step(2);
+    assert!(!b.io.reply_attempts.contains_key(&11));
+    assert_eq!(b.io.replies.last().unwrap().request_id, 20);
+    b.step(3);
+    assert!(!b.io.reply_attempts.contains_key(&11));
+    b.io.call(
+        a,
+        12,
+        Request::SyncSignal {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: sync,
+                value: 0
+            }],
+        },
+    );
+    b.io.call(a, 13, Request::Hello);
+    b.step(4);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 12);
+    assert!(!b.io.reply_attempts.contains_key(&11));
+    b.step(5);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 11);
+    b.step(6);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 13);
+    b.step(7);
+    assert_eq!(b.io.replies.len(), 5);
+    assert!(b.io.reply_attempts.values().all(|n| *n == 1));
+}
+#[test]
+fn busy_reply_has_one_attempt_per_pass_and_cannot_starve_another_peer_or_renew_deadline() {
+    let (mut b, _) = setup();
+    let (realm, a) = child(&mut b);
+    let (_, c) = child(&mut b);
+    b.io.busy_reply.insert(10);
+    for i in 0..8 {
+        b.io.call(a, 10 + i, Request::Hello);
+        b.io.call(c, 100 + i, Request::Hello);
+    }
+    for i in 0..8 {
+        let attempts: usize = b.io.reply_attempts.values().sum();
+        let ar = b.io.reads.get(&a).copied().unwrap_or(0);
+        let cr = b.io.reads.get(&c).copied().unwrap_or(0);
+        b.step(1 + i);
+        assert_eq!(b.io.reads[&a], ar + 1);
+        assert_eq!(b.io.reads[&c], cr + 1);
+        assert_eq!(b.io.reply_attempts.values().sum::<usize>(), attempts + 2);
+        assert!(b.io.replies.iter().any(|r| r.request_id == 100 + i));
+    }
+    // Once the accepted backlog drains every independent reply is sent once.
+    for _ in 0..8 {
+        b.step(20);
+    }
+    for id in 11..18 {
+        assert_eq!(
+            b.io.replies.iter().filter(|r| r.request_id == id).count(),
+            1
+        );
+    }
+    assert!(!b.io.replies.iter().any(|r| r.request_id == 10));
+    b.step(SEND_NS + 1);
+    assert_eq!(
+        b.peers().find(|p| p.realm == realm).unwrap().state,
+        State::Quarantined
+    );
+    assert_eq!(b.owner_release_after_quiescence(realm), Err(-16));
+    b.backend.quiescent = true;
+    b.owner_release_after_quiescence(realm).unwrap();
+}
+#[test]
+fn pending_dependency_keeps_original_expiry_and_does_not_complete_on_late_signal() {
+    let (mut b, _) = setup();
+    let (_, ep) = child(&mut b);
+    b.io.call(ep, 31, Request::SyncCreate { signaled: false });
+    b.step(1);
+    let Body::SyncCreated(sync) = b.io.replies[0].result.clone().unwrap() else {
+        panic!()
+    };
+    b.io.call(
+        ep,
+        32,
+        Request::SyncWait {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: sync,
+                value: 0
+            }],
+            flags: 3,
+            absolute_timeout_ns: 10,
+        },
+    );
+    b.step(2);
+    assert!(!b.io.reply_attempts.contains_key(&32));
+    b.io.call(
+        ep,
+        33,
+        Request::SyncSignal {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: sync,
+                value: 0
+            }],
+        },
+    );
+    b.step(10);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 32);
+    assert_eq!(b.io.replies.last().unwrap().result, Err(-62));
+    b.step(11);
+    assert_eq!(b.io.replies.last().unwrap().request_id, 33);
+    assert_eq!(b.io.replies.last().unwrap().result, Ok(Body::Empty));
+    assert!(b.io.reply_attempts.values().all(|n| *n == 1));
+}
+
+#[test]
+fn full_call_capacity_frees_a_reply_slot_before_admitting_and_still_services_other_peers() {
+    let (mut b, _) = setup();
+    let (realm, a) = child(&mut b);
+    let (_, c) = child(&mut b);
+    for id in 1..=service::MAX_CALLS as u64 {
+        b.io.busy_reply.insert(id);
+        b.io.call(a, id, Request::Hello);
+    }
+    for now in 1..=service::MAX_CALLS as u64 {
+        b.step(now);
+    }
+    assert!(
+        b.peers[b.index(realm).unwrap()]
+            .connection
+            .call_capacity_full()
+    );
+    assert!(b.io.replies.is_empty());
+    b.io.busy_reply.clear();
+    b.io.call(a, 900, Request::Hello);
+    b.io.call(c, 1000, Request::Hello);
+    b.step(100);
+    assert_eq!(
+        b.peers().find(|p| p.realm == realm).unwrap().state,
+        State::Active
+    );
+    assert_eq!(b.io.replies.len(), 2);
+    assert_eq!(b.io.replies[1].request_id, 1000);
+    for now in 101..180 {
+        b.step(now);
+    }
+    assert_eq!(b.io.replies.len(), service::MAX_CALLS + 2);
+    for id in (1..=service::MAX_CALLS as u64).chain([900, 1000]) {
+        assert_eq!(
+            b.io.replies.iter().filter(|r| r.request_id == id).count(),
+            1
+        );
+    }
 }

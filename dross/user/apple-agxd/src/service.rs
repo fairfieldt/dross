@@ -640,6 +640,9 @@ impl<B: Backend> Connection<B> {
     pub fn retained_rpc_bytes(&self) -> usize {
         self.bytes
     }
+    pub fn call_capacity_full(&self) -> bool {
+        self.active.len() >= MAX_CALLS
+    }
     pub fn pending_calls(&self) -> usize {
         self.pending.len()
     }

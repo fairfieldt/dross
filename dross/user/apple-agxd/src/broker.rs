@@ -478,11 +478,18 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 let _ = self.peers[index].connection.finish_reply(token, false);
                 continue;
             }
-            #[cfg(feature="private-owner-latency")]
-            let prepare_trace=crate::owner_latency::scope(crate::owner_latency::Key{realm:realm.raw(),id:request_id,op:op as u32},2);
+            #[cfg(feature = "private-owner-latency")]
+            let prepare_trace = crate::owner_latency::scope(
+                crate::owner_latency::Key {
+                    realm: realm.raw(),
+                    id: request_id,
+                    op: op as u32,
+                },
+                2,
+            );
             let started = diagnostics::clock();
             let prepared = self.io.prepare_reply(answer);
-            #[cfg(feature="private-owner-latency")]
+            #[cfg(feature = "private-owner-latency")]
             drop(prepare_trace);
             self.timings.finish(
                 "prepare_reply",
@@ -529,13 +536,30 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             return;
         }
         let started = diagnostics::clock();
-        #[cfg(feature="private-owner-latency")]
-        let send_trace=crate::owner_latency::scope(crate::owner_latency::Key{realm:realm.raw(),id:reply.request_id,op:reply.op as u32},3);
+        #[cfg(feature = "private-owner-latency")]
+        let send_trace = crate::owner_latency::scope(
+            crate::owner_latency::Key {
+                realm: realm.raw(),
+                id: reply.request_id,
+                op: reply.op as u32,
+            },
+            3,
+        );
         let sent = self.io.send_reply(reply.message);
-        #[cfg(feature="private-owner-latency")]
+        #[cfg(feature = "private-owner-latency")]
         drop(send_trace);
-        #[cfg(feature="private-owner-latency")]
-        if sent.is_ok(){crate::owner_latency::mark(crate::owner_latency::Key{realm:realm.raw(),id:reply.request_id,op:reply.op as u32},2,0)}
+        #[cfg(feature = "private-owner-latency")]
+        if sent.is_ok() {
+            crate::owner_latency::mark(
+                crate::owner_latency::Key {
+                    realm: realm.raw(),
+                    id: reply.request_id,
+                    op: reply.op as u32,
+                },
+                2,
+                0,
+            )
+        }
         self.timings.finish(
             "send_reply",
             realm.raw(),
@@ -573,6 +597,69 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             }
         }
     }
+    /// Admit at most one incoming call before the one service poll. New calls
+    /// append to the existing FIFO; this never drains a channel or retries work.
+    fn receive_one(&mut self, realm: RealmId, now: u64) {
+        let Some(index) = self.index(realm) else {
+            return;
+        };
+        if self.peers[index].state != State::Active {
+            return;
+        }
+        self.send_open(realm, now);
+        let Some(index) = self.index(realm) else {
+            return;
+        };
+        if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
+            return;
+        }
+        #[cfg(feature = "private-owner-latency")]
+        let receive_begin = crate::owner_latency::receive_clock();
+        let started = diagnostics::clock();
+        let incoming = self
+            .io
+            .receive(self.peers[index].endpoint.as_ref().unwrap());
+        self.timings.finish(
+            "receive",
+            realm.raw(),
+            None,
+            0,
+            started,
+            incoming.as_ref().err().copied(),
+        );
+        match incoming {
+            Ok(None) => {}
+            Err(errno) => self.lose(realm, errno),
+            Ok(Some(Incoming::Connect)) => {
+                if self.peers[index].role == Role::Renderer {
+                    self.lose(realm, INVALID);
+                } else {
+                    self.peers[index].role = Role::Factory;
+                    self.start_open(realm, now);
+                    self.send_open(realm, now);
+                }
+            }
+            Ok(Some(Incoming::Call(call))) => {
+                #[cfg(feature = "private-owner-latency")]
+                let trace_key = call.trace_key(realm.raw());
+                #[cfg(feature = "private-owner-latency")]
+                crate::owner_latency::receive(trace_key, receive_begin);
+                if self.peers[index].role == Role::Factory {
+                    self.lose(realm, INVALID);
+                    return;
+                }
+                self.peers[index].role = Role::Renderer;
+                #[cfg(feature = "private-owner-latency")]
+                crate::owner_latency::mark(trace_key, 0, 0);
+                if let Err(rejected) = self.peers[index].connection.enqueue(call, now) {
+                    // Admission failed before this call reached a backend.
+                    // Drop its independent reply endpoint to signal loss;
+                    // existing accepted jobs retain their own custody.
+                    self.lose(realm, rejected.errno);
+                }
+            }
+        }
+    }
     /// One finite pass over the at-most-16 existing endpoints. The owner loop
     /// supplies CLOCK nanoseconds and may wait on readiness/timer events between
     /// passes. No connection lock or blocking receive/send survives this call.
@@ -586,6 +673,18 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             *slot = Some(peer.connection.realm());
         }
         for realm in realms.into_iter().flatten() {
+            // native79 measured a full owner sleep before every first dispatch:
+            // results/apple-m2/20261110-preflight/composition-next/damage-next/owner-latency/native-owner-1/grouped-timing.json.
+            // Exactly one receive, poll and ordinary reply attempt per peer/pass.
+            let Some(index) = self.index(realm) else {
+                continue;
+            };
+            // At the call limit retain the old poll/reply-before-admission order:
+            // a delivered reply can free a slot before the next call is checked.
+            let receive_first = !self.peers[index].connection.call_capacity_full();
+            if receive_first {
+                self.receive_one(realm, now);
+            }
             let Some(index) = self.index(realm) else {
                 continue;
             };
@@ -597,64 +696,8 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 self.lose(realm, LOST);
             }
             self.progress_replies(realm, now);
-            let Some(index) = self.index(realm) else {
-                continue;
-            };
-            if self.peers[index].state != State::Active {
-                continue;
-            }
-            self.send_open(realm, now);
-            let Some(index) = self.index(realm) else {
-                continue;
-            };
-            if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
-                continue;
-            }
-            #[cfg(feature="private-owner-latency")]
-            let receive_begin=crate::owner_latency::receive_clock();
-            let started = diagnostics::clock();
-            let incoming = self
-                .io
-                .receive(self.peers[index].endpoint.as_ref().unwrap());
-            self.timings.finish(
-                "receive",
-                realm.raw(),
-                None,
-                0,
-                started,
-                incoming.as_ref().err().copied(),
-            );
-            match incoming {
-                Ok(None) => {}
-                Err(errno) => self.lose(realm, errno),
-                Ok(Some(Incoming::Connect)) => {
-                    if self.peers[index].role == Role::Renderer {
-                        self.lose(realm, INVALID);
-                    } else {
-                        self.peers[index].role = Role::Factory;
-                        self.start_open(realm, now);
-                        self.send_open(realm, now);
-                    }
-                }
-                Ok(Some(Incoming::Call(call))) => {
-                    #[cfg(feature="private-owner-latency")]
-                    let trace_key=call.trace_key(realm.raw());
-                    #[cfg(feature="private-owner-latency")]
-                    crate::owner_latency::receive(trace_key,receive_begin);
-                    if self.peers[index].role == Role::Factory {
-                        self.lose(realm, INVALID);
-                        continue;
-                    }
-                    self.peers[index].role = Role::Renderer;
-                    #[cfg(feature="private-owner-latency")]
-                    crate::owner_latency::mark(trace_key,0,0);
-                    if let Err(rejected) = self.peers[index].connection.enqueue(call, now) {
-                        // Admission failed before this call reached a backend.
-                        // Drop its independent reply endpoint to signal loss;
-                        // existing accepted jobs retain their own custody.
-                        self.lose(realm, rejected.errno);
-                    }
-                }
+            if !receive_first {
+                self.receive_one(realm, now);
             }
         }
         self.timings

@@ -8,7 +8,7 @@ def varint(v):
  while v>=128:out.append((v&127)|128);v>>=7
  out.append(v);return out
 
-def fixture():
+def fixture(same_pass=False):
  client=f.fixture().replace(',123,',',1365,').replace(',124,',',5602,')
  # Increase synthetic client intervals while retaining all nested source controls.
  lines=[]
@@ -19,12 +19,19 @@ def fixture():
  vals=[]
  for key in [1365,5602]:
   # Receive100..101, queued102, next-pass dispatch117..119, reply120, send123..124.
-  vals += [1,2,key,15,100,2,3,21,0,1,2,3,3,3]+[18,20,2,1,0,0,0,0,22,23,1,1,24,25,1,1]+[0]*18
- for pid,wake,oe,be,sleep,due,end in [(1,80,82,84,85,95,96),(2,97,98,103,104,113,114),(3,115,116,125,126,136,137)]:vals += [2,pid,wake,oe-wake+1,be-wake+1,sleep-wake+1,due-wake+1,end-wake+1,1]
+  dispatched=2 if same_pass else 3
+  vals += [1,2,key,15,100,2,3,21,0,1,2,dispatched,dispatched,dispatched]+[18,20,2,1,0,0,0,0,22,23,1,1,24,25,1,1]+[0]*18
+ passes=[(1,80,82,84,85,95,96),(2,97,98,125,126,136,137)] if same_pass else [(1,80,82,84,85,95,96),(2,97,98,103,104,113,114),(3,115,116,125,126,136,137)]
+ for pid,wake,oe,be,sleep,due,end in passes:vals += [2,pid,wake,oe-wake+1,be-wake+1,sleep-wake+1,due-wake+1,end-wake+1,1]
  data=b''.join(varint(v)for v in vals)
- lines += ['owner-latency: version=1 source='+40*'a'+' realm=2 rows=2 passes=3 dropped=0 foreign=0 malformed=0 capacity=768/3072','owner-latency-bin: 0,'+base64.b64encode(data).decode(),'owner-latency-end: chunks=1 exhausted=0 sha256='+hashlib.sha256(data).hexdigest()]
+ lines += ['owner-latency: version=1 source='+40*'a'+' realm=2 rows=2 passes='+str(len(passes))+' dropped=0 foreign=0 malformed=0 capacity=768/3072','owner-latency-bin: 0,'+base64.b64encode(data).decode(),'owner-latency-end: chunks=1 exhausted=0 sha256='+hashlib.sha256(data).hexdigest()]
  return '\n'.join(lines)
 class Owner(unittest.TestCase):
+ def test_same_pass_candidate_coverage_is_valid_without_weakening_causal_checks(self):
+  result=m.summarize(fixture(same_pass=True));self.assertEqual(len(result['requests']),2)
+  for q in result['requests']:
+   self.assertEqual(q['dispatch_pass_delta'],0);self.assertEqual(q['poll_sleep_within_owner_ns'],0);self.assertEqual(q['owner_interval_bounds_ns'],[22,24])
+
  def test_correlation_separates_polled_gap_and_bounded_external_residual(self):
   r=m.summarize(fixture());self.assertTrue(r['trace_complete']);self.assertFalse(r['workload_complete']);self.assertEqual(len(r['requests']),2)
   for q in r['requests']:

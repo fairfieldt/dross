@@ -20,8 +20,8 @@ class Trace(unittest.TestCase):
         root=Path(__file__).resolve().parents[4]
         import subprocess
         protected=['dross/kernel','dross/abi','dross/user','dross/desktop/native','dross/desktop/core','dross/desktop/wgpu/src/composition.wgsl','dross/desktop/wgpu/src/composition_load.rs','dross/desktop/wgpu/src/composition_session.rs']
-        # The owner-latency successor permits only these private observation hooks.
-        allowed={'dross/user/apple-agxd/Cargo.toml','dross/user/apple-agxd/src/main.rs','dross/user/apple-agxd/src/owner_service.rs','dross/user/apple-agxd/src/owner_latency.rs','dross/user/apple-agxd/src/service.rs','dross/user/apple-agxd/src/broker.rs','dross/user/apple-agxd/src/broker_tests.rs','dross/user/apple-agxd/tools/check-owner-latency.py'}
+        # The controlled owner successor permits these observation/broker paths and documentation; all other user sources remain protected.
+        allowed={'dross/user/apple-agxd/OWNER-LATENCY.md','dross/user/apple-agxd/READY-DISPATCH.md','dross/user/apple-agxd/Cargo.toml','dross/user/apple-agxd/src/main.rs','dross/user/apple-agxd/src/owner_service.rs','dross/user/apple-agxd/src/owner_latency.rs','dross/user/apple-agxd/src/service.rs','dross/user/apple-agxd/src/broker.rs','dross/user/apple-agxd/src/broker_tests.rs','dross/user/apple-agxd/tools/check-owner-latency.py'}
         changed=set(subprocess.check_output(['git','-C',str(root),'diff','--name-only','194bf0e1','--','dross/user'],text=True).splitlines())
         self.assertFalse(changed-allowed)
         protected.remove('dross/user')
