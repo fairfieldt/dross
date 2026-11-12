@@ -408,6 +408,15 @@ assert not any(x[1]in('bl','blr','str','stp')or re.search(r'\bsp\b',x[2],re.I)fo
 terminal_body=functions['a64_cutoff_fault_stop']['instructions']
 assert [x[1:]for x in terminal_body[:3]]==[('msr','DAIFSet, #0x3'),('isb',''),('wfi','')]
 assert terminal_body[3][1]=='b'and target(terminal_body[3][2])==terminal_body[2][0]
+# Bind ordinary untagging to the emitted sequence before entering Rust.
+restore=[('mrs','x0, TPIDR_EL1'),('sub','x0, x0, #0x1'),('msr','TPIDR_EL1, x0'),('isb','')]
+seq=[(op,args) for _,op,args in sync]
+positions=[i for i in range(9,len(seq)-3) if seq[i:i+4]==restore]
+assert len(positions)==1
+assert not any(op in ('bl','blr') for op,args in seq[:positions[0]+4])
+assert sync[-1][1]=='b' and target(sync[-1][2])==functions['trap_common']['address']
+assert functions['a64_kernel_sync']['address']%128==0
+assert 'CUTOFF_ACTIVE = const core::mem::offset_of!(crate::cpu::PerCpu, cutoff_active)' in (source_root/'dross/kernel/src/arch/aarch64/interrupts.rs').read_text()
 result['synchronous_terminal_entry']={'active_path':[(hex(pc),op,args)for pc,op,args in sync[:9]],'active_path_instruction_count_to_terminal':9,'tagged_nested_path_instruction_count_to_terminal':3,'additional_stack_bytes':0,'memory_reads_on_active_probe':1,'memory_reads_on_tagged_nested_probe':0,'terminal':[(hex(pc),op,args)for pc,op,args in terminal_body],'normal_fatal_pointer_restored_before_Rust':True}
 result['whole_admission_claim']='Scoped source/CPU synchronous-terminal prototype qualified for parent review only; no physical fault tolerance, Low completion, high admission or universal timing bound.'
 result['sync_fault_limit']='Terminal handling depends on executing the mapped exception vector/CPU entry code. A hanging or aborting MMIO can prevent Low; no recovery, force-Low guarantee or physical fault tolerance follows. Asynchronous SError/debug policy remains separate.'
