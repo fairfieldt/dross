@@ -101,6 +101,8 @@ fn main(boot: Handle) -> i32 {
         "power endpoint required"
     );
     let mut snapshot = None;
+    // Charger, charging state and percentage, logged when they change.
+    let mut reported = None;
     let mut query_at = 0;
     println!("powerd: read-only Apple state; suspend unsupported");
     if let Some(ready) = b.handle("ready") {
@@ -152,6 +154,19 @@ fn main(boot: Handle) -> i32 {
         if !source.lost() {
             match source.poll(now) {
                 Ok(Some(value)) => {
+                    use powerd::battery::*;
+                    let shown = (value.flags & (ADAPTER_ONLINE | SYSTEM_CHARGING | CHARGER_PRESENT), value.capacity_percent);
+                    if value.valid & (CAPACITY | CURRENT | ADAPTER_ONLINE) == CAPACITY | CURRENT | ADAPTER_ONLINE
+                        && reported != Some(shown)
+                    {
+                        reported = Some(shown);
+                        println!(
+                            "powerd: battery {}% {} mV {} mA, adapter {}, {}",
+                            value.capacity_percent, value.voltage_mv, value.current_ma,
+                            if value.flags & ADAPTER_ONLINE != 0 { "online" } else { "offline" },
+                            if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
+                        );
+                    }
                     snapshot = Some(value);
                     query_at = sys::after_ms(1000);
                 }
