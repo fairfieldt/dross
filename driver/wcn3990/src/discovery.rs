@@ -10,9 +10,9 @@ use crate::{
     router::{self, Router},
 };
 use alloc::{collections::VecDeque, vec::Vec};
-const FRAME_MAX: usize = glink::FIFO_BYTES - 16;
-const QUEUE_MAX: usize = 128;
-const BYTES_MAX: usize = 8 * glink::PACKET_LIMIT;
+pub(crate) const FRAME_MAX: usize = glink::FIFO_BYTES - 16;
+pub(crate) const QUEUE_MAX: usize = 128;
+pub(crate) const BYTES_MAX: usize = 8 * glink::PACKET_LIMIT;
 const LOCAL: Address = Address { node: 1, port: 1 };
 const LEGACY_CONTROL: u32 = 0xffff;
 /// Every successful write has published its head and kicked the fixed modem IPC.

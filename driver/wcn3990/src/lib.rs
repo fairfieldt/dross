@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod qmi;
 pub mod qrtr;
 pub mod session;
+pub mod pump;
 pub mod router;
 pub mod wlfw;
 pub mod handshake;
