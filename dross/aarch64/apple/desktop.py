@@ -31,7 +31,20 @@ def startup(value):
     return ','.join('oscar-chat-gui' if entry == 'chat' else entry for entry in entries)
 
 
-def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None):
+def dcp_service(settings):
+    """The internal display service with its kernel resources; `settings` are extra %key=value options."""
+    registers = ' '.join(f'%disp-{n}-{k}=$apple-dcp-disp-{n}-{k}' for n in range(5) for k in ('base', 'size', 'iova'))
+    return ('native apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size '
+            '@resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size '
+            '@resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova '
+            '@resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma '
+            '@resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma '
+            '%boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height '
+            f'%display-stride=$display-stride %display-format=$display-format {registers} {settings}').rstrip()
+
+
+def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
+                  dcp=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -86,6 +99,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
                        'check /usr/bin/kmsg 0 /tmp/boot.log']
+            if dcp is not None:
+                result.append(dcp_service(dcp))
             line += ' %offset=$display-offset %scale=2'
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
@@ -121,6 +136,9 @@ def main():
     parser.add_argument('--writable-files-root', help='existing app directory within the external filesystem; requires --filesystem-uuid')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
+    parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
+                        help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
+                             'e.g. "%%iomfb=1 %%scanout-ms=5000 %%brightness=300"')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -162,7 +180,8 @@ def main():
         target.write_bytes(payload)
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
-    services = ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
+    services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
+                + (['apple-dcpd'] if args.dcp is not None else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -182,7 +201,8 @@ def main():
         archive.addfile(entry, io.BytesIO(resolv))
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
-                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url))
+                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
+                                  args.dcp))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -200,7 +220,7 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},
