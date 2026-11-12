@@ -211,6 +211,13 @@ fn main(boot: Handle) -> i32 {
         // The real SIO outer descriptor's exact rights, with an unread payload.
         send(sender,b"CPU-only queued descriptor; must remain unopened");
         seed=seed.handle("hardware/apple-sio-admac-deny",root);
+        // Exact cold-deny outer resource rights; ordinary Notify substitutes
+        // the object kind only. No cold-deny/SIO command or MMIO is possible.
+        let all=sys::notify_create().unwrap();
+        let cold=sys::dup(all,rights::READ|rights::WRITE|rights::TRANSFER).unwrap();
+        sys::close(all).unwrap();
+        assert_eq!(sys::dup(cold,rights::ALL),Err(Error::AccessDenied));
+        seed=seed.handle("hardware/apple-pcie-cold-deny",cold);
         Some(sender)
     }else{None};
     if case=="extra-module" {seed=seed.handle("module/forbidden",sys::dup(own,rights::ALL).unwrap());}
@@ -238,22 +245,23 @@ fn main(boot: Handle) -> i32 {
             }
             sleep(2);
         }
-        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","native-root-custody"|"owner-timeout"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss"=>b"A",_=>b"ACR"};
+        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","owner-timeout"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss"=>b"A",_=>b"ACR"};
         assert_eq!(ledger,expected);
         // Exercise the actual /dev/kmsg reader through the actual Unix service.
         let img=sys::unix_image(system,"/usr/bin/kmsg").unwrap();
         let child=sys::spawn_linux(img,&["/usr/bin/kmsg","/tmp/observed.log"],&[],None).unwrap();
         assert_eq!(sys::process_wait(child,sys::after_ms(3000)),Ok(0));
         let log=text(sys::unix_image(system,"/tmp/observed.log").unwrap());
-        let committed=!matches!(case,"native-root-custody"|"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
+        let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
         assert_eq!(log.contains("observed-held: commit epoch=1 records=14 live=12"),committed);
-        let success=case=="held";
+        let success=matches!(case,"held"|"native-root-custody");
         assert_eq!(log.contains("observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed"),success);
         assert_eq!(log.contains("status: ResetHeld"),success);
         assert!(!log.contains("fixed SMC request eligible"));
         if case=="native-root-custody" {
-            assert!(log.contains("status: Failed"));
-            dross_rt::println!("observed CPU: reproduced native80 nonduplicable root snapshot Failed before commit/seal");
+            assert!(log.contains("nonduplicable=2; descriptors unopened, rights unchanged"));
+            assert!(log.contains("status: ResetHeld"));
+            dross_rt::println!("observed CPU: exact nonduplicable SIO/cold-deny rights retained; original slots moved before actual AGX seal");
         }
         dross_rt::println!("observed CPU: actual kmsg snapshot {} bytes; retained commit={committed} matching seal={success}",log.len());
     }

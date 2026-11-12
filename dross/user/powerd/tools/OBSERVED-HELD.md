@@ -72,3 +72,16 @@ The builder takes only manually verified task-owned data/upstream copies. It
 never fetches or reads another checkout's target directory. Root alone admits
 and activates a source-matched physical packet. Source/CPU evidence is archived
 under `results/apple-m2/20261110-preflight/power-terminal-retained-next/agx-observed-held-next/`.
+
+Native80 exposed a custody bug in the first implementation: it tried to duplicate
+all root bootstrap slots. The real unopened SIO descriptor Channel is
+READ|WAIT|TRANSFER, and the cold-deny Resource is READ|WRITE|TRANSFER; neither
+permits DUPLICATE. The original all-rights CPU stand-ins missed this refusal.
+The corrected path reserves and validates bounded metadata for every named slot
+before any move, then irreversibly commits and moves the complete original
+Bootstrap into retained custody. Names, values, exact rights, original slots and
+unopened descriptor queues survive; no duplication right is required or added.
+After the first move, every result parks the retained epoch. No resource is
+skipped because it lacks DUPLICATE. The regression uses the exact outer rights,
+a queued unopened SIO Channel and a labelled ordinary Notify stand-in for the
+cold-deny Resource kind; it cannot issue hardware commands.
