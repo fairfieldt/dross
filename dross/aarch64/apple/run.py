@@ -44,11 +44,15 @@ def main():
     if args.runtime:
         if not args.initrd:
             parser.error('--runtime needs an application bundle with apple-watchdog')
-        with args.initrd.open('rb') as file:
-            header = file.read(4096)
-        names = [header[16 + index * 80:80 + index * 80].split(b'\0', 1)[0]
-                 for index in range(min(int.from_bytes(header[8:12], 'little'), 48))]
-        if b'apple-watchdog' not in names:
+        # desktop.py relocates apple-watchdog into the root archive; older bundles carry it as a module.
+        sys.path.insert(0, str(ROOT / 'rv64'))
+        from pack import unpack
+        from root_modules import has_service
+        try:
+            watchdog = has_service(unpack(args.initrd.read_bytes()), 'apple-watchdog')
+        except (ValueError, OSError, EOFError) as error:
+            parser.error(f'Unreadable application bundle: {error}')
+        if not watchdog:
             parser.error('Interactive bundle lacks apple-watchdog')
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
