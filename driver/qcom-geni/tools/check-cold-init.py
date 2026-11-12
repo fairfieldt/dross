@@ -2,7 +2,7 @@
 """Compile actual pinned R11 TLMM and Synaptics cold-power functions in a recording host model."""
 import argparse, hashlib, json, pathlib, subprocess, re
 p=argparse.ArgumentParser();p.add_argument('--references',type=pathlib.Path,required=True);p.add_argument('--out',type=pathlib.Path,required=True);a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
-pins={'qcom-geni-se.c':'5c12fcf095cb89ee831b821b946b49105bf644124c49684fe87f2c980e7c8c42','qcom-geni-se.h':'df956a47e00206db42750a1c91e5f0bb7c0e401a44b2ba6e544b0b1578b29a50','pinctrl-msm.c':'a17131366821db3f16a17ab2e76f23d335776a78e2f094008e827059ad7a2bc9','pinctrl-sdm845.c':'2f36e5adfbdff65deccb46563f5810ee601065d13b13e9bd7297f467c06ffcf5','synaptics_driver_s3320.c':'f32fd7613ab83f3bcba675d7407b1ca4731643cca00346203582dd2f5ad628dd'}
+pins={'qcom-geni-se.c':'5c12fcf095cb89ee831b821b946b49105bf644124c49684fe87f2c980e7c8c42','qcom-geni-se.h':'df956a47e00206db42750a1c91e5f0bb7c0e401a44b2ba6e544b0b1578b29a50','pinctrl-msm.c':'a17131366821db3f16a17ab2e76f23d335776a78e2f094008e827059ad7a2bc9','pinctrl-sdm845-v2.c':'c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324','synaptics_driver_s3320.c':'f32fd7613ab83f3bcba675d7407b1ca4731643cca00346203582dd2f5ad628dd'}
 s={}
 for name,sha in pins.items():
  b=(a.references/name).read_bytes();assert hashlib.sha256(b).hexdigest()==sha,name;s[name]=b.decode()
@@ -10,8 +10,9 @@ def extract(text,needle):
  start=text.index(needle);at=text.index('{',start);depth=1;end=at+1
  while depth:depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]
-msm=s['pinctrl-msm.c'];syn=s['synaptics_driver_s3320.c'];soc=s['pinctrl-sdm845.c']
-for row in ['[49] = PINGROUP(49, NORTH, qup12,','[50] = PINGROUP(50, NORTH, qup12,','[88] = PINGROUP(88, SOUTH,','[99] = PINGROUP(99, NORTH,','[125] = PINGROUP(125, NORTH,']:assert row in soc,row
+msm=s['pinctrl-msm.c'];syn=s['synaptics_driver_s3320.c'];soc=s['pinctrl-sdm845-v2.c']
+assert '.compatible = \"qcom,sdm845-pinctrl-v2\"' in soc
+for row in ['[49] = PINGROUP(49, NORTH, qup12,','[50] = PINGROUP(50, NORTH, qup12,','[88] = PINGROUP(88, EAST,','[99] = PINGROUP(99, NORTH,','[125] = PINGROUP(125, EAST,']:assert row in soc,row
 assert re.search(r'\.intr_enable_bit\s*=\s*0,',soc)
 assert re.search(r'\.dir_conn_en_bit\s*=\s*8,',soc)
 assert 'val &= ~BIT(g->intr_enable_bit);' in extract(msm,'static void msm_gpio_irq_mask(')

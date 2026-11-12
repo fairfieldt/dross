@@ -7,7 +7,12 @@ acquisition refuses before the guard factory or hardware access. A failed or
 completed cold attempt cannot be retried through profile4.
 
 The actual cold pin, supply, reset and I2C operation has **not** been physically
-qualified. Host source/fault models and an AArch64 kernel build are the current
+qualified. Cold1 reached Vio and failed with a deferred external error: my
+earlier source oracle used the non-v2 pin table despite the actual v2 FDT.
+GPIO88 belongs at EAST3558000 and125 at EAST357d000, rather than the old
+SOUTH/NORTH pages. No PDT was read. Corrected source keeps strict readbacks,
+guards and failure custody; the next physical test is RO4 inventory only.
+ Host source/fault models and an AArch64 kernel build are the current
 validation. The parent owns physical qualification after reviewing the immutable
 manifest in `results/oneplus-6/port-20261111/touch/ownership/`.
 

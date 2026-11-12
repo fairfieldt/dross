@@ -22,7 +22,9 @@ Android inventory independently observed those controller/client addresses.
 Touch additionally needs wrapper1 master/slave AHB votes (GCC `0x5200c`
 bits20/21), SE vote bit26, halt `0x184d4`, RCG `0x184d8`, GPIO49/50 in `qup12`
 mode, VIO enable GPIO88, LDO28 VDD and its BOB input, and attention GPIO125.
-The board's touch pin state also configures GPIO99. Speaker uses GPIO89/90 in
+The board's touch pin state also configures GPIO99. The actual R11 v2 pinctrl
+table places GPIO88/125 in EAST and49/50/99 in NORTH; the non-v2 table must
+not be used for this FDT. Speaker uses GPIO89/90 in
 `qup4` mode. These are source-derived prerequisites, not measured power setup.
 
 `i2c::inventory` is read-only once the owner has made register access safe.

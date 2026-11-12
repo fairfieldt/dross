@@ -26,3 +26,11 @@ The platform owner, rather than this library, must reconcile stock firmware's
 live handoff with these descriptions before issuing powered capabilities.
 Android sysfs inventory confirms touch at `a90000.i2c/3-0020` and speaker at
 `890000.i2c/2-003a`; it does not prove loaded GENI firmware or sensor operation.
+
+The native OnePlus board uses the exact R11
+[`pinctrl-sdm845-v2.c`](https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845/blob/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/pinctrl/qcom/pinctrl-sdm845-v2.c)
+match `qcom,sdm845-pinctrl-v2`. Its SHA256 is
+`c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324`.
+GPIO88 and125 are EAST;49/50/99 NORTH. The prior non-v2 table is unsuitable
+for this FDT even though most register fields and some pin rows agree.
+Source oracles now test this compatible-to-table relationship explicitly.

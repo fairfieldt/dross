@@ -11,9 +11,10 @@ use qcom_platform::{
 };
 use spin::Mutex;
 const SCOPES: [(u64, u64); 3] = [(0x100000, 0x1f0000), (0xa90000, 0x4000), (0xac0000, 0x6000)];
-// R11 pinctrl-sdm845 PINGROUP: tile + 0x1000*gpio, CTL+0 and IO+4.
+// R11 pinctrl-sdm845-v2 PINGROUP (exact FDT compatible): tile + 0x1000*gpio, CTL+0 and IO+4.
 // See driver/qcom-geni/RO-TELEMETRY.md and the pinned C/source oracle.
-pub(super) const GPIO_PAGES: [u64; 5] = [0x3931000, 0x3932000, 0x3d58000, 0x3963000, 0x397d000];
+const PINCTRL_COMPATIBLE: &str = "qcom,sdm845-pinctrl-v2";
+pub(super) const GPIO_PAGES: [u64; 5] = [0x3931000, 0x3932000, 0x3558000, 0x3963000, 0x357d000];
 const INVENTORY: [u32; 7] = [0x40, 0x64, 0x68, 0x258, 0xe18, 0xe24, 0xe28];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NodeStatus {
@@ -116,7 +117,7 @@ fn touch_metadata(tree: &fdt::Fdt<'_>, se: &fdt::node::FdtNode<'_, '_>) -> Resul
         || !cells(&child, "synaptics,display-coords", &[1080, 2160])
         || !cells(&child, "synaptics,avdd-voltage", &[3008000, 3008000])
         || !cells(&child, "synaptics,avdd-current", &[20000])
-        || !compatible(&tlmm, "qcom,sdm845-pinctrl-v2")
+        || !compatible(&tlmm, PINCTRL_COMPATIBLE)
         || !cells(&tlmm, "reg", &[0x3400000, 0xc00000, 0x179900f0, 0x60])
         || !property(&tlmm, "reg-names", b"pinctrl_regs\0spi_cfg_regs\0")
         || !cells(&tlmm, "#gpio-cells", &[2])
@@ -393,8 +394,8 @@ pub(super) fn stable_telemetry(before: Telemetry, after: Telemetry) -> Result<()
         Err(Error::Busy)
     }
 }
-pub(super) fn read_gpio(mut read: impl FnMut(u64, u32) -> u32) -> [[u32; 2]; 5] {
-    GPIO_PAGES.map(|base| [read(base, 0), read(base, 4)])
+pub(super) fn read_gpio(mut read: impl FnMut(u64, u32) -> u32) -> [[u32; 3]; 5] {
+    GPIO_PAGES.map(|base| [read(base, 0), read(base, 4), read(base, 8)])
 }
 /// Already-copied CMDDB bytes only: never diagnostic hardware access.
 pub(super) fn report_command_db(db: &Database<'_>) {
@@ -437,7 +438,7 @@ pub(super) struct ControllerHeld {
     _resources: Resources,
     clock: ClockObservation,
     inventory: [u32; 7],
-    _telemetry: Option<(Telemetry, [[u32; 2]; 5])>,
+    _telemetry: Option<(Telemetry, [[u32; 3]; 5])>,
 }
 impl ControllerHeld {
     pub(super) fn cold_metadata(&self) -> Result<(), Error> {
@@ -522,7 +523,13 @@ pub(super) fn acquire(
             );
         }
         for (pin, raw) in [49, 50, 88, 99, 125].into_iter().zip(gpio) {
-            crate::println!("geni-ro: GPIO{} CTL={:08x} IO={:08x}", pin, raw[0], raw[1]);
+            crate::println!(
+                "geni-ro: GPIO{} CTL={:08x} IO={:08x} IRQ={:08x}",
+                pin,
+                raw[0],
+                raw[1],
+                raw[2]
+            );
         }
     }
     let after =
