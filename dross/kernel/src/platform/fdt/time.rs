@@ -21,6 +21,9 @@ pub fn ticks_at_ns(ns: u64) -> u64 {
 pub fn ticks_to_ns(t: u64) -> u64 {
     (t as u128 * 1_000_000_000 / tick_hz().max(1) as u128).min(u64::MAX as u128) as u64
 }
+// Keep the admitted urgent cutoff chain within its audited stack reserve.
+// Fresh emitted-code evidence: results/apple-m2/20261110-preflight/cutoff-root-integration/.
+#[inline(always)]
 pub fn now_ns() -> u64 {
     if tick_hz() == 0 {
         0

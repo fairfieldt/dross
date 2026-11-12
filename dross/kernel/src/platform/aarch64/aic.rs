@@ -139,25 +139,60 @@ pub fn dispatch() {
     }
 }
 
+fn fiq_sources() -> (u64, u64) {
+    let ipi;
+    let timer;
+    unsafe {
+        asm!("mrs {ipi},s3_5_c15_c1_1","mrs {timer},cntv_ctl_el0",ipi=out(reg)ipi,timer=out(reg)timer)
+    }
+    (ipi, timer)
+}
+fn clear_fiq_ipi() {
+    unsafe { asm!("msr s3_5_c15_c1_1,{pending}","isb",pending=in(reg)1u64) }
+}
 pub fn dispatch_fiq() {
-    let ipi: u64;
-    let timer: u64;
-    unsafe { asm!("mrs {ipi}, s3_5_c15_c1_1", "mrs {timer}, cntv_ctl_el0", ipi = out(reg) ipi, timer = out(reg) timer); }
+    dispatch_fiq_inner(false)
+}
+pub fn dispatch_fiq_urgent() {
+    dispatch_fiq_inner(true)
+}
+fn dispatch_fiq_inner(urgent: bool) {
+    // Preserve an enclosing guarded window across the complete urgent body.
+    let previous = urgent.then(crate::cpu::cutoff_enter);
+    // Deep-window delivery is CPU0 only. Terminal failures cannot format a
+    // panic or acquire ordinary locks held by the interrupted kernel work.
+    if urgent && crate::cpu::index() != 0 {
+        crate::cpu::halt_forever();
+    }
+    let (ipi, timer) = fiq_sources();
     let mut handled = false;
     if timer & 7 == 5 {
-        let entry_ns=crate::time::now_ns();
+        let entry_ns = crate::time::now_ns();
         crate::generic_timer::fired();
         crate::board::audio_cutoff::timer_irq(entry_ns);
-        handled=true;
+        handled = true;
     }
     if ipi & 1 != 0 {
-        unsafe { asm!("msr s3_5_c15_c1_1, {pending}", "isb", pending = in(reg) 1u64); }
+        clear_fiq_ipi();
         crate::barrier::acknowledge();
+        crate::board::audio_cutoff::service_pending();
         crate::sched::request_resched();
         handled = true;
     }
-    if timer & 7 == 5 { crate::sched::timer_interrupt(); }
-    assert!(handled, "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}");
+    if timer & 7 == 5 {
+        super::fiq::defer_timer();
+    }
+    if !urgent {
+        super::drain_deferred_fiq();
+    }
+    if urgent && !handled {
+        crate::cpu::halt_forever();
+    }
+    assert!(
+        handled,
+        "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}"
+    );
+    if let Some(previous) = previous { crate::cpu::cutoff_restore(previous); }
 }
 
 pub fn send_ipi(affinity: u32, sgi: u64) {
