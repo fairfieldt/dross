@@ -112,11 +112,16 @@ fn main(handle: Handle) -> i32 {
         "RMTFS genuine files/WLFW {result:?} elapsed_ns={}",
         sys::clock().saturating_sub(start)
     );
-    match result {
-        Ok(session) => {
+    let Ok(session) = result else { retain_until_reset() };
+    // Copy engines, HTC and WMI in their own watchdog window after mission mode.
+    let started = sys::wlan_start(session);
+    println!("RMTFS WLAN start {started:?} elapsed_ns={}", sys::clock().saturating_sub(start));
+    match started {
+        Ok(_) => {
             let _ = sys::close(session);
             0
         }
+        // The copy engines may own retained buffers: keep everything until reset.
         Err(_) => retain_until_reset(),
     }
 }

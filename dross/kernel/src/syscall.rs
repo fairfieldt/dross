@@ -1821,6 +1821,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::WLAN_START => {
+            if a[1..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                crate::board::qcom_wlfw::wlan_start(&session,&p)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::WLFW_DISCOVER => {
             let mut inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]

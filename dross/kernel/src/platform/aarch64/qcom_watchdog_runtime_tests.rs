@@ -238,7 +238,9 @@ fn wlfw_window_is_one_shot_needs_six_seconds_and_takes_what_is_left_up_to_ten() 
     c.complete(t, 2_000_000_000).unwrap();
     assert_eq!(c.borrow_wlfw_discovery(2_000_000_000), Err(Error::AccessDenied));
     assert_eq!(m.borrow().words[2], 1);
-    assert_eq!(m.borrow().writes, writes);
+    // Its healthy completion is the one WLFW pet (see the WLAN start tests).
+    assert_eq!(m.borrow().writes.len(), writes.len() + 1);
+    assert_eq!(m.borrow().writes[writes.len()].0, wdt::RESET);
 
     // Later, the window ends one margin before the boot guard's bark.
     let (mut c, m) = fixture();
@@ -403,4 +405,47 @@ fn touch_pets_stop_sixty_seconds_after_arming() {
     }
     assert!(c.armed_at < TOUCH_PET_SPAN_NS);
     assert!(now < TOUCH_PET_SPAN_NS + 16_000_000_000, "the window still ends");
+}
+
+#[test]
+fn a_healthy_wlfw_completion_pets_once_for_one_wlan_start_window() {
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    assert_eq!(c.borrow_wlan_start(1_000_000_000), Err(Error::AccessDenied), "only after WLFW");
+    at(&m, 6_000_000_000);
+    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
+    at(&m, 11_000_000_000);
+    c.complete(t, 11_000_000_000).unwrap();
+    assert_eq!(resets(&m), armed + 1);
+    assert_eq!(c.armed_at, 11_000_000_000);
+    ticks(&m, 1_000_000);
+    let w = c.borrow_wlan_start(11_001_000_000).unwrap();
+    assert_eq!((w.kind, w.expires), (Kind::WlanStart, 21_001_000_000));
+    // The WLAN window itself never pets and is one-shot.
+    ticks(&m, 5_000_000_000);
+    c.complete(w, 16_000_000_000).unwrap();
+    assert_eq!(resets(&m), armed + 1);
+    assert_eq!(c.borrow_wlan_start(16_000_000_000), Err(Error::AccessDenied));
+}
+#[test]
+fn wlan_start_waits_for_the_pet_to_be_seen_and_needs_three_seconds() {
+    let (mut c, m) = fixture();
+    m.borrow_mut().delay_reset = true;
+    at(&m, 6_000_000_000);
+    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
+    at(&m, 11_000_000_000);
+    c.complete(t, 11_000_000_000).unwrap();
+    assert_eq!(c.borrow_wlan_start(11_000_000_000), Err(Error::ShouldWait));
+    assert!(!c.wlan_start_used);
+    ticks(&m, 2_000_000);
+    assert!(c.borrow_wlan_start(11_002_000_000).is_ok());
+    // An abandoned (failed) WLFW start-up never pets: little is left at 11 s.
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    at(&m, 6_000_000_000);
+    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
+    c.abandon(t);
+    assert_eq!(resets(&m), armed);
+    at(&m, 11_000_000_000);
+    assert!(c.borrow_wlan_start(11_000_000_000).is_err());
 }

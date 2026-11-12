@@ -60,6 +60,9 @@ pub mod sys {
     /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
     /// No packet, service, address or timing operand; any failure quarantines.
     pub const ADSP_CORE_STATE:u64=130;
+    /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
+    /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
+    pub const WLAN_START:u64=131;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

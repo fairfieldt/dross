@@ -42,6 +42,12 @@ const TOUCH_PET_AFTER_NS: u64 = 2_000_000_000;
 const TOUCH_PET_SPAN_NS: u64 = 60_000_000_000;
 // Counter ticks a fresh reset may show beyond the time since the pet.
 const PET_SLACK_TICKS: u64 = 64;
+// WLAN start-up after FW_READY (copy engines, HTC, WMI) needs more than what is
+// left of the boot guard. A healthily completed WLFW start-up is proven
+// progress; it pets once, within the same 60 s span, and one nonrenewable WLAN
+// start window of up to 10 s (at least 3 s) follows. Nothing else changes.
+const WLAN_START_BUDGET_NS: u64 = 10_000_000_000;
+const WLAN_START_MIN_NS: u64 = 3_000_000_000;
 const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
 const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
@@ -61,6 +67,7 @@ enum Kind {
     TouchDiscover,
     TouchConfigure,
     TouchPoll,
+    WlanStart,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -91,6 +98,7 @@ struct Core<R> {
     mss_used: bool,
     adsp_used:bool,
     wlfw_used: bool,
+    wlan_start_used: bool,
     rmtfs_used:bool,
     ready: bool,
     state: State,
@@ -127,6 +135,7 @@ impl<R: Registers> Core<R> {
             mss_used: false,
             adsp_used:false,
             wlfw_used: false,
+            wlan_start_used: false,
             rmtfs_used:false,
             ready: false,
             state: State::Armed,
@@ -278,6 +287,29 @@ impl<R: Registers> Core<R> {
         self.wlfw_used = true;
         Ok(ticket)
     }
+    /// One WLAN start window after the WLFW pet; ShouldWait while its reset is unseen.
+    fn borrow_wlan_start(&mut self, now: u64) -> Result<Ticket, Error> {
+        if !self.ready {
+            return Err(Error::NotSupported);
+        }
+        if self.wlan_start_used || !self.wlfw_used {
+            return Err(Error::AccessDenied);
+        }
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        if self.rearm.is_some() {
+            return Err(Error::ShouldWait);
+        }
+        let budget = remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(WLAN_START_BUDGET_NS);
+        if budget < WLAN_START_MIN_NS {
+            return Err(Error::TimedOut);
+        }
+        let ticket = self.reserve(Kind::WlanStart, now, budget, remaining)?;
+        self.wlan_start_used = true;
+        Ok(ticket)
+    }
     fn verify(&mut self, ticket: Ticket, now: u64, deadline: u64) -> Result<(), Error> {
         if self.active != Some(ticket) || ticket.epoch != self.epoch {
             return self.fail(Error::AccessDenied);
@@ -303,11 +335,9 @@ impl<R: Registers> Core<R> {
         // Return custody to the global guard. The actual WDT stays armed;
         // no ENABLE write or disarm. Only a completed touch poll may pet.
         self.active = None;
-        if ticket.kind == Kind::TouchPoll
-            && self.rearm.is_none()
-            && now - self.armed_at >= TOUCH_PET_AFTER_NS
-            && now - self.origin < TOUCH_PET_SPAN_NS
-        {
+        let touch = ticket.kind == Kind::TouchPoll && now - self.armed_at >= TOUCH_PET_AFTER_NS;
+        let wlfw = ticket.kind == Kind::WlfwDiscovery && !self.wlan_start_used;
+        if (touch || wlfw) && self.rearm.is_none() && now - self.origin < TOUCH_PET_SPAN_NS {
             match self.owner.pet() {
                 Ok(readback) if readback.reset_observed() => {
                     self.armed_at = now;
@@ -636,6 +666,18 @@ pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
         ticket,
         completed: false,
     })
+}
+/// The one WLAN start window, after the healthy WLFW completion's pet is seen.
+/// Waits at most 200 ms (CPU counter only) for that reset to become visible.
+pub(super) fn borrow_wlan_start() -> Result<FiniteGuard, Error> {
+    let start = crate::time::now_ns();
+    for _ in 0..10_000_000u32 {
+        match with_core(|core| core.borrow_wlan_start(crate::time::now_ns())) {
+            Err(Error::ShouldWait) if crate::time::now_ns().saturating_sub(start) < 200_000_000 => core::hint::spin_loop(),
+            result => return result.map(|ticket| FiniteGuard { ticket, completed: false }),
+        }
+    }
+    Err(Error::TimedOut)
 }
 /// Fixed metadata-only operation; not ADSP power/PAS authority. The consumer
 /// retains this actual ticket through shared-lock release and page publication.

@@ -397,6 +397,10 @@ pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Han
 pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->Result<Handle>{
     syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,backing.0 as u64,board.0 as u64,0,0]).map(|h|Handle(h as u32))
 }
+/// WLAN start-up after mission mode on a ready WLFW session; returns the WMI ready status.
+pub fn wlan_start(session:Handle)->Result<u64>{
+    syscall(n::WLAN_START,[session.0 as u64,0,0,0,0,0])
+}
 /// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
 /// power/PAS, shared-memory write, payload or caller-selected range returns.
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {

@@ -892,6 +892,9 @@ fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved
 
 #[path = "qcom_rmtfs_services.rs"]
 mod native_files;
+#[path = "qcom_wlan_start.rs"]
+mod start;
+pub(crate) use start::start as wlan_start;
 #[path = "qcom_rfsa_buffer.rs"]
 pub(crate) mod rfsa;
 

@@ -337,7 +337,16 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     link.complete_after_healthy_operation().unwrap();
     drop(link);
     assert!(runtime::borrow_wlfw_discovery().is_err());
-    assert_eq!(RESETS.load(Ordering::SeqCst), 1);
+    // A healthy WLFW completion is the one pet, for the one WLAN start window.
+    assert_eq!(RESETS.load(Ordering::SeqCst), 2);
+    let mut wlan = runtime::borrow_wlan_start().unwrap();
+    let now = time::now_ns();
+    assert!(wlan.deadline() > now + 3_000_000_000 && wlan.deadline() <= now + 10_000_000_000);
+    wlan.verify_deadline(now, wlan.deadline()).unwrap();
+    wlan.complete_after_healthy_operation().unwrap();
+    drop(wlan);
+    assert!(runtime::borrow_wlan_start().is_err());
+    assert_eq!(RESETS.load(Ordering::SeqCst), 2);
     unsafe {
         assert_eq!((*WORDS.0.get())[2], 1);
         (*WORDS.0.get())[4] = 0;

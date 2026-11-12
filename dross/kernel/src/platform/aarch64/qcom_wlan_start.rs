@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! WLAN start-up after mission mode, in ath10k_core_start order (Linux v6.12):
+//! private Apps-SMMU bank for stream 0x40, copy-engine rings (ath10k_ce_alloc_rri,
+//! init_pipes, enable_interrupts, rx_post), the twelve CE interrupts, HTC ready,
+//! HTT and WMI connect, SETUP_COMPLETE_EX, WMI service ready, init and ready.
+//! Runs in its own watchdog window (borrow_wlan_start) and keeps serving the
+//! modem's file requests through the WLFW session each iteration.
+//!
+//! Everything the device may reach (domain, arena, chunks, interrupt bindings)
+//! is retained until reset on every path: the copy engines may still own it.
+use super::{RETAINED, Scoped, Session, convert, live, mss_error};
+use crate::{iommu, ipc::Notification, irq::Interrupt, memory::Memory, process::Process};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::mem::ManuallyDrop;
+use dross_abi::{Error, dma, io};
+use wcn3990::{
+    copy_engine::{self, Arena, Engine},
+    htc::{self, Htc},
+    snoc::regs,
+    wmi,
+};
+
+/// Device address of the CE arena; host memory chunks follow it.
+const ARENA_IOVA: u64 = 0x1000_0000;
+const ARENA_BYTES: u64 = 512 << 10;
+const CHUNK_IOVA: u64 = 0x1100_0000;
+const CHUNK_LIMIT: u64 = 8 << 20;
+/// GIC INTIDs of SPI 414-425 (stock qcom,icnss interrupts, mainline LEVEL_HIGH).
+const CE_IRQ_BASE: u32 = 414 + 32;
+/// Time kept after the start-up deadline for the report and guard completion.
+const MARGIN_NS: u64 = 300_000_000;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, PartialOrd, Ord)]
+enum Stage {
+    #[default]
+    Smmu,
+    Rings,
+    HtcReady,
+    HtcConnect,
+    ServiceReady,
+    HostMemory,
+    WmiReady,
+}
+
+struct Mmio {
+    ce: u64,
+    shadow: u64,
+    stray: bool,
+}
+impl Mmio {
+    fn map() -> Self {
+        Self {
+            ce: crate::mem::map_mmio(regs::MEMBASE + u64::from(regs::CE0), 0xd000),
+            shadow: crate::mem::map_mmio(regs::MEMBASE + 0x32000, 0x1000),
+            stray: false,
+        }
+    }
+    fn address(&mut self, offset: u32) -> Option<u64> {
+        if (regs::CE0..regs::CE0 + 0xd000).contains(&offset) && offset & 3 == 0 {
+            Some(self.ce + u64::from(offset - regs::CE0))
+        } else if (0x32000..0x32040).contains(&offset) && offset & 3 == 0 {
+            Some(self.shadow + u64::from(offset - 0x32000))
+        } else {
+            self.stray = true;
+            None
+        }
+    }
+}
+impl copy_engine::Registers for Mmio {
+    fn read(&mut self, offset: u32) -> u32 {
+        self.address(offset).map_or(0xffff_ffff, io::read32)
+    }
+    fn write(&mut self, offset: u32, value: u32) {
+        if let Some(at) = self.address(offset) {
+            // Descriptors and buffers in the NC arena are visible before the index.
+            crate::dma_noncached::barrier();
+            io::write32(at, value);
+        }
+    }
+}
+struct NcArena {
+    memory: Arc<Memory>,
+    fault: bool,
+}
+impl Arena for NcArena {
+    fn iova(&self) -> u64 {
+        ARENA_IOVA
+    }
+    fn len(&self) -> usize {
+        self.memory.size() as usize
+    }
+    fn read(&mut self, offset: usize, out: &mut [u8]) {
+        if self.memory.read(offset as u64, out).is_err() {
+            self.fault = true;
+            out.fill(0);
+        }
+    }
+    fn write(&mut self, offset: usize, bytes: &[u8]) {
+        if self.memory.write(offset as u64, bytes).is_err() {
+            self.fault = true;
+        }
+    }
+}
+#[derive(Default)]
+struct Seen {
+    irqs: [u32; 12],
+    rx: [u32; 12],
+    htt: u32,
+    wmi_events: u32,
+    dropped: u32,
+    last_event: u32,
+}
+fn report_fail(stage: Stage, e: Error, started: u64, seen: &Seen, engine: Option<&Engine>) -> Error {
+    let c = engine.map(|e| e.counters).unwrap_or_default();
+    crate::println!(
+        "wlan-start: rx={} tx={}/{} irqs={} htt={} wmi={} last={:#x} dropped={}",
+        c.received,
+        c.send_done,
+        c.sent,
+        seen.irqs.iter().sum::<u32>(),
+        seen.htt,
+        seen.wmi_events,
+        seen.last_event,
+        seen.dropped
+    );
+    crate::println!("wlan-start: FAIL stage={stage:?} {e:?} t={}ms", crate::time::now_ns().saturating_sub(started) / 1_000_000);
+    e
+}
+fn mac(m: [u8; 6]) -> String {
+    m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+/// WLAN_START on a ready WLFW session: one bounded attempt per boot.
+pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u64, Error> {
+    session.verify(process)?;
+    let mut guard = super::qcom_watchdog_runtime::borrow_wlan_start().inspect_err(|e| {
+        crate::println!("wlan-start: no watchdog window {e:?}");
+    })?;
+    let started = crate::time::now_ns();
+    let end = guard.deadline().saturating_sub(MARGIN_NS);
+    crate::println!("wlan-start: window {}ms", end.saturating_sub(started) / 1_000_000);
+    let mut seen = Seen::default();
+    let mut stage = Stage::Smmu;
+    let mut runtime = session.runtime.lock();
+    if super::rfsa::transaction_busy() {
+        return Err(Error::Busy);
+    }
+    let mut retained = RETAINED.lock();
+    let mss = retained.as_mut().ok_or(Error::AccessDenied)?;
+    if mss.epoch != session.epoch {
+        return Err(Error::AccessDenied);
+    }
+    let backend = mss.startup.running_backend().map_err(mss_error)?;
+    live(&mut backend.owned, process)?;
+
+    // Stage 1: own Apps-SMMU bank for stream 0x40 (smmu_wlan.rs).
+    match iommu::register_wlan() {
+        Ok(_) | Err(Error::Busy) => {}
+        Err(e) => return Err(report_fail(stage, e, started, &seen, None)),
+    }
+    let domain = ManuallyDrop::new(iommu::SmmuDomain::new_wlan().map_err(|e| report_fail(stage, e, started, &seen, None))?);
+    let memory = Arc::new(Memory::dma_noncached(ARENA_BYTES).map_err(|e| report_fail(stage, e, started, &seen, None))?);
+    let _pinned = ManuallyDrop::new(memory.clone());
+    domain
+        .map(memory.clone(), 0, ARENA_BYTES, ARENA_IOVA, dma::READ | dma::WRITE)
+        .map_err(|e| report_fail(stage, e, started, &seen, None))?;
+
+    // Stage 2: rings and interrupts (hif_power_up tail, then hif_start).
+    stage = Stage::Rings;
+    let mut engine = Engine::new(ARENA_BYTES as usize).map_err(|e| report_fail(stage, convert(e), started, &seen, None))?;
+    let mut mmio = Mmio::map();
+    let mut arena = NcArena { memory, fault: false };
+    engine.power_up(&mut mmio, &mut arena).map_err(|e| report_fail(stage, convert(e), started, &seen, None))?;
+    let notification = Arc::new(Notification::new()?);
+    let mut bindings = ManuallyDrop::new(Vec::new());
+    for ce in 0..12u32 {
+        crate::irq::configure(CE_IRQ_BASE + ce, false);
+        match Interrupt::bind(CE_IRQ_BASE + ce, 0, notification.clone(), 1 << ce) {
+            Ok(b) => bindings.push(b),
+            Err(e) => return Err(report_fail(stage, e, started, &seen, Some(&engine))),
+        }
+    }
+    let posted = engine.post_receive(&mut mmio, &mut arena).map_err(|e| report_fail(stage, convert(e), started, &seen, Some(&engine)))?;
+    if mmio.stray || arena.fault {
+        return Err(report_fail(stage, Error::OutOfRange, started, &seen, Some(&engine)));
+    }
+    crate::println!("wlan-ce: rings up arena={ARENA_IOVA:#x}+{ARENA_BYTES:#x} posted={posted}");
+
+    stage = Stage::HtcReady;
+    let mut htc = Htc::new().map_err(convert)?;
+    let mut service: Option<wmi::ServiceReady> = None;
+    let mut chunks: Vec<wmi::Chunk> = Vec::new();
+    let mut chunk_memory = ManuallyDrop::new(Vec::new());
+    let mut wmi_pending: Option<Vec<u8>> = None;
+    let result = (|| -> Result<wmi::Ready, Error> {
+        for _ in 0..1_000_000 {
+            let now = crate::time::now_ns();
+            if now >= end {
+                return Err(Error::TimedOut);
+            }
+            guard.verify_deadline(now, guard.deadline())?;
+            live(&mut backend.owned, process)?;
+            // Keep the modem's RMTFS/RFSA/TFTP service going.
+            {
+                let inner = &mut *backend.owned;
+                inner.glink.as_mut().ok_or(Error::Busy)?.refresh_rx(&inner.smem).map_err(convert)?;
+            }
+            runtime.doorbell.rearm();
+            let inner = &mut **runtime;
+            let mut edge = Scoped {
+                owned: &mut backend.owned,
+                guard: &guard,
+                deadline: end,
+                process,
+                rfsa: &inner.rfsa,
+                file_deadline: None,
+            };
+            inner.protocol.poll(&mut edge).map_err(convert)?;
+            drop(edge);
+            // CE interrupts: count, clear copy-complete status, re-enable.
+            let bits = notification.take_pending_bits();
+            for ce in 0..12 {
+                if bits & (1 << ce) != 0 {
+                    seen.irqs[ce] += 1;
+                    engine.clear_interrupt(&mut mmio, ce);
+                    bindings[ce].ack();
+                }
+            }
+            for ce in [0, 3] {
+                engine.completed_sends(&mut mmio, &mut arena, ce).map_err(convert)?;
+            }
+            for ce in Engine::receive_pipes() {
+                while let Some(bytes) = engine.receive(&mut mmio, &mut arena, ce).map_err(convert)? {
+                    seen.rx[ce] += 1;
+                    if ce == 5 {
+                        seen.htt += 1;
+                        continue;
+                    }
+                    // ath10k drops frames for unconnected endpoints and unsolicited
+                    // control messages with a warning; so do we, counted.
+                    let frame = match htc.receive(&bytes) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => continue,
+                        Err(wcn3990::Error::Correlation) => {
+                            seen.dropped += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(convert(e)),
+                    };
+                    if htc.wmi.is_some_and(|w| w.eid == frame.eid) {
+                        let (id, body) = wmi::event(&frame.payload).map_err(convert)?;
+                        seen.wmi_events += 1;
+                        seen.last_event = id;
+                        match id {
+                            wmi::SERVICE_READY_EVENTID if service.is_none() => {
+                                let s = wmi::service_ready(body).map_err(convert)?;
+                                crate::println!(
+                                    "wlan-wmi: service ready fw={:#x} abi={:#x}/{} rf={} phy={:#x} reqs={} chans={}",
+                                    s.fw_build,
+                                    s.abi[0],
+                                    s.abi[1],
+                                    s.num_rf_chains,
+                                    s.phy_capability,
+                                    s.mem_reqs.len(),
+                                    s.max_num_scan_chans
+                                );
+                                // ath10k_wmi_event_service_ready_work host memory.
+                                let mut iova = CHUNK_IOVA;
+                                for r in &s.mem_reqs {
+                                    let bytes = u64::from(r.bytes().map_err(convert)?);
+                                    crate::println!("wlan-wmi: mem req id={} units={} size={}", r.req_id, r.units(), r.unit_size);
+                                    let pages = bytes.div_ceil(4096) * 4096;
+                                    if pages == 0 || iova + pages > CHUNK_IOVA + CHUNK_LIMIT {
+                                        return Err(Error::NoResources);
+                                    }
+                                    let m = Arc::new(Memory::dma_noncached(pages)?);
+                                    chunk_memory.push(m.clone());
+                                    domain.map(m, 0, pages, iova, dma::READ | dma::WRITE)?;
+                                    chunks.push(wmi::Chunk { req_id: r.req_id, address: iova, bytes: bytes as u32 });
+                                    iova += pages;
+                                }
+                                let body = wmi::init(&s, &chunks).map_err(convert)?;
+                                wmi_pending = Some(wmi::command(wmi::INIT_CMDID, &body));
+                                service = Some(s);
+                            }
+                            wmi::READY_EVENTID if service.is_some() && wmi_pending.is_none() => {
+                                return wmi::ready(body).map_err(convert);
+                            }
+                            _ => {}
+                        }
+                    } else if htc.htt.is_some_and(|h| h.eid == frame.eid) {
+                        seen.htt += 1;
+                    }
+                }
+            }
+            while let Some(out) = htc.next().map_err(convert)? {
+                engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
+            }
+            if let (Some(cmd), Some(w)) = (wmi_pending.as_ref(), htc.wmi) {
+                match htc.send(w.eid, cmd) {
+                    Ok(out) => {
+                        engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
+                        crate::println!("wlan-wmi: init sent chunks={} bytes={}", chunks.len(), cmd.len());
+                        wmi_pending = None;
+                    }
+                    Err(wcn3990::Error::Busy) => {}
+                    Err(e) => return Err(convert(e)),
+                }
+            }
+            if mmio.stray || arena.fault {
+                return Err(Error::OutOfRange);
+            }
+            let next = match (htc.stage(), service.is_some(), wmi_pending.is_some()) {
+                (htc::Stage::WaitReady, ..) => Stage::HtcReady,
+                (htc::Stage::Started, false, _) => Stage::ServiceReady,
+                (htc::Stage::Started, true, true) => Stage::HostMemory,
+                (htc::Stage::Started, true, false) => Stage::WmiReady,
+                _ => Stage::HtcConnect,
+            };
+            if next != stage {
+                if stage == Stage::HtcReady {
+                    let r = htc.ready.unwrap_or_default();
+                    crate::println!(
+                        "wlan-htc: ready credits={} size={} eps={} v={:?} t={}ms",
+                        r.credit_count,
+                        r.credit_size,
+                        r.max_endpoints,
+                        r.version,
+                        crate::time::now_ns().saturating_sub(started) / 1_000_000
+                    );
+                }
+                if next == Stage::ServiceReady {
+                    crate::println!(
+                        "wlan-htc: htt eid={} wmi eid={} started",
+                        htc.htt.map_or(0, |c| c.eid),
+                        htc.wmi.map_or(0, |c| c.eid)
+                    );
+                }
+                stage = next;
+            }
+            super::super::wait_before_poll(crate::time::now_ns() / 1000 + 1000, end, crate::time::now_ns).map_err(mss_error)?;
+        }
+        Err(Error::TimedOut)
+    })();
+    let c = engine.counters;
+    let irqs: u32 = seen.irqs.iter().sum();
+    match result {
+        Ok(ready) => {
+            crate::println!(
+                "wlan-wmi: ready mac={} status={} sw={:#x} abi={}",
+                mac(ready.mac),
+                ready.status,
+                ready.sw_version,
+                ready.abi_version
+            );
+            crate::println!(
+                "wlan-start: rx={} tx={}/{} irqs={} htt={} wmi={}",
+                c.received,
+                c.send_done,
+                c.sent,
+                irqs,
+                seen.htt,
+                seen.wmi_events
+            );
+            guard.complete_after_healthy_operation()?;
+            crate::println!(
+                "wlan-start: PASS WMI_READY t={}ms",
+                crate::time::now_ns().saturating_sub(started) / 1_000_000
+            );
+            Ok(u64::from(ready.status))
+        }
+        Err(e) => {
+            if seen.rx.iter().any(|n| *n != 0) {
+                let per: Vec<String> = seen.rx.iter().map(|n| format!("{n}")).collect();
+                crate::println!("wlan-start: rx per CE {}", per.join(","));
+            }
+            Err(report_fail(stage, e, started, &seen, Some(&engine)))
+        }
+    }
+}
