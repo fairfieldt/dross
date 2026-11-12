@@ -1,0 +1,317 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -151,3 +151,7 @@
+     "cfg(mio_unsupported_force_poll_poll)",
+     "cfg(mio_unsupported_force_waker_pipe)",
+ ]
++
++[target.'cfg(target_os = "dross")'.dependencies.dross-rt]
++path = "../../../../../user/rt"
++default-features = false
+--- a/src/sys/mod.rs
++++ b/src/sys/mod.rs
+@@ -14,6 +14,7 @@
+ //! * `Waker`: see [`crate::Waker`].
+ 
+ cfg_os_poll! {
++    #[cfg(not(target_os = "dross"))]
+     macro_rules! debug_detail {
+         (
+             $type: ident ($event_type: ty), $test: path,
+@@ -61,6 +62,12 @@
+     pub use self::unix::*;
+ }
+ 
++#[cfg(target_os = "dross")]
++cfg_os_poll! {
++    mod dross;
++    pub(crate) use self::dross::*;
++}
++
+ #[cfg(windows)]
+ cfg_os_poll! {
+     mod windows;
+--- a/src/sys/shell/mod.rs
++++ b/src/sys/shell/mod.rs
+@@ -103,3 +103,12 @@
+         }
+     }
+ }
++
++cfg_io_source! {
++#[cfg(target_os = "dross")]
++impl IoSourceState {
++    pub fn register<T>(&mut self, _: &crate::Registry, _: crate::Token, _: crate::Interest, _: &T) -> std::io::Result<()> { os_required!() }
++    pub fn reregister<T>(&mut self, _: &crate::Registry, _: crate::Token, _: crate::Interest, _: &T) -> std::io::Result<()> { os_required!() }
++    pub fn deregister(&mut self, _: &crate::Registry) -> std::io::Result<()> { os_required!() }
++}
++}
+--- a/src/io_source.rs
++++ b/src/io_source.rs
+@@ -7,7 +7,7 @@
+ use std::os::hermit::io::AsRawFd;
+ #[cfg(windows)]
+ use std::os::windows::io::AsRawSocket;
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "dross")))]
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::{fmt, io};
+ 
+@@ -37,7 +37,7 @@
+ pub struct IoSource<T> {
+     state: IoSourceState,
+     inner: T,
+-    #[cfg(debug_assertions)]
++    #[cfg(all(debug_assertions, not(target_os = "dross")))]
+     selector_id: SelectorId,
+ }
+ 
+@@ -47,7 +47,7 @@
+         IoSource {
+             state: IoSourceState::new(),
+             inner: io,
+-            #[cfg(debug_assertions)]
++            #[cfg(all(debug_assertions, not(target_os = "dross")))]
+             selector_id: SelectorId::new(),
+         }
+     }
+@@ -119,7 +119,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.associate(registry)?;
+         self.state
+             .register(registry, token, interests, self.inner.as_raw_fd())
+@@ -131,14 +131,14 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.check_association(registry)?;
+         self.state
+             .reregister(registry, token, interests, self.inner.as_raw_fd())
+     }
+ 
+     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.remove_association(registry)?;
+         self.state.deregister(registry, self.inner.as_raw_fd())
+     }
+@@ -155,7 +155,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.associate(registry)?;
+         self.state
+             .register(registry, token, interests, self.inner.as_raw_socket())
+@@ -167,13 +167,13 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.check_association(registry)?;
+         self.state.reregister(registry, token, interests)
+     }
+ 
+     fn deregister(&mut self, _registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.remove_association(_registry)?;
+         self.state.deregister()
+     }
+@@ -190,7 +190,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.associate(registry)?;
+         registry
+             .selector()
+@@ -203,7 +203,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.check_association(registry)?;
+         registry
+             .selector()
+@@ -211,7 +211,7 @@
+     }
+ 
+     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "dross")))]
+         self.selector_id.remove_association(registry)?;
+         registry.selector().deregister(self.inner.as_raw_fd() as _)
+     }
+@@ -227,13 +227,13 @@
+ }
+ 
+ /// Used to associate an `IoSource` with a `sys::Selector`.
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "dross")))]
+ #[derive(Debug)]
+ struct SelectorId {
+     id: AtomicUsize,
+ }
+ 
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "dross")))]
+ impl SelectorId {
+     /// Value of `id` if `SelectorId` is not associated with any
+     /// `sys::Selector`. Valid selector ids start at 1.
+@@ -301,7 +301,7 @@
+     }
+ }
+ 
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "dross")))]
+ impl Clone for SelectorId {
+     fn clone(&self) -> SelectorId {
+         SelectorId {
+@@ -309,3 +309,16 @@
+         }
+     }
+ }
++
++#[cfg(target_os = "dross")]
++impl<T: std::os::dross::net::SocketExt> event::Source for IoSource<T> {
++    fn register(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
++        self.state.register(registry, token, interests, &self.inner)
++    }
++    fn reregister(&mut self, registry: &Registry, token: Token, interests: Interest) -> io::Result<()> {
++        self.state.reregister(registry, token, interests, &self.inner)
++    }
++    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
++        self.state.deregister(registry)
++    }
++}
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -13,7 +13,7 @@
+ };
+ 
+ use crate::io_source::IoSource;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(all(not(target_os = "dross"), not(all(target_os = "wasi", target_env = "p1"))))]
+ use crate::sys::tcp::{connect, new_for_addr};
+ use crate::{event, Interest, Registry, Token};
+ 
+@@ -54,6 +54,17 @@
+ }
+ 
+ impl TcpStream {
++    /// Borrow the real native standard-library socket without a raw descriptor.
++    #[cfg(target_os = "dross")]
++    pub fn as_std(&self) -> &net::TcpStream { &self.inner }
++
++    /// Admit a native nonblocking connection through the delegated TCP factory.
++    #[cfg(target_os = "dross")]
++    pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
++        use std::os::dross::net::TcpStreamExt;
++        net::TcpStream::connect_nonblocking(&addr).map(Self::from_std)
++    }
++
+     /// Create a new TCP stream and issue a non-blocking connect to the
+     /// specified address.
+     ///
+@@ -87,7 +98,7 @@
+     /// entries in the routing cache.
+     ///
+     /// [write interest]: Interest::WRITABLE
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(all(not(target_os = "dross"), not(all(target_os = "wasi", target_env = "p1"))))]
+     pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -467,6 +478,9 @@
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::TcpStream which ensures that we actually pass in a valid file
+         // descriptor/socket
++        #[cfg(target_os = "dross")]
++        { stream.inner.into_inner() }
++        #[cfg(not(target_os = "dross"))]
+         unsafe {
+             #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+             {
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -19,7 +19,7 @@
+     all(target_os = "wasi", not(target_env = "p1"))
+ ))]
+ use crate::sys::tcp::set_reuseaddr;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(all(not(target_os = "dross"), not(all(target_os = "wasi", target_env = "p1"))))]
+ use crate::sys::tcp::{bind, listen, new_for_addr};
+ use crate::{event, sys, Interest, Registry, Token};
+ 
+@@ -54,6 +54,18 @@
+ }
+ 
+ impl TcpListener {
++    /// Borrow the real native standard-library socket without a raw descriptor.
++    #[cfg(target_os = "dross")]
++    pub fn as_std(&self) -> &net::TcpListener { &self.inner }
++
++    /// Bind a native listener through the delegated TCP factory.
++    #[cfg(target_os = "dross")]
++    pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
++        let listener = net::TcpListener::bind(addr)?;
++        listener.set_nonblocking(true)?;
++        Ok(Self::from_std(listener))
++    }
++
+     /// Convenience method to bind a new TCP listener to the specified address
+     /// to receive new connections.
+     ///
+@@ -63,7 +75,7 @@
+     /// 2. Set the `SO_REUSEADDR` option on the socket on Unix.
+     /// 3. Bind the socket to the specified address.
+     /// 4. Calls `listen` on the socket to prepare it to receive new connections.
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(all(not(target_os = "dross"), not(all(target_os = "wasi", target_env = "p1"))))]
+     pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -296,6 +308,9 @@
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::TcpListener which ensures that we actually pass in a valid file
+         // descriptor/socket
++        #[cfg(target_os = "dross")]
++        { listener.inner.into_inner() }
++        #[cfg(not(target_os = "dross"))]
+         unsafe {
+             #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+             {
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -97,6 +97,10 @@
+ }
+ 
+ impl UdpSocket {
++    /// Borrow the real native standard-library socket without a raw descriptor.
++    #[cfg(target_os = "dross")]
++    pub fn as_std(&self) -> &net::UdpSocket { &self.inner }
++
+     /// Creates a UDP socket from the given address.
+     ///
+     /// # Examples
+@@ -766,6 +770,9 @@
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::UdpSocket which ensures that we actually pass in a valid file
+         // descriptor/socket
++        #[cfg(target_os = "dross")]
++        { socket.inner.into_inner() }
++        #[cfg(not(target_os = "dross"))]
+         unsafe {
+             #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+             {

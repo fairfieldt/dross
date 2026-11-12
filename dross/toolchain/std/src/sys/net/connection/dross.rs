@@ -1,187 +1,34 @@
-//! Native UDP; TCP remains unsupported.
+//! Native sockets through explicitly delegated protocol clients.
 use crate::fmt;
-use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
-use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
+use crate::io;
+use crate::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use crate::sys::unsupported;
 use crate::time::Duration;
 
-pub struct TcpStream(!);
-
-impl TcpStream {
-    pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
-        unsupported()
-    }
-
-    pub fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<TcpStream> {
-        unsupported()
-    }
-
-    pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
-    }
-
-    pub fn write_timeout(&self) -> io::Result<Option<Duration>> {
-        self.0
-    }
-
-    pub fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
-    }
-
-    pub fn read(&self, _: &mut [u8]) -> io::Result<usize> {
-        self.0
-    }
-
-    pub fn read_buf(&self, _buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn read_vectored(&self, _: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.0
-    }
-
-    pub fn is_read_vectored(&self) -> bool {
-        self.0
-    }
-
-    pub fn write(&self, _: &[u8]) -> io::Result<usize> {
-        self.0
-    }
-
-    pub fn write_vectored(&self, _: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.0
-    }
-
-    pub fn is_write_vectored(&self) -> bool {
-        self.0
-    }
-
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0
-    }
-
-    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        self.0
-    }
-
-    pub fn shutdown(&self, _: Shutdown) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn duplicate(&self) -> io::Result<TcpStream> {
-        self.0
-    }
-
-    pub fn set_linger(&self, _: Option<Duration>) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn linger(&self) -> io::Result<Option<Duration>> {
-        self.0
-    }
-
-    pub fn set_keepalive(&self, _: bool) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn keepalive(&self) -> io::Result<bool> {
-        self.0
-    }
-
-    pub fn set_nodelay(&self, _: bool) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn nodelay(&self) -> io::Result<bool> {
-        self.0
-    }
-
-    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn ttl(&self) -> io::Result<u32> {
-        self.0
-    }
-
-    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        self.0
-    }
-
-    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
-        self.0
-    }
-}
-
-impl fmt::Debug for TcpStream {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
-    }
-}
-
-pub struct TcpListener(!);
-
-impl TcpListener {
-    pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<TcpListener> {
-        unsupported()
-    }
-
-    pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-        self.0
-    }
-
-    pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        self.0
-    }
-
-    pub fn duplicate(&self) -> io::Result<TcpListener> {
-        self.0
-    }
-
-    pub fn set_ttl(&self, _: u32) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn ttl(&self) -> io::Result<u32> {
-        self.0
-    }
-
-    pub fn set_only_v6(&self, _: bool) -> io::Result<()> {
-        self.0
-    }
-
-    pub fn only_v6(&self) -> io::Result<bool> {
-        self.0
-    }
-
-    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
-        self.0
-    }
-
-    pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
-        self.0
-    }
-}
-
-impl fmt::Debug for TcpListener {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
-    }
-}
+mod tcp;
+pub use tcp::{TcpListener, TcpStream};
 
 use crate::sync::{Arc, Mutex};
 unsafe extern "C" {
+    fn dross_host_lookup(
+        name: *const u8,
+        len: usize,
+        port: u16,
+        addresses: *mut u8,
+        capacity: usize,
+        count: *mut usize,
+    ) -> i32;
     fn dross_host_udp_open(address: *const u8, out: *mut usize) -> i32;
     fn dross_host_udp_close(id: usize);
     fn dross_host_udp_addr(id: usize, out: *mut u8) -> i32;
+    fn dross_host_udp_subscribe(
+        id: usize,
+        queue: u32,
+        signals: u64,
+        key: u64,
+        out: *mut u64,
+    ) -> i32;
+    fn dross_host_udp_error(id: usize, out: *mut i32) -> i32;
     fn dross_host_udp_send(
         id: usize,
         bytes: *const u8,
@@ -216,6 +63,9 @@ fn error(code: i32) -> io::Error {
         10 => NetworkUnreachable,
         11 => OutOfMemory,
         12 => BrokenPipe,
+        15 => NotFound,
+        16 => InvalidData,
+        17 => Interrupted,
         _ => Other,
     }
     .into()
@@ -297,6 +147,26 @@ fn valid_timeout(timeout: Option<Duration>) -> io::Result<()> {
     }
 }
 impl UdpSocket {
+    pub(crate) fn is_nonblocking(&self) -> bool {
+        self.options().nonblocking
+    }
+    pub(crate) fn subscribe_readiness(
+        &self,
+        queue: u32,
+        signals: u64,
+        key: u64,
+    ) -> io::Result<u64> {
+        let mut subscription = 0;
+        result(unsafe {
+            dross_host_udp_subscribe(self.0.id, queue, signals, key, &mut subscription)
+        })?;
+        Ok(subscription)
+    }
+    pub(crate) fn socket_error(&self) -> io::Result<Option<io::Error>> {
+        let mut status = 0;
+        result(unsafe { dross_host_udp_error(self.0.id, &mut status) })?;
+        Ok((status != 0).then(|| error(status)))
+    }
     pub fn bind<A: ToSocketAddrs>(address: A) -> io::Result<Self> {
         super::each_addr(address, |address| {
             let address = encode(address)?;
@@ -493,6 +363,27 @@ pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
             .into_iter(),
         ))
     } else {
-        unsupported()
+        let mut encoded = [[0u8; 24]; 32];
+        let mut count = 0;
+        result(unsafe {
+            dross_host_lookup(
+                host.as_ptr(),
+                host.len(),
+                port,
+                encoded.as_mut_ptr().cast(),
+                encoded.len(),
+                &mut count,
+            )
+        })?;
+        if count > encoded.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(LookupHost(
+            encoded[..count]
+                .iter()
+                .map(|bytes| decode(*bytes))
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter(),
+        ))
     }
 }
