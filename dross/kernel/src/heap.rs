@@ -191,7 +191,7 @@ pub fn audit_test() {
 /// QEMU-only cutoff-fatal fixture holds the actual allocator lock across its
 /// synchronous exception. The normal build has no caller or test switch.
 #[cfg(all(feature="audit-test", target_arch="aarch64"))]
-pub(crate) fn audit_cutoff_fault_locked(f: impl FnOnce() -> !) -> ! {
+pub(crate) fn audit_cutoff_fault_locked(f: impl FnOnce() -> core::convert::Infallible) -> ! {
     let _held = HEAP.0.lock();
-    f()
+    match f() {}
 }
