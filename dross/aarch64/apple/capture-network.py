@@ -106,7 +106,6 @@ def main():
                 remote = transport.remote_script(nonce)
                 ssh = [
                     'gpuq', '--on', 'hallow', 'run', ticket, '--', 'ssh', '-T', '-vvv',
-                    '-E', str(out / f'ssh-{index}.debug.log'),
                     '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
                     '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
                     '-o', 'AddKeysToAgent=no',
@@ -117,6 +116,10 @@ def main():
                 ]
                 start = time.monotonic()
                 result = transport.capture(observer, ssh, out / f'network-{index}', nonce)
+                # Keep the raw SSH stderr compatibility path; chunk timing and
+                # hashes refer to the identical retained network-N/stderr.bin.
+                debug = Path(result['raw_streams']['stderr']['path']).read_bytes()
+                (out / f'ssh-{index}.debug.log').write_bytes(debug)
                 status = 'timeout' if result['timed_out'] else result['returncode']
                 elapsed = time.monotonic() - start
                 plain = Path(result['plain_log']['path']).read_bytes()
@@ -133,6 +136,7 @@ def main():
                     'capture_passed': result['passed'], 'raw_streams': result['raw_streams'],
                     'plain_log': dict(result['plain_log'], path=str(log_path)),
                     'capture_errors': result['errors'],
+                    'timing': result['timing'],
                 }
                 if not result['passed']:
                     failures.append(f'network evidence {index}: incomplete or invalid capture')
