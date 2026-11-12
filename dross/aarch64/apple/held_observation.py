@@ -86,8 +86,8 @@ def receipts(plain,capture):
     logging, physical firmware stop, a global census or an authenticated reset cause.
     """
     patterns=[
-        rb'production-init: observed-held: commit epoch=([0-9]+) records=14 live=12; custody retained before AGX IPC',
-        rb'production-init: observed-held: validated AGX acknowledgement epoch=([0-9]+) status=CustodySealed; no stop proof',
+        rb'(?:init|production-init): observed-held: commit epoch=([0-9]+) records=14 live=12; custody retained before AGX IPC',
+        rb'(?:init|production-init): observed-held: validated AGX acknowledgement epoch=([0-9]+) status=CustodySealed; no stop proof',
         rb'power-terminalcheck: terminal client: Ok\(Reply \{ epoch: ([0-9]+), status: ResetHeld \}\); all custody retained',
     ]
     matches=[list(re.finditer(p,plain))for p in patterns]
