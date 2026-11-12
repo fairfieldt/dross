@@ -378,8 +378,15 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output) -> Result<()> {
         let _ = sys::channel_write(ready, b"ready", &[]);
     }
     let mut channel = b.handle("scanout");
+    let mut view = b.handle("view");
     loop {
         out.pump(dcp)?;
+        if let Some(ch) = view {
+            if !serve_view(out, ch) {
+                let _ = sys::close(ch);
+                view = None;
+            }
+        }
         match channel {
             Some(ch) => {
                 if !serve(dcp, b, out, ch)? {
@@ -573,6 +580,53 @@ impl Output {
         println!("dcp: firmware surface restored");
         Ok(())
     }
+}
+
+/// Answer a pending request on the read-only view channel, if any, without
+/// waiting: the shown surface, read-only, or ENODEV while no
+/// compositor holds it. False once the viewer has gone.
+fn serve_view(out: &Output, ch: Handle) -> bool {
+    let mut bytes = [0u8; 16];
+    let mut handles = [Handle(0); 4];
+    let n = match sys::channel_read(ch, &mut bytes, &mut handles, sys::after_ms(0)) {
+        Ok((n, nh)) => {
+            for &h in &handles[..nh] {
+                let _ = sys::close(h);
+            }
+            n
+        }
+        Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => return true,
+        Err(_) => return false,
+    };
+    if !scanout::decode_view(&bytes[..n]) {
+        let _ = sys::channel_write(ch, &scanout::status_reply(scanout::EINVAL), &[]);
+        return true;
+    }
+    let shown = out.session.view().and_then(|()| out.surface.as_ref().ok_or(scanout::ENODEV));
+    let surface = match shown {
+        Ok(surface) => surface,
+        Err(status) => {
+            let _ = sys::channel_write(ch, &scanout::status_reply(status), &[]);
+            return true;
+        }
+    };
+    // TRANSFER only so the channel can carry it; never WRITE or DUPLICATE.
+    let rights = dross_abi::rights::READ | dross_abi::rights::MAP | dross_abi::rights::TRANSFER;
+    let Ok(memory) = sys::dup(surface.buffer.mem, rights) else {
+        let _ = sys::channel_write(ch, &scanout::status_reply(scanout::EIO), &[]);
+        return true;
+    };
+    let info = scanout::Info {
+        width: out.width,
+        height: out.height,
+        pitch: out.width,
+        frame: out.session.frame(),
+        bytes: surface.buffer.len as u64,
+    };
+    if sys::channel_write(ch, &scanout::acquire_reply(&info), &[memory]).is_err() {
+        let _ = sys::close(memory);
+    }
+    true
 }
 
 /// Answer one request on the window server's scanout channel, waiting at most
