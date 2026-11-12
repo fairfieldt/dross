@@ -888,10 +888,11 @@ fn census(o: &wlan::discovery::Observed) {
 /// frame was is a thing to look at on the next boot.
 pub(super) fn stray_counts(at: &str, f: &wlan::discovery::firmware::FirmwareObserved) {
     crate::println!(
-        "{at}: qrtr left alone stray={} refused={} mismatch={}",
+        "{at}: qrtr left alone stray={} refused={} mismatch={} client-gone={}",
         f.stray,
         f.refused,
-        f.mismatched
+        f.mismatched,
+        f.del_client
     );
     if let Some(s) = f.last_stray {
         crate::println!(
