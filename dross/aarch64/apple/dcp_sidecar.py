@@ -22,7 +22,7 @@ def property_record(props, key):
     return {'present': True, 'byte_offset': 0, 'hex': value.hex()}
 
 
-def filtered(nodes, description, snapshot_sha256, session_reference=None):
+def filtered(nodes, description, snapshot_sha256, session_reference=None, bootargs_raw=None):
     handoff.require(nodes.get('/', {}).get('model') == b'Mac14,2\0' and
                     nodes['/'].get('target-type') == b'J413\0', 'sidecar-board')
     handoff.require(type(snapshot_sha256) is str and len(snapshot_sha256) == 64 and
@@ -128,7 +128,33 @@ def filtered(nodes, description, snapshot_sha256, session_reference=None):
                   'present': i*12+12 <= len(ps)} for i in sorted(ps_indices)],
              'unresolved_device_matches': unresolved,
              'cycles_and_live_power_qualified': False, 'power_operation_allowed': False}
+    boot = description['boot']
+    boot_source = None
+    if bootargs_raw is not None:
+        handoff.require(type(bootargs_raw) is bytes and len(bootargs_raw) in handoff.BOOT_SIZES.values(),
+                        'sidecar-bootargs-size')
+        revision = struct.unpack_from('<H', bootargs_raw)[0]
+        checked = handoff.boot_metadata(bootargs_raw, revision, [(0x800000000, 0xe00000000)])
+        handoff.require(checked == boot, 'sidecar-bootargs-description')
+        boot_source = {'revision': revision, 'file_bytes': len(bootargs_raw),
+                       'file_sha256': hashlib.sha256(bootargs_raw).hexdigest(),
+                       'fields': {name: {'byte_offset': offset, 'hex': bootargs_raw[offset:offset+8].hex()}
+                                  for name, offset in [('physical_base', 16), ('memory_size', 24),
+                                                       ('actual_memory_size', len(bootargs_raw)-8)]},
+                       'derivation': 'base=physical_base&~0xffffffff; bytes=actual_memory_size or memory_size+physical_base-base',
+                       'collector_allowlist': [[0x800000000, 0xe00000000]]}
+    raw_carveouts = []
+    for region in description['carveouts']:
+        key = 'region-id-'+str(region['region_id'])
+        value = nodes.get('/chosen/carveout-memory-map', {}).get(key)
+        handoff.require(type(value) is bytes and len(value) == 16 and
+                        struct.unpack('<QQ', value) == (region['physical'], region['bytes']),
+                        'sidecar-carveout-description')
+        raw_carveouts.append({'region_id': region['region_id'], 'node': '/chosen/carveout-memory-map',
+                             'property': key, 'byte_offset': 0, 'raw16_hex': value.hex()})
     backing = {'carveouts': description['carveouts'], 'segments': description['segments'],
+               'bootargs_ram_envelope': boot.get('ram'), 'bootargs_ram_source': boot_source,
+               'raw_carveout_properties': raw_carveouts,
                'bootargs_framebuffer': description['boot']['framebuffer'],
                'vram_reg': property_record(nodes.get('/vram', {}), 'reg'),
                'vram_external_property_present': 'external' in nodes.get('/vram', {}),
@@ -138,7 +164,7 @@ def filtered(nodes, description, snapshot_sha256, session_reference=None):
                    for v in description['carveouts']],
                'active_firmware_callback_actor': None, 'live_custody_qualified': False,
                'DCP_DISP_piodma_live_mappings_qualified': False}
-    result = {'schema': 1, 'kind': 'dcp-offline-technical-sidecar', 'm1n1_revision': PIN,
+    result = {'schema': 2, 'kind': 'dcp-offline-technical-sidecar', 'm1n1_revision': PIN,
               'claimed_historical_snapshot_sha256': snapshot_sha256,
               'session_reference': session_reference, 'authority': [], 'ownership_open': False,
               'runtime_usable': False, 'current_live_state': False,
@@ -166,7 +192,7 @@ def main():
         result = filtered(handoff.parse_adt(adt), description, hashlib.sha256(adt).hexdigest(),
                           {'path': str(a.session_receipt.resolve()),
                            'sha256': hashlib.sha256(session).hexdigest(),
-                           'claim': 'historical-session-reference-not-live-custody'})
+                           'claim': 'historical-session-reference-not-live-custody'}, boot)
         a.private_out.mkdir(mode=0o700)
         private_json(a.private_out/'sidecar.json', result)
         print(json.dumps({'sidecar': 'written', 'ownership_open': False, 'runtime_usable': False}))

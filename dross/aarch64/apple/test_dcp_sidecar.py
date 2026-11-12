@@ -127,6 +127,32 @@ class Sidecar(unittest.TestCase):
         self.build(nodes, description)
         self.assertEqual((nodes, description), saved)
 
+    def test_raw_carveout_binding_and_bootargs_provenance(self):
+        nodes, description = fixture()
+        raw = bytearray(736)
+        struct.pack_into('<H', raw, 0, 2)
+        base, size = 0x800000000, 0x100000
+        struct.pack_into('<4Q', raw, 8, base, base, size, base+size)
+        struct.pack_into('<QI', raw, 96, base+0x1000, 8)
+        struct.pack_into('<Q', raw, 728, size)
+        description['boot'] = dcp_handoff.boot_metadata(bytes(raw), 2, [(base, base+size)])
+        value = struct.pack('<QQ', base+0x2000, 0x1000)
+        nodes['/chosen/carveout-memory-map'] = {'region-id-49': value}
+        description['carveouts'] = [{'region_id': 49, 'physical': base+0x2000, 'bytes': 0x1000}]
+        result = m.filtered(nodes, description, 'a'*64, bootargs_raw=bytes(raw))
+        self.assertEqual(result['schema'], 2)
+        self.assertEqual(result['backing']['bootargs_ram_envelope'], [base, size])
+        self.assertEqual(result['backing']['raw_carveout_properties'][0]['raw16_hex'], value.hex())
+        self.assertEqual(result['backing']['bootargs_ram_source']['fields']['actual_memory_size']['byte_offset'], 728)
+        changed = copy.deepcopy(description)
+        changed['carveouts'][0]['bytes'] += 1
+        with self.assertRaises(dcp_handoff.Invalid):
+            m.filtered(nodes, changed, 'a'*64, bootargs_raw=bytes(raw))
+        changed = copy.deepcopy(description)
+        changed['boot']['ram'][1] += 1
+        with self.assertRaises(dcp_handoff.Invalid):
+            m.filtered(nodes, changed, 'a'*64, bootargs_raw=bytes(raw))
+
 
 if __name__ == '__main__':
     unittest.main()
