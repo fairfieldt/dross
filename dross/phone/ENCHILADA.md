@@ -13,8 +13,20 @@ pet observation, and automatic recovery from an intentional stall were also
 tested (`watchdog-timer-3/`, `watchdog-bite-1/`). The GPU power lease passed
 after correcting the CX/clock startup order: four RPMh acknowledgements,
 running access clocks, the 200 MHz root configuration, and asserted CM3 reset
-(`gpu-lease-3/`). Accelerated rendering, storage I/O, Wi-Fi,
-audio, touch, desktop and suspend remain unverified on the phone.
+(`gpu-lease-3/`). GMU firmware 1.7 completed all five HFI startup messages,
+followed by proven slumber/reset (`gmu-hfi-5/`). Both GMU stream 5 and GPU
+stream 0 received scoped 4 KiB translated mappings. The CP test stops before
+command execution: secure firmware returns zero for PAS13 support
+(`gpu-cp-2/`). No shader or raster result is accepted.
+
+MSS power negotiation completed the QMP handshake and one ARC batch for
+mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
+`AccessDenied` before backend progress (`mss-start-1/`); a mismatch between
+ACPI firmware admission and the phone's FDT reservations is being corrected.
+UFS DMA attachment preserves the display's live VMID3 context and refuses
+`Busy`; read-only namespace inventory is recorded in `ufs-scsi-4/`.
+Accelerated rendering, storage I/O, Wi-Fi, audio, touch, desktop and suspend
+remain unverified on the phone.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One fixed PAS13 lifecycle. Discovery and MMIO observations never establish
-//! power/recovery ownership. No provider is installed in the current cohort.
+//! power/recovery ownership. The provider requires the admitted finite guard.
 #[path = "qcom_pas_model.rs"]
 mod model;
 use super::qcom_scm::Engine;
@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use dross_abi::{Error, io};
 use qcom_mdt::{
     Plan, Region,
-    scm::{Outcome, Request, State},
+    scm::{Outcome, Request, Response, State},
 };
 use spin::Mutex;
 pub(super) const AUTHORITY: u64 = 13;
@@ -76,7 +76,7 @@ impl Qualification {
 /// Only the platform coordinator may install this after physical WDT recovery
 /// acceptance AND the broker's ownership-acknowledgement lifecycle are wired.
 /// No bootstrap parameter, userspace resource or register query installs it.
-/// There is intentionally no installation in this cohort.
+/// Installation is possible only from the admitted finite watchdog owner.
 pub(super) unsafe fn install_qualified_provider(
     provider: fn() -> Result<Qualification, Error>,
 ) -> Result<(), Error> {
@@ -177,8 +177,29 @@ fn map_error(error: qcom_mdt::Error) -> Error {
 struct Native<'a> {
     session: &'a PinnedSession,
     issued: bool,
+    calls: u8,
+    last_request: Option<Request>,
+    last_state: Option<State>,
+    last_response: Option<Response>,
+    last_outcome: Option<Outcome>,
 }
 impl Native<'_> {
+    fn diagnose(&self, error: Error) {
+        // Called after execute returns, never between an SMC and its firmware
+        // continuation. These are already-captured values; no extra accesses.
+        let request = match self.last_request {
+            None => "none", Some(Request::Probe64) => "Probe64",
+            Some(Request::Supported) => "Supported", Some(Request::InitImage {..}) => "InitImage",
+            Some(Request::MemSetup {..}) => "MemSetup", Some(Request::AuthAndReset) => "AuthAndReset",
+            Some(Request::Shutdown) => "Shutdown",
+        };
+        crate::println!("qcom-pas: failed {error:?} calls={} last={request} state={:?} outcome={:?} issued={}",
+            self.calls, self.last_state, self.last_outcome, self.issued);
+        if let Some(r) = self.last_response {
+            crate::println!("qcom-pas: returned A0={:016x} A1={:016x} A2={:016x} A3={:016x} A6={:016x}",
+                r.a0, r.a1, r.a2, r.a3, r.a6);
+        }
+    }
     fn qualify(&self) -> Result<(), Error> {
         self.session.proof.lock().verify(self.session.deadline)?;
         // Actual acknowledged power ownership is prerequisite to these MMIO
@@ -208,6 +229,11 @@ impl Native<'_> {
 }
 impl model::Operations for Native<'_> {
     fn call(&mut self, request: Request) -> Result<Outcome, Error> {
+        self.calls = self.calls.saturating_add(1);
+        self.last_request = Some(request);
+        self.last_state = None;
+        self.last_response = None;
+        self.last_outcome = None;
         self.qualify()?;
         let now = crate::time::now_ns();
         let mut call = unsafe {
@@ -226,6 +252,9 @@ impl model::Operations for Native<'_> {
             // stuck first SMC therefore retains all pins and closes the slot.
             let result = call.step(crate::time::now_ns());
             self.issued |= call.ever_issued();
+            self.last_state = Some(call.state());
+            self.last_response = call.last_response();
+            self.last_outcome = call.outcome();
             match result.map_err(map_error)? {
                 State::Complete | State::Rejected(_) | State::NeverIssuedDeadline => {
                     return call.outcome().ok_or(Error::AccessDenied);
@@ -284,13 +313,13 @@ pub(crate) fn authenticate(authority: &Resource, image: Arc<Memory>) -> Result<(
         return Err(Error::AccessDenied);
     }
     if DESCRIPTOR.lock().is_none() {
+        crate::println!("qcom-pas: admission refused: fixed board/reservation descriptor unavailable");
         return Err(Error::NotSupported);
     }
-    let provider = PROVIDER
-        .lock()
-        .as_ref()
-        .copied()
-        .ok_or(Error::NotSupported)?;
+    let provider = PROVIDER.lock().as_ref().copied().ok_or_else(|| {
+        crate::println!("qcom-pas: admission refused: qualified finite-guard provider unavailable");
+        Error::NotSupported
+    })?;
     let mut reservation = Reservation::claim()?;
     if image.size() != (model::ELF_BYTES as u64).next_multiple_of(4096) {
         return Err(Error::InvalidArgs);
@@ -307,7 +336,10 @@ pub(crate) fn authenticate(authority: &Resource, image: Arc<Memory>) -> Result<(
     let address = metadata
         .dma_noncached_physical()
         .ok_or(Error::AccessDenied)?;
-    let proof = Arc::new(Mutex::new(provider()?));
+    let proof = Arc::new(Mutex::new(provider().map_err(|error| {
+        crate::println!("qcom-pas: acknowledged power/live guard qualification refused {error:?}");
+        error
+    })?));
     let deadline = crate::time::now_ns()
         .checked_add(SESSION_NS)
         .ok_or(Error::OutOfRange)?;
@@ -323,10 +355,18 @@ pub(crate) fn authenticate(authority: &Resource, image: Arc<Memory>) -> Result<(
     let mut native = Native {
         session: &session,
         issued: false,
+        calls: 0,
+        last_request: None,
+        last_state: None,
+        last_response: None,
+        last_outcome: None,
     };
     *RETAINED.lock() = Some(session.clone());
     SLOT.store(RUNNING, Ordering::Release);
     let result = model::execute(&mut native, &session.plan, address);
+    if let Err(error) = result {
+        native.diagnose(error);
+    }
     let issued = native.issued;
     if issued {
         reservation.committed = true;

@@ -56,6 +56,10 @@ impl<M, P> Engine<M, P> {
     pub(super) fn outcome(&self) -> Option<Outcome> {
         self.call.outcome()
     }
+    /// Diagnostic snapshot of the response already captured by step(). No SMC.
+    pub(super) fn last_response(&self) -> Option<Response> {
+        self.call.last_response()
+    }
     /// One synchronous SMC only. Software bounds retries/resumptions, not time
     /// spent inside a single secure-world instruction. Preserve the hardware
     /// reboot watchdog independently before enabling physical calls.
