@@ -4,8 +4,15 @@
 extern crate alloc;
 use dross_rt::{Handle, println, sys};
 dross_rt::main!(main);
+struct HexGuid<'a>(&'a [u8;16]);
+impl core::fmt::Display for HexGuid<'_> {
+    fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result {
+        for b in self.0 { write!(f,"{b:02x}")?; }
+        Ok(())
+    }
+}
 fn retain_until_reset() -> ! {
-    println!("ufs-nv-inventory: retaining DMA ownership until finite boot reset");
+    println!("retaining DMA ownership until finite boot reset");
     loop {
         sys::yield_now()
     }
@@ -25,40 +32,40 @@ fn main(handle: Handle) -> i32 {
         || boot.value_u64("qcom-ufs-dma-group").is_none()
         || boot.value_u64("qcom-ufs-dma-granule") != Some(4096)
     {
-        println!("ufs-nv-inventory: missing exact power/MMIO/SMMU bootstrap; no takeover");
+        println!("missing exact power/MMIO/SMMU bootstrap; no takeover");
         return 1;
     }
     let registers = match Registers::sdm845(&boot) {
         Ok(v) => v,
         Err(e) => {
-            println!("ufs-nv-inventory: power/MMIO refused {e:?}");
+            println!("power/MMIO refused {e:?}");
             return 1;
         }
     };
-    println!("ufs-nv-inventory: power/stop lease held; requesting scoped SMMU");
+    println!("power/stop lease held; requesting scoped SMMU");
     let mut space = match sdm845_dma(&boot) {
         Ok(v) => v,
         Err(e) => {
-            println!("ufs-nv-inventory: SMMU refused {e:?}; no DMA requests");
+            println!("SMMU refused {e:?}; no DMA requests");
             return 1;
         }
     };
-    println!("ufs-nv-inventory: SMMU admitted; allocating8KiB control");
+    println!("SMMU admitted; allocating8KiB control");
     let control = match Buffer::new(&mut space, CONTROL_BYTES) {
         Ok(v) => v,
         Err(e) => {
-            println!("ufs-nv-inventory: control allocation refused {e:?}; no DMA requests");
+            println!("control allocation refused {e:?}; no DMA requests");
             return 1;
         }
     };
     let mut probe = match NvInventory::attach(Hci::new(registers), control) {
         Ok(v) => v,
         Err(e) => {
-            println!("ufs-nv-inventory: list admission failed {e:?}");
+            println!("list admission failed {e:?}");
             retain_until_reset()
         }
     };
-    println!("ufs-nv-inventory: fixed LUN5 INQUIRY and READ CAPACITY");
+    println!("fixed LUN5 INQUIRY and READ CAPACITY");
     let identification = probe.identify();
     if let Ok(v) = &identification {
         let vendor = core::str::from_utf8(&v.inquiry[8..16])
@@ -68,29 +75,30 @@ fn main(handle: Handle) -> i32 {
             .unwrap_or("?")
             .trim();
         println!(
-            "ufs-nv-inventory: INQUIRY type={} vendor={vendor} product={product}",
+            "INQUIRY type={} vendor={vendor} product={product}",
             v.inquiry[0]
         );
         println!(
-            "ufs-nv-inventory: LUN5 blocks={} block-bytes={}",
+            "LUN5 blocks={} block-bytes={}",
             v.blocks, v.block_bytes
         );
     }
     let gpt = if identification.is_ok() { probe.read_gpt() } else { Err(ufsd::Error::NotRunning) };
     if let Ok(report) = &gpt {
         let v = &report.table;
-        println!("ufs-nv-inventory: both GPT copies CRC matched; entries={} CRC={:08x}", v.header.entry_count, v.header.entries_crc);
-        println!("ufs-nv-inventory: disk GUID raw {:02x?}", v.header.disk);
-        println!("ufs-nv-inventory: usable={}..={} partitions={}", v.header.first_usable, v.header.last_usable, v.partitions.len());
+        println!("both GPT copies CRC matched; entries={} CRC={:08x}", v.header.entry_count, v.header.entries_crc);
+        println!("disk {} crc={:08x}", HexGuid(&v.header.disk),ufsd::gpt::crc32(&v.header.disk));
+        println!("usable={}..={} partitions={}", v.header.first_usable, v.header.last_usable, v.partitions.len());
         for (p,g) in v.partitions.iter().zip(&report.identities).take(32) {
-            println!("ufs-nv-inventory: {} {}..={}", p.name, p.first, p.last);
-            println!("ufs-nv-inventory: type raw {:02x?}", g.kind);
-            println!("ufs-nv-inventory: unique raw {:02x?} attrs={:016x}", g.unique,g.attributes);
+            println!("{} {}..={}", p.name, p.first, p.last);
+            println!("{} type {} crc={:08x}",p.name,HexGuid(&g.kind),ufsd::gpt::crc32(&g.kind));
+            println!("{} id {} crc={:08x}",p.name,HexGuid(&g.unique),ufsd::gpt::crc32(&g.unique));
+            println!("{} attrs={:016x}",p.name,g.attributes);
         }
     }
     let complete_report = gpt.as_ref().is_ok_and(|v| v.table.partitions.len() <= 32);
     let stopped = probe.finish();
-    println!("ufs-nv-inventory: GPT={:?} lists={stopped:?}; metadata only; no NV payload or media writes", gpt.as_ref().map(|_| ()));
+    println!("GPT={:?} lists={stopped:?}; metadata only; no NV payload or media writes", gpt.as_ref().map(|_| ()));
 
     if stopped.is_err() {
         retain_until_reset()
@@ -99,6 +107,6 @@ fn main(handle: Handle) -> i32 {
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn main(_: Handle) -> i32 {
-    println!("ufs-nv-inventory: requires AArch64 SDM845");
+    println!("requires AArch64 SDM845");
     1
 }
