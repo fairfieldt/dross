@@ -7,25 +7,35 @@ use dross_abi::{Error, io};
 use crate::{account, mem, memory::Memory, process::Process};
 use super::core::{self as policy, Backend, Engine, Register};
 
-use super::owner;
+use super::{owner,fault};
+use crate::board::aic_bindings::Scope;
+static IRQ_SCOPE:Scope=Scope::new(policy::SCOPE,1);
+static FAULT:Once<fault::Fault<Views>>=Once::new();
+struct Boundary;static BOUNDARY:Boundary=Boundary;
+impl owner::Boundary for Boundary{
+ fn available(&self)->bool{!IRQ_SCOPE.poisoned()}
+ fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
+ fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
+ fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+}
 static GROUP: Once<owner::Group<Native>> = Once::new();
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.
-    GROUP.call_once(|| owner::Group::new(Engine::new(Native {
-        power: mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
-        root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),
-        dart:mem::map_mmio(0x681008000,16384),
-    },policy::J413)));
+    let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
+        root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),dart:mem::map_mmio(0x681008000,16384)};
+    crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
+    let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
+    GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
     for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
 }
-pub fn present()->bool{GROUP.get().is_some()}
+pub fn present()->bool{FAULT.get().is_some()}
 pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{present()&&pa<0x68100c000&&pa.saturating_add(len)>0x681008000}
 pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)}
 pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
 pub fn process_dying(p:&Process){if let Some(g)=GROUP.get(){g.process_dying(p)}}
 pub fn handle_fault(source:u32)->bool{
     if !owns_irq(source){return false}
-    GROUP.get().unwrap().fault();true // AIC already masked; no ACK/unmask.
+    if let Some(g)=GROUP.get(){g.fault_source(source)}else{owner::Boundary::faulted(&BOUNDARY,source)}true // AIC already masked; no ACK/unmask.
 }
 pub struct View(owner::View<Native>);
 impl View{
@@ -39,24 +49,34 @@ impl View{
 
 pub struct Table { physical:u64,index:usize,_charge:account::Charge }
 impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
-struct Native {power:u64,port:u64,root:u64,bus:u64,dart:u64}
+#[derive(Clone,Copy)]
+struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
+struct Native{views:Views,fault:&'static fault::Fault<Views>}
+impl Views{fn read32(address:u64)->u32{io::device_fence();let value=io::read32(address);io::device_fence();value}}
+impl fault::Io for Views{
+ fn now(&mut self)->u64{crate::time::now_ns()}
+ fn power(&mut self,index:usize)->Result<u32,Error>{let offset=* [0x198,0x1a8,0x348,0x400].get(index).ok_or(Error::InvalidArgs)?;Ok(Self::read32(self.power+offset))}
+ fn port(&mut self,offset:u16)->Result<u32,Error>{if !matches!(offset,0x800|0x804){return Err(Error::AccessDenied)}Ok(Self::read32(self.port+offset as u64))}
+ fn dart(&mut self,offset:u16)->Result<u32,Error>{if ![0x100,0x104,0x170,0x174,0xc00,0x1000,0x1400,0x200,0x208,0x80].contains(&offset){return Err(Error::AccessDenied)}Ok(Self::read32(self.dart+offset as u64))}
+ fn store(&mut self,offset:u16,value:u32)->Result<(),Error>{if !matches!(offset,0x80|0xc00|0xc20|0x1000|0x1400){return Err(Error::AccessDenied)}io::device_fence();io::write32(self.dart+offset as u64,value);io::device_fence();Ok(())}
+}
 impl Backend for Native {
     type Memory=Arc<Memory>;type Table=Table;type Charge=account::Charge;
     fn now(&mut self)->u64 {crate::time::now_ns()}
     fn read(&mut self,r:Register)->Result<u32,Error> {
         let address=match r {
-            Register::Power(o) if [0x198,0x1a8,0x348,0x400].contains(&o)=>self.power+o as u64,
-            Register::Port(o) if o<4096&&o%4==0=>self.port+o as u64,
-            Register::Config(0,o) if o<=0xffc&&o%4==0=>self.root+o as u64,
-            Register::Config(rid,o) if (0x100..=0x1ff).contains(&rid)&&o<=0xffc&&o%4==0=>self.bus+(rid as u64-0x100)*4096+o as u64,
-            Register::Dart(o) if o<16384&&o%4==0=>self.dart+o as u64,
+            Register::Power(o) if [0x198,0x1a8,0x348,0x400].contains(&o)=>self.views.power+o as u64,
+            Register::Port(o) if o<4096&&o%4==0=>self.views.port+o as u64,
+            Register::Config(0,o) if o<=0xffc&&o%4==0=>self.views.root+o as u64,
+            Register::Config(rid,o) if (0x100..=0x1ff).contains(&rid)&&o<=0xffc&&o%4==0=>self.views.bus+(rid as u64-0x100)*4096+o as u64,
+            Register::Dart(o) if o<16384&&o%4==0=>self.views.dart+o as u64,
             _=>return Err(Error::AccessDenied),
         };
         io::device_fence();let value=io::read32(address);io::device_fence();Ok(value)
     }
     fn store(&mut self,r:Register,value:u32)->Result<(),Error> {
         let Register::Dart(o @ (0x80|0xc00|0xc20|0x1000|0x1400))=r else{return Err(Error::AccessDenied)};
-        io::device_fence();io::write32(self.dart+o as u64,value);io::device_fence();Ok(())
+        self.fault.commit(o,value)
     }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
@@ -69,6 +89,7 @@ impl Backend for Native {
     fn table_physical(t:&Table)->u64{t.physical}
     fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);unsafe{((mem::virt(t.physical)+index as u64*8)as*mut u64).write_volatile(value)}}
     fn barrier(&mut self){unsafe{asm!("dsb sy",options(nostack,preserves_flags))}}
+    fn externally_blocked(&self)->bool{self.fault.closed()}
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
 }
 

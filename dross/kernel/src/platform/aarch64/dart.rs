@@ -11,37 +11,17 @@ use spin::Mutex;
 const PAGE: u64 = 16384;
 const ENTRIES: usize = 2048;
 const LEAF_END: u64 = 0xfff << 40;
-#[derive(Clone, Copy)]
-enum Master { Usb { controller: u64, power: u64 }, Asc { control: u64 } }
-struct Group {
-    master: Master,
-    streams: Vec<(u64, u32)>,
-    irq: u32,
-    busy: AtomicBool,
-    failed: AtomicBool,
-}
-static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
-
-pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> u64 {
-    register_group(Master::Usb { controller, power }, streams.to_vec(), irq)
-}
-pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> u64 {
-    register_group(Master::Asc { control }, alloc::vec![stream], irq)
-}
-fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> u64 {
-    let mut groups = GROUPS.lock();
-    if let Some(i) = groups.iter().position(|g| g.streams == streams) { return i as u64; }
-    assert!(streams.iter().all(|s| !groups.iter().any(|g| g.streams.contains(s))), "overlapping DART stream authority");
-    let index = groups.len() as u64;
-    groups.push(Arc::new(Group { master, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false) }));
-    index
-}
-pub fn present() -> bool { pcie::present() || !GROUPS.lock().is_empty() }
+#[path = "dart_groups.rs"]
+mod groups;
+use groups::{Master, Group, GROUPS};
+pub use groups::{register, register_asc};
+pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie};
+pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {
-    pcie::kernel_mmio_owned(phys,len) || GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
+    sio::kernel_mmio_owned(phys,len) || pcie::kernel_mmio_owned(phys,len) || GROUPS.lock().groups.iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
 }
-pub fn owns_irq(source: u32) -> bool { pcie::owns_irq(source) || GROUPS.lock().iter().any(|g| g.irq == source) }
+pub fn owns_irq(source: u32) -> bool { sio::owns_irq(source) || pcie::owns_irq(source) || GROUPS.lock().groups.iter().any(|g| g.irq == source) }
 
 #[derive(Clone, Copy)]
 struct Stream { base: u64, sid: u32 }
@@ -88,7 +68,7 @@ impl LegacyDomain {
     pub fn attach(&self, _: u16) -> Result<(), Error> { Err(Error::NotSupported) }
 
     pub fn new_platform(device: u64) -> Result<Self, Error> {
-        let group = GROUPS.lock().get(device as usize).cloned().ok_or(Error::NotFound)?;
+        let group = groups::lookup(device)?;
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
@@ -207,8 +187,10 @@ impl Drop for LegacyDomain {
 }
 
 pub fn handle_fault(source: u32) -> bool {
+    if sio::handle_fault(source) { return true; }
     if pcie::handle_fault(source) { return true; }
-    let groups = GROUPS.lock();
+    let registry = GROUPS.lock();
+    let groups = &registry.groups;
     let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
     group.failed.store(true, Ordering::Release);
     for &(base, sid) in &group.streams {
@@ -223,6 +205,7 @@ pub fn handle_fault(source: u32) -> bool {
 }
 
 use crate::board::pcie_dma as pcie;
+use crate::board::sio_admac_deny as sio;
 pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying};
 enum DomainKind {Legacy(LegacyDomain),Pcie(pcie::View)}
 pub struct Domain(DomainKind);

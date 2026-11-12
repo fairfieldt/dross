@@ -480,12 +480,26 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
 pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
+    crate::platform::sio_admac_deny_handle_closed(p,h,&e);
     #[cfg(target_arch="aarch64")]
     if let Object::Domain(d)=&e.object { d.close_for(p); }
     // Optional sparse-table allocation/copy cannot precede the fixed low hook.
     p.handles.lock().compact();
     crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
     cutoff.map(|_|0)
+}
+fn sio_admac_deny(p:&Arc<Process>,a:[u64;6])->R{
+    use dross_abi::sio_admac_deny as op;
+    crate::platform::sio_admac_deny_home()?;
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    if a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::QUERY{
+        if a[4]!=op::Snapshot::BYTES as u64{return Err(Error::InvalidArgs)}
+        let s=crate::platform::sio_admac_deny_query(p,h,a[2])?;
+        copy_out(p,a[3],&s.encode())?;return Ok(s.phase)
+    }
+    if a[3]!=0||a[4]!=0||!matches!(a[1],op::CLAIM|op::ADVANCE){return Err(Error::InvalidArgs)}
+    crate::platform::sio_admac_deny_request(p,h,a[1],a[2])
 }
 fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
     use dross_abi::audio_cutoff as op;
@@ -1704,6 +1718,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
+        sys::SIO_ADMAC_DENY => sio_admac_deny(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "baseline": "365f9a444b894e7cd7fcd85b28c5b4c6e1a064ac",
+  "scope": "unapplied fixed initial-boot J413 SID2 deny native-wrapper proposal; no physical/power/high admission",
+  "syscall": 118,
+  "resource_scope": 2165441024,
+  "parameter_words": [
+    3201306658,
+    824315907,
+    606077185,
+    262160
+  ],
+  "stores": [
+    [
+      4104,
+      0
+    ],
+    [
+      128,
+      258
+    ],
+    [
+      3072,
+      4
+    ],
+    [
+      128,
+      258
+    ]
+  ],
+  "irq_reservations": [
+    769,
+    760
+  ],
+  "irq_action": "permanently masked 769/760; fixed AIC HW_STATE769 before/after native actions and receipt tail; first source/time latch; no DART ack or IRQ window",
+  "fresh_guards": "ten words before and after every fixed DART read/store/explicit barrier, including separate ADVANCE calls",
+  "retention": "permanent one-boot Process/resource/slot tombstone, MMIO views and reservations; no reset or reclaim",
+  "native_prerequisites": "README.md and primary source handoff; source/CPU pass grants no wake or audio activation",
+  "ownership": "boot-time whole SIO aperture and IRQ reservation in the actual legacy registry; conflicts before grant and later registration refused"
+}

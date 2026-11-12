@@ -647,3 +647,11 @@ pub fn audio_cutoff_query(h: Handle, epoch: u64) -> Result<dross_abi::audio_cuto
     )?;
     Ok(s)
 }
+
+/// One-use fixed initial-boot SID2 deny. No DMA, wake or power authority.
+pub fn sio_admac_deny_claim(h:Handle)->Result<u64>{syscall(n::SIO_ADMAC_DENY,[h.0 as u64,0,0,0,0,0])}
+pub fn sio_admac_deny_advance(h:Handle,epoch:u64)->Result<u64>{syscall(n::SIO_ADMAC_DENY,[h.0 as u64,1,epoch,0,0,0])}
+pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_deny::Snapshot>{
+ let mut s=dross_abi::sio_admac_deny::Snapshot::default();
+ syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
+}

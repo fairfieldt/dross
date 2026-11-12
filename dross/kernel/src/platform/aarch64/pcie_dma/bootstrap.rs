@@ -30,6 +30,7 @@ fn handle(node:&fdt::node::FdtNode<'_,'_>)->Option<u32>{
     Some(u32::from_be_bytes(raw.try_into().ok()?))
 }
 pub(super) fn admitted(tree:&fdt::Fdt<'_>)->bool{
+    if !crate::iommu::pcie_available(){return false}
     let Ok(inventory)=link::inspect(tree) else{return false};
     if inventory.windows.iter().any(|w|crate::mem::overlaps_ram(w.base,4096))
         || crate::mem::overlaps_ram(0x681008000,16384)
@@ -75,7 +76,7 @@ pub(super) fn admitted(tree:&fdt::Fdt<'_>)->bool{
     true
 }
 pub(crate) fn resources(tree:&fdt::Fdt<'_>,text:&mut String,handles:&mut Vec<Entry>){
-    if !admitted(tree){return}
+    if !admitted(tree)||!crate::iommu::reserve_pcie(){return}
     native::register();
     let (producer,consumer)=ChannelEnd::pair();
     let grants=alloc::vec![Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:SCOPE,size:1})),rights::READ|rights::WRITE|rights::TRANSFER)];

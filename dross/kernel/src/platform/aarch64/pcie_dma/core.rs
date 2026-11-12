@@ -65,6 +65,8 @@ pub trait Backend {
     fn pte(&mut self, table: &Self::Table, index: usize, value: u64);
     fn barrier(&mut self);
     /// Only charged, exclusively owned contiguous RAM; never views/pagers/MMIO.
+    /// A dedicated serialized fault boundary already attempted containment.
+    fn externally_blocked(&self)->bool{false}
     fn contiguous(memory: &Self::Memory, offset: u64, length: u64) -> Option<u64>;
 }
 struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, trace: &'a mut Trace }
@@ -164,6 +166,7 @@ impl Snapshot {
         }
         a.trace.stage(Stage::Protection);
         a.expect(Register::Dart(0x200),0,u32::MAX,Error::Busy)?;a.expect(Register::Dart(0x208),0,u32::MAX,Error::Busy)?;
+        a.expect(Register::Dart(0x104),0,u32::MAX,Error::Busy)?;
         a.expect(Register::Dart(0x80),0,1<<31,Error::Busy)?;a.expect(Register::Dart(0x100),0,1<<31,Error::Busy)?;
         // Stale invalid error/FAR and completed TLB opcode residues are not
         // normalized to zero, acknowledged, or promoted into a drain receipt.
@@ -353,7 +356,7 @@ impl<B: Backend> Engine<B> {
         if self.owner != lease.owner || self.epoch != lease.epoch { return; }
         if self.phase == Phase::Sealed { return; }
         self.phase = Phase::Sealed;self.trace.stage(Stage::Seal);
-        if !self.state.as_ref().is_some_and(|s| s.published) { return; }
+        if !self.state.as_ref().is_some_and(|s| s.published) || self.backend.externally_blocked() { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
         let _ = (|| {

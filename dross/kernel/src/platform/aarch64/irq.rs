@@ -79,3 +79,19 @@ impl Interrupt {
         match &self.binding { Binding::Gic(irq) => irq.ack(), Binding::Aic(irq) => irq.ack() }
     }
 }
+
+pub(crate) use aic::SioFaultSource;
+pub(crate) fn sio_fault_source() -> Option<SioFaultSource> {
+    if APPLE.load(Ordering::Acquire) { aic::sio_fault_source() } else { None }
+}
+
+pub(crate) fn poison_pcie(scope:&crate::board::aic_bindings::Scope){
+    assert!(APPLE.load(Ordering::Acquire));aic::poison_pcie(scope)
+}
+pub(crate) fn arm_pcie_fault(scope:&crate::board::aic_bindings::Scope)->Result<(),Error>{
+    if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::arm_pcie_fault(scope)
+}
+
+pub(crate) fn reserve_pcie(scope:&'static crate::board::aic_bindings::Scope)->Result<(),Error>{
+    if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::reserve_pcie(scope)
+}
