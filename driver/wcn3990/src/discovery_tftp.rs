@@ -686,7 +686,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             && self.protocol.hello
             && self.protocol.pump.state() == glink::State::Open
             && self.protocol.pump.tx_drained()
-            && !self.protocol.pump.pending()
+            && !self.protocol.pump.pending_all()
             && self.messages.is_empty()
             && self.sending.is_none()
             && self.transfers.iter().all(|t| t.done)
@@ -707,6 +707,10 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 return Ok(None);
             }
             crate::pump::Read::Partial => return Ok(None),
+            // A transport-only frame: not the protocol, not idle. The run's own
+            // order of serving and writing follows a read, as it did before the
+            // pump existed, because that is what the peer's flow control expects.
+            crate::pump::Read::Consumed => {}
             crate::pump::Read::Opened => {
                 self.protocol.state = State::Looking;
                 for hello in self.protocol.router.begin()? {

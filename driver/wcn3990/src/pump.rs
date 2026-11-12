@@ -45,6 +45,10 @@ pub enum Read {
     Opened,
     /// One frame's payload, already taken off the edge.
     Packet(Vec<u8>),
+    /// A frame was taken off the edge and answered only at the transport: a
+    /// read notification, an intent grant, a first chunk whose continuation is
+    /// still coming, a signal. Not idle, and not the caller's protocol either.
+    Consumed,
 }
 
 /// One frame waiting for the peer to accept it, and the caller's work it
@@ -61,9 +65,18 @@ struct Frame {
 
 pub struct Pump {
     endpoint: Endpoint,
-    /// Whole GLINK frames waiting for the peer to accept one.
+    /// Whole GLINK frames waiting for the peer to accept one, in the order they
+    /// were given: the caller's protocol traffic, and the transport's own replies
+    /// to what it just read.
     frames: VecDeque<Frame>,
     frame_bytes: usize,
+    /// The same channel's second, lower stream: a caller's bulk (firmware file
+    /// data) that must never overtake or be interleaved with the first. Kept
+    /// apart rather than tagged because the rule is not "some frames are
+    /// important" but "one producer yields to the other", which is what both
+    /// callers did before this type existed and what their peers expect.
+    bulk: VecDeque<Frame>,
+    bulk_bytes: usize,
     /// Protocol packets waiting to be framed. The pump never reads them.
     packets: VecDeque<Vec<u8>>,
     packet_bytes: usize,
@@ -94,6 +107,8 @@ impl Pump {
             endpoint,
             frames: VecDeque::new(),
             frame_bytes: 0,
+            bulk: VecDeque::new(),
+            bulk_bytes: 0,
             packets: VecDeque::new(),
             packet_bytes: 0,
             notified: false,
@@ -124,8 +139,16 @@ impl Pump {
     /// Whether anything is still owed to the peer. Two producers on one channel
     /// take turns by asking this, which is how the Wi-Fi path keeps its control
     /// replies ahead of firmware data.
+    /// Whether the primary stream still owes the peer anything. A bulk producer
+    /// asks this and yields: that is the whole priority rule.
     pub fn pending(&self) -> bool {
         !self.frames.is_empty() || !self.packets.is_empty()
+    }
+
+    /// Whether either stream owes the peer anything. The question a run asks
+    /// before it publishes, not the one a bulk producer asks before it sends.
+    pub fn pending_all(&self) -> bool {
+        self.pending() || !self.bulk.is_empty()
     }
 
     /// Everything the peer has been given and every frame we still owe it,
@@ -134,6 +157,7 @@ impl Pump {
         self.endpoint.state() == glink::State::Open
             && self.endpoint.tx_drained()
             && self.frames.is_empty()
+            && self.bulk.is_empty()
             && self.packets.is_empty()
     }
 
@@ -152,19 +176,40 @@ impl Pump {
     /// The same, with the last frame marked as completing the caller's work
     /// numbered `completes`. `flush` says so when it is on the wire.
     pub fn queue_completing(&mut self, frames: Vec<Vec<u8>>, completes: Option<u64>) -> Result<()> {
+        self.stream(true, frames, completes)
+    }
+
+    /// Bulk on the same channel: written only while the primary stream is empty.
+    pub fn queue_bulk(&mut self, frames: Vec<Vec<u8>>, completes: Option<u64>) -> Result<()> {
+        self.stream(false, frames, completes)
+    }
+
+    fn stream(&mut self, primary: bool, frames: Vec<Vec<u8>>, completes: Option<u64>) -> Result<()> {
         use crate::discovery::{BYTES_MAX, FRAME_MAX, QUEUE_MAX};
         let bytes = frames.iter().try_fold(0usize, |a, b| a.checked_add(b.len()).ok_or(Error::Range))?;
+        let (len, held) = if primary {
+            (self.frames.len(), self.frame_bytes)
+        } else {
+            (self.bulk.len(), self.bulk_bytes)
+        };
         if frames.iter().any(|b| b.is_empty() || b.len() > FRAME_MAX)
-            || self.frames.len() + frames.len() > QUEUE_MAX
-            || self.frame_bytes.checked_add(bytes).is_none_or(|n| n > BYTES_MAX)
+            || len + frames.len() > QUEUE_MAX
+            || held.checked_add(bytes).is_none_or(|n| n > BYTES_MAX)
         {
             return Err(Error::Range);
         }
-        self.frame_bytes += bytes;
         let last = frames.len().saturating_sub(1);
-        self.frames.extend(
-            frames.into_iter().enumerate().map(|(i, bytes)| Frame { bytes, completes: completes.filter(|_| i == last) }),
-        );
+        let queued = frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| Frame { bytes, completes: completes.filter(|_| i == last) });
+        if primary {
+            self.frame_bytes += bytes;
+            self.frames.extend(queued);
+        } else {
+            self.bulk_bytes += bytes;
+            self.bulk.extend(queued);
+        }
         Ok(())
     }
 
@@ -188,8 +233,9 @@ impl Pump {
     pub fn frame(&mut self, packet: &[u8], completes: Option<u64>) -> Result<bool> {
         match self.endpoint.send(packet) {
             Ok(frames) => {
-                self.queue_completing(frames, completes)?;
-                Ok(true)
+                let queued = !frames.is_empty();
+                self.queue_bulk(frames, completes.filter(|_| queued))?;
+                Ok(queued)
             }
             Err(Error::Busy) => {
                 self.ask_intent(packet.len())?;
@@ -221,12 +267,29 @@ impl Pump {
     pub fn flush(&mut self, edge: &mut impl Edge) -> Result<Vec<u64>> {
         let mut completed = Vec::new();
         // Bounded queues: every successful iteration removes one whole frame.
-        while let Some(frame) = self.frames.front() {
+        // The primary stream is written first and completely; bulk starts only
+        // once it is empty, so a file transfer can never sit in front of a
+        // control reply the peer is waiting for, and never interleaves with one.
+        let mut primary = true;
+        loop {
+            let frame = if primary { self.frames.front() } else { self.bulk.front() };
+            let Some(frame) = frame else {
+                if primary {
+                    primary = false;
+                    continue;
+                }
+                break;
+            };
             match edge.write(&frame.bytes) {
                 Ok(()) => {
                     self.tx = self.tx.saturating_add(1);
-                    let frame = self.frames.pop_front().unwrap();
-                    self.frame_bytes -= frame.bytes.len();
+                    let frame = if primary {
+                        self.frame_bytes -= self.frames.front().unwrap().bytes.len();
+                        self.frames.pop_front().unwrap()
+                    } else {
+                        self.bulk_bytes -= self.bulk.front().unwrap().bytes.len();
+                        self.bulk.pop_front().unwrap()
+                    };
                     self.notified = false;
                     completed.extend(frame.completes);
                 }
@@ -325,10 +388,15 @@ impl Pump {
             // transport fact, not a protocol one.
             glink::Event::ReadNotification => {
                 edge.kick()?;
-                Ok(Read::Idle)
+                Ok(Read::Consumed)
             }
             glink::Event::Closed => Err(Error::Uncertain),
-            _ => Ok(Read::Idle),
+            // A grant, a first chunk whose continuation is still on its way, a
+            // signal, a frame for another channel: none of it is the caller's
+            // protocol, but a frame was taken off the edge, and the caller must
+            // not mistake that for a link with nothing in it. What it does next
+            // — serve, flush, transmit — is its own order, not the pump's.
+            _ => Ok(Read::Consumed),
         }
     }
 }

@@ -328,6 +328,10 @@ impl Discovery {
                 }
             }
             crate::pump::Read::Partial => {}
+            // A transport-only frame: not the protocol, not idle. The run's own
+            // order of serving and writing follows a read, as it did before the
+            // pump existed, because that is what the peer's flow control expects.
+            crate::pump::Read::Consumed => {}
             crate::pump::Read::Opened => {
                 self.state = State::Looking;
                 for hello in self.router.begin()? {
