@@ -61,6 +61,8 @@ struct Pipe {
     advertised: bool,
     locator_advertised: bool,
     locator_answered: bool,
+    policy_first: bool,
+    policy_answered: bool,
     locator_fault: bool,
     locator_ad_fault: bool,
     server_check: bool,
@@ -91,6 +93,8 @@ impl Pipe {
             advertised: false,
             locator_advertised: false,
             locator_answered: false,
+            policy_first: false,
+            policy_answered: false,
             locator_fault: false,
             locator_ad_fault: false,
             server_check: false,
@@ -190,9 +194,10 @@ impl Pipe {
                     assert_eq!(words, vec![4, 64, 257, 1, 67]);
                     if self.locator_ad_fault { return Err(Error::Uncertain); }
                     self.locator_advertised = true;
-                    let mut query = qmi::Builder::new(qmi::Kind::Request, 0x1234, 0x21);
-                    query.field(1, b"kernel/elf_loader")?;
-                    self.peer(packet(1, 88, 67, &query.finish()));
+                    let (txn, name, port): (u16, &[u8], u32) = if self.policy_first { (1, b"tms/pddump_disabled", 8) } else { (0x1234, b"kernel/elf_loader", 88) };
+                    let mut query = qmi::Builder::new(qmi::Kind::Request, txn, 0x21);
+                    query.field(1, name)?;
+                    self.peer(packet(1, port, 67, &query.finish()));
                     return Ok(());
                 }
                 assert_eq!(words, vec![4, 4096, 1, 1, 2]);
@@ -213,6 +218,20 @@ impl Pipe {
             if p.kind == 1 {
                 if p.source.port == 67 {
                     assert!(self.locator_advertised);
+                    if self.policy_first && !self.policy_answered {
+                        assert_eq!(p.destination, qrtr::Address {node:0, port:8});
+                        let mut query = qmi::Builder::new(qmi::Kind::Request, 1, 0x21);
+                        query.field(1, b"tms/pddump_disabled")?;
+                        assert_eq!(p.body, servreg::domain_list(&query.finish())?);
+                        let response = qmi::Message::parse(p.body)?;
+                        response.status()?;
+                        assert_eq!(response.required(16)?, &[0,0]);
+                        self.policy_answered = true;
+                        let mut next = qmi::Builder::new(qmi::Kind::Request, 0x1234, 0x21);
+                        next.field(1, b"kernel/elf_loader")?;
+                        self.peer(packet(1, 88, 67, &next.finish()));
+                        return Ok(());
+                    }
                     assert_eq!(p.destination, qrtr::Address {node:0, port:88});
                     let mut query = qmi::Builder::new(qmi::Kind::Request, 0x1234, 0x21);
                     query.field(1, b"kernel/elf_loader")?;
@@ -416,4 +435,20 @@ fn actual_fixed_wrq_is_observed_and_still_refused_without_asset_reads() {
     assert_eq!((request.opcode,request.path,request.tsize),(2,rfs_request::Path::ServerCheck,Some(1)));
     assert_eq!((o.requests,o.rejected,o.sent_bytes,o.finished),(1,1,0,0));
     assert_eq!(b.server(),None); assert_eq!(reads.load(Acquire),hashed); assert!(p.data.is_empty());
+}
+
+#[test]
+fn empty_policy_reply_does_not_block_next_query_or_wrq_without_interrupt_delivery() {
+    let (mut b, reads, _) = boot(); let hashed = reads.load(Acquire);
+    let mut p = Pipe::new(false); p.policy_first = true; p.server_check = true;
+    // Pipe has no IRQ/Notification delivery mechanism: queued FIFO bytes alone
+    // drive both correlated replies and the subsequent (still refused) WRQ.
+    assert_eq!(run(&mut b, &mut p).unwrap(), None);
+    assert!(p.policy_answered && p.locator_answered);
+    assert_eq!(p.notified, 0);
+    let o = b.firmware_observed();
+    assert_eq!((o.locator_requests, o.locator_sent), (2, 2));
+    assert_eq!((o.requests, o.rejected, o.sent_bytes, o.finished), (1, 1, 0, 0));
+    assert_eq!(o.last_request.unwrap().path, rfs_request::Path::ServerCheck);
+    assert_eq!(reads.load(Acquire), hashed); assert_eq!(b.server(), None);
 }
