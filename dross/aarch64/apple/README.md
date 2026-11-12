@@ -198,7 +198,8 @@ CPU qualification (no firmware/DMA-stop claim):
 The runner exercises production broker/service and init refusal code, checks
 AArch64 and x86-64 bare-metal targets, and links AArch64 owner/init binaries.
 Physical firmware stop/reset, DMA cessation and whole-epoch release remain
-unproved; inherited scanout is retained.
+unproved; inherited scanout is retained. See the [pinned owner-lifecycle source
+review](agx-owner-lifecycle.md) for the separate terminal-reset custody contract.
 
 The shared power service now reads hallow's actual battery/charger data through
 the sole SMC owner, with two fresh generations and all eleven fields valid.
