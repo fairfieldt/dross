@@ -392,6 +392,9 @@ unsafe fn rpc_body(
             reply: false,
             body_memory: memory,
             bo_memory: false,
+            // BoImport needs its Memory and has its own entry point; the header
+            // check refuses it here.
+            import_memory: false,
         };
         let mut channel = header.encode().map_err(|_| Error::INVALID)?.to_vec();
         if !memory {
