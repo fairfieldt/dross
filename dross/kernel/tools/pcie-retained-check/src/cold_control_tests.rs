@@ -912,6 +912,9 @@ fn topology_review_evidence_uses_only_four_prereserved_fallible_allocations(){
         let (_,b,p,d,_,_,floor)=topology_fixture();
         let context=b.signals.context.lock().unwrap().as_ref().unwrap().clone();
         d.lock().unwrap().read_trace.reserve(500_000);
+        // Exclude the host fixture mutex's first-lock allocation from the
+        // production evidence-reservation count.
+        drop(b.signals.wrappers.lock().unwrap());
         if fail_after_load{review_inject(b,8,InjectionMoment::Loaded,TopologyDrift::Expiry);}
         let mut result=None;
         let allocations=crate::allocation_count(||{
