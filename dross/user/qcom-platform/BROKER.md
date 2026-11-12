@@ -10,7 +10,11 @@ The result is an opaque `Object::PowerLease` bound to the actual current `Proces
 
 UFS admission reads actual supported CAP/VER, enabled/ready status, run-stop values and empty doorbells before any power mutation. Its fixed profile then acknowledges 21 power commands and 8 BCM votes, retains GCC/GDSC/root/branch ownership, and stops only admitted running task then transfer lists. Each run-stop 0 write requires bounded readback 0 and still-empty doorbells. The private `Stopped` receipt is created only after a final matching snapshot. No HCE/PHY/global-SMMU reset, clear/error-history, descriptor or pointer access is performed by this safe-stop path. This is a one-time handoff receipt, not permanent quiescence after a client restarts the lists. SMMU attachment still checks fresh hardware state.
 
-GPU uses the same owner/RSC/ledger and the source-qualified common Adreno plan. Syscall 121 is only fixed `ENSURE_GX_RETENTION=0`, using the actual GPU lease to set GPUCC GX_GDSCR bit 11. Writable GMU delegation ends at 0x5090000, before GPUCC. The compile-only MSS profile 3 adapter uses a real retained `MssHeld` receipt. Its metadata registration, authority, syscall 122 and power-guard admission remain unwired. WLAN data-path and touch activation still require their own real prerequisites. Enum identities do not imply powered support.
+GPU uses the same owner/RSC/ledger and the source-qualified common Adreno plan. Syscall 121 is only fixed `ENSURE_GX_RETENTION=0`, using the actual GPU lease to set GPUCC GX_GDSCR bit 11. Writable GMU delegation ends at 0x5090000, before GPUCC.
+
+Fixed MSS profile 3 retains `MssHeld` under exact metadata and the accepted finite boot guard. QMP/ARC power and syscall 122's authenticated firmware startup passed on the phone (`results/oneplus-6/port-20261111/mss-start-2/`). The session remains kernel-owned; no public epoch or raw transport handle is returned. Native GLINK/QRTR and the firmware-service advertisement also passed, while WLFW and network traffic remain unverified.
+
+Fixed touch profile 4 retains controller-only clock ownership and a seven-register inventory (`results/oneplus-6/port-20261111/touch-controller-1/`). It grants no peripheral I2C authority and performs no analog, GPIO, RCG, DFS or reset writes. Active DFS still prevents inferring the SE clock rate from static configuration. Touch input requires further qualification.
 
 ## Finite operation guard and publication
 

@@ -79,8 +79,15 @@ then ran the native UFS service, existing fsd ext4 server, and file client:
 (`ufs-files-1/`). Storage writes and long-lived service operation remain
 unverified.
 
-Audio, touchscreen, Wi-Fi traffic, desktop and suspend remain unverified on
-the phone. Audio and touch have source-qualified protocol/pin/rail plans but
+The first touch-controller test retained the shared clock/power owner, received
+four RPMh acknowledgements and read its seven fixed registers
+(`touch-controller-1/`). The controller is idle, FIFO I2C firmware3 is loaded,
+and DMA/GSI are inactive. The actual handed FDT contains an enabled child even
+though the pre-ABL input tree does not. DFS is active, so the static clock
+configuration does not prove the source frequency. No peripheral transactions,
+analog votes, GPIO/RCG/DFS/reset writes or user MMIO grants occurred.
+Touch reports, audio, Wi-Fi traffic, the multi-process desktop and suspend remain
+unverified on the phone. Audio has source-qualified protocol/pin/rail plans but
 no physical operation yet.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
