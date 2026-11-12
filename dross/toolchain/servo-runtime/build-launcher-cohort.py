@@ -15,7 +15,7 @@ from module import compact
 from pack import encode, unpack
 from native_elf import inspect
 ROOT_PIN = 'ff680f894b1b84143cc444c3011009d0811bb35c'
-NATIVE_PIN = '4196f81f'
+NATIVE_PIN = 'c433f81f5124b798b3089b4fcb5d137074c2a774'
 APP_PIN = NATIVE_PIN
 ROUTING_SHA = '8cee3397f801ac7999fe3692174e53ec7bcaec486787a9c3e9d50ba86f5cf83e'
 BASE = {
