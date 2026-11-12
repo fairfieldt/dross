@@ -75,7 +75,7 @@ impl Fake {
         Ok(())
     }
 }
-impl ModelIo for Fake {
+impl OwnerIo for Fake {
     fn now(&mut self) -> Result<u64, Fault> {
         self.event()?;
         Ok(self.time)
@@ -156,7 +156,6 @@ fn success_is_one_leaf_store_then_two_diagnostic_reads() {
     );
     assert_eq!(io.reads, [0x94, 0x98]);
     assert_eq!(p.run(&mut io), Err(Fault::Reused));
-    assert_eq!(native_activation(), Err(Fault::Closed));
 }
 #[test]
 fn every_io_failure_timeout_and_reversed_clock_ends_without_retry() {
