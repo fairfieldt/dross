@@ -236,6 +236,10 @@ struct Owner {
     touch: bool,
     touch_cold: bool,
     adsp: bool,
+    /// The speaker amplifier's GENI SE4 votes are in the frozen ledger (ADSP only).
+    speaker: bool,
+    /// They were sent once, under the ADSP lease.
+    speaker_held: bool,
     host: UfsController,
     stopper: Stopper,
     leases: [Option<LeaseArc>; 5],
@@ -352,9 +356,15 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, touch, adsp, wlan, ledger) = {
-            let (ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
-            (ufs, gpu, mss, touch, adsp, wlan, ledger)
+        let (ufs, gpu, mss, touch, adsp, wlan, speaker, ledger) = {
+            let (mut ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
+            // The speaker amplifier's controller votes join last, as their own
+            // transactional profile: a refusal drops only them, never the ADSP.
+            let speaker = adsp
+                && qcom_audio::speaker_power::SpeakerPower::prepare(&db)
+                    .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
+                    .is_ok();
+            (ufs, gpu, mss, touch, adsp, wlan, speaker, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -382,6 +392,8 @@ impl Owner {
             touch,
             touch_cold:touch&&r.touch_cold,
             adsp,
+            speaker,
+            speaker_held: false,
             host: UfsController,
             stopper: Stopper::new(),
             leases: [None, None, None, None, None],
@@ -809,7 +821,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -980,6 +992,48 @@ pub(super) fn mss_wlan_rails(process: &Arc<Process>, lease: &LeaseArc) -> Result
             return Err(common_error(e));
         }
         Ok(())
+    })
+}
+/// The speaker amplifier's GENI SE4 controller votes (qcom_audio::speaker_power,
+/// frozen into the ledger at admission: MX/CX/XO, the QUP buses and the SE4
+/// clock enables) under this process's retained ADSP lease, once per boot. A
+/// second hold or a missing plan refuses without RPMh traffic; a failed hold
+/// quarantines like the WLAN rails.
+pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
+    let lease = require(process, ADSP)?;
+    with_existing_owner(|owner| {
+        owner.verify(&lease)?;
+        if !owner.speaker {
+            crate::println!("speaker-power: GENI4 votes not in the frozen RPMh policy");
+            return Err(Error::NotSupported);
+        }
+        if owner.speaker_held {
+            return Err(Error::Busy);
+        }
+        owner.speaker_held = true;
+        let db = Database::parse(&owner.database).map_err(common_error)?;
+        let mut plan = qcom_audio::speaker_power::SpeakerPower::prepare(&db).map_err(common_error)?;
+        let before = owner.coordinator.completed();
+        // SAFETY: fixed source-qualified plan already in the frozen ledger, the
+        // actual retained ADSP receipt of this process and the singleton writer lock.
+        let result = unsafe { owner.coordinator.retained_operation(Profile::Adsp, |io, rsc| plan.hold(io, rsc)) };
+        crate::println!("speaker-power: {} RPMh votes acknowledged", owner.coordinator.completed() - before);
+        if let Err(e) = result {
+            crate::println!("speaker-power: refused {e:?}");
+            lease.ready.quarantine();
+            QUARANTINED.store(true, Ordering::Release);
+            return Err(common_error(e));
+        }
+        Ok(())
+    })
+}
+/// This process still holds the ADSP lease and the speaker votes were held.
+/// Registry lock only; no RPMh traffic.
+pub(super) fn verify_adsp_speaker(process: &Arc<Process>) -> Result<(), Error> {
+    let lease = require(process, ADSP)?;
+    with_existing_owner(|owner| {
+        owner.verify(&lease)?;
+        if owner.speaker_held { Ok(()) } else { Err(Error::Busy) }
     })
 }
 pub(super) fn mss_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {

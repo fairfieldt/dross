@@ -227,6 +227,9 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                                 Ok(())=>{
                                     description.push_str("@resource/qcom-adsp-start\n");
                                     grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::AdspStart,base:1,size:1}))));
+                                    // The speaker amplifier and QUAT MI2S pads, used only
+                                    // through a running ADSP's speaker tone.
+                                    if let Err(error)=super::qcom_speaker_amp::register(fdt){crate::println!("speaker-amp: metadata refused {error:?}");}
                                 },
                                 Err(error)=>crate::println!("qcom-adsp-start: metadata refused {error:?}"),
                             }

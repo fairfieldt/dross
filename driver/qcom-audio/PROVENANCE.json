@@ -216,6 +216,12 @@
     "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/subsys-pil-tz.c",
     "bytes": 31442,
     "sha256": "b796b665e1093bad1ceb55cb4cff54376a807875689d26260eff5140f2806fa4"
+   },
+   {
+    "path": "drivers/pinctrl/qcom/pinctrl-sdm845-v2.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/pinctrl/qcom/pinctrl-sdm845-v2.c",
+    "bytes": 50878,
+    "sha256": "c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324"
    }
   ]
  }

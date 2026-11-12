@@ -90,8 +90,8 @@ impl SpeakerPower {
     }
 }
 
-// Same bounded source-qualified common helpers; kept private while this isolated
-// candidate is unregistered rather than widening the shared platform API.
+// Same bounded source-qualified common helpers, kept private rather than
+// widening the shared platform API for one fixed plan.
 fn update<R: Registers>(io: &mut R, block: Block, offset: u32, mask: u32, value: u32) -> Result<()> {
     let previous = io.read(block, offset)?;
     io.write(block, offset, (previous & !mask) | (value & mask))
