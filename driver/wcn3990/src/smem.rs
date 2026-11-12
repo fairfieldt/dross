@@ -195,10 +195,32 @@ impl Partition {
     pub fn item_sparse(self, snapshot: &[u8], valid: &[Range<usize>], id: u16) -> Result<Option<Item>> {
         self.item_view(View { data: snapshot, valid: Some(valid) }, id)
     }
+    /// Every item id in the partition, uncached then cached, for diagnostics.
+    pub fn item_ids_sparse(self, snapshot: &[u8], valid: &[Range<usize>]) -> Result<alloc::vec::Vec<(u16, bool)>> {
+        let mut ids = alloc::vec::Vec::new();
+        self.walk(View { data: snapshot, valid: Some(valid) }, |id, item| {
+            ids.try_reserve(1).map_err(|_| Error::Busy)?;
+            ids.push((id, item.cached));
+            Ok(())
+        })?;
+        Ok(ids)
+    }
     fn item_view(self, view: View<'_>, id: u16) -> Result<Option<Item>> {
+        let mut found = None;
+        self.walk(view, |n, item| {
+            if n == id {
+                if found.is_some() {
+                    return Err(Error::Duplicate);
+                }
+                found = Some(item);
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+    fn walk(self, view: View<'_>, mut each: impl FnMut(u16, Item) -> Result<()>) -> Result<()> {
         let (low, high) = self.validate(view)?;
         let (low, high) = (self.offset + low, self.offset + high);
-        let mut found = None;
         let mut at = self.offset + 32;
         while at < low {
             if low - at < 16 || u16at(view, at)? != 0xa5a5 {
@@ -212,12 +234,7 @@ impl Partition {
             if pad > size || end > low || end <= at || end & 7 != 0 {
                 return Err(Error::Range);
             }
-            if u16at(view, at + 2)? == id {
-                if found.is_some() {
-                    return Err(Error::Duplicate);
-                }
-                found = Some(Item { offset: start, size: size - pad, cached: false });
-            }
+            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: false })?;
             at = end;
         }
         let hsize = align(16, self.cacheline)?;
@@ -232,15 +249,10 @@ impl Partition {
             if pad > size || start < high {
                 return Err(Error::Range);
             }
-            if u16at(view, at + 2)? == id {
-                if found.is_some() {
-                    return Err(Error::Duplicate);
-                }
-                found = Some(Item { offset: start, size: size - pad, cached: true });
-            }
+            each(u16at(view, at + 2)?, Item { offset: start, size: size - pad, cached: true })?;
             at = start.checked_sub(hsize).ok_or(Error::Range)?;
         }
-        Ok(found)
+        Ok(())
     }
     /// Plan only: apply while continuously holding the remote hardware lock
     /// used for this snapshot. Metadata, release barrier, then `publish` last.

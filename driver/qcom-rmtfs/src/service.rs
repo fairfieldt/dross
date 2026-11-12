@@ -122,6 +122,8 @@ impl Service {
             request: Some(file::RequestMeta::capture(local, peer, request)),
             expected_rmtfs: self.peer,
             expected_rfsa: self.rfsa_peer,
+            refused_alloc: None,
+            iovec: None,
         };
         self.valid()?;
         self.diagnostic.stage = "receive/node-port";
@@ -185,6 +187,8 @@ impl Service {
             request: Some(file::RequestMeta::capture(p.local, p.peer, &p.bytes)),
             expected_rmtfs: self.peer,
             expected_rfsa: self.rfsa_peer,
+            refused_alloc: None,
+            iovec: None,
         };
         memory.begin()?;
         let (model, reply) = if p.local == file::RMTFS_PORT {
@@ -192,6 +196,11 @@ impl Service {
             // Reject foreign/stale callers, wrong transaction and bad absolute ranges
             // before any shared payload read. Prepare validates again before mutation.
             self.diagnostic.stage = "poll/model-validation";
+            if let Ok(wire::Request { operation: Operation::Io { direction, entries, .. }, .. }) = wire::parse(&p.bytes) {
+                self.diagnostic.iovec = entries
+                    .first()
+                    .map(|e| ((e.sector, e.address, e.sectors), entries.len(), direction == Direction::Write));
+            }
             let io = model.io_plan(p.peer, &p.bytes).map_err(mapped)?;
             if let Some((plan, Direction::Write)) = &io {
                 for r in plan.ranges() {
@@ -300,7 +309,9 @@ impl Services for Service {
         !self.poisoned && self.node.is_some() && self.queue.is_empty() && self.active.is_none()
     }
     fn diagnostic(&self) -> file::Diagnostic {
-        self.diagnostic
+        let mut d = self.diagnostic;
+        d.refused_alloc = self.model.as_ref().and_then(|m| m.refused_alloc());
+        d
     }
     fn quarantine(&mut self) {
         self.poisoned = true;

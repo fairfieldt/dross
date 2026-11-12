@@ -357,13 +357,14 @@ fn oversized_allocation_is_answered_with_an_error_and_service_continues() {
     let mut shared = vec![0; BUFFER_BYTES];
     let id = caller_id(&execute(&mut m, &open(1, Path::Fs1), &mut shared));
     let alloc = |tx: u16, bytes: u32| request(tx, 4, &[(1, &id.to_le_bytes()), (2, &bytes.to_le_bytes())]);
-    for (tx, bytes) in [(2, BUFFER_BYTES as u32 + 1), (3, 0)] {
+    let out = execute(&mut m, &alloc(2, BUFFER_BYTES as u32 + 1), &mut shared);
+    let reply = Message::parse(&out).unwrap();
+    assert_eq!(reply.status(), Err(wcn3990::Error::Remote { result: 1, error: 1 }));
+    assert!(reply.required(16).is_err());
+    assert_eq!(m.refused_alloc(), Some(BUFFER_BYTES as u32 + 1));
+    for (tx, bytes) in [(3, 0), (4, BUFFER_BYTES as u32)] {
         let out = execute(&mut m, &alloc(tx, bytes), &mut shared);
-        let reply = Message::parse(&out).unwrap();
-        assert_eq!(reply.status(), Err(wcn3990::Error::Remote { result: 1, error: 1 }));
-        assert!(reply.required(16).is_err());
+        assert_eq!(Message::parse(&out).unwrap().required(16).unwrap(), &0x90001000u64.to_le_bytes());
     }
-    let out = execute(&mut m, &alloc(4, BUFFER_BYTES as u32), &mut shared);
-    assert_eq!(Message::parse(&out).unwrap().required(16).unwrap(), &0x90001000u64.to_le_bytes());
     assert!(matches!(m.prepare(peer(), &alloc(5, 4096), &shared), Ok(_)));
 }

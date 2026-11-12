@@ -470,4 +470,5 @@ fn global_partition_holds_host_any_items_beside_pair_partition() {
     assert_eq!(item, Item { offset: p + 48, size: 11, cached: false });
     assert_eq!(&b[item.offset..item.offset + item.size], b"mss: fatal\0");
     assert_eq!(global.item_sparse(&b, &header, 421), Err(Error::Missing));
+    assert_eq!(global.item_ids_sparse(&b, &valid).unwrap(), vec![(421, false)]);
 }

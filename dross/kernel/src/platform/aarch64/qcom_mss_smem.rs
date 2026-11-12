@@ -110,6 +110,11 @@ unsafe impl LockedMemory for Access {
         barrier()
     }
 }
+pub(super) struct CrashReason {
+    pub text: Option<Vec<u8>>,
+    pub place: &'static str,
+    pub ids: Vec<(&'static str, Vec<(u16, bool)>)>,
+}
 pub(super) struct Allocated {
     pub host: Vec<Payload>,
     pub remote: Option<Item>,
@@ -153,11 +158,12 @@ impl Session {
         }?;
         view.snapshot()
     }
-    /// The modem's crash text: SMEM item 421 in the global partition, which
-    /// Linux qcom_q6v5 prints after the fatal SMP2P bit. Reads the header, the
-    /// table and that partition only, without the remote lock (as qcom_smem_get
-    /// does), and writes nothing. At most `limit` bytes, up to the first NUL.
-    pub(super) fn crash_reason(&self, limit: usize) -> wlan::Result<Option<Vec<u8>>> {
+    /// The modem's crash text: SMEM item 421, which Linux qcom_q6v5 prints after
+    /// the fatal SMP2P bit, from the global partition or else the APPS-MSS pair.
+    /// Reads the header, the table and those partitions only, without the
+    /// remote lock (as qcom_smem_get does), and writes nothing. When neither
+    /// holds it, the item ids of both are returned instead.
+    pub(super) fn crash_reason(&self, limit: usize) -> wlan::Result<CrashReason> {
         let mut data = vec![0; 0x200000];
         let header = [0..208, 0x1ff000..0x200000];
         for r in header.clone() {
@@ -165,23 +171,32 @@ impl Session {
                 data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
             }
         }
-        let global = Smem::parse_sparse(&data, &header)?
-            .global_geometry()?
-            .ok_or(wlan::Error::Missing)?;
-        let part = global.offset..global.offset + global.size;
-        if part.start & 3 != 0 || part.end > 0x1ff000 {
-            return Err(wlan::Error::Range);
+        let smem = Smem::parse_sparse(&data, &header)?;
+        let parts = [("global", smem.global_geometry()?), ("pair", smem.partition_geometry(1)?)];
+        let mut report = CrashReason { text: None, place: "", ids: Vec::new() };
+        for (place, part) in parts {
+            let Some(part) = part else { continue };
+            if place == "pair" && (part.host0 == 0xfffe || part.host1 == 0xfffe) {
+                continue;
+            }
+            let range = part.offset..part.offset + part.size;
+            if range.start & 3 != 0 || range.end > 0x1ff000 {
+                return Err(wlan::Error::Range);
+            }
+            for o in range.clone().step_by(4) {
+                data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+            }
+            let valid = [header[0].clone(), range, header[1].clone()];
+            if let Some(item) = part.item_sparse(&data, &valid, 421)? {
+                let text = &data[item.offset..item.offset + item.size];
+                let end = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(limit);
+                report.text = Some(text[..end].to_vec());
+                report.place = place;
+                return Ok(report);
+            }
+            report.ids.push((place, part.item_ids_sparse(&data, &valid)?));
         }
-        for o in part.clone().step_by(4) {
-            data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
-        }
-        let valid = [header[0].clone(), part, header[1].clone()];
-        let Some(item) = global.item_sparse(&data, &valid, 421)? else {
-            return Ok(None);
-        };
-        let text = &data[item.offset..item.offset + item.size];
-        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(limit);
-        Ok(Some(text[..end].to_vec()))
+        Ok(report)
     }
     fn lookup_remote(&self, id: u16) -> wlan::Result<Allocated> {
         let lock = Lock::take(self.mapping.clone())?;

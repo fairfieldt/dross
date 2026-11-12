@@ -132,6 +132,7 @@ pub struct Model {
     serial: u64,
     clients: Vec<Client>,
     writes: u64,
+    refused_alloc: Option<u32>,
 }
 fn copy(b: &[u8]) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -168,6 +169,7 @@ impl Model {
             serial: 0,
             clients,
             writes: 0,
+            refused_alloc: None,
         })
     }
     fn port(node: u32, peer: Address) -> Result<u32> {
@@ -294,12 +296,16 @@ impl Model {
             Operation::Close(id) => (Change::Close(self.token(id)?), None, (0, 0)),
             Operation::Alloc { caller, bytes } => {
                 let t = self.token(caller)?;
-                match self.geometry.allocation(bytes) {
+                // linux-msm/rmtfs gives the region's base for any size up to the
+                // region, zero included, and answers a larger one with
+                // QMI_RMTFS_ERR_INTERNAL and keeps serving; the phone's modem
+                // sends one it refuses (results/oneplus-6/port-20261111/rfsa-files-4).
+                match self.geometry.allocation(bytes.max(1)) {
                     Ok(address) => (Change::Unchanged(t), Some(copy(&address.to_le_bytes())?), (0, 0)),
-                    // linux-msm/rmtfs answers a size the region cannot hold with
-                    // QMI_RMTFS_ERR_INTERNAL and keeps serving; the phone's modem
-                    // sends one (results/oneplus-6/port-20261111/rfsa-files-4).
-                    Err(Error::Bounds) => (Change::Unchanged(t), None, (1, 1)),
+                    Err(Error::Bounds) => {
+                        self.refused_alloc = Some(bytes);
+                        (Change::Unchanged(t), None, (1, 1))
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -435,6 +441,9 @@ impl Model {
     }
     pub fn read_image(&self, path: Path, at: usize, out: &mut [u8]) -> Result<()> {
         self.images.read(path, at, out)
+    }
+    pub fn refused_alloc(&self) -> Option<u32> {
+        self.refused_alloc
     }
     pub fn committed_writes(&self) -> u64 {
         self.writes

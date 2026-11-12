@@ -53,6 +53,11 @@ pub struct Diagnostic {
     pub request: Option<RequestMeta>,
     pub expected_rmtfs: Option<Address>,
     pub expected_rfsa: Option<Address>,
+    /// The last ALLOC_BUFF size answered with an error, if any.
+    pub refused_alloc: Option<u32>,
+    /// The request's first iovec entry (sector, address, sectors), its entry
+    /// count and whether it writes: geometry only, never payload.
+    pub iovec: Option<((u32, u32, u32), usize, bool)>,
 }
 /// One mandatory real provider, serialized commit and actual send receipts.
 /// An unavailable provider may exist as an explicit test fixture only.

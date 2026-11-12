@@ -276,11 +276,21 @@ fn live(owned: &mut Owned, process: &Arc<Process>) -> Result<(), Error> {
         );
         if effects.rising & 1 != 0 {
             match owned.smem.crash_reason(160) {
-                Ok(Some(text)) => crate::println!(
-                    "qcom-wlfw: modem fatal: {}",
-                    text.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect::<alloc::string::String>()
-                ),
-                other => crate::println!("qcom-wlfw: modem fatal, no reason {:?}", other.map(|t| t.map(|t| t.len()))),
+                Ok(r) => match r.text {
+                    Some(text) => crate::println!(
+                        "qcom-wlfw: modem fatal ({}): {}",
+                        r.place,
+                        text.iter()
+                            .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+                            .collect::<alloc::string::String>()
+                    ),
+                    None => {
+                        for (place, ids) in &r.ids {
+                            crate::println!("qcom-wlfw: modem fatal, no 421 in {place} items {ids:?}");
+                        }
+                    }
+                },
+                Err(e) => crate::println!("qcom-wlfw: modem fatal, reason unread {e:?}"),
             }
         }
         return Err(Error::Busy);
@@ -446,7 +456,7 @@ pub(crate) fn acquire(
         crate::println!("qcom-wlfw: fail-stage={} glink={:?}",firmware.failure_stage,firmware.last_glink);
         if let Some(packet)=firmware.last_parsed_packet{crate::println!("qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",packet.kind,packet.source.node,packet.source.port,packet.destination.node,packet.destination.port,packet.bytes,packet.qmi);}
         let files=firmware.files_diagnostic;
-        crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa);
+        crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?} refused-alloc={:?} iovec={:x?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa,files.refused_alloc,files.iovec);
         if let Some(request)=files.request{crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}",request.local,request.peer.node,request.peer.port,request.bytes,request.header);}
         return Err(error);
     }

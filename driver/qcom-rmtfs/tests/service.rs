@@ -216,7 +216,7 @@ fn unknown_alias_truthfully_unavailable_and_queue_bounded() {
  let mut s=service();let mut r=Ram::new();let _=caller(&mut s,&mut r);let request=open(2,Path::Fs2);let other=Address{node:1,port:25};assert_eq!(s.receive(f::RMTFS_PORT,other,&request),Err(Error::Correlation));let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"receive/node-port");assert_eq!(d.expected_rmtfs,Some(peer()));let actual=d.request.unwrap();assert_eq!(actual.peer,other);assert_eq!(actual.local,68);assert_eq!(actual.header,Some((0,2,1,(request.len()-7)as u16)));assert!(r.ops.is_empty());
 }
 #[test]fn model_failure_keeps_its_own_request_metadata(){
- let mut s=service();let mut r=Ram::new();let id=caller(&mut s,&mut r);let bytes=io(2,id+1,true,0x90001000);s.receive(f::RMTFS_PORT,peer(),&bytes).unwrap();assert!(s.poll(&mut r).is_err());let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"poll/model-validation");assert_eq!(d.request.unwrap().header,Some((0,2,3,(bytes.len()-7)as u16)));assert!(r.ops.is_empty());
+ let mut s=service();let mut r=Ram::new();let id=caller(&mut s,&mut r);let bytes=io(2,id+1,true,0x90001000);s.receive(f::RMTFS_PORT,peer(),&bytes).unwrap();assert!(s.poll(&mut r).is_err());let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"poll/model-validation");assert_eq!(d.iovec,Some(((0,0x90001000,1),1,true)));assert_eq!(d.request.unwrap().header,Some((0,2,3,(bytes.len()-7)as u16)));assert!(r.ops.is_empty());
 }
 
 /// The modem's second OPEN came from port 10 with its own transaction 1
