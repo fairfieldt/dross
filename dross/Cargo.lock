@@ -48,6 +48,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
  "sha2",
 ]
 
@@ -71,6 +72,13 @@ dependencies = [
  "bootinfo",
  "dross-abi",
  "dross-rt",
+ "fdt",
+]
+
+[[package]]
+name = "apple-dcp"
+version = "0.1.0"
+dependencies = [
  "fdt",
 ]
 
@@ -502,6 +510,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fdt",
 ]
 
 [[package]]

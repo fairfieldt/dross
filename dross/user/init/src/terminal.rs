@@ -43,10 +43,16 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
         })
     });
 }
-pub fn enabled() -> bool {
+pub fn restart_enabled() -> bool {
     OWNER.with(|o| o.is_some())
 }
+pub fn enabled() -> bool {
+    restart_enabled() || super::terminal_retained::committed()
+}
 pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
+    if !super::terminal_retained::before_launch(args, pci) {
+        return false;
+    }
     OWNER.with(|owner| {
         owner.as_mut().is_none_or(|o| {
             o.service.inventory().launch(
@@ -68,6 +74,7 @@ pub fn power_endpoint(program: &str) -> Option<Handle> {
     })
 }
 pub fn record(program: &str, process: Handle) {
+    super::terminal_retained::record(program, process);
     OWNER.with(|owner| {
         let (Some(owner), Some(role)) = (owner.as_mut(), Role::program(program)) else {
             return;
@@ -78,10 +85,15 @@ pub fn record(program: &str, process: Handle) {
     });
 }
 pub fn startup_finished(ok: bool) {
+    super::terminal_retained::startup_finished(ok);
     OWNER.with(|o| {
         if let Some(o) = o {
             o.service.inventory().startup_finished(ok);
-            sys::log(if ok { "init: terminal startup ready" } else { "init: terminal startup failed" });
+            sys::log(if ok {
+                "init: terminal startup ready"
+            } else {
+                "init: terminal startup failed"
+            });
         }
     });
 }

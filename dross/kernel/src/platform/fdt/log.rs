@@ -65,6 +65,27 @@ pub fn emergency(a: fmt::Arguments) {
         }
     }
 }
+/// Qualification-only: bounded text, no queued-log drain or waiting for a lock.
+/// A fault while reporting reaches the early recursive-fault retained halt.
+#[cfg(feature = "apple-restart-qualification")]
+pub fn retained_emergency(a: fmt::Arguments) {
+    struct Text { bytes: [u8; 256], used: usize }
+    impl Write for Text {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let n = text.floor_char_boundary(self.bytes.len() - self.used);
+            self.bytes[self.used..self.used+n].copy_from_slice(&text.as_bytes()[..n]);
+            self.used += n;
+            if n == text.len() { Ok(()) } else { Err(fmt::Error) }
+        }
+    }
+    EMERGENCY.store(true, Ordering::Relaxed);
+    let mut text = Text { bytes: [0; 256], used: 0 };
+    let _ = text.write_fmt(a);
+    let text = core::str::from_utf8(&text.bytes[..text.used]).unwrap_or("qualification retained");
+    if let Some(mut screen) = SCREEN.try_lock() {
+        let _ = writeln!(Serial { screen: screen.as_mut() }, "{text}");
+    }
+}
 #[allow(dead_code)]
 pub fn init_framebuffer(console: Console) {
     *SCREEN.lock() = Some(console);

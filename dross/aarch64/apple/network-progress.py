@@ -242,12 +242,20 @@ printf '{prefix} END\\n'
 '''
 
 
-def observe(command, out, nonce, kind, bounds=Bounds()):
+class StreamLimitExceeded(Exception):
+    pass
+
+
+def observe(command, out, nonce, kind, bounds=Bounds(), *, stream_limits=None):
     """Internal raw/Bounds API; public CLI remains framed kmsg/fixture at fixed8/16s."""
     if kind not in ('raw', 'kmsg', 'fixture'):
         raise ValueError('unsupported observation kind')
     if kind != 'raw' and not re.fullmatch('[0-9a-f]{32}', nonce or ''):
         raise ValueError('framed observation requires its private nonce')
+    stream_limits = {} if stream_limits is None else dict(stream_limits)
+    if any(name not in ('stdout', 'stderr') or type(limit) is not int or limit <= 0
+           for name, limit in stream_limits.items()):
+        raise ValueError('invalid stream limit')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     files = {name: (out / f'{name}.bin').open('xb', buffering=0)
              for name in ('stdout', 'stderr')}
@@ -269,6 +277,7 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
     chunks, stops = [], []
     frame = None if kind == 'raw' else Frame(nonce, kind)
     original = None
+    completion = None
     timed_out = False
     phase = 'observation'
     phase_end = bounds.observation_ns
@@ -276,6 +285,7 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
     forced_close = []
     observer_error = None
     cleanup_errors = []
+    limit_exceeded = []
 
     def capture(name, data, phase):
         observed = time.monotonic_ns() - start
@@ -295,11 +305,21 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
 
     def read_ready(key, phase):
         try:
-            data = os.read(key.fd, 65536)
+            limit = stream_limits.get(key.data)
+            size = 65536 if limit is None else min(65536, limit + 1 - counts[key.data])
+            data = os.read(key.fd, size)
         except BlockingIOError:
             return False
         if data:
             capture(key.data, data, phase)
+            if limit is not None and counts[key.data] > limit:
+                # Preserve the complete observed prefix, including one excess byte.
+                # Stop reading this pipe before bounded error cleanup drains peers.
+                limit_exceeded.append(key.data)
+                forced_close.append(key.data)
+                selector.unregister(key.fileobj)
+                key.fileobj.close()
+                raise StreamLimitExceeded(key.data)
             return True
         eof[key.data] = time.monotonic_ns() - start
         selector.unregister(key.fileobj)
@@ -327,6 +347,9 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
                 # A wrapper exiting does not exempt a still-observed descendant.
                 live, _ = tree.groups(tree.refresh())
                 if not live:
+                    # Process-table checks consume the same observation budget.
+                    completion = time.monotonic_ns() - start
+                    timed_out = completion >= bounds.observation_ns
                     break
                 phase = 'term_drain'
                 phase_end = elapsed + bounds.term_ns
@@ -355,6 +378,7 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
             if child.poll() is not None and not selector.get_map() and phase != 'observation':
                 live, _ = tree.groups(tree.refresh())
                 if not live:
+                    completion = time.monotonic_ns() - start
                     break
             until = min(phase_end, bounds.original_ns if original is None else phase_end)
             timeout = min(.05, max(0, until - (time.monotonic_ns() - start)) / 1e9)
@@ -388,9 +412,11 @@ def observe(command, out, nonce, kind, bounds=Bounds()):
         'source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'bounds_ns': vars(bounds), 'timed_out': timed_out,
         'observer_error': observer_error,
+        'stream_limits': stream_limits, 'limit_exceeded': limit_exceeded,
         'cleanup_errors': cleanup_errors,
-        'original_cutoff': original,
-        'completed_before_original_cutoff': original is None and observer_error is None
+        'original_cutoff': original, 'completion_elapsed_ns': completion,
+        'completed_before_original_cutoff': completion is not None
+            and completion < bounds.original_ns and observer_error is None
             and not timed_out and child.poll() == 0 and set(eof) == set(counts),
         'returncode': child.poll(), 'bytes': counts,
         'sha256': {name: digest.hexdigest() for name, digest in digests.items()},

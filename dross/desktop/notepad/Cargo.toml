@@ -26,3 +26,10 @@ path = "src/bin/oscar-notepad.rs"
 required-features = ["app"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-notepadcheck"
+path = "src/bin/oscar-notepadcheck.rs"
+required-features = ["app"]
+test = false
+bench = false

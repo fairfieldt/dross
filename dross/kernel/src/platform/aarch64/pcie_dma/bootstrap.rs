@@ -83,4 +83,6 @@ pub(crate) fn resources(tree:&fdt::Fdt<'_>,text:&mut String,handles:&mut Vec<Ent
     producer.write(Message::new(capsule::DESCRIPTION.as_bytes().to_vec(),grants)).unwrap_or_else(|_|panic!("PCIe initial DMA capsule"));
     text.push_str("@hardware/apple-pcie-dma\n");
     handles.push(Entry::new(Object::Channel(consumer)));
+    text.push_str("@hardware/apple-pcie-cold-deny\n");
+    handles.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::PcieColdDeny,base:dross_abi::pcie_cold_deny::SCOPE,size:1})),rights::READ|rights::WRITE|rights::TRANSFER));
 }

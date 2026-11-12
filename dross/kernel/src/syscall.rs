@@ -481,12 +481,17 @@ pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
     crate::platform::sio_admac_deny_handle_closed(p,h,&e);
+    crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
     #[cfg(target_arch="aarch64")]
     if let Object::Domain(d)=&e.object { d.close_for(p); }
     // Optional sparse-table allocation/copy cannot precede the fixed low hook.
     p.handles.lock().compact();
     crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
     cutoff.map(|_|0)
+}
+fn pcie_cold_deny(p:&Arc<Process>,a:[u64;6])->R{
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4],a[5])
 }
 fn sio_admac_deny(p:&Arc<Process>,a:[u64;6])->R{
     use dross_abi::sio_admac_deny as op;
@@ -579,8 +584,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
-            crate::log_ring::flush();
+            #[cfg(feature = "apple-restart-qualification")]
             crate::power::reset();
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                crate::power::reset();
+            }
         }
         let endpoint = get_obj!(
             t,
@@ -1719,6 +1729,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
         sys::SIO_ADMAC_DENY => sio_admac_deny(&p,a),
+        sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]
@@ -1896,10 +1907,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            crate::log_ring::flush();
-            println!("system: exit requested by {} with code {}", p.name, a[1]);
-            crate::supervisor::unmount();
-            crate::power::off(a[1] == 0)
+            #[cfg(feature = "apple-restart-qualification")]
+            crate::power::off(a[1] == 0);
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                println!("system: exit requested by {} with code {}", p.name, a[1]);
+                crate::supervisor::unmount();
+                crate::power::off(a[1] == 0)
+            }
         }
         _ => Err(Error::BadSyscall),
     }

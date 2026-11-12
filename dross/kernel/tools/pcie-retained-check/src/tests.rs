@@ -9,6 +9,7 @@ pub(crate) struct Device {
     now: u64, reverse: bool, expired: bool, power: bool,
     clock_step:u64,late_case:Option<usize>,dart_zero_reads:usize,read_trace:Vec<Register>,sticky:Option<(u16,u32)>,mutate_store:Option<usize>,
     reads: usize, writes: Vec<(Register, u32)>, ptes: Vec<(u64, usize, u64)>,
+    cold_boundary:Option<(usize,u8)>, cold_fault:bool, cold_busy:bool, cold_expire_store:Option<usize>, cold_callback:Option<(usize,Arc<dyn Fn()+Send+Sync>)>,
     fail_store: Option<usize>, fail_table: Option<usize>, table_calls: usize,
     death_store: Option<(usize, Arc<Lease>)>,
 }
@@ -27,7 +28,7 @@ impl Device {
         dart[0x80/4]=0x30b;dart[0x100/4]=0xf00000;dart[0x170/4]=0x1dfff677;
         let mut port=vec![0;1024];for(o,v)in[(0x800,1),(0x804,1),(0x814,1),(0x208,1)]{port[o/4]=v}
         port[(0x828+17*4)/4]=1;port[(0x828+18*4)/4]=2;
-        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],fail_store:None,fail_table:None,table_calls:0,death_store:None}
+        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],cold_boundary:None,cold_fault:false,cold_busy:false,cold_expire_store:None,cold_callback:None,fail_store:None,fail_table:None,table_calls:0,death_store:None}
     }
 }
 pub(crate) struct Memory { pa:u64,size:u64,contiguous:bool,_charge:account::Charge }
@@ -38,6 +39,10 @@ impl Backend for Cpu {
     fn now(&mut self)->u64{let mut d=self.device.lock().unwrap();let step=d.clock_step;d.now+=step;if d.reverse&&d.now>100{0}else if d.expired{u64::MAX-1}else{d.now}}
     fn read(&mut self,r:Register)->Result<u32,Error>{
         let mut d=self.device.lock().unwrap();d.reads+=1;d.read_trace.push(r);
+        if let Some((at,kind))=d.cold_boundary{if d.reads==at{match kind{
+            0=>return Err(Error::TimedOut),1=>d.expired=true,2=>d.reverse=true,
+            3=>d.cold_fault=true,4=>d.power=false,_=>unreachable!()
+        }}}
         if let Register::Config(rid,0)=r{
             if rid>0x101{if let Some((offset,bits))=d.sticky{d.config.get_mut(&0).unwrap()[offset as usize/4]|=bits;}}
             *d.config_ids.entry(rid).or_default()+=1;
@@ -57,11 +62,15 @@ impl Backend for Cpu {
         Ok(value)
     }
 
-    fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.mutate_store==Some(n){d.dart[0x1000/4+15]=2;}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
+    fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if o==0x80 && d.cold_busy { d.dart[0x80/4]|=1<<31; } if d.cold_expire_store==Some(n){d.expired=true;}if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.mutate_store==Some(n){d.dart[0x1000/4+15]=2;}if let Some((at,callback))=&d.cold_callback{if *at==n{callback()}}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
     fn metadata(&mut self,bytes:u64)->Result<Self::Charge,Error>{self.account.reserve(bytes)}
+    fn cold_prepare(&mut self,_:&ColdContext,not_before:u64)->Result<u64,Error>{Ok(not_before)}
+    fn cold_store(&mut self,_:&ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{self.store(r,v)?;Ok(not_before)}
+    fn cold_finish(&mut self,_:&ColdContext,not_before:u64)->Result<u64,Error>{Ok(not_before)}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{let mut d=self.device.lock().unwrap();let n=d.table_calls;d.table_calls+=1;if d.fail_table==Some(n){return Err(Error::NoMemory)}let pa=self.next;self.next+=GRANULE;assert!(pa+GRANULE<=ceiling);Ok(Table{pa,index,_charge:self.account.reserve(GRANULE)?})}
     fn table_index(t:&Table)->usize{t.index}fn table_physical(t:&Table)->u64{t.pa}
     fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);self.device.lock().unwrap().ptes.push((t.pa,index,value));}
+    fn externally_blocked(&self)->bool{self.device.lock().unwrap().cold_fault}
     fn barrier(&mut self){}
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{if !m.contiguous||offset.checked_add(length)?>m.size{return None}m.pa.checked_add(offset)}
 }
@@ -156,3 +165,6 @@ pub(crate) fn set_fault(device:&Arc<Mutex<Device>>,error:u32){device.lock().unwr
 
 pub(crate) fn set_error_mask(device:&Arc<Mutex<Device>>,mask:u32){device.lock().unwrap().dart[0x104/4]=mask}
 pub(crate) fn error_mask(device:&Arc<Mutex<Device>>)->u32{device.lock().unwrap().dart[0x104/4]}
+
+#[path="cold_tests.rs"] mod cold_tests;
+#[path="cold_bridge_tests.rs"]pub(crate) mod cold_bridge_tests;

@@ -7,6 +7,7 @@ mod graphics;
 mod vfct;
 mod platform;
 mod terminal;
+mod terminal_retained;
 mod routing;
 
 use dross_abi::rights;
@@ -42,6 +43,7 @@ fn main(boot: Handle) -> i32 {
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
     terminal::initialize(&b,&conf);
+    terminal_retained::initialize(&b,&conf);
     let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") &&
         (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
@@ -350,13 +352,16 @@ fn main(boot: Handle) -> i32 {
             }
             if let Some((listener, _)) = shutdown {
                 loop {
+                    terminal_retained::drive(&b);
                     let mut request = [0u8; 4];
-                    let result = sys::channel_read(listener, &mut request, &mut [], dross_rt::FOREVER);
+                    let deadline=if terminal_retained::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
+                    let result = sys::channel_read(listener, &mut request, &mut [], deadline);
                     if result != Ok((4, 0)) || &request != b"stop" { continue; }
                     let status = if drain_graphics() { 0i64 } else { -16i64 };
                     let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
                 }
             } else {
+                if terminal_retained::active(){loop {terminal_retained::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
                 let n = sys::notify_create().unwrap();
                 let _ = sys::notify_wait(n, dross_rt::FOREVER);
             }
@@ -777,9 +782,14 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     // Preserve joined legacy arguments alongside the SDK program/arg entries.
     let mut boot = builder(args, pci).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
-    if args.argv[0]=="powerd" && terminal::enabled() {
+    if args.argv[0]=="powerd" && terminal::restart_enabled() {
         if args.handles.iter().any(|(name,_)|name=="supervisor") {return None;}
         boot=boot.handle("supervisor",terminal::power_endpoint("powerd")?);
+    }
+    if terminal_retained::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
+        let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
+        if args.handles.iter().any(|(n,_)|n==name){return None;}
+        boot=boot.handle(name,terminal_retained::endpoint(&args.argv[0])?);
     }
     if !args.values.iter().any(|(name, _)| name == "program") {
         boot = boot.value("program", &args.argv[0]);

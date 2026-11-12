@@ -42,3 +42,5 @@ apple-agx = { path = "../apple-agx" }
 apple-agx-service = { path = "../apple-agx-service" }
 apple-rtkit = { path = "../apple-rtkit" }
 sha2 = { version = "0.10", default-features = false }
+
+powerd = { path = "../powerd", default-features = false }

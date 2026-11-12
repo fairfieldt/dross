@@ -42,11 +42,13 @@ offer a strict deadline-aware delivery fence under arbitrary log production.
 
 Positive command receipts plus readable continuous display capture can diagnose
 startup/refusal and acknowledged-command runs. They do not yet supply a complete
-reset-cause proof. A definitive reset trial needs an independently validated
-lossless native capture path, or a hardware reset-cause facility with documented
-semantics and retention. Neither has been established here. Do not invent a
-RAM/persistent marker or infer reset cause from elapsed time. The external
-recovery watchdog remains recovery only, not whole-DMA coverage.
+reset-cause proof. The separate compile-time
+[qualification kernel](RESTART-KERNEL-QUALIFICATION.md) removes the known kernel
+watchdog-reset alternative and permits a bounded useful trial without first
+requiring a lossless console. That narrower result is distinct from definitive
+reset-cause proof. Do not invent a RAM/persistent marker or infer complete reset
+cause from elapsed time. The external recovery watchdog remains recovery only,
+not whole-DMA coverage.
 
 ## UART decision and pinned inputs
 

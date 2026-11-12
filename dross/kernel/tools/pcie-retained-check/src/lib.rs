@@ -1,7 +1,7 @@
 //! Actual kernel policy, owner, bootstrap and Account with CPU-only adapters.
 extern crate alloc;
 #[path="../../../src/platform/aarch64/dart_groups.rs"] pub mod dart_groups;
-pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie}; }
+pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie,pcie_reserved_exclusive};pub struct Domain;impl Domain{pub fn close_for(&self,_:&crate::Process){}} }
 
 #[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
@@ -9,32 +9,41 @@ pub use policy as core;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
 #[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
 #[path="../../../src/platform/aarch64/pcie_dma/fault.rs"]pub mod fault;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_boundary.rs"]pub mod cold_boundary;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_native.rs"]pub mod cold_native;
 #[path="../../../src/account.rs"]pub mod account;
 pub mod process{
  use alloc::sync::Arc;
  use ::core::sync::atomic::{AtomicBool,Ordering};
  use dross_abi::Error;
- pub struct Process{pub account:Arc<crate::account::Account>,pub threads:spin::Mutex<()>,pub dying:AtomicBool}
+ pub struct Process{pub account:Arc<crate::account::Account>,pub threads:spin::Mutex<()>,pub dying:AtomicBool,pub handles:spin::Mutex<crate::object::HandleTable>}
  impl Process{
-  pub fn new(account:Arc<crate::account::Account>)->Arc<Self>{Arc::new(Self{account,threads:spin::Mutex::new(()),dying:AtomicBool::new(false)})}
+  pub fn new(account:Arc<crate::account::Account>)->Arc<Self>{Arc::new(Self{handles:spin::Mutex::new(crate::object::HandleTable::new(account.clone())),account,threads:spin::Mutex::new(()),dying:AtomicBool::new(false)})}
   pub fn is_dying(&self)->bool{self.dying.load(Ordering::Acquire)}
  }
  include!(concat!(env!("OUT_DIR"),"/publication.rs"));
 }
 pub use process::Process;
-pub mod sched{pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{None}}
+#[cfg(test)]std::thread_local!{pub(crate) static CURRENT: ::core::cell::RefCell<Option<alloc::sync::Arc<Process>>>=const{::core::cell::RefCell::new(None)};}
+pub mod sched{pub struct Thread;pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{
+ #[cfg(test)]{return crate::CURRENT.with(|p|p.borrow().clone())}
+ #[cfg(not(test))]{None}
+}}
+#[path="../../../src/platform/aarch64/aic_pcie.rs"]pub(crate) mod aic_pcie;
 pub static REGISTERED: ::core::sync::atomic::AtomicUsize=::core::sync::atomic::AtomicUsize::new(0);
 pub static OVERLAP:spin::Mutex<Option<(u64,u64)>>=spin::Mutex::new(None);
 pub mod mem{pub fn overlaps_ram(pa:u64,len:u64)->bool{crate::OVERLAP.lock().is_some_and(|(base,size)|pa<base+size&&pa+len>base)}}
-pub mod resource{#[derive(Debug)]pub enum Kind{SocDma}#[derive(Debug)]pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
-pub mod object{
- use alloc::sync::Arc;
- pub enum Object{Resource(Arc<crate::resource::Resource>),Channel(Arc<crate::ipc::ChannelEnd>)}
- pub struct Entry{pub object:Object,pub rights:u32}
- impl Entry{pub fn with_rights(object:Object,rights:u32)->Self{Self{object,rights}}pub fn new(object:Object)->Self{Self{object,rights:dross_abi::rights::ALL}}}
-}
+#[path="../../../src/resource.rs"]pub mod resource;
+#[path="../../../src/object.rs"]pub mod object;
+pub mod memory{pub struct Memory;impl Memory{pub fn writable(&self)->bool{false}}}
+pub mod timer{pub struct Timer;}
+pub mod events{#[derive(Clone)]pub struct HandleLease;impl HandleLease{pub fn new()->Self{Self}}pub struct EventQueue;}
+pub mod control{pub struct Execution;}
+#[path="../../../src/platform/aarch64/pcie_dma/cold_control.rs"]pub mod cold_control;
 pub mod ipc{
+ pub fn closing(_:&crate::object::Entry){}pub fn collected(_:&crate::object::Entry){}pub fn closed(_:()){}
  use alloc::{vec::Vec,sync::Arc};
+ pub struct Notification;
  pub struct Message{pub data:Vec<u8>,pub handles:Vec<crate::object::Entry>}
  impl Message{pub fn new(data:Vec<u8>,handles:Vec<crate::object::Entry>)->Self{Self{data,handles}}}
  pub struct ChannelEnd(Arc<spin::Mutex<Option<Message>>>);
@@ -46,6 +55,8 @@ include!(concat!(env!("OUT_DIR"),"/modules.rs"));
 
 include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 #[cfg(test)]mod diagnostic_tests;
+#[cfg(test)]mod native_bridge_refusal;
+#[cfg(test)]pub(crate) use native_bridge_refusal::{irq,time};
 #[cfg(test)]mod allocation_probe{
  use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
  std::thread_local!{static ACTIVE:Cell<bool>=const{Cell::new(false)};static COUNT:Cell<usize>=const{Cell::new(0)};}
@@ -58,3 +69,5 @@ include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
  pub fn count(f:impl FnOnce())->usize{COUNT.with(|c|c.set(0));ACTIVE.with(|a|a.set(true));f();ACTIVE.with(|a|a.set(false));COUNT.with(Cell::get)}
 }
 #[cfg(test)]pub fn allocation_count(f:impl FnOnce())->usize{allocation_probe::count(f)}
+
+#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}}
