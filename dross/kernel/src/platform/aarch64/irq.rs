@@ -3,6 +3,7 @@
 mod gic;
 #[path = "aic.rs"]
 mod aic;
+#[path="fiq.rs"]mod fiq;
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -95,3 +96,68 @@ pub(crate) fn arm_pcie_fault(scope:&crate::board::aic_bindings::Scope)->Result<(
 pub(crate) fn reserve_pcie(scope:&'static crate::board::aic_bindings::Scope)->Result<(),Error>{
     if !APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}aic::reserve_pcie(scope)
 }
+pub fn urgent_fiq_context(pstate: u64) -> bool {
+    fiq::urgent(pstate)
+}
+pub fn dispatch_fiq_urgent() {
+    assert!(APPLE.load(Ordering::Acquire));
+    aic::dispatch_fiq_urgent();
+}
+pub fn drain_deferred_fiq() {
+    if APPLE.load(Ordering::Acquire) && fiq::take_timer() {
+        crate::sched::timer_interrupt();
+    }
+}
+/// Only audited CPU0 copy/Gate-wait scopes use this. I remains masked, no
+/// ordinary scheduler work is allowed in the nested FIQ path.
+pub struct CutoffWindow(bool);
+pub fn cutoff_window() -> CutoffWindow {
+    if crate::cpu::index() != 0
+        || !APPLE.load(Ordering::Acquire)
+        || !crate::board::audio_cutoff::armed()
+    {
+        return CutoffWindow(false);
+    }
+    let saved = read_daif();
+    if saved & 0xc0 != 0xc0 {
+        return CutoffWindow(false);
+    }
+    mask_fiq(false);
+    CutoffWindow(true)
+}
+impl Drop for CutoffWindow {
+    fn drop(&mut self) {
+        if self.0 {
+            mask_fiq(true);
+        }
+    }
+}
+pub fn cutoff_checkpoint() {
+    let window = cutoff_window();
+    fiq_sync();
+    drop(window);
+}
+
+fn read_daif() -> u64 {
+    let value;
+    unsafe {
+        core::arch::asm!("mrs {v},daif",v=out(reg)value,options(nostack,preserves_flags));
+    }
+    value
+}
+fn mask_fiq(masked: bool) {
+    unsafe {
+        if masked {
+            core::arch::asm!("msr daifset,#1", "isb", options(nostack, preserves_flags));
+        } else {
+            core::arch::asm!("msr daifclr,#1", "isb", options(nostack, preserves_flags));
+        }
+    }
+}
+
+fn fiq_sync() {
+    unsafe {
+        core::arch::asm!("isb", options(nostack, preserves_flags));
+    }
+}
+

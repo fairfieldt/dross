@@ -44,6 +44,10 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
     let class = f.cause >> 26;
     match kind {
         IRQ => crate::irq::dispatch(),
+        FIQ if crate::irq::urgent_fiq_context(f.pstate)=>{
+            crate::irq::dispatch_fiq_urgent();
+            return; // No scheduler/preemption while an interrupted EL1 lock is held.
+        }
         FIQ => crate::irq::dispatch_fiq(),
         SYNC if user && class == EC_SVC => crate::trap::handle_syscall(f),
         SYNC if user => {

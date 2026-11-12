@@ -1,0 +1,41 @@
+# Scoped cutoff delivery proposal
+
+This unapplied successor opens CPU0 Apple FIQ delivery only inside final RAM-copy scopes and ordinary cutoff Gate waits. Native bootstrap still issues only the already-low capability. There is no native high profile, new ABI, runtime option, codec/clock/power action or claim of a physical protection bound.
+
+AArch64 exception entry saves PSTATE and masks I/F. Previously every FIQ entered ordinary scheduler expiry and then kernel preemption. Opening F during a copy that holds an address-space, page-array or other kernel lock would permit recursive scheduler locking. The urgent path applies only to saved EL1h with I masked. It acknowledges the existing virtual-timer/IPI sources, attempts the cutoff Gate without spinning, and records deferred ordinary timer work. It returns before kernel preemption. Existing scheduler safe points and normal FIQs drain that work; IRQ delivery stays masked in each copy scope. RESCHED/barrier acknowledgement is atomic-only. No GIC or architectural NMI routing policy is imported.
+
+The per-CPU comparator cache and CVAL/CTL programming are locally I/F-masked transactions. This prevents an urgent FIQ from disarming/rearming the comparator between an outer cache update and its later CVAL store. Cutoff rearming continues to preserve an earlier comparator.
+
+A timer publishes its first pending IRQ timestamp before trying the Gate. An owner unlocks before checking that timestamp and notifying CPU0 through the existing reschedule IPI. Full fences make the two-atomic store/load handshake explicit: either the owner observes pending work or the timer observes the released Gate. A busy IRQ does not spin. An ordinary CPU0 Gate operation consumes pending expiry before its own action; remote close/death leaves it pending and retains its existing same-epoch synchronous low operation. No GPIO write occurs outside the Gate. An indefinitely stalled remote owner or MMIO access still prevents actuation; this proposal does not establish a bound for either.
+
+`Memory::{read,write,copy_from}` open a window after existing fault/private-page preflight, around their actual byte loops. `AddressSpace::with_user` first validates the complete range and excludes any non-RAM mapping; its lock still covers the callback. Current callbacks are the syscall byte copies, preallocated pager supply and supervisor byte access. Pager supply also publishes its existing answer/wake state under this scope; the urgent path takes none of those locks. Device/display mappings never open this window. Nested windows preserve the outer F setting; I/D/A remain unchanged. Other mapping/paging/COW/allocation, GC, handle, global-map and reclamation paths remain masked and need separate work.
+
+## CPU qualification
+
+Run this tool on an AArch64 host, with installed Rust targets and QEMU/HVF:
+
+```sh
+python3 -B dross/kernel/tools/cutoff-latency-check/check.py \
+  --work target/cutoff-latency/qualified \
+  --evidence /absolute/primary/results/audio/cutoff-latency/qualified \
+  --baseline /absolute/primary/results/audio/cutoff-latency/baseline.json \
+  --repo /absolute/task/worktree
+```
+
+The work directory belongs to this source tree. `--repo` supplies only repo-owned image/run/module tool source; it does not read another tree's build output. `baseline.json` binds the preceding 43 frozen deny-wrapper/probe payloads and the proposal base commit. The source extractor imports actual cutoff Core/Low/Admission/Gate/Controller modules and exact Rust dispatcher, window, comparator, RAM-loop and user-copy bodies. Process/handle, mapping/preflight, DAIF, timer sysregs, IRQ delivery and fixed actuator effects are RAM adapters. Serial tests exercise due/early expiry, pending/remote-unlock order, nonblocking IRQ contention, preserved byte copies and mapping lock, RAM/device admission and comparator interruption. Rejected source controls must fail those assertions. The existing 42 cutoff model tests also run.
+
+The A64-softfloat kernel embeds a freshly built `rv-smoke` as init in a CPU-only image. The existing runner supplies its UART exchange and checks four-CPU ordinary GIC timer/deadline, migration, FP/TLS, IRQ, process and reclamation behavior. x86/RV kernel checks detect shared-source breakage. This image is never a physical module/image and does not run Apple FIQ or GPIO.
+
+## Required native evidence before any high admission
+
+The initial native step remains already-low only: compile/disassemble the exact A64-softfloat urgent call graph, check absence of SIMD/FP use and forbidden lock/allocation/logging calls, and establish kernel/interrupt stack headroom beyond the existing 288-byte entry guard. Prove FIQ routing and preserved state during actual preallocated RAM copies and CPU0 Gate wait; record due, IRQ entry, Gate acquire, action/readback, saved DAIF, CPU and pending-wakeup timing under controlled worst-case concurrent work. Include remote close/death owners, blocked IRQ paths, mapping/COW/pager/reclaim/handle/global-map workloads and nested ordinary timer/IPI activity. Work outside these scopes still needs a source-justified checkpoint or independent mechanism. Record masked interval and remote hold maxima as observations, not a universal bound.
+
+Only a separately reviewed full latency budget, GPIO/PMGR raw-page-owner retention/no-off/no-reset contract, codec mode/gain readbacks and physical SDZ-to-output-silence evidence can admit high. A low GPIO write/readback or QEMU/host success proves none of physical speaker mute, 250ms protection, firmware/MMIO completion or worst-case CPU0 service latency.
+
+## Primary references
+
+- Arm *AArch64 Exception Model*, 102412_0103_02_en v1.3 (2025-02-06), [official document](https://documentation-service.arm.com/static/67ac57fb091bfc3e0a9479cc), SHA256 `147c6be114189e7764ed467a377c28185d36db75fd5ddf474041a9dc682db7f9`: PSTATE masks, exception entry and saved SPSR/ELR. No FEAT_NMI assumption.
+- Linux `arch/arm64/include/asm/sysreg.h` at [`909e19853b312840dd6180c6db1af1d6dba26389`](https://kernel.googlesource.com/pub/scm/linux/kernel/git/mark/linux/+/909e19853b312840dd6180c6db1af1d6dba26389/arch/arm64/include/asm/sysreg.h), SHA256 `382ffc367239b8ae5c07b3b844b02ef20f2226d15b53e1de9a4850ddab8c5606`: DAIFSet/Clr immediate F bit0 and I bit1 only.
+- m1n1 [`cf37927d6bf47c502136e7d2c9e61f946b0b8745`](https://github.com/AsahiLinux/m1n1/tree/cf37927d6bf47c502136e7d2c9e61f946b0b8745), `src/exception.c`, `exception_asm.S`, `cpu_regs.h`: existing Apple timer/IPI register references. The proposal preserves dross's current source/ACK rules.
+
+Exact input hashes, commands and failed/successful evidence belong in `results/apple-m2/20261110-preflight/audio/cutoff-latency-1/` in the primary checkout.

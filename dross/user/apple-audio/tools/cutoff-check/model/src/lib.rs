@@ -17,6 +17,7 @@ mod time {
     }
 }
 mod platform {
+    pub mod ipi{pub fn reschedule(_:u32){}}
     pub fn ticks() -> u64 { 0 }
 }
 mod generic_timer {

@@ -237,6 +237,7 @@ pub fn dispatch() {
         if id < 16 {
             eoi(id);
             crate::barrier::acknowledge();
+            crate::board::audio_cutoff::service_pending();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
             let entry_ns=crate::time::now_ns();
