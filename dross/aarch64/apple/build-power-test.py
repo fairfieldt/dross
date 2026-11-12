@@ -17,7 +17,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
-from pack import pack
+from pack import pack, unpack
 
 PROGRAMS = ['init', 'apple-watchdog', 'apple-smc', 'powerd', 'power-cpuload']
 
@@ -48,9 +48,36 @@ def configuration(action, button=False, load=False):
         end, '']) + '\n'
 
 
+# Kept from the hallow desktop for a headless graph: power, USB networking, SSH and the log.
+HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'native apple-usbd ', 'native apple-smc ',
+            'require smcready ', 'native powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
+            'check /usr/sbin/dropbearconvert ', 'start /usr/sbin/dropbear ', 'check /usr/bin/kmsg ',
+            'require sessiondone ', 'reboot ')
+
+
+def headless(desktop, out):
+    """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
+    conf = '\n'.join(line for line in (desktop / 'init.conf').read_text().splitlines()
+                     if line.startswith(HEADLESS)) + '\n'
+    modules = unpack((desktop / 'desktop.bundle').read_bytes())
+    (out / 'modules').mkdir(parents=True)
+    parts = []
+    for name, data in modules.items():
+        if name == 'boot-epoch':
+            continue
+        path = out / 'modules' / name
+        path.write_bytes(conf.encode() if name == 'init.conf' else data)
+        parts.append((name, path))
+    (out / 'init.conf').write_text(conf)
+    pack(out / 'desktop.bundle', sorted(parts), include_entropy=False)
+    (out / 'kernel.Image').write_bytes((desktop / 'kernel.Image').read_bytes())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'], required=True,
+    parser.add_argument('--headless', type=Path, metavar='DESKTOP',
+                        help='derive a disk-less, session-less graph from a hallow desktop build (target/hallow-image/desktop)')
+    parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
                         help='kernel: the existing watchdog path, as a control')
     parser.add_argument('--load', action='store_true',
                         help='run power-cpuload instead of a session (run.py --runtime 0); time to m1n1 measures it')
@@ -60,6 +87,12 @@ def main():
     out = args.out.resolve()
     if not out.is_relative_to(ROOT / 'target') or out.exists():
         parser.error('--out must be a new directory under target/')
+    if args.headless:
+        headless(args.headless.resolve(), out)
+        print((out / 'init.conf').read_text())
+        return
+    if not args.action:
+        parser.error('--action is required')
     (out / 'modules').mkdir(parents=True)
     target = ROOT / 'target'
 

@@ -24,6 +24,9 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
+    // With nothing pending, the loop waits here for a message or its next battery query.
+    let wake = sys::notify_create().expect("power wake");
+    service.set_wake(wake);
     // A complete, private bootstrap route is the only terminal authority. OPWR
     // status/control/Directory requests cannot obtain or select these handles.
     let mut restart = match (
@@ -63,7 +66,10 @@ fn main(boot: Handle) -> i32 {
     // End-of-session restart/power-off: init's private request, the platform owner's private route.
     let mut system = match (b.handle("system"), b.handle("smc-system")) {
         (None, None) => None,
-        (Some(control), Some(smc)) => Some(powerd::system::Service::new(control, smc).expect("private system routes")),
+        (Some(control), Some(smc)) => {
+            sys::channel_bind(control, wake, 1).expect("system wake");
+            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+        }
         _ => {
             println!("powerd: incomplete system power route; restart and power-off unavailable");
             None
@@ -75,6 +81,9 @@ fn main(boot: Handle) -> i32 {
     let mut session = b.handle("session");
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     let menu = b.handle("power-menu");
+    for channel in [events, menu].into_iter().flatten() {
+        sys::channel_bind(channel, wake, 1).expect("event wake");
+    }
     if restart.is_some() && retained.is_some() {
         loop {
             dross_rt::thread::sleep(Duration::from_secs(1));
@@ -102,6 +111,9 @@ fn main(boot: Handle) -> i32 {
             || events.is_some() || menu.is_some(),
         "power endpoint required"
     );
+    if let Some(provider) = &provider {
+        provider.bind(wake).expect("provider wake");
+    }
     let mut snapshot = None;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
@@ -216,6 +228,15 @@ fn main(boot: Handle) -> i32 {
             source.retire();
         }
         // Public/provider/SMC loss never implies driver quiescence or exit.
-        dross_rt::thread::sleep(Duration::from_millis(5));
+        let idle = restart.is_none()
+            && retained.is_none()
+            && service.idle()
+            && provider.as_ref().is_none_or(|p| p.idle())
+            && !source.pending();
+        if idle {
+            let _ = sys::notify_wait(wake, query_at.max(sys::after_ms(5)).min(sys::after_ms(1000)));
+        } else {
+            dross_rt::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
