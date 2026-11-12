@@ -246,6 +246,7 @@ pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
     peers: Vec<Peer<B, T>>,
     timings: diagnostics::Observer,
     failure_reports: u8,
+    stopping: bool,
 }
 impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     pub fn new(backend: B, io: T) -> Result<Self, Errno> {
@@ -260,6 +261,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             peers,
             timings: diagnostics::Observer::default(),
             failure_reports: 0,
+            stopping: false,
         })
     }
     pub fn timings(&self) -> diagnostics::Observer {
@@ -302,6 +304,9 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         endpoint: T::Endpoint,
     ) -> Result<RealmId, AddFailure<T::Endpoint>> {
         let prepared = (|| {
+            if self.stopping {
+                return Err(-16);
+            }
             if self.peers.len() >= service::MAX_CONNECTIONS {
                 return Err(NO_MEMORY);
             }
@@ -327,6 +332,9 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         }
     }
     fn child(&mut self) -> Result<(RealmId, T::Endpoint), Errno> {
+        if self.stopping {
+            return Err(-16);
+        }
         if self.peers.len() >= service::MAX_CONNECTIONS {
             return Err(NO_MEMORY);
         }
@@ -613,6 +621,30 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         self.timings
             .finish("broker_pass", 0, None, 0, started_pass, None);
     }
+    /// Serialized with `step`: once closed no endpoint can admit new work.
+    /// Existing work and uncertain submissions remain under the normal backend
+    /// quiescence gate; a disconnect itself does not provide that proof.
+    pub fn begin_owner_stop(&mut self) {
+        if self.stopping {
+            return;
+        }
+        self.stopping = true;
+        let mut realms = [None; service::MAX_CONNECTIONS];
+        for (slot, peer) in realms.iter_mut().zip(&self.peers) {
+            *slot = Some(peer.connection.realm());
+        }
+        for realm in realms.into_iter().flatten() {
+            self.lose(realm, -5);
+        }
+    }
+
+    pub fn owner_stopping(&self) -> bool {
+        self.stopping
+    }
+    pub fn owner_realms_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
     /// Trusted supervisor gate, never callable by a wire packet. Loss/Drop and
     /// failed replies do not invoke DMA reclaim. Retain a failed realm for retry.
     pub fn owner_release_after_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {

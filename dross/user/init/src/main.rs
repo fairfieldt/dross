@@ -13,6 +13,7 @@ use dross_rt::{println, sys, Handle};
 
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
+static AGX_STOP_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 
@@ -363,7 +364,16 @@ fn drain_graphics() -> bool {
         // stopping any other graphics owner; an idle client graph or process
         // exit0 cannot substitute for that missing handshake. Keep init's real
         // Process authority and the complete epoch until watchdog/reset.
-        if owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
+        for (_, _process, control) in owners.iter().filter(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
+            let epoch = AGX_STOP_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
+            let mut request = [0u8; 16];
+            request[..8].copy_from_slice(b"AGXSTOP1");
+            request[8..].copy_from_slice(&epoch.to_le_bytes());
+            let mut reply = [0u8; 16];
+            if epoch != 0 && control.0 != 0 && sys::channel_write(*control, &request, &[]).is_ok() {
+                let _ = sys::channel_read(*control, &mut reply, &mut [], sys::after_ms(100));
+            }
+            // Neither a reply nor process departure proves the static epoch stopped.
             println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
             return false;
         }
@@ -741,7 +751,15 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
     let retained_agx = graphics::resolved_agx_serve(&args.argv[0],
         args.values.iter().map(|(key, value)| (key.as_str(), value.as_str())));
-    let owner = if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
+    if retained_agx && (args.values.iter().any(|(name, _)| name == "owner-stop-epoch")
+        || args.handles.iter().any(|(name, _)| name == "owner-stop")
+        || AGX_STOP_EPOCH.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+        println!("apple-agxd requires a unique private owner-stop channel");
+        return None;
+    }
+    let agx_epoch = if retained_agx { sys::clock().max(1) } else { 0 };
+    if retained_agx { boot = boot.value("owner-stop-epoch", &alloc::format!("{agx_epoch}")); }
+    let owner = if retained_agx { Some((graphics::RETAINED_AGX, "owner-stop")) } else if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
         "gpud" if gpu_serve && !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
         "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
         "oscar-session" => Some(("oscar-session", "shutdown")),
@@ -755,11 +773,8 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     match bootstrap::spawn(img, name, boot, cpu) {
         Ok(process) => {
             if retained_agx {
-                // Zero is deliberately no stop endpoint, not a fake control.
-                // drain_graphics refuses this record before using any endpoint.
-                // The duplicate may exit0/be reaped; init retains the original.
-                GRAPHICS.with(|owners| owners.push((graphics::RETAINED_AGX, process, Handle(0))));
-                println!("graphics owner: apple-agxd serving without stop proof; Process custody retained");
+                AGX_STOP_EPOCH.store(agx_epoch, core::sync::atomic::Ordering::Relaxed);
+                GRAPHICS.with(|owners| owners.push((graphics::RETAINED_AGX, process, private.expect("AGX owner control"))));
                 return sys::dup(process, rights::ALL).ok();
             }
             if let Some((owner, _)) = owner {
