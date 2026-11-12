@@ -1318,10 +1318,10 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ti
     })
 }
 
+/// One-line summary without the network name.
 pub fn describe(seen: &Seen) -> String {
-    let ssid: String = seen.ssid.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '?' }).collect();
-    format!("ssid={ssid:?} rssi={} chanspec={:#06x} cap={:#06x} security={:?} bssid={:02x}:{:02x}:{:02x}:xx:xx:xx",
-        seen.rssi, seen.chanspec, seen.capability, seen.security, seen.bssid[0], seen.bssid[1], seen.bssid[2])
+    format!("ssid_len={} rssi={} chanspec={:#06x} cap={:#06x} security={:?}",
+        seen.ssid.len(), seen.rssi, seen.chanspec, seen.capability, seen.security)
 }
 
 #[cfg(test)]

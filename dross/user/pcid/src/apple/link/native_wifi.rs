@@ -262,8 +262,10 @@ impl<P: PinCtrl> Native<P> {
             device.set_int(pcie::C_UP, 1)?;
             println!("apple-pcie-link: Wi-Fi interface up");
             let seen = pcie::escan(&mut device, 15_000_000_000)?;
+            let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
             for s in &seen {
-                println!("apple-pcie-link: Wi-Fi scan {}", pcie::describe(s));
+                let configured = wanted.is_some_and(|w| w == &s.ssid[..]);
+                println!("apple-pcie-link: Wi-Fi scan {} configured={configured}", pcie::describe(s));
             }
             Ok(())
         })();

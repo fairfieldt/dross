@@ -9,6 +9,7 @@ log up to that point. The newest complete snapshot is `kmsg.log`.
       --inputs target/wifi-packet-N --out RESULTS/apple-m2/.../run-N
 """
 import argparse
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +32,17 @@ done
 '''
 
 
+def redact(text):
+    """Remove the configured network's name and secret, if any appear."""
+    path = Path.home() / '.config/dross/wifi-test.json'
+    if path.exists():
+        c = json.loads(path.read_text())
+        for secret in (c.get('password'), c.get('ssid')):
+            if secret:
+                text = text.replace(secret, '[REDACTED]')
+    return text
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--ticket', type=int, required=True)
@@ -51,7 +63,10 @@ def main():
                '--tools', str(tools), '--ticket', ticket, '--runtime', '0',
                '--port', '/dev/cu.usbmodemRP40JV9R5W1', '--out', str(out / 'hardware'), '--no-camera']
     child = subprocess.Popen(command, cwd=CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    stream = out / 'stream.log'
+    # The raw stream stays outside results/; only redacted copies are saved.
+    raw = CHECKOUT / 'target/wifi-capture' / out.name / 'stream.raw'
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    stream = raw
 
     def capture():
         armed = None
@@ -95,6 +110,8 @@ def main():
     status = child.wait()
     worker.join()
     text = stream.read_bytes().decode(errors='replace') if stream.exists() else ''
+    text = redact(text)
+    (out / 'stream.log').write_text(text)
     snaps = re.findall(r'=== SNAPSHOT (\d+)\n([0-9.]+)[^\n]*\n(.*?)\n=== END \1\n', text, re.S)
     if snaps:
         (out / 'kmsg.log').write_text(snaps[-1][2] + '\n')
