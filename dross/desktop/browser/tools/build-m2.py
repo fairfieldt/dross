@@ -46,7 +46,7 @@ def bindgen_flags(arch, ziglib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--bin', choices=['oscar-browser-native', 'oscar-browser-window'], default='oscar-browser-native')
+    parser.add_argument('--bin', choices=['oscar-browser-native', 'oscar-browser-window', 'oscar-browser-network-fixture'], default='oscar-browser-native')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -187,7 +187,7 @@ def main():
         if record['returncode'] == 0:
             image = OUT/'m2-build/aarch64-unknown-dross/release'/args.bin
             elf = module('m2_elf', SDK/'elf.py')
-            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), 'aarch64')
+            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'network-fixture.elf' if args.bin == 'oscar-browser-network-fixture' else 'servo-window.elf'), 'aarch64')
         (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
         return record['returncode']
 if __name__ == '__main__':

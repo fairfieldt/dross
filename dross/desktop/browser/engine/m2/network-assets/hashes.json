@@ -1,0 +1,7 @@
+{
+  "server.der": "3a074bb8891d02aca7ecc3a189e565033cc56f3c614cb5f986c05d85c546622f",
+  "README.md": "f58bde42fdb48a5b5041fb5458ed13fa043e9c9fa555fc32f318f95aa9a45690",
+  "ca.pem": "d3c6d512287824ab9db518077eee4b6e08c6bad47c1d6b4c186355f5cbf9981f",
+  "server-key.der": "a2c53ba0f41c9e0a0f3a6474c9fa4672701d910ef9384edaccab92cf01c04d8a",
+  "wrong-ca.pem": "30104231243530dadcd5d7d8b3bdb2c135b3a556babceb751787a42155d76564"
+}

@@ -269,6 +269,7 @@ impl App {
 const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
+    browser_network: Option<OwnedHandle>,
     pending_hot_key: bool,
     stopping: bool,
     b: &'a Bootstrap,
@@ -707,7 +708,7 @@ impl Desktop<'_> {
     fn start_browser(&mut self) -> Result<(), Error> {
         let b = self.b;
         let fixture = match b.value("browser-page") {
-            None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
+            None => false, Some("fixture" | "network-fixture" | "tls-fixture") => true, _ => return Err(Error::InvalidArgs),
         };
         let software = b.value("gpu-software") == Some("1");
         // Explicit CPU fixtures are useful tests, never an automatic fallback.
@@ -769,7 +770,19 @@ impl Desktop<'_> {
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
         } else { boot = boot.value("arg", "--software"); }
-        if fixture { boot = boot.value("arg", "--window-fixture"); }
+        match b.value("browser-page") {
+            Some("fixture") => boot=boot.value("arg","--window-fixture"),
+            Some("network-fixture") => boot=boot.value("arg","--url=http://127.0.0.1:18080/page"),
+            Some("tls-fixture") => boot=boot.value("arg","--url=https://127.0.0.1:18443/page"),
+            _ => {},
+        }
+        // One explicitly supplied fresh common TCP factory is single-use.
+        // Never reuse request IDs on an old connection after an app closes.
+        if let Some(network)=self.browser_network.take() {
+            sys::channel_progress(network.as_handle().as_raw())?;
+            let grant=network.try_duplicate(rights::READ|rights::WRITE|rights::WAIT|rights::TRANSFER)?;
+            drop(network);boot=boot.handle("network-tcp",grant.as_handle().as_raw());owners.push(grant);
+        }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
         let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
@@ -1004,8 +1017,11 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
 
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
-    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
+    let network_positions:Vec<_>=b.handles.iter().enumerate().filter(|(_, (name,_))| name=="network-tcp").map(|(i,_)| i).collect();
+    assert!(network_positions.len()<=1,"duplicate browser TCP grant");
+    let browser_network=network_positions.first().map(|&i|unsafe{OwnedHandle::from_raw(b.handles.swap_remove(i).1)});
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
@@ -1026,6 +1042,7 @@ fn main(bootstrap: Handle) -> i32 {
         .map(|(name, handle)| (name.clone(), *handle))
         .collect();
     let mut desktop = Desktop {
+        browser_network,
         pending_hot_key: false,
         stopping: false,
         b: &b,
