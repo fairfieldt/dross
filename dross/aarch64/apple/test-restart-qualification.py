@@ -55,5 +55,26 @@ def main():
         bad('control bundle with positive manifest',lambda:check(value))
         bundle.write_bytes(pack(parts))
         bad('positive bundle with control manifest',lambda:check(control))
+    with tempfile.TemporaryDirectory(prefix='agx-loader-controls-',dir=work) as temporary:
+        out=Path(temporary);image=out/'qualification.Image';bundle=out/'five.bundle';receipt=out/'five.json'
+        header=bytearray(64);header[56:60]=b'ARM\x64';struct.pack_into('<Q',header,24,10);image.write_bytes(header+q.MARKER)
+        elf=bytearray(64);elf[:6]=b'\x7fELF\x02\x01';struct.pack_into('<H',elf,18,183)
+        executable={n:bytes(elf) for n in q.AGX_MODULES-{'init.conf','boot-epoch'}}
+        for cohort,conf in q.AGX_COHORTS.items():
+            parts={**executable,'init.conf':conf.encode(),'boot-epoch':b'123456'};bundle.write_bytes(pack(parts))
+            value={'cohort':cohort,'configuration_sha256':hashlib.sha256(conf.encode()).hexdigest(),'purpose':q.PURPOSE,'features':['apple-restart-qualification'],'cpu_fixture':False,'external_watchdog_seconds':60,'runtime_seconds':0,'source_commit':'a'*40,'source_projection_verified':True,'image_sha256':q.sha(image),'bundle_sha256':q.sha(bundle),'modules':{n:hashlib.sha256(b).hexdigest() for n,b in parts.items()},'loader_sources':{n:q.sha(Path(q.__file__).parent/n) for n in q.LOADERS},**q.cohort_contract(cohort)}
+            def check_agx(v=value):receipt.write_text(json.dumps(v));q.admit(image,bundle,receipt,0)
+            good(cohort+' exact five',check_agx)
+            bad(cohort+' generic loader',lambda:q.admit(image,bundle))
+            bad(cohort+' old four module parser',lambda:q.modules(bundle.read_bytes(),'fixed-request'))
+            for field in q.cohort_contract(cohort):
+                wrong=copy.deepcopy(value);wrong.pop(field);bad(cohort+' missing '+field,lambda v=wrong:check_agx(v))
+            wrong=copy.deepcopy(value);wrong['cohort']='fixed-request';bad(cohort+' mislabeled as RAM',lambda:check_agx(wrong))
+            for other in q.AGX_COHORTS:
+                if other==cohort:continue
+                wrong=copy.deepcopy(value);wrong.update(cohort=other,**q.cohort_contract(other));bad(cohort+' swapped '+other,lambda v=wrong:check_agx(v))
+            extra={**parts,'renderer':bytes(elf)};bundle.write_bytes(pack(extra));bad(cohort+' extra renderer',lambda:q.modules(bundle.read_bytes(),cohort));bundle.write_bytes(pack(parts))
+            bad(cohort+' runtime1',lambda:q.admit(image,bundle,receipt,1))
+            mixed=out/'mixed.Image';mixed.write_bytes(image.read_bytes()+q.NORMAL_MARKER);bad(cohort+' mixed kernel identity',lambda:q.admit(mixed,bundle,receipt,0))
     print(json.dumps({'cpu_only':True,'hardware_actions':0,'checks':checks,'passed':True},indent=2))
 if __name__=='__main__':main()
