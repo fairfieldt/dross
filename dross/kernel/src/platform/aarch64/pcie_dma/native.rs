@@ -19,6 +19,7 @@ impl owner::Boundary for Boundary{
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
  fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
  fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
  fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
@@ -67,6 +68,12 @@ struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
 struct Native{views:Views,fault:&'static fault::Fault<Views>}
 struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources,bar0:u64}
 impl super::cold_boundary::Io for ColdIo{
+ fn passive_store(&mut self,store:super::cold_boundary::PassiveStore)->Result<(),Error>{
+  if !store.valid(){return Err(Error::AccessDenied)}
+  // The controller checked selector, power/link and deny state under its
+  // closure gate immediately before this source-selected wrapper store.
+  io::device_fence();io::write32(self.bar0+store.offset()as u64,store.value());io::device_fence();Ok(())
+ }
  fn topology_select(&mut self,page:super::cold_boundary::Page)->Result<(),Error>{
   io::device_fence();io::write32(self.views.bus+0x80,page.address());io::device_fence();Ok(())
  }
@@ -118,6 +125,7 @@ impl Backend for Native {
     fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
     fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_passive1(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{super::cold_native::passive1(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_topology(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{super::cold_native::topology(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{

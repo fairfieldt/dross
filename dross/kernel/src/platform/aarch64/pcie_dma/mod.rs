@@ -9,6 +9,7 @@ mod cold_boundary;
 mod cold_native;
 mod cold_control;
 mod cold_topology;
+mod cold_passive;
 pub(crate) use native::{cold_request,cold_handle_closed};
 mod bootstrap;
 mod capsule;

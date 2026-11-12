@@ -171,6 +171,41 @@ impl<B: Backend> Engine<B> {
         self.phase=Phase::TopologyQualified;
         result
     }
+    /// Endpoint-local core sequence only, under the original owner/deadline.
+    /// Architectural premise: these core operations do not bypass the retained
+    /// upstream isolation. This is not an all-requester or physical-stop proof.
+    pub fn qualify_cold_passive1(&mut self,lease:&Lease,floor:u64)->Result<u64,Error>{
+        self.authorize(lease)?;
+        let result=(||{
+            if self.phase!=Phase::TopologyQualified { return Err(Error::AccessDenied); }
+            let (last,deadline)=self.cold.ok_or(Error::AccessDenied)?;
+            let baseline=self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?;
+            let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,routes:baseline.routes};
+            let mut a=Access{io:&mut self.backend,lease,last:last.max(floor),until:deadline,
+                closing_ok:false,cold_only:true,trace:&mut self.trace};
+            a.cold_live()?;
+            let geometry=self.profile.geometry()?;
+            let before=Snapshot::read(&mut a,self.profile,geometry)?;
+            if !before.denied(baseline) {return Err(Error::Busy)}
+            let (evidence,watermark)=a.io.cold_passive1(&context,a.last)?;
+            self.cold_passive1=Some(evidence);
+            a.cold_merge_watermark(watermark)?;
+            a.cold_live()?;
+            let after=Snapshot::read(&mut a,self.profile,geometry)?;
+            if !after.denied(baseline){return Err(Error::Busy)}
+            self.cold=Some((a.last,deadline));
+            Ok(a.last)
+        })();
+        if result.is_err()||!lease.live()||self.backend.cold_blocked(){
+            self.seal(lease);
+            return result.and(Err(Error::AccessDenied));
+        }
+        self.phase=Phase::Passive1;
+        result
+    }
+    pub fn cold_passive_word(&self,index:u64)->Result<u64,Error>{
+        self.cold_passive1.as_ref().ok_or(Error::NotFound)?.word(index)
+    }
     pub fn cold_topology_word(&self,index:u64)->Result<u64,Error>{
         self.cold_topology.as_ref().ok_or(Error::NotFound)?.word(index)
     }
@@ -180,7 +215,7 @@ impl<B: Backend> Engine<B> {
         match index {
             0=>Ok(abi::VERSION),1=>Ok(abi::SCOPE),2=>Ok(self.epoch),
             3=>Ok(self.cold.map_or(0,|v|v.1)),
-            4=>Ok(match self.phase{Phase::Fresh=>abi::PHASE_FRESH,Phase::Preparing=>abi::PHASE_PREPARING,Phase::DenyOnly=>abi::PHASE_DENY_ONLY,Phase::TopologyQualified=>abi::PHASE_TOPOLOGY_QUALIFIED,_=>abi::PHASE_CLOSED}),
+            4=>Ok(match self.phase{Phase::Fresh=>abi::PHASE_FRESH,Phase::Preparing=>abi::PHASE_PREPARING,Phase::DenyOnly=>abi::PHASE_DENY_ONLY,Phase::TopologyQualified=>abi::PHASE_TOPOLOGY_QUALIFIED,Phase::Passive1=>abi::PHASE_PASSIVE1,_=>abi::PHASE_CLOSED}),
             5=>Ok(self.trace.attempts as u64),
             8=>Ok(self.cold.map_or(0,|v|v.0)),
             6|7=>Ok(self.cold_snapshot(index-6).map_or(0,|s|s.config.words.len()+12+64+s.enables.len()+s.tcr.len()+s.ttbr.len())as u64),
@@ -208,7 +243,7 @@ impl<B: Backend> Engine<B> {
     /// A software validity check, never a reset/drain or physical-stop receipt.
     pub fn check_cold_deny_only_v1(&mut self, lease: &Lease) -> Result<(), Error> {
         self.authorize(lease)?;
-        if !matches!(self.phase,Phase::DenyOnly|Phase::TopologyQualified) { return Err(Error::AccessDenied); }
+        if !matches!(self.phase,Phase::DenyOnly|Phase::TopologyQualified|Phase::Passive1) { return Err(Error::AccessDenied); }
         let (last,deadline) = self.cold.ok_or(Error::AccessDenied)?;
         let now = self.backend.now();
         if now < last || now >= deadline || self.backend.cold_blocked() {
