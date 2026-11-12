@@ -45,7 +45,9 @@ cmd = qemu + ['-machine', 'virt,gic-version=3', '-nographic', '-monitor', 'none'
 for image, address in [(a.image, 0x40200000), (dtb, 0x48000000), (stub, 0x40100000)]:
     cmd += ['-device', f'loader,file={image},addr={address:#x},force-raw=on']
 cmd += ['-device', 'loader,addr=0x40100000,cpu-num=0']
-required = [b'dma-nc: pool=0x6f600000 bytes=0x200000', b'dma-nc: audit passed; private pool, no WB alias, Normal-NC NX mappings, bounded copy, retained ownership, zeroed reuse']
+# The32MiB-aligned candidate6e000000..70000000 intersects the firmware
+# fixtures; the next full aligned window6c000000..6e000000 is unreserved.
+required = [b'dma-nc: pool=0x6c000000 bytes=0x2000000', b'dma-nc: audit passed; private pool, no WB alias, Normal-NC NX mappings, bounded copy, retained ownership, zeroed reuse']
 output = bytearray()
 with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector(); sel.register(child.stdout, selectors.EVENT_READ)

@@ -531,7 +531,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     let end = image_phys(core::ptr::addr_of!(__kernel_end) as u64);
     let nc = crate::dma_noncached::select(&fdt, board.ram(), dtb, (image,end));
-    if let Some(base) = nc { board.exclude_normal_map(base,base + (2 << 20)); }
+    let nc_bytes = crate::dma_noncached::BYTES;
+    if let Some(base) = nc { board.exclude_normal_map(base,base + nc_bytes); }
     map_direct(&board, (image, end));
     if let Some(base) = nc {
         let va = crate::dma_noncached::KERNEL_VA;
@@ -539,9 +540,9 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
         let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
         // No cacheable alias of these pages has existed in Dross. Discard stale firmware lines before first use.
         unsafe {
-            assert!(mapper.map(root,va,base,2 << 20,ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN));
+            assert!(mapper.map(root,va,base,nc_bytes,ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN));
             asm!("dsb sy", "isb");
-            a64_invalidate(va,va + (2 << 20));
+            a64_invalidate(va,va + nc_bytes);
             crate::dma_noncached::publish(base);
         }
     }

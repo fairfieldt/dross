@@ -797,7 +797,7 @@ impl Memory {
         Self::dma_noncached_in(bytes,crate::account::current())
     }
     pub fn dma_noncached_in(bytes: u64, account: Arc<Account>) -> Result<Memory, Error> {
-        if bytes == 0 || bytes % PAGE != 0 || bytes > 2 << 20 { return Err(Error::InvalidArgs); }
+        if bytes == 0 || bytes % PAGE != 0 || bytes > crate::dma_noncached::BYTES { return Err(Error::InvalidArgs); }
         let charge = account.reserve(bytes)?;
         let physical = crate::dma_noncached::allocate(bytes)?;
         Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,

@@ -1,6 +1,9 @@
 //! Allocation policy for the private Normal-NC pool. No address is guessed.
 pub const PAGE: u64 = 4096;
-pub const BYTES: u64 = 2 << 20;
+// Full-panel TU query needs19,881,984B for image+linear readback, before
+// command/control allocations: results/oneplus-6/port-20261111/gpu-panelreq-1/.
+// Preserve the power-of-two reservation/alignment policy with fixed32MiB.
+pub const BYTES: u64 = 32 << 20;
 pub const PAGES: usize = (BYTES / PAGE) as usize;
 /// Ranges are half-open; invalid/overflowing firmware ranges must be rejected by the caller.
 pub fn choose(ram: &[(u64, u64)], blocked: &[(u64, u64)]) -> Option<u64> {
@@ -79,19 +82,19 @@ mod tests {
             (0xffbf_f000, 0xffc0_1000),
             (0xff60_0000, 0xff80_0000),
         ];
-        assert_eq!(choose(&ram, &denied), Some(0xff80_0000));
+        assert_eq!(choose(&ram, &denied), Some(0xfc00_0000));
     }
     #[test]
     fn never_uses_holes_between_ram_banks() {
         assert_eq!(
             choose(
-                &[(0x8000_1000, 0x8040_0000), (0x9000_0000, 0x9010_0000)],
+                &[(0x8000_1000, 0x8400_0000), (0x9000_0000, 0x9100_0000)],
                 &[]
             ),
-            Some(0x8020_0000)
+            Some(0x8200_0000)
         );
         assert_eq!(
-            choose(&[(0x8000_0000, 0x8020_0000)], &[(0x8000_0001, 0x8000_0002)]),
+            choose(&[(0x8000_0000, 0x8200_0000)], &[(0x8000_0001, 0x8000_0002)]),
             None
         );
         assert_eq!(choose(&[(u64::MAX - 1, u64::MAX)], &[]), None);
@@ -100,8 +103,8 @@ mod tests {
     fn reservations_can_cover_all_or_overlap() {
         assert_eq!(
             choose(
-                &[(0x8000_0000, 0x8100_0000)],
-                &[(0x8000_0000, 0x80a0_0000), (0x8080_0000, 0x8100_0000)]
+                &[(0x8000_0000, 0x8800_0000)],
+                &[(0x8000_0000, 0x8500_0000), (0x8480_0000, 0x8800_0000)]
             ),
             None
         );
@@ -120,6 +123,24 @@ mod tests {
         p.release(2, PAGES - 2);
         p.release(0, 2);
         assert_eq!(p.allocate(PAGES), Some(0));
+    }
+    #[test]
+    fn full_panel_pair_and_control_pages_remain_exclusive_and_reusable() {
+        assert_eq!(BYTES, 33_554_432);
+        assert!(BYTES.is_power_of_two());
+        let mut pool = Pool::new();
+        let image = (10_031_104 / PAGE) as usize;
+        let linear = (9_850_880 / PAGE) as usize;
+        let control = (172_032 / PAGE) as usize;
+        assert_eq!(pool.allocate(image), Some(0));
+        assert_eq!(pool.allocate(linear), Some(image));
+        assert_eq!(pool.allocate(control), Some(image + linear));
+        let remaining = PAGES - image - linear - control;
+        assert_eq!(pool.allocate(remaining), Some(image + linear + control));
+        assert_eq!(pool.allocate(1), None);
+        pool.release(image, linear);
+        assert_eq!(pool.allocate(linear + 1), None);
+        assert_eq!(pool.allocate(linear), Some(image));
     }
     #[test]
     #[should_panic(expected = "double free")]

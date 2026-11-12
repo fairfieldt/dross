@@ -4,7 +4,8 @@
 mod model;
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::Error;
-use model::{BYTES, PAGE, Pool};
+pub(crate) use model::BYTES;
+use model::{PAGE, Pool};
 use spin::Mutex;
 pub const KERNEL_VA: u64 = 0xffff_fff1_4000_0000;
 static BASE: AtomicU64 = AtomicU64::new(0);
@@ -160,6 +161,13 @@ pub fn audit_test(holes: &[(u64, u64)]) {
         "dma-nc: pool={base:#x} bytes={bytes:#x}; all direct aliases absent, kernel MAIR44"
     );
     let account = crate::account::Account::new(bytes);
+    for invalid in [0, PAGE - 1, bytes + PAGE] {
+        assert!(matches!(
+            Memory::dma_noncached_in(invalid, account.clone()),
+            Err(Error::InvalidArgs)
+        ));
+        assert_eq!(account.stats()[0], 0);
+    }
     let m = Arc::new(Memory::dma_noncached_in(bytes, account.clone()).unwrap());
     assert!(matches!(
         Memory::dma_noncached_in(PAGE, account.clone()),
