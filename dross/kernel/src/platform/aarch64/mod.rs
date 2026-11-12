@@ -27,6 +27,7 @@ pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
 mod qcom_mss_staging;
 mod qcom_mss_session;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
+pub(crate) use qcom_mss_session::modem as qcom_modem;
 pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
     authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,
     bundle:alloc::sync::Arc<crate::memory::Memory>)->Result<(),dross_abi::Error>{

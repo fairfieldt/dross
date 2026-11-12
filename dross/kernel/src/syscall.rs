@@ -17,6 +17,7 @@ use crate::{mem, println, time};
 
 mod task;
 mod mss;
+mod modem;
 mod wlfw;
 #[cfg(target_arch="aarch64")]mod rmtfs;
 mod touch;
@@ -1848,6 +1849,24 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             { mss::start(&p,a,crate::board::mss_start) }
             #[cfg(not(target_arch="aarch64"))]
             { Err(Error::NotSupported) }
+        },
+        // The modem's QRTR edge, as a handle. Attach takes the same fixed
+        // MSS_START authority the modem was started with; the step it returns is
+        // bounded by the caller and by the runtime window, whichever is smaller.
+        sys::MODEM_ATTACH => {
+            #[cfg(target_arch="aarch64")]
+            {
+                let link = modem::attach(&p, a)?;
+                insert(&mut incoming, Object::ModemLink(link))
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::MODEM_SERVE => {
+            #[cfg(target_arch="aarch64")]
+            { modem::serve(&p, a) }
+            #[cfg(not(target_arch="aarch64"))]
+            { let _ = (a, &p); Err(Error::NotSupported) }
         },
         sys::GPU_GX_CONTROL=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}

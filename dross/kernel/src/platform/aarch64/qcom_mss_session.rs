@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed status-only ABI122 backend. No transport/public epoch is returned.
 #[path="qcom_wlfw.rs"]pub(crate) mod wlfw;
+#[path="qcom_modem.rs"]pub(crate) mod modem;
 use super::{
     qcom_mss_assign::Assignments,
     qcom_mss_io::Mmio,
@@ -531,7 +532,26 @@ fn attach(owned: &mut Owned, process: &Arc<Process>, guard: &FiniteGuard) -> Res
     Ok(())
 }
 
-fn with_glink<T>(
+/// The same receipts `attach` names, reached by a caller that has a process and
+/// a bounded window instead of a running discovery: the QRTR edge of a modem a
+/// locator client wants to talk to, with no Wi-Fi in sight.
+///
+/// Returns the epoch the edge was attached on. The link carries it because the
+/// edge belongs to that epoch, not because a caller chose a number: every later
+/// byte through it is presented against the same one.
+pub(crate) fn glink_attach(process: &Arc<Process>, guard: &FiniteGuard) -> Result<u64, Error> {
+    let mut retained = RETAINED.lock();
+    let session = retained.as_mut().ok_or(Error::NotSupported)?;
+    let epoch = session.epoch;
+    let backend = session.startup.running_backend().map_err(convert)?;
+    if !Arc::ptr_eq(process, &backend.owned.process) {
+        return Err(Error::AccessDenied);
+    }
+    attach(&mut *backend.owned, process, guard)?;
+    Ok(epoch)
+}
+
+pub(crate) fn with_glink<T>(
     process: &Arc<Process>,
     epoch: u64,
     operation: impl FnOnce(&mut Glink) -> wcn3990::Result<T>,

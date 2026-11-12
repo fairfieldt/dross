@@ -34,6 +34,10 @@ pub enum Object {
     PowerLease(Arc<crate::board::qcom_power::Lease>),
     #[cfg(target_arch = "aarch64")]
     WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
+    /// An attached modem QRTR edge: `MODEM_SERVE` steps it, `QRTR_*` are called
+    /// on it. Read and duplicate only - it is a step, not a resource to resize.
+    #[cfg(target_arch = "aarch64")]
+    ModemLink(Arc<crate::board::qcom_modem::Link>),
     #[cfg(target_arch="aarch64")]
     RmtfsIssuer(Arc<crate::board::qcom_rmtfs::Issuer>),
     #[cfg(target_arch="aarch64")]
@@ -67,6 +71,8 @@ impl Entry {
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
             Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            #[cfg(target_arch = "aarch64")]
+            Object::ModemLink(_) => rights::READ | rights::DUPLICATE,
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,
