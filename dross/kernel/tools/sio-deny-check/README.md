@@ -4,7 +4,7 @@ Run check.py with fresh --work inside the projection's target/, persistent
 --evidence under the primary results/, --dtb pinned to b1ad35f2…d2577 and
 --linux-dart pinned to cf88b2f1…4c23e1. No download or physical access occurs.
 
-It runs17 core tests and17 wrapper tests, eleven actual-source rejected controls,
+It runs18 core tests and18 wrapper tests, thirteen actual-source rejected controls,
 the existing RO grant tests, an A64 no_std core check and A64/x86/RV kernel checks
 with freshly built real init ELFs. build.rs extracts the exact Process dying,
 last-thread and close/syscall handler bodies from the proposal, rather than
@@ -31,3 +31,7 @@ The bootstrap regression executes actual mtp_resources and register_asc on the
 pinned DT with MTP iommus changed to SIO phandle/SID2, then checks preexisting and
 later aperture/IRQ conflicts. Two additional rejected controls reproduce the
 review findings by removing observation and admission respectively.
+
+Inherited ERROR_MASK bits are tested independently and with modeled DART-mask
+suppression of AIC delivery. Every nonzero bit and all-bits-set refuse before
+any attempted or actual store; rejected controls remove only that prerequisite.

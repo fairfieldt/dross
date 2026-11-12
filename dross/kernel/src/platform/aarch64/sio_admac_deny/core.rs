@@ -486,6 +486,7 @@ fn validate(v: &[u32; WORDS], after: bool) -> Result<(), Fault> {
         || v[10..14] != PARAMS
         || v[TLB] & (1 << 31) != 0
         || v[15] & (1 << 31) != 0
+        || v[16] != 0
         || (v[19] | v[20]) & 1 != 0
         || v[ENABLE] != if after { 4 } else { 0 }
         || v[TCR + SID] != if after { 0 } else { 0x106 }

@@ -17,6 +17,11 @@ impl Rig {
     }
     fn level(&self)->u64 {self.aic.as_ptr() as u64+0x3200+24*4}
     fn raise(&mut self) {self.aic[(0x3200+24*4)/4]|=2;}
+    // Model only the ERROR_DISABLE -> AIC signal suppression relation. This
+    // does not assert how masked errors affect the hardware ERROR_FLAG.
+    fn reported_fault(&mut self, bits: u32) {
+        if bits & !self.dart[0x104/4] != 0 { self.raise(); }
+    }
     fn event(&self)->u32 {
         let mask=self.aic[(0x3100+24*4)/4];
         if self.aic[(0x3200+24*4)/4]&!mask&2!=0 {0x10000|769} else {0}
@@ -93,4 +98,34 @@ fn actual_aic_geometry_rejects_missing_source_and_reads_only_769() {
     for (bytes,max,sources) in [(0x3263,1024,896),(0x8000,1023,896),(0x8000,1024,769),(0x8000,8192,896),(0x8000,1024,1025)] {assert!(SioFaultSource::new(base,bytes,max,sources).is_none());}
     let source=SioFaultSource::new(base,0x8000,1024,896).unwrap();
     r.aic[(0x3200+24*4)/4]=!2;assert!(!source.asserted());r.raise();assert!(source.asserted());assert_eq!(r.event(),0);
+}
+
+#[test]
+fn disabled_dart_reporting_refuses_even_when_masked_aic_level_is_quiet() {
+    for mask in (0..32).map(|bit| 1u32 << bit).chain([u32::MAX]) {
+        let mut r=Rig::new();
+        r.dart[0x104/4]=mask;
+        r.reported_fault(mask);
+        let source=SioFaultSource::new(r.aic.as_ptr() as u64,0x8000,1024,896).unwrap();
+        assert!(!source.asserted());assert_eq!(r.event(),0);
+        let before=r.dart.to_vec();
+        let stores=std::rc::Rc::new(std::cell::Cell::new(0));let seen=stores.clone();
+        HOOK.with(|h|*h.borrow_mut()=Some(Box::new(move |write,_| {if write {seen.set(seen.get()+1);}})));
+        let l=Box::leak(Box::new(FaultLatch::new()));let c=Controller::new(r.io(l),l);let(p,h)=owner();
+        let e=c.request(&p,h,abi::CLAIM,0).unwrap();
+        let mut refused=false;
+        for _ in 0..250 {
+            if c.request(&p,h,abi::ADVANCE,e).is_err() {refused=true;break;}
+        }
+        let s=c.query(&p,h,e).unwrap();
+        HOOK.with(|h|*h.borrow_mut()=None);
+        assert!(refused,"quiet AIC cannot admit disabled DART reporting");
+        assert_eq!(s.phase,Phase::FaultRetained as u64);
+        assert_eq!(s.error,Fault::Admission as u64+1);
+        assert_eq!(s.attempted_store,0);assert_eq!(stores.get(),0);
+        assert_eq!(s.irq_seen,0);assert!(!l.pending());
+        assert_eq!(&*r.dart,&*before,"including ERROR_MASK: no repair writes");
+        // The same modeled fault is observable with reporting enabled.
+        r.dart[0x104/4]=0;r.reported_fault(mask);assert!(source.asserted());
+    }
 }

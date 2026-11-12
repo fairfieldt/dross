@@ -46,8 +46,8 @@ def main():
   run(name+'-rejected',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo',test,'--','--exact','--test-threads=1'],env={'SIO_DENY_CONTROL_SOURCE':str(directory),'SIO_DENY_DTB':str(a.dtb.resolve())},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
  try:
   run('core-build',['rustc','--edition=2024','--test',here/'deny.rs','-o',work/'core-tests'])
-  run('core-tests',[work/'core-tests','--test-threads=1'],marker='17 passed; 0 failed')
-  run('wrappers',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],env={'SIO_DENY_DTB':str(a.dtb.resolve())},marker='17 passed; 0 failed')
+  run('core-tests',[work/'core-tests','--test-threads=1'],marker='18 passed; 0 failed')
+  run('wrappers',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],env={'SIO_DENY_DTB':str(a.dtb.resolve())},marker='18 passed; 0 failed')
   core=(module/'core.rs').read_text()
   assert core.count('v[10..14] != PARAMS')==1
   core_test('weak-params',core.replace('v[10..14] != PARAMS','(v[10] >> 24 & 15 != 14 || v[13] & 0x1ff != 16)'), 'exact_four_params_reject_compatible_page_sid_but_other_unqualified_layouts','test result: FAILED. 0 passed; 1 failed')
@@ -66,6 +66,8 @@ def main():
   wrapper_test('omit-tail','control.rs',old,'// rejected control: post-unlock tail missing','tests::actual_handle_close_during_io_or_final_success_retains_and_suppresses_receipt')
   wrapper_test('late-reservation','native.rs','RESERVED.store(true, Ordering::Release);','// rejected control: no early reservation','tests::actual_native_reserves_and_latches_early_irq_before_mmio_views_publish')
   wrapper_test('omit-death-io-adapter','control.rs','&mut live,','io,','tests::published_process_death_inside_guard_stops_io_before_later_loss_hook')
+  core_test('old-error-mask-admission',core.replace('        || v[16] != 0\n',''),'every_inherited_error_mask_bit_refuses_before_any_store','test result: FAILED. 0 passed; 1 failed')
+  wrapper_test('old-error-mask-coupled','core.rs','        || v[16] != 0\n','','native_fault_tests::disabled_dart_reporting_refuses_even_when_masked_aic_level_is_quiet')
   wrapper_test('old-masked-fault-gap','native.rs','self.source.asserted()','false','native_fault_tests::actual_masked_level_path_catches_preclaim_final_audit_and_query_faults')
   directory=work/'controls'/'old-group-admission';directory.mkdir(parents=True)
   bootstrap=(module/'bootstrap.rs').read_text().replace('&& crate::iommu::sio_available()','').replace(' || !crate::iommu::reserve_sio()','').replace('#[path = "../audio_transport_inventory.rs"]','#[path = '+json.dumps(str(module.parent/'audio_transport_inventory.rs'))+']')
