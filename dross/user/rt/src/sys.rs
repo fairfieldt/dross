@@ -622,3 +622,10 @@ pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
     syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
         output.0 as u64, 0, 0, 0]).map(|_| ())
 }
+
+pub fn touch_configure(lease:Handle,output:Handle)->Result<()>{
+    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::CONFIGURE,output.0 as u64,0,0,0]).map(|_|())
+}
+pub fn touch_poll(lease:Handle,output:Handle)->Result<()>{
+    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::POLL,output.0 as u64,0,0,0]).map(|_|())
+}

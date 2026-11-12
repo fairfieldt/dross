@@ -1724,7 +1724,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     (lease,output)
                 };
                 lease.touch_preflight(&p)?;
-                let bytes = lease.touch_discover(&p)?;
+                let bytes = lease.touch_session(&p,a[1])?;
                 // Fixed copied record after actual healthy guard completion.
                 output.write(0,&bytes)?;
                 Ok(0)

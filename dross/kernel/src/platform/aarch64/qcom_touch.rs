@@ -44,6 +44,7 @@ struct Pending {
     failed: bool,
     protocol: Option<i2c::ControllerState>,
     discovery: Option<qcom_geni::rmi4::discovery::Discovery>,
+    reporting: Option<qcom_geni::rmi4::reporting::Reporting>,
 }
 static PENDING: Mutex<Option<Arc<Mutex<Pending>>>> = Mutex::new(None);
 pub(super) struct SensorHeld(Arc<Mutex<Pending>>);
@@ -308,6 +309,8 @@ fn pad_write_allowed(stage: Stage, p: usize, o: u32) -> bool {
         _ => false,
     }
 }
+#[derive(Clone,Copy)]
+enum PioPolicy{Cold,Discover,Configure,Poll}
 struct Pio<'a> {
     base: u64,
     guard: &'a dyn OperationGuard,
@@ -318,7 +321,7 @@ struct Pio<'a> {
     rx: Cell<u32>,
     cgc: Cell<Option<u32>>,
     dma: Cell<Option<u32>>,
-    readonly: bool,
+    policy: PioPolicy,
 }
 impl Pio<'_> {
     fn check(&self) -> qcom_geni::Result<()> {
@@ -358,14 +361,13 @@ impl qcom_geni::Registers for Pio<'_> {
         Ok(v)
     }
     fn write32(&mut self, o: u32, v: u32) -> qcom_geni::Result<()> {
-        if !(if self.readonly { discovery_write_allowed(o, v, self.tx.get(), self.rx.get()) } else { pio_write_allowed(
-            o,
-            v,
-            self.tx.get(),
-            self.rx.get(),
-            self.cgc.get(),
-            self.dma.get(),
-        ) }) {
+        let admitted=match self.policy {
+            PioPolicy::Cold=>pio_write_allowed(o,v,self.tx.get(),self.rx.get(),self.cgc.get(),self.dma.get()),
+            PioPolicy::Discover=>discovery_write_allowed(o,v,self.tx.get(),self.rx.get()),
+            PioPolicy::Configure=>reporting_write_allowed(o,v,self.tx.get(),self.rx.get(),true),
+            PioPolicy::Poll=>reporting_write_allowed(o,v,self.tx.get(),self.rx.get(),false),
+        };
+        if !admitted {
             return Err(qcom_geni::Error::Mapping);
         }
         self.check()?;
@@ -422,7 +424,7 @@ impl<R: Registers> ColdIo for Native<'_, '_, R> {
             rx: Cell::new(0),
             cgc: Cell::new(None),
             dma: Cell::new(None),
-            readonly: false,
+            policy: PioPolicy::Cold,
         };
         let s = i2c::inventory(&pio).map_err(protocol_error)?;
         use qcom_geni::Registers as _;
@@ -519,7 +521,7 @@ impl<R: Registers> ColdIo for Native<'_, '_, R> {
             rx: Cell::new(0),
             cgc: Cell::new(None),
             dma: Cell::new(None),
-            readonly: false,
+            policy: PioPolicy::Cold,
         };
         let state = i2c::inventory(&pio).map_err(protocol_error)?;
         if state.tx_depth != 16 || state.rx_depth != 16 {
@@ -587,6 +589,7 @@ pub(super) fn acquire<R: Registers>(
         failed: false,
         protocol: None,
         discovery: None,
+        reporting: None,
     }));
     {
         let mut slot = PENDING.lock();
@@ -695,7 +698,7 @@ impl SensorHeld {
         let Pending { irq, protocol, .. } = &mut *p;
         let pio = Pio { base: crate::mem::map_mmio(0xa90000, 0x4000), guard,
             irq: irq.as_ref().ok_or(Error::AccessDenied)?, last: &last, error: &error,
-            tx: Cell::new(0), rx: Cell::new(0), cgc: Cell::new(None), dma: Cell::new(None), readonly: true };
+            tx: Cell::new(0), rx: Cell::new(0), cgc: Cell::new(None), dma: Cell::new(None), policy: PioPolicy::Discover };
         let state = protocol.as_mut().ok_or(Error::AccessDenied)?;
         let mut bus = qcom_geni::rmi4::Transport::new(state.with_io(pio));
         let mut trace=qcom_geni::rmi4::discovery::Trace::new();
@@ -719,7 +722,7 @@ impl SensorHeld {
             }
         }
     }
-    pub(super) fn poison(&self) { self.0.lock().failed = true; }
+    pub(super) fn poison(&self) { let mut p=self.0.lock();p.failed=true;if let Some(r)=&mut p.reporting{r.poison();} }
 }
 
 pub(super) fn encode_discovery(value: &qcom_geni::rmi4::discovery::Discovery, epoch: u64) -> [u8;4096] {
@@ -751,5 +754,76 @@ pub(super) fn encode_discovery(value: &qcom_geni::rmi4::discovery::Discovery, ep
         bytes[at+4..at+39].copy_from_slice(&d.presence);
         bytes[at+40..at+552].copy_from_slice(&d.structure);
     }
+    bytes
+}
+
+fn reporting_write_allowed(o:u32,v:u32,tx:u32,rx:u32,configure:bool)->bool{
+    let length=|n|matches!(n,1|2|3|15|80);
+    if o==0x270{return length(v)}
+    if o==0x600&&v==0x10004000{return length(rx)}
+    if o==0x700&&configure&&tx==2 {
+        // The fixed I2C boundary additionally requires the actual oldCtrl0 RMW
+        // and readback/configured/attention-clear sequence before these payloads.
+        return v==0xff||v==0x060e||v&0xff==0x0d&&v<=0xffff&&(v>>8)&0x87==0x84;
+    }
+    discovery_write_allowed(o,v,tx,rx)
+}
+impl SensorHeld {
+    pub(super) fn preflight_operation(&self,operation:u64)->Result<(),Error>{
+        use dross_abi::touch;
+        use qcom_geni::rmi4::reporting::{Phase,Reporting};
+        let mut p=self.0.lock();
+        if p.failed||p.stage!=Stage::Complete||p.protocol.as_ref().is_none_or(|s|s.poisoned()){return Err(Error::Busy)}
+        match operation {
+            touch::DISCOVER=>if p.reporting.as_ref().is_some_and(|r|r.phase()!=Phase::Prepared){return Err(Error::InvalidArgs)},
+            touch::CONFIGURE=>{
+                if p.reporting.is_none(){let d=p.discovery.as_ref().ok_or(Error::InvalidArgs)?;p.reporting=Some(Reporting::prepare(d).map_err(protocol_error)?);}
+                if p.reporting.as_ref().unwrap().phase()!=Phase::Prepared{return Err(Error::InvalidArgs)}
+            }
+            touch::POLL=>if p.reporting.as_ref().is_none_or(|r|r.phase()!=Phase::Configured){return Err(Error::InvalidArgs)},
+            _=>return Err(Error::InvalidArgs),
+        }
+        Ok(())
+    }
+    pub(super) fn report(&self,operation:u64,guard:&dyn OperationGuard)->Result<qcom_geni::rmi4::reporting::Report,Error>{
+        check(guard)?;self.verify_held()?;
+        let mut p=self.0.lock();let last=Cell::new(LastPio::default());let error=Cell::new(None);
+        let (result,trace)={
+            let Pending{irq,protocol,reporting,..}=&mut*p;
+            let reporting=reporting.as_mut().ok_or(Error::InvalidArgs)?;
+            let state=protocol.as_mut().ok_or(Error::AccessDenied)?;
+            let configure=operation==dross_abi::touch::CONFIGURE;
+            let pio=Pio{base:crate::mem::map_mmio(0xa90000,0x4000),guard,irq:irq.as_ref().ok_or(Error::AccessDenied)?,
+                last:&last,error:&error,tx:Cell::new(0),rx:Cell::new(0),cgc:Cell::new(None),dma:Cell::new(None),
+                policy:if configure{PioPolicy::Configure}else{PioPolicy::Poll}};
+            let session=state.with_io(pio);
+            let mut bus=qcom_geni::rmi4::Transport::new(if configure{
+                qcom_geni::rmi4::reporting::FixedBus::configuration(session)
+            }else{qcom_geni::rmi4::reporting::FixedBus::polling(session)});
+            let result=if configure{reporting.configure(&mut bus,||{
+                check(guard).map_err(|_|qcom_geni::Error::Timeout)?;Ok(crate::time::now_ns())
+            })}else{reporting.poll(&mut bus)}.map_err(protocol_error);
+            (result,reporting.trace.clone())
+        };
+        let result=result.and_then(|r|{check(guard)?;Ok(r)});
+        if let Err(e)=result{
+            p.failed=true;if let Some(r)=&mut p.reporting{r.poison();}
+            let v=last.get();
+            crate::println!("qcom-touch-report: op{operation} stage={:?} {e:?} last={:03x}/{:08x} IRQ={:08x}; retained",trace.stage,v.offset,v.value,v.irq);
+            crate::println!("qcom-touch-report: C23={:02x?} C28={:02x?} C20={:02x?} C8={:02x?}",trace.control23,trace.control28,trace.control20,trace.control8);
+            crate::println!("qcom-touch-report: status={:02x?} C0={:02x?} expected={:02x?} readback={:02x?} IRQ={:02x?} mask={:02x?}",trace.status,trace.control0,trace.expected0,trace.readback0,trace.irq,trace.mask_readback);
+            if let Some(packet)=trace.packet{for chunk in packet.chunks(16){crate::println!("qcom-touch-report: cached packet {:02x?}",chunk);}}
+            return Err(error.get().unwrap_or(e))
+        }
+        result
+    }
+}
+pub(super) fn encode_report(value:&qcom_geni::rmi4::reporting::Report,epoch:u64,operation:u64,time:u64)->[u8;4096]{
+    use dross_abi::touch;
+    let mut bytes=[0;4096];bytes[..4].copy_from_slice(if operation==touch::CONFIGURE{touch::CONFIGURED_MAGIC}else{touch::POLL_MAGIC});
+    bytes[4..8].copy_from_slice(&touch::VERSION.to_le_bytes());bytes[8..16].copy_from_slice(&epoch.to_le_bytes());
+    bytes[16..24].copy_from_slice(&time.to_le_bytes());bytes[24..26].copy_from_slice(&1079u16.to_le_bytes());bytes[26..28].copy_from_slice(&2279u16.to_le_bytes());
+    bytes[28]=value.status;bytes[29]=u8::from(value.seed);bytes[30]=if value.frame.is_some(){touch::FRAME}else{touch::NO_FRAME};
+    if let Some(frame)=value.frame{bytes[31]=frame.count;for(i,c)in frame.contacts[..usize::from(frame.count)].iter().enumerate(){let at=32+i*8;bytes[at]=c.id;bytes[at+1]=c.pressure;bytes[at+2..at+4].copy_from_slice(&c.x.to_le_bytes());bytes[at+4..at+6].copy_from_slice(&c.y.to_le_bytes());}}
     bytes
 }

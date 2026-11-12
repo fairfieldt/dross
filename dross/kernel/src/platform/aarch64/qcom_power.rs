@@ -926,25 +926,33 @@ impl Lease {
             Ok(())
         })
     }
-    pub(crate) fn touch_discover(&self, process: &Arc<Process>) -> Result<[u8;4096], Error> {
-        self.touch_preflight(process)?;
-        // Contention is a pre-device scheduling result, not a poisoned sensor.
-        let mut guard = super::qcom_watchdog_runtime::borrow_touch_discover()
-            .map_err(|e| if e == Error::Busy { Error::ShouldWait } else { e })?;
-        let result = with_existing_owner(|owner| {
-            owner.verify_metadata(self)?;
-            let Receipt::TouchCold(held) = &self.receipt else { return Err(Error::WrongType); };
-            let sensor = held.receipt();
-            let discovery = sensor.discover(&guard)?;
-            let bytes = super::qcom_touch::encode_discovery(&discovery, self.epoch);
-            guard.complete_after_healthy_operation()?;
-            Ok(bytes)
-        });
-        if result.is_err() {
-            if let Receipt::TouchCold(held) = &self.receipt { held.receipt().poison(); }
-            self.ready.quarantine();
-            QUARANTINED.store(true, Ordering::Release);
-        }
-        result
+    pub(crate) fn touch_discover(&self, process:&Arc<Process>)->Result<[u8;4096],Error>{
+        self.touch_session(process,dross_abi::touch::DISCOVER)
     }
+    pub(crate) fn touch_session(&self, process:&Arc<Process>,operation:u64)->Result<[u8;4096],Error>{
+        self.touch_preflight(process)?;
+        with_existing_owner(|owner| {
+            owner.verify_metadata(self)?;
+            let Receipt::TouchCold(held)=&self.receipt else{return Err(Error::WrongType)};
+            let sensor=held.receipt();
+            // Registry lock serializes stage preflight through guard and IO;
+            // concurrent/repeated configuration cannot pass a stale preflight.
+            sensor.preflight_operation(operation)?;
+            let mut guard=super::qcom_watchdog_runtime::borrow_touch_session(operation)
+                .map_err(|e|if e==Error::Busy{Error::ShouldWait}else{e})?;
+            let result=(||{
+                let bytes=if operation==dross_abi::touch::DISCOVER{
+                    let d=sensor.discover(&guard)?;
+                    super::qcom_touch::encode_discovery(&d,self.epoch)
+                }else{
+                    let report=sensor.report(operation,&guard)?;
+                    super::qcom_touch::encode_report(&report,self.epoch,operation,crate::time::now_ns())
+                };
+                guard.complete_after_healthy_operation()?;Ok(bytes)
+            })();
+            if result.is_err(){sensor.poison();self.ready.quarantine();QUARANTINED.store(true,Ordering::Release);}
+            result
+        })
+    }
+
 }

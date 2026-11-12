@@ -247,3 +247,18 @@ fn readonly_touch_discovery_has_fixed_four_second_guard_and_no_watchdog_writes()
     let (mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow(Kind::TouchDiscover,10_000_000,TOUCH_DISCOVER_BUDGET_NS).unwrap();c.abandon(t);assert_eq!(c.state,State::Faulted);
     let (mut c,m)=fixture();at(&m,10_000_000_000);assert_eq!(c.borrow(Kind::TouchDiscover,10_000_000_000,TOUCH_DISCOVER_BUDGET_NS),Err(Error::TimedOut));assert!(c.active.is_none());
 }
+
+#[test]
+fn touch_configure_and_poll_have_distinct_fixed_nonrenewing_windows(){
+    let(mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
+    let configure=c.borrow(Kind::TouchConfigure,10_000_000,TOUCH_CONFIGURE_BUDGET_NS).unwrap();assert_eq!(configure.expires,2_010_000_000);
+    assert_eq!(c.borrow(Kind::TouchPoll,10_000_000,TOUCH_POLL_BUDGET_NS),Err(Error::Busy));
+    at(&m,20_000_000);c.verify(configure,20_000_000,configure.expires).unwrap();c.complete(configure,20_000_000).unwrap();
+    let poll=c.borrow(Kind::TouchPoll,20_000_000,TOUCH_POLL_BUDGET_NS).unwrap();assert_eq!(poll.expires,1_020_000_000);
+    at(&m,30_000_000);c.complete(poll,30_000_000).unwrap();assert_eq!(m.borrow().writes,writes);assert_eq!(c.state,State::Armed);
+    for(kind,budget)in[(Kind::TouchConfigure,TOUCH_CONFIGURE_BUDGET_NS),(Kind::TouchPoll,TOUCH_POLL_BUDGET_NS)]{
+      let(mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow(kind,10_000_000,budget).unwrap();at(&m,t.expires);assert!(c.complete(t,t.expires).is_err());assert_eq!(c.state,State::Faulted);
+      let(mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow(kind,10_000_000,budget).unwrap();c.abandon(t);assert_eq!(c.state,State::Faulted);
+      let(mut c,m)=fixture();at(&m,14_000_000_000);assert_eq!(c.borrow(kind,14_000_000_000,budget),Err(Error::TimedOut));assert!(c.active.is_none());
+    }
+}

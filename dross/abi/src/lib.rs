@@ -38,9 +38,9 @@ pub mod sys {
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
-    /// (actual current-process Cold5 PowerLease WRITE, DISCOVER=0,
+    /// (actual current-process Cold5 PowerLease WRITE, fixed operation,
     /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
-    /// Fixed read-only F12 discovery; no I2C/MMIO/configuration operands.
+    /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
     pub const TOUCH_SESSION: u64 = 125;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;

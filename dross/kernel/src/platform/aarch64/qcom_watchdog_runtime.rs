@@ -25,6 +25,8 @@ const MSS_BUDGET_NS: u64 = 12_000_000_000;
 const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
 const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
+const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
+const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -39,6 +41,8 @@ enum Kind {
     WlfwDiscovery,
     AdspInventory,
     TouchDiscover,
+    TouchConfigure,
+    TouchPoll,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -551,4 +555,14 @@ mod tests;
 /// Fixed readonly F12 descriptor window; no caller-selected budget or renewal.
 pub(super) fn borrow_touch_discover() -> Result<FiniteGuard, Error> {
     borrow(Kind::TouchDiscover, TOUCH_DISCOVER_BUDGET_NS)
+}
+
+pub(super) fn borrow_touch_session(operation:u64)->Result<FiniteGuard,Error>{
+    use dross_abi::touch;
+    match operation {
+        touch::DISCOVER=>borrow_touch_discover(),
+        touch::CONFIGURE=>borrow(Kind::TouchConfigure,TOUCH_CONFIGURE_BUDGET_NS),
+        touch::POLL=>borrow(Kind::TouchPoll,TOUCH_POLL_BUDGET_NS),
+        _=>Err(Error::InvalidArgs),
+    }
 }

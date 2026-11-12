@@ -21,7 +21,7 @@ for name in ['qcom_power','qcom_mss_power','qcom_mss_io']:
 source=r'''#![allow(dead_code)]
 extern crate alloc;
 extern crate self as dross_abi;
-pub use real_abi::Error;
+pub use real_abi::{Error,touch};
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 #[macro_export]macro_rules! println{($($a:tt)*)=>{std::println!($($a)*)}}
 pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
@@ -59,9 +59,12 @@ pub mod platform{
   impl SensorHeld{
    pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}
    pub fn discover(&self,_:&dyn super::qcom_power::OperationGuard)->Result<(),Error>{Err(Error::NotSupported)}
+   pub fn preflight_operation(&self,_:u64)->Result<(),Error>{Err(Error::NotSupported)}
+   pub fn report(&self,_:u64,_:&dyn super::qcom_power::OperationGuard)->Result<(),Error>{Err(Error::NotSupported)}
    pub fn poison(&self){panic!("unrelated Touch must never acquire in MSS model")}
   }
   pub fn encode_discovery(_: &(),_:u64)->[u8;4096]{panic!("unrelated Touch snapshot cannot be positive")}
+  pub fn encode_report(_: &(),_:u64,_:u64,_:u64)->[u8;4096]{panic!("unrelated Touch report cannot be positive")}
  }
  pub mod qcom_watchdog_runtime{
   use crate::Error;pub struct Guard;
@@ -72,6 +75,7 @@ pub mod platform{
   }
   impl Guard{pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}
   pub fn borrow_touch_discover()->Result<Guard,Error>{Err(Error::NotSupported)}
+  pub fn borrow_touch_session(_:u64)->Result<Guard,Error>{Err(Error::NotSupported)}
  }
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
