@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
+/* pthread_condattr_setclock exposes this type even in strict C11 mode. */
+#define __NEED_clockid_t
+#include <bits/alltypes.h>
 #define __DEFINED_pthread_barrier_t 1
 #define __DEFINED_pthread_barrierattr_t 1
 #define __DEFINED_pthread_t 1

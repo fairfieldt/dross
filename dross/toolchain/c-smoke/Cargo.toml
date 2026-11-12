@@ -7,5 +7,18 @@ license = "MIT"
 [dependencies]
 dross-c-runtime = {path="../c-runtime"}
 dross-host = {path="../host"}
+dross-rt = {path="../../user/rt",default-features=false}
 [profile.release]
 panic="abort"
+
+[[bin]]
+name = "dross-c-smoke"
+path = "src/main.rs"
+
+[[bin]]
+name = "dross-c-numbers"
+path = "src/numbers.rs"
+
+[[bin]]
+name = "dross-c-native-vm"
+path = "src/native_vm.rs"

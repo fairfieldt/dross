@@ -1,6 +1,8 @@
 #include <stdarg.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #define NANOPRINTF_USE_ALT_FORM_FLAG 1
 #define NANOPRINTF_USE_FIELD_WIDTH_FORMAT_SPECIFIERS 1
 #define NANOPRINTF_USE_PRECISION_FORMAT_SPECIFIERS 1
@@ -92,6 +94,14 @@ int fgetc(FILE *stream) {
 }
 int getc(FILE *stream) { return fgetc(stream); }
 int getchar(void) { return fgetc(stdin); }
+void perror(const char *prefix) {
+  int saved = errno;
+  if (prefix && *prefix)
+    fprintf(stderr, "%s: %s\n", prefix, strerror(saved));
+  else
+    fprintf(stderr, "%s\n", strerror(saved));
+  errno = saved;
+}
 void __assert_fail(const char *test, const char *file, unsigned line,
                    const char *function) {
   fprintf(stderr, "C assertion failed: %s (%s:%u %s)\n", test, file, line,
