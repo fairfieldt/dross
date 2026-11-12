@@ -40,6 +40,7 @@ pub struct Probe<H: Hardware, C: DmaMemory> {
     started: bool,
     identified: Option<Identification>,
     pending_read: Option<(Cdb, usize)>,
+    read_fence: Option<(u64, u64)>,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     /// Caller must acquire the actual kernel UFS power/stop lease and isolated
@@ -77,6 +78,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             started: false,
             identified: None,
             pending_read: None,
+            read_fence: None,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
         p.control.flush(0, CONTROL_BYTES);
@@ -339,9 +341,10 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     // No public arbitrary block API: this finite qualification reads GPT metadata
     // only. The private one-command gate is derived from matched Unit0/capacity,
     // then cleared even on error. Count1 keeps DMA within its own4KiB cache unit.
-    fn read_one(&mut self, lba: u64) -> Result<Vec<u8>> {
+    pub(crate) fn read_one(&mut self, lba: u64) -> Result<Vec<u8>> {
         let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
-        if lba >= id.blocks || self.pending_read.is_some() {
+        if lba >= id.blocks || self.pending_read.is_some()
+            || self.read_fence.is_some_and(|(first,end)| lba < first || lba >= end) {
             return Err(Error::OutOfRange);
         }
         let cdb = scsi::read_write_10(scsi::READ_10, lba, 1).ok_or(Error::OutOfRange)?;
@@ -360,6 +363,23 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             bytes.extend(self.read_one(header.entries_at + i as u64)?);
         }
         Ok(bytes)
+    }
+    /// Seal the immutable read fence from this instance's newly validated GPT.
+    /// The only names admitted are OS filesystem slots, never calibration or
+    /// boot partitions. No writable path exists and this fence is never reset.
+    pub(crate) fn seal_os_readonly(&mut self, name: crate::phone_block::OsPartition) -> Result<crate::safety::View> {
+        if self.read_fence.is_some() { return Err(Error::Refused(Refusal::Gate)); }
+        let report = self.read_gpt_lun0()?;
+        if report.partitions.iter().any(|p| crate::safety::forbids_lun(&p.name)) {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        let mut matches = report.partitions.iter().filter(|p| p.name == name.name());
+        let part = matches.next().ok_or(Error::Refused(Refusal::Gate))?;
+        if matches.next().is_some() { return Err(Error::Refused(Refusal::Gate)); }
+        let end = part.last.checked_add(1).ok_or(Error::OutOfRange)?;
+        self.read_fence = Some((part.first,end));
+        Ok(crate::safety::View { lun:0, first:part.first, blocks:end-part.first,
+            block_size:report.identification.block_bytes, writable:false })
     }
     /// READ10 of primary/backup GPT metadata only, after exact Unit0 identity.
     /// Both headers and both entry arrays must pass CRC/location/overlap checks.
@@ -671,6 +691,83 @@ mod tests {
         r.control.skip_invalidate(SMALL,SMALL_BYTES);
         assert!(p.read_gpt_lun0().is_err());
         assert_eq!(reads(&r).len(),1);
+    }
+
+    #[derive(Clone)]
+    struct CpuTestWindow(Rc<RefCell<Vec<u8>>>);
+    impl crate::phone_block::Window for CpuTestWindow {
+        fn len(&self)->usize {self.0.borrow().len()}
+        fn write(&self,o:usize,b:&[u8]) {self.0.borrow_mut()[o..o+b.len()].copy_from_slice(b)}
+    }
+    fn os_rig()->Rig {
+        let r=rig();
+        crate::gpt::image::write(&mut r.fake.borrow_mut().luns.get_mut(&0).unwrap().data,4096,
+            &[("system_a",6,26),("odm_a",27,250)]);
+        r
+    }
+    fn cpu_window()->CpuTestWindow {CpuTestWindow(Rc::new(RefCell::new(alloc::vec![0xa5;65536])))}
+    #[test]
+    fn readonly_os_view_offsets_and_last_partial_window_stay_within_both_fences() {
+        use crate::{block::BlockDevice,phone_block::{PhoneDisk,OsPartition}};
+        let r=os_rig();let (mut p,_)=attach(&r);p.identify_lun0().unwrap();
+        let w=cpu_window();let mut disk=PhoneDisk::open(p,w.clone(),OsPartition::SystemA).ok().unwrap();
+        assert_eq!((disk.view().first,disk.view().blocks,disk.view().writable),(6,21,false));
+        assert!(w.0.borrow().iter().all(|b|*b==0));
+        disk.read(2,3).unwrap();
+        assert_eq!(w.0.borrow()[..3*4096],r.fake.borrow().luns[&0].data[8*4096..11*4096]);
+        disk.read(16,5).unwrap();
+        assert_eq!(w.0.borrow()[..5*4096],r.fake.borrow().luns[&0].data[22*4096..27*4096]);
+        let doors=r.fake.borrow().doorbells;
+        for (lba,count) in [(0,0),(0,17),(16,6),(20,2),(21,1),(u64::MAX,1),(u64::MAX, u32::MAX)] {
+            assert_eq!(disk.read(lba,count),Err(Error::OutOfRange));
+        }
+        assert_eq!(r.fake.borrow().doorbells,doors);disk.stop().unwrap();
+    }
+    #[test]
+    fn readonly_wire_writes_flush_and_short_requests_never_submit_commands() {
+        use crate::{block::Server,phone_block::{PhoneDisk,OsPartition}};
+        let r=os_rig();let (mut p,_)=attach(&r);p.identify_lun0().unwrap();
+        let mut disk=PhoneDisk::open(p,cpu_window(),OsPartition::SystemA).ok().unwrap();
+        let mut server=Server::new();let mut request=[0;16];
+        let info=server.serve(&mut disk,&request,1);
+        assert!(info.window());assert_eq!(u32::from_le_bytes(info.as_bytes()[8..12].try_into().unwrap()),4096);
+        assert!(!server.serve(&mut disk,&request,1).window());
+        let doors=r.fake.borrow().doorbells;
+        request[0]=2;request[9..13].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(i64::from_le_bytes(server.serve(&mut disk,&request,13).as_bytes().try_into().unwrap()),-30);
+        request[0]=3;
+        assert_eq!(server.serve(&mut disk,&request,1).as_bytes(),&0i64.to_le_bytes());
+        request[0]=1;
+        for length in [0,1,12,14,16,17] {assert_eq!(server.serve(&mut disk,&request,length).as_bytes(),&(-22i64).to_le_bytes());}
+        assert_eq!(r.fake.borrow().doorbells,doors);disk.stop().unwrap();
+    }
+    #[test]
+    fn short_cpu_window_is_rejected_before_gpt_reads_and_os_names_are_fixed() {
+        use crate::phone_block::{PhoneDisk,OsPartition};
+        for name in ["userdata","persist","boot_a","system","/system_a","system_a ","SYSTEM_A"] {assert!(OsPartition::parse(name).is_err());}
+        let r=os_rig();let (mut p,_)=attach(&r);p.identify_lun0().unwrap();let doors=r.fake.borrow().doorbells;
+        let w=CpuTestWindow(Rc::new(RefCell::new(alloc::vec![0;65535])));
+        let (mut p,e)=PhoneDisk::open(p,w,OsPartition::SystemA).err().unwrap();
+        assert_eq!(e,Error::BadMemory);assert_eq!(r.fake.borrow().doorbells,doors);p.finish().unwrap();
+    }
+    #[test]
+    fn sealed_os_partition_cannot_be_replaced_or_read_outside_its_lba_range() {
+        use crate::phone_block::OsPartition;
+        let r=os_rig();let (mut p,_)=attach(&r);p.identify_lun0().unwrap();
+        p.seal_os_readonly(OsPartition::SystemA).unwrap();let doors=r.fake.borrow().doorbells;
+        assert_eq!(p.seal_os_readonly(OsPartition::OdmA),Err(Error::Refused(Refusal::Gate)));
+        for lba in [0,1,5,27,255] {assert_eq!(p.read_one(lba),Err(Error::OutOfRange));}
+        assert_eq!(r.fake.borrow().doorbells,doors);p.finish().unwrap();
+    }
+    #[test]
+    fn readonly_service_unknown_completion_keeps_lists_and_memory_until_reset() {
+        use crate::{block::BlockDevice,phone_block::{PhoneDisk,OsPartition}};
+        let r=os_rig();let (mut p,access)=attach(&r);p.identify_lun0().unwrap();
+        let mut disk=PhoneDisk::open(p,cpu_window(),OsPartition::SystemA).ok().unwrap();
+        r.fake.borrow_mut().inject(Match::Scsi(scsi::READ_10),Fault::Hang);
+        assert_eq!(disk.read(0,1),Err(Error::Timeout));assert!(disk.uncertain());
+        let ops=access.borrow().len();assert_eq!(disk.read(0,1),Err(Error::Poisoned));assert_eq!(disk.stop(),Err(Error::Poisoned));
+        assert_eq!(access.borrow().len(),ops);
     }
 
 }

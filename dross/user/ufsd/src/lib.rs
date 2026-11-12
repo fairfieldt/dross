@@ -11,6 +11,7 @@ pub mod gpt;
 pub mod hci;
 pub mod qcom;
 pub mod probe;
+pub mod phone_block;
 pub mod safety;
 pub mod scsi;
 pub mod ufs;

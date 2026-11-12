@@ -167,3 +167,38 @@ impl Channel for BlockChannel {
         sent
     }
 }
+
+/// Ordinary shared CPU RAM; never attached to the device's DMA domain. This
+/// keeps clients from seeing or modifying UFS descriptors or response storage.
+pub struct CpuWindow {
+    memory: dross_rt::owned::Memory,
+    mapping: dross_rt::owned::Mapping,
+}
+impl CpuWindow {
+    pub fn new() -> Result<Self, Error> {
+        use dross_abi::vm;
+        let memory=dross_rt::owned::Memory::create(crate::phone_block::WINDOW_BYTES as u64,0)?;
+        let mapping=memory.map(0,crate::phone_block::WINDOW_BYTES as u64,vm::READ|vm::WRITE)?;
+        Ok(Self {memory,mapping})
+    }
+    pub fn handle(&self)->Handle {self.memory.as_handle().as_raw()}
+    pub fn read(&self,offset:usize,bytes:&mut[u8]) {
+        assert!(offset.checked_add(bytes.len()).is_some_and(|end|end<=self.mapping.len() as usize));
+        for (i,byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: the owned mapping retains bounds/lifetime. Volatile bytes
+            // avoid Rust references aliasing a concurrently mapped client.
+            *byte=unsafe{self.mapping.as_ptr().add(offset+i).read_volatile()};
+        }
+    }
+}
+impl crate::phone_block::Window for CpuWindow {
+    fn len(&self)->usize {self.mapping.len() as usize}
+    fn write(&self,offset:usize,bytes:&[u8]) {
+        assert!(offset.checked_add(bytes.len()).is_some_and(|end|end<=self.mapping.len() as usize));
+        let pointer=self.mapping.as_mut_ptr().expect("writable CPU window");
+        for (i,byte) in bytes.iter().enumerate() {
+            // SAFETY: same owned mapping/bounds; no DMA/physical alias is given.
+            unsafe{pointer.add(offset+i).write_volatile(*byte)};
+        }
+    }
+}

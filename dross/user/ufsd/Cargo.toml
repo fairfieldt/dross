@@ -46,3 +46,24 @@ path = "src/bin/ufsd-sdm845-gpt-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-ro"
+path = "src/bin/ufsd-sdm845-ro.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-ro-check"
+path = "src/bin/ufsd-sdm845-ro-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-file-check"
+path = "src/bin/ufsd-sdm845-file-check.rs"
+required-features = ["native"]
+test = false
+bench = false

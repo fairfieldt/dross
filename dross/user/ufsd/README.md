@@ -1,8 +1,11 @@
 # ufsd
 
 UFS storage driver for the OnePlus 6T port: UFSHCI, UTP transfer requests, the SCSI commands a block device needs, and the
-block protocol of [fsd](../fsd/README.md), from one named GPT partition and nothing else. **It has never run on a phone.**
-What it has run on is QEMU's PCI model, an independent implementation of the interface, but no PHY or silicon. Build:
+block protocol of [fsd](../fsd/README.md), from one named GPT partition and nothing else.
+The OnePlus6 SDM845 port has physically qualified power/safe-stop ownership, private Apps-SMMU DMA,
+LUN0 identification and READ10 of both GPT copies. Native writes and filesystem mounting remain unqualified.
+Evidence: results/oneplus-6/port-20261111/storage/ufs-gpt1-independent-review.json.
+The PCI reset path is tested against QEMU's independent UFS model. Build:
 
 ```
 cargo test --manifest-path dross/Cargo.toml -p ufsd --lib --target aarch64-apple-darwin
@@ -145,3 +148,38 @@ It programs only its owned stopped list addresses, masks interrupts, starts the 
 Build with `cargo build --release --target aarch64-unknown-none -p ufsd --features native --bin ufsd-sdm845-scsi-check`. It needs `resource/qcom-ufs-power`, `resource/qcom-ufs-regs`, `resource/qcom-ufs-dma`, and the exact dynamic `qcom-ufs-dma-group`/4096-byte `qcom-ufs-dma-granule` values. Copy the group value from kernel bootstrap rather than inventing a stream/context number. The kernel owns the fault IRQ; this polled probe needs no user IRQ grant or raw SMMU registers.
 
 Primary evidence is `results/oneplus-6/port-20261111/storage/ufs-scsi-probe-manifest.json`, `ufs-scsi-scope-audit.json` and `scsi-probe-tests-2.log`. The host suite passes 149 tests, including exact command scope, boot-unit refusal, cache visibility, geometry mismatch, terminal timeout and no reset/clear/error-history access. Native AArch64 compilation passes. These checks establish no physical DMA acceptance; root controls the hardware test and keeps the accepted finite boot recovery enabled.
+
+## Finite SDM845 read-only service
+
+`ufsd-sdm845-ro` uses the qualified inherited transport, not the PCI reset path.
+It requires the actual kernel power/stop lease and scoped SMMU capability. It
+selects exactly one fresh-GPT-validated `system_a`, `system_b`, `odm_a` or `odm_b`
+view. Its ordinary64KiB client window contains no DMA descriptors. Reads use
+one-block READ10 completions and CPU copies; WRITE returns EROFS and read-only
+FLUSH does nothing. Existing `safety.rs` writable policy is unchanged.
+
+This is a finite bring-up service:500ms per command,4s transport lifetime, under
+an independently accepted whole-boot reset guard. Unknown completion retains
+ownership until reset. No HCE/PHY reset, IS acknowledgment, UTRLCLR, timeout retry,
+SYNCHRONIZE CACHE or journal replay is used. Persistent service needs a separately
+qualified lifetime/recovery owner; this smoke test does not establish one.
+
+`ufsd-sdm845-ro-check` takes the same resources and `%partition=system_a`; it
+checks the existing block protocol's INFO/READ/EROFS behavior and inventories the
+ext4 superblock. That inventory is not an fsd mount. After it succeeds, a separate
+cohort can connect the service to fsd's default read-only mount:
+
+```
+channel disk
+channel files
+native ufsd-sdm845-ro @disk=block RESOURCE_GRANTS %lun=0 %partition=system_a
+native fsd @disk=block @files=files
+native-check ufsd-sdm845-file-check 0 @files=files
+```
+
+Replace `RESOURCE_GRANTS` with the exact power/MMIO/SMMU capabilities and group
+values from `ufsd-sdm845-gpt-check.conf`. No writable flag is accepted. The file
+checker requests only READ of `system/build.prop` or `build.prop`, reports its
+size/read CRC and never creates, writes, syncs or replays anything. Unsupported
+ext4 features or a dirty journal must be refused by fsd, preserving Android/ADB.
+The captured LUN0 GPT fully allocates usable blocks; no scratch area is selected.
