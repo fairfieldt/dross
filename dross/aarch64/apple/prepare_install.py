@@ -62,7 +62,9 @@ boot=$(key /Volumes/DROSSBOOT DeviceIdentifier)
 echo "3/5 adding dross-data (Linux type, rest of the freed space, unformatted)"
 diskutil addPartition "$boot" %@LINUX@% %noformat% 0
 uuid=$(key "$boot" DiskUUID)
-data=$(diskutil list disk0 | awk -v b="$boot" '$NF==b{getline; print $NF}')
+data=$(diskutil list disk0 | awk '/Linux Filesystem/{print $NF}')
+[ "$(echo "$data" | wc -w)" -eq 1 ] || stop "expected exactly one Linux partition, found: $data"
+[ "$(key "$data" Content)" = @LINUX@ ] || stop "$data is not the Linux-type partition"
 echo "dross-data is $data, $(size "$data") bytes"
 [ "$(size "$data")" -ge @DATAMIN@ ] || stop "dross-data is smaller than expected"
 echo "4/5 copying dross boot images to /Volumes/DROSSBOOT/dross"
