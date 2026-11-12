@@ -127,7 +127,8 @@ impl OwnerIo for Fake {
             255
         })
     }
-    fn store_power(&mut self, o: u16, raw: u32) -> Result<(), Fault> {
+    fn store_power(&mut self, o: u16, raw: u32, wake_deadline: u64) -> Result<(), Fault> {
+        assert!(self.time < wake_deadline);
         // Even an error may mean the store reached hardware.
         self.stores.push((self.calls + 1, o, raw));
         self.event()?;

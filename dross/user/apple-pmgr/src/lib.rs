@@ -12,3 +12,5 @@ pub mod muted;
 pub mod muted_native;
 
 pub mod muted_guard;
+
+pub mod muted_service;

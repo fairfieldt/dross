@@ -24,7 +24,7 @@ impl LiveGuard<Raw> {
         source: [u8; 32],
         deadline: u64,
     ) -> Result<Self, Fault> {
-        let d = receive_until(deny_capsule, deadline).map_err(|_| Fault::Io)?;
+        let d = receive_until(deny_capsule, deadline).map_err(receive_fault)?;
 
         // Validate exact capsule bytes independently of permissive Bootstrap.
         if d.value("profile") != Some("j413-sio-sid2-deny-v1")
@@ -57,7 +57,7 @@ impl LiveGuard<Raw> {
         {
             return Err(Fault::Binding);
         }
-        let ro = Owner::open(receive_until(ro_capsule, deadline).map_err(|_| Fault::Io)?)
+        let ro = Owner::open(receive_until(ro_capsule, deadline).map_err(receive_fault)?)
             .map_err(|_| Fault::Binding)?;
         if sys::clock() >= deadline {
             return Err(Fault::Deadline);
@@ -158,5 +158,12 @@ impl SourceIo for Raw {
             .load(Register::word(page, offset))
             .map_err(|_| Fault::Io)?;
         u32::try_from(value).map_err(|_| Fault::State)
+    }
+}
+
+fn receive_fault(e: dross_rt::Error) -> Fault {
+    match e {
+        dross_rt::Error::TimedOut => Fault::Deadline,
+        _ => Fault::Io,
     }
 }
