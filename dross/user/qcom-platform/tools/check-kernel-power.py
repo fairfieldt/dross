@@ -40,6 +40,24 @@ pub mod io{
  }
 }
 pub mod platform{
+ // Explicit refusal-only unrelated Touch boundaries. Positive cold sequencing
+ // is covered by the separate actual-source cold/IRQ harnesses, never here.
+ pub mod qcom_geni_power{
+  use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
+  pub struct ControllerHeld;
+  pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database)->Result<ControllerHeld,Error>{Err(Error::NotSupported)}
+  pub fn register(_: &fdt::Fdt<'_>)->Result<(),Error>{Err(Error::NotSupported)}
+  pub fn cold_admitted()->bool{false}
+  pub fn report_command_db(_: &Database<'_>){}
+  pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}
+  impl ControllerHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}}
+ }
+ pub mod qcom_touch{
+  use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
+  pub struct SensorHeld;
+  pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database,_:&dyn super::qcom_power::OperationGuard)->Result<SensorHeld,Error>{Err(Error::NotSupported)}
+  impl SensorHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}}
+ }
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
   pub struct GpuHeld;pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database)->Result<GpuHeld,Error>{Err(Error::NotSupported)}
@@ -61,9 +79,13 @@ source+=r'''
  }
  fn hardware(){let mut m=model().lock().unwrap();m.words.extend([(0x179e0000,0x10100),(0x179e000c,0x80008104),(0x179e0d18,1),(0x179e0d18+672,1)]);let up=0xffff;for(o,v)in[(0,0x4d41494c),(4,1),(8,0),(12,up),(16,0xffff0000),(20,0xffff0000),(24,0xffff0000),(28,128),(32,0x200),(36,0xffff0000),(40,0xffff0000),(44,0xffff0000),(48,0xffff0000),(52,128),(56,0x100)]{m.words.insert(0xc300000+o,v);}}
  static DROPS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
- struct Guard;impl Drop for Guard{fn drop(&mut self){DROPS.fetch_add(1,core::sync::atomic::Ordering::AcqRel);}}
- unsafe impl p::OperationGuard for Guard{fn complete_after_healthy_publication(&mut self)->Result<(),Error>{if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}}
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS{return Err(Error::NotSupported)}Ok(Box::new(Guard))}
+ struct Guard{deadline:u64}impl Drop for Guard{fn drop(&mut self){DROPS.fetch_add(1,core::sync::atomic::Ordering::AcqRel);}}
+ unsafe impl p::OperationGuard for Guard{
+  fn deadline(&self)->u64{self.deadline}
+  fn verify_deadline(&self,now:u64,deadline:u64)->Result<(),Error>{let actual=crate::time::now_ns();if now>actual||deadline>self.deadline{return Err(Error::InvalidArgs)}if actual>=self.deadline{return Err(Error::TimedOut)}Ok(())}
+  fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
+ }
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.

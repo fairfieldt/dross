@@ -30,6 +30,8 @@ pub const GPU: u64 = 2;
 pub const MSS: u64 = 3;
 /// Fixed controller-only touch GENI qualification; no I2C or rail authority.
 pub const TOUCH: u64 = 4;
+/// Separate fixed cold Synaptics probe; shares Touch custody, never the RO grade.
+pub const TOUCH_COLD: u64 = 5;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
@@ -39,6 +41,8 @@ static ACQUISITION_GATE: common::publication::AdmissionGate =
 /// Completion verifies healthy custody return to the armed whole-boot guard. Neither completion
 /// nor Drop may pet or disarm that guard; uncertainty remains retained until reset.
 pub unsafe trait OperationGuard: Send {
+    fn deadline(&self) -> u64;
+    fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error>;
     fn complete_after_healthy_publication(&mut self) -> Result<(), Error>;
 }
 pub type OperationGuardProvider = fn(u64) -> Result<Box<dyn OperationGuard>, Error>;

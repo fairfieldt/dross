@@ -77,7 +77,10 @@ mod qcom_power {
     pub const GPU: u64 = 2;
     pub const MSS: u64 = 3;
     pub const TOUCH: u64 = 4;
+    pub const TOUCH_COLD: u64 = 5;
     pub unsafe trait OperationGuard: Send {
+        fn deadline(&self) -> u64;
+        fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), dross_abi::Error>;
         fn complete_after_healthy_publication(&mut self) -> Result<(), dross_abi::Error>;
     }
     pub static PROVIDER: std::sync::Mutex<Option<fn(u64) -> Result<Box<dyn OperationGuard>, dross_abi::Error>>> =
@@ -293,12 +296,20 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_wlfw_discovery().is_err());
     ufs.complete_after_healthy_operation().unwrap();
     drop(ufs);
-    assert!(provider(5).is_err());
+    assert!(provider(6).is_err());
     let mut touch_power = provider(qcom_power::TOUCH).unwrap();
     assert!(provider(qcom_power::GPU).is_err());
     assert!(runtime::borrow_wlfw_discovery().is_err());
     touch_power.complete_after_healthy_publication().unwrap();
     drop(touch_power);
+    let mut cold_power = provider(qcom_power::TOUCH_COLD).unwrap();
+    let now = time::now_ns();
+    let deadline = cold_power.deadline();
+    assert!(deadline > now && deadline <= now + 5_000_000_000);
+    cold_power.verify_deadline(now, deadline).unwrap();
+    assert!(provider(qcom_power::TOUCH).is_err());
+    cold_power.complete_after_healthy_publication().unwrap();
+    drop(cold_power);
     let mut mss_power = provider(qcom_power::MSS).unwrap();
     assert!(runtime::borrow_mss().is_err());
     mss_power.complete_after_healthy_publication().unwrap();

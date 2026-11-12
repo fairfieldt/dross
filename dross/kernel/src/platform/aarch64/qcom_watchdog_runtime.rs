@@ -476,6 +476,7 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::GPU,
         super::qcom_power::MSS,
         super::qcom_power::TOUCH,
+        super::qcom_power::TOUCH_COLD,
     ].contains(&profile) {
         return Err(Error::InvalidArgs);
     }
@@ -484,6 +485,12 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
 // SAFETY: this exact epoch/token owns a live fixed-profile Core borrow. Healthy
 // completion checks readbacks and returns custody without reentering power state.
 unsafe impl super::qcom_power::OperationGuard for FiniteGuard {
+    fn deadline(&self) -> u64 {
+        FiniteGuard::deadline(self)
+    }
+    fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error> {
+        FiniteGuard::verify_deadline(self, now, deadline)
+    }
     fn complete_after_healthy_publication(&mut self) -> Result<(), Error> {
         self.complete_after_healthy_operation()
     }
