@@ -26,6 +26,8 @@ NONCE = '2a' * 16
 PREFIX = f'DROSS_KMSG_{NONCE} '.encode()
 PAYLOAD = b''.join((f'cold word={i:04d} before=0x00000000 after=0x00000000 deny=1\n'.encode() * 4)
                    for i in range(447)) + bytes(range(256)) * 8 + PREFIX + b'END\n\x00\xff'
+STAGE_WIRE = b''.join(PREFIX + f'STAGE {stage} 15.{n:02d}\n'.encode()
+                      for n, stage in enumerate(transport.GUEST_STAGES))
 FAST = progress.Bounds(original_ns=250_000_000, observation_ns=250_000_000,
                        term_ns=500_000_000, kill_ns=500_000_000)
 
@@ -49,9 +51,24 @@ def fake_child(mode):
         write_all(1, b'x' * (transport.MAX_RAW_BYTES + 4096))
     elif mode == 'overflow-stderr':
         write_all(2, b'\x00\xff' * (transport.MAX_STDERR_BYTES // 2 + 2048))
-    elif mode == 'valid':
+    elif mode in ('kex-stall', 'gzip-stall'):
+        write_all(2, b'debug1: Connection established.\n'
+                    b'debug1: expecting SSH2_MSG_KEX_ECDH_REPLY\n')
+        if mode == 'gzip-stall':
+            write_all(2, b'debug1: SSH2_MSG_KEX_ECDH_REPLY received\n'
+                        b'Authenticated to fixture using "publickey".\n')
+            for n, stage in enumerate(transport.GUEST_STAGES[:4]):
+                write_all(2, PREFIX + f'STAGE {stage} 15.{n:02d}\n'.encode())
+            body = wire(random.Random(78).randbytes(40000))
+            end = body.index(b'GZIP\n') + 5
+            write_all(1, body[:end + 8192])
+        while True:
+            signal.pause()
+    elif mode in ('valid', 'missing-stage', 'bad-stage-clock'):
         write_all(1, wire())
-        write_all(2, b'diagnostic stderr\x00\xff')
+        stages = (STAGE_WIRE.rsplit(PREFIX, 1)[0] if mode == 'missing-stage' else
+                  STAGE_WIRE.replace(b'15.03', b'14.99') if mode == 'bad-stage-clock' else STAGE_WIRE)
+        write_all(2, b'diagnostic stderr\x00\xff\n' + stages)
     elif mode == 'truncated':
         write_all(1, wire()[:-60])
     elif mode == 'corrupt':
@@ -62,6 +79,7 @@ def fake_child(mode):
         if mode == 'late-complete':
             def finish(_sig, _frame):
                 write_all(1, raw)
+                write_all(2, STAGE_WIRE)
                 os._exit(0)
             signal.signal(signal.SIGTERM, finish)
         else:
@@ -123,11 +141,40 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(plain, b'')
         self.assertIn('raw_size_limit', result['errors'])
 
+    def test_timing_uses_completed_read_offsets_and_separate_guest_clock(self):
+        stderr = (b'debug1: Connection established.\n' + PREFIX + b'STAGE EXEC 15.25\n'
+                  + PREFIX + b'STAGE SNAPSHOT_DONE 15.26\n')
+        split = stderr.index(b'STAGE EXEC') + 3
+        observed = {'chunks': [
+            {'stream': 'stderr', 'offset': 0, 'bytes': split, 'elapsed_ns': 100, 'phase': 'observation'},
+            {'stream': 'stderr', 'offset': split, 'bytes': len(stderr) - split,
+             'elapsed_ns': 200, 'phase': 'observation'}],
+            'bounds_ns': {'observation_ns': 8000000000}}
+        result = transport.timing(b'', stderr, NONCE, observed, {})
+        self.assertEqual(result['events'][0]['host_observed_elapsed_ns'], 100)
+        self.assertEqual(result['events'][1]['host_observed_elapsed_ns'], 200)
+        self.assertEqual(result['events'][1]['guest_uptime_ns'], 15_250_000_000)
+        self.assertEqual(result['guest_stages_received'], ['EXEC', 'SNAPSHOT_DONE'])
+        self.assertEqual(result['guest_timing_errors'], [])
+        self.assertIn('no clock synchronization', result['scope'])
+
+    def test_guest_clock_regression_order_and_partial_lines_are_explicit(self):
+        stderr = (PREFIX + b'STAGE EXEC 15.25\n' + PREFIX + b'STAGE GZIP_DONE 15.20\n'
+                  + PREFIX + b'STAGE END invalid\n' + PREFIX + b'STAGE END 16.00')
+        observed = {'chunks': [], 'bounds_ns': {'observation_ns': 8000000000}}
+        result = transport.timing(b'', stderr, NONCE, observed, {})
+        self.assertEqual(result['guest_timing_errors'],
+                         ['guest_stage_order', 'guest_uptime_regression', 'invalid_guest_stage_line'])
+        self.assertEqual(result['guest_stages_received'], ['EXEC', 'GZIP_DONE'])
+        self.assertTrue(all(e['host_observed_elapsed_ns'] is None for e in result['events']))
+
     def test_remote_fixed_input_no_plain_stream_or_budget_switch(self):
         script = transport.remote_script(NONCE)
         self.assertIn('/usr/bin/kmsg "$file"', script)
         self.assertIn('$b gzip -c "$file"', script)
         self.assertIn('$b chmod 400 "$file"', script)
+        self.assertIn('read -r up idle < /proc/uptime', script)
+        self.assertIn('stage GZIP_DONE || exit 78', script)
         self.assertIn(f'[ "$size" -le {transport.MAX_PLAIN_BYTES} ]', script)
         self.assertNotIn("trap ", script)
         self.assertNotIn("rm -", script)
@@ -137,6 +184,8 @@ class DecoderTests(unittest.TestCase):
             transport.remote_script("'; arbitrary-command")
         source = (BASE / 'capture-network.py').read_text()
         self.assertIn("'ssh', '-T', '-vvv'", source)
+        self.assertNotIn("'-E',", source)
+        self.assertIn("debug = Path(result['raw_streams']['stderr']['path']).read_bytes()", source)
         self.assertIn('transport.capture(observer, ssh,', source)
         self.assertIn('transport_path, run_path', source)
         self.assertIn("if not result['passed']:", source)
@@ -175,7 +224,7 @@ class CaptureTests(unittest.TestCase):
         result = self.capture('valid')
         self.assertTrue(result['passed'], result)
         self.assertEqual(Path(result['plain_log']['path']).read_bytes(), PAYLOAD)
-        for stream, expected in [('stdout', wire()), ('stderr', b'diagnostic stderr\x00\xff')]:
+        for stream, expected in [('stdout', wire()), ('stderr', b'diagnostic stderr\x00\xff\n' + STAGE_WIRE)]:
             raw = result['raw_streams'][stream]
             self.assertEqual(Path(raw['path']).read_bytes(), expected)
             self.assertEqual(raw['sha256'], hashlib.sha256(expected).hexdigest())
@@ -259,6 +308,33 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(observer['observer_error'], 'StreamLimitExceeded')
             self.assertEqual(observer['remaining_observed_pids'], [])
             self.assertIn(stream, observer['forced_pipe_close'])
+
+    def test_missing_or_regressing_guest_stage_refuses_otherwise_valid_stream(self):
+        for mode in ['missing-stage', 'bad-stage-clock']:
+            result = self.capture(mode)
+            self.assertTrue(result['transport_passed'], result)
+            self.assertTrue(result['decoded']['integrity_passed'], result)
+            self.assertFalse(result['timing']['guest_timing_complete'])
+            self.assertFalse(result['passed'])
+            self.assertIn('guest_timing_incomplete_or_invalid', result['errors'])
+            self.assertFalse(result['plain_log']['complete'])
+
+    def test_distinct_handshake_and_body_stalls_remain_failed_at_same_gate(self):
+        kex = self.capture('kex-stall')
+        body = self.capture('gzip-stall')
+        for result in [kex, body]:
+            self.assertTrue(result['timed_out'])
+            self.assertFalse(result['passed'])
+            self.assertFalse(result['plain_log']['complete'])
+            self.assertEqual(json.loads(Path(result['transport_result']).read_text())['bounds_ns'], vars(FAST))
+        self.assertEqual(kex['timing']['last_ssh_event'], 'ssh_waiting_kex_reply')
+        self.assertEqual(kex['timing']['guest_stages_received'], [])
+        self.assertEqual(kex['timing']['gzip_bytes_observed'], 0)
+        self.assertEqual(body['timing']['last_ssh_event'], 'ssh_authenticated')
+        self.assertEqual(body['timing']['guest_stages_received'], list(transport.GUEST_STAGES[:4]))
+        self.assertEqual(body['timing']['gzip_bytes_observed'], 8192)
+        self.assertNotIn('GZIP_DONE', body['timing']['guest_stages_received'])
+        self.assertIn('Missing milestones do not identify', body['timing']['scope'])
 
     def test_stream_limit_validation_precedes_child_or_output(self):
         for limits in [{'other': 1}, {'stdout': 0}, {'stdout': True}]:
