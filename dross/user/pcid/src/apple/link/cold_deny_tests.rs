@@ -163,13 +163,17 @@ fn static_init_seed_requires_exactly_one_factory_without_duplicate_annotations_o
 fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
     assert_eq!(mode(None, 1, 0), Some(Mode::RetainedMap));
     assert_eq!(mode(Some("cold-deny"), 0, 1), Some(Mode::ColdDeny));
+    assert_eq!(mode(Some("cold-deny-progress"), 0, 1), Some(Mode::ColdDenyProgress));
+    assert_eq!(mode(Some("cold-passive1-progress"), 0, 1), Some(Mode::ColdPassive1Progress));
     assert_eq!(mode(Some("cold-topology"),0,1),Some(Mode::ColdTopology));
     assert_eq!(mode(Some("cold-passive1"),0,1),Some(Mode::ColdPassive1));
-    for value in [None, Some("cold-deny"), Some("cold-topology"), Some("cold-passive1"), Some("force"), Some("retained-map")] {
+    for value in [None, Some("cold-deny"), Some("cold-deny-progress"), Some("cold-topology"), Some("cold-passive1"), Some("cold-passive1-progress"), Some("force"), Some("retained-map")] {
         for dma in 0..3 {
             for deny in 0..3 {
                 if (value, dma, deny) == (None, 1, 0)
                     || (value, dma, deny) == (Some("cold-deny"), 0, 1)
+                    || (value, dma, deny) == (Some("cold-deny-progress"), 0, 1)
+                    || (value, dma, deny) == (Some("cold-passive1-progress"), 0, 1)
                     || (value, dma, deny) == (Some("cold-topology"), 0, 1)
                     || (value, dma, deny) == (Some("cold-passive1"), 0, 1)
                 {
@@ -321,4 +325,76 @@ fn passive1_engine_rejects_wrong_phase_failed_topology_and_budget_before_access(
     let mut e=topology_engine(&[10,21,31,40,101],Ok(100));e.begin_cold_deny(1000).unwrap();e.qualify_cold_topology(1000).unwrap();
     let before=e.cold_custody().events.clone();assert_eq!(e.qualify_cold_passive1(1001).unwrap_err().fault,Fault::Deadline);
     assert_eq!(e.cold_custody().events,before);assert!(e.qualify_cold_passive1(1000).is_err());
+}
+
+#[test]
+fn selected_mode_keeps_deny_progress_and_passive_progress_prefixes_distinct() {
+    for (mode,cold,topology,passive,progress) in [
+        (Mode::RetainedMap,false,false,false,false),
+        (Mode::ColdDeny,true,false,false,false),
+        (Mode::ColdDenyProgress,true,false,false,true),
+        (Mode::ColdTopology,true,true,false,false),
+        (Mode::ColdPassive1,true,true,true,false),
+        (Mode::ColdPassive1Progress,true,true,true,true),
+    ] {
+        assert_eq!((mode.cold(),mode.topology(),mode.passive1(),mode.progress()),
+            (cold,topology,passive,progress));
+        assert_eq!(mode.diagnostic_name().is_some(),progress);
+        let mut engine=topology_engine(&[10,21,31,40,101,110,201],Ok(100));
+        engine.begin_cold_deny(1000).unwrap();
+        let before=engine.cold_custody().events.clone();
+        let (topology_result,passive_result)=engine.continue_cold_mode(mode,1000);
+        assert_eq!(topology_result.is_some(),topology);
+        assert_eq!(passive_result.is_some(),passive);
+        if !topology {
+            assert_eq!(engine.cold_custody().events,before);
+            assert_eq!(engine.phase(),Phase::ColdDenyRetained);
+            assert_eq!(engine.clock.last,Some(31));
+        } else if passive {
+            assert_eq!(passive_result,Some(Ok(1)));
+            assert_eq!(engine.phase(),Phase::ColdPassive1);
+        } else {
+            assert_eq!(topology_result,Some(Ok(1)));
+            assert_eq!(engine.phase(),Phase::ColdTopologyQualified);
+        }
+        assert_eq!(engine.deadline,Some(1000));
+    }
+    // Even an already-qualified phase cannot turn the deny diagnostic into a
+    // continuation: its source-selected dispatch performs no call at all.
+    let mut engine=topology_engine(&[],Ok(100));
+    engine.phase=Phase::ColdTopologyQualified;
+    assert_eq!(engine.continue_cold_mode(Mode::ColdDenyProgress,1000),(None,None));
+    assert!(engine.cold_custody().events.is_empty());
+}
+
+#[test]
+fn deny_diagnostic_actual_caller_remains_begin_check_then_cached_only() {
+    let (mut caller,log)=model(false);
+    assert_eq!(caller.begin(1000,10),Ok(100));
+    assert_eq!(caller.check(),Ok(100));
+    caller.info(4).unwrap();caller.word(0,0).unwrap();caller.fault(0).unwrap();
+    assert_eq!(*log.borrow(),[
+        [abi::BEGIN,0,1000,0,10],[abi::CHECK,1,0,0,0],
+        [abi::INFO,1,0,4,0],[abi::WORD,1,0,0,0],[abi::FAULT,1,0,0,0],
+    ]);
+    assert_eq!(caller.begin(1001,10),Err(Error::Busy));
+    assert_eq!(log.borrow().len(),5);
+}
+
+#[test]
+fn bootstrap_and_finish_use_the_tested_mode_policy_and_terminal_before_cached_diagnostics() {
+    let native=include_str!("native.rs");
+    assert!(native.contains("\"mode\" => link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some()"));
+    assert!(native.contains("self.mode.topology()"));
+    assert!(native.contains("self.mode.passive1()"));
+    let observer=include_str!("native_progress.rs");
+    assert!(observer.contains("if !self.mode.progress() { return Ok(true); }"));
+    let main=include_str!("main.rs");
+    assert!(main.contains("engine.continue_cold_mode(mode, deadline)"));
+    let marker=main.find("Stage::DiagnosticTerminal").unwrap();
+    let terminal=main.find("{name} terminal phase={:?}").unwrap();
+    let diagnostics=main.find("engine.cold_custody().print_cold_passive_evidence()").unwrap();
+    assert!(marker<terminal && terminal<diagnostics);
+    assert_eq!(super::super::cold_progress::Stage::DiagnosticTerminal as u8,15);
+    assert_eq!(abi::CHECK,1);
 }

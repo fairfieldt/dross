@@ -27,6 +27,8 @@ rand_core = { version = "=0.6.4", default-features = false }
 [features]
 unix = [] # Compatibility spelling: all native mechanisms are unconditional.
 audit-test = []
+# Private CPU/SVC qualification only; exact QEMU board, never physical images.
+cold-progress-fixture = []
 # Physical qualification only: no kernel reset/off or Apple watchdog reprogramming.
 # Loader opt-in, fixed minimal bundle and independent 60s watchdog are mandatory.
 apple-restart-qualification = []

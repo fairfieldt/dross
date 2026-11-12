@@ -38,7 +38,7 @@ impl<P: PinCtrl> Native<P> {
     /// Native and its exact factory slot must remain retained until reset,
     /// including on a startup-handshake timeout; this is the runner's contract.
     pub fn start_progress_observer(&self) -> Result<bool, Error> {
-        if self.mode != link::cold_deny::Mode::ColdPassive1Progress { return Ok(true); }
+        if !self.mode.progress() { return Ok(true); }
         let factory_slot = self.deny.as_ref().ok_or(Error::AccessDenied)?
             .diagnostic_factory_slot();
         USER.enable();

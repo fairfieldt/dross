@@ -7,14 +7,35 @@ use super::cold_progress::{self as progress, Stage};
 pub enum Mode {
     RetainedMap,
     ColdDeny,
+    ColdDenyProgress,
     ColdTopology,
     ColdPassive1,
     ColdPassive1Progress,
+}
+impl Mode {
+    pub fn cold(self) -> bool { self != Self::RetainedMap }
+    pub fn topology(self) -> bool {
+        matches!(self, Self::ColdTopology | Self::ColdPassive1 | Self::ColdPassive1Progress)
+    }
+    pub fn passive1(self) -> bool {
+        matches!(self, Self::ColdPassive1 | Self::ColdPassive1Progress)
+    }
+    pub fn progress(self) -> bool {
+        matches!(self, Self::ColdDenyProgress | Self::ColdPassive1Progress)
+    }
+    pub fn diagnostic_name(self) -> Option<&'static str> {
+        match self {
+            Self::ColdDenyProgress => Some("cold-deny-progress"),
+            Self::ColdPassive1Progress => Some("cold-passive1-progress"),
+            _ => None,
+        }
+    }
 }
 pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
     match (value, dma, deny) {
         (None, 1, 0) => Some(Mode::RetainedMap),
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
+        (Some("cold-deny-progress"), 0, 1) => Some(Mode::ColdDenyProgress),
         (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),
         (Some("cold-passive1"), 0, 1) => Some(Mode::ColdPassive1),
         (Some("cold-passive1-progress"), 0, 1) => Some(Mode::ColdPassive1Progress),
@@ -235,6 +256,19 @@ impl<C: Calls> Hardware for Caller<C> {
     fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{self.passive1(floor,deadline)}
 }
 impl<H: Hardware> Engine<H> {
+    /// Source-selected continuation policy. Deny diagnostics stop after the
+    /// existing BEGIN/CHECK prefix, regardless of the Engine's current phase.
+    pub fn continue_cold_mode(&mut self, mode: Mode, deadline: u64)
+        -> (Option<Result<u64, Failure>>, Option<Result<u64, Failure>>)
+    {
+        let topology = if mode.topology() {
+            Some(self.qualify_cold_topology(deadline))
+        } else { None };
+        let passive = if topology.as_ref().is_some_and(|r| r.is_ok()) && mode.passive1() {
+            Some(self.qualify_cold_passive1(deadline))
+        } else { None };
+        (topology, passive)
+    }
     fn cold_begin_checked(&mut self, deadline: u64, floor: u64) -> Result<(), Fault> {
         let watermark = self
             .hardware

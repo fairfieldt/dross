@@ -22,11 +22,13 @@ BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a
 COMMON = ('init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-usbd',
           'apple-mtp','apple-pmgr','apple-pinctrl','apple-smc','apple-audio-cutoff-low-check')
 PROBES = {'wifi-deny':'apple-pcie-link', 'admac-muted':'apple-admac-muted-probe',
-          'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link'}
+          'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link',
+          'wifi-deny-progress':'apple-pcie-link'}
 DEFAULT_COHORTS = ('wifi-deny', 'admac-muted')
 WIFI = ('native apple-pcie-link %mode=cold-deny @hardware/apple-pcie-link=hardware '
         '@!hardware/apple-pcie-cold-deny=deny @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio')
 WIFI_MODES = {'wifi-deny': WIFI,
+              'wifi-deny-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-deny-progress'),
               'wifi-topology': WIFI.replace('%mode=cold-deny', '%mode=cold-topology'),
               'wifi-passive1': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1')}
 MUTED = 'native apple-admac-muted-probe @admac-muted=owner %cpu=0'
@@ -134,6 +136,14 @@ def validate(mode,text):
     require(text == _configuration(mode, LOW_SOURCE.read_text()), 'exact source-selected recipe')
 
 
+def diagnostic_contract(mode):
+    if mode != 'wifi-deny-progress': return {}
+    return {'diagnostic_mode':'cold-deny-progress','cold_syscall_prefix':['BEGIN','CHECK'],
+            'expected_terminal_phase':'ColdDenyRetained','user_terminal_stage':15,
+            'user_terminal_opcode':1,
+            'terminal_log_prefix':'apple-pcie-link: cold-deny-progress terminal phase='}
+
+
 def readback(path, selected):
     data=Path(path).read_bytes();require(data[:8]==b'DROSSRV1','bundle magic')
     count=struct.unpack_from('<Q',data,8)[0];require(count==len(selected)+1,'exact bundle member count')
@@ -179,7 +189,8 @@ def main():
         conf=configuration(mode,(a.cache/'low-reference.conf').read_text());confpath=a.modules/(mode+'.conf');confpath.write_text(conf)
         selected={name:a.modules/name for name in (*COMMON,probe)};selected.update({name:a.cache/name for name in BASE_DATA});selected['init.conf']=confpath
         bundle=a.out/(mode+'.bundle');packer.pack(bundle,sorted(selected.items()),include_entropy=False);members=readback(bundle,selected)
-        manifest['cohorts'][mode]={'bundle':record(bundle),'members':members,'config':conf,'config_sha256':hashlib.sha256(conf.encode()).hexdigest(),'normal_Image':manifest['Image']['sha256'],'separate_boot':True,'retained_park':True}
+        manifest['cohorts'][mode]={'bundle':record(bundle),'members':members,'config':conf,'config_sha256':hashlib.sha256(conf.encode()).hexdigest(),'normal_Image':manifest['Image']['sha256'],'separate_boot':True,'retained_park':True,
+            **diagnostic_contract(mode)}
     (a.out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n');(a.evidence/'packet.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print(json.dumps({'source':head,'out':str(a.out),'cohorts':list(manifest['cohorts']),'hardware_actions':False},indent=2))
 

@@ -373,6 +373,8 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
 /// Work before every return to user mode: system calls, traps, and a new thread's first entry. A thread can be killed
 /// while it waits for the CPU, where a kill neither wakes nor interrupts it, so check again after every switch.
 pub(crate) fn complete() {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::complete();
     crate::memory::retirement_start_runtime();
     loop {
         crate::ipc::reap_deferred();
