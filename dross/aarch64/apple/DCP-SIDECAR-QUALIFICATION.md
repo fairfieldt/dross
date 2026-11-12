@@ -7,18 +7,18 @@ a private evidence capsule, with no authority or runtime consumer.
 
 ## Baseline and independently reviewed source
 
-The task actually merged Root `dbdd9f1918060ad7aa0481e5d9ee984d78946850` into
-its existing branch. The four conflicts were resolved to Root's reviewed
-versions. The merge tree is exactly Root dbdd; obsolete branch deltas were not
-reintroduced. The successor adds only this offline qualifier, tests, pinned
-source receipt/checker and documentation.
+The owned branch includes the actual Root dbdd merge and now the requested
+Git merge of `915695414f1ac55e8528dfb0de790aa0d10448cd` (a fast-forward).
+The schema-2 source delta changes the qualifier, tests, source receipts and
+documentation only; Root's reviewed filter and its tests remain unchanged.
+No obsolete branch delta is imported.
 
-The Root filter `dcp_sidecar.py` is hash-bound to dbdd in
-`dcp-sidecar-sources.json`. The public m1n1 cf37927d sources were copied from
-Git objects into the task's OWN cache, with every extracted blob verified
-against the pinned Git tree and all pre-existing source SHA-256 pins checked.
-All source-consuming scripts use that owned cache, not Root target paths.
-Temporary dependencies and the compiled CPU model also live under OWN target.
+`dcp-sidecar-sources.json` pins the current Root filter at 915 and retains the
+previously reviewed schema-1 filter identity. Public m1n1 cf37927d sources are
+copied from Git objects into OWN cache, with every extracted blob verified
+against the pinned tree and all existing SHA-256 pins checked. Source-consuming
+scripts use only that owned cache. Pinned parser dependencies and the compiled
+CPU model also live under OWN target and are removed after their last consumer.
 
 Source review confirmed:
 
@@ -62,7 +62,7 @@ claims are rejected or retained unresolved rather than guessed.
 
 ## Remaining concrete blockers
 
-The sidecar does **not carry the BootArgs RAM envelope** used by its producer,
+The original schema-1 sidecar does **not carry the BootArgs RAM envelope** used by its producer,
 and carveout locations do not include the raw 16-byte source values. The
 filter's CLI validates its saved boot/ADT inputs before filtering, but that
 producer execution is distinct from independent verification of this sidecar.
@@ -77,9 +77,9 @@ provenance and is never opened or runtime-attested. Carveout/segment aliasing,
 VRAM/framebuffer containment and all transport/swap/callback backing require
 review before any ownership or release contract. Unknown state retains backing.
 
-## Minimal next Root passive gate
+## Schema-1 passive gate (supplied by the schema-2 successor below)
 
-Use the **same saved native57 metadata**, offline. Supply a reviewed sidecar
+The schema-1 gap calls for the **same saved native57 metadata**, offline, in a reviewed sidecar
 successor that explicitly carries the decoded BootArgs RAM envelope with raw
 field locations, and each of the five original 16-byte carveout values bound
 to its existing location and claimed snapshot identity. This is enough to
@@ -110,11 +110,71 @@ CPU verification:
 
 ```
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dross/aarch64/apple -p test_dcp_sidecar_qualify.py -v
-python3 -B dross/aarch64/apple/check_dcp_sidecar_sources.py --m1n1 OWN_PINNED_SOURCE_CACHE --build-dir OWN_TARGET/model
+OWN_PINNED_PARSER_PYTHON -B dross/aarch64/apple/check_dcp_sidecar_sources.py --m1n1 OWN_PINNED_SOURCE_CACHE --build-dir OWN_TARGET/model
 ```
 
-The checker hashes the filter and public files before compiling the packed
+Use an owned environment with the cached pin's requirements.txt for the source
+checker (Construct is needed for the BootArgs layout check). The checker
+hashes the filter and public files before compiling the packed
 layout model. Rejection tests cover identity/reference tampering, live claims,
 SID/width/child-order errors, PMGR selection/parent cycles/missing rows,
 virtual records, group layouts, out-of-bounds recipes, segment mismatches,
 private permissions and unchanged inputs. No hardware model or tool is used.
+
+## Schema 2: independently recomputed historical span bounds
+
+The schema-2 successor merges Root
+`915695414f1ac55e8528dfb0de790aa0d10448cd` into the same owned branch. The
+reviewed filter delta adds selected BootArgs field provenance and raw carveout
+properties. `dcp-sidecar-sources.json` records the new filter hash and retains
+the previously reviewed schema-1 hash. Source/layout checks use only a verified
+owned copy of m1n1 cf37927d, including memory.c and tgtypes.py.
+
+Schema 1 remains accepted with its original unqualified bounds. New fields in
+a schema-1 document never upgrade it. Schema 2 requires all of:
+
+- A supported revision and exact file size: 1/384, 2/736 or 3/1152. A private
+  historical SHA-256 identity must be present and well formed. No referenced
+  file is opened, and the whole BootArgs file is **not independently rehashed**.
+- Exact eight-byte little-endian witnesses for physical_base at 16,
+  memory_size at 24 and actual_memory_size at file_size-8. Missing fields,
+  wrong offsets/widths, unsupported revisions, Boolean numeric substitutes,
+  unknown derivation/profile, and malformed file identity are refused.
+- Recompute base by rounding physical_base down to 4 GiB. Use nonzero
+  actual_memory_size in preference to memory_size; otherwise use
+  memory_size+physical_base-base, exactly as boot_metadata does. Check finite
+  u64 arithmetic, a nonempty span, the normal boot mapping, and equality with
+  the reported envelope. The reported collector allowlist must match the
+  reviewed 915 producer profile. That allowlist is only a provenance check;
+  it is **never substituted as RAM**, and board identity never supplies a size.
+- Exactly five distinct raw 16-byte properties for roles 49/50/57/94/95, with
+  exact property names and byte offset zero. Each raw `{physical,size}` must
+  equal the decoded extent. Each carveout and reported segment must fit wholly
+  within the independently recomputed envelope, without overflow/wrapping.
+- Recompute membership of reported nonempty framebuffer and VRAM spans; do
+  not trust the producer's framebuffer bounded flag. These are membership
+  checks of reported historical facts, not raw video-field authentication,
+  exclusive allocation, alias resolution or evidence that scanout stopped.
+
+Only after these checks does the private result set
+`independent_ram_bounds_qualified=true`. Its explicit scope is historical
+field-witness consistency and span membership. The complete file hash is
+caller-provided provenance, not a signature or proof of current state. The
+qualifier cannot detect every self-consistent forgery without the original
+file; it neither requests nor accesses that file. Original technical inputs
+and raw witness bytes remain unchanged. Unsupported/missing provenance in a
+schema-2 document is rejected, not downgraded or filled with assumed RAM.
+
+The earlier missing-envelope/raw-carveout blocker therefore applies to schema
+1. Schema 2 can satisfy that limited historical gate; IRQ capacity/index roles,
+effective SID/mapping state, power operations, callback actor, current session,
+custody, aliases and reclaim remain closed/unqualified. The release policy is
+unchanged. No new public raw fields, mappings or live FDT changes are added.
+
+The additional mutation tests cover all three revisions, actual-size precedence,
+zero-actual fallback with a shifted physical base, wrong file/field provenance,
+coordinated envelope overflow, raw/decoded mismatches, duplicate/missing
+carveouts, out-of-RAM segments/framebuffer/VRAM, schema downgrades and every
+live-operation closure. A producer/consumer test uses the actual reviewed
+schema-2 filter on synthetic bytes. The owned source checker verifies all
+BootArgs field offsets against the pinned Construct definitions.

@@ -17,6 +17,19 @@ from test_dcp_resources import cells
 from test_dcp_sidecar import fixture as filter_fixture,row
 
 
+def legacy_filtered(nodes,description,*args):
+    # Emulate the preserved v1 artifact with the current producer; never infer
+    # bounds from new fields merely being present in a schema1 document.
+    nodes=copy.deepcopy(nodes)
+    for c in description['carveouts']:
+        nodes.setdefault('/chosen/carveout-memory-map',{})['region-id-'+str(c['region_id'])]=struct.pack('<QQ',c['physical'],c['bytes'])
+    result=dcp_sidecar.filtered(nodes,description,*args)
+    result['schema']=1
+    for name in ['bootargs_ram_envelope','bootargs_ram_source','raw_carveout_properties']:
+        result['backing'].pop(name)
+    return result
+
+
 def case():
     source=inputs();props={n['path']:n['properties'] for n in source['nodes']}
     props['/arm-io/dcp']['clock-gates']=cells(303)
@@ -31,7 +44,7 @@ def case():
     nodes['/arm-io/dcp/iop-dcp-nub']['segment-ranges']=struct.pack('<QQQII',*segment.values())
     description['segments']=[segment]
     description['carveouts']=[{'region_id':n,'physical':0x800200000+i*0x4000,'bytes':0x4000} for i,n in enumerate([49,50,57,94,95])]
-    sidecar=dcp_sidecar.filtered(nodes,description,'a'*64)
+    sidecar=legacy_filtered(nodes,description,'a'*64)
     return source,derived,sidecar,digest
 
 
@@ -104,7 +117,7 @@ class Qualifier(unittest.TestCase):
             raw=bytearray(row(device,(301,302) if device==303 else (0,0),ps=99));raw[19]=i;raw[16]=4;records.append(bytes(raw))
         nodes['/arm-io/pmgr']['devices']=b''.join(records)
         nodes['/arm-io/dcp/iop-dcp-nub']['segment-ranges']=b''
-        s=dcp_sidecar.filtered(nodes,description,'a'*64)
+        s=legacy_filtered(nodes,description,'a'*64)
         out=m.qualify(source,derived,s,digest)
         self.assertEqual(out['pmgr']['selected_ps_property'],'ps-groups')
         self.assertEqual([r['source_offset'] for r in out['pmgr']['source_records']],[4,4,4])
@@ -133,7 +146,7 @@ class Qualifier(unittest.TestCase):
             r[4:6]=bytes([1,2]) if i==3 else bytes(2);records.append(bytes(r))
         nodes['/arm-io/pmgr']['devices']=b''.join(records)
         nodes['/arm-io/dcp/iop-dcp-nub']['segment-ranges']=b''
-        s=dcp_sidecar.filtered(nodes,description,'a'*64)
+        s=legacy_filtered(nodes,description,'a'*64)
         out=m.qualify(source,derived,s,digest)
         self.assertEqual(out['pmgr']['selected_id_width'],8)
         self.assertTrue(out['pmgr']['id_parent_closure_qualified'])
