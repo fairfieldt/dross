@@ -73,7 +73,7 @@ impl<B: Backend + 'static> Controller<B> {
         index: u64,
         floor: u64,
     ) -> Result<u64, Error> {
-        if op != abi::BEGIN && floor != 0 {
+        if op != abi::BEGIN && op != abi::TOPOLOGY && floor != 0 {
             return Err(Error::InvalidArgs);
         }
         // The current syscall principal, never a caller-supplied Process tag.
@@ -131,7 +131,7 @@ impl<B: Backend + 'static> Controller<B> {
         let b = self.lookup(
             p,
             h,
-            if op == abi::CHECK {
+            if op == abi::CHECK || op == abi::TOPOLOGY {
                 rights::WRITE
             } else {
                 rights::READ
@@ -150,6 +150,16 @@ impl<B: Backend + 'static> Controller<B> {
                 }
                 let view = self.view.lock();
                 view.as_ref().ok_or(Error::AccessDenied)?.check(p)
+            }
+            abi::TOPOLOGY => {
+                if arg != 0 || index != 0 { return Err(Error::InvalidArgs); }
+                if self.lost.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
+                let view = self.view.lock();
+                view.as_ref().ok_or(Error::AccessDenied)?.topology(p, floor)
+            }
+            abi::TOPOLOGY_WORD => {
+                if arg != 0 { return Err(Error::InvalidArgs); }
+                self.group.cached_topology_word(p, index)
             }
             abi::INFO => {
                 if arg != 0 {

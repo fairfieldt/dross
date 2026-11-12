@@ -551,4 +551,350 @@ mod begin_clock {
         assert_eq!(history.checks, 1);
         assert_eq!(io_counts(&d).1, 49);
     }
+    #[test]
+    fn coupled_typed_caller_topology_preserves_floor_and_refuses_hook_return_regression(){
+        for mode in 0..3{
+            let (_,bridge,p,d,_,h)=fixture();
+            *bridge.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+            let history=Rc::new(RefCell::new(History::default()));
+            let mut caller=client::Caller::new(h,Transport{process:p,device:d.clone(),history}).unwrap();
+            let floor=caller.begin(DEADLINE,0).unwrap();
+            if mode==1{d.lock().unwrap().now=floor-2;}
+            if mode==2{bridge.signals.return_regress.store(4,Ordering::Release);}
+            let result=caller.topology(floor,DEADLINE);
+            if mode==0{
+                assert!(result.is_ok_and(|watermark|watermark>floor && watermark<DEADLINE));
+            }else{
+                assert!(result.is_err());
+                assert!(bridge.controller.closed());
+            }
+            assert_eq!(io_counts(&d).1,49);
+        }
+    }
+
+}
+
+fn topology_call(p: &Arc<crate::Process>, h:u32, floor:u64)->Result<u64,Error>{
+    current(p,||syscall::call(p,abi::arguments(h as u64,abi::TOPOLOGY,1,0,0,floor)))
+}
+fn topology_fixture()->(&'static Group<Controlled>,&'static Bridge,Arc<crate::Process>,Arc<Mutex<Device>>, &'static Control,u32,u64){
+    let (g,b,p,d,c,h)=fixture();
+    let floor=call(&p,h,abi::BEGIN,0,DEADLINE,0).unwrap();
+    *b.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+    (g,b,p,d,c,h,floor)
+}
+#[test]
+fn topology_syscall_preserves_original_epoch_deadline_and_zero_enabling_stores(){
+    let (g,b,p,d,_,h,floor)=topology_fixture();
+    let before=io_counts(&d).1;
+    let watermark=topology_call(&p,h,floor).unwrap();
+    assert!(watermark>floor && watermark<DEADLINE);
+    assert_eq!(call(&p,h,abi::INFO,1,0,4),Ok(abi::PHASE_TOPOLOGY_QUALIFIED));
+    assert_eq!(call(&p,h,abi::INFO,1,0,3),Ok(DEADLINE));
+    assert_eq!(io_counts(&d).1,before);
+    assert!(b.signals.topology_ops.load(Ordering::Acquire)>300);
+    assert_eq!(d.lock().unwrap().table_calls,0);
+    assert!(d.lock().unwrap().ptes.is_empty());
+    let counts=io_counts(&d);
+    assert!(topology_call(&p,h,watermark).is_err());
+    assert_eq!(io_counts(&d),counts);
+    assert!(matches!(crate::owner::View::create(g,&p,SCOPE),Err(Error::Busy)));
+}
+#[test]
+fn topology_syscall_forbidden_operands_aliases_principals_and_rights_never_access_transport(){
+    let (_,b,p,d,c,h,floor)=topology_fixture();
+    let before=io_counts(&d);
+    for (epoch,arg,index) in [(0,0,0),(2,0,0),(1,1,0),(1,0,1)]{
+        assert!(current(&p,||syscall::call(&p,abi::arguments(h as u64,abi::TOPOLOGY,epoch,arg,index,floor))).is_err());
+    }
+    let alias={let mut t=p.handles.lock();let e=t.get(h).unwrap().clone();t.insert(e).unwrap()};
+    assert!(topology_call(&p,alias,floor).is_err());
+    let other=crate::Process::new(p.account.clone());
+    assert!(current(&other,||c.request(&p,h,abi::TOPOLOGY,1,0,0,floor)).is_err());
+    p.handles.lock().get_mut(h).unwrap().rights=rights::READ;
+    assert!(topology_call(&p,h,floor).is_err());
+    assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+    assert_eq!(io_counts(&d),before);
+}
+#[test]
+fn topology_slot_loss_fault_death_and_expiry_prevent_any_continuation_access(){
+    for mode in 0..4{
+        let (g,b,p,d,_,h,floor)=topology_fixture();
+        match mode{
+            0=>{syscall::close_handle(&p,h).unwrap();},
+            1=>{g.fault_source(782);},
+            2=>{p.dying.store(true,Ordering::Release);g.process_dying(&p);},
+            _=>{d.lock().unwrap().now=DEADLINE;}
+        }
+        let before=io_counts(&d);
+        assert!(topology_call(&p,h,floor).is_err());
+        assert_eq!(io_counts(&d),before);
+        assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+    }
+}
+#[test]
+fn topology_clock_floor_crosses_syscall_before_device_access_and_return_watermark_is_merged(){
+    for mode in 0..3{
+        let (_,b,p,d,_,h,floor)=topology_fixture();
+        let before=io_counts(&d);
+        if mode==0{d.lock().unwrap().now=floor-2;}
+        if mode==1{b.signals.regress.store(4,Ordering::Release);}
+        if mode==2{b.signals.return_regress.store(4,Ordering::Release);}
+        assert!(topology_call(&p,h,floor).is_err());
+        assert!(b.controller.closed());
+        assert_eq!(io_counts(&d).1,before.1);
+        if mode==0 || mode==1{
+            if mode==0 { assert_eq!(io_counts(&d),before); }
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+        }else{
+            let returned=b.signals.returned.lock().unwrap().unwrap();
+            assert!(returned.floor<returned.rewind && returned.rewind<returned.watermark);
+            assert_eq!(io_counts(&d),(returned.reads,returned.stores));
+        }
+    }
+}
+#[test]
+fn topology_operation_failures_expiry_and_reread_drift_seal_without_retry_or_teardown(){
+    let (_,b,p,_,_,h,floor)=topology_fixture();
+    topology_call(&p,h,floor).unwrap();
+    let count=b.signals.topology_ops.load(Ordering::Acquire);
+    for mode in 0..3{
+        for at in 0..count{
+            let (_,b,p,d,_,h,floor)=topology_fixture();
+            match mode{
+                0=>b.signals.topology_fail.store(at,Ordering::Release),
+                1=>b.signals.topology_expire.store(at,Ordering::Release),
+                _=>b.signals.topology_drift.store(at,Ordering::Release),
+            }
+            let retained_bytes=p.account.stats()[0];
+            let result=topology_call(&p,h,floor);
+            // Drift injection only applies to EROM words, not selectors/wrappers.
+            if mode==2 && result.is_ok(){continue;}
+            assert!(result.is_err(),"mode={mode} at={at}");
+            assert!(b.controller.closed(),"mode={mode} at={at}");
+            let before=io_counts(&d);
+            assert_eq!(before.1,49);
+            let ops=b.signals.topology_ops.load(Ordering::Acquire);
+            assert!(topology_call(&p,h,floor).is_err());
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),ops);
+            assert_eq!(io_counts(&d),before);
+            assert_eq!(p.account.stats()[0],retained_bytes);
+        }
+    }
+}
+#[test]
+fn topology_complete_erom_is_required_and_historical_prefix_never_qualifies(){
+    for mode in 0..4{
+        let (_,b,p,d,_,h,floor)=topology_fixture();
+        {
+            let mut words=b.signals.topology_words.lock().unwrap();
+            match mode{
+                0=>words.truncate(153),
+                1=>{words.pop();},
+                2=>words[1]^=1<<24,
+                _=>words[3]=u32::MAX,
+            }
+        }
+        assert!(topology_call(&p,h,floor).is_err());
+        assert!(b.controller.closed());
+        assert_eq!(io_counts(&d).1,49);
+    }
+}
+
+#[test]
+fn topology_before_guard_rechecks_all_deny_streams_policy_routes_power_bars_and_commands(){
+    for mode in 0..47{
+        let (_,b,p,d,_,h,floor)=topology_fixture();
+        {
+            let mut state=d.lock().unwrap();
+            match mode{
+                0=>state.power=false,
+                1=>state.config.get_mut(&0x100).unwrap()[1]|=4,
+                2=>state.dart[0]^=1,
+                3=>state.dart[0x104/4]=1,
+                4=>state.dart[0x208/4]=1,
+                5=>state.port[0x828/4]^=1,
+                6=>state.dart[0x100/4]|=1<<31,
+                7=>state.dart[0xc00/4]=0,
+                8..=23=>state.dart[0x1000/4+mode-8]=1,
+                24..=39=>state.dart[0x1400/4+mode-24]=1,
+                40=>state.config.get_mut(&0x100).unwrap()[0x10/4]^=0x1000,
+                41=>state.config.get_mut(&0x100).unwrap()[0x14/4]=1,
+                42=>state.config.get_mut(&0x100).unwrap()[0x18/4]^=0x1000,
+                43=>state.config.get_mut(&0x100).unwrap()[0x1c/4]=1,
+                44=>state.port[0x124/4]=1,
+                45=>state.port[0x128/4]=1,
+                _=>state.port[0x168/4]=1,
+            }
+        }
+        assert!(topology_call(&p,h,floor).is_err(),"mode={mode}");
+        assert!(b.controller.closed(),"mode={mode}");
+        assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+        assert_eq!(io_counts(&d).1,49);
+    }
+}
+
+#[test]
+fn topology_hook_invalid_return_watermarks_never_publish_qualified_phase(){
+    for mode in 1..=2{
+        let (_,b,p,d,_,h,floor)=topology_fixture();
+        b.signals.topology_bad_watermark.store(mode,Ordering::Release);
+        assert!(topology_call(&p,h,floor).is_err());
+        assert!(b.controller.closed());
+        assert_eq!(call(&p,h,abi::INFO,1,0,4),Ok(abi::PHASE_CLOSED));
+        assert_eq!(io_counts(&d).1,49);
+        let before=io_counts(&d);
+        assert!(topology_call(&p,h,floor).is_err());
+        assert_eq!(io_counts(&d),before);
+    }
+}
+
+#[test]
+fn topology_cannot_admit_fresh_or_failed_begin_phase(){
+    let (_,b,p,d,_,h)=fixture();
+    assert!(topology_call(&p,h,0).is_err());
+    assert_eq!(io_counts(&d),(0,0));
+    assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+    assert!(call(&p,h,abi::BEGIN,0,0,0).is_err());
+    assert!(topology_call(&p,h,0).is_err());
+    assert_eq!(io_counts(&d),(0,0));
+    assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),0);
+}
+
+// Review fixes: these injections happen inside the source-coupled native gate,
+// after BEGIN and amid topology operations, rather than only at API entry.
+fn review_inject(b:&Bridge,at:usize,moment:InjectionMoment,drift:TopologyDrift){
+    *b.signals.topology_injection.lock().unwrap()=Some(TopologyInjection{at,moment,drift,skip:0});
+}
+fn review_failed_sample(p:&Arc<crate::Process>,h:u32,page:crate::cold_boundary::Page,offset:u16,raw:u32){
+    for (index,value) in [(0x10000,page.address() as u64),(0x10001,offset as u64),
+        (0x10002,1),(0x10003,raw as u64),(0x10004,2)]{
+        assert_eq!(call(p,h,abi::TOPOLOGY_WORD,1,0,index),Ok(value));
+    }
+    assert!(call(p,h,abi::TOPOLOGY_WORD,1,0,0x10005).unwrap()!=0);
+    assert_eq!(call(p,h,abi::TOPOLOGY_WORD,1,0,5),Ok(0));
+    assert_eq!(call(p,h,abi::INFO,1,0,4),Ok(abi::PHASE_CLOSED));
+}
+#[test]
+fn topology_review_midscan_and_midwrapper_postload_guards_retain_invalid_raw_and_stop(){
+    use crate::cold_boundary::Page;
+    let words=crate::cold_topology::fixture();
+    for wrapper in [false,true]{
+        let (at,page,offset,raw,loads)=if wrapper{
+            (2*words.len()+5,Page::Cr4,0x408,0x21,2*words.len()+3)
+        }else{(8,Page::Erom,16,words[4],7)};
+        for drift in [TopologyDrift::Power,TopologyDrift::Link,TopologyDrift::Bar,
+            TopologyDrift::Dart,TopologyDrift::Selector,TopologyDrift::Expiry,TopologyDrift::Closure]{
+            let (_,b,p,d,_,h,floor)=topology_fixture();
+            review_inject(b,at,InjectionMoment::Loaded,drift);
+            assert!(topology_call(&p,h,floor).is_err(),"wrapper={wrapper} {drift:?}");
+            assert!(b.signals.topology_injection.lock().unwrap().is_none());
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),at+1);
+            assert_eq!(b.signals.topology_loads.load(Ordering::Acquire),loads);
+            assert!(b.controller.closed());
+            review_failed_sample(&p,h,page,offset,raw);
+            // The failed load never reaches parser inventory or wrapper validity.
+            if wrapper{assert_eq!(call(&p,h,abi::TOPOLOGY_WORD,1,0,4),Ok(0));}
+            else{assert_eq!(call(&p,h,abi::TOPOLOGY_WORD,1,0,2),Ok(4));}
+            let before=io_counts(&d);
+            assert!(topology_call(&p,h,floor).is_err());
+            assert_eq!(io_counts(&d),before);
+            assert_eq!(before.1,49);
+        }
+    }
+}
+#[test]
+fn topology_review_each_upstream_guard_refuses_midscan_and_midwrapper_drift_before_next_bar(){
+    let words=crate::cold_topology::fixture();
+    for at in [8,2*words.len()+5]{
+        for drift in [TopologyDrift::Power,TopologyDrift::Link,TopologyDrift::Bar,TopologyDrift::Dart]{
+            let (_,b,p,d,_,h,floor)=topology_fixture();
+            review_inject(b,at,InjectionMoment::Guard,drift);
+            // Skip the preceding access's postguard; inject at this access's
+            // preguard so removal of either guard is independently detected.
+            b.signals.topology_injection.lock().unwrap().as_mut().unwrap().skip=1;
+            assert!(topology_call(&p,h,floor).is_err(),"at={at} {drift:?}");
+            assert!(b.signals.topology_injection.lock().unwrap().is_none());
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),at);
+            assert_eq!(b.signals.topology_loads.load(Ordering::Acquire),if at==8{6}else{2*words.len()+2});
+            assert!(b.controller.closed());
+            assert_eq!(io_counts(&d).1,49);
+            assert_eq!(call(&p,h,abi::TOPOLOGY_WORD,1,0,5),Ok(0));
+        }
+    }
+}
+#[test]
+fn topology_review_selector_postguards_refuse_drift_without_another_bar_load(){
+    let words=crate::cold_topology::fixture();
+    for at in [3,2*words.len()+7]{
+        for drift in [TopologyDrift::Power,TopologyDrift::Link,TopologyDrift::Bar,
+            TopologyDrift::Dart,TopologyDrift::Selector,TopologyDrift::Expiry,TopologyDrift::Closure]{
+            let (_,b,p,d,_,h,floor)=topology_fixture();
+            review_inject(b,at,InjectionMoment::Selected,drift);
+            assert!(topology_call(&p,h,floor).is_err(),"at={at} {drift:?}");
+            assert!(b.signals.topology_injection.lock().unwrap().is_none());
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),at+1);
+            assert_eq!(b.signals.topology_loads.load(Ordering::Acquire),if at==3{2}else{2*words.len()+4});
+            assert!(b.controller.closed());
+            assert_eq!(io_counts(&d).1,49);
+            assert_eq!(call(&p,h,abi::TOPOLOGY_WORD,1,0,5),Ok(0));
+        }
+    }
+}
+
+#[test]
+fn topology_review_evidence_uses_only_four_prereserved_fallible_allocations(){
+    for fail_after_load in [false,true]{
+        let (_,b,p,d,_,_,floor)=topology_fixture();
+        let context=b.signals.context.lock().unwrap().as_ref().unwrap().clone();
+        d.lock().unwrap().read_trace.reserve(500_000);
+        if fail_after_load{review_inject(b,8,InjectionMoment::Loaded,TopologyDrift::Expiry);}
+        let mut result=None;
+        let allocations=crate::allocation_count(||{
+            result=Some(current(&p,||cold_native::topology(&b.controller,&context,floor)));
+        });
+        assert_eq!(allocations,4,"failed load={fail_after_load}");
+        assert_eq!(result.unwrap().is_err(),fail_after_load);
+        assert!(b.signals.topology_loads.load(Ordering::Acquire)>0);
+    }
+}
+
+#[test]
+fn topology_review_selector_preguards_refuse_drift_before_any_selector_or_bar(){
+    let words=crate::cold_topology::fixture();
+    for at in [3,2*words.len()+7]{
+        for drift in [TopologyDrift::Power,TopologyDrift::Link,TopologyDrift::Bar,TopologyDrift::Dart]{
+            let (_,b,p,d,_,h,floor)=topology_fixture();
+            review_inject(b,at,InjectionMoment::Guard,drift);
+            b.signals.topology_injection.lock().unwrap().as_mut().unwrap().skip=1;
+            assert!(topology_call(&p,h,floor).is_err(),"at={at} {drift:?}");
+            assert!(b.signals.topology_injection.lock().unwrap().is_none());
+            assert_eq!(b.signals.topology_ops.load(Ordering::Acquire),at);
+            assert_eq!(b.signals.topology_loads.load(Ordering::Acquire),if at==3{2}else{2*words.len()+4});
+            assert!(b.controller.closed());
+            assert_eq!(io_counts(&d).1,49);
+        }
+    }
+}
+
+#[test]
+fn topology_review_pending_raw_sample_survives_cpu_guard_unwind_without_capture_completion(){
+    let (g,b,p,_,_,_,floor)=topology_fixture();
+    let context=b.signals.context.lock().unwrap().as_ref().unwrap().clone();
+    // The fifth EROM load is operation8; operation count9 reaches its postguard
+    // only after production code has cached the raw sample as Pending.
+    b.signals.topology_panic_guard.store(9,Ordering::Release);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        current(&p,||cold_native::topology(&b.controller,&context,floor))
+    })).is_err());
+    assert_eq!(b.controller.topology_word(0x10000),Ok(crate::cold_boundary::Page::Erom.address() as u64));
+    assert_eq!(b.controller.topology_word(0x10001),Ok(16));
+    assert_eq!(b.controller.topology_word(0x10002),Ok(1));
+    assert_eq!(b.controller.topology_word(0x10003),Ok(crate::cold_topology::fixture()[4] as u64));
+    assert_eq!(b.controller.topology_word(0x10004),Ok(0));
+    assert_eq!(b.controller.topology_word(0x10005),Ok(0));
+    assert_eq!(b.controller.topology_word(2),Err(Error::NotFound));
+    assert_eq!(g.cached_info(&p,4),Ok(abi::PHASE_DENY_ONLY));
+    // Host unwind is a diagnostic fixture, not a native fault recovery path.
+    b.controller.close();
 }

@@ -6,6 +6,7 @@ pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie,
 #[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
 pub use policy as core;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_topology.rs"]pub mod cold_topology;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
 #[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
 #[path="../../../src/platform/aarch64/pcie_dma/fault.rs"]pub mod fault;
