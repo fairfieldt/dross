@@ -33,6 +33,12 @@ pub enum State {
     Found,
     Uncertain,
 }
+/// Services a bringup run is judged on, in the order the census prints them:
+/// device management (2), network access (3), location (16) and Wi-Fi firmware
+/// (69). The bitmap in [`Observed`] records that anything else was announced;
+/// these are the ones whose address a later stage would use.
+pub const NAMED_SERVICES: [u32; 4] = [2, 3, qrtr::LOC_SERVICE, qrtr::WLFW_SERVICE];
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Observed {
     pub rx: u32,
@@ -44,6 +50,10 @@ pub struct Observed {
     pub services: [u64; 2],
     pub higher_services: u32,
     pub wlfw: Option<Server>,
+    /// The first receipt of each entry of [`NAMED_SERVICES`], in that order. A
+    /// later announcement after a modem restart is a different session and is
+    /// not recorded here; the counts above still move.
+    pub named: [Option<Server>; NAMED_SERVICES.len()],
 }
 pub struct Discovery {
     endpoint: Endpoint,
@@ -254,6 +264,13 @@ impl Discovery {
             }
             if server.service == qrtr::WLFW_SERVICE {
                 self.observed.wlfw = Some(server);
+            }
+            if let Some(index) =
+                NAMED_SERVICES.iter().position(|named| *named == server.service)
+            {
+                if self.observed.named[index].is_none() {
+                    self.observed.named[index] = Some(server);
+                }
             }
         }
         let event = match routed.event {

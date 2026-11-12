@@ -5,6 +5,9 @@ pub const CONTROL_PORT: u32 = 0xffff_fffe;
 pub const BROADCAST_NODE: u32 = 0xffff_ffff;
 pub const WLFW_SERVICE: u32 = 0x45;
 pub const WLFW_VERSION: u8 = 1;
+/// QMI location service 16 (LOC): the GPS receiver's control plane. The number
+/// is from the GPS plan and the downstream `qcom,sm8450-qrtr-loc` binding.
+pub const LOC_SERVICE: u32 = 16;
 const HEADER: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
