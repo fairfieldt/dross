@@ -2,9 +2,11 @@
 
 `dcp_resources.py` consumes a small private technical descriptor supplied by
 Root. It does not open raw snapshots, contact hardware, prepare an FDT or
-construct a driver. No native descriptor was supplied to or accessed by this
-task. Current tests use synthetic values only. Root can provide the descriptor
-below after offline filtering of its saved, stable native57 ADT.
+construct a driver. Root subsequently authorized semantic review of one exact filtered technical
+JSON from native57. No raw ADT/BootArgs or other private files were accessed.
+Tests use synthetic values and the captured range/count relationship shape,
+without captured addresses. Root can supply subsequent inputs using this
+contract after its own filtering and review.
 
 ## Input contract, schema 1
 
@@ -58,19 +60,34 @@ The m1n1 pin and source hashes are in `dcp-handoff-sources.json`.
 `adt.py::_reg_struct`, `parse_prop(ranges)` and `get_reg`/`translate` supply
 the supported layout: explicit address-cells=2 and size-cells=2, represented
 as little-endian u64 fields. `reg` entries are `{address, size}`; each range
-is `{child address, parent address, size}`. The tool supports at most 32 reg
-entries and 64 ranges per bus. Other/missing cell widths remain unresolved;
+is `{child address, parent address, size}`. The tool supports at most 256 reg
+entries (derived from the existing 4096-byte property cap) and 64 ranges per
+bus. The captured selected PMGR node has 77 entries, which motivated removing
+the smaller, arbitrary 32-entry cap without increasing the property byte bound. Other/missing cell widths remain unresolved;
 there is no generic FDT/PCI cell decoder or default physical-address fallback.
 
 For each reg entry, the output records its input node, tuple index, bus address,
 byte length, translated address if qualified, and source `reg` byte offset.
 Every translation step records the bus `ranges` byte offset. The entire reg
-extent must fit one non-overlapping range through every ancestor up to root.
-Overflow, zero-sized extents, malformed tuples and overlapping ranges fail
-closed. Missing/empty/unmatched ranges or a reg crossing a range boundary
-remain unresolved. These are deliberately stricter than m1n1's point-only,
-first-match translation; they avoid promoting an unqualified bus address to
-physical device authority.
+extent must intersect exactly one range and fit wholly inside it, through
+every ancestor up to root. Overflow, zero-sized extents and malformed tuples
+still fail closed. Overlapping entries disjoint from the register do not
+invalidate its uniquely justified translation. For each bus decoded while qualifying a register, all overlap pairs are
+retained once in private `range_overlaps`, with exact property byte offsets.
+Unsupported/unvisited buses are not claimed to have been audited. Input bytes
+and range order remain unchanged.
+
+If two or more entries intersect any part of a register, it remains unresolved
+with reason `ambiguous-register-ranges`, no physical address, and exact
+`intersecting_byte_offsets`/`fully_covering_byte_offsets` in the failed
+translation step. This includes conflicting full covers, partial overlaps,
+congruent aliases and adjacent ranges spanning one register. No entry is
+chosen by order, no aliases are silently merged, and no global overlap check
+is simply suppressed. Missing/empty/unmatched ranges and single-range
+boundary crossings remain unresolved. These rules are deliberately stricter
+than m1n1's point-only first-match translation; the checker proves both that
+unrelated overlaps preserve agreement and that conflicting source first-match
+choices are not promoted to physical device authority.
 
 Interrupt, phandle, clock and power properties are preserved as typed opaque
 raw-hex dependencies with `resolved=false`. They are not converted into a
