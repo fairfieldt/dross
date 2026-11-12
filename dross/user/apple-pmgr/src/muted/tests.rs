@@ -98,3 +98,36 @@ fn snapshot_diagnostics_cannot_bypass_success_shape_and_capture_bounds() {
         assert!(decode_snapshot(&b, 0, r, 100, 600).is_none());
     }
 }
+
+#[test]
+fn diagnostic_envelope_cannot_replace_snapshot_guards_or_source_binding() {
+    use crate::diagnostic::{Diagnostic, Site};
+    let r = Request {
+        boot: 7,
+        session: 3,
+        deadline: 1000,
+    };
+    let mut d = Diagnostic::default();
+    d.site = Site::DenyAdvance;
+    d.call_error = 4;
+    d.advances = 1;
+    let b = diagnostic_reply(r, 1, Err(Fault::Guard), false, 500, Capture::default(), d);
+    let (outcome, _, got) = decode_diagnostic(&b, 0, r, 100, 600).unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::RetainedFailure {
+            attempted_store: false,
+            fault: 6
+        }
+    );
+    assert_eq!(got, d);
+    assert!(decode_diagnostic(&b[..SNAPSHOT_BYTES], 0, r, 100, 600).is_none());
+    assert!(decode_diagnostic(&b, 1, r, 100, 600).is_none());
+    assert!(decode_diagnostic(&b, 0, r, 100, 1000).is_none());
+    let mut wrong = b;
+    wrong[48] ^= 1;
+    assert!(decode_diagnostic(&wrong, 0, r, 100, 600).is_none());
+    let mut wrong = b;
+    wrong[SNAPSHOT_BYTES] ^= 1;
+    assert!(decode_diagnostic(&wrong, 0, r, 100, 600).is_none());
+}

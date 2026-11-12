@@ -412,3 +412,32 @@ fn final_audit_crossing_only_wake_deadline_cannot_reach_actual_writer() {
     assert_eq!(e.registers().stores, 0);
     assert!(e.poisoned());
 }
+
+#[test]
+fn cached_kernel_and_fresh_hardware_failures_have_distinct_bounded_diagnostics() {
+    use crate::diagnostic::Site;
+    let mut g = guard();
+    g.io.bad_status = true;
+    assert!(g.fresh().is_err());
+    let d = g.diagnostic();
+    assert_eq!(d.site, Site::StatusMetadata);
+    assert_eq!((d.flags & 1, d.epoch, d.phase), (1, 1, 12));
+    let mut g = guard();
+    g.io.v[9] ^= 1;
+    assert!(g.fresh().is_err());
+    let d = g.diagnostic();
+    assert_eq!(d.site, Site::HeaderCompare);
+    assert_eq!(d.word, 10);
+    assert_eq!(d.raw, d.reference ^ 1);
+    let mut g = guard();
+    g.io.v[24] = 0x106;
+    assert!(g.fresh().is_err());
+    let d = g.diagnostic();
+    assert_eq!(d.site, Site::FreshAudit);
+    assert_eq!((d.word, d.reference, d.raw), (25, 0, 0x106));
+    assert_eq!((d.epoch, d.phase), (1, 11));
+    let calls = g.io.calls;
+    assert!(g.fresh().is_err());
+    assert_eq!(g.io.calls, calls);
+    assert_eq!(g.diagnostic(), d);
+}

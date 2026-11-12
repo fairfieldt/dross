@@ -61,8 +61,14 @@ For 13.5.0, pinned `firmware.c` maps exact OS iBoot `iBoot-8422.141.2` to
 {13,5,0}; this pin's `dt_set_dcp_firmware` uses compat {13,5,0}. It also maps
 other actual releases into compatibility profiles. The older Aurora fallback
 for actual 13.5.0/compat 13.3.0 is not evidence that this pin emits that pair.
-The collector records only whether the ADT OS string equals that exact
-13.5 identifier; arbitrary firmware/serial strings remain in private raw ADT.
+The collector compares the first-NUL text of `/chosen/firmware-version`
+against that exact 13.5 identifier, accepting an all-zero suffix within a
+nonempty property of at most 256 bytes. Unterminated, oversized or nonzero
+after-NUL data fails closed. Unknown valid C strings remain unrecognized;
+`system-firmware-version` never substitutes for the OS property. Original
+raw property bytes are retained unchanged. This follows firmware.c
+`firmware_init`/`detect_firmware` C-string matching, with a stricter zero-tail
+check. The collector records only the match boolean; arbitrary firmware/serial strings remain in private raw ADT.
 Numeric FDT version tuples, if present, are retained privately without
 truncating 4/5-cell beta suffixes. No missing version is defaulted.
 

@@ -176,3 +176,14 @@ fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
         }
     }
 }
+
+#[test]
+fn dormant_topology_caller_binds_epoch_and_clock_without_deadline_operand() {
+    let (mut caller,log)=model(false);
+    assert_eq!(caller.topology(10,1000),Err(Error::AccessDenied));
+    caller.begin(1000,10).unwrap();
+    assert_eq!(caller.topology(100,1000),Ok(100));
+    assert_eq!(log.borrow().last(),Some(&[abi::TOPOLOGY,1,0,0,100]));
+    assert!(caller.topology(101,1000).is_err());
+    assert!(caller.topology(99,100).is_err());
+}

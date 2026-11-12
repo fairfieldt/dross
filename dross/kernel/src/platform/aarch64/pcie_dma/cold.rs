@@ -138,13 +138,49 @@ impl<B: Backend> Engine<B> {
         self.phase = Phase::DenyOnly;
         Ok(())
     }
+    /// One fixed continuation of the original owner and budget. Any failed
+    /// attempt seals custody; no restoration, teardown or second attempt.
+    pub fn qualify_cold_topology(&mut self, lease:&Lease, floor:u64)->Result<u64,Error>{
+        self.authorize(lease)?;
+        let result=(||{
+            if self.phase!=Phase::DenyOnly { return Err(Error::AccessDenied); }
+            let (last,deadline)=self.cold.ok_or(Error::AccessDenied)?;
+            let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,
+                routes:self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?.routes};
+            let mut a=Access{io:&mut self.backend,lease,last:last.max(floor),until:deadline,
+                closing_ok:false,cold_only:true,trace:&mut self.trace};
+            a.cold_live()?;
+            let geometry=self.profile.geometry()?;
+            let baseline=self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?;
+            let before=Snapshot::read(&mut a,self.profile,geometry)?;
+            if !before.denied(baseline) { return Err(Error::Busy); }
+            let (evidence,watermark)=a.io.cold_topology(&context,a.last)?;
+            // Retain the observed inventory even when the return clock fails.
+            self.cold_topology=Some(evidence);
+            a.cold_merge_watermark(watermark)?;
+            a.cold_live()?;
+            let after=Snapshot::read(&mut a,self.profile,geometry)?;
+            if !after.denied(baseline) { return Err(Error::Busy); }
+            self.cold=Some((a.last,deadline));
+            Ok(a.last)
+        })();
+        if result.is_err() || !lease.live() || self.backend.cold_blocked(){
+            self.seal(lease);
+            return result.and(Err(Error::AccessDenied));
+        }
+        self.phase=Phase::TopologyQualified;
+        result
+    }
+    pub fn cold_topology_word(&self,index:u64)->Result<u64,Error>{
+        self.cold_topology.as_ref().ok_or(Error::NotFound)?.word(index)
+    }
     /// Cached evidence only: no clock, MMIO, arming or validity promotion.
     pub fn cold_info(&self,index:u64)->Result<u64,Error>{
         use dross_abi::pcie_cold_deny as abi;
         match index {
             0=>Ok(abi::VERSION),1=>Ok(abi::SCOPE),2=>Ok(self.epoch),
             3=>Ok(self.cold.map_or(0,|v|v.1)),
-            4=>Ok(match self.phase{Phase::Fresh=>abi::PHASE_FRESH,Phase::Preparing=>abi::PHASE_PREPARING,Phase::DenyOnly=>abi::PHASE_DENY_ONLY,_=>abi::PHASE_CLOSED}),
+            4=>Ok(match self.phase{Phase::Fresh=>abi::PHASE_FRESH,Phase::Preparing=>abi::PHASE_PREPARING,Phase::DenyOnly=>abi::PHASE_DENY_ONLY,Phase::TopologyQualified=>abi::PHASE_TOPOLOGY_QUALIFIED,_=>abi::PHASE_CLOSED}),
             5=>Ok(self.trace.attempts as u64),
             8=>Ok(self.cold.map_or(0,|v|v.0)),
             6|7=>Ok(self.cold_snapshot(index-6).map_or(0,|s|s.config.words.len()+12+64+s.enables.len()+s.tcr.len()+s.ttbr.len())as u64),
@@ -172,7 +208,7 @@ impl<B: Backend> Engine<B> {
     /// A software validity check, never a reset/drain or physical-stop receipt.
     pub fn check_cold_deny_only_v1(&mut self, lease: &Lease) -> Result<(), Error> {
         self.authorize(lease)?;
-        if self.phase != Phase::DenyOnly { return Err(Error::AccessDenied); }
+        if !matches!(self.phase,Phase::DenyOnly|Phase::TopologyQualified) { return Err(Error::AccessDenied); }
         let (last,deadline) = self.cold.ok_or(Error::AccessDenied)?;
         let now = self.backend.now();
         if now < last || now >= deadline || self.backend.cold_blocked() {
