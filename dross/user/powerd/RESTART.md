@@ -41,6 +41,19 @@ drain is promoted to static firmware/RTKit/UAT or whole-owner stop proof. The
 new path does not call `drain_graphics` and then assume that other owners stopped.
 It refuses the entire nonminimal graph before any SMC restart command.
 
+The separate `2b5fb20d` / `a85f0077` AGX owner-stop experiment is held out of
+this integration. Its `drain_graphics()` sends private epoch-bound `AGXSTOP1`
+from the ordinary `native-shutdown` request handler, then returns refusal.
+The owner closes factory/submission admission, loses application realms, and
+attempts their bounded retirement before replying Busy or NotSupported; its
+static firmware/RTKit/UAT graph stays retained. Returning to the live OS after
+that irreversible partial stop would break the previous pre-teardown refusal.
+A future one-way terminal transaction must retain owner and memory custody on
+every failure and never resume ordinary application admission. That distinct
+contract, reset-domain coverage, and physical reset qualification remain open.
+The experimental source and its research remain preserved in Git; no stop
+channel is wired into this candidate's ordinary shutdown flow.
+
 ## Private routes and custody
 
 Each request is exactly32 bytes: four-byte route magic,4zero bytes, nonzero
