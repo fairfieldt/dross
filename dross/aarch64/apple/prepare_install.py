@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from m1n1_installed import MARKER, VERSION
+from m1n1_chainload import VERSION as ROLLBACK
 
 CONTAINER_BYTES = 991_663_489_024
 SHRUNK_BYTES = 852_077_051_904
@@ -75,7 +76,7 @@ sync
 grep -F "$(grep ' dross/boot.bin$' SHA256SUMS)" copied.txt >/dev/null || stop "boot.bin copy differs"
 grep -F "$(grep ' dross/boot-ram.bin$' SHA256SUMS)" copied.txt >/dev/null || stop "boot-ram.bin copy differs"
 echo "5/5 staging stage 1 (active only after recoveryOS runs step 2)"
-{ cat stage1-m1n1.bin; printf '@MARKER@chainload=%s;dross/boot.bin\n' "$uuid"; head -c 64 /dev/zero; } > stage1.bin
+{ cat stage1-m1n1.bin; printf '@MARKER@chainload=%s;dross/boot.bin;dross/rollback;dross/previous.bin\n' "$uuid"; head -c 64 /dev/zero; } > stage1.bin
 mount -u -w "@STUB@"
 [ -f "@RESOURCES@/boot.bin.asahi" ] || cp "@RESOURCES@/boot.bin" "@RESOURCES@/boot.bin.asahi"
 cp stage1.bin "@RESOURCES@/boot.bin"
@@ -119,8 +120,8 @@ def main():
     if not out.is_relative_to(ROOT / 'target') or out.exists():
         p.error('--out must be new, under this checkout target/')
     chain = json.loads((a.chain_tools / 'host-tools.json').read_text())
-    if not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION:
-        p.error('--chain-tools must be a chainloading build with the current USB gate')
+    if not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION or chain.get('dross_chainload_rollback') != ROLLBACK:
+        p.error('--chain-tools must be a chainloading build with the current USB gate and rollback')
     m1n1 = a.chain_tools / 'vendor/m1n1/build/m1n1.bin'
     if sha(m1n1) != chain['m1n1_sha256']:
         p.error('chainloading m1n1 differs from its build receipt')
