@@ -33,3 +33,10 @@ name = "restart-codec-projection"
 path = "src/codec.rs"
 test = false
 bench = false
+
+[[bin]]
+name="power-terminalcheck"
+path="src/terminal.rs"
+required-features=["native"]
+test=false
+bench=false
