@@ -149,6 +149,11 @@ pub struct Router {
     ports: Vec<Port>,
     next_port: u32,
     hello: bool,
+    /// Well-formed frames that are not ours or not understood: another node's
+    /// traffic, a control record with a shape we do not know, a second peer
+    /// announcing itself. A session this long will see all of them, and none of
+    /// them is a reason to stop - but a run has to say how many it saw.
+    stray: u64,
     /// A partial or unknown publication: the session is over until reset.
     faulted: bool,
 }
@@ -166,11 +171,18 @@ impl Router {
             ports: Vec::new(),
             next_port: FIRST_CLIENT_PORT,
             hello: false,
+            stray: 0,
             faulted: false,
         })
     }
     pub fn link(&self) -> Link {
         self.link
+    }
+    /// Well-formed frames this router ignored. A long run that reports a large
+    /// number is seeing traffic it does not understand, which is worth knowing
+    /// before a session is called healthy.
+    pub fn stray(&self) -> u64 {
+        self.stray
     }
     pub fn node(&self) -> Option<u32> {
         self.node
@@ -328,15 +340,26 @@ impl Router {
         }
         let packet = match Packet::parse(bytes) {
             Ok(packet) => packet,
+            // A header in a version we speak, carrying a record kind the codec
+            // does not name. The framing is intact and the record is simply not
+            // ours; only a header that will not parse at all says the stream is
+            // lost, which is the one thing that ends a session here.
+            Err(Error::Unsupported) if matches!(bytes.first(), Some(1) | Some(3)) => {
+                self.stray += 1;
+                return Ok(Routed::default());
+            }
             Err(e) => {
                 self.faulted = true;
                 return Err(e);
             }
         };
-        if packet.destination.node != self.local && packet.destination.node != BROADCAST_NODE {
-            return Err(Error::Correlation);
-        }
         let mut out = Routed::default();
+        if packet.destination.node != self.local && packet.destination.node != BROADCAST_NODE {
+            // Not addressed to us. A modem with more than one node on the link
+            // sends this routinely; af_qrtr drops it the same way.
+            self.stray += 1;
+            return Ok(out);
+        }
         if packet.kind == 1 {
             out.event = self.data(packet)?;
             if packet.confirm_rx {
@@ -354,14 +377,19 @@ impl Router {
             || packet.body.len() != 20
             || crate::le32(&packet.body[..4])? != packet.kind
         {
-            return Err(Error::Malformed);
+            // A well-formed frame carrying a control record we cannot read is a
+            // record about something else, not a broken link: only a header that
+            // will not parse can end a session.
+            self.stray += 1;
+            return Ok(out);
         }
         match packet.kind {
             2 => {
                 if self.node.is_some_and(|n| n != packet.source.node) {
-                    return Err(Error::Correlation);
-                }
-                if self.node.is_none() {
+                    // One link, one modem. A second peer is not a second chance
+                    // at a node: the ports we hold belong to the first one.
+                    self.stray += 1;
+                } else if self.node.is_none() {
                     self.node = Some(packet.source.node);
                     self.link = Link::Live;
                     // Answer once; a repeated HELLO must not ping-pong.
@@ -439,7 +467,9 @@ impl Router {
                     out.event = Event::Withdrawal(*first);
                 }
             }
-            _ => {}
+            _ => {
+                self.stray += 1;
+            }
         }
         if packet.confirm_rx {
             out.transmit
@@ -495,6 +525,7 @@ impl Router {
         self.link = Link::Silent;
         self.ports.clear();
         self.hello = false;
+        self.stray = 0;
         self.faulted = false;
     }
     /// A partial or unknown publication. Nothing may be sent until a reset.

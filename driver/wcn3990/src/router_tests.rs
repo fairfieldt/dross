@@ -325,3 +325,63 @@ fn an_announcement_names_a_service_not_a_port() {
     assert!(a.same_service(b));
     assert_ne!(a, b);
 }
+
+/// A session runs for minutes, and a modem link is not quiet for minutes: other
+/// nodes announce themselves, records arrive that we do not know, and a peer
+/// we have never heard of says hello. None of those is a reason to stop - the
+/// only thing that ends a session is a header that will not parse, because that
+/// means the framing itself is gone. A run still has to say how many it saw.
+#[test]
+fn traffic_that_is_not_ours_is_counted_and_the_session_carries_on() {
+    const OTHER: u32 = 9;
+    let mut router = joined();
+    // A datagram for a node that is not us.
+    let to_other = Packet {
+        kind: 1,
+        source: Address { node: MODEM, port: LOC_PORT },
+        destination: Address { node: OTHER, port: 5000 },
+        confirm_rx: false,
+        body: &response(1, 0x22),
+    }
+    .encode()
+    .unwrap();
+    // A control record that does not name itself, and one of a kind we do not
+    // know. Both are well-formed; neither is ours.
+    let mismatched = control(MODEM, 4, [9, LOC_SERVICE, 1, MODEM, LOC_PORT]);
+    // A record kind outside the ones the codec names. It cannot be built with
+    // `encode`, which refuses it, so it is made the way the wire would: a good
+    // frame with a different kind in the header.
+    let mut unknown = control(MODEM, 10, [10, 0, 0, 0, 0]);
+    unknown[4..8].copy_from_slice(&14u32.to_le_bytes());
+    let frames = [to_other, mismatched, unknown, control(OTHER, 2, [2, 1, 0, 0, 0])];
+    for frame in &frames {
+        let out = router.route(frame).unwrap();
+        assert_eq!(out.event, Event::None);
+        assert!(out.transmit.is_empty());
+    }
+    assert_eq!(router.stray(), 4);
+    // None of it moved the session: the same node, the same services, and a
+    // port that still works afterwards.
+    assert_eq!((router.link(), router.node()), (Link::Live, Some(MODEM)));
+    let port = router.open(LOC_SERVICE).unwrap();
+    let sent = router.send(port, &request(1, 0x22), false).unwrap();
+    assert_eq!(Packet::parse(&sent).unwrap().destination.port, LOC_PORT);
+    router.route(&from_service(LOC_PORT, port, &response(1, 0x22), false)).unwrap();
+    assert_eq!(router.receive(port).unwrap().unwrap().1, response(1, 0x22));
+    // A second peer is not a second chance at a node: the ports we hold belong
+    // to the one we answered first.
+    assert_eq!(router.find(WIFI_SERVICE).unwrap().node, MODEM);
+}
+
+#[test]
+fn a_header_that_will_not_parse_ends_the_router_and_nothing_after_it() {
+    let mut router = joined();
+    assert!(router.route(&[0u8; 12]).is_err());
+    assert!(router.faulted());
+    // Even a good frame is refused after that: continuing would mean guessing
+    // where the next one starts.
+    assert!(router.route(&announce(LOC_SERVICE, 1, MODEM, LOC_PORT)).is_err());
+    router.reset();
+    assert_eq!(router.link(), Link::Silent);
+    assert_eq!(router.stray(), 0, "a reset starts a session, not a longer one");
+}
