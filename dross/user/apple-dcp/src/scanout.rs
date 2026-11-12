@@ -8,6 +8,8 @@
 pub const ACQUIRE: u32 = 0;
 pub const PRESENT: u32 = 1;
 pub const RELEASE: u32 = 2;
+/// On the separate read-only view channel only: the shown surface, read-only.
+pub const VIEW: u32 = 3;
 /// Acquire's argument when any output will do.
 pub const ANY: u32 = u32::MAX;
 
@@ -32,6 +34,12 @@ pub fn decode(bytes: &[u8]) -> Option<Request> {
         RELEASE => Some(Request::Release),
         _ => None,
     }
+}
+
+/// A view channel request: VIEW with a zero argument, nothing else. The
+/// window server's channel never accepts it (`decode` refuses op 3).
+pub fn decode_view(bytes: &[u8]) -> bool {
+    bytes.len() == 8 && bytes[..4] == VIEW.to_le_bytes() && bytes[4..] == [0; 4]
 }
 
 /// The acquired surface. `pitch` is in 4-byte pixels; `bytes` covers the
@@ -116,6 +124,11 @@ impl Session {
             Request::Release => Step::Release,
         }
     }
+    /// Whether a viewer may have the surface: only while a compositor holds
+    /// it, and not after a failed command.
+    pub fn view(&self) -> Result<(), i64> {
+        if self.held && !self.failed { Ok(()) } else { Err(ENODEV) }
+    }
     pub fn acquired(&mut self) {
         self.held = true;
         self.shown = false;
@@ -165,6 +178,20 @@ mod tests {
         assert_eq!(decode(&request(3, 0)), None);
         assert_eq!(decode(&[0; 7]), None);
         assert_eq!(decode(&[0; 9]), None);
+    }
+
+    #[test]
+    fn view_is_its_own_request_and_needs_a_held_surface() {
+        assert!(decode_view(&request(VIEW, 0)));
+        assert!(!decode_view(&request(VIEW, 1)));
+        assert!(!decode_view(&request(ACQUIRE, 0)));
+        assert!(!decode_view(&[3, 0, 0, 0]));
+        let mut s = Session::default();
+        assert_eq!(s.view(), Err(ENODEV));
+        s.acquired();
+        assert_eq!(s.view(), Ok(()));
+        assert_eq!(s.presented(false), Err(EIO));
+        assert_eq!(s.view(), Err(ENODEV));
     }
 
     #[test]
