@@ -71,8 +71,14 @@
         };
         dcp: dcp@231c00000 {
             compatible = "apple,t8112-dcp", "apple,dcp";
-            reg = <0x2 0x31c00000 0x0 0x4000>;
-            reg-names = "coproc";
+            // The display registers the DCP's IOMFB endpoint asks for by
+            // index, from Asahi Linux 6ba0637d t8112.dtsi.
+            reg = <0x2 0x31c00000 0x0 0x4000>,
+                  <0x2 0x30000000 0x0 0x61c000>,
+                  <0x2 0x31320000 0x0 0x4000>,
+                  <0x2 0x31344000 0x0 0x4000>,
+                  <0x2 0x31800000 0x0 0x800000>;
+            reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
             mboxes = <&dcp_mbox>;
             // The coprocessor's stream, then the display pipe's: a framebuffer
             // has the same device address in both.

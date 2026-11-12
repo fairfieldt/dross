@@ -220,30 +220,54 @@ impl Drop for LegacyDomain {
     }
 }
 
-/// The device address at which a running stream's own tables map `physical`,
-/// as m1n1's dart_search finds iBoot's framebuffer. Reads only; the tables are
-/// another owner's and may change after this returns.
-pub fn find_adopted(base: u64, sid: u32, physical: u64) -> Option<u64> {
+/// A running stream's own tables, which another owner built. Reads only; they may change after a read.
+struct Foreign { root: u64 }
+impl Foreign {
     const ADDRESS: u64 = 0x3f_ffff_fc00;
-    let regs = mem::map_mmio(base, 0x4000);
-    let ttbr = io::read32(regs + 0x1400 + sid as u64 * 4);
-    if ttbr & 1 == 0 { return None; }
-    let root = ((ttbr & !1) as u64) << 12;
-    let target = physical & !(PAGE - 1);
-    if !mem::overlaps_ram(root, PAGE) { return None; }
-    let read = |table: u64, index: usize| unsafe { ((mem::virt(table) + index as u64 * 8) as *const u64).read_volatile() };
-    for first in 0..ENTRIES {
-        let entry = read(root, first);
-        let table = (entry & ADDRESS) << 4;
-        if entry & 1 == 0 || !mem::overlaps_ram(table, PAGE) { continue; }
-        for second in 0..ENTRIES {
-            let leaf = read(table, second);
-            if leaf & 1 != 0 && (leaf & ADDRESS) << 4 == target {
-                return Some(((first as u64) << 25 | (second as u64) << 14) + (physical - target));
+    fn of(base: u64, sid: u32) -> Option<Self> {
+        let ttbr = io::read32(mem::map_mmio(base, 0x4000) + 0x1400 + sid as u64 * 4);
+        let root = ((ttbr & !1) as u64) << 12;
+        (ttbr & 1 != 0 && mem::overlaps_ram(root, PAGE)).then_some(Self { root })
+    }
+    fn read(table: u64, index: usize) -> u64 {
+        unsafe { ((mem::virt(table) + index as u64 * 8) as *const u64).read_volatile() }
+    }
+    fn table(entry: u64) -> Option<u64> {
+        let table = (entry & Self::ADDRESS) << 4;
+        (entry & 1 != 0 && mem::overlaps_ram(table, PAGE)).then_some(table)
+    }
+    /// The 16 KiB page `iova` translates to.
+    fn translate(&self, iova: u64) -> Option<u64> {
+        let first = (iova >> 25) as usize;
+        if first >= ENTRIES { return None; }
+        let leaf = Self::read(Self::table(Self::read(self.root, first))?, (iova >> 14 & 2047) as usize);
+        (leaf & 1 != 0).then_some((leaf & Self::ADDRESS) << 4)
+    }
+    /// The lowest device address that maps the 16 KiB page holding `physical`.
+    fn find(&self, physical: u64) -> Option<u64> {
+        let target = physical & !(PAGE - 1);
+        for first in 0..ENTRIES {
+            let Some(table) = Self::table(Self::read(self.root, first)) else { continue };
+            for second in 0..ENTRIES {
+                let leaf = Self::read(table, second);
+                if leaf & 1 != 0 && (leaf & Self::ADDRESS) << 4 == target {
+                    return Some(((first as u64) << 25 | (second as u64) << 14) + (physical - target));
+                }
             }
         }
+        None
     }
-    None
+}
+
+/// The device address at which a running stream's own tables map all of
+/// `physical..physical + len` contiguously, as m1n1's dart_search finds
+/// iBoot's framebuffer.
+pub fn find_adopted(base: u64, sid: u32, physical: u64, len: u64) -> Option<u64> {
+    let tables = Foreign::of(base, sid)?;
+    let iova = tables.find(physical)?;
+    let first = physical & !(PAGE - 1);
+    let pages = (physical + len.max(1)).div_ceil(PAGE) - first / PAGE;
+    (0..pages).all(|i| tables.translate((iova & !(PAGE - 1)) + i * PAGE) == Some(first + i * PAGE)).then_some(iova)
 }
 
 pub fn handle_fault(source: u32) -> bool {

@@ -247,6 +247,7 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     let window = (0x8_1000_0000, 0x8_2000_0000);
     let mut groups = [0; 2];
     let mut boot_surface = None;
+    let mut registers = String::new();
     for (index, (group, cells)) in groups.iter_mut().zip(iommu.chunks_exact(8)).enumerate() {
         let dart = fdt.find_phandle(u32::from_be_bytes(cells[..4].try_into().unwrap())).expect("DCP DART phandle");
         assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
@@ -255,7 +256,16 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Where the display pipe reads iBoot's framebuffer: the surface to put back when a compositor lets go.
         if index == 1 {
             boot_surface = super::board::framebuffer(fdt)
-                .and_then(|fb| crate::iommu::find_adopted(dart_base, sid, fb.base));
+                .and_then(|fb| crate::iommu::find_adopted(dart_base, sid, fb.base, fb.size));
+        } else {
+            // The display registers the DCP asks for by index (IOMFB map_reg). Where iBoot's
+            // own tables already map one, its device address; zero if not.
+            for (n, reg) in dcp.reg().into_iter().flatten().skip(1).enumerate() {
+                let (base, size) = (reg.starting_address as u64, reg.size.unwrap_or(0) as u64);
+                let iova = crate::iommu::find_adopted(dart_base, sid, base, size).unwrap_or(0);
+                crate::println!("dcp: disp-{n} {base:#x}+{size:#x} at device address {iova:#x}");
+                registers.push_str(&format!("apple-dcp-disp-{n}-base {base}\napple-dcp-disp-{n}-size {size}\napple-dcp-disp-{n}-iova {iova}\n"));
+            }
         }
         *group = match crate::iommu::register_adopted_asc(asc.starting_address as u64 + 0x44, (dart_base, sid),
             interrupt_of(&dart).expect("DCP DART fault IRQ"), window) {
@@ -280,6 +290,7 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     // Zero when unknown: apple-dcpd then refuses to hand scanout to a compositor it could not restore from.
     if boot_surface.is_none() { crate::println!("dcp: iBoot framebuffer not found in the display DART"); }
     text.push_str(&format!("apple-dcp-boot-surface {}\n", boot_surface.unwrap_or(0)));
+    text.push_str(&registers);
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.
