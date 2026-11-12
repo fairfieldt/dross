@@ -74,6 +74,16 @@ was satisfied. The bounded hex-name diagnostic identified the query as
 mapping for this name, so the source-matching empty reply stays unchanged. No
 firmware request or WLFW45 arrived; the next unmet startup dependency remains
 under investigation. Authorized ADB returned after 40.59 seconds.
+A bounded service14 provider then published the source-exact unavailable OPEN
+reply. The real modem requested `/boot/modem_fs1`, transaction1 from node0/port9,
+and the reply was published (`wlfw-rmtfs-negative-1/`). No firmware request or
+WLFW45 appeared. The cohort stopped at the existing live-custody check with
+`Busy`, before its discovery deadline; authorized ADB returned after 40.73 seconds.
+This proves remote storage-service use, not that it is the WLAN blocker. A real
+provider still needs fixed backing and shared-buffer custody qualification;
+no NV data was read or written. Android sysfs separately identifies its `sdf`
+controller target as SCSI LUN5; native LUN5 GPT/capacity remain unqualified.
+
 
 Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
@@ -100,8 +110,9 @@ though the pre-ABL input tree does not. DFS is active, so the static clock
 configuration does not prove the source frequency. No peripheral transactions,
 analog votes, GPIO/RCG/DFS/reset writes or user MMIO grants occurred.
 Touch reports, audio, Wi-Fi traffic, a persistent interactive desktop and suspend remain
-unverified on the phone. Audio has source-qualified protocol/pin/rail plans but
-no physical operation yet.
+unverified on the phone. Audio has source-qualified protocol/pin/rail plans;
+its read-only metadata qualification is recorded below. No DSP execution or
+playback has been tested.
 
 Read-only follow-up verified the actual enabled Synaptics metadata and both
 bank0/current-selected DFS snapshots as 19.2 MHz (`touch-telemetry-2/`).
@@ -131,6 +142,26 @@ The same immutable kernel then passed a combined sensor/GPU boot
 the unchanged separate windowd/client fixture completed eight GPU presentations
 and clean CP/GMU shutdown. Both native checks passed and authorized ADB returned
 after 40.40 seconds. The two windows updated visibly; input remained synthetic.
+The same-process cold5 owner then passed fixed syscall125 read-only discovery
+using its retained initialized controller state (`touch-f12-discovery-1/`).
+The live sensor reports inclusive maxima1079/2279, ten 8-byte object slots,
+Ctrl8 offset0/size15, Ctrl20 offset6/size3, Data1 offset0/size80 and Data15
+offset3/size2. Ctrl20 is010100. All checks passed and authorized ADB returned
+after 41.46 seconds. No F01/F12 configuration or contact polling occurred.
+
+Fixed syscall124 qualified a separate read-only Normal-NC ADSP metadata view.
+An initial strict isolation check incorrectly rejected the disjoint reserved
+footer record (`adsp-inventory-1/`, `adsp-inventory-2/`). After bounding only
+unselected extents by the full SMEM range, while preserving selected-partition
+and overlap checks, the inventory passed (`adsp-inventory-3/`). Host0/2 is
+1af000+30000 within SMEM, with 32-byte cachelines, empty low/high frontiers20/30000,
+zero item headers and all five requested transport items absent. The copied
+report refused writable mapping; checker exit0, normal shutdown and authorized
+ADB return after 41.10 seconds passed. This is no DSP stop, power, fresh epoch or
+readiness proof. The actual R11 regulator mapping also establishes that the DT
+CX consumer level385 maps raw ARC level384/selector7; the pure plan now checks
+that conversion without clamping. ADSP power/PAS/firmware startup remains next.
+
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
