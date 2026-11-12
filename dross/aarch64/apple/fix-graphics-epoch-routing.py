@@ -93,7 +93,7 @@ def main():
             if control:conf+='require factory-quiet 5000 7175696574\n'
             conf+='reboot\n';parts['init.conf']=conf.encode();parts['entropy.seed']=os.urandom(32);parts['boot-epoch']=b'1794456000'
             bundle=work/(name+'.bundle');bundle.write_bytes(encode(sorted(parts.items())))
-            command=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','2G','-device','virtio-gpu-device','-display','none','-append','dross.display=1024x768','-kernel',str(work/'kernel.Image'),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']
+            command=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','2G','-global','virtio-mmio.force-legacy=false','-device','virtio-gpu-device','-display','none','-append','dross.display=1024x768','-kernel',str(work/'kernel.Image'),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']
             guard();started=time.monotonic();output=bytearray();logpath=e/(name+'.log')
             with logpath.open('wb') as log,subprocess.Popen(command,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as child:
                 sel=selectors.DefaultSelector();sel.register(child.stdout,selectors.EVENT_READ)
