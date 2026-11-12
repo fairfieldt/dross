@@ -306,13 +306,31 @@ impl NativeMapping {
             let _ = sys::close(memory);
             bail!("native import exceeds the original mapping");
         }
-        match sys::vm_map(
-            memory,
-            offset,
-            bytes,
-            0,
-            dross_abi::vm::READ | dross_abi::vm::WRITE,
-        ) {
+        // Host-pointer imports need a granule-aligned address (16 KiB on Apple
+        // GPUs). Map anywhere, then move to the aligned address just above or
+        // below, which overlaps the range just freed.
+        const GRANULE: u64 = 16384;
+        let flags = dross_abi::vm::READ | dross_abi::vm::WRITE;
+        let at = match sys::vm_map(memory, offset, bytes, 0, flags) {
+            Ok(at) => at,
+            Err(error) => {
+                let _ = sys::close(memory);
+                bail!("native import alias: {error:?}");
+            }
+        };
+        if at % GRANULE == 0 {
+            return Ok(Self { memory, at, bytes });
+        }
+        let _ = sys::vm_unmap(at, bytes);
+        for aligned in [at.next_multiple_of(GRANULE), at - at % GRANULE] {
+            if let Ok(placed) = sys::vm_map(memory, offset, bytes, aligned, flags) {
+                if placed == aligned {
+                    return Ok(Self { memory, at: placed, bytes });
+                }
+                let _ = sys::vm_unmap(placed, bytes);
+            }
+        }
+        match sys::vm_map(memory, offset, bytes, 0, flags) {
             Ok(at) => Ok(Self { memory, at, bytes }),
             Err(error) => {
                 let _ = sys::close(memory);
