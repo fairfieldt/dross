@@ -32,13 +32,20 @@ fn main(h:Handle)->i32 {
         .handle("seat",input).handle("windowd",relay_windowd).handle("launcher",relay_launcher).handle("control",script_stop).handle("done",script_done).value("launch","browser")
         .value("width",&width.to_string()).value("height",&height.to_string()).value("stride",&stride.to_string())
         .value("offset",&offset.to_string()).value("format",format).value("boot-epoch",b.value("boot-epoch").unwrap());
+    // A network page: the script expects its title, and may only load it.
+    for name in ["page-title","flow"]{if let Some(value)=b.value(name){boot=boot.value(name,value);}}
     let script=bootstrap::spawn(b.handle("script").unwrap(),"servo-window-script",boot,u64::MAX).unwrap();
     sys::close(framebuffer).unwrap();
     boot=Builder::default().handle("module/oscar-browser-window",b.handle("browser").unwrap())
         .handle("module/oscar-native-supervisor",b.handle("supervisor").unwrap())
         .handle("windowd",launcher_window).handle("control",launcher_stop)
-        .value("start","browser").value("gpu-software","1").value("browser-page","fixture")
+        .value("start","browser").value("gpu-software","1")
         .value("boot-epoch",b.value("boot-epoch").unwrap());
+    // With `browser-url`, the page comes over the guest's network: the launcher gets the broker
+    // view to connect the browser, and the one resolver channel as the browser's grant.
+    boot=match b.value("browser-url"){Some(url)=>boot.value("browser-url",url),None=>boot.value("browser-page","fixture")};
+    if let Some(services)=b.handle("services"){boot=boot.handle("services",services);}
+    if let Some(resolver)=b.handle("resolver"){boot=boot.handle("grant/oscar-browser-window/resolver",resolver);}
     for role in ["asset/tls-roots","font/noto-sans","font/noto-sans-bold"]{boot=boot.handle(role,b.handle(role).unwrap());}
     for(name,value)in &b.values{if name.starts_with("font-bytes/")||name.starts_with("font-sha256/")||name.starts_with("asset-bytes/")||name.starts_with("asset-sha256/"){boot=boot.value(name,value);}}
     let launcher=bootstrap::spawn(b.handle("launcher").unwrap(),"oscar-launcher",boot,u64::MAX).unwrap();

@@ -691,11 +691,12 @@ impl Background {
             }
         }
     }
-    fn close(mut self) {
+    fn close(mut self) -> i64 {
         // Only at exit: a thread still allocating keeps using this.
         core::mem::forget(self.allocating.take());
-        let _ = unsafe { lwext4::oscar_close(self.snapshot.fd) };
+        let result = check(unsafe { lwext4::oscar_close(self.snapshot.fd) }).err().unwrap_or(0);
         let _ = sys::close(self.ch);
+        result
     }
 }
 fn snapshot(p: &CString) -> Result<(Vec<u8>, Handle), i64> {
@@ -1386,12 +1387,13 @@ fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>,
     }
     Ok((out, None))
 }
-fn close_client(client: Client, mapped: &mut [Mapped]) {
+fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
     if let Some(m) = client.mapped.and_then(|inode| mapped.iter_mut().find(|m| m.inode == inode)) {
         m.holders -= 1;
     }
-    let _ = unsafe { lwext4::oscar_close(client.fd) };
+    let result = check(unsafe { lwext4::oscar_close(client.fd) }).err().unwrap_or(0);
     let _ = sys::close(client.ch);
+    result
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
@@ -1880,28 +1882,37 @@ fn main(boot: Handle) -> i32 {
             }
         }
     }
+    let mut drain_error = 0;
     // Syncs still held finish before their channels close.
     if !parked.is_empty() {
-        let status = check(unsafe { lwext4::oscar_sync() }).err().unwrap_or(0);
+        let status = sync_all(&mut mapped).err().unwrap_or(0);
+        drain_error = status;
         for p in parked {
             p.answer(status);
         }
     }
     for client in clients {
-        close_client(client, &mut mapped);
+        let error = close_client(client, &mut mapped);
+        if drain_error == 0 { drain_error = error; }
     }
     if let Some(native) = native {
-        native.close(&mut mapped);
+        let error = native.close(&mut mapped);
+        if drain_error == 0 { drain_error = error; }
     }
     for m in mapped {
-        let _ = m.release();
+        let error = m.release();
+        if drain_error == 0 { drain_error = error; }
     }
     for b in background {
-        b.close();
+        let error = b.close();
+        if drain_error == 0 { drain_error = error; }
     }
-    let result = if readonly { 0 } else { unsafe { lwext4::oscar_unmount() } };
+    // Attempt the real checkpoint/unmount even after an earlier drain failure,
+    // but never acknowledge that failure as a clean shutdown.
+    let unmounted = if readonly { 0 } else { check(unsafe { lwext4::oscar_unmount() }).err().unwrap_or(0) };
+    let result = if drain_error != 0 { drain_error } else { unmounted };
     if let (true, Some(service)) = (unmounting, service) {
-        let _ = sys::channel_write(service, &(-(result as i64)).to_le_bytes(), &[]);
+        let _ = sys::channel_write(service, &result.to_le_bytes(), &[]);
     }
-    0
+    i32::from(result != 0)
 }

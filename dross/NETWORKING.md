@@ -82,6 +82,18 @@ into its own buffers. Large transfers use repeated bounded operations. Shared
 memory can be added later with explicit release results; handle transfer alone
 does not establish exclusive access or stable input.
 
+`peek` uses the same bounded reply as `read` without consuming bytes. It does
+not clear readability. `take_error` atomically consumes the pending asynchronous
+socket error; INFO observes current state without consuming that error. A failed
+control-channel exchange remains a transport error.
+
+TCP option reads require INFO authority; writes require the separate CONFIGURE
+right (bit 128). The original rights retain their values; the complete stream
+grant is now 255. Options cover keepalive enablement, idle/interval seconds
+(1..=32767), probe count (1..=127), no-delay and IPv4 type of service (0..=255).
+Unknown IDs or out-of-range values fail. These operations change the engine's
+connection state rather than merely caching a client-side preference.
+
 ## Listening and shutdown
 
 `listen_tcp(local, listener_rights, accepted_rights, backlog, deadline)` returns
@@ -235,6 +247,34 @@ DNSSEC itself. Protocol details follow [RFC 1035](https://www.rfc-editor.org/rfc
 TLS belongs above a TCP connection and can be supplied by a separate library or
 service. Certificate validation, peer identity and authenticated shutdown have
 their own contracts; TCP connectivity alone does not establish them.
+
+## Native standard library and async clients
+
+The native Rust SDK consumes distinct bootstrap capabilities: `network` for
+UDP, `network-tcp` for TCP and `resolver` for name resolution. Cloned sockets
+share their open description, options and blocking mode. Blocking I/O releases
+the serial RPC lock while waiting, allowing another thread to use the same
+connection in the opposite direction. A failed RPC retires that connection;
+the SDK does not retry an uncertain write.
+
+`std::os::dross::net::SocketExt` exposes the actual blocking mode, non-clearing
+socket-error inspection and readiness subscription on an EventQueue capability.
+It does not expose the private socket RPC channel. Subscriptions belong to the
+queue and must be canceled before the socket is dropped. `TcpStreamExt` adds
+native nonblocking admission and typed keepalive settings. Readiness after
+admission is followed by error and peer-state checks before application I/O.
+
+The Mio adapter registers these native signals and rearms after WouldBlock.
+Its waker uses a bounded Channel. Socket2 retains explicit ownership of an
+unconnected native socket until admission; conversion to a std stream is
+fallible. Tokio and Hyper use that handoff without inventing descriptors or
+an unconnected std stream. Unsupported binding/options remain errors.
+
+`results/servo/network-x86-vm-2/`, `mio-x86-vm-3/`,
+`native-socket2-vm-1/` and `native-tokio-vm-1/` retain the source, original
+executables, audited VM logs and transport checks. The last cohort includes a
+real pooled HTTP response, concurrent connections and cancellation. It does
+not establish HTTPS certificate verification or complete browser acceptance.
 
 ## Service integration
 
