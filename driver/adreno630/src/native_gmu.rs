@@ -128,6 +128,8 @@ pub struct Native {
     gpu_domain: Option<Handle>,
     gpu_buffers: Vec<Buffer>,
     zap: Option<(Handle, Handle)>,
+    completed_boot_polls: [Option<u32>; 4],
+    loaded_gmu_version: Option<u32>,
 }
 impl Native {
     pub fn map(b: &Bootstrap) -> Result<Self, gmu::Error> {
@@ -172,6 +174,8 @@ impl Native {
             gpu_domain: None,
             gpu_buffers: Vec::new(),
             zap: None,
+            completed_boot_polls: [None; 4],
+            loaded_gmu_version: None,
         })
     }
     /// Enable a separate finite CP owner. This must run before GMU start;
@@ -244,6 +248,19 @@ impl hfi::Io for Native {
     }
     fn doorbell(&mut self) {
         self.gmu.write(scoped_offset(Space::Gmu, 0x5194), 1);
+    }
+    fn diagnostics(&mut self, d: &hfi::Diagnostics, error: Option<hfi::Error>) {
+        // Only copies retained by normal poll/queue reads; no MMIO here.
+        if error.is_some() {
+            let p = self.completed_boot_polls;
+            println!("GMU image DTCM version={:x?}", self.loaded_gmu_version);
+            println!("GMU completed FW_INIT={:x?} BOOT_OOB={:x?}", p[0], p[1]);
+            println!("GMU completed SPTPRAC={:x?} HFI_CTRL={:x?}", p[2], p[3]);
+        }
+        println!("HFI opcode={} seq={} sent={:08x} result={error:?}", d.opcode, d.sent >> 20, d.sent);
+        println!("HFI cmd observed={:?} published={:?}", d.command_indices, d.published_command_write);
+        println!("HFI rsp observed={:?} elapsed_ns={} stale={}", d.response_indices, d.elapsed_ns, d.stale_replies);
+        println!("HFI reply declared={} observed={} first4={:x?}", d.reply_words, d.reply_observed, d.reply);
     }
     fn now_ns(&mut self) -> u64 {
         sys::clock()
@@ -324,11 +341,35 @@ impl Hardware for Native {
     }
     fn reg_read(&mut self, space: Space, word: u32) -> u32 {
         assert!(self.lease.is_some(), "acknowledged kernel GPU power lease");
-        self.reg_window(space).read(scoped_offset(space, word))
+        let value = self.reg_window(space).read(scoped_offset(space, word));
+        if space == Space::Gmu && word == 0x2bf8 {
+            self.loaded_gmu_version = Some(value);
+        }
+        value
     }
     fn reg_write(&mut self, space: Space, word: u32, value: u32) {
         assert!(self.lease.is_some(), "acknowledged kernel GPU power lease");
         self.reg_window_mut(space).write(scoped_offset(space, word), value);
+    }
+    fn observe_poll(&mut self, space: Space, reg: u32, value: u32, complete: bool) {
+        if !complete {
+            println!("GMU poll failed {space:?}+{reg:x}={value:08x}");
+            return;
+        }
+        if space == Space::Gmu {
+            let slot = match reg {
+                0x501c => Some(0),
+                0x5192 => Some(1),
+                0x50d0 => Some(2),
+                0x5180 => Some(3),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                if self.completed_boot_polls[slot].is_none() {
+                    self.completed_boot_polls[slot] = Some(value);
+                }
+            }
+        }
     }
     fn device_barrier(&mut self) {
         io::device_fence();

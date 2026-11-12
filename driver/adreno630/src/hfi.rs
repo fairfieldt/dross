@@ -6,7 +6,7 @@
 pub const BYTES: usize = 16384;
 const WORDS: usize = BYTES / 4;
 const QWORDS: usize = 1024;
-const HEADER: usize = 7;
+const HEADER: usize = 6;
 const QHEADER: usize = 12;
 const READ: usize = 10;
 const WRITE: usize = 11;
@@ -22,6 +22,21 @@ pub enum Error {
     Firmware(u32),
 }
 
+/// Copies of values observed during the normal request path. Diagnostics never
+/// reread queues or MMIO after a failure, or extend the request deadline.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Diagnostics {
+    pub opcode: u8,
+    pub sent: u32,
+    pub elapsed_ns: u64,
+    pub command_indices: Option<(u32, u32)>,
+    pub response_indices: Option<(u32, u32)>,
+    pub published_command_write: Option<u32>,
+    pub reply: Option<[u32; 4]>,
+    pub reply_words: usize,
+    pub reply_observed: usize,
+    pub stale_replies: u32,
+}
 /// Memory operations must be volatile/device-visible, with explicit cache
 /// maintenance. `publish` cleans host changes before a release barrier;
 /// `acquire` invalidates firmware changes after an acquire barrier. Do not map
@@ -36,10 +51,12 @@ pub trait Io {
     fn doorbell(&mut self);
     fn now_ns(&mut self) -> u64;
     fn pause(&mut self);
+    fn diagnostics(&mut self, _: &Diagnostics, _: Option<Error>) {}
 }
 
 pub struct Hfi {
     sequence: u32,
+    diagnostics: Diagnostics,
 }
 
 impl Hfi {
@@ -68,14 +85,19 @@ impl Hfi {
             }
         }
         io.publish();
-        Ok(Self { sequence: 0 })
+        Ok(Self { sequence: 0, diagnostics: Diagnostics::default() })
     }
 
-    fn indices(io: &mut impl Io, q: usize) -> Result<(usize, usize), Error> {
+    fn indices(&mut self, io: &mut impl Io, q: usize) -> Result<(usize, usize), Error> {
         io.acquire();
         let h = HEADER + q * QHEADER;
         let r = io.read(h + READ) as usize;
         let w = io.read(h + WRITE) as usize;
+        if q == 0 {
+            self.diagnostics.command_indices = Some((r as u32, w as u32));
+        } else {
+            self.diagnostics.response_indices = Some((r as u32, w as u32));
+        }
         if io.read(h) != 1 || io.read(h + 3) != QWORDS as u32 || r >= QWORDS || w >= QWORDS {
             return Err(Error::CorruptQueue);
         }
@@ -84,7 +106,7 @@ impl Hfi {
 
     fn enqueue(&mut self, io: &mut impl Io, id: u8, payload: &[u32]) -> Result<u32, Error> {
         let count = payload.len().checked_add(1).filter(|n| *n <= 255).ok_or(Error::Message)?;
-        let (r, w) = Self::indices(io, 0)?;
+        let (r, w) = self.indices(io, 0)?;
         if (r + QWORDS - w - 1) % QWORDS < count {
             return Err(Error::Full);
         }
@@ -98,13 +120,14 @@ impl Hfi {
         // Payload visible before producer index, index visible before doorbell.
         io.publish();
         io.write(HEADER + WRITE, index as u32);
+        self.diagnostics.published_command_write = Some(index as u32);
         io.publish();
         io.doorbell();
         Ok(header)
     }
 
-    fn receive(io: &mut impl Io, out: &mut [u32; 255]) -> Result<usize, Error> {
-        let (r, w) = Self::indices(io, 1)?;
+    fn receive(&mut self, io: &mut impl Io, out: &mut [u32; 255]) -> Result<usize, Error> {
+        let (r, w) = self.indices(io, 1)?;
         let h = HEADER + QHEADER;
         if r == w {
             io.write(h + 8, 1);
@@ -113,12 +136,23 @@ impl Hfi {
         }
         let head = io.read(2 * QWORDS + r);
         let count = ((head >> 8) & 0xff) as usize;
+        self.diagnostics.reply = Some([head, 0, 0, 0]);
+        self.diagnostics.reply_words = count;
+        self.diagnostics.reply_observed = 1;
         if count == 0 || count > (w + QWORDS - r) % QWORDS {
             return Err(Error::CorruptQueue);
         }
         for (n, v) in out[..count].iter_mut().enumerate() {
             *v = io.read(2 * QWORDS + (r + n) % QWORDS);
         }
+        self.diagnostics.reply = Some([
+            out[0],
+            if count > 1 { out[1] } else { 0 },
+            if count > 2 { out[2] } else { 0 },
+            if count > 3 { out[3] } else { 0 },
+        ]);
+        self.diagnostics.reply_words = count;
+        self.diagnostics.reply_observed = count.min(4);
         io.write(h + READ, ((r + count) % QWORDS) as u32);
         io.publish();
         Ok(count)
@@ -135,17 +169,32 @@ impl Hfi {
         out: &mut [u32],
         timeout_ns: u64,
     ) -> Result<usize, Error> {
+        self.diagnostics = Diagnostics { opcode: id, ..Diagnostics::default() };
+        let result = self.request_inner(io, id, payload, out, timeout_ns);
+        io.diagnostics(&self.diagnostics, result.err());
+        result
+    }
+    fn request_inner(
+        &mut self,
+        io: &mut impl Io,
+        id: u8,
+        payload: &[u32],
+        out: &mut [u32],
+        timeout_ns: u64,
+    ) -> Result<usize, Error> {
         if timeout_ns == 0 {
             return Err(Error::Timeout);
         }
         let started = io.now_ns();
         let sent = self.enqueue(io, id, payload)?;
+        self.diagnostics.sent = sent;
         let mut message = [0u32; 255];
         loop {
-            if io.now_ns().wrapping_sub(started) >= timeout_ns {
+            self.diagnostics.elapsed_ns = io.now_ns().wrapping_sub(started);
+            if self.diagnostics.elapsed_ns >= timeout_ns {
                 return Err(Error::Timeout);
             }
-            let n = Self::receive(io, &mut message)?;
+            let n = self.receive(io, &mut message)?;
             if n == 0 {
                 io.pause();
                 continue;
@@ -157,8 +206,12 @@ impl Hfi {
             if opcode != 126 || n < 3 || (message[0] >> 16) & 0xf != 2 {
                 return Err(Error::Message);
             }
-            // Match opcode AND sequence, rather than accepting unrelated acknowledgements.
-            if message[1] != sent {
+            // R11 receive_ack_msg correlates ret_hdr.id + ret_hdr.seqnum.
+            // Firmware omits echoed length/type fields (actual INIT reply
+            // ret_hdr00100000 vs sent00100500); they are not correlation keys.
+            // The actual response opcode/type/declared length were checked above.
+            if (message[1] ^ sent) & 0xfff000ff != 0 {
+                self.diagnostics.stale_replies = self.diagnostics.stale_replies.saturating_add(1);
                 continue;
             }
             if message[2] != 0 {
@@ -183,10 +236,30 @@ mod tests {
         reply: bool,
         published: bool,
         dirty: bool,
+        diagnostic: Option<(Diagnostics, Option<Error>)>,
+        echo_mask: u32,
+        echo_xor: u32,
+        ack_type: u32,
+        ack_error: u32,
+        ack_seq: u32,
+        ack_payload: u32,
     }
     impl Fake {
         fn new() -> Self {
-            Self { memory: [0; WORDS], now: 0, reply: false, published: false, dirty: false }
+            Self {
+                memory: [0; WORDS],
+                now: 0,
+                reply: false,
+                published: false,
+                dirty: false,
+                diagnostic: None,
+                echo_mask: u32::MAX,
+                echo_xor: 0,
+                ack_type: 2,
+                ack_error: 0,
+                ack_seq: 0,
+                ack_payload: 0x10203,
+            }
         }
     }
     impl Io for Fake {
@@ -211,11 +284,22 @@ mod tests {
                 let cmd = self.memory[QWORDS + self.memory[HEADER + READ] as usize];
                 let h = HEADER + QHEADER;
                 let w = self.memory[h + WRITE] as usize;
-                for (n, v) in [(2 << 16) | (4 << 8) | 126, cmd, 0, 0x10203].into_iter().enumerate() {
+                for (n, v) in [
+                    (self.ack_seq << 20) | (self.ack_type << 16) | (4 << 8) | 126,
+                    (cmd & self.echo_mask) ^ self.echo_xor,
+                    self.ack_error,
+                    self.ack_payload,
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     self.memory[2 * QWORDS + (w + n) % QWORDS] = v;
                 }
                 self.memory[h + WRITE] = ((w + 4) % QWORDS) as u32;
             }
+        }
+        fn diagnostics(&mut self, d: &Diagnostics, error: Option<Error>) {
+            self.diagnostic = Some((*d, error));
         }
         fn now_ns(&mut self) -> u64 {
             self.now
@@ -244,6 +328,51 @@ mod tests {
         io.now = u64::MAX - 2;
         assert_eq!(hfi.request(&mut io, 1, &[0], &mut [], 5), Err(Error::Timeout));
         assert_eq!(io.now, 2);
+        let (d, e) = io.diagnostic.unwrap();
+        assert_eq!(e, Some(Error::Timeout));
+        assert_eq!((d.opcode, d.sent >> 20, d.elapsed_ns), (1, 1, 5));
+        assert_eq!(d.command_indices, Some((0, 0)));
+        assert_eq!(d.published_command_write, Some(2));
+        assert_eq!(d.response_indices, Some((0, 0)));
+        assert_eq!(d.reply, None);
+    }
+    #[test]
+    fn actual_oem_init_ack_omits_echoed_length_but_keeps_id_and_sequence() {
+        let mut io = Fake::new();
+        let mut hfi = Hfi::init(&mut io, 0x60010000).unwrap();
+        io.reply = true;
+        io.echo_mask = 0xfff000ff;
+        io.ack_seq = 1;
+        io.ack_payload = 0x0c550e55;
+        let mut out = [0u32; 16];
+        assert_eq!(hfi.request(&mut io, 0, &[0, 0x60020000, 16384, 1], &mut out, 5), Ok(1));
+        let (d, e) = io.diagnostic.unwrap();
+        assert_eq!(e, None);
+        assert_eq!(d.sent, 0x00100500);
+        assert_eq!(d.reply, Some([0x0012047e, 0x00100000, 0, 0x0c550e55]));
+        assert_eq!(d.stale_replies, 0);
+        assert_eq!(out[0], 0x0c550e55);
+    }
+    #[test]
+    fn masked_echo_still_rejects_wrong_opcode_or_sequence_and_bad_reply_type_or_status() {
+        for xor in [1, 1 << 20] {
+            let mut io = Fake::new();
+            let mut h = Hfi::init(&mut io, 0x60010000).unwrap();
+            io.reply = true;
+            io.echo_mask = 0xfff000ff;
+            io.echo_xor = xor;
+            assert_eq!(h.request(&mut io, 0, &[0, 0, 0, 1], &mut [0; 16], 5), Err(Error::Timeout));
+            assert_eq!(io.diagnostic.unwrap().0.stale_replies, 1);
+        }
+        for (kind, status, want) in [(1, 0, Error::Message), (2, 7, Error::Firmware(7))] {
+            let mut io = Fake::new();
+            let mut h = Hfi::init(&mut io, 0x60010000).unwrap();
+            io.reply = true;
+            io.echo_mask = 0xfff000ff;
+            io.ack_type = kind;
+            io.ack_error = status;
+            assert_eq!(h.request(&mut io, 0, &[0, 0, 0, 1], &mut [0; 16], 5), Err(want));
+        }
     }
     #[test]
     fn reject_dma_truncation_queue_corruption_and_full_ring() {
@@ -265,6 +394,28 @@ mod tests {
     }
 }
 
+/// Exact legacy perf-table payload, excluding its header. Fixed dimensions
+/// match Linux a6xx_hfi_msg_perf_table_v1 and R11 hfi_dcvstable_cmd.
+pub fn performance_table(
+    gpu: &[qcom_platform::adreno::Level],
+    gmu: &[qcom_platform::adreno::Level],
+) -> Result<[u32; 42], Error> {
+    if gpu.len() > 16 || gmu.len() > 4 {
+        return Err(Error::Message);
+    }
+    let mut perf = [0u32; 42];
+    perf[0] = gpu.len() as u32;
+    perf[1] = gmu.len() as u32;
+    for (i, l) in gpu.iter().enumerate() {
+        perf[2 + i * 2] = l.vote;
+        perf[3 + i * 2] = l.khz;
+    }
+    for (i, l) in gmu.iter().enumerate() {
+        perf[34 + i * 2] = l.vote;
+        perf[35 + i * 2] = l.khz;
+    }
+    Ok(perf)
+}
 /// SDM845 legacy GMU bandwidth table, excluding the message header. Values and
 /// fixed dimensions follow Linux a6xx_build_bw_table. Kept separate for a
 /// compiled-upstream-C byte comparison in tools/check-source.py.

@@ -10,6 +10,12 @@ use dross_abi::vm;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use qcom_platform::{cmd_db::Database, native::CommandDbMapping};
 dross_rt::main!(main);
+fn park_uncertain() -> ! {
+    println!("adreno630: uncertain live GMU; process and DMA context held until finite recovery");
+    loop {
+        sys::yield_now();
+    }
+}
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("A630 GMU bootstrap");
     let module = boot.handle("gmu").expect("verified A630 firmware module");
@@ -29,13 +35,16 @@ fn main(handle: Handle) -> i32 {
     let adapter = native::Native::map(&boot).expect("scoped GMU/GPUCC/RSC grants");
     let mut owner = gmu::Owner::new(adapter);
     if let Err(e) = owner.start(image, &config) {
-        println!("adreno630: GMU boot failed {e:?}; owner and DMA retained until reset");
+        println!("adreno630: GMU boot failed {e:?}");
+        if matches!(e, gmu::Error::Hfi(_) | gmu::Error::Timeout(..) | gmu::Error::Dcvs(_)) {
+            park_uncertain();
+        }
         return 1;
     }
     println!("adreno630: real GMU firmware and HFI boot succeeded; no GPU command submitted");
     if let Err(e) = owner.stop() {
-        println!("adreno630: GMU stop uncertain {e:?}; ownership retained until reset");
-        return 1;
+        println!("adreno630: GMU stop uncertain {e:?}");
+        park_uncertain();
     }
     println!("adreno630: GMU slumber/reset proven; shared power votes retained until system reset");
     0

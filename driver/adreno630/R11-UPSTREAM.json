@@ -103,5 +103,19 @@
     "sha256": "b23a0accc15e9317301849180459d8f1074df482a0739fce0d7f8459135e6bf7",
     "path": "drivers/clk/qcom/gdsc.c",
     "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/gpu/msm/kgsl_hfi.c",
+    "bytes": 16186,
+    "sha256": "533721f8e406e5f0ba07ef879f3631f5a0d72de6a7ca141ad7f149259018b7fc",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "drivers/gpu/msm/kgsl_hfi.c"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/gpu/msm/kgsl_hfi.h",
+    "bytes": 9165,
+    "sha256": "715bdb95d843fd30c360d1f105c401cf639cd9f5278f09c9dac76409100d0dc0",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "drivers/gpu/msm/kgsl_hfi.h"
   }
 ]

@@ -59,6 +59,7 @@ pub trait Hardware: hfi::Io {
     fn reg_read(&mut self, space: Space, word: u32) -> u32;
     fn reg_write(&mut self, space: Space, word: u32, value: u32);
     fn device_barrier(&mut self);
+    fn observe_poll(&mut self, _space: Space, _reg: u32, _value: u32, _complete: bool) {}
     fn delay_us(&mut self, us: u32);
     /// Prove the GPU ring has stopped issuing work before taking its rails down.
     fn gpu_quiescent(&mut self) -> Result<(), Error>;
@@ -100,10 +101,13 @@ impl<I: Hardware> Owner<I> {
     fn poll(&mut self, space: Space, reg: u32, mask: u32, want: u32, timeout_us: u32) -> Result<(), Error> {
         let start = self.io.now_ns();
         loop {
-            if self.read(space, reg) & mask == want {
+            let value = self.read(space, reg);
+            if value & mask == want {
+                self.io.observe_poll(space, reg, value, true);
                 return Ok(());
             }
             if self.io.now_ns().wrapping_sub(start) >= timeout_us as u64 * 1000 {
+                self.io.observe_poll(space, reg, value, false);
                 return Err(Error::Timeout(space, reg));
             }
             self.io.delay_us(1);
@@ -286,17 +290,7 @@ impl<I: Hardware> Owner<I> {
             .map_err(Error::Hfi)?;
         hfi.request(&mut *self.io, 1, &[(1 << 28) | (1 << 19) | (1 << 17)], &mut response, timeout)
             .map_err(Error::Hfi)?;
-        let mut perf = [0u32; 42];
-        perf[0] = c.gpu_levels.len() as u32;
-        perf[1] = c.gmu_levels.len() as u32;
-        for (i, level) in c.gpu_levels.iter().enumerate() {
-            perf[2 + i * 2] = level.vote;
-            perf[3 + i * 2] = level.khz;
-        }
-        for (i, level) in c.gmu_levels.iter().enumerate() {
-            perf[34 + i * 2] = level.vote;
-            perf[35 + i * 2] = level.khz;
-        }
+        let perf = hfi::performance_table(c.gpu_levels, c.gmu_levels).map_err(Error::Hfi)?;
         hfi.request(&mut *self.io, 4, &perf, &mut response, timeout).map_err(Error::Hfi)?;
         hfi.request(&mut *self.io, 3, &hfi::bandwidth_table(), &mut response, timeout).map_err(Error::Hfi)?;
         hfi.request(&mut *self.io, 5, &[], &mut response, timeout).map_err(Error::Hfi)?;
@@ -472,15 +466,15 @@ mod tests {
         fn publish(&mut self) {}
         fn acquire(&mut self) {}
         fn doorbell(&mut self) {
-            let read = self.mem[7 + 10] as usize;
+            let read = self.mem[6 + 10] as usize;
             let cmd = self.mem[1024 + read];
             let words = ((cmd >> 8) & 255) as usize;
-            self.mem[7 + 10] = ((read + words) % 1024) as u32;
-            let w = self.mem[7 + 12 + 11] as usize;
+            self.mem[6 + 10] = ((read + words) % 1024) as u32;
+            let w = self.mem[6 + 12 + 11] as usize;
             for (n, v) in [(2 << 16) | (3 << 8) | 126, cmd, 0].into_iter().enumerate() {
                 self.mem[2048 + (w + n) % 1024] = v;
             }
-            self.mem[7 + 12 + 11] = ((w + 3) % 1024) as u32;
+            self.mem[6 + 12 + 11] = ((w + 3) % 1024) as u32;
         }
         fn now_ns(&mut self) -> u64 {
             self.now

@@ -10,6 +10,14 @@ use dross_abi::vm;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use qcom_platform::{cmd_db::Database, native::CommandDbMapping};
 dross_rt::main!(main);
+fn park_uncertain() -> ! {
+    // Keep the process, domain objects and current translations alive. Exiting
+    // would close the domains before the independently armed finite reset.
+    println!("adreno630: uncertain live GPU; process and DMA contexts held until finite recovery");
+    loop {
+        sys::yield_now();
+    }
+}
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("A630 GMU bootstrap");
     let module = boot.handle("gmu").expect("verified A630 firmware module");
@@ -37,7 +45,10 @@ fn main(handle: Handle) -> i32 {
     adapter.enable_cp(&boot).expect("separate GPU DMA and fixed signed-ZAP authority");
     let mut owner = gmu::Owner::new(adapter);
     if let Err(e) = owner.start(image, &config) {
-        println!("adreno630: GMU boot failed {e:?}; owner and DMA retained until reset");
+        println!("adreno630: GMU boot failed {e:?}");
+        if matches!(e, gmu::Error::Hfi(_) | gmu::Error::Timeout(..) | gmu::Error::Dcvs(_)) {
+            park_uncertain();
+        }
         return 1;
     }
     println!("adreno630: real GMU firmware and HFI boot succeeded; beginning CP bootstrap");
@@ -45,31 +56,31 @@ fn main(handle: Handle) -> i32 {
         Ok(ready) => ready,
         Err(e) => {
             println!("adreno630: GPU CP bootstrap failed {e:?}; custody retained until reset");
-            return 1;
+            park_uncertain();
         }
     };
     let destination = match owner.with_gpu_hold(|io| io.cp_destination()) {
         Ok(destination) => destination,
         Err(e) => {
             println!("adreno630: owned CP destination missing {e:?}");
-            return 1;
+            park_uncertain();
         }
     };
     if let Err(e) =
         gpu_core::memory_write(&mut owner, &mut ready, destination, &[0xa630cafe, 0x12345678, 0xfacebeef, 0x06030001])
     {
         println!("adreno630: CP memory/fence proof failed {e:?}; custody retained until reset");
-        return 1;
+        park_uncertain();
     }
     println!("adreno630: GPU CP wrote4 owned words; fresh cache-flush fence and NC CPU readback match");
     println!("adreno630: CP proof passed; shader and raster acceleration remain untested");
     if let Err(e) = gpu_core::halt(&mut owner, &mut ready) {
         println!("adreno630: CP halt uncertain {e:?}; custody retained until reset");
-        return 1;
+        park_uncertain();
     }
     if let Err(e) = owner.stop() {
         println!("adreno630: GMU stop uncertain {e:?}; ownership retained until reset");
-        return 1;
+        park_uncertain();
     }
     println!("adreno630: GMU slumber/reset proven; shared power votes retained until system reset");
     0
