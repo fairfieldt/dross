@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One read-only Q6CORE GET_STATE query. Pure wire/deadline state, no transport
 //! or boot authority. Native use still requires the actual ADSP/LPASS/APR owner.
-//! Matching R11 q6core.c uses a 100 ms response bound and returns one raw u32.
+//! Matching R11 q6core.c uses a 100 ms response bound and returns the first raw
+//! payload u32.
 use crate::{
     Error, Result,
     apr::{self, Header},
@@ -82,7 +83,8 @@ impl Query {
     }
     /// Return the observed raw AVCS state. Zero, unknown or nonzero values are
     /// never converted into an audio-readiness claim by this wire codec.
-    /// BASIC_RESULT(status0), ACCEPTED and events cannot substitute for state.
+    /// BASIC_RESULT(status0), ACCEPTED and other events cannot substitute for
+    /// the state response, which may come as a response or an event.
     pub fn response(&mut self, now_us: u64, packet: &[u8]) -> Result<Option<u32>> {
         self.no_reply(now_us)?;
         let h = match Header::parse(packet) {
@@ -101,6 +103,20 @@ impl Query {
         if h.opcode == 0x130d7 {
             return self.fail(Error::Poisoned);
         }
+        let payload = h.payload(packet);
+        // R11 aprv2_core_fn_q and Linux q6core_callback act on the opcode
+        // alone; the ADSP sends this response as message type 0 (event),
+        // results/oneplus-6/port-20261111/adsp-apr-2. The token must match.
+        if h.opcode == STATE_RESPONSE {
+            // R11 q6core.c refuses only payload_size < 4 and reads payload[0];
+            // Linux q6core.c reads the first payload word too.
+            if h.message_type > 1 || h.token != self.token || payload.len() < 4 {
+                return self.fail(Error::Malformed);
+            }
+            let raw = apr::u32_at(payload, 0);
+            self.phase = Phase::Observed(raw);
+            return Ok(Some(raw));
+        }
         if h.message_type == 0 {
             return Ok(None);
         }
@@ -111,21 +127,16 @@ impl Query {
             return Ok(None);
         }
         if h.opcode == apr::BASIC_RESULT {
-            if packet.len() != apr::HEADER + 8 || apr::u32_at(packet, apr::HEADER) != GET_STATE {
+            if payload.len() != 8 || apr::u32_at(payload, 0) != GET_STATE {
                 return self.fail(Error::Malformed);
             }
-            let status = apr::u32_at(packet, apr::HEADER + 4);
+            let status = apr::u32_at(payload, 4);
             if status != 0 {
                 return self.fail(Error::Dsp(status));
             }
             return Ok(None);
         }
-        if h.opcode != STATE_RESPONSE || packet.len() != apr::HEADER + 4 {
-            return self.fail(Error::Malformed);
-        }
-        let raw = apr::u32_at(packet, apr::HEADER);
-        self.phase = Phase::Observed(raw);
-        Ok(Some(raw))
+        self.fail(Error::Malformed)
     }
 }
 
@@ -156,13 +167,54 @@ mod tests {
             assert_eq!(q.response(1, &packet(apr::BASIC_RESULT, &ack)), Ok(None));
             assert_eq!(q.phase(), Phase::Pending);
             assert_eq!(q.response(2, &packet(0x100be, &[])), Ok(None));
-            let mut event = packet(STATE_RESPONSE, &state.to_le_bytes());
-            event[1] = 0;
-            assert_eq!(q.response(3, &event), Ok(None));
+            let mut other = packet(0x1290e, &state.to_le_bytes());
+            other[1] = 0;
+            assert_eq!(q.response(3, &other), Ok(None), "an unrelated event is not the state");
             assert_eq!(q.response(4, &packet(STATE_RESPONSE, &state.to_le_bytes())), Ok(Some(state)));
             assert_eq!(q.phase(), Phase::Observed(state));
             assert_eq!(q.take_request(5), Err(Error::Busy));
         }
+    }
+    /// The ADSP's reply in adsp-apr-2, as read from the console: APR version 1,
+    /// 8-word header (12 optional bytes), message type 0, token 1, state 1.
+    pub(crate) const PHONE_REPLY: [u8; 36] = [
+        0x81, 0x00, 0x24, 0x00, 0x03, 0x04, 0x00, 0x00, 0x03, 0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x29,
+        0x01, 0x00, 0x02, 0x01, 0x00, 0x04, 0x0b, 0x9c, 0x9f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    ];
+    #[test]
+    fn phone_reply_with_version1_8_word_header_and_event_type_gives_state_1() {
+        let h = Header::parse(&PHONE_REPLY).unwrap();
+        assert_eq!((h.version, h.header_bytes, h.message_type, h.token, h.opcode), (1, 32, 0, 1, STATE_RESPONSE));
+        assert_eq!(h.payload(&PHONE_REPLY), &[1, 0, 0, 0]);
+        let mut q = Query::new(1, 0).unwrap();
+        q.take_request(0).unwrap();
+        assert_eq!(q.response(1, &PHONE_REPLY), Ok(Some(1)));
+        assert_eq!(q.phase(), Phase::Observed(1));
+        // Every other check still holds on this packet.
+        for (at, value) in [(12, 2), (4, 4), (5, 5), (9, 4), (6, 1), (10, 1), (1, 2), (1, 3)] {
+            let mut b = PHONE_REPLY;
+            b[at] = value;
+            let mut q = Query::new(1, 0).unwrap();
+            q.take_request(0).unwrap();
+            assert!(q.response(1, &b).is_err(), "byte {at} = {value}");
+            assert_eq!(q.phase(), Phase::Uncertain);
+        }
+        // A header that leaves no state word is refused.
+        let mut b = PHONE_REPLY;
+        b[0] = 0x91;
+        let mut q = Query::new(1, 0).unwrap();
+        q.take_request(0).unwrap();
+        assert_eq!(q.response(1, &b), Err(Error::Malformed));
+    }
+    #[test]
+    fn longer_state_payload_reads_the_first_word_and_short_one_fails() {
+        let mut long = 2u32.to_le_bytes().to_vec();
+        long.extend_from_slice(&[0xee; 8]);
+        let mut q = query();
+        assert_eq!(q.response(1, &packet(STATE_RESPONSE, &long)), Ok(Some(2)));
+        let mut q = query();
+        assert_eq!(q.response(1, &packet(STATE_RESPONSE, &[1, 0])), Err(Error::Malformed));
+        assert_eq!(q.phase(), Phase::Uncertain);
     }
     #[test]
     fn unsupported_is_not_readiness() {

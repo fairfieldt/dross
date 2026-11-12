@@ -8,6 +8,9 @@ pub const RX_FIFO_ITEM: u16 = 480;
 pub const FIFO_BYTES: usize = 16 * 1024;
 pub const PACKET_LIMIT: usize = 64 * 1024;
 const INTENT_LIMIT: usize = 64;
+/// Largest INTENT command the APR edge parses: as many pairs as fit a FIFO.
+/// Linux qcom_glink_handle_intent has no count limit of its own.
+pub const APR_INTENTS_PER_COMMAND: usize = (FIFO_BYTES - 8) / 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
@@ -33,6 +36,10 @@ impl Header {
 /// Required bytes including 8-byte FIFO alignment. `prefix` need only have
 /// eight bytes, or sixteen for data. A partial command must stay unconsumed.
 pub fn wire_size(prefix: &[u8]) -> Result<usize> {
+    wire_size_with(prefix, INTENT_LIMIT)
+}
+/// `wire_size` with a different limit on intents per INTENT command.
+pub fn wire_size_with(prefix: &[u8], intents: usize) -> Result<usize> {
     let h = Header::parse(prefix)?;
     let size = match h.command {
         0 | 1 | 3 | 4 | 6 | 7 | 8 | 11 | 13 | 14 | 15 => 8,
@@ -43,7 +50,7 @@ pub fn wire_size(prefix: &[u8]) -> Result<usize> {
             8 + h.value as usize
         }
         5 => {
-            if h.value as usize > INTENT_LIMIT {
+            if h.value as usize > intents {
                 return Err(Error::Length);
             }
             8 + 8 * h.value as usize
@@ -75,6 +82,19 @@ impl Profile {
         // APR R11 apr_tal.h/apr_tal_glink.c: 20 x APR_MAX_BUF(512).
         // Source qualification: results/oneplus-6/port-20261111/audio/.
         match self { Self::Ipcrtr => (5, 1024), Self::AprAudio => (20, 512) }
+    }
+    /// Linux qcom_glink_native.c drops commands for channels it has no
+    /// endpoint on ("intents for non-existing channel", "Data on non-existing
+    /// channel", ...) and only logs a remote intent it cannot store ("failed
+    /// to store remote intent"). The ADSP opens five other channels and
+    /// announces more than 64 intents on apr_audio_svc, one per command
+    /// (results/oneplus-6/port-20261111/adsp-apr-1). The modem profile keeps
+    /// its strict checks, unchanged from the runs that work on the phone.
+    fn linux_tolerant(self) -> bool {
+        matches!(self, Self::AprAudio)
+    }
+    fn intents_per_command(self) -> usize {
+        if self.linux_tolerant() { APR_INTENTS_PER_COMMAND } else { INTENT_LIMIT }
     }
     fn packet_limit(self) -> usize {
         match self { Self::Ipcrtr => PACKET_LIMIT, Self::AprAudio => 512 }
@@ -139,6 +159,8 @@ pub struct Endpoint {
     local_intents: Vec<LocalIntent>,
     remote_intents: Vec<RemoteIntent>,
     intent_requested: bool,
+    ignored_intents: u32,
+    foreign_commands: u32,
 }
 impl Endpoint {
     /// Only construct after the platform proves ownership of a fresh SMEM edge epoch.
@@ -166,10 +188,36 @@ impl Endpoint {
             local_intents: Vec::new(),
             remote_intents: Vec::new(),
             intent_requested: false,
+            ignored_intents: 0,
+            foreign_commands: 0,
         })
     }
     pub fn state(&self) -> State {
         self.state
+    }
+    /// Features after VERSION negotiation (or those still offered).
+    pub fn features(&self) -> u32 {
+        self.features
+    }
+    /// The remote acknowledged our OPEN.
+    pub fn open_acked(&self) -> bool {
+        self.open_acked
+    }
+    /// The remote's id for this channel, once it opened it.
+    pub fn remote_id(&self) -> Option<u16> {
+        self.remote
+    }
+    /// Remote intents announced but not stored (APR profile only).
+    pub fn ignored_intents(&self) -> u32 {
+        self.ignored_intents
+    }
+    /// Commands for channels this endpoint does not serve, dropped (APR profile only).
+    pub fn foreign_commands(&self) -> u32 {
+        self.foreign_commands
+    }
+    /// Remote intents not in use: send admission only, not delivery.
+    pub fn free_remote_intents(&self) -> usize {
+        self.remote_intents.iter().filter(|i| !i.in_use).count()
     }
     /// All outgoing intents received their actual matching command6/14. This
     /// is GLINK completion, not a QMI/media ACK or permission to reclaim memory.
@@ -221,12 +269,24 @@ impl Endpoint {
     }
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Effects> {
         let h = Header::parse(bytes)?;
-        if wire_size(bytes)? != bytes.len() {
+        if wire_size_with(bytes, self.profile.intents_per_command())? != bytes.len() {
             return Err(Error::Length);
         }
         let mut out = Effects::new();
         if self.state == State::Closed {
             return Err(Error::Uncertain);
+        }
+        if self.profile.linux_tolerant() {
+            let ours = match h.command {
+                3 | 5 | 6 | 7 | 8 | 9 | 12 | 14 | 15 => self.remote == Some(h.channel),
+                11 => h.channel == self.local,
+                _ => true,
+            };
+            if !ours {
+                self.foreign_commands = self.foreign_commands.saturating_add(1);
+                out.event = Event::OtherChannel;
+                return Ok(out);
+            }
         }
         match h.command {
             0 => {
@@ -276,6 +336,25 @@ impl Endpoint {
                     return Err(Error::Correlation);
                 }
                 self.open_acked = true;
+            }
+            5 if self.profile.linux_tolerant() => {
+                // Linux stores each pair with idr_alloc, also before the
+                // channel is fully open, and logs one it cannot store. Keep at
+                // most INTENT_LIMIT; a duplicate id, a size this endpoint
+                // could never use or one over the limit is counted and ignored.
+                for pair in bytes[8..].chunks_exact(8) {
+                    let size = le32(&pair[..4])? as usize;
+                    let id = le32(&pair[4..])?;
+                    if size == 0
+                        || size > PACKET_LIMIT
+                        || self.remote_intents.len() >= INTENT_LIMIT
+                        || self.remote_intents.iter().any(|i| i.id == id)
+                    {
+                        self.ignored_intents = self.ignored_intents.saturating_add(1);
+                        continue;
+                    }
+                    self.remote_intents.push(RemoteIntent { id, size, in_use: false });
+                }
             }
             5 => {
                 self.remote_channel(h)?;

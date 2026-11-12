@@ -74,9 +74,18 @@ fn strict_apr_header_bounds_and_reserved_bits() {
     for n in 0..20 {
         assert_eq!(apr::Header::parse(&p[..n]), Err(Error::Malformed));
     }
+    // Version 1 is accepted (Linux/R11: ver <= APR_PKT_VER + 1); 2 is not.
     p[0] |= 1;
+    assert_eq!(apr::Header::parse(&p).unwrap().version, 1);
+    p[0] ^= 3;
     assert_eq!(apr::Header::parse(&p), Err(Error::Malformed));
-    p[0] &= !1;
+    p[0] &= !2;
+    // Header length: under 5 words, or longer than the packet, is refused.
+    for (field, ok) in [(0x40u8, false), (0x60, true), (0xf0, false), (0x00, false)] {
+        p[0] = field;
+        assert_eq!(apr::Header::parse(&p).is_ok(), ok, "{field:#x}");
+    }
+    p[0] = 0x50;
     p[1] |= 4;
     assert_eq!(apr::Header::parse(&p), Err(Error::Malformed));
     p[1] &= !4;
