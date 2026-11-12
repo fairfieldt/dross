@@ -638,8 +638,17 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         }
     }
 
-    pub fn owner_stopping(&self) -> bool {
-        self.stopping
+    /// Only the private owner channel calls this, between serialized passes.
+    pub fn owner_stop_request(
+        &mut self,
+        stop: &mut crate::owner_stop::OwnerStop,
+        request: &[u8],
+    ) -> Option<[u8; 16]> {
+        if !stop.request(request) {
+            return None;
+        }
+        self.begin_owner_stop();
+        Some(stop.reply(self.owner_realms_empty()))
     }
     pub fn owner_realms_empty(&self) -> bool {
         self.peers.is_empty()

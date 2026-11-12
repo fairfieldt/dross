@@ -15,6 +15,8 @@ use dross_rt::{
 };
 #[path = "broker_backend.rs"]
 mod backend;
+#[path = "../src/owner_stop.rs"]
+mod owner_stop;
 #[path = "../src/broker.rs"]
 mod broker;
 #[path = "../src/rpc.rs"]

@@ -471,7 +471,7 @@ fn owner_stop_closes_all_admission_and_retains_every_realm_until_verified() {
     let reads = b.io.reads.clone();
     b.begin_owner_stop();
     b.begin_owner_stop();
-    assert!(b.owner_stopping());
+    assert!(b.stopping);
     b.step(10);
     assert_eq!(b.io.reads, reads);
     assert!(b.add_factory(Endpoint(99)).is_err());
@@ -486,4 +486,77 @@ fn owner_stop_closes_all_admission_and_retains_every_realm_until_verified() {
     }
     assert!(b.owner_realms_empty());
     assert!(b.add_factory(Endpoint(100)).is_err());
+}
+
+#[test]
+fn private_stop_rejects_stale_epoch_preserves_normal_apps_then_drains_uncertain_realms() {
+    let (mut b, factory) = setup();
+    let (realm, ep) = child(&mut b);
+    let mut stop = crate::owner_stop::OwnerStop::new(7).unwrap();
+    let mut request = *b"AGXSTOP1........";
+    request[8..].copy_from_slice(&8u64.to_le_bytes());
+    assert!(b.owner_stop_request(&mut stop, &request).is_none());
+    assert!(!b.stopping);
+    b.io.call(ep, 1, Request::Hello);
+    drive(&mut b, 0);
+    assert!(matches!(b.io.replies[0].result, Ok(Body::Hello(_))));
+    b.backend.unknown_create = true;
+    b.io.call(
+        ep,
+        2,
+        Request::VmCreate {
+            kernel_start: (1 << 39) - (32 << 30),
+            kernel_end: 1 << 39,
+        },
+    );
+    drive(&mut b, 1);
+    assert!(!b.backend.all_released());
+    // An unpublished CONNECT child is also retained by the quiescence gate.
+    b.io.busy_open.insert(1);
+    b.io.input(1, Incoming::Connect);
+    b.step(2);
+    assert_eq!(b.admitted(), 3);
+    request[8..].copy_from_slice(&7u64.to_le_bytes());
+    let reply = b.owner_stop_request(&mut stop, &request).unwrap();
+    assert_eq!(i64::from_le_bytes(reply[8..].try_into().unwrap()), -16);
+    let reads = b.io.reads.clone();
+    let replies = b.io.replies.len();
+    drive(&mut b, SEND_NS * 2);
+    assert_eq!(b.io.reads, reads);
+    assert_eq!(b.io.replies.len(), replies);
+    assert_eq!(b.admitted(), 3);
+    for id in [factory, realm] {
+        assert_eq!(b.owner_release_after_quiescence(id), Err(-16));
+    }
+    assert!(!b.backend.all_released());
+    b.backend.quiescent = true;
+    let realms: Vec<_> = b.peers().map(|p| p.realm).collect();
+    for id in realms {
+        b.owner_release_after_quiescence(id).unwrap();
+    }
+    assert!(b.backend.all_released());
+    let reply = b.owner_stop_request(&mut stop, &request).unwrap();
+    assert_eq!(i64::from_le_bytes(reply[8..].try_into().unwrap()), -95);
+    assert!(b.add_factory(Endpoint(99)).is_err());
+}
+
+#[test]
+fn stop_between_receive_and_dispatch_cannot_publish_queued_work() {
+    let (mut b, _) = setup();
+    let (_, ep) = child(&mut b);
+    b.io.call(
+        ep,
+        1,
+        Request::VmCreate {
+            kernel_start: (1 << 39) - (32 << 30),
+            kernel_end: 1 << 39,
+        },
+    );
+    b.step(1); // Receive/enqueue only; dispatch is in the next broker pass.
+    assert!(b.backend.pins.is_empty());
+    b.begin_owner_stop();
+    drive(&mut b, 2);
+    assert!(b.backend.pins.is_empty());
+    assert!(b.io.replies.is_empty());
+    assert_eq!(b.admitted(), 2);
 }

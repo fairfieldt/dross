@@ -79,11 +79,12 @@ fn run(
         let mut request = [0u8; 16];
         if sys::channel_read(control.as_handle().as_raw(), &mut request, &mut [], now)
             == Ok((16, 0))
-            && stop.request(&request)
         {
-            broker.begin_owner_stop();
-            let reply = stop.reply(broker.owner_realms_empty());
-            let _ = sys::channel_write(control.as_handle().as_raw(), &reply, &[]);
+            if let Some(reply) = broker.owner_stop_request(&mut stop, &request) {
+                // Atomic, nonblocking send: backpressure cannot stall progress.
+                // Init may retry; a dropped reply never restores admission.
+                let _ = sys::channel_write(control.as_handle().as_raw(), &reply, &[]);
+            }
         }
         if let Err(error) = broker.backend_mut().owner_step(now) {
             println!(
@@ -167,6 +168,15 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
     let endpoint = private_endpoint(boot, "factory")?;
     let control = private_endpoint(boot, "owner-stop")?;
+    if boot
+        .values
+        .iter()
+        .filter(|(key, _)| key == "owner-stop-epoch")
+        .count()
+        != 1
+    {
+        return Err(Error::InvalidArgs);
+    }
     let stop_epoch = boot
         .value_u64("owner-stop-epoch")
         .filter(|epoch| *epoch != 0)

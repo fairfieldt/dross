@@ -366,15 +366,12 @@ fn drain_graphics() -> bool {
         // Process authority and the complete epoch until watchdog/reset.
         for (_, _process, control) in owners.iter().filter(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
             let epoch = AGX_STOP_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
-            let mut request = [0u8; 16];
-            request[..8].copy_from_slice(b"AGXSTOP1");
-            request[8..].copy_from_slice(&epoch.to_le_bytes());
-            let mut reply = [0u8; 16];
-            if epoch != 0 && control.0 != 0 && sys::channel_write(*control, &request, &[]).is_ok() {
-                let _ = sys::channel_read(*control, &mut reply, &mut [], sys::after_ms(100));
-            }
-            // Neither a reply nor process departure proves the static epoch stopped.
-            println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
+            let refusal = graphics::request_agx_stop(epoch, sys::clock(), |request, reply, until| {
+                if control.0 == 0 { return None; }
+                sys::channel_write(*control, request, &[]).ok()?;
+                sys::channel_read(*control, reply, &mut [], until).ok()
+            }, sys::clock);
+            println!("graphics shutdown: apple-agxd {refusal:?}; custody retained until reset");
             return false;
         }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {

@@ -35,6 +35,45 @@ pub fn configured_agx_serve<'a>(words: &[&str], resolve: impl Fn(&str) -> Option
         })
 }
 
+/// Software phase only: every outcome retains the static firmware epoch.
+/// There deliberately is no success variant or process-exit input.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgxStopRefusal {
+    RealmsPending,
+    StaticGraphRetained,
+    Unverified,
+}
+
+/// One nonblocking send and one receive with a fixed 100 ms deadline. Invalid,
+/// stale, late, disconnected and backpressured exchanges do not renew it.
+/// The exchange adapter must honor the absolute receive deadline.
+pub fn request_agx_stop(
+    epoch: u64,
+    now: u64,
+    exchange: impl FnOnce(&[u8; 16], &mut [u8; 16], u64) -> Option<(usize, usize)>,
+    clock: impl FnOnce() -> u64,
+) -> AgxStopRefusal {
+    if epoch == 0 {
+        return AgxStopRefusal::Unverified;
+    }
+    let until = now.saturating_add(100_000_000);
+    let mut request = [0; 16];
+    request[..8].copy_from_slice(b"AGXSTOP1");
+    request[8..].copy_from_slice(&epoch.to_le_bytes());
+    let mut reply = [0; 16];
+    if exchange(&request, &mut reply, until) != Some((16, 0))
+        || clock() >= until
+        || u64::from_le_bytes(reply[..8].try_into().unwrap()) != epoch
+    {
+        return AgxStopRefusal::Unverified;
+    }
+    match i64::from_le_bytes(reply[8..].try_into().unwrap()) {
+        -16 => AgxStopRefusal::RealmsPending,
+        -95 => AgxStopRefusal::StaticGraphRetained,
+        _ => AgxStopRefusal::Unverified,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +133,69 @@ mod tests {
         ] {
             assert!(!configured_agx_serve(&words, |_| None));
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn matching_responses_are_only_refusals() {
+        for (status, expected) in [
+            (-16i64, AgxStopRefusal::RealmsPending),
+            (-95, AgxStopRefusal::StaticGraphRetained),
+            (0, AgxStopRefusal::Unverified),
+            (42, AgxStopRefusal::Unverified),
+        ] {
+            let result = request_agx_stop(
+                7,
+                9,
+                |request, reply, until| {
+                    assert_eq!(&request[..8], b"AGXSTOP1");
+                    assert_eq!(&request[8..], &7u64.to_le_bytes());
+                    assert_eq!(until, 100_000_009);
+                    reply[..8].copy_from_slice(&7u64.to_le_bytes());
+                    reply[8..].copy_from_slice(&status.to_le_bytes());
+                    Some((16, 0))
+                },
+                || 10,
+            );
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn wrong_stale_late_malformed_dead_or_silent_owner_never_proves_stop() {
+        for (epoch, time, shape) in [
+            (6, 10, Some((16, 0))),
+            (8, 10, Some((16, 0))),
+            (7, 100_000_009, Some((16, 0))),
+            (7, 100_000_010, Some((16, 0))),
+            (7, 10, Some((15, 0))),
+            (7, 10, Some((16, 1))),
+            (7, 10, None),
+            (7, 100_000_009, None),
+        ] {
+            let mut calls = 0;
+            let result = request_agx_stop(
+                7,
+                9,
+                |_, reply, until| {
+                    calls += 1;
+                    assert_eq!(until, 100_000_009);
+                    reply[..8].copy_from_slice(&u64::to_le_bytes(epoch));
+                    reply[8..].copy_from_slice(&(-95i64).to_le_bytes());
+                    shape
+                },
+                || time,
+            );
+            assert_eq!(calls, 1, "no unbounded retry or deadline renewal");
+            assert_eq!(result, AgxStopRefusal::Unverified);
+        }
+        assert_eq!(
+            request_agx_stop(0, 0, |_, _, _| panic!(), || panic!()),
+            AgxStopRefusal::Unverified
+        );
     }
 }

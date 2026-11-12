@@ -42,6 +42,12 @@ mod tests {
     fn only_matching_epoch_closes_and_empty_graph_never_succeeds() {
         assert!(OwnerStop::new(0).is_none());
         let mut stop = OwnerStop::new(7).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(stop.reply(true)[8..].try_into().unwrap()),
+            -16
+        );
+        assert!(!stop.request(&[0; 16]));
+        assert!(!stop.request(&[0; 17]));
         let mut req = [0u8; 16];
         req[..8].copy_from_slice(b"AGXSTOP1");
         req[8..].copy_from_slice(&8u64.to_le_bytes());

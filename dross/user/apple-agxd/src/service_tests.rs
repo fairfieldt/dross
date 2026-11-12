@@ -2327,3 +2327,28 @@ fn committed_vm_gate_holds_an_already_prepared_other_queue_job_after_its_depende
     ids.sort_unstable();
     assert_eq!(ids, [11, 12]);
 }
+
+#[test]
+fn owner_disconnect_retains_outstanding_or_uncertain_submission_until_quiescence() {
+    for unknown in [false, true] {
+        let (mut c, mut b, pool, _, _, queue) = setup();
+        let out = sync(&mut c, &mut b, 5);
+        if unknown {
+            b.submit_decision = Some(Decision::Unknown(-5));
+        }
+        let _ = answer(&mut c, &mut b, 6, submit(queue, out), 0);
+        assert_eq!(c.active_jobs(), 1);
+        c.disconnect(-5); // Same connection transition used by Broker::begin_owner_stop.
+        c.poll(&mut b, DRAIN_NS * 2);
+        assert_eq!(c.active_jobs(), 1);
+        assert!(b.submissions.last().unwrap().load(Ordering::Acquire));
+        assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+        assert_eq!(pool.clients(), 1);
+        assert!(!b.all_unpinned());
+        b.quiescent = true;
+        c.owner_release_after_quiescence(&mut b).unwrap();
+        assert_eq!(c.active_jobs(), 0);
+        assert!(b.all_unpinned());
+        assert_eq!(pool.clients(), 0);
+    }
+}

@@ -181,6 +181,25 @@ post-close observation interval.
 Private page-table/dummy pages and the static firmware epoch remain pinned;
 init refuses whole-owner shutdown until its stop proof is implemented.
 
+The software owner-stop phase uses an init-only channel and nonzero launch
+identity. `AGXSTOP1` plus the exact little-endian epoch closes all broker
+admission between serialized dispatch passes. Existing realms continue through
+the bounded quiescence retry path; uncertain work retains custody. Replies echo
+the epoch and report `Busy` while realms remain, or `NotSupported` after realm
+retirement because the static firmware/RTKit/UAT graph still remains. Init makes
+one exchange with a fixed 100 ms deadline and refuses shutdown on every outcome,
+including a zero status, stale/late reply, disconnect or process death. No app
+endpoint carries this owner authority. Fatal owner progress parks retained state;
+it does not manufacture a stop acknowledgement.
+
+CPU qualification (no firmware/DMA-stop claim):
+`python3 user/apple-agxd/tools/check-owner-stop.py --work target/agx-owner-stop
+--evidence /absolute/path/to/primary/results/unique-run` from `dross/`.
+The runner exercises production broker/service and init refusal code, checks
+AArch64 and x86-64 bare-metal targets, and links AArch64 owner/init binaries.
+Physical firmware stop/reset, DMA cessation and whole-epoch release remain
+unproved; inherited scanout is retained.
+
 The shared power service now reads hallow's actual battery/charger data through
 the sole SMC owner, with two fresh generations and all eleven fields valid.
 Its restricted multi-client provider and bounded observation watches now pass
