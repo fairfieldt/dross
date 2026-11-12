@@ -24,6 +24,12 @@ full DCP control follows separately.
   read-only native SMC/PMIC RTC source path and real production Files/bootstrap
   CPU qualification. RTC replies are injected; physical UTC remains unavailable
   until hardware transport, counter/offset and ownership are accepted.
+- [x] Native payload boot from RAM (2026-11-12, `boot-storage/ram-1`, `ram-2`): the
+  m1n1-prepared desktop reaches SSH in 16 s with fresh firmware entropy, native
+  RTC UTC within 1 s of pinkerton, the external data disk, an SSH host key kept
+  on that disk and a boot-state installation ID unchanged across boots.
+- [ ] Installed USB gate: an installed-format object RAM-chainloaded with the cable
+  attached did not come up as the `dross-installed` proxy; cause not yet known.
 - [ ] Installed cold boot without pinkerton or a development cable, with actual
   GPU/MTP/SMC metadata, fresh entropy, external data identity, persistent keys
   and settings, target UTC, and update/rollback acceptance. No media, bootstrap
@@ -530,7 +536,13 @@ the run's primary results.
   planning, plus a dormant RO inventory capsule and negotiated ADT collector.
   These activate no hardware executor. Same-boot metadata, power/access review,
   firmware retention and exclusive ownership precede Identify or block reads.
+- [x] Read-only GPT read through the installed proxy's m1n1 NVMe calls
+  (`boot-storage/gpt-1`): four partitions and the 499,290,112-byte gap after the
+  Dross stub. iBoot leaves ANS powered with its CPU stopped.
 - [ ] Native ANS owner with RTKit, NVMMU/SART controls and bounded queues/reset.
+  `apple-ans` booted ANS's RTKit with SART-allowed buffers, enabled the controller,
+  passed Identify (controller) and put the coprocessor to sleep; the namespace list
+  is unsupported, so namespace 1 is used. The GPT read check is next.
   The internal SSD is not an ordinary PCI NVMe device for driver integration.
 - [ ] Read-only device/partition identification and hash verification.
 - [ ] Partition-bounded block authority and an agreed dross data layout that
