@@ -120,6 +120,7 @@ def main():
     modules = work / 'modules'
     modules.mkdir()
     actor_info, depinfo = {}, {}
+    own_head = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'HEAD'], text=True).strip()).resolve()
 
     def dependencies(path, cwd):
         text = path.read_text().split('\n\n', 1)[0].replace('\\\n', ' ')
@@ -132,7 +133,7 @@ def main():
             # Compiler inputs may use public toolchain/registry caches, never
             # another task's source/output checkout.
             if '/worktrees/' in str(file):
-                assert file.is_relative_to(ROOT), str(file)
+                assert file.is_relative_to(ROOT) or file == own_head, str(file)
             digest = sha(file)
             if file.is_relative_to(ROOT) and str(file.relative_to(ROOT)) in sources:
                 assert sources[str(file.relative_to(ROOT))] == digest
