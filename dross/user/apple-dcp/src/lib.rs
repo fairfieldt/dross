@@ -6,6 +6,7 @@
 pub mod afk;
 pub mod call;
 pub mod iboot;
+pub mod scanout;
 pub mod timing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

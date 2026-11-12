@@ -220,6 +220,32 @@ impl Drop for LegacyDomain {
     }
 }
 
+/// The device address at which a running stream's own tables map `physical`,
+/// as m1n1's dart_search finds iBoot's framebuffer. Reads only; the tables are
+/// another owner's and may change after this returns.
+pub fn find_adopted(base: u64, sid: u32, physical: u64) -> Option<u64> {
+    const ADDRESS: u64 = 0x3f_ffff_fc00;
+    let regs = mem::map_mmio(base, 0x4000);
+    let ttbr = io::read32(regs + 0x1400 + sid as u64 * 4);
+    if ttbr & 1 == 0 { return None; }
+    let root = ((ttbr & !1) as u64) << 12;
+    let target = physical & !(PAGE - 1);
+    if !mem::overlaps_ram(root, PAGE) { return None; }
+    let read = |table: u64, index: usize| unsafe { ((mem::virt(table) + index as u64 * 8) as *const u64).read_volatile() };
+    for first in 0..ENTRIES {
+        let entry = read(root, first);
+        let table = (entry & ADDRESS) << 4;
+        if entry & 1 == 0 || !mem::overlaps_ram(table, PAGE) { continue; }
+        for second in 0..ENTRIES {
+            let leaf = read(table, second);
+            if leaf & 1 != 0 && (leaf & ADDRESS) << 4 == target {
+                return Some(((first as u64) << 25 | (second as u64) << 14) + (physical - target));
+            }
+        }
+    }
+    None
+}
+
 pub fn handle_fault(source: u32) -> bool {
     if sio::handle_fault(source) { return true; }
     if pcie::handle_fault(source) { return true; }

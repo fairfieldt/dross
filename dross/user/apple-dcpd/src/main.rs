@@ -7,7 +7,7 @@
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
-use apple_dcp::{afk, iboot};
+use apple_dcp::{afk, iboot, scanout};
 use apple_rtkit::Rtkit;
 use dross_abi::{dma, io, vm};
 use dross_rt::{
@@ -273,77 +273,325 @@ fn run(b: &Bootstrap) -> Result<()> {
         dcp.command(iboot::Op::SetPower, &[1])?;
         println!("dcp: panel on");
     }
+    let mode = iboot::timing_modes(&timings)
+        .map_err(|_| "timing modes")?
+        .find(|m| m.valid != 0)
+        .ok_or("no valid timing mode")?;
+    // The raw rate is 16.16 fixed point, as m1n1's swap delay reads it.
+    let period = if mode.fps >> 16 >= 24 {
+        (1_000_000_000u64 << 16) / mode.fps as u64
+    } else {
+        16_666_667
+    };
+    // The window server draws at the firmware framebuffer's size, which on
+    // J413 leaves out the rows beside the notch; the panel mode may not.
+    let boot = Boot::from(b);
+    let (width, height) = boot.as_ref().map_or((mode.width, mode.height), |boot| {
+        (boot.layer.width, boot.layer.height)
+    });
+    let mut out = Output {
+        surface: None,
+        boot,
+        session: scanout::Session::default(),
+        width,
+        height,
+        period,
+        shown_at: 0,
+    };
+    if out.boot.is_none() {
+        println!("dcp: no firmware surface to restore; scanout stays with the firmware");
+    }
     if let Some(ms) = b
         .value_u64("scanout-ms")
         .filter(|&ms| ms > 0 && ms <= 10_000)
     {
-        let mode = iboot::timing_modes(&timings)
-            .map_err(|_| "timing modes")?
-            .find(|m| m.valid != 0)
-            .ok_or("no valid timing mode")?;
-        scanout(&mut dcp, b, mode.width, mode.height)?;
-        println!("dcp: own surface shown for {ms} ms");
-        dross_rt::thread::sleep(Duration::from_millis(ms));
+        test_pattern(&mut dcp, b, &mut out, ms)?;
     }
     println!("dcp: ready");
     // Keep the session and its buffers; later requests arrive here.
+    let mut channel = b.handle("scanout");
     loop {
         dcp.pump()?;
-        dross_rt::thread::sleep(Duration::from_millis(10));
+        match channel {
+            Some(ch) => {
+                if !serve(&mut dcp, b, &mut out, ch)? {
+                    let _ = sys::close(ch);
+                    channel = None;
+                }
+            }
+            None => dross_rt::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 
-/// Present a test pattern from a buffer this service owns. The display pipe
-/// reads through its own DART, so the buffer gets the same device address in
-/// both the DCP's and the display's domain, as m1n1 arranges.
-fn scanout(dcp: &mut Dcp, b: &Bootstrap, width: u32, height: u32) -> Result<()> {
-    let stride = width.checked_mul(4).ok_or("stride")?;
-    let bytes = stride as usize * height as usize;
-    let buffer = dcp.rt.allocate(bytes, dma::READ);
-    let domain = Handle(
-        sys::raw(
-            dross_abi::sys::DMA_DOMAIN_CREATE,
-            [
-                b.handle("display-dma").ok_or("display DMA authority")?.0 as u64,
-                b.value_u64("display-device").ok_or("display DMA group")?,
+/// The firmware's own surface: what the display shows again when a compositor lets go.
+struct Boot {
+    layer: iboot::Layer,
+}
+impl Boot {
+    fn from(b: &Bootstrap) -> Option<Self> {
+        let iova = b.value_u64("boot-surface").filter(|&iova| iova != 0)?;
+        let width = u32::try_from(b.value_u64("display-width")?).ok()?;
+        let height = u32::try_from(b.value_u64("display-height")?).ok()?;
+        let stride = u32::try_from(b.value_u64("display-stride")?)
+            .ok()?
+            .checked_mul(4)?;
+        let format = match b.value("display-format")? {
+            "x2r10g10b10" => iboot::format::W30R,
+            "bgr" => iboot::format::BGRA,
+            _ => return None,
+        };
+        Some(Self {
+            layer: iboot::Layer::planar(iova, stride, width, height, format),
+        })
+    }
+}
+
+/// One buffer the compositor draws into, at the same device address in the
+/// DCP's and the display pipe's DARTs, as m1n1 maps its framebuffer.
+struct Surface {
+    buffer: DmaBuffer,
+}
+
+struct Output {
+    surface: Option<Surface>,
+    boot: Option<Boot>,
+    session: scanout::Session,
+    width: u32,
+    height: u32,
+    /// One refresh, in nanoseconds.
+    period: u64,
+    shown_at: u64,
+}
+impl Output {
+    fn layer(&self) -> Option<iboot::Layer> {
+        let surface = self.surface.as_ref()?;
+        Some(iboot::Layer::planar(
+            surface.buffer.iova,
+            self.width * 4,
+            self.width,
+            self.height,
+            iboot::format::BGRA,
+        ))
+    }
+    fn surface(&mut self, dcp: &mut Dcp, b: &Bootstrap) -> Result<&Surface> {
+        if self.surface.is_none() {
+            let bytes = self.width as usize * self.height as usize * 4;
+            let buffer = dcp.rt.allocate(bytes, dma::READ);
+            let domain = Handle(
+                sys::raw(
+                    dross_abi::sys::DMA_DOMAIN_CREATE,
+                    [
+                        b.handle("display-dma").ok_or("display DMA authority")?.0 as u64,
+                        b.value_u64("display-device").ok_or("display DMA group")?,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+                .map_err(|_| "display DART adoption")? as u32,
+            );
+            sys::dma_map(
+                domain,
+                buffer.mem,
                 0,
-                0,
-                0,
-                0,
-            ],
-        )
-        .map_err(|_| "display DART adoption")? as u32,
-    );
-    sys::dma_map(
-        domain,
-        buffer.mem,
-        0,
-        buffer.len as u64,
-        buffer.iova,
-        dma::READ,
-    )
-    .map_err(|_| "display DART mapping")?;
-    // Eight vertical bars in 10-bit RGB: black, blue, green, cyan, red, magenta, yellow, white.
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let bar = x * 8 / width as usize;
-            let c = |bit: usize| if bar & bit != 0 { 0x3ff } else { 0 };
-            let pixel: u32 = (c(4) << 20) | (c(2) << 10) | c(1);
-            // SAFETY: inside this buffer's live CPU mapping.
-            unsafe {
-                ((buffer.ptr as usize + y * stride as usize + x * 4) as *mut u32)
-                    .write_volatile(pixel)
+                buffer.len as u64,
+                buffer.iova,
+                dma::READ,
+            )
+            .map_err(|_| "display DART mapping")?;
+            println!(
+                "dcp: surface {}x{} at {:#x}, {} bytes",
+                self.width, self.height, buffer.iova, buffer.len
+            );
+            // The display may read this for as long as the service lives:
+            // the domain and buffer are never released.
+            self.surface = Some(Surface { buffer });
+        }
+        Ok(self.surface.as_ref().unwrap())
+    }
+    /// Show the shared surface if asked, then return at the next refresh.
+    fn present(&mut self, dcp: &mut Dcp, show: bool) -> Result<()> {
+        if show {
+            let layer = self.layer().ok_or("no surface")?;
+            let start = sys::clock();
+            dcp.command(iboot::Op::SetSurface, &iboot::surface(&layer))?;
+            println!(
+                "dcp: surface shown, SetSurface took {} us",
+                (sys::clock() - start) / 1000
+            );
+            self.shown_at = sys::clock();
+        }
+        // A single surface is always on screen; pace presents to the refresh.
+        let next = self.shown_at.saturating_add(self.period).max(sys::clock());
+        dross_rt::thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(next));
+        self.shown_at = next;
+        Ok(())
+    }
+    /// Put the firmware's surface back; ours stays mapped for the next owner.
+    fn restore(&mut self, dcp: &mut Dcp) -> Result<()> {
+        let layer = self.boot.as_ref().ok_or("no firmware surface")?.layer;
+        dcp.command(iboot::Op::SetSurface, &iboot::surface(&layer))?;
+        // As m1n1 does, let the swap complete before anyone reuses the old surface.
+        dross_rt::thread::sleep(Duration::from_nanos(self.period + 1_000_000));
+        println!("dcp: firmware surface restored");
+        Ok(())
+    }
+}
+
+/// Answer one request on the window server's scanout channel, waiting at most
+/// 10 ms for it. False once the client has gone and the display is restored.
+fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle) -> Result<bool> {
+    let mut bytes = [0u8; 16];
+    let mut handles = [Handle(0); 4];
+    let request = match sys::channel_read(ch, &mut bytes, &mut handles, sys::after_ms(10)) {
+        Ok((n, nh)) => {
+            for &h in &handles[..nh] {
+                let _ = sys::close(h);
+            }
+            scanout::decode(&bytes[..n])
+        }
+        Err(dross_rt::Error::TimedOut) => return Ok(true),
+        Err(_) => {
+            // The window server is gone. Never leave the screen on a surface nobody draws.
+            if out.session.held() {
+                let ok = out.restore(dcp).is_ok();
+                out.session.released(ok);
+                if !ok {
+                    return Err("restore after the window server left");
+                }
+            }
+            return Ok(false);
+        }
+    };
+    let Some(request) = request else {
+        let _ = sys::channel_write(ch, &scanout::status_reply(scanout::EINVAL), &[]);
+        return Ok(true);
+    };
+    let step = match (out.session.step(request), &out.boot) {
+        // Without a way back to the firmware surface, nobody gets the display.
+        (scanout::Step::Acquire, None) => scanout::Step::Refuse(scanout::ENODEV),
+        (step, _) => step,
+    };
+    match step {
+        scanout::Step::Refuse(status) => {
+            let reply: &[u8] = match request {
+                scanout::Request::Present => {
+                    &scanout::present_reply(status, out.session.frame())[..]
+                }
+                _ => &scanout::status_reply(status)[..],
             };
+            let _ = sys::channel_write(ch, reply, &[]);
+        }
+        scanout::Step::Acquire => {
+            let (memory, bytes) = match out.surface(dcp, b) {
+                Ok(s) => (s.buffer.mem, s.buffer.len as u64),
+                Err(error) => {
+                    println!("dcp: {error}");
+                    let _ = sys::channel_write(ch, &scanout::status_reply(scanout::EIO), &[]);
+                    return Ok(true);
+                }
+            };
+            let rights = dross_abi::rights::READ
+                | dross_abi::rights::WRITE
+                | dross_abi::rights::MAP
+                | dross_abi::rights::TRANSFER;
+            let memory = sys::dup(memory, rights).map_err(|_| "surface handle")?;
+            let info = scanout::Info {
+                width: out.width,
+                height: out.height,
+                pitch: out.width,
+                frame: out.session.frame(),
+                bytes,
+            };
+            if sys::channel_write(ch, &scanout::acquire_reply(&info), &[memory]).is_ok() {
+                out.session.acquired();
+                println!("dcp: scanout acquired");
+            } else {
+                let _ = sys::close(memory);
+            }
+        }
+        scanout::Step::Present { show } => {
+            let result = out.present(dcp, show);
+            if let Err(error) = result {
+                println!("dcp: present: {error}");
+            }
+            let reply = match out.session.presented(result.is_ok()) {
+                Ok(frame) => scanout::present_reply(0, frame),
+                Err(status) => scanout::present_reply(status, out.session.frame()),
+            };
+            let _ = sys::channel_write(ch, &reply, &[]);
+        }
+        scanout::Step::Release => {
+            let result = out.restore(dcp);
+            if let Err(error) = result {
+                println!("dcp: restore: {error}");
+            }
+            let status = out.session.released(result.is_ok());
+            let _ = sys::channel_write(ch, &scanout::status_reply(status), &[]);
+        }
+        scanout::Step::Released => {
+            let _ = sys::channel_write(ch, &scanout::status_reply(0), &[]);
         }
     }
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    io::device_fence();
-    let layer = iboot::Layer::planar(buffer.iova, stride, width, height, iboot::format::W30R);
-    dcp.command(iboot::Op::SetSurface, &iboot::surface(&layer))?;
-    println!("dcp: surface {width}x{height} at {:#x}", buffer.iova);
-    // The DCP may scan this out for as long as it likes: keep it mapped.
-    core::mem::forget(buffer);
-    Ok(())
+    Ok(true)
+}
+
+/// Write back what the CPU drew: the display pipe does not snoop CPU caches.
+fn clean(at: u64, len: usize) {
+    let ctr: u64;
+    // SAFETY: CTR_EL0 is readable at EL0 (SCTLR_EL1.UCT).
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr) };
+    let line = 4u64 << (ctr >> 16 & 15);
+    let mut address = at & !(line - 1);
+    while address < at + len as u64 {
+        // SAFETY: inside a live mapping; DC CVAC is permitted at EL0 (SCTLR_EL1.UCI).
+        unsafe { core::arch::asm!("dc cvac, {}", in(reg) address) };
+        address += line;
+    }
+    // SAFETY: a barrier only.
+    unsafe { core::arch::asm!("dsb sy") };
+}
+
+/// Show 8-bit colour bars from our own surface for `ms`, then put the firmware
+/// surface back: the scanout path a compositor uses, with no compositor.
+fn test_pattern(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ms: u64) -> Result<()> {
+    if out.boot.is_none() {
+        return Err("no firmware surface to restore after the test pattern");
+    }
+    let (width, height) = (out.width as usize, out.height as usize);
+    let surface = out.surface(dcp, b)?;
+    let (at, len) = (surface.buffer.ptr, surface.buffer.len);
+    // Black, blue, green, cyan, red, magenta, yellow, white, in BGRA byte order.
+    for y in 0..height {
+        for x in 0..width {
+            let bar = x * 8 / width;
+            let c = |bit: usize| if bar & bit != 0 { 0xff } else { 0 };
+            let pixel: u32 = 0xff00_0000 | (c(4) << 16) | (c(2) << 8) | c(1);
+            // SAFETY: inside this buffer's live CPU mapping.
+            unsafe { ((at as usize + (y * width + x) * 4) as *mut u32).write_volatile(pixel) };
+        }
+    }
+    clean(at, len);
+    out.session.acquired();
+    let mut frames = 0;
+    let until = sys::after_ms(ms);
+    let start = sys::clock();
+    while sys::clock() < until {
+        let result = out.present(dcp, frames == 0);
+        out.session
+            .presented(result.is_ok())
+            .map_err(|_| "test pattern present")?;
+        frames += 1;
+    }
+    println!(
+        "dcp: test pattern shown for {ms} ms, {frames} presents in {} us",
+        (sys::clock() - start) / 1000
+    );
+    let restored = out.restore(dcp);
+    out.session.released(restored.is_ok());
+    restored
 }
 
 fn main(boot: Handle) -> i32 {

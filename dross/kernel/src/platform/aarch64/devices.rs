@@ -246,11 +246,17 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     assert_eq!(iommu.len(), 16);
     let window = (0x8_1000_0000, 0x8_2000_0000);
     let mut groups = [0; 2];
-    for (group, cells) in groups.iter_mut().zip(iommu.chunks_exact(8)) {
+    let mut boot_surface = None;
+    for (index, (group, cells)) in groups.iter_mut().zip(iommu.chunks_exact(8)).enumerate() {
         let dart = fdt.find_phandle(u32::from_be_bytes(cells[..4].try_into().unwrap())).expect("DCP DART phandle");
         assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
         let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
         let sid = u32::from_be_bytes(cells[4..].try_into().unwrap());
+        // Where the display pipe reads iBoot's framebuffer: the surface to put back when a compositor lets go.
+        if index == 1 {
+            boot_surface = super::board::framebuffer(fdt)
+                .and_then(|fb| crate::iommu::find_adopted(dart_base, sid, fb.base));
+        }
         *group = match crate::iommu::register_adopted_asc(asc.starting_address as u64 + 0x44, (dart_base, sid),
             interrupt_of(&dart).expect("DCP DART fault IRQ"), window) {
             Ok(group) => group,
@@ -271,6 +277,9 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
     text.push_str(&format!("@resource/apple-dcp-display-dma\napple-dcp-display-dma {display}\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: display, size: 1 }))));
+    // Zero when unknown: apple-dcpd then refuses to hand scanout to a compositor it could not restore from.
+    if boot_surface.is_none() { crate::println!("dcp: iBoot framebuffer not found in the display DART"); }
+    text.push_str(&format!("apple-dcp-boot-surface {}\n", boot_surface.unwrap_or(0)));
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.
