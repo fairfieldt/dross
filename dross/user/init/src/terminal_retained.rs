@@ -2,10 +2,17 @@
 //! Distinct private terminal custody transaction. The reset gate is permanently
 //! held here; this does not extend the RAM-only restart inventory or ordinary stop.
 use super::Args;
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::mem::ManuallyDrop;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::Process, sys};
 use powerd::retained::{self, Reply, Request, Route, Status};
+#[allow(dead_code)]
+struct ResourceRecord {
+    role: u8,
+    name: String,
+    kind: u64,
+    rights: u64,
+}
 static OWNER: dross_rt::Lock<Option<Owner>> = dross_rt::Lock::new(None);
 struct Owner {
     server: Handle,
@@ -18,6 +25,7 @@ struct Owner {
     ready: bool,
     committed: Option<u64>,
     processes: ManuallyDrop<Vec<(u8, Process)>>,
+    inventory: ManuallyDrop<Vec<ResourceRecord>>,
     resources: ManuallyDrop<Vec<Handle>>,
 }
 fn role(name: &str) -> Option<u8> {
@@ -108,6 +116,7 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
             ready: false,
             committed: None,
             processes: ManuallyDrop::new(Vec::new()),
+            inventory: ManuallyDrop::new(Vec::new()),
             resources: ManuallyDrop::new(Vec::new()),
         })
     });
@@ -146,7 +155,27 @@ pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
             _ => &["control"],
         };
         let mut seen = 0u16;
-        for (name, _) in &args.handles {
+        for (name, handle) in &args.handles {
+            // Describe the transferred authority without creating a raw alias
+            // of @! slots. Its recorded Process retains the actual object.
+            let mut info = [0u64; 6];
+            if o.inventory.len() >= 64
+                || o.inventory.try_reserve(1).is_err()
+                || sys::raw(
+                    dross_rt::abi::sys::OBJECT_INFO,
+                    [handle.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0],
+                )
+                .is_err()
+            {
+                o.blocked = true;
+            } else {
+                o.inventory.push(ResourceRecord {
+                    role: bit,
+                    name: name.clone(),
+                    kind: info[0],
+                    rights: info[1],
+                });
+            }
             match allowed.iter().position(|v| *v == name) {
                 Some(i) if seen & (1 << i) == 0 => seen |= 1 << i,
                 _ => o.blocked = true,
