@@ -420,6 +420,50 @@ unsafe fn rpc_body(
     })())
 }
 
+/// Resolve the caller's own mapping to its Memory and import that range. The
+/// address never crosses the channel; the owner receives a Memory handle.
+unsafe fn import_host(
+    call: &Operation<NativeTransport>,
+    address: u64,
+    size: u64,
+    flags: u32,
+    vm: u32,
+    out: *mut u32,
+) -> i32 {
+    status((|| {
+        if out.is_null() {
+            return Err(Error::INVALID);
+        }
+        let (memory, offset, available) =
+            dross_rt::sys::vm_memory(address).map_err(crate::native::error)?;
+        let result = if available < size || offset % 16384 != 0 {
+            Err(Error::INVALID)
+        } else {
+            call.import(memory.0, offset, size, flags, vm)
+        };
+        let _ = dross_rt::sys::close(memory);
+        // SAFETY: checked non-null caller-owned output word.
+        unsafe { *out = result? };
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_call_import_host(
+    call: *const c_void,
+    address: u64,
+    size: u64,
+    flags: u32,
+    vm: u32,
+    out: *mut u32,
+) -> i32 {
+    unsafe {
+        with_call(call, |call| {
+            import_host(call, address, size, flags, vm, out)
+        })
+    }
+}
+
 unsafe fn map_cookie(call: &Operation<NativeTransport>, bo: u32, out: *mut u64) -> i32 {
     status((|| {
         if out.is_null() {

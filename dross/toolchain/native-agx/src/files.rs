@@ -107,7 +107,7 @@ impl State {
             _ if anchor => return Err(Error::ACCESS),
             Request::Hello | Request::BoMap { .. } => return Err(Error::INVALID),
             Request::VmCreate { .. } => Some(Kind::Vm),
-            Request::BoCreate { vm, .. } => {
+            Request::BoCreate { vm, .. } | Request::BoImport { vm, .. } => {
                 if *vm != 0 {
                     self.owns(Kind::Vm, *vm)?;
                 }
@@ -381,6 +381,40 @@ impl<T: Transport> Operation<T> {
             return Err(Error::NO_DEVICE);
         }
         reply
+    }
+    /// A BO over the caller's Memory, recorded in this file like a created BO.
+    pub fn import(&self, memory: u32, offset: u64, size: u64, flags: u32, vm: u32) -> Result<u32> {
+        self.file.connection.live()?;
+        let request = Request::BoImport {
+            offset,
+            size,
+            flags,
+            vm,
+        };
+        let effect = self
+            .file
+            .state
+            .lock()
+            .unwrap()
+            .prepare(&request, self.file.anchor)?;
+        let reply = self
+            .file
+            .connection
+            .import(memory, offset, size, flags, vm)
+            .map(|bo| Reply::BoCreated { bo, size });
+        let lost = self.file.connection.live().is_err();
+        let recorded = self.file.state.lock().unwrap().finish(effect, &reply, lost);
+        if let Err(error) = recorded {
+            return Err(self.file.retain(error));
+        }
+        if lost {
+            self.file.retain(Error::NO_DEVICE);
+            return Err(Error::NO_DEVICE);
+        }
+        match reply? {
+            Reply::BoCreated { bo, .. } => Ok(bo),
+            _ => Err(Error::PROTOCOL),
+        }
     }
     fn owns_bo(&self, bo: u32) -> Result<()> {
         self.file.connection.live()?;
