@@ -53,6 +53,16 @@ and never advance/close/reopen the policy. Handle or scheduler contention may
 return Busy. NoHigh, existing IRQ/FIQ gate semantics, and the seven F windows
 remain unchanged.
 
+These nonwaiting and allocation guarantees cover the private handlers and
+cached authentication path. CPU tests compile the actual `pcie_cold_deny`
+function with modeled scheduler and native-request wrappers; they do not execute
+the full SVC/trap/return path or actual native PROGRESS_LOG ring publication.
+AArch64 `observe_user_tls` and common syscall return/completion still use the
+ordinary scheduler, TLS and reclamation paths. No end-to-end SVC nonwaiting,
+zero-allocation or latency guarantee follows. The observer adds no explicit
+post-admission allocation in its polling/publication code, but that does not
+establish an allocation bound for the common syscall machinery.
+
 The hardware path still executes BEGIN/CHECK -> TOPOLOGY -> PASSIVE1 immediately
 before cached diagnostics, in one original epoch/deadline with the existing
 bidirectional clock floors. Progress is diagnostic only: a raw return marker
