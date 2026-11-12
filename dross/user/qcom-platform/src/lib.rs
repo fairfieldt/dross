@@ -10,6 +10,7 @@ pub mod adreno;
 pub mod cmd_db;
 pub mod coordinator;
 pub mod gcc;
+pub mod geni;
 pub mod inventory;
 pub mod ledger;
 pub mod mss;

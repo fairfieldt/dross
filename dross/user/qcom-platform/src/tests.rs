@@ -3,7 +3,7 @@ use rpmh::{Command, Layout, Rsc};
 use std::{cell::Cell, collections::BTreeMap, vec::Vec};
 use ufs::{State, UfsPower};
 
-fn database() -> Vec<u8> {
+pub(crate) fn database() -> Vec<u8> {
     let groups: [(u16, &[(&str, &[u8])]); 3] = [
         (
             3,
@@ -22,6 +22,7 @@ fn database() -> Vec<u8> {
                 ("ldoa1", &[]),
                 ("ldoa26", &[]),
                 ("ldoa20", &[]),
+                ("ldoa28", &[]),
             ],
         ),
         (
@@ -35,6 +36,8 @@ fn database() -> Vec<u8> {
                 ("SN12", &[1, 0, 0, 0, 1, 0, 2, 0]),
                 ("SN3", &[1, 0, 0, 0, 1, 0, 2, 0]),
                 ("CN0", &[1, 0, 0, 0, 1, 0, 2, 0]),
+                ("QUP0", &[1, 0, 0, 0, 1, 0, 4, 0]),
+                ("SN11", &[1, 0, 0, 0, 1, 0, 2, 0]),
             ],
         ),
     ];
@@ -65,14 +68,14 @@ fn database() -> Vec<u8> {
     b
 }
 
-struct Bus {
-    registers: BTreeMap<(u8, u32), u32>,
-    writes: Vec<(Block, u32, u32)>,
+pub(crate) struct Bus {
+    pub(crate) registers: BTreeMap<(u8, u32), u32>,
+    pub(crate) writes: Vec<(Block, u32, u32)>,
     time: Cell<u64>,
-    fail: usize,
+    pub(crate) fail: usize,
 }
 impl Bus {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut registers = BTreeMap::new();
         registers.insert((1, 0), 0x00010100);
         registers.insert((1, 12), 0x80008104);
@@ -122,7 +125,7 @@ impl Registers for Bus {
         self.time.set(self.time.get() + 100);
     }
 }
-fn layout() -> Layout {
+pub(crate) fn layout() -> Layout {
     Layout {
         driver: 2,
         tcs_offset: 0xd00,
