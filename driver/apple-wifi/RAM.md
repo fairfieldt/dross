@@ -72,11 +72,14 @@ original deadline. Before any future native wiring, the trusted owner must:
 - Retain the existing owner resources on failure. A deadline does not authorize
   teardown, retry, reset, selector restore, or a new cold lease.
 
-The existing hardware owner is
-`dross/user/pcid/src/apple/link/native_discovery.rs` (`Native<P>`,
-`DiscoveryHardware`), with `discovery.rs`/`native.rs` owning cold state. Its
-current window selection plus read-only BAR adapter is insufficient authority
-for CR4 bank-selector writes. This change makes no edits to that backend.
+The active hardware owner is `dross/user/pcid/src/apple/link/native.rs`
+(`Native<P>`), called by `link/main.rs`. At source baseline `c6c00e2b`, the
+older `native_discovery.rs` adapter is not included in that binary and refers
+to a snapshot endpoint absent from the current `Native`. Its presence on disk
+does not provide a working discovery executor. Both that older adapter and
+the current kernel capsule restrict BAR0 to reads; neither authorizes CR4
+bank-selector writes. See [PASSIVE.md](PASSIVE.md) for the missing authority
+and the next patch boundary. This change makes no edits to that backend.
 
 ## Placement contract
 
