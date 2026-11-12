@@ -24,6 +24,13 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
+    // A complete, private bootstrap route is the only terminal authority. OPWR
+    // status/control/Directory requests cannot obtain or select these handles.
+    let mut restart = match (b.handle("transition"),b.handle("supervisor"),b.handle("smc-restart")) {
+        (None,None,None)=>None,
+        (Some(control),Some(inventory),Some(smc))=>Some(powerd::restart::Service::new(control,inventory,smc).expect("private terminal routes")),
+        _=> { println!("powerd: incomplete terminal authority; custody retained"); loop {dross_rt::thread::sleep(Duration::from_secs(1));} },
+    };
     if let Some(lid) = take(&mut b, "lid") {
         service
             .set_lid_source(lid)
@@ -42,7 +49,7 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0,
+        provider.is_some() || service.count() != 0 || restart.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
@@ -52,6 +59,13 @@ fn main(boot: Handle) -> i32 {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
     loop {
+        if let Some(restart)=&mut restart {
+            restart.step();
+            if restart.consumed() {
+                println!("powerd: terminal request consumed; no completion or sleep proof; custody retained");
+                loop { dross_rt::thread::sleep(Duration::from_secs(1)); }
+            }
+        }
         let now = sys::clock();
         if !source.lost() {
             match source.poll(now) {

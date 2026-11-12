@@ -6,6 +6,7 @@ extern crate alloc;
 mod graphics;
 mod vfct;
 mod platform;
+mod terminal;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -39,6 +40,7 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
+    terminal::initialize(&b,&conf);
     let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") &&
         (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
@@ -335,9 +337,16 @@ fn main(boot: Handle) -> i32 {
             _ => println!("init.conf: unknown line {:?}", words.join(" ")),
         }
     }
+    terminal::startup_finished(ok);
     if !test {
         println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
         if !reboot {
+            if terminal::enabled() {
+                loop {
+                    terminal::step();
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));
+                }
+            }
             if let Some((listener, _)) = shutdown {
                 loop {
                     let mut request = [0u8; 4];
@@ -415,6 +424,7 @@ fn ensure_graphics_drained() {
     }
 }
 fn checked_exit(system: Handle, status: u64) -> ! {
+    if terminal::enabled() {terminal::retain();}
     ensure_graphics_drained();
     sys::system_exit(system, status)
 }
@@ -666,6 +676,7 @@ fn read_module(h: Handle) -> alloc::string::String {
 /// Starts the Linux program `argv[0]` (a module) with a pcid connection, the line's handles and values in its
 /// bootstrap message.
 fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
+    if !terminal::before_launch(args,pci) {return None;}
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
     let img = image(b, argv[0])?;
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
@@ -720,6 +731,7 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 
 /// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
+    if !terminal::before_launch(args,pci) {return None;}
     let img = image(b, &args.argv[0])?;
     let gpu_serve = args.argv[0] == "gpud" && (args.argv.iter().skip(1).any(|arg| arg == "serve") || args.values.iter().any(|(name, value)| name == "arg" && value == "serve"));
     if gpu_serve && !args.handles.iter().any(|(name, _)| name == "vfct") {
@@ -729,6 +741,10 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     // Preserve joined legacy arguments alongside the SDK program/arg entries.
     let mut boot = builder(args, pci).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    if args.argv[0]=="powerd" && terminal::enabled() {
+        if args.handles.iter().any(|(name,_)|name=="supervisor") {return None;}
+        boot=boot.handle("supervisor",terminal::power_endpoint("powerd")?);
+    }
     if !args.values.iter().any(|(name, _)| name == "program") {
         boot = boot.value("program", &args.argv[0]);
     }
@@ -754,6 +770,7 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     });
     match bootstrap::spawn(img, name, boot, cpu) {
         Ok(process) => {
+            terminal::record(&args.argv[0],process);
             if retained_agx {
                 // Zero is deliberately no stop endpoint, not a fake control.
                 // drain_graphics refuses this record before using any endpoint.

@@ -9,6 +9,8 @@ pub mod coordinator;
 pub mod events;
 pub mod lid;
 pub mod provider;
+pub mod restart;
 pub mod service;
 pub mod smc;
+pub mod supervisor;
 pub mod wire;
