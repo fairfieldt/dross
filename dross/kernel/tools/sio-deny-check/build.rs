@@ -77,6 +77,8 @@ fn main() {
   pub fn admitted(t:&fdt::Fdt<'_>)->bool{{bootstrap::admitted(t)}}
  }}
  pub mod native_test{{
+  #[path={fresh_guard:?}]pub mod empty_guard;
+  #[path={fresh:?}]pub mod fresh;
   pub use crate::sio::{{core,control}};
   #[path={native:?}]mod actual;
   pub fn owns(s:u32)->bool{{actual::owns_irq(s)}}
@@ -86,9 +88,11 @@ fn main() {
    let aic=Box::leak(vec![0u32;0x8000/4].into_boxed_slice());
    coupled(p,g,d,crate::aic_source::SioFaultSource::new(aic.as_ptr() as u64,0x8000,1024,896).unwrap(),Box::leak(Box::new(crate::sio::core::FaultLatch::new())))
   }}
-  pub(crate) fn coupled(p:u64,g:u64,d:u64,a:crate::aic_source::SioFaultSource,l:&'static crate::sio::core::FaultLatch)->impl crate::sio::core::Io{{unsafe{{actual::Native::from_admitted_views(p,g,d,a,l)}}}}
+  pub(crate) fn coupled(p:u64,g:u64,d:u64,a:crate::aic_source::SioFaultSource,l:&'static crate::sio::core::FaultLatch)->impl crate::sio::core::Io+fresh::ReadIo{{unsafe{{actual::Native::from_admitted_views(p,g,d,a,l)}}}}
  }}
  "#,
+        fresh_guard = a64.join("sio_admac_deny/empty_guard.rs"),
+        fresh = a64.join("sio_admac_deny/fresh.rs"),
         groups = std::env::var_os("SIO_DENY_GROUP_SOURCE").map(PathBuf::from).unwrap_or_else(|| a64.join("dart_groups.rs")),
         aic_source = out.join("aic_sio.rs"),
         native = out.join("native.rs"),

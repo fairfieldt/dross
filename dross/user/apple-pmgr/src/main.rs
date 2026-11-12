@@ -73,6 +73,7 @@ fn main(boot: Handle) -> i32 {
                 channel,
                 boot: boot_epoch,
                 diagnostic: Default::default(),
+                guard_pmgr: if b.value("sio-guard")==Some("v1") {hardware.handle("mmio")}else{None},
                 deny: b.handle("deny"),
                 transport: b.handle("transport"),
             },

@@ -756,3 +756,157 @@ fn empty_bound_keeps_original_floor_and_deadline() {
     assert_eq!(b.tick(98), Err(Fault::Clock));
     assert_eq!(b.tick(100), Err(Fault::Deadline));
 }
+
+struct FreshBus {
+    words: [u32; 54],
+    now: u64,
+    reads: usize,
+    clocks: usize,
+    fail: Option<usize>,
+    late: Option<usize>,
+    back: Option<usize>,
+    external:Option<std::rc::Rc<std::cell::Cell<u64>>>,
+}
+impl FreshBus {
+    fn new() -> Self {
+        Self {
+            words: image(),
+            now: 1000,
+            reads: 0,
+            clocks: 0,
+            fail: None,
+            late: None,
+            back: None,
+            external:None,
+        }
+    }
+}
+impl crate::fresh::ReadIo for FreshBus {
+    fn now(&mut self) -> u64 {
+        self.clocks += 1;
+        if let Some(clock)=&self.external{return clock.get();}
+        self.now += 1;
+        if self.late == Some(self.clocks) {
+            self.now += 100_000_000;
+        }
+        if self.back == Some(self.clocks) {
+            self.now = 1;
+        }
+        self.now
+    }
+    fn read(&mut self, r: crate::fresh::Register, _floor:u64, _deadline:u64) -> Result<u32, crate::empty_guard::Fault> {
+        let i = (0..54).find(|&i| crate::fresh::register(i) == r).unwrap();
+        self.reads += 1;
+        if self.fail == Some(self.reads) {
+            return Err(crate::empty_guard::Fault::Guard);
+        }
+        Ok(self.words[i])
+    }
+}
+fn fresh_state() -> crate::fresh::Watermark {
+    crate::fresh::Watermark::new(
+        crate::empty_guard::Bound::new(1000, 100_000_100, 1000).unwrap(),
+        1000,
+    )
+}
+#[test]
+fn fresh_capture_is_two_fixed_guarded_frames_with_bidirectional_watermarks() {
+    let mut b = FreshBus::new();
+    let mut s = fresh_state();
+    let a = s.capture(&mut b, &denied(), || Ok(())).unwrap();
+    assert_eq!(a.loads, 944);
+    assert_eq!(a.words, image());
+    assert_eq!(a.generation, 1);
+    assert_eq!(a.previous_end, 1000);
+    assert!(a.started >= a.previous_end && a.finished >= a.started);
+    let c = s.capture(&mut b, &denied(), || Ok(())).unwrap();
+    assert_eq!(c.generation, 2);
+    assert_eq!(c.previous_end, a.finished);
+    assert!(c.started >= a.finished);
+    let reads = b.reads;
+    assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
+    assert_eq!(b.reads, reads);
+}
+#[test]
+fn fresh_capture_every_load_and_clock_failure_is_sticky_without_retry() {
+    use crate::empty_guard::Fault;
+    for at in 1..=944 {
+        let mut b = FreshBus::new();
+        b.fail = Some(at);
+        let mut s = fresh_state();
+        assert_eq!(
+            s.capture(&mut b, &denied(), || Ok(())).unwrap_err(),
+            Fault::Guard
+        );
+        let reads = b.reads;
+        assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
+        assert_eq!(b.reads, reads);
+    }
+    for at in 1..=3780 {
+        for reverse in [false, true] {
+            let mut b = FreshBus::new();
+            if reverse {
+                b.back = Some(at);
+            } else {
+                b.late = Some(at);
+            }
+            let mut s = fresh_state();
+            assert_eq!(
+                s.capture(&mut b, &denied(), || Ok(())).unwrap_err(),
+                if reverse {
+                    Fault::Clock
+                } else {
+                    Fault::Deadline
+                }
+            );
+            let reads = b.reads;
+            assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
+            assert_eq!(b.reads, reads);
+        }
+    }
+}
+#[test]
+fn fresh_capture_every_word_change_and_observed_closure_stops_reads() {
+    use crate::empty_guard::Fault;
+    for i in 0..54 {
+        let mut b = FreshBus::new();
+        b.words[i] ^= 1;
+        let mut s = fresh_state();
+        assert!(s.capture(&mut b, &denied(), || Ok(())).is_err(), "word{i}");
+    }
+    let mut normal = FreshBus::new();
+    let mut calls = 0;
+    fresh_state()
+        .capture(&mut normal, &denied(), || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+    for at in 1..=calls {
+        let mut b = FreshBus::new();
+        let mut count = 0;
+        let mut s = fresh_state();
+        assert_eq!(
+            s.capture(&mut b, &denied(), || {
+                count += 1;
+                if count == at {
+                    Err(Fault::Closed)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err(),
+            Fault::Closed
+        );
+        let reads = b.reads;
+        assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
+        assert_eq!(b.reads, reads);
+    }
+}
+
+#[test]
+fn fresh_deadline_crossing_only_inside_final_liveness_check_has_zero_loads(){
+    let clock=std::rc::Rc::new(std::cell::Cell::new(1000));let mut b=FreshBus::new();b.external=Some(clock.clone());
+    let mut live=0;let result=fresh_state().capture(&mut b,&denied(),||{live+=1;if live==4 {clock.set(100_000_100);}Ok(())});
+    assert_eq!(result,Err(crate::empty_guard::Fault::Deadline));assert_eq!(b.reads,0);
+}

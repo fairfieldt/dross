@@ -341,6 +341,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if w[3] & !(vm::READ | vm::WRITE | vm::EXECUTE | vm::INHERIT_SHARED) != 0 {
                 return Err(Error::InvalidArgs);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&target,&m,held)?;
             let _construction = target.construction()?;
             let flags = (w[3] & !vm::INHERIT_SHARED)
                 | if w[3] & vm::INHERIT_SHARED != 0 {

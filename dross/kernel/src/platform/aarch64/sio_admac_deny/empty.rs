@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Permanent private root custody. No Memory, address-export or reclaim API.
-//! No production constructor exists for PmgrSession: enrollment of the exact
-//! trusted PMGR route is a deliberately unavailable boundary, not a wire flag.
+//! Native enrollment derives the exact PMGR writer/route from held kernel objects.
+//! Publication and address/Memory export remain unavailable.
 use super::{
     admission::Key,
     core::Epoch,
@@ -14,6 +14,7 @@ use crate::{
     resource::Resource,
 };
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 pub(super) struct Held {
@@ -23,17 +24,16 @@ pub(super) struct Held {
     pub epoch: Epoch,
     pub denied: [u32; 54],
 }
-/// Constructible only by the CPU fixture until exact private boot/service
-/// enrollment is reviewed. Values here correlate a held route, not attestation.
+/// Kernel-derived actual writer/owner/route, never a caller scalar attestation.
 pub(super) struct PmgrSession {
     owner: Arc<Process>,
     resource: Arc<Resource>,
     slot: u32,
     epoch: Epoch,
     route: Arc<ChannelEnd>,
-    source: [u8; 32],
-    nonce: u64,
-    power_session: u64,
+    route_slot: u32,
+    closing: AtomicBool,
+    writer: Option<&'static crate::board::pmgr_owner::Writer>,
     floor: u64,
     deadline: u64,
 }
@@ -43,19 +43,58 @@ impl PmgrSession {
             && Arc::ptr_eq(&self.resource, &h.resource)
             && self.slot == h.key.slot
             && self.epoch == h.epoch
-            && self.source != [0; 32]
-            && self.nonce != 0
-            && self.power_session != 0
+            && self
+                .writer
+                .is_none_or(|w| w.belongs(&h.process) && w.live())
+    }
+    pub(super) fn deadline_is(&self, d: u64) -> bool {
+        self.deadline == d
     }
     pub(super) fn bound(&self, now: u64) -> Result<Bound, Fault> {
         Bound::new(self.floor, self.deadline, now)
     }
     pub(super) fn live(&self) -> Result<(), Fault> {
-        if self.owner.is_dying() || self.route.peer_closed() {
+        if self.closing.load(Ordering::Acquire)
+            || self.owner.is_dying()
+            || self.route.peer_closed()
+            || self.writer.is_some_and(|w| !w.live())
+        {
             Err(Fault::Closed)
         } else {
             Ok(())
         }
+    }
+    pub(super) fn native(
+        h: &Held,
+        writer: &'static crate::board::pmgr_owner::Writer,
+        route: Arc<ChannelEnd>,
+        route_slot: u32,
+        floor: u64,
+        deadline: u64,
+    ) -> Result<Self, Fault> {
+        if !writer.belongs(&h.process) || !writer.live() {
+            return Err(Fault::Binding);
+        }
+        Bound::new(floor, deadline, floor)?;
+        Ok(Self {
+            owner: h.process.clone(),
+            resource: h.resource.clone(),
+            slot: h.key.slot,
+            epoch: h.epoch,
+            route,
+            writer: Some(writer),
+            route_slot,
+            closing: AtomicBool::new(false),
+            floor,
+            deadline,
+        })
+    }
+    pub(super) fn context(
+        &self,
+        w: &'static crate::board::pmgr_owner::Writer,
+        r: &Arc<ChannelEnd>,
+    ) -> bool {
+        self.writer.is_some_and(|mine| core::ptr::eq(mine, w)) && Arc::ptr_eq(&self.route, r)
     }
     #[cfg(feature = "audit-test")]
     pub(super) fn fixture(h: &Held, route: Arc<ChannelEnd>, floor: u64, deadline: u64) -> Self {
@@ -65,9 +104,9 @@ impl PmgrSession {
             slot: h.key.slot,
             epoch: h.epoch,
             route,
-            source: [0xa5; 32],
-            nonce: 1,
-            power_session: 1,
+            writer: None,
+            route_slot: 0,
+            closing: AtomicBool::new(false),
             floor,
             deadline,
         }
@@ -82,6 +121,7 @@ pub(super) enum Stage {
     Zeroing,
     RootRetainedAwaitingFreshGuard,
     FaultRetained,
+    FreshGuardRetained,
 }
 struct RootPin {
     held: Held,
@@ -93,10 +133,13 @@ struct RootPin {
     fault: Option<Fault>,
     // Raw pmm allocation has no freeing Drop. Recorded before any zero or check.
     physical: Option<u64>,
+    watermark: Option<super::fresh::Watermark>,
+    pending: Option<(u64, u64)>,
+    capture: Option<super::fresh::Capture>,
 }
 /// The sole native registry is a static fixed slot. Reservation requires a
 /// static receiver, so custody/charge cannot fall out of scope on an Err path.
-/// CPU fixtures leak isolated registries; no native constructor is exported.
+/// CPU fixtures leak isolated registries; no backing constructor is exported.
 pub(super) struct Registry {
     slot: Mutex<Option<RootPin>>,
 }
@@ -135,6 +178,9 @@ impl Registry {
                 stage: Stage::Reserved,
                 fault: None,
                 physical: None,
+                watermark: None,
+                pending: None,
+                capture: None,
             });
         }
         // Registry owns Process/account/route before any budget or frame attempt.
@@ -168,6 +214,7 @@ impl Registry {
         let c = s.as_mut().ok_or(Fault::Binding)?;
         let first = *c.fault.get_or_insert(f);
         c.stage = Stage::FaultRetained;
+        c.pending = None;
         Err(first)
     }
     /// Called only outside the controller Gate. Budget and permanent owner are
@@ -236,6 +283,105 @@ impl Registry {
                 && c.held.epoch == h.epoch
                 && Arc::ptr_eq(&c.session, session)
         })
+    }
+    pub(super) fn handle_closed(&self, p: &Process, h: u32, e: &crate::object::Entry) {
+        let s = self.slot.lock();
+        if let Some(c) = s.as_ref() {
+            if core::ptr::eq(p, &*c.held.process)
+                && h == c.session.route_slot
+                && matches!(&e.object,crate::object::Object::Channel(r) if Arc::ptr_eq(r,&c.session.route))
+            {
+                c.session.closing.store(true, Ordering::Release);
+            }
+        }
+    }
+    pub(super) fn session(
+        &self,
+        h: &Held,
+        w: &'static crate::board::pmgr_owner::Writer,
+        r: &Arc<ChannelEnd>,
+    ) -> Result<Arc<PmgrSession>, Fault> {
+        let s = self.slot.lock();
+        let c = s.as_ref().ok_or(Fault::Binding)?;
+        if !c.session.matches(h) || !c.session.context(w, r) {
+            return Err(Fault::Binding);
+        }
+        Ok(c.session.clone())
+    }
+    pub(super) fn begin_fresh(&self) -> Result<(super::fresh::Watermark, [u32; 54]), Fault> {
+        let mut s = self.slot.lock();
+        let c = s.as_mut().ok_or(Fault::Binding)?;
+        if let Some(f) = c.fault {
+            return Err(f);
+        }
+        if !matches!(
+            c.stage,
+            Stage::RootRetainedAwaitingFreshGuard | Stage::FreshGuardRetained
+        ) || c.pending.is_some()
+        {
+            return Err(Fault::Reused);
+        }
+        let mut state = c
+            .watermark
+            .unwrap_or_else(|| super::fresh::Watermark::new(c.bound, c.bound.last()));
+        state.bound = c.bound;
+        state.end = c.bound.last();
+        if state.generation >= 2 {
+            return Err(Fault::Reused);
+        }
+        c.pending = Some((state.generation + 1, state.end));
+        Ok((state, c.held.denied))
+    }
+    pub(super) fn finish_fresh(
+        &self,
+        state: super::fresh::Watermark,
+        v: super::fresh::Capture,
+    ) -> Result<(), Fault> {
+        let mut s = self.slot.lock();
+        let c = s.as_mut().ok_or(Fault::Binding)?;
+        if let Some(f) = c.fault {
+            return Err(f);
+        }
+        if c.pending != Some((v.generation, v.previous_end))
+            || state.generation != v.generation
+            || state.end != v.finished
+            || state.bound.last() != v.finished
+            || v.started < v.previous_end
+            || v.finished < v.started
+        {
+            drop(s);
+            return self.fail(Fault::Clock);
+        }
+        c.bound = state.bound;
+        c.watermark = Some(state);
+        c.capture = Some(v);
+        c.pending = None;
+        c.stage = Stage::FreshGuardRetained;
+        Ok(())
+    }
+    pub(super) fn report(
+        &self,
+    ) -> Result<
+        (
+            u64,
+            u64,
+            u64,
+            u64,
+            Option<Fault>,
+            Option<super::fresh::Capture>,
+        ),
+        Fault,
+    > {
+        let s = self.slot.lock();
+        let c = s.as_ref().ok_or(Fault::Binding)?;
+        Ok((
+            c.bound.floor(),
+            c.bound.deadline(),
+            c.charge.as_ref().map_or(0, Charge::amount),
+            c.physical.is_some() as u64,
+            c.fault,
+            c.capture,
+        ))
     }
     #[cfg(feature = "audit-test")]
     pub(super) fn fixture_new() -> &'static Self {

@@ -10,12 +10,14 @@ pub mod task;
 pub mod io;
 pub mod audio_cutoff;
 pub mod sio_admac_deny;
+pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    pub const SIO_ADMAC_GUARD:u64=123;
     /// Fixed typed initial-boot SIO SID2 deny transaction; see sio_admac_deny.
     pub const SIO_ADMAC_DENY:u64=118;
     /// Exact trusted all-stream PCIe deny-only factory; no Domain/MAP.

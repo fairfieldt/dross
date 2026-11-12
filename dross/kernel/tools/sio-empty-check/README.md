@@ -1,21 +1,16 @@
-# Retain-only SIO empty-domain proposal
+# Retained SIO root and private post-wake guard
 
-The original policy milestone requested after native63 remains inert:
-`kernel/src/platform/aarch64/sio_empty_policy.rs` is included only by this
-standalone check crate. ABI118, bootstrap grants, PMGR, pinctrl and native clients
-are unchanged. The kernel-private RAM-only RootPin skeleton described below is
-separate from that model; it has no native caller or MMIO/publication adapter.
-`Audit`, `PinRecord` and `Intent` remain modeled data, not witnesses or authority.
-The standalone model retains scalar records; only the separate kernel fixture
-allocates and pins real kernel RAM.
+The standalone `sio_empty_policy.rs` remains an inert model, never imported by
+production. Its records and intents grant no hardware authority. The concrete
+kernel now implements permanent RAM-only RootPin custody, trusted PMGR enrollment
+and exactly two fixed post-wake read-only captures. DART publication, translation,
+DMA backing/leaves, map/reclaim and start interfaces remain unavailable.
 
 Native63 accepted muted power/RO observations only. Native59's Guard refusal
-has an unknown cause; it was not demonstrated fixed. Neither receipt proves
-DMA inactivity, drain, fault delivery, transport, playback or permission for
-High. Evidence and failures remain under
-`results/apple-m2/20261110-preflight/audio/`; current source/CPU qualification is
-`sio-empty-next-260069705d/`. The previous diagnostic packet was retired after Root confirmed consumed-input
-cleanup; its manifest and all logs remain in primary evidence.
+still has an unknown cause. Neither receipt proves DMA inactivity, drain, fault
+delivery, transport, playback or permission for High. Existing evidence is under
+`results/apple-m2/20261110-preflight/audio/`; this milestone's source/CPU and packet
+records are in `sio-enrollment-next-260069705d/`. Root alone executes native hardware.
 
 ## Actual register families
 
@@ -44,92 +39,72 @@ extent beyond36 bits. The T8103 layout is recorded and checked but never
 admitted by this J413 model. Supporting T8103 needs its own board/inventory,
 owner and multi-root policy review.
 
-## Exact missing interfaces and proposed bridge
+## Concrete custody and native enrollment
 
-1. `sio_admac_deny::{control,core,native}` owns SIO and its IRQ reservation.
-   Its `DenyRetained` state is terminal; its per-access native guard requires
-   ADMAC **off**. Its deadline belongs to the original deny operation. Calling
-   ADVANCE again after wake cannot authorize a new translated-domain phase.
-   Keep ABI118 unchanged. A future kernel-private empty control must be created
-   inside this existing controller, using the same Gate, held exact Process Arc,
-   resource identity, slot, epoch and permanent close/death/fault latches. It is
-   single-use per boot, not a domain constructor or a caller-selected SID.
-2. The sole PMGR service holds the deny resource and actual power-retention
-   responsibility. Its private trusted-native requester handoff must bind an
-   empty-session nonce, original deny epoch, PMGR power session and compiled
-   source ID to the exact private route. The kernel must establish this binding
-   from its held owner/resource and trusted service context. Public request
-   bytes, cached snapshots and Boolean flags cannot establish power, freshness
-   or authority. Apps receive neither the new control nor PrivateDma. No new raw
-   PMGR writer is introduced. PMGR retains parents and ADMAC on every failure;
-   pinctrl keeps AP88 Low. Session/source correlation is not attestation.
-3. `physical_dma::allocate_private` returns writable/transferable Memory and its
-   unpublished allocation Drop can reclaim. DMA_BUFFER with PrivateDma WRITE
-   also supports RECLAIM/RECLAIM_DOMAIN. `dart::Table` frees on Drop and legacy
-   domain construction affects complete groups. None is the required allocator.
-   Add a kernel-private `RootPin` with a **fixed preallocated one-slot custody
-   registry**, permanent backing/account reference and a dedicated16KiB budget.
-   Record ownership before zero/publication or observing cancellation. No
-   physical address, Memory object, map/query-address or reclaim handle leaves
-   this owner. No account refund or unpin on error, output failure, close,
-   death, timeout or terminal success. An uncertain allocation consumes its
-   reservation; no retry. Allocation must not occur while holding the Gate.
-   Recheck the permanent closing tombstone after allocation under the Gate.
-4. A future fixed BEGIN/STEP/QUERY service is private to that same trusted PMGR
-   owner. BEGIN carries correlation/session/deadline only; kernel source/profile
-   and owner identities are derived internally, never accepted as caller proof.
-   STEP has no SID/address/length/flags operands and QUERY grants no mutation.
-   BEGIN may leave DenyRetained only after validating cached deny metadata as
-   owner/epoch/fault history AND independently acquiring fresh hardware state.
-   It uses a new typed post-deny deadline of at most100ms, never changes the old
-   off-state predicate or treats the expired deny deadline as a live lease.
-   This proposal assigns no syscall number, resource kind, grant or native
-   activation route. Those concrete additions require review of this bridge.
+`pmgr_owner.rs` records the one bootstrap-issued PMGR Resource Arc before grant
+publication. The first exact page derivation retains the actual Process Arc,
+source Resource Arc/slot and Device Memory forever. It consumes the one mapping
+attempt and removes source transfer/duplicate rights. The resulting Memory has
+READ/WRITE/MAP only. Broad/root Physical resources and repeated derivations cannot
+create writable aliases. Existing read-only Memory/Physical observations keep
+their rights ceiling. VM_MAP, PROCESS_MAP and PROCESS_MAP_EXT check writable targets against
+the held owner; VM_MEMORY/PROCESS_LOOKUP preserve mapping rights. Device slicing
+and address-space copying already reject device memory. This does not replace
+the trusted native owner with an adversarial-code attestation mechanism. The
+kernel, init graph and native PMGR implementation remain trusted.
 
-The concrete RAM-only skeleton now lives in `sio_admac_deny/empty.rs` and
-`empty_bridge.rs`. It is compiled in the kernel, with no native caller. A single
-static registry owns a permanent `RootPin`: held actual Process/resource/slot/
-epoch, private PMGR session/route, original deadline/floor, account reference,
-charge and raw four-frame pmm allocation. Reservation publishes that durable
-custody before account/frame/zero attempts. Failed account admission consumes
-the registry without allocating; failed or uncertain frame admission retains
-the full16KiB charge. There is no Drop/free, Memory object, address export,
-root handle, lower table, DMA backing, leaf or reclaim operation. The raw frame
-address is recorded in the permanent slot before validation/zero or cancellation
-checks, and the slot is never cleared. Native session enrollment remains absent.
+ABI123 `SIO_ADMAC_GUARD` accepts only operation, exact deny/PMGR/route handles,
+deny epoch, original deadline and guard epoch. It derives the owner from the
+held objects; no source string, Boolean, address, SID, length, flags or DMA
+operands establish authority. ENROLL must be called by that writer while the
+existing kernel deny controller is DenyRetained. It binds the actual private
+ChannelEnd Arc/slot and the controller's held Process/resource/slot/epoch. Its
+kernel-minted floor and request deadline (at most100ms) are retained unchanged.
+The source/AMW ID and private route correlate the compiled service/packet; they
+are not freshness or cryptographic attestation. Apps get none of these grants.
 
-The same actual deny Controller authenticates its held Arc identities and slot
-before using this registry. Allocation and zero run outside its existing Gate;
-exact admission/closure/death/IRQ/session/clock checks run under that Gate before
-and after them. Final `RootRetainedAwaitingFreshGuard` publication occurs under
-the Gate too, with session liveness/clock checked again afterward. The IRQ check
-uses the existing retained latch only; it performs no fresh AIC/DART observation
-and cannot prove current hardware fault quietness. That remains part of the
-unavailable fresh sampler. Existing close/death/fault latches remain authoritative even after
-the RAM-only call returns; retained status confers no operation permission.
-Zero is a fixed16KiB ordinary RAM operation. A fatal allocator/RAM abort cannot
-be turned into a recoverable Rust error; already recorded registry/account/frame
-custody is not unwound or reclaimed. No finite wall-clock completion is claimed
-for an allocator, lock, memory fault or stalled hardware access.
+One static RootPin slot retains Process/account/resource/session/route custody
+before account or frame allocation. Exactly16KiB is permanently charged and
+allocated outside the controller Gate, recorded before zeroing, and never
+exposed as a Memory object or address. Allocation uncertainty, error, timeout,
+close, death and failed usercopy retain the slot/account/frames without retry or
+refund. Revalidation under the original Gate surrounds allocation and zeroing;
+final bookkeeping also stays within the original session deadline.
 
-`empty_guard.rs` implements the separate post-deny predicate and original bounded
-session clock/floor rules. A sample slice can satisfy this predicate without
-proving a new hardware read occurred. There is deliberately **no fresh hardware
-witness constructor or translated-domain publisher**. The only `PmgrSession`
-constructor is compiled for CPU audit fixtures. The missing native contract is
-exact boot/service enrollment of the trusted PMGR route and its compiled source/
-nonce/power-session/deadline correlation, followed by an owner-held bounded fresh
-sampler under the same Gate. No caller Boolean or scalar can substitute for
-those unavailable producers. ABI118 and its off-only guard remain unchanged.
+The sole shared PMGR service enrolls before its existing bounded ADMAC wake.
+After its normal muted probe it requests exactly two captures. CAPTURE uses the
+same controller Gate, original deadline/floor, sticky fault/closure history and
+masked AIC769 observation. Its `ReadIo` has no store/barrier/publication method.
+Each frame performs944 fixed loads: a ten-word PMGR/AP88 header; each of44 DART
+words bracketed by full headers; and a final header. Every load has live owner,
+channel, fault and clock checks on both sides. Clock checks follow the final
+liveness check; the actual native adapter rechecks floor/deadline after masked
+AIC observation and the Device fence, immediately before the selected load. Each DART word must match the
+immutable deny image. The separate ADMAC-on predicate permits only the reviewed
+power transition and preserves AP88 Low, SID2 denial and all inherited state.
+Generations1/2 and previous-end/start/end watermarks are bidirectional, monotonic
+and bounded; no load follows observed closure or a retained failure. The old
+ABI118 ADVANCE/off predicate remains byte-for-byte unchanged. QUERY is cached
+status only and cannot prove a fresh hardware observation.
 
-With `audit-test` only, the opt-in boot argument `dross.sio-empty-fixture` invokes
-actual kernel CPU fixtures before user threads/APs start, and refuses every tree
-except QEMU `linux,dummy-virt`. These use real Process/handles/Account/Charge,
-pmm allocation and direct-map zeroing, with the existing deny Controller over
-ordinary RAM. Isolated test registries are leaked permanently. They exercise
-wrong identities, all four close/death/IRQ/timeout checkpoints, Gate release,
-account exhaustion, allocator None, channel closure and dropping transient owners.
-No physical resource, grant, MMIO adapter or native audio client is involved.
+The exact `admac-guard` recipe adds `%sio-guard=v1` only to the existing private
+PMGR actor in the unchanged muted graph. The flag selects code, never authority.
+Mandatory Low117 precedes the requester, runtime watchdog0/external60s and the
+same RO UUID/wired recovery are retained. Failure poisons PMGR mutations and
+retains parents/power and observers; there is no automatic shutdown/reclaim.
+The kernel guard itself issues zero device stores; the packet still contains
+the previously accepted bounded muted PMGR power-on operation.
+
+No native publication producer exists. The next boundary needs an exact
+kernel RAM mapping/coherency and ordering contract before TTBR/TCR stores, plus
+its own typed guarded phase. Neither these fresh reads nor a zero root prove
+fault delivery, DMA drain or audio safety. A bus stall/abort or allocator fault
+cannot be turned into a bounded recoverable Rust result by these checks.
+
+The opt-in `audit-test` QEMU fixture uses actual Process/handles/account/pmm and
+Gate code with volatile ordinary-RAM samples, never Apple MMIO. It covers actual
+writer provenance/alias restrictions, enrollment, two frames, wrong identities,
+clock/IRQ/route/writer failures, allocation uncertainty and permanent custody.
 
 ## Fixed post-deny sequence
 
@@ -201,7 +176,7 @@ all2048 root words, budgets, pin retention, readback and frozen-clock stuck flus
 positive/negative controls for source hashes, IP constants, DTB and native imports. Cross
 compilation is a type/code generation check, not actual A64 guest execution.
 The standalone crate itself performs no physical execution or allocation. The
-separate opt-in kernel CPU fixture qualifies ordinary kernel RAM custody only;
+separate opt-in kernel CPU fixture qualifies kernel custody and the guarded RAM adapter;
 it does not qualify any native hardware mapping or audio operation.
 
 The actual kernel fixture build uses production `init` compacted by
@@ -211,9 +186,9 @@ Convert its ELF using `dross/aarch64/image.py`. Pack only `init` and a source
 `init.conf` containing `reboot` using `dross/rv64/pack.py`. Run local QEMU virt/HVF
 with `-smp 1` and `-smp 4`, `-m 512M`, `-append dross.sio-empty-fixture`,
 `-nographic -monitor none -no-reboot -nic none`, and the owned Image/initrd paths.
-Require all five `sio-empty:` fixture markers, no panic, exit0 and
+Require both `sio-enroll:` and all five `sio-empty:` fixture markers, no panic, exit0 and
 `aarch64: shutdown (success)`. This `reboot` directive terminates the QEMU test;
 these inputs are never a native Apple packet. A run without the opt-in must
 complete without any custody-fixture marker. Preserve failures and delete the
 owned images/build output after testing. Full source/CPU commands and results
-are recorded in `results/apple-m2/20261110-preflight/audio/sio-rootpin-next-260069705d/`.
+are recorded in `results/apple-m2/20261110-preflight/audio/sio-enrollment-next-260069705d/`.

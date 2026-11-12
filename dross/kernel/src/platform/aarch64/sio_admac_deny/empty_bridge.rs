@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Same-owner, same-Gate RAM-only bridge. No syscall, grant, caller or MMIO.
+//! Same-owner, same-Gate RAM-only bridge used by private enrollment. No MMIO.
 use super::{
     admission::Lease,
     control::Controller,
@@ -11,7 +11,7 @@ use crate::process::Process;
 use alloc::sync::Arc;
 use dross_abi::rights;
 impl<A: Io> Controller<A> {
-    fn empty_held(&self, p: &Arc<Process>, h: u32, epoch: u64) -> Result<Held, Fault> {
+    pub(super) fn empty_held(&self, p: &Arc<Process>, h: u32, epoch: u64) -> Result<Held, Fault> {
         Self::home().map_err(|_| Fault::Binding)?;
         let b = self
             .lookup(p, h, rights::WRITE)
@@ -40,7 +40,7 @@ impl<A: Io> Controller<A> {
             denied: *gate.0.observed(),
         })
     }
-    fn empty_check(
+    pub(super) fn empty_check(
         &self,
         root: &Registry,
         p: &Arc<Process>,
@@ -88,8 +88,7 @@ impl<A: Io> Controller<A> {
         }
         Ok(())
     }
-    /// Session has no native producer. This path can allocate only one private
-    /// RAM root; hardware publication and a fresh post-wake witness are absent.
+    /// Only one permanent private RAM root. Hardware publication is unavailable.
     #[allow(dead_code)]
     pub(super) fn prepare_empty(
         &self,
@@ -100,7 +99,7 @@ impl<A: Io> Controller<A> {
     ) -> Result<(), Fault> {
         self.prepare_empty_inner(&ROOT, p, h, epoch, session, |_| {})
     }
-    fn prepare_empty_inner(
+    pub(super) fn prepare_empty_inner(
         &self,
         root: &'static Registry,
         p: &Arc<Process>,

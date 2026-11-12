@@ -22,6 +22,7 @@ BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a
 COMMON = ('init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-usbd',
           'apple-mtp','apple-pmgr','apple-pinctrl','apple-smc','apple-audio-cutoff-low-check')
 PROBES = {'wifi-deny':'apple-pcie-link', 'admac-muted':'apple-admac-muted-probe',
+          'admac-guard':'apple-admac-muted-probe',
           'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link',
           'wifi-deny-progress':'apple-pcie-link', 'wifi-topology-progress':'apple-pcie-link'}
 DEFAULT_COHORTS = ('wifi-deny', 'admac-muted')
@@ -75,7 +76,7 @@ def _configuration(mode, low):
         lines.insert(lines.index(LOW)+1,WIFI_MODES[mode])
     else:
         lines=['channel admac-muted',*lines]
-        lines=[line+MUTED_OWNER
+        lines=[line+MUTED_OWNER+(' %sio-guard=v1' if mode=='admac-guard' else '')
                if line.startswith('native apple-pmgr ') else line for line in lines]
         lines.insert(lines.index(LOW)+1,MUTED)
     return '\n'.join(lines)+'\n'
@@ -100,7 +101,7 @@ def validate(mode,text):
     if mode in WIFI_MODES:
         expected['apple-smc']+=SMC_RADIO
         expected['apple-pmgr']=expected['apple-pmgr'].replace('@pmgrobserve=observe','@pmgrwifi=wifi @pmgrobserve=observe')
-    else:expected['apple-pmgr']+=MUTED_OWNER
+    else:expected['apple-pmgr']+=MUTED_OWNER+(' %sio-guard=v1' if mode=='admac-guard' else '')
     require(set(expected)==allowed and all(line==expected[line.split()[1]] for line in native),'exact native capabilities only')
 
     require(lines.count(LOW)==1,'mandatory exact Low117')
