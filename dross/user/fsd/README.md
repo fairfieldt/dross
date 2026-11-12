@@ -92,6 +92,55 @@ temporary file can keep the execute bit. `linux/rwfs/native-files-test.py` check
 
 ## Current operations and limits
 
+Native file endpoints also own advisory range locks. `set_locks` atomically
+replaces that open owner's complete set in either the file or volatile-index
+domain. Shared locks coexist; an overlapping exclusive lock conflicts with
+another owner. `Busy`, denial and admission errors preserve every prior lock.
+`has_conflict` queries foreign owners without acquiring a lock. Duplicated or
+transferred endpoints retain the same owner, with one RPC reader; explicit unlock
+or final peer close (including process death) releases its locks. These native
+advisory locks coordinate participating native clients; they do not turn raw
+mount writes or Unix processes into cooperating lock owners.
+
+A bounded kernel event queue observes final File and Directory peer departures
+before each request dispatch. Watches use nonreused generation keys and are
+canceled before slot reuse. This orders close-triggered orphan cleanup before a
+later sync. A request without an acknowledgment remains an uncertain outcome;
+queued work from a vanished final peer may be discarded during cleanup.
+
+Ordinary sync commits durable data and journal records; it does not promise an
+empty journal. Clean OS shutdown uses fsd's private `service` control (operation
+19), after application owners stop. The common exit path closes remaining
+descriptions, writes back mappings, checkpoints, stops the journal and unmounts.
+The owner must require both the zero status reply and normal process exit before
+reboot. Close/writeback/unmount failures propagate to that reply and a nonzero
+exit; a timeout is not a clean-unmount proof. Native-only boots must explicitly
+retain this private service/process custody, since ordinary `files` authority
+does not grant filesystem shutdown.
+
+The service bounds each set at 32 ranges and all sets at 4,096 ranges. Volatile
+coordination uses one generation per pinned inode, with stable page objects up to
+1 MiB each, 256 region indices, and at most 64 MiB of backing retained across live
+generations. Kernel account limits also apply to exported backing retained by
+clients. An ordinary read-open file receives only read-only index Memory.
+`SHARED_WRITE` explicitly requests writable index authority and requires a
+writable Directory, independently of data `WRITE`. A read owner can establish an
+empty coordination lease for readonly WAL recovery; that grants no writable page
+or exclusive index slot. The last generation owner departure discards the whole
+volatile index. A later generation uses new zeroed Memory, isolated from any old
+mapping a client retained. This index is not durable file data; file and directory
+`sync` still perform the real storage flush.
+
+`remove_tree` removes a subtree below a writable directory without following
+symlinks. Leaf links are unlinked; the capability root and `..` are rejected.
+Each call checks its deadline and is bounded to 128 directory levels and 4,096
+traversal steps. Errors or limits may leave a partially removed tree. Directory
+capabilities pin their granted inode and verify the root path before operations;
+a renamed, removed or replaced root fails closed instead of rebinding to a new
+directory. Native `std::fs::remove_dir_all` uses this service operation. Rust's
+blocking `File::lock` convenience API remains unsupported; native SQLite uses
+the explicit owner-scoped protocol directly.
+
 Writable mounts support file and directory creation, reads, writes, append,
 shrinking and zero-extending truncation, symlinks, hard links, atomic replacement
 rename, open-unlinked regular files, empty-directory removal, mode/owner changes,

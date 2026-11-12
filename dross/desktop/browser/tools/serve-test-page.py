@@ -31,13 +31,25 @@ def main():
     assert page.count('Local page') == 2
     body = page.replace('<title>Local page</title>', f'<title>{html.escape(args.title)}</title>').encode()
     log = args.log.open('a', buffering=1)
+    # /storage?nonce=N keeps N in localStorage (title Stored-N); /storage shows what
+    # an earlier browser process left there (Restored-N, or Empty).
+    storage = (b'<!doctype html><meta charset="utf-8"><title>Loading</title><body>'
+               b'<h1 id="state">Loading</h1><script>'
+               b'const nonce = new URLSearchParams(location.search).get("nonce");'
+               b'const kept = localStorage.getItem("nonce");'
+               b'if (nonce) { localStorage.setItem("nonce", nonce); document.title = "Stored-" + nonce; }'
+               b'else { document.title = kept ? "Restored-" + kept : "Empty"; }'
+               b'document.getElementById("state").textContent = document.title;'
+               b'</script>')
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
         def do_GET(self):
-            status = 200 if self.path == '/page' else 404
-            data = body if status == 200 else b'not found\n'
+            path = self.path.split('?')[0]
+            data = {'/page': body, '/storage': storage}.get(path)
+            status = 200 if data else 404
+            data = data or b'not found\n'
             self.send_response(status)
             self.send_header('Content-Type', 'text/html; charset=utf-8' if status == 200 else 'text/plain')
             self.send_header('Content-Length', str(len(data)))
