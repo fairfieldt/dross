@@ -12,6 +12,8 @@ use crate::board::{aic_bindings::{Table,Token,Scope,Guard},irqsave::IrqMutex};
 #[path = "aic_sio.rs"]
 mod sio_source;
 pub(crate) use sio_source::SioFaultSource;
+#[path="aic_pcie.rs"]mod pcie_source;
+pub(crate) use pcie_source::PcieFaultSources;
 
 const IRQ_CFG: u64 = 0x2000;
 struct Controller {
@@ -22,6 +24,7 @@ struct Controller {
     mask_set: u64,
     mask_clear: u64,
     sio_fault: Option<SioFaultSource>,
+    pcie_fault:Option<PcieFaultSources>,
 }
 static CONTROLLER: Once<Controller> = Once::new();
 static BINDINGS:IrqMutex<Table<Arc<Notification>>>=IrqMutex::new(Table::new());
@@ -47,7 +50,7 @@ pub fn init(node: fdt::node::FdtNode<'_, '_>) {
     let sw_set = IRQ_CFG + 4 * maximum as u64;
     let ic = Controller { base, event, sources, sw_clear: sw_set + bitmap_bytes,
         mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3,
-        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources) };
+        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources),pcie_fault:PcieFaultSources::new(base,core_bytes,maximum,sources) };
     assert!(ic.mask_clear + bitmap_bytes <= core_bytes, "AIC register range");
     BINDINGS.lock().resize(sources as usize);
     for word in 0..sources.div_ceil(32) as u64 {
@@ -174,3 +177,4 @@ pub fn send_ipi(affinity: u32, sgi: u64) {
 }
 
 pub(crate) fn sio_fault_source() -> Option<SioFaultSource> { controller().sio_fault }
+pub(crate) fn pcie_fault_sources()->Option<PcieFaultSources>{controller().pcie_fault}

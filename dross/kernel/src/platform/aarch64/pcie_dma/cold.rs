@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Experimental COLD_DENY_ONLY_V1 policy. No syscall/native executor is wired.
+//! COLD_DENY_ONLY_V1 policy. Native cold hooks exist, but admission remains
+//! closed and there is no syscall/capability entry or device-control grant.
 use super::*;
 
 impl<B: Backend> Access<'_, B> {
     // Separate closed value/address whitelist. Never expands legacy CREATE.
-    fn cold_store(&mut self, offset: u16, value: u32) -> Result<(), Error> {
+    fn cold_store(&mut self, context:&ColdContext, offset: u16, value: u32) -> Result<(), Error> {
         if !((offset >= 0x1000 && offset < 0x1040 && offset % 4 == 0 && value == 0)
             || (offset == 0xc00 && value == 0xffff)
             || (offset == 0x80 && (0x100..0x110).contains(&value))) {
             return Err(Error::AccessDenied);
         }
+        if context.owner!=self.lease.owner||context.epoch!=self.lease.epoch||context.deadline!=self.until{return Err(Error::AccessDenied)}
         self.cold_live()?;
         let before = self.fixed()?;
         // Protection/error policy may change after the initial snapshot.
@@ -19,7 +21,7 @@ impl<B: Backend> Access<'_, B> {
         self.cold_live()?;
         self.io.barrier();
         self.trace.attempted();
-        if let Err(error) = self.io.store(Register::Dart(offset),value) {
+        if let Err(error) = self.io.cold_store(context,Register::Dart(offset),value,self.last) {
             self.trace.fail(Rule::Write,Some(Register::Dart(offset)),value as u64,u32::MAX as u64,0,false);
             return Err(error);
         }
@@ -28,12 +30,12 @@ impl<B: Backend> Access<'_, B> {
         Ok(())
     }
     fn cold_live(&mut self) -> Result<(), Error> {
-        if self.io.externally_blocked() { return Err(Error::AccessDenied); }
+        if self.io.cold_blocked() { return Err(Error::AccessDenied); }
         self.tick()
     }
-    fn cold_flush(&mut self, sid: u16) -> Result<(), Error> {
+    fn cold_flush(&mut self, context:&ColdContext, sid: u16) -> Result<(), Error> {
         if sid >= 16 { return Err(Error::AccessDenied); }
-        self.cold_store(0x80,0x100 | u32::from(sid))?;
+        self.cold_store(context,0x80,0x100 | u32::from(sid))?;
         for _ in 0..1024 {
             self.cold_live()?;
             let command = self.read(Register::Dart(0x80))?;
@@ -77,6 +79,10 @@ impl<B: Backend> Engine<B> {
             let baseline = Snapshot::read(&mut a,self.profile,geometry)?;
             if !baseline.inactive() { return Err(Error::Busy); }
             state.baseline = Some(baseline);
+            let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,routes:state.baseline.as_ref().unwrap().routes};
+            a.cold_live()?;
+            a.io.cold_prepare(&context,a.last)?;
+            a.cold_live()?;
             // T8110 blocked domain is TCR0, independent of TTBR contents.
             // Retain the metadata/baseline before any uncertain store. No root
             // is allocated/published; all initial invalid TTBR0 are preserved.
@@ -84,9 +90,9 @@ impl<B: Backend> Engine<B> {
             a.trace.stage(Stage::Install);
             for sid in 0..16 {
                 let offset = 0x1000 + sid*4;
-                a.cold_store(offset,0)?;
+                a.cold_store(&context,offset,0)?;
                 a.expect(Register::Dart(offset),0,u32::MAX,Error::Busy)?;
-                a.cold_flush(sid)?;
+                a.cold_flush(&context,sid)?;
             }
             // All sixteen TCRs are blocked and flushed BEFORE any enable.
             let blocked = Snapshot::read(&mut a,self.profile,geometry)?;
@@ -94,17 +100,18 @@ impl<B: Backend> Engine<B> {
             if blocked.config != old.config || blocked.routes != old.routes
                 || blocked.enables != old.enables || blocked.ttbr != old.ttbr
                 || blocked.tcr.iter().any(|v| *v != 0) { return Err(Error::Busy); }
-            a.cold_store(0xc00,0xffff)?;
+            a.cold_store(&context,0xc00,0xffff)?;
             a.expect(Register::Dart(0xc00),0xffff,u32::MAX,Error::Busy)?;
-            for sid in 0..16 { a.cold_flush(sid)?; }
+            for sid in 0..16 { a.cold_flush(&context,sid)?; }
             let after = Snapshot::read(&mut a,self.profile,geometry)?;
             a.trace.stage(Stage::Owned);
             if !after.denied(old) { return Err(Error::Busy); }
+            a.io.cold_finish(&context,a.last)?;
             a.cold_live()?;
             self.cold = Some((a.last,deadline));
             Ok(())
         })();
-        if result.is_err() || !lease.live() || self.backend.externally_blocked() {
+        if result.is_err() || !lease.live() || self.backend.cold_blocked() {
             self.trace.returned();
             self.seal(lease);
             // Cold charges remain in custody even after an early refusal.
@@ -138,10 +145,11 @@ mod tests {
         let mut cpu=crate::tests::cpu_for(device.clone(),account);
         let mut trace=Trace::new();
         let mut a=Access::new(&mut cpu,&lease,false,&mut trace).unwrap();
+        let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline:a.until,routes:[0;64]};
         for (offset,value) in [(0xc20,1),(0x1400,1),(0x104,0),(0x1000,1),(0x1004,2),(0x103c,0x80),(0x1040,0),(0xc00,1),(0xc00,u32::MAX),(0x80,0),(0x80,0x110),(0x81,0x100),(0x1001,0)] {
-            assert_eq!(a.cold_store(offset,value),Err(Error::AccessDenied));
+            assert_eq!(a.cold_store(&context,offset,value),Err(Error::AccessDenied));
         }
-        assert_eq!(a.cold_flush(16),Err(Error::AccessDenied));
+        assert_eq!(a.cold_flush(&context,16),Err(Error::AccessDenied));
         assert_eq!(crate::tests::io_counts(&device),(0,0));
     }
 }

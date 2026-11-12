@@ -5,6 +5,8 @@ mod native;
 mod owner;
 mod trace;
 mod fault;
+mod cold_boundary;
+mod cold_native;
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;

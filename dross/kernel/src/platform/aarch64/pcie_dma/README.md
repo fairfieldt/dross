@@ -198,4 +198,13 @@ Physical upstream/reset coverage and every possible requester path remain
 unproved. Source code does not authorize hardware execution. A future executor
 needs independent physical topology/coverage qualification and a serialized
 all-stream fault boundary; this patch supplies neither physical approval nor a
-native hardware implementation.
+enabled native hardware entry. The closed native bridge below adds source
+coupling without opting native callers in.
+
+## Closed native cold bridge
+
+See [COLD_NATIVE.md](COLD_NATIVE.md). The dedicated all-stream commit/closure
+controller and native backend hooks are now compiled, with current-process,
+unchanged deadline and permanent exclusive-registry checks. Native admission
+still returns NotSupported before the shared owner CAS. There is no new ABI,
+capability, MAP object, RW BAR grant, fault arm, or Broadcom register operation.
