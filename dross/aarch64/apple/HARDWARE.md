@@ -351,6 +351,12 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   audio/power run timed out without output; the controlled power repeat passed
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
+  The kernel now drives both CPU clusters' performance states (Linux's
+  apple-soc-cpufreq layout): lowest state when a cluster's CPUs all halt,
+  otherwise its busiest CPU with headroom, up to 3.504 GHz on P (m1n1 left
+  1.968 GHz). A fixed eight-thread load plus SMC restart takes 30.5 s instead of
+  34.5 s, twice each. Evidence: `power-cpufreq/`. Idle power, sustained clocks,
+  deeper idle states and GPU clocks remain open.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
 - [x] Read-only current lid state through the sole SMC owner and common OPWR
   interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
