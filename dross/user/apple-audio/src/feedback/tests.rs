@@ -240,6 +240,9 @@ fn wrong_gain_epoch_and_overflow_are_rejected() {
 #[cfg(feature = "feedback-native")]
 pub fn qualify_native<M: Model>(make: impl FnOnce(OwnerConfig, u64, u64) -> M) {
     use dross_rt::{owned, sys};
+    // Synthetic epoch setup must work even when boot takes less than one
+    // modeled capture block. Wait before constructing any request/deadline.
+    dross_rt::thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(86_000_000));
     let origin = sys::clock()
         .checked_sub(86_000_000)
         .expect("CPU fixture starts after 86ms");
