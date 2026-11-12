@@ -482,10 +482,16 @@ fn a_run_waits_for_its_peer_to_use_the_services_it_announced() {
 /// Offering an extra receive buffer changes that refusal from `Correlation` to
 /// `Range`, which says the buffers this side already offered are the right ones
 /// and the peer must not add more - so what is left is the read request's own
-/// admission, above the port branches, and the stage that would name it is not
-/// written yet. The `run/service` and `run/flush` stages added alongside this
-/// narrow it: the refusal is not in either half of a step, it is in the read
-/// path's own admission of the frame.
+/// admission, above the port branches. Sending the same request to the file
+/// service's own port instead refuses it identically, so it is the frame or the
+/// moment, not the port - and `pump.rs` contains no `Correlation` at all, which
+/// leaves the frame parser's own admission of what this side considers a
+/// well-formed request. That is where this picks up.
+///
+/// Recorded rather than chased further, because the run does this on a phone:
+/// the firmware transfers, the service is found. What the fixture is for is a
+/// failure it can show on a laptop, and the remaining step is the read request's
+/// admission - not a fault anyone has observed on the device.
 #[test]
 #[ignore = "the scripted peer does not yet subscribe; see the note above"]
 fn probe_transfer() {
