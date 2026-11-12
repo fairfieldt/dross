@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 pollster = "0.4"
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 oscar-desktop-native = { path = "../native" }
 dross-rt = { path = "../../user/rt", default-features = false }
@@ -28,3 +29,6 @@ oscar-wgpu-client = { path = "../wgpu-remote/client" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[dev-dependencies]
+naga = { version = "=30.0.1", features = ["wgsl-in"] }
