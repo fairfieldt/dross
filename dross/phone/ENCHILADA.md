@@ -53,7 +53,7 @@ mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
 `AccessDenied` before backend progress (`mss-start-1/`). After fixing the
 ACPI/FDT reservation mismatch, the full firmware test completed secure
 ownership transfers, MBA/PBL startup, image authentication4, fresh-ready and
-MBA reclaim, then exited0 (`mss-start-2/`). Native GLINK/IPCRTR established a
+MBA reclaim, then exited 0 (`mss-start-2/`). Native GLINK/IPCRTR established a
 peer HELLO and received modem QRTR service advertisements, but no WLFW
 service (`wlfw-discovery-1/`). A source-qualified missing prerequisite is the
 host firmware-file service for the modem WLAN protection domain. See
@@ -153,9 +153,14 @@ The first reporting candidate reached the F01 control readback and refused
 before the interrupt mask or seed frame (`touch-reporting-1/`). The write was
 0x84 and the readback 0x04. Synaptics specification PN511-000136-01 Rev.E
 section 3.2.1 specifies that this bit always reads zero. The corrected candidate
-will check the exact documented readback and retain the mandatory status-clear
-proof before enabling reports. The retained owner was not retried, and authorized ADB returned
-after 40.03 seconds. Live contacts and GUI input remain unverified.
+checks the exact documented readback and retains the mandatory status-clear
+proof before enabling reports. The retained failed owner was not retried, and
+authorized ADB returned after 40.03 seconds. The corrected fresh boot passed
+configuration, an empty seed and 32 NoFrame polls (`touch-reporting-2/`), with
+ADB returning after 40.45 seconds. The first human-directed eight-second test
+remained healthy but observed no contacts (`touch-contact-1/`, checker2). The
+user could not read its small readiness text; timing versus sensor behavior is
+unresolved. Live contacts and GUI input remain unverified.
 
 A separate fixed LUN5 metadata wrapper passed twice (`ufs-nv-lun5-1/`,
 `ufs-nv-lun5-2/`) without reading NV payload or writing media. Both GPT copies
@@ -169,8 +174,14 @@ and returned authorized ADB after 40.80/41.11 seconds.
 
 The isolated `driver/qcom-rmtfs` foundation passes twelve CPU tests, an AArch64
 check and fourteen request/reply plus RAM-effect comparisons against the pinned
-C handlers. It has no provider, NV reader, kernel registration or secure-memory
-assignment. Functional modem backing and Wi-Fi service 45 remain unverified.
+C handlers. The separate consuming UFSD snapshot then passed on hardware
+(`ufs-nv-snapshot-1/`): 1568 fixed READ10 blocks, 242.909 ms for metadata/reads
+and 256.795 ms including safe stop and volatile zero. No NV data or digest was
+exported and no media was written. This one Vec-staging run does not qualify
+future kernel Memory staging, sealing or private-copy costs. The isolated
+RMTFS crate itself still has no provider, NV reader, kernel registration or
+secure-memory assignment. Functional modem backing and Wi-Fi service 45 remain
+unverified.
 
 Fixed syscall124 qualified a separate read-only Normal-NC ADSP metadata view.
 An initial strict isolation check incorrectly rejected the disjoint reserved
@@ -183,7 +194,14 @@ report refused writable mapping; checker exit0, normal shutdown and authorized
 ADB return after 41.10 seconds passed. This is no DSP stop, power, fresh epoch or
 readiness proof. The actual R11 regulator mapping also establishes that the DT
 CX consumer level385 maps raw ARC level384/selector7; the pure plan now checks
-that conversion without clamping. ADSP power/PAS/firmware startup remains next.
+that conversion without clamping. Fixed profile 6 power then passed
+(`adsp-power-1/`): an actual ADSP-specific AOP generation 1 acknowledgment, two
+RPMh batches for CX/XO and six BCM votes, and reverified retained power lease.
+The checker and normal shutdown exited 0; ADB returned after 40.24 seconds.
+The following coexistence boot (`adsp-power-coexist-1/`) passed MSS generation 1
+then ADSP generation 2 on that same mailbox, with both retained receipts reverified,
+three total RPMh batches, clean shutdown and ADB return after 41.26 seconds.
+PAS1, DSP firmware startup and playback remain unverified.
 
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
