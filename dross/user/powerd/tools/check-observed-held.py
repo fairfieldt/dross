@@ -30,7 +30,7 @@ def main():
         if r.returncode:print(log.read_text()[-15000:]);raise SystemExit(r.returncode)
     common=['--offline','--locked','--target-dir',str(work/'cargo')]
     run('host',['cargo','test',*common,'-p','powerd','-p','apple-smc','--lib','--no-default-features'])
-    run('native',['cargo','build',*common,'--release','--target','aarch64-unknown-none','-p','init','-p','powerd','-p','apple-agxd','-p','dross-unixd','-p','serviced'])
+    run('native',['cargo','build',*common,'--release','--target','aarch64-unknown-none','-p','init','-p','powerd','-p','apple-agxd','-p','dross-unixd','-p','dross-serviced'])
     crate=work/'fixture';crate.mkdir();fixture=source/'dross/user/powerd/fixtures/observed_held_native.rs'
     (crate/'Cargo.toml').write_text(f'''[package]
 name="terminal-retained-cpu"

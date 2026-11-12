@@ -1,8 +1,6 @@
 //! Exact ACPI payload length and page-aligned Memory backing are distinct.
 pub fn layout(length: u64) -> Option<(u64, u64)> {
-    if !(36..=16 * 1024 * 1024).contains(&length) {
-        return None;
-    }
+    if !(36..=16 * 1024 * 1024).contains(&length) { return None; }
     Some((length, length.next_multiple_of(4096)))
 }
 #[cfg(test)]

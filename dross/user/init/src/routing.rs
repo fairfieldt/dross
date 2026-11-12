@@ -13,9 +13,9 @@ pub fn take_bootstrap(boot: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
     }
     // main retains raw copies of these slots across launches. Refuse by slot,
     // including alternate bootstrap names, so those cached copies stay valid.
-    if boot.handles.iter().any(|(key, raw)| {
-        matches!(key.as_str(), "resource/system" | "resource/ioport") && *raw == handle
-    }) {
+    if boot.handles.iter().any(|(key, raw)|
+        matches!(key.as_str(), "resource/system" | "resource/ioport") && *raw == handle)
+    {
         return None;
     }
     boot.handles.retain(|(_, raw)| *raw != handle);
@@ -34,17 +34,10 @@ mod tests {
     #[test]
     fn one_transfer_removes_all_raw_aliases_before_slot_reuse() {
         let mut boot = Bootstrap {
-            handles: vec![
-                ("once".into(), Handle(8)),
-                ("alias".into(), Handle(8)),
-                ("kept".into(), Handle(9)),
-            ],
+            handles: vec![("once".into(), Handle(8)), ("alias".into(), Handle(8)), ("kept".into(), Handle(9))],
             values: vec![("epoch".into(), "1".into())],
         };
-        assert_eq!(
-            take_bootstrap(&mut boot, "once").unwrap().into_raw(),
-            Handle(8)
-        );
+        assert_eq!(take_bootstrap(&mut boot, "once").unwrap().into_raw(), Handle(8));
         assert_eq!(boot.handle("once"), None);
         assert_eq!(boot.handle("alias"), None);
         assert!(take_bootstrap(&mut boot, "once").is_none());
@@ -68,11 +61,7 @@ mod tests {
     fn pinned_infrastructure_slots_and_raw_aliases_are_never_consumed() {
         for pinned in ["resource/system", "resource/ioport"] {
             let mut boot = Bootstrap {
-                handles: vec![
-                    (pinned.into(), Handle(8)),
-                    ("alias".into(), Handle(8)),
-                    ("other".into(), Handle(9)),
-                ],
+                handles: vec![(pinned.into(), Handle(8)), ("alias".into(), Handle(8)), ("other".into(), Handle(9))],
                 values: vec![],
             };
             assert!(take_bootstrap(&mut boot, pinned).is_none());
@@ -80,10 +69,7 @@ mod tests {
             assert_eq!(boot.handles.len(), 3);
             assert_eq!(boot.handle(pinned), Some(Handle(8)));
             assert_eq!(boot.handle("alias"), Some(Handle(8)));
-            assert_eq!(
-                take_bootstrap(&mut boot, "other").unwrap().into_raw(),
-                Handle(9)
-            );
+            assert_eq!(take_bootstrap(&mut boot, "other").unwrap().into_raw(), Handle(9));
             assert_eq!(boot.handles.len(), 2);
         }
     }
