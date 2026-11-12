@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build the real Servo M2 local-page cohort, using the shared native provider."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+from native_sources import COMPONENTS, prepare_components, source_locks, validate_lock, fetch_dependencies, host_libclang, host_elf_tools, validate_dependency_fetch
+from prepare import HERE, OUT, PIN, sha256
+sys.dont_write_bytecode = True
+REPO = HERE.parents[2]
+SDK = REPO/'dross/toolchain'
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+def bindgen_flags(arch, ziglib):
+    # Matches the native compiler's actual type/header ABI, as established by
+    # the independent JSAPI parse/check gate. No host include search is allowed.
+    flags = [f'--target={arch}-unknown-none-elf', '-nostdinc', '-nostdinc++',
+             '-isystem', str(ziglib / 'libcxx/include'),
+             '-isystem', str(ziglib / 'libcxxabi/include'),
+             '-isystem', str(ziglib / 'include'),
+             '-isystem', str(ziglib / f'libc/include/{arch}-linux-musl'),
+             '-isystem', str(ziglib / 'libc/include/generic-musl'),
+             '-I' + str(SDK / 'c-runtime/include'),
+             '-include', str(SDK / 'c-runtime/include/pthread.h'),
+             '-fhosted', '-femulated-tls', '-fno-builtin',
+             '-D_LIBCPP_HAS_THREAD_API_PTHREAD', '-U__linux__', '-U__linux', '-Ulinux',
+             '-U__gnu_linux__', '-D__dross__', '-D__unix__=1', '-D__unix=1', '-Dunix=1',
+             '-D_GNU_SOURCE=1']
+    flags += ['-D' + flag for flag in [
+        '_LIBCPP_HAS_MUSL_LIBC', '_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS',
+        '_LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS', '_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS',
+        '_LIBCPP_PSTL_BACKEND_SERIAL', '_LIBCPP_ABI_VERSION=1', '_LIBCPP_ABI_NAMESPACE=__1',
+        '_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE']]
+    return flags
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=PIN['rust_version'], CARGO_BUILD_JOBS='6')
+    for key in ['DROSS_AGX_MESA_ROOT', 'DROSS_HONEYKRISP_ROOT', 'DROSS_HONEYKRISP_RECORD']:
+        path = Path(env[key]).resolve(strict=True)
+        if not path.is_relative_to(REPO):
+            raise ValueError('copy qualified provider inputs into this owned tree: '+key)
+    env.pop('DROSS_MOZJS_PROBE', None)
+    env.pop('PKG_CONFIG_PATH', None)
+    sdk = module('m2_sdk', SDK/'prepare.py')
+    library = sdk.prepare()
+    builder = module('m2_native_builder', HERE/'tools/build-native.py')
+    archive = SDK/'target/native-mozjs/aarch64/cxx/libnativecxx.a'
+    with source_locks(COMPONENTS):
+        sources = prepare_components(COMPONENTS, out/'sources')
+        with (out/'cxx.log').open('w') as log:
+            subprocess.run(['python3', str(SDK/'mesa/build-cxx.py'), '--arch', 'aarch64',
+                            '--out-dir', str(archive.parent)], cwd=REPO, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+        tools = builder.wrappers('aarch64', archive)
+        (tools/'empty-pkg-config').mkdir(exist_ok=True)
+        zig = json.loads(subprocess.check_output(['zig', 'env'], text=True))
+        flags = bindgen_flags('aarch64', Path(zig['lib_dir']).resolve())
+        response = tools/'m2-bindgen-flags.args'
+        response.write_bytes('\0'.join(flags).encode())
+        clang = host_libclang(env)
+        elf_tools = host_elf_tools(env, clang)
+        env.update({key:value['path'] for key,value in elf_tools.items()})
+        env.update(RUSTC_BOOTSTRAP='1', __CARGO_TESTS_ONLY_SRC_ROOT=str(library),
+                   CARGO_TARGET_DIR=str(OUT/'m2-build'), UV_PROJECT_ENVIRONMENT=str(OUT/'native-python'),
+                   RUSTFLAGS='-C link-arg=-T'+str(REPO/'dross/user/user.ld'),
+                   MOZJS_FROM_SOURCE='1', LIBCLANG_PATH=clang['directory'],
+                   DROSS_NATIVE_CXX_ARCHIVE=str(archive), DROSS_NATIVE_BINDGEN_FLAGS=str(response),
+                   HOST_CC='clang', HOST_CXX='clang++', HOST_AR='ar',
+                   CFLAGS='-O2', CXXFLAGS='-O2 -fno-exceptions -fno-rtti',
+                   AWS_LC_SYS_USE_SYSTEM='0', AWS_LC_SYS_STATIC='1',
+                   LIBZ_SYS_STATIC='1', ZLIB_NO_PKG_CONFIG='1', PKG_CONFIG_ALLOW_CROSS='1',
+                   PKG_CONFIG_LIBDIR=str(tools/'empty-pkg-config'))
+        for key,name in [('CC','cc'), ('CXX','cxx'), ('AR','ar')]:
+            env[key+'_aarch64_unknown_dross'] = str(tools/name)
+        env['CPP_aarch64_unknown_dross'] = shlex.quote(str(tools/'cc'))+' -E'
+        env['RANLIB_aarch64_unknown_dross'] = str(SDK/'c-runtime/ranlib')
+        env['CXXSTDLIB_aarch64_unknown_dross'] = ''
+        source = OUT/'native-servo'
+        target = sdk.OUT/'aarch64-unknown-dross.json'
+        lock = validate_lock(source/'Cargo.lock')
+        fetch = fetch_dependencies(source/'ports/oscar/Cargo.toml', source/'Cargo.lock', target,
+                                   env, out, 1800)
+        env.update(fetch.get('environment', {}))
+        env['CARGO_NET_OFFLINE'] = 'true'
+        configuration = {'source':sources, 'lock':lock, 'cxx':sha256(archive),
+                         'provider_record':sha256(Path(env['DROSS_HONEYKRISP_RECORD']))}
+        import hashlib
+        env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+        command = ['cargo', 'build', '--locked', '--offline', '--release',
+                   '--message-format=json-render-diagnostics', '--manifest-path',
+                   str(source/'ports/oscar/Cargo.toml'), '--bin', 'oscar-browser-native',
+                   '--target', str(target), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
+                   '-Zbuild-std-features=compiler-builtins-mem']
+        record = {'command':command, 'cwd':str(REPO), 'configuration':configuration,
+                  'environment':{key:env[key] for key in env if key.startswith(('DROSS_','CARGO_','RUST','MOZJS','LIBCLANG','__CARGO'))},
+                  'hardware_operations':0, 'probe_observer':False}
+        (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
+        started = time.monotonic()
+        with (out/'build.log').open('w') as log:
+            record['returncode'] = subprocess.run(command, cwd=REPO, env=env, stdout=log,
+                                                  stderr=subprocess.STDOUT).returncode
+        record['seconds'] = time.monotonic()-started
+        validate_dependency_fetch(fetch)
+        assert lock == validate_lock(source/'Cargo.lock')
+        definitions = tomllib.loads((source/'components/servo/Cargo.toml').read_text())['features']
+        required, pending = set(), ['default']
+        while pending:
+            name = pending.pop()
+            if name not in required:
+                required.add(name)
+                pending.extend(value for value in definitions[name] if value in definitions)
+        engine_features = []
+        for line in (out/'build.log').read_text(errors='replace').splitlines():
+            try: item = json.loads(line)
+            except json.JSONDecodeError: continue
+            if (isinstance(item, dict) and item.get('reason') == 'compiler-artifact'
+                and item.get('manifest_path') == str(source/'components/servo/Cargo.toml')):
+                engine_features.append(item['features'])
+        record['required_default_features'] = sorted(required)
+        record['actual_servo_features'] = engine_features
+        if record['returncode'] == 0 and not any(required <= set(flags) for flags in engine_features):
+            record['returncode'] = 1
+            record['error'] = 'actual Servo artifact omitted pinned default features'
+        if record['returncode'] == 0:
+            image = OUT/'m2-build/aarch64-unknown-dross/release/oscar-browser-native'
+            elf = module('m2_elf', SDK/'elf.py')
+            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/'servo-m2.elf', 'aarch64')
+        (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
+        return record['returncode']
+if __name__ == '__main__':
+    sys.exit(main())
