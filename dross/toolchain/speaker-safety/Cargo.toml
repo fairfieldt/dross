@@ -8,11 +8,13 @@ description = "Native adapter for the pinned Asahi J413 speaker thermal model"
 [workspace]
 
 [dependencies]
+apple-audio = { path = "../../user/apple-audio", default-features = false }
 configparser = { version = "=3.3.0", features = ["indexmap"] }
 log = "=0.4.34"
 audiod = { path = "../../user/audiod", default-features = false }
 
 [target.'cfg(target_os = "dross")'.dependencies]
+apple-audio = { path = "../../user/apple-audio", default-features = false, features = ["feedback-native"] }
 dross-host = { path = "../host" }
 dross-c-runtime = { path = "../c-runtime" }
 

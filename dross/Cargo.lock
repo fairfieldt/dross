@@ -49,10 +49,12 @@ name = "apple-audio"
 version = "0.1.0"
 dependencies = [
  "apple-pmgr",
+ "audiod",
  "bootinfo",
  "dross-abi",
  "dross-rt",
  "fdt",
+ "sha2",
 ]
 
 [[package]]
