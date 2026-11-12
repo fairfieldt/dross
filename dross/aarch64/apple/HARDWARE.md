@@ -489,6 +489,14 @@ under the run's primary results.
   (48.00 kHz); report counters advance 256,000 ticks of 24 MHz per period. The
   amplifiers stay in hardware shutdown throughout. Audio boots use the bundle's
   RAM root and wired SSH only. Evidence: `audio/transport-native-3/acceptance.json`.
+- [x] Protected speaker lease loop, amplifiers muted. Native108 starts the
+  speaker and sense transports with AP88 low, then in the kernel's 250 ms window
+  sets up all four amplifiers in mute (TDM slots per macaudio) by +135 ms and
+  starts sense capture on ADMAC 11. Each contiguous 4096-frame capture with four
+  gain readbacks renews the lease (first with 22 ms to spare, four in all); after
+  a planned stop the kernel cuts AP88 2.6µs past the deadline. Sense values were
+  all zero in mute; the cause is being separated. Only derived sense values are
+  logged. Evidence: `audio/lease-native-1/acceptance.json`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
