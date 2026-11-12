@@ -184,7 +184,7 @@ def main():
     if a.action=='entry':
         # Actual normal Image and true init, with a tiny device-free native child.
         fixture=w/'entry-fixture';(fixture/'src').mkdir(parents=True,exist_ok=True)
-        (fixture/'src/main.rs').write_text('''#![no_std]\n#![no_main]\nuse dross_rt::{Handle, bootstrap::Bootstrap, sys, println};\ndross_rt::main!(main);\nfn main(boot:Handle)->i32 {let b=Bootstrap::read(boot).unwrap();sys::close(boot).unwrap();assert!(b.handles.is_empty());assert_eq!(b.values.iter().filter(|(k,_)|k=="boot-epoch").count(),1);println!("composition entry: actual init one epoch no child authority PASS");0}\n''')
+        (fixture/'src/main.rs').write_text('''#![no_std]\n#![no_main]\nextern crate alloc;\nuse dross_rt::{Handle, bootstrap::Bootstrap, sys, println};\ndross_rt::main!(main);\nfn main(boot:Handle)->i32 {let b=Bootstrap::read(boot).unwrap();sys::close(boot).unwrap();assert!(b.handles.is_empty());assert_eq!(b.values.iter().filter(|(k,_)|k=="boot-epoch").count(),1);println!("composition entry: actual init one epoch no child authority PASS");0}\n''')
         (fixture/'Cargo.toml').write_text('[workspace]\n[package]\nname="composition-entry"\nversion="0.1.0"\nedition="2024"\n[dependencies]\ndross-rt={path="'+str(ROOT/'dross/user/rt')+'"}\n[profile.release]\npanic="abort"\n')
         (fixture/'build.rs').write_text('fn main(){println!("cargo:rustc-link-arg=-T'+str(ROOT/'dross/user/user.ld')+'");}\n')
         run('entry-build',['cargo','build','--offline','--release','--target','aarch64-unknown-none','--manifest-path',fixture/'Cargo.toml','--target-dir',w/'entry-cargo'])
