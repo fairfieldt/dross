@@ -29,6 +29,8 @@ pub(super) struct Scan {
     foreign: u32,
     started: bool,
     reported: bool,
+    htt_frames: u32,
+    current_freq: u32,
     /// Per band (2.4, 5 GHz): WMI_TLV_CHAN_INFO_EVENTID count, noise floor
     /// range, largest rx frame, rx-clear and cycle counters.
     chan: [Band; 2],
@@ -116,6 +118,8 @@ impl Scan {
             foreign: 0,
             started: false,
             reported: false,
+            htt_frames: 0,
+            current_freq: 0,
             chan: [Band::default(); 2],
         })
     }
@@ -136,6 +140,7 @@ impl Scan {
                 }
                 if e.kind & s::scan_event::FOREIGN_CHANNEL != 0 {
                     self.foreign += 1;
+                    self.current_freq = e.freq;
                 }
                 if e.kind & s::scan_event::START_FAILED != 0 {
                     crate::println!("wlan-scan: start failed reason={}", e.reason);
@@ -173,25 +178,35 @@ impl Scan {
                     self.dropped += 1;
                     return Ok(false);
                 }
-                match s::parse_bss(rx.frame) {
-                    Ok(Some(b)) => {
-                        let channel = b.ds_channel.map_or(rx.channel, u32::from);
-                        let rssi = rx.rssi();
-                        if let Some(old) = self.bss.iter_mut().find(|x| x.bssid == b.bssid) {
-                            if rssi > old.rssi {
-                                old.rssi = rssi;
-                            }
-                        } else if self.bss.len() < BSS_LIMIT {
-                            self.bss.push(Seen { bssid: b.bssid, ssid: b.ssid, channel, rssi });
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => self.malformed += 1,
-                }
+                let (frame, channel, rssi) = (rx.frame, rx.channel, rx.rssi());
+                self.add(frame, channel, rssi);
             }
             _ => {}
         }
         Ok(false)
+    }
+    fn add(&mut self, frame: &[u8], channel: u32, rssi: i32) {
+        match s::parse_bss(frame) {
+            Ok(Some(b)) => {
+                let channel = b.ds_channel.map_or(channel, u32::from);
+                if let Some(old) = self.bss.iter_mut().find(|x| x.bssid == b.bssid) {
+                    if rssi > old.rssi {
+                        old.rssi = rssi;
+                    }
+                } else if self.bss.len() < BSS_LIMIT {
+                    self.bss.push(Seen { bssid: b.bssid, ssid: b.ssid, channel, rssi });
+                }
+            }
+            Ok(None) => {}
+            Err(_) => self.malformed += 1,
+        }
+    }
+    /// One 802.11 frame from the HTT RX ring (in-order indication): RSSI is
+    /// rx_ppdu_start.rssi_comb over the noise floor, as ath10k reports it.
+    pub(super) fn htt_frame(&mut self, frame: &[u8], rssi_comb: u8) {
+        self.htt_frames += 1;
+        let rssi = s::NOISE_FLOOR + i32::from(rssi_comb);
+        self.add(frame, s::frequency_channel(self.current_freq as u16).into(), rssi);
     }
     /// Strongest BSSes first, then the completion line.
     pub(super) fn report(&mut self, complete: bool, reason: u32, t: u64) {
@@ -214,10 +229,11 @@ impl Scan {
             crate::println!("wlan-bss: {} {} ch{} {}dBm", ssid_text(&b.ssid), mac_text(b.bssid), b.channel, b.rssi);
         }
         crate::println!(
-            "wlan-scan: {} bss={} frames={} dropped={} malformed={} foreign={} reason={reason} t={t}ms",
+            "wlan-scan: {} bss={} wmi-frames={} htt-frames={} dropped={} malformed={} foreign={} reason={reason} t={t}ms",
             if complete { "complete" } else { "incomplete" },
             self.bss.len(),
             self.frames,
+            self.htt_frames,
             self.dropped,
             self.malformed,
             self.foreign
