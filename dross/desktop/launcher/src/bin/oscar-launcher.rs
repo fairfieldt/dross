@@ -760,7 +760,7 @@ impl Desktop<'_> {
         let _ = server.into_raw(); // Successful send MOVEd this slot.
         boot = boot.handle("window", ours);
         let (control, child_control) = sys::channel_create()?;
-        let control = unsafe { OwnedHandle::from_raw(control) };
+        let control: OwnedHandle = unsafe { OwnedHandle::from_raw(control) };
         owners.push(unsafe { OwnedHandle::from_raw(child_control) });
         boot = boot.handle("session-control", child_control);
         let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
