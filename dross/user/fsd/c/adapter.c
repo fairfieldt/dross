@@ -406,6 +406,27 @@ static int check_superblock(const struct ext4_sblock *sb,int readonly,int replay
     if(!readonly && !(compat&EXT4_FCOM_HAS_JOURNAL))return ENOTSUP;
     return 0;
 }
+#include <ext4_mkfs.h>
+/* Makes a new journaled ext4 filesystem on an empty dross partition, with lwext4's own mkfs, which writes every
+ * metadata block itself, so what the partition held before can't be read as metadata. Refuses a device that holds
+ * an ext4, APFS or HFS+ filesystem: formatting is only ever for a new, unused partition. */
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]) {
+    if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1)) || blocks*(uint64_t)block_size<(64u<<20))return EINVAL;
+    unsigned char head[4096];int e=fsd_blocks(0,0,sizeof(head)/block_size,head);if(e)return e;
+    if(head[1024+56]==0x53 && head[1024+57]==0xef)return EEXIST;          /* ext2/3/4 */
+    if(!memcmp(head+32,"NXSB",4) || !memcmp(head+32,"APSB",4))return EEXIST; /* APFS container or volume */
+    if((head[1024]=='H' && (head[1025]=='+' || head[1025]=='X')))return EEXIST; /* HFS+ */
+    io_error=0;device_readonly=0;
+    iface=(struct ext4_blockdev_iface){.open=dev_open,.bread=dev_read,.bwrite=dev_write,.close=dev_close,.ph_bbuf=physical,.ph_bsize=block_size,.ph_bcnt=blocks};device.part_size=blocks*block_size;
+    e=ext4_device_register(&device,"disk");if(e)return e;
+    static struct ext4_fs fs;memset(&fs,0,sizeof fs);
+    struct ext4_mkfs_info info;memset(&info,0,sizeof info);
+    info.block_size=4096;info.journal=true;info.label=label;memcpy(info.uuid,uuid,16);
+    e=ext4_mkfs(&fs,&device,&info,F_SET_EXT4);
+    if(!e)e=flush_device();
+    int u=ext4_device_unregister("disk");
+    return e?e:u?u:io_error;
+}
 int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1))) return EINVAL;
     io_error=0;device_readonly=readonly;
