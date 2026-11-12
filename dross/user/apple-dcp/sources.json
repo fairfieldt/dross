@@ -1,0 +1,42 @@
+[
+  {
+    "url": "https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/arch/arm64/boot/dts/apple/t8112.dtsi",
+    "sha256": "d135e4a61224f888f2ff9b88733db9b1407e9c0390bc0d667f034462826d74e0"
+  },
+  {
+    "url": "https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/gpu/drm/apple/dcp.c",
+    "sha256": "c2217f17b21f9866aa935c1489f711cc6962a574653301138a4422c1861e64a0"
+  },
+  {
+    "url": "https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/gpu/drm/apple/iomfb.c",
+    "sha256": "851faa393ee6b00d4e5d535e2869b7d8f500bdc9ade1b84dc11a6395c5b0aaac"
+  },
+  {
+    "url": "https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/gpu/drm/apple/iomfb.h",
+    "sha256": "7feb7c359f6d1fa413c95f20217a386864e64d97e968a23108e6c01684c919fb"
+  },
+  {
+    "url": "https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/gpu/drm/apple/parser.c",
+    "sha256": "cc4ff14c7e98f160d8c54a296225e2a50ab4336ea29ebc6e369f1ba9b2265f52"
+  },
+  {
+    "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/fw/dcp/dcpep.py",
+    "sha256": "b9e429656f3632289c09eb54100c12d161ca8cc3c00f47da931a81e09689b5c9"
+  },
+  {
+    "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/fw/dcp/__init__.py",
+    "sha256": "45ca87817d192cc47ca3831940eb2f3c8693ccffb225e66f82db6fcfc7120a34"
+  },
+  {
+    "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/fw/dcp/ipc.py",
+    "sha256": "373171ba9f215b2ed1fc52ea978429e38fbb6bc888f647df1421dfe532feb192"
+  },
+  {
+    "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/dcp.c",
+    "sha256": "986212665c4238d824a9583bbd75a3fd5bfcac541e7884738a74ccc950b9e160"
+  },
+  {
+    "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/kboot.c",
+    "sha256": "a50da548d43e690869c7ffea71b105bebd56f9d12e1b13c731a517f149393d78"
+  }
+]

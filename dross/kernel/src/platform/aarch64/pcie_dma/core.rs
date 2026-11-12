@@ -45,6 +45,16 @@ impl Profile {
     }
 }
 pub struct Lease { pub owner: u64, pub epoch: u64, pub closing: AtomicBool }
+/// Sealed policy-to-native context after the complete inactive snapshot.
+/// The supplied absolute deadline originates with the trusted native owner.
+#[derive(Clone)]
+pub struct ColdContext { owner:u64, epoch:u64, deadline:u64, routes:[u32;64] }
+impl ColdContext {
+    pub fn owner(&self)->u64{self.owner}
+    pub fn epoch(&self)->u64{self.epoch}
+    pub fn deadline(&self)->u64{self.deadline}
+    pub fn routes(&self)->&[u32;64]{&self.routes}
+}
 impl Lease {
     pub const fn new(owner: u64, epoch: u64) -> Self { Self { owner, epoch, closing: AtomicBool::new(false) } }
     pub fn close(&self) { self.closing.store(true, Ordering::Release); }
@@ -58,6 +68,14 @@ pub trait Backend {
     fn read(&mut self, register: Register) -> Result<u32, Error>;
     /// Only the five fixed DART control addresses can be stored by policy.
     fn store(&mut self, register: Register, value: u32) -> Result<(), Error>;
+    /// Successful cold hooks return their latest checked clock watermark; the
+    /// policy must merge it before any subsequent access or success.
+    fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_topology(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{Err(Error::NotSupported)}
+    fn cold_passive1(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{Err(Error::NotSupported)}
+    fn cold_blocked(&self)->bool{self.externally_blocked()}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
     fn table_index(table: &Self::Table) -> usize;
@@ -69,13 +87,14 @@ pub trait Backend {
     fn externally_blocked(&self)->bool{false}
     fn contiguous(memory: &Self::Memory, offset: u64, length: u64) -> Option<u64>;
 }
-struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, trace: &'a mut Trace }
+struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, cold_only: bool, trace: &'a mut Trace }
 impl<'a, B: Backend> Access<'a, B> {
     fn new(io: &'a mut B, lease: &'a Lease, closing_ok: bool, trace: &'a mut Trace) -> Result<Self, Error> {
         let now = io.now();
-        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, trace })
+        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, cold_only:false, trace })
     }
     fn tick(&mut self) -> Result<(), Error> {
+        if self.cold_only && self.io.cold_blocked() { return Err(Error::AccessDenied); }
         if !self.closing_ok && !self.lease.live() { return Err(Error::AccessDenied); }
         let now = self.io.now();
         if now < self.last || now >= self.until { self.trace.fail(Rule::Clock,None,self.until,u64::MAX,now,true);return Err(Error::TimedOut); }
@@ -138,7 +157,8 @@ impl<'a, B: Backend> Access<'a, B> {
         if before!=after{for(i,(a,b))in before.iter().zip(after).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
         Ok(())
     }
-    fn expect(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<(),Error>{let found=self.read(r)?;if found&mask!=expected{self.trace.fail(if mask==u32::MAX{Rule::Equal}else{Rule::Masked},Some(r),expected as u64,mask as u64,found as u64,true);return Err(error)}Ok(())}
+    fn expect_raw(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<u32,Error>{let found=self.read(r)?;if found&mask!=expected{self.trace.fail(if mask==u32::MAX{Rule::Equal}else{Rule::Masked},Some(r),expected as u64,mask as u64,found as u64,true);return Err(error)}Ok(found)}
+    fn expect(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<(),Error>{self.expect_raw(r,expected,mask,error).map(|_|())}
     fn flush(&mut self) -> Result<(), Error> {
         self.write_dart(0x80, 0x100)?; // FLUSH_SID, exact owned SID0.
         while self.read(Register::Dart(0x80))? & (1 << 31) != 0 {}
@@ -155,23 +175,23 @@ impl<B: Backend> config::Read for Access<'_, B> {
         self.read(Register::Config(rid, offset))
     }
 }
+const SNAPSHOT_DART:[u16;9]=[0,4,8,12,0x200,0x208,0x104,0x80,0x100];
 #[derive(Debug)]
-struct Snapshot { config: config::Manifest, enables: Vec<u32>, tcr: Vec<u32>, ttbr: Vec<u32>, routes: [u32; 64] }
+struct Snapshot { fixed:[u32;12], config: config::Manifest, enables: Vec<u32>, tcr: Vec<u32>, ttbr: Vec<u32>, routes: [u32; 64] }
 impl Snapshot {
     fn read<B: Backend>(a: &mut Access<'_, B>, profile: Profile, geometry: Geometry) -> Result<Self, Error> {
         a.trace.snapshot();a.trace.stage(Stage::ConfigFirst);
         let config = config::inspect(a)?;a.trace.stage(Stage::Parameters);
+        let mut fixed=[0;12];
         for (i, value) in profile.params.into_iter().enumerate() {
-            a.expect(Register::Dart(i as u16*4),value,u32::MAX,Error::NotSupported)?;
+            fixed[i]=a.expect_raw(Register::Dart(i as u16*4),value,u32::MAX,Error::NotSupported)?;
         }
         a.trace.stage(Stage::Protection);
-        a.expect(Register::Dart(0x200),0,u32::MAX,Error::Busy)?;a.expect(Register::Dart(0x208),0,u32::MAX,Error::Busy)?;
-        a.expect(Register::Dart(0x104),0,u32::MAX,Error::Busy)?;
-        a.expect(Register::Dart(0x80),0,1<<31,Error::Busy)?;a.expect(Register::Dart(0x100),0,1<<31,Error::Busy)?;
+        for (i,offset) in SNAPSHOT_DART.into_iter().enumerate().skip(4){fixed[i]=a.expect_raw(Register::Dart(offset),0,if i>=7{1<<31}else{u32::MAX},Error::Busy)?;}
         // Stale invalid error/FAR and completed TLB opcode residues are not
         // normalized to zero, acknowledged, or promoted into a drain receipt.
         a.trace.stage(Stage::Routes);
-        for offset in [0x124,0x128,0x168]{a.expect(Register::Port(offset),0,u32::MAX,Error::Busy)?;}
+        for (i,offset) in [0x124,0x128,0x168].into_iter().enumerate(){fixed[9+i]=a.expect_raw(Register::Port(offset),0,u32::MAX,Error::Busy)?;}
         let mut routes = [0; 64];
         for (i, value) in routes.iter_mut().enumerate() {
             *value = a.read(Register::Port(0x828 + i as u16 * 4))?;
@@ -189,7 +209,7 @@ impl Snapshot {
         }
         a.trace.stage(Stage::ConfigRepeat);let repeated=config::inspect(a)?;
         if config!=repeated{a.trace.manifests(&config,&repeated);return Err(Error::Busy)}
-        Ok(Self { config, enables, tcr, ttbr, routes })
+        Ok(Self { fixed, config, enables, tcr, ttbr, routes })
     }
     fn inactive(&self) -> bool {
         self.enables.iter().all(|v| *v == 0) && self.tcr.iter().all(|v| *v == 1)
@@ -214,7 +234,7 @@ impl Snapshot {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Fresh, Preparing, Active, Sealed }
+pub enum Phase { Fresh, Preparing, Active, Sealed, DenyOnly, TopologyQualified, Passive1 }
 struct Mapping<M> { _memory: M, iova: u64, length: u64 }
 struct State<B: Backend> {
     published: bool,
@@ -237,9 +257,9 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace }
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new() } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }
@@ -356,6 +376,9 @@ impl<B: Backend> Engine<B> {
         if self.owner != lease.owner || self.epoch != lease.epoch { return; }
         if self.phase == Phase::Sealed { return; }
         self.phase = Phase::Sealed;self.trace.stage(Stage::Seal);
+        // Cold operations never publish translation/bypass or a valid root.
+        // Closing preserves enabled blocked streams; SID disable is not deny.
+        if self.cold.is_some() { lease.close(); return; }
         if !self.state.as_ref().is_some_and(|s| s.published) || self.backend.externally_blocked() { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
@@ -367,3 +390,6 @@ impl<B: Backend> Engine<B> {
         })();
     }
 }
+
+#[path="cold.rs"]
+mod cold;

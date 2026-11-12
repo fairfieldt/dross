@@ -80,3 +80,11 @@ reach platform reset independently; every guest rejects kernel panic, and an
 actual hardware experiment must separately exclude alternate reset branches.
 After the guests exit, delete the task-owned projection/build/bundle directory;
 retain logs and the manifest in primary results.
+
+The explicit `no-request-control`, `requester-positive-spy` and
+`requester-no-request-spy` CPU cases exercise the actual fixed requester. The
+peer-spy pair observes one versus zero restart messages while the process and
+channel stay alive; it sends no reply. The integrated no-request case keeps the
+actual init/powerd graph and requires zero model commands and no transition.
+The native paired bundles are described in
+[RESTART-KERNEL-QUALIFICATION.md](RESTART-KERNEL-QUALIFICATION.md).

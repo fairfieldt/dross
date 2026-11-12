@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/servo/servo",
+  "revision": "694501d2eb9ca40e1ae854619f39bbd77492482f",
+  "archive_url": "https://codeload.github.com/servo/servo/tar.gz/694501d2eb9ca40e1ae854619f39bbd77492482f",
+  "archive_sha256": "35e42e149b82ac9e2ebf38742343c87cc4490c0083156ef061e520394cb097f4",
+  "archive_tree": {
+    "algorithm": "servo-tar-members-v1",
+    "sha256": "adea351720f40bbf8e9df58c9b688fb7b1b80ff09df346dab43aa6a2c864fd5b",
+    "members": 211719,
+    "file_bytes": 793248558,
+    "export_path": "tests/wpt/tests/tools/third_party/attrs/.git_archival.txt",
+    "export_content": "node: 694501d2eb9ca40e1ae854619f39bbd77492482f\nnode-date: 2026-11-09T22:07:33Z\ndescribe-name: testing-0.0.0.0-2-4856-g694501d2eb9ca\nref-names: HEAD -> main\n"
+  },
+  "rust_version": "1.99.1",
+  "rust_commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+  "engine_features": ["bundled", "js_jit"],
+  "configuration": "requested example features; Cargo also unifies Servo's self dev-dependency defaults, testbinding and tracing. Actual built features are recorded in build.json. Native feature parity remains work."
+}

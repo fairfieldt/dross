@@ -1,0 +1,17 @@
+--- a/style/global_style_data.rs
++++ b/style/global_style_data.rs
+@@ -189,7 +189,13 @@
+         } else {
+             // The default heuristic is num_virtual_cores * .75. This gives us three threads on a
+             // hyper-threaded dual core, and six threads on a hyper-threaded quad core.
+-            cmp::max(num_cpus::get() * 3 / 4, 1)
++            #[cfg(target_os = "dross")]
++            let num_virtual_cores = thread::available_parallelism()
++                .map(|count| count.get())
++                .unwrap_or(1);
++            #[cfg(not(target_os = "dross"))]
++            let num_virtual_cores = num_cpus::get();
++            cmp::max(num_virtual_cores * 3 / 4, 1)
+         }
+     };
+ 

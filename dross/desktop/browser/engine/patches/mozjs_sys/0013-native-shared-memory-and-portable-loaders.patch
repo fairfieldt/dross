@@ -1,0 +1,43 @@
+--- a/mozjs/js/src/vm/SharedArrayObject.cpp
++++ b/mozjs/js/src/vm/SharedArrayObject.cpp
+@@ -226,7 +226,9 @@
+     MOZ_ASSERT(!result);  // this always "fails" when unlocking unlocked
+                           // memory...which is the only case we care about
+   }
+-#elif defined(__wasi__)
++#elif defined(XP_DROSS) || defined(__wasi__)
++  // Zero shared bytes without making the mapping temporarily inaccessible to
++  // other Wasm threads. Dross retains physical backing in this path.
+   AtomicOperations::memsetSafeWhenRacy(addr, 0, byteLen);
+ #else  // !XP_WIN
+   void* data = MozTaggedAnonymousMmap(
+--- a/mozjs/mfbt/double-conversion/double-conversion/string-to-double.cc
++++ b/mozjs/mfbt/double-conversion/double-conversion/string-to-double.cc
+@@ -52,9 +52,15 @@
+ namespace {
+ 
+ inline char ToLower(char ch) {
++#ifdef XP_DROSS
++  // This parser matches ASCII infinity/NaN tokens using the classic C locale.
++  // Its case mapping is independent of the process locale.
++  return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
++#else
+   static const std::ctype<char>& cType =
+       std::use_facet<std::ctype<char> >(std::locale::classic());
+   return cType.tolower(ch);
++#endif
+ }
+ 
+ inline char Pass(char ch) {
+--- a/mozjs/intl/icu/source/common/umapfile.h
++++ b/mozjs/intl/icu/source/common/umapfile.h
+@@ -40,7 +40,8 @@
+ 
+ #if UCONFIG_NO_FILE_IO
+ #   define MAP_IMPLEMENTATION MAP_NONE
+-#elif defined(__wasi__)
++#elif defined(__dross__) || defined(__wasi__)
++// Native files are scoped streams; use the existing exact stdio loader.
+ #   define MAP_IMPLEMENTATION MAP_STDIO
+ #elif U_PLATFORM_USES_ONLY_WIN32_API
+ #   define MAP_IMPLEMENTATION MAP_WIN32

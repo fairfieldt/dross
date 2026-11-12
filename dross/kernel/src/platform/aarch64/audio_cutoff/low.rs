@@ -182,6 +182,9 @@ impl Low {
                     return Err(Error::Clock);
                 }
                 self.last_ns = w.completed_ns;
+                #[cfg(feature="apple-urgent-low-qualification")]
+                super::urgent::completed(self.epoch, deadline, self.snapshot.generation,
+                    w.started_ns, w.completed_ns, io.counts());
                 Ok(())
             }
             Err(error) => {
@@ -211,6 +214,7 @@ impl Low {
             }
         }
     }
+    pub fn deadline(&self)->Option<u64>{self.deadline}
     pub fn snapshot(&self, io: &impl LowActuator) -> Snapshot {
         let mut s = self.snapshot;
         s.epoch = self.epoch;

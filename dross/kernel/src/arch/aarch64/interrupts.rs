@@ -21,6 +21,7 @@ pub struct Frame {
 const _: () = assert!(size_of::<Frame>() == 288);
 global_asm!(
     include_str!("trap.S"),
+    CUTOFF_ACTIVE = const core::mem::offset_of!(crate::cpu::PerCpu, cutoff_active),
     PANIC_STACK = const core::mem::offset_of!(crate::cpu::PerCpu, panic_stack),
     PANIC_STACK_BYTES = const crate::cpu::PANIC_STACK_PAGES * 4096,
     STACK_LIMIT = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, limit),
@@ -44,6 +45,13 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
     let class = f.cause >> 26;
     match kind {
         IRQ => crate::irq::dispatch(),
+        FIQ if crate::irq::urgent_fiq_context(f.pstate)=>{
+            #[cfg(feature="apple-urgent-low-qualification")]
+            crate::board::audio_cutoff::urgent::capture(f.pc, f.pstate,
+                crate::cpu::this().cutoff_active.load(core::sync::atomic::Ordering::Relaxed));
+            crate::irq::dispatch_fiq_urgent();
+            return; // No scheduler/preemption while an interrupted EL1 lock is held.
+        }
         FIQ => crate::irq::dispatch_fiq(),
         SYNC if user && class == EC_SVC => crate::trap::handle_syscall(f),
         SYNC if user => {

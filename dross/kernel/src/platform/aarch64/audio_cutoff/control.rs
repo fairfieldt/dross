@@ -12,6 +12,7 @@ use crate::{
     process::Process,
     resource::{Kind, Resource},
 };
+use ::core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 use dross_abi::{Error as AbiError, audio_cutoff as abi, rights};
 use spin::Mutex;
@@ -35,6 +36,12 @@ impl<A: LowActuator> EpochControl<A> for Mode {
     }
 }
 impl Mode {
+    fn deadline(&self) -> Option<u64> {
+        match self {
+            Self::Low(s) => s.deadline(),
+            Self::Protected(s) => s.deadline(),
+        }
+    }
     fn action(
         &mut self,
         op: u64,
@@ -117,6 +124,7 @@ pub struct Controller<A> {
     admission: Admission,
     binding: Mutex<Option<Binding>>,
     gate: Gate<Mode, A>,
+    armed: AtomicU64,
 }
 impl<A: LowActuator> Controller<A> {
     pub fn new(scope: u64, flags: u64, mode: Mode, io: A) -> Self {
@@ -126,6 +134,7 @@ impl<A: LowActuator> Controller<A> {
             admission: Admission::new(),
             binding: Mutex::new(None),
             gate: Gate::new(mode, io),
+            armed: AtomicU64::new(0),
         }
     }
     fn home() -> Result<(), AbiError> {
@@ -190,13 +199,12 @@ impl<A: LowActuator> Controller<A> {
         super::fixture::point(self.scope, super::fixture::CLAIM_PUBLISHED, p, h);
         // Kill/close can complete in the gap above. The permanent tombstone and
         // Process.dying Acquire read forbid publication of a live stale lease.
-        self.gate
-            .with_lock(|state, io, _| {
-                self.admission
-                    .prepare(claim, state, io, || p.is_dying())
-                    .map(|l| l.epoch.raw())
-            })
-            .map_err(map_error)
+        self.locked(|state, io, _| {
+            self.admission
+                .prepare(claim, state, io, || p.is_dying())
+                .map(|l| l.epoch.raw())
+        })
+        .map_err(map_error)
     }
     fn lookup(&self, p: &Arc<Process>, h: u32, need: u32) -> Result<Binding, AbiError> {
         // Preserve handle->binding order. An Arc and tombstone cover removal
@@ -241,17 +249,16 @@ impl<A: LowActuator> Controller<A> {
         };
         #[cfg(feature = "audio-cutoff-fixture")]
         super::fixture::point(self.scope, super::fixture::OP_VALIDATED, p, h);
-        self.gate
-            .with_lock(|state, io, _| {
-                self.admission.run_live(
-                    lease,
-                    state,
-                    io,
-                    || p.is_dying(),
-                    |state, io| state.action(op, b.key.lease, lease.epoch, feedback, io),
-                )
-            })
-            .map_err(map_error)
+        self.locked(|state, io, _| {
+            self.admission.run_live(
+                lease,
+                state,
+                io,
+                || p.is_dying(),
+                |state, io| state.action(op, b.key.lease, lease.epoch, feedback, io),
+            )
+        })
+        .map_err(map_error)
     }
     pub fn query(&self, p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapshot, AbiError> {
         Self::home()?;
@@ -259,7 +266,7 @@ impl<A: LowActuator> Controller<A> {
         if epoch == 0 || epoch != self.epoch_for(b.key) {
             return Err(AbiError::AccessDenied);
         }
-        let mut s = self.gate.with_lock(|state, io, _| state.snapshot(io));
+        let mut s = self.locked(|state, io, _| state.snapshot(io));
         s.scope = self.scope;
         s.epoch = epoch;
         s.flags = self.flags;
@@ -273,8 +280,7 @@ impl<A: LowActuator> Controller<A> {
         self.admission.mark_lost(key);
         #[cfg(feature = "audio-cutoff-fixture")]
         super::fixture::loss_marked(key);
-        self.gate
-            .with_lock(|state, io, _| self.admission.close_under_gate(key, state, io).map(|_| ()))
+        self.locked(|state, io, _| self.admission.close_under_gate(key, state, io).map(|_| ()))
             .map_err(map_error)
     }
     pub fn handle_closed(&self, p: &Process, h: u32, e: &HandleEntry) -> Result<(), AbiError> {
@@ -312,15 +318,43 @@ impl<A: LowActuator> Controller<A> {
             let _ = self.close_key(b.key);
         }
     }
+    fn locked<T>(&self, call: impl FnOnce(&mut Mode, &mut A, Entry) -> T) -> T {
+        self.gate.with_lock(|state, io, entry| {
+            // Only CPU0 may re-arm its comparator. Remote close/death keeps
+            // synchronous low authority and notifies this pending work on exit.
+            if crate::cpu::index() == 0 {
+                if let Some(stamp) = self.gate.take_pending() {
+                    state.timer(io, entry, stamp);
+                }
+            }
+            let result = call(state, io, entry);
+            self.armed
+                .store(state.deadline().unwrap_or(0), Ordering::Release);
+            result
+        })
+    }
+    pub fn armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire) != 0
+    }
     pub fn timer(&self, irq_entry_ns: u64) {
         if crate::cpu::index() == 0 {
             self.gate
-                .with_lock(|state, io, entry| state.timer(io, entry, irq_entry_ns));
+                .try_timer(irq_entry_ns, |state, io, entry, stamp| {
+                    state.timer(io, entry, stamp);
+                    self.armed
+                        .store(state.deadline().unwrap_or(0), Ordering::Release);
+                });
+        }
+    }
+    pub fn service_pending(&self) {
+        let stamp = self.gate.pending_entry();
+        if stamp != 0 {
+            self.timer(stamp)
         }
     }
     #[cfg(feature = "audio-cutoff-fixture")]
     pub fn fixture_snapshot(&self) -> abi::Snapshot {
-        let mut s = self.gate.with_lock(|state, io, _| state.snapshot(io));
+        let mut s = self.locked(|state, io, _| state.snapshot(io));
         s.flags = self.flags;
         self.gate.metrics(&mut s);
         s

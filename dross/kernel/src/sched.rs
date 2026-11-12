@@ -65,6 +65,8 @@ pub struct Thread {
     pub signals: Arc<crate::events::Signals>,
     pub exited: WaitCell<bool>,
     user_stack: Mutex<Option<UserStack>>,
+    /// Exact registered allocation, excluding guards; unknown for raw caller-owned stacks.
+    stack_bounds: Option<arch::StackBounds>,
     kernel_charge: Mutex<Option<crate::account::Charge>>,
     /// How long this thread has run, as of its last switch (platform ticks).
     pub cpu_ticks: AtomicU64,
@@ -117,6 +119,10 @@ impl Thread {
     }
     pub fn kstack_top(&self) -> u64 {
         self.kstack.load(Ordering::Relaxed) + (KSTACK_PAGES * 4096) as u64
+    }
+
+    pub fn stack_bounds(&self) -> Result<arch::StackBounds, Error> {
+        self.stack_bounds.ok_or(Error::NotSupported)
     }
 
     fn state(&self) -> State {
@@ -251,6 +257,12 @@ pub fn current_process() -> Arc<Process> {
     current().process.clone().expect("not in a process")
 }
 
+/// Bounded principal lookup for diagnostics that must never wait on a lock.
+pub fn try_current_process_nonblocking() -> Result<Option<Arc<Process>>, Error> {
+    let rq = cpu::this().sched.rq.try_lock().ok_or(Error::Busy)?;
+    Ok(rq.current.as_ref().and_then(|t| t.process.clone()))
+}
+
 pub fn try_current_process() -> Option<Arc<Process>> {
     cpu::this()
         .sched
@@ -315,6 +327,7 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         signals: crate::events::Signals::new(0),
         exited: WaitCell::new(false),
         user_stack: Mutex::new(None),
+        stack_bounds: None,
         kernel_charge: Mutex::new(None),
         cpu_ticks: AtomicU64::new(0),
         tls: AtomicU64::new(0),
@@ -366,6 +379,20 @@ pub fn spawn_user(
     spawn_with(process, cpu_index, regs, 0)
 }
 
+/// Native ELF loader's exact main-stack allocation, without inferred SP ranges.
+pub fn spawn_user_with_bounds(
+    process: Arc<Process>, cpu_index: u32, rip: u64, rsp: u64, arg: u64,
+    bounds: arch::StackBounds,
+) -> Result<Arc<Thread>, Error> {
+    if bounds.limit < 4096 || bounds.limit >= bounds.top || bounds.top > dross_abi::USER_TOP
+        || rsp < bounds.limit || rsp > bounds.top
+    {
+        return Err(Error::InvalidArgs);
+    }
+    let regs = arch::user_registers(rip, rsp, arg);
+    spawn_with_stack(process, cpu_index, regs, 0, None, None, None, Some(bounds))
+}
+
 /// A stack with a thread lifetime. Existing caller-owned THREAD_CREATE is unchanged.
 pub fn spawn_owned(
     process: Arc<Process>,
@@ -398,7 +425,7 @@ pub fn spawn_owned(
         len: size,
     };
     let regs = arch::user_registers(entry, arch::entry_stack(base + size), arg);
-    spawn_with_stack(process, cpu_index, regs, 0, Some(stack), None, None)
+    spawn_with_stack(process, cpu_index, regs, 0, Some(stack), None, None, None)
 }
 
 /// Creates a user thread that starts with the registers `regs` (`interrupts::Frame` layout; segment selectors
@@ -409,7 +436,7 @@ pub fn spawn_with(
     regs: arch::UserRegisters,
     tls: u64,
 ) -> Result<Arc<Thread>, Error> {
-    spawn_with_stack(process, cpu_index, regs, tls, None, None, None)
+    spawn_with_stack(process, cpu_index, regs, tls, None, None, None, None)
 }
 pub fn spawn_with_actions(
     process: Arc<Process>,
@@ -418,7 +445,7 @@ pub fn spawn_with_actions(
     tls: u64,
     actions: Option<dross_abi::task::StartupActions>,
 ) -> Result<Arc<Thread>, Error> {
-    spawn_with_stack(process, cpu_index, regs, tls, None, actions, None)
+    spawn_with_stack(process, cpu_index, regs, tls, None, actions, None, None)
 }
 pub fn spawn_snapshot(
     process: Arc<Process>,
@@ -436,6 +463,7 @@ pub fn spawn_snapshot(
         None,
         actions,
         Some(snapshot),
+        None,
     )
 }
 fn spawn_with_stack(
@@ -446,6 +474,7 @@ fn spawn_with_stack(
     user_stack: Option<UserStack>,
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: Option<&crate::control::Execution>,
+    known_stack: Option<arch::StackBounds>,
 ) -> Result<Arc<Thread>, Error> {
     if cpu_index != ANY_CPU && cpu_index >= 64 { return Err(Error::InvalidArgs); }
     let movable = cpu_index == ANY_CPU;
@@ -490,12 +519,16 @@ fn spawn_with_stack(
     if let Some(snapshot) = snapshot {
         unsafe { arch::install_initial_extended(top, snapshot.bytes()); }
     }
+    let stack_bounds = known_stack.or_else(|| user_stack.as_ref().map(|stack| arch::StackBounds {
+        limit: stack.base, top: stack.base + stack.len,
+    }));
     let t = Arc::new(Thread {
         upcall: AtomicBool::new(false),
         tid: NEXT_TID.fetch_add(1, Ordering::Relaxed),
         signals: crate::events::Signals::new(0),
         exited: WaitCell::new(false),
         user_stack: Mutex::new(user_stack),
+        stack_bounds,
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_ticks: AtomicU64::new(0),
         tls: AtomicU64::new(tls),
@@ -719,6 +752,8 @@ pub fn exit_current() -> ! {
 /// a thread here, which only sets the flag again; leaving with it set would let the current thread run on in user mode,
 /// with no slice timer armed if the queue was empty when it was picked. Says whether it switched.
 pub fn preempt_point() -> bool {
+    #[cfg(target_arch="aarch64")]
+    crate::irq::drain_deferred_fiq();
     let mut switched = false;
     loop {
         // A switch may resume this stack on another CPU.

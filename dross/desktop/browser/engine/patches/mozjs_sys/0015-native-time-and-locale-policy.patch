@@ -1,0 +1,116 @@
+--- a/mozjs/intl/icu/source/common/putil.cpp
++++ b/mozjs/intl/icu/source/common/putil.cpp
+@@ -631,7 +631,10 @@
+ U_CAPI void U_EXPORT2
+ uprv_tzset()
+ {
+-#if defined(U_TZSET)
++#if defined(__dross__)
++    // The native platform clock uses fixed UTC; no host timezone state exists
++    // to refresh. Explicit ICU timezone objects retain the complete tzdata.
++#elif defined(U_TZSET)
+     U_TZSET();
+ #else
+     /* no initialization*/
+@@ -641,7 +644,9 @@
+ U_CAPI int32_t U_EXPORT2
+ uprv_timezone()
+ {
+-#ifdef U_TIMEZONE
++#if defined(__dross__)
++    return 0; // Native localtime and gmtime both use UTC.
++#elif defined(U_TIMEZONE)
+     return U_TIMEZONE;
+ #else
+     time_t t, t1, t2;
+@@ -1106,6 +1111,10 @@
+ U_CAPI const char* U_EXPORT2
+ uprv_tzname(int n)
+ {
++#if defined(__dross__)
++    (void)n;
++    return "Etc/UTC";
++#else
+     (void)n; // Avoid unreferenced parameter warning.
+     const char *tzid = nullptr;
+ #if U_PLATFORM_USES_ONLY_WIN32_API
+@@ -1266,6 +1275,7 @@
+ #else
+     return "";
+ #endif
++#endif // __dross__
+ }
+ 
+ /* Get and set the ICU data directory --------------------------------------- */
+@@ -1615,7 +1625,13 @@
+         * Do not call setlocale(LC_*, "")! Using an empty string instead
+         * of nullptr, will modify the libc behavior.
+         */
++#if defined(__dross__)
++        // The native C locale is fixed. ICU can still choose its own default
++        // from LC_ALL/LC_MESSAGES/LANG below and supports explicit locales.
++        posixID = "C";
++#else
+         posixID = setlocale(category, nullptr);
++#endif
+         if ((posixID == nullptr)
+             || (uprv_strcmp("C", posixID) == 0)
+             || (uprv_strcmp("POSIX", posixID) == 0))
+--- a/mozjs/js/src/vm/DateTime.cpp
++++ b/mozjs/js/src/vm/DateTime.cpp
+@@ -46,7 +46,7 @@
+   _tzset();
+   return localtime_s(ptm, &local) == 0;
+ #elif defined(HAVE_LOCALTIME_R)
+-#  ifndef __wasi__
++#  if !defined(__wasi__) && !defined(XP_DROSS)
+   tzset();
+ #  endif
+   return localtime_r(&local, ptm);
+@@ -90,6 +90,11 @@
+  * +1 * SecondsPerHour, or +3600.
+  */
+ static int32_t UTCToLocalStandardOffsetSeconds() {
++#ifdef XP_DROSS
++  // The native platform clock has fixed UTC semantics. Explicit ICU timezone
++  // objects and JS timezone overrides are independent of this host query.
++  return 0;
++#else
+   using js::SecondsPerDay;
+   using js::SecondsPerHour;
+   using js::SecondsPerMinute;
+@@ -160,6 +165,7 @@
+   // Otherwise we have more local seconds, so move the UTC seconds into the
+   // local seconds' frame of reference and then subtract.
+   return local_secs - (utc_secs + SecondsPerDay);
++#endif
+ }
+ 
+ void js::DateTimeInfo::internalResetTimeZone(ResetTimeZoneMode mode) {
+@@ -690,7 +696,7 @@
+   }
+   return false;
+ }
+-#  else
++#  elif !defined(XP_DROSS)
+ static std::string_view TZContainsAbsolutePath(std::string_view tzVar) {
+   // A TZ environment variable may be an absolute path. The path
+   // format of TZ may begin with a colon. (ICU handles relative paths.)
+@@ -853,6 +859,10 @@
+ 
+ void js::DateTimeInfo::internalResyncICUDefaultTimeZone() {
+ #if JS_HAS_INTL_API
++#  ifdef XP_DROSS
++  // Consult the native ICU host policy (fixed UTC), not POSIX TZ paths.
++  (void)mozilla::intl::TimeZone::SetDefaultTimeZoneFromHostTimeZone();
++#  else
+   if (const char* tzenv = std::getenv("TZ")) {
+     std::string_view tz(tzenv);
+ 
+@@ -914,5 +924,6 @@
+   // Intentionally ignore any errors, because we don't have a good way to report
+   // errors from this function.
+   (void)mozilla::intl::TimeZone::SetDefaultTimeZoneFromHostTimeZone();
++#  endif // XP_DROSS
+ #endif
+ }

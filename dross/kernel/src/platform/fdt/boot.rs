@@ -116,6 +116,13 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         crate::park::audit_test();
         crate::object::audit_test();
         crate::physical_dma::audit_test();
+        #[cfg(target_arch="aarch64")]
+        if fdt.chosen().bootargs().is_some_and(|args| args.split(' ').any(|arg| arg=="dross.sio-empty-fixture")) {
+            assert!(fdt.find_node("/").is_some_and(|node| node.compatible()
+                .is_some_and(|c| c.all().any(|name| name=="linux,dummy-virt"))),
+                "SIO empty custody fixture is QEMU virt only");
+            crate::board::sio_admac_deny::audit_empty_custody();
+        }
         let test = fdt.chosen().bootargs().and_then(|args| {
             args.split(' ').find_map(|arg| match arg {
                 "dross.overflow-test" => Some("fresh"),
@@ -124,6 +131,14 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         });
         if let Some(test) = test {
             overflow_test(test);
+        }
+        #[cfg(target_arch="aarch64")]
+        if let Some(test) = fdt.chosen().bootargs().and_then(|args| args.split(' ')
+            .find_map(|arg| arg.strip_prefix("dross.cutoff-fatal-test="))) {
+            assert!(fdt.find_node("/").is_some_and(|node| node.compatible()
+                .is_some_and(|compatible| compatible.all().any(|name| name == "linux,dummy-virt"))),
+                "cutoff fatal fixture is QEMU virt only");
+            crate::irq::audit_cutoff_fault(test);
         }
     }
     start_cpus(fdt, *hooks, boot.cpu, boot.hz);

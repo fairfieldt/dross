@@ -1,0 +1,16 @@
+--- a/builder/cc_builder.rs
++++ b/builder/cc_builder.rs
+@@ -434,5 +434,13 @@
+     #[allow(clippy::unused_self)]
+     fn add_defines(&self, build_options: &mut Vec<BuildOption>, is_cl_like: bool) {
++        if target_os() == "dross" {
++            // The native pthread types are force-included before bcm.c can
++            // define _GNU_SOURCE. Request the real clock_gettime declarations
++            // before that first time.h include, for both BCM and jitter's
++            // separate builder. Keep the upstream generic timer unchanged.
++            build_options.push(BuildOption::define("_POSIX_C_SOURCE", "200809L"));
++        }
++
+         // WIN32_LEAN_AND_MEAN and NOMINMAX are needed for all Windows targets to avoid
+         // header type definition errors, no matter the compiler. This matches the behavior
+         // in aws-lc/CMakeLists.txt, which defines these for all WIN32 targets

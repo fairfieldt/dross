@@ -4,6 +4,7 @@
 //! envelopes have distinct roles; DUP aliases keep one socket/realm/role.
 use crate::{rpc, service};
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::mem::ManuallyDrop;
 use dross_abi::{Error as NativeError, rights, sys as number};
 use dross_rt::{
     deadline::Deadline,
@@ -240,10 +241,11 @@ pub(crate) struct AddFailure<E> {
     pub endpoint: E,
 }
 pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
-    backend: B,
-    io: T,
-    admission: Arc<Admission>,
-    peers: Vec<Peer<B, T>>,
+    backend: ManuallyDrop<B>,
+    io: ManuallyDrop<T>,
+    admission: ManuallyDrop<Arc<Admission>>,
+    peers: ManuallyDrop<Vec<Peer<B, T>>>,
+    terminal: Option<Option<u64>>,
     timings: diagnostics::Observer,
     failure_reports: u8,
 }
@@ -254,19 +256,37 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             .try_reserve_exact(service::MAX_CONNECTIONS)
             .map_err(|_| NO_MEMORY)?;
         Ok(Self {
-            backend,
-            io,
-            admission: Admission::new(),
-            peers,
+            backend: ManuallyDrop::new(backend),
+            io: ManuallyDrop::new(io),
+            admission: ManuallyDrop::new(Admission::new()),
+            peers: ManuallyDrop::new(peers),
+            terminal: None,
             timings: diagnostics::Observer::default(),
             failure_reports: 0,
         })
+    }
+    /// Sole-owner linearization point. This never disconnects, retires, polls
+    /// or reclaims anything. None is an uncertain private-control failure, not
+    /// an invented epoch. Every accepted object and reply stays pinned.
+    pub fn terminal_seal(&mut self, epoch: Option<u64>) -> Result<(), Errno> {
+        if self.terminal.is_some() {
+            return Err(-16);
+        }
+        if epoch == Some(0) {
+            return Err(INVALID);
+        }
+        self.terminal = Some(epoch);
+        self.admission.seal_terminal();
+        Ok(())
+    }
+    pub fn terminal_epoch(&self) -> Option<Option<u64>> {
+        self.terminal
     }
     pub fn timings(&self) -> diagnostics::Observer {
         self.timings
     }
     pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
+        &mut *self.backend
     }
     pub fn peers(&self) -> impl Iterator<Item = PeerStatus> + '_ {
         self.peers.iter().map(|peer| PeerStatus {
@@ -302,12 +322,15 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         endpoint: T::Endpoint,
     ) -> Result<RealmId, AddFailure<T::Endpoint>> {
         let prepared = (|| {
+            if self.terminal.is_some() {
+                return Err(-16);
+            }
             if self.peers.len() >= service::MAX_CONNECTIONS {
                 return Err(NO_MEMORY);
             }
             self.io.check_endpoint(&endpoint)?;
             let replies = Self::reply_queue()?;
-            let connection = Connection::new(&mut self.backend, self.admission.clone())?;
+            let connection = Connection::new(&mut *self.backend, Arc::clone(&self.admission))?;
             Ok((connection, replies))
         })();
         match prepared {
@@ -327,13 +350,16 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         }
     }
     fn child(&mut self) -> Result<(RealmId, T::Endpoint), Errno> {
+        if self.terminal.is_some() {
+            return Err(-16);
+        }
         if self.peers.len() >= service::MAX_CONNECTIONS {
             return Err(NO_MEMORY);
         }
         let replies = Self::reply_queue()?;
         let (endpoint, client) = self.io.pair()?;
         self.io.check_endpoint(&endpoint)?;
-        let connection = Connection::new(&mut self.backend, self.admission.clone())?;
+        let connection = Connection::new(&mut *self.backend, Arc::clone(&self.admission))?;
         let realm = connection.realm();
         self.peers.push(Peer {
             endpoint: Some(endpoint),
@@ -541,9 +567,12 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     /// supplies CLOCK nanoseconds and may wait on readiness/timer events between
     /// passes. No connection lock or blocking receive/send survives this call.
     pub fn step(&mut self, now: u64) {
+        if self.terminal.is_some() {
+            return;
+        }
         let started_pass = diagnostics::clock();
         let mut realms = [None; service::MAX_CONNECTIONS];
-        for (slot, peer) in realms.iter_mut().zip(&self.peers) {
+        for (slot, peer) in realms.iter_mut().zip(self.peers.iter()) {
             *slot = Some(peer.connection.realm());
         }
         for realm in realms.into_iter().flatten() {
@@ -551,7 +580,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 continue;
             };
             let started = diagnostics::clock();
-            self.peers[index].connection.poll(&mut self.backend, now);
+            self.peers[index].connection.poll(&mut *self.backend, now);
             self.timings
                 .finish("connection_poll", realm.raw(), None, 0, started, None);
             if self.peers[index].connection.is_lost() {
@@ -616,12 +645,15 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     /// Trusted supervisor gate, never callable by a wire packet. Loss/Drop and
     /// failed replies do not invoke DMA reclaim. Retain a failed realm for retry.
     pub fn owner_release_after_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {
+        if self.terminal.is_some() {
+            return Err(-16);
+        }
         let started = diagnostics::clock();
         self.lose(realm, -5);
         let index = self.index(realm).ok_or(INVALID)?;
         let result = self.peers[index]
             .connection
-            .owner_release_after_quiescence(&mut self.backend);
+            .owner_release_after_quiescence(&mut *self.backend);
         self.timings.finish(
             "connection_quiescence",
             realm.raw(),
@@ -633,5 +665,21 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         result?;
         self.peers.swap_remove(index);
         Ok(())
+    }
+}
+
+impl<B: Backend, T: Transport<B::BoMemory>> Drop for Broker<B, T> {
+    fn drop(&mut self) {
+        if self.terminal.is_none() {
+            // Preserve the old ordinary lifetime. A terminal owner instead
+            // retains transport endpoints, accepted replies, all backend roots
+            // and allocations even if its Rust frame is accidentally dropped.
+            unsafe {
+                ManuallyDrop::drop(&mut self.backend);
+                ManuallyDrop::drop(&mut self.io);
+                ManuallyDrop::drop(&mut self.admission);
+                ManuallyDrop::drop(&mut self.peers);
+            }
+        }
     }
 }

@@ -1,0 +1,314 @@
+--- a/components/fonts/Cargo.toml
++++ b/components/fonts/Cargo.toml
+@@ -76,7 +76,7 @@
+ objc2-core-graphics = { workspace = true }
+ objc2-core-text = { workspace = true }
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "dross"))'.dependencies]
+ freetype-sys = { workspace = true }
+ harfbuzz-sys = { workspace = true, features = ["freetype"] }
+ servo-allocator = { workspace = true }
+--- a/components/fonts/platform/mod.rs
++++ b/components/fonts/platform/mod.rs
+@@ -3,32 +3,57 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "dross"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "dross"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use unicode_script::Script;
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "dross"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use crate::FallbackFontSelectionOptions;
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "dross"
++))]
+ pub use crate::platform::freetype::{font, font_list};
+ #[cfg(target_os = "macos")]
+ pub use crate::platform::macos::{core_text_font_cache, font, font_list};
+ #[cfg(target_os = "windows")]
+ pub use crate::platform::windows::{font, font_list};
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "dross"
++))]
+ pub mod freetype;
+ 
+ #[cfg(target_os = "macos")]
+@@ -45,7 +70,12 @@
+ }
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "dross"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+--- a/components/fonts/platform/freetype/mod.rs
++++ b/components/fonts/platform/freetype/mod.rs
+@@ -27,4 +27,11 @@
+ #[cfg(any(target_env = "ohos", ohos_mock))]
+ pub use self::ohos::font_list;
+ 
++#[cfg(target_os = "dross")]
++mod dross {
++    pub mod font_list;
++}
++#[cfg(target_os = "dross")]
++pub use self::dross::font_list;
++
+ mod library_handle;
+--- a/components/fonts/platform/freetype/font.rs
++++ b/components/fonts/platform/freetype/font.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++#[cfg(not(target_os = "dross"))]
+ use std::fs::File;
+ 
+ use app_units::Au;
+@@ -13,10 +14,12 @@
+     FT_ULong, FT_Vector,
+ };
+ use log::debug;
++#[cfg(not(target_os = "dross"))]
+ use memmap2::Mmap;
+ use parking_lot::ReentrantMutex;
+ use read_fonts::types::Tag;
+ use read_fonts::{FontRef, ReadError, TableProvider};
++#[cfg(not(target_os = "dross"))]
+ use servo_arc::Arc;
+ use skrifa::attribute::Weight;
+ use style::Zero;
+@@ -95,6 +98,7 @@
+         })
+     }
+ 
++    #[cfg(not(target_os = "dross"))]
+     fn new_from_local_font_identifier(
+         font_identifier: LocalFontIdentifier,
+         requested_size: Option<Au>,
+@@ -126,6 +130,37 @@
+ 
+         let synthetic_bold = table_provider_data.should_apply_synthetic_bold(synthetic_bold);
+ 
++        Ok(PlatformFont {
++            face: ReentrantMutex::new(face),
++            requested_face_size,
++            actual_face_size,
++            table_provider_data,
++            variations: vec![],
++            synthetic_bold,
++        })
++    }
++
++    #[cfg(target_os = "dross")]
++    fn new_from_local_font_identifier(
++        font_identifier: LocalFontIdentifier,
++        requested_size: Option<Au>,
++        synthetic_bold: bool,
++    ) -> Result<PlatformFont, &'static str> {
++        let library = FreeTypeLibraryHandle::get().lock();
++        let data = font_identifier
++            .font_data_and_index()
++            .ok_or("Font asset was not delegated")?;
++        let face = FreeTypeFace::new_from_memory(
++            &library,
++            FontBackingStore::Web(data.data.clone()),
++            font_identifier.face_index_for_freetype(),
++        )?;
++        let (requested_face_size, actual_face_size) = match requested_size {
++            Some(requested_size) => (requested_size, face.set_size(requested_size)?),
++            None => (Au::zero(), Au::zero()),
++        };
++        let table_provider_data = FreeTypeFaceTableProviderData::Native(data.data, data.index);
++        let synthetic_bold = table_provider_data.should_apply_synthetic_bold(synthetic_bold);
+         Ok(PlatformFont {
+             face: ReentrantMutex::new(face),
+             requested_face_size,
+@@ -423,14 +458,20 @@
+ #[derive(Clone)]
+ enum FreeTypeFaceTableProviderData {
+     Web(FontData),
++    #[cfg(not(target_os = "dross"))]
+     Local(Arc<Mmap>, u32),
++    #[cfg(target_os = "dross")]
++    Native(FontData, u32),
+ }
+ 
+ impl FreeTypeFaceTableProviderData {
+     fn font_ref(&self) -> Result<FontRef<'_>, ReadError> {
+         match self {
+             Self::Web(ipc_shared_memory) => FontRef::new(ipc_shared_memory.as_ref()),
++            #[cfg(not(target_os = "dross"))]
+             Self::Local(mmap, index) => FontRef::from_index(mmap, *index),
++            #[cfg(target_os = "dross")]
++            Self::Native(data, index) => FontRef::from_index(data.as_ref(), *index),
+         }
+     }
+ 
+--- a/components/fonts/platform/freetype/freetype_face.rs
++++ b/components/fonts/platform/freetype/freetype_face.rs
+@@ -15,7 +15,9 @@
+     FT_LOAD_TARGET_MONO, FT_LOAD_TARGET_NORMAL, FT_Long, FT_MM_Var, FT_New_Memory_Face, FT_Pos,
+     FT_Select_Size, FT_Set_Char_Size, FT_Set_Var_Design_Coordinates, FTErrorMethods,
+ };
++#[cfg(not(target_os = "dross"))]
+ use memmap2::Mmap;
++#[cfg(not(target_os = "dross"))]
+ use servo_arc::Arc;
+ use webrender_api::{FontHinting, FontVariation};
+ 
+@@ -62,6 +64,7 @@
+ pub(crate) enum FontBackingStore {
+     Web(FontData),
+     /// Memory-mapped file of a system font.
++    #[cfg(not(target_os = "dross"))]
+     Local(Arc<Mmap>),
+ }
+ 
+@@ -69,6 +72,7 @@
+     fn as_ref(&self) -> &[u8] {
+         match self {
+             Self::Web(font_data) => font_data.as_ref(),
++            #[cfg(not(target_os = "dross"))]
+             Self::Local(mmap) => mmap.as_ref(),
+         }
+     }
+--- a/components/fonts/system_font_service.rs
++++ b/components/fonts/system_font_service.rs
+@@ -286,7 +286,15 @@
+                 let FontIdentifier::Local(local_font_identifier) = identifier else {
+                     unreachable!("Should never have a web font in the system font service");
+                 };
++                #[cfg(not(target_os = "dross"))]
+                 paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
++                #[cfg(target_os = "dross")]
++                {
++                    let font = local_font_identifier
++                        .font_data_and_index()
++                        .expect("Enumerated native font asset remains registered");
++                    paint_api.add_font(font_key, font.data.as_ipc_shared_memory(), font.index);
++                }
+                 font_key
+             });
+ 
+--- a/components/shared/fonts/lib.rs
++++ b/components/shared/fonts/lib.rs
+@@ -3,6 +3,9 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ #![deny(unsafe_code)]
++
++#[cfg(target_os = "dross")]
++pub mod native;
+ 
+ mod font_descriptor;
+ mod font_identifier;
+--- a/components/shared/fonts/Cargo.toml
++++ b/components/shared/fonts/Cargo.toml
+@@ -37,3 +37,6 @@
+ 
+ [lints]
+ workspace = true
++
++[target.'cfg(target_os = "dross")'.dependencies]
++sha2 = { workspace = true }
+--- a/components/shared/fonts/font_identifier.rs
++++ b/components/shared/fonts/font_identifier.rs
+@@ -264,3 +264,37 @@
+         }
+     }
+ }
++
++#[cfg(target_os = "dross")]
++mod platform {
++    use crate::FontDataAndIndex;
++    use malloc_size_of_derive::MallocSizeOf;
++    use serde::{Deserialize, Serialize};
++    use style::Atom;
++
++    /// A delegated content identity and collection face, never a pathname.
++    #[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
++    pub struct LocalFontIdentifier {
++        pub asset: Atom,
++        pub face_index: u16,
++        pub named_instance_index: u16,
++    }
++
++    impl LocalFontIdentifier {
++        pub fn index(&self) -> u32 {
++            self.face_index as u32
++        }
++        pub fn named_instance_index(&self) -> u32 {
++            self.named_instance_index as u32
++        }
++        pub fn face_index_for_freetype(&self) -> u32 {
++            (self.named_instance_index() << 16) | self.index()
++        }
++        pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
++            Some(FontDataAndIndex {
++                data: crate::native::font_data(&self.asset)?,
++                index: self.index(),
++            })
++        }
++    }
++}
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -66,6 +66,10 @@
+ pub use accesskit;
+ pub use embedder_traits::user_contents::UserScript;
+ pub use embedder_traits::{submit_resource_reader, *};
++#[cfg(target_os = "dross")]
++pub use fonts::native::{
++    RegistrationError as NativeFontRegistrationError, register_font as register_native_font,
++};
+ pub use image::RgbaImage;
+ pub use keyboard_types::{
+     Code, CompositionEvent, CompositionState, Key, KeyState, Location, Modifiers, NamedKey,

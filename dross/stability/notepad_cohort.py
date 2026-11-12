@@ -14,6 +14,7 @@ DONE = "notepadcheck: model app save/open/readback PASS"
 
 
 def summarize(text):
+    text = "\n".join(line.removeprefix("oscar-notepadcheck: ") for line in text.splitlines())
     rows = []
     for line in text.splitlines():
         if "notepadcheck: cycle=" in line:

@@ -40,6 +40,8 @@ pub enum Kind {
     AudioCutoff,
     /// Fixed SID2 deny-only operation; no root/sub/MMIO/DMA/IRQ authority.
     SioAdmacDeny,
+    /// Exact one-use initial-boot all-stream PCIe deny-only factory.
+    PcieColdDeny,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -60,7 +62,7 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
-        if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny) { return Err(Error::AccessDenied); }
+        if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

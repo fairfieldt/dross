@@ -1,0 +1,17 @@
+--- a/aws-lc/include/openssl/target.h
++++ b/aws-lc/include/openssl/target.h
+@@ -134,6 +134,14 @@
+ #define OPENSSL_NO_TTY
+ #endif
+ 
++// The native AArch64 ABI requires FP/ASIMD. Initialize the capability cache
++// from the compiler's ACLE target requirements; optional CPU features need a
++// native OS discovery API before they can be claimed at runtime. Keep all
++// assembly implementations, without reading privileged EL1 registers at EL0.
++#if defined(OPENSSL_DROSS) && defined(OPENSSL_AARCH64)
++#define OPENSSL_STATIC_ARMCAP
++#endif
++
+ // nanolibc is a particular minimal libc implementation. Defining this on any
+ // other platform is not supported. Other embedded platforms must introduce
+ // their own defines.

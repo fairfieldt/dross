@@ -15,6 +15,10 @@ class Cohort(unittest.TestCase):
         self.assertEqual(result['post_drop_heap_delta_bytes'], 5)
         self.assertEqual(result['native_window_physical_input_reboot_persistence'], 'unproved')
 
+    def test_native_process_log_prefix(self):
+        text = '\n'.join('oscar-notepadcheck: ' + line for line in self.log().splitlines())
+        self.assertEqual(summarize(text)['cycles'], summarize(self.log())['cycles'])
+
     def test_incomplete_duplicate_reordered_or_failed_never_pass(self):
         log = self.log()
         for bad in [log.replace('cycle=3', 'cycle=2'), log.replace('phase=warmup','phase=measured'), log.replace(DONE,''), log+'\n'+DONE, log+'\npanic on cpu', log+'\nSSH capture timed out', log.replace('elapsed_us=100', 'elapsed_us=-1'), log.replace('elapsed_us=100', 'elapsed_us=120000001')]:
