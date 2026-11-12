@@ -5,6 +5,7 @@ No native owner/provider is installed. The hardware boundary is modeled and
 native admission is separately compiled/qualified; this is no per-CDB proof.
 """
 import argparse,hashlib,json,re,subprocess,os
+import sys as python_sys
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.add_argument('--dtb',type=Path,required=True);a=p.parse_args();r=Path(__file__).resolve().parents[3];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);k=r/'dross/kernel/src';board=k/'platform/aarch64'
 def function(text,marker):
@@ -54,6 +55,7 @@ mod iommu{
 '''+scope.replace('pub(super)','pub(crate)')+'\n'+domain_verify.replace('pub(super)','pub(crate)')+'''\n }
 }
 mod board{
+ pub mod qcom_adsp_stop{pub struct StoppedSession;}
  pub mod qcom_wlfw{pub struct Session;}
  pub mod qcom_power{
   use super::super::*;use alloc::sync::Weak;use crate::process::Process;
@@ -76,9 +78,16 @@ source+='#[path='+json.dumps(str(out/'qcom_rmtfs.rs'))+']pub mod qcom_rmtfs;\n}\
 source+='''mod syscall{use super::*;use crate::process::Process;use crate::object::Entry;type R=Result<u64,Error>;const MSG_HANDLES:usize=dross_abi::MSG_HANDLES;
 '''+incoming+'\n#[path='+json.dumps(str(k/'syscall/rmtfs.rs'))+']mod rmtfs;\n#[cfg(test)]#[path='+json.dumps(str(r/'driver/qcom-rmtfs/fixtures/kernel_models.rs'))+']mod tests;\n}\n'
 (out/'lib.rs').write_text(source);(out/'Cargo.toml').write_text('[package]\nname="rmtfs-kernel-models"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[features]\naudit-test=[]\n[dependencies]\nspin="0.10"\nfdt="0.1.5"\ndross-abi={path='+json.dumps(str(r/'dross/abi'))+'}\nqcom-rmtfs={path='+json.dumps(str(r/'driver/qcom-rmtfs'))+'}\n[lib]\npath="lib.rs"\n')
-env=dict(os.environ,RMTFS_DTB=str(a.dtb.resolve()))
+# ABL runtime board8/0 is directly observed in cold-metadata-1. Keep the
+# preloader fixture as a refusal, and change only board-id for CPU owners.
+python_sys.path.insert(0,str(r/'dross/phone'));import fdt
+preloader=a.dtb.read_bytes();tree=fdt.parse(preloader)
+assert tree.find('/').props['qcom,board-id']==bytes(8)
+tree.find('/').set('qcom,board-id',b'\0\0\0\x08'+bytes(4))
+runtime=out/'runtime-board8.dtb';runtime.write_bytes(tree.pack())
+env=dict(os.environ,RMTFS_DTB=str(runtime),RMTFS_PRELOADER_DTB=str(a.dtb.resolve()))
 for case in ['normal','bind-boundary','domain-busy','source-shape','guard-admission-fail','publish-timeout','rights','duplicates','cross-process','wrong-lease','wrong-domain','copy-timeout','too-late','allocation','guard-failure','foreign-publication','stale','observer','observer-failure']:
  subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','syscall::tests::model','--exact','--test-threads=1'],env=dict(env,RMTFS_CASE=case),check=True)
  print('PASS',case,flush=True)
 inputs=[board/'qcom_rmtfs.rs',k/'syscall/rmtfs.rs',k/'syscall.rs',k/'object.rs',k/'resource.rs',k/'account.rs',board/'qcom_power.rs',board/'smmu.rs',r/'driver/qcom-rmtfs/fixtures/kernel_models.rs',Path(__file__).resolve()]
-print(json.dumps({'hardware_operations':0,'cases':19,'boundary':__doc__,'source_sha256':{str(p.relative_to(r)):hashlib.sha256(p.read_bytes()).hexdigest()for p in inputs}},indent=2))
+print(json.dumps({'hardware_operations':0,'cases':19,'runtime_board_fixture':'Observed8/0, all other properties retain preloader input','preloader_dtb_sha256':hashlib.sha256(preloader).hexdigest(),'runtime_fixture_sha256':hashlib.sha256(runtime.read_bytes()).hexdigest(),'boundary':__doc__,'source_sha256':{str(p.relative_to(r)):hashlib.sha256(p.read_bytes()).hexdigest()for p in inputs}},indent=2))

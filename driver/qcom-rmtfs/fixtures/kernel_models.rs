@@ -11,6 +11,8 @@ use crate::{
 use core::sync::atomic::{AtomicBool, Ordering::*};
 use dross_abi::rights;
 fn setup(limit: u64) -> (Arc<Process>, [u32; 3]) {
+    let preloader = std::fs::read(std::env::var("RMTFS_PRELOADER_DTB").unwrap()).unwrap();
+    assert_eq!(driver::fixture_register(&fdt::Fdt::new(&preloader).unwrap()), Err(Error::NotSupported));
     let data = std::fs::read(std::env::var("RMTFS_DTB").unwrap()).unwrap();
     driver::fixture_register(&fdt::Fdt::new(&data).unwrap()).unwrap();
     let p = Process::fixture(limit);

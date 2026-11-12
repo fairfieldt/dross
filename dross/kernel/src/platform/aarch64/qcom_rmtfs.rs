@@ -77,28 +77,138 @@ fn cells(node: &fdt::node::FdtNode<'_, '_>, name: &str, expected: &[u32]) -> boo
                 .all(|(a, b)| a == b.to_be_bytes())
     })
 }
+/// Exact runtime metadata, including lengths. ABL changes the preloader board
+/// from 0/0 to observed 8/0; see results/oneplus-6/port-20261111/cold-metadata-1/.
+fn admission_mask(tree: &fdt::Fdt<'_>) -> u8 {
+    let root = tree.find_node("/");
+    let ufs = tree.find_node("/soc/ufshc@1d84000");
+    (if root.is_none() { 1 } else { 0 })
+        | (if ufs.is_none() { 2 } else { 0 })
+        | (if !root.as_ref().is_some_and(|n| {
+            n.compatible()
+                .is_some_and(|c| c.all().any(|s| s == "qcom,sdm845"))
+        }) {
+            4
+        } else {
+            0
+        })
+        | (if !root
+            .as_ref()
+            .is_some_and(|n| cells(n, "qcom,msm-id", &[321, 0x20001]))
+        {
+            8
+        } else {
+            0
+        })
+        | (if !root
+            .as_ref()
+            .is_some_and(|n| cells(n, "qcom,board-id", &[8, 0]))
+        {
+            16
+        } else {
+            0
+        })
+        | (if !ufs.as_ref().is_some_and(|n| {
+            n.compatible()
+                .is_some_and(|c| c.all().any(|s| s == "qcom,ufshc"))
+        }) {
+            32
+        } else {
+            0
+        })
+        | (if !ufs
+            .as_ref()
+            .is_some_and(|n| cells(n, "reg", &[0x1d84000, 0x2500]))
+        {
+            64
+        } else {
+            0
+        })
+}
+fn diagnostic_property(label: &str, value: Option<&[u8]>) {
+    let mut prefix = [0u8; 24];
+    let bytes = value.unwrap_or(&[]);
+    let n = bytes.len().min(prefix.len());
+    prefix[..n].copy_from_slice(&bytes[..n]);
+    let w = |i| u32::from_be_bytes(prefix[i..i + 4].try_into().unwrap());
+    crate::println!(
+        "rmtfs-meta: {label} p={} n={} {:08x} {:08x} {:08x} {:08x}",
+        value.is_some() as u8,
+        bytes.len(),
+        w(0),
+        w(4),
+        w(8),
+        w(12)
+    );
+    if bytes.len() > 16 {
+        crate::println!("rmtfs-meta: {label}+16 {:08x} {:08x}", w(16), w(20));
+    }
+}
+/// Bounded FDT bytes only, never a device/firmware/MMIO read. Prefixes are
+/// capped at24 bytes; exact original lengths and presence remain observable.
+pub(super) fn metadata_diagnostic(tree: &fdt::Fdt<'_>) {
+    let root = tree.find_node("/");
+    let ufs = tree.find_node("/soc/ufshc@1d84000");
+    crate::println!(
+        "rmtfs-meta: mask={:02x} root={} ufs={}",
+        admission_mask(tree),
+        root.is_some(),
+        ufs.is_some()
+    );
+    diagnostic_property(
+        "rc",
+        root.as_ref()
+            .and_then(|n| n.property("compatible"))
+            .map(|p| p.value),
+    );
+    diagnostic_property(
+        "msm",
+        root.as_ref()
+            .and_then(|n| n.property("qcom,msm-id"))
+            .map(|p| p.value),
+    );
+    diagnostic_property(
+        "board",
+        root.as_ref()
+            .and_then(|n| n.property("qcom,board-id"))
+            .map(|p| p.value),
+    );
+    diagnostic_property(
+        "uc",
+        ufs.as_ref()
+            .and_then(|n| n.property("compatible"))
+            .map(|p| p.value),
+    );
+    diagnostic_property(
+        "reg",
+        ufs.as_ref()
+            .and_then(|n| n.property("reg"))
+            .map(|p| p.value),
+    );
+    if ufs.is_none() {
+        if let Some(n) = tree.all_nodes().find(|n| {
+            n.reg().is_some_and(|mut r| {
+                r.next()
+                    .is_some_and(|r| r.starting_address as u64 == 0x1d84000)
+            })
+        }) {
+            diagnostic_property("candidate", Some(n.name.as_bytes()));
+            diagnostic_property("candidate-reg", n.property("reg").map(|p| p.value));
+        }
+    }
+}
 /// Exact stock metadata; surrounding qcom registration additionally requires the
 /// actual UFS DMA registration and profile1 power metadata before issuing grant.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
-    let root = tree.find_node("/").ok_or(Error::NotSupported)?;
-    let ufs = tree
-        .find_node("/soc/ufshc@1d84000")
-        .ok_or(Error::NotSupported)?;
-    if !root
-        .compatible()
-        .is_some_and(|c| c.all().any(|s| s == "qcom,sdm845"))
-        || !cells(&root, "qcom,msm-id", &[321, 0x20001])
-        || !cells(&root, "qcom,board-id", &[0, 0])
-        || !ufs
-            .compatible()
-            .is_some_and(|c| c.all().any(|s| s == "qcom,ufshc"))
-        || !cells(&ufs, "reg", &[0x1d84000, 0x2500])
-    {
+    let mask = admission_mask(tree);
+    if mask != 0 {
+        crate::println!("qcom-rmtfs: admission refused mask={mask:02x}");
         return Err(Error::NotSupported);
     }
     ADMITTED.store(true, Ordering::Release);
     Ok(())
 }
+
 fn authority(a: &Resource) -> Result<(), Error> {
     if a.kind != Kind::RmtfsPublisher {
         return Err(Error::WrongType);

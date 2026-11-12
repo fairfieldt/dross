@@ -9,6 +9,12 @@ these Memory owners, kernel allocation/copy, publication or cleanup costs.
 
 127 `rmtfs_backing_seal(issuer,fs1,fs2,fsg,fsc,0) -> backing`
 
+Cold admission requires the observed ABL runtime board-id8/0 exactly. The
+preloader DTB board-id0/0 is refused. All compatible, MSM, UFS and register
+predicates remain unchanged; evidence is
+`results/oneplus-6/port-20261111/cold-metadata-1/`. Host fixtures change only
+board-id to the observed value and do not reconstruct a full runtime tree.
+
 The bootstrap grant is an exact platform-issued RmtfsPublisher resource
 (base1,size1). Its cold grant can pass through normal init/spawn channels.
 RESOURCE_SUB is denied; all its duplicate handles share one global attempt.
