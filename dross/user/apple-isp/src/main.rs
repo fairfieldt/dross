@@ -11,6 +11,8 @@
 //!
 //! `%frames=N` captures N frames (default 4), logging each frame's statistics, never its content.
 //! `%preset=N` picks the output size: 0 is 1920x1080, 1 is 1280x720, 2 is 640x480.
+//! A `calibration` handle is the sensor's calibration file (aarch64/apple/camera_calibration.py); without it the
+//! firmware runs uncalibrated.
 //! `%firmware-log=1` copies the firmware's own log lines to the system log.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
@@ -25,7 +27,7 @@ mod driver {
     use apple_isp::{
         ACK, BOOTARGS_BYTES, BUFFER_ACK, BUFFER_COMMAND, BUFFER_RENDER, BootArgs, Buffer, CHANNEL_DESCRIPTION_BYTES,
         Channel, ChannelKind, Command, IMX558, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES,
-        META_BYTES, POOL_BUFFERS, POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, command, decode_buffers,
+        META_BYTES, POOL_BUFFERS, SETFILE_BYTES, POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, command, decode_buffers,
         encode_buffers, get16, get32, report_pending, statistics,
     };
     use dross_abi::{io, vm};
@@ -86,6 +88,8 @@ mod driver {
         frames: Vec<Frame>,
         done: Vec<Done>,
         failed: Option<String>,
+        calibration: Option<Vec<u8>>,
+        calibration_iova: u64,
     }
 
     fn map(boot: &Bootstrap, name: &str, offset: u64, bytes: u64) -> Result<u64, Error> {
@@ -266,7 +270,10 @@ mod driver {
             unsafe { core::ptr::copy_nonoverlapping(command.0.as_ptr(), self.command_at as *mut u8, bytes); }
             let io_channel = self.channel("IO");
             let what = format!("command {:#06x}", command.opcode());
-            self.send(io_channel, [self.command_iova, bytes as u64, reply as u64], &what)?;
+            let answer = self.send(io_channel, [self.command_iova, bytes as u64, reply as u64], &what)?;
+            if answer[1] != bytes as u64 || answer[2] != reply as u64 {
+                println!("isp: {what} answered [{:#x}, {:#x}]", answer[1], answer[2]);
+            }
             let mut out = alloc::vec![0; reply];
             // SAFETY: as above; the firmware finished writing its reply before acknowledging.
             unsafe { core::ptr::copy_nonoverlapping(self.command_at as *const u8, out.as_mut_ptr(), reply); }
@@ -415,8 +422,18 @@ mod driver {
 
         fn configure(&mut self, preset: &Preset) -> Result<(), String> {
             let (x, y, width, height) = preset.crop;
+            self.command(command::flicker_sensor_set(0))?;
+            if let Some(file) = self.calibration.as_ref().filter(|_| self.calibration_iova == 0).cloned() {
+                let buffer = self.allocate(SETFILE_BYTES)?;
+                buffer.slice()[..file.len()].copy_from_slice(&file);
+                self.calibration_iova = buffer.iova;
+            }
+            if let Some(bytes) = self.calibration.as_ref().map(|file| file.len() as u32) {
+                self.command(command::set_file_load(0, self.calibration_iova, bytes))?;
+                println!("isp: calibration file of {bytes} bytes loaded");
+            }
             let steps = [
-                command::flicker_sensor_set(0), command::sbs_enable(0, true), command::camera_config_select(0, preset.config),
+                command::sbs_enable(0, true), command::camera_config_select(0, preset.config),
                 command::buffer_recycle_mode_set(0, 1), command::buffer_recycle_start(0), command::crop_set(0, x, y, width, height),
                 command::output_config_set(0, preset.width, preset.height, preset.stride()), command::preview_stream_set(0, 1),
                 command::cnr_start(0), command::mbnr_enable(0), command::ae_scene_metering_config_set(0),
@@ -512,6 +529,15 @@ mod driver {
             Some(preset) => *preset,
             None => return (1, String::from("isp: no such preset")),
         };
+        // The sensor's calibration: big-endian magic 0x19210106 for the IMX558's first revision.
+        let calibration = boot.handle("calibration").and_then(|handle| {
+            let size = sys::mem_size(handle).ok().filter(|&size| (32..=SETFILE_BYTES as u64).contains(&size))?;
+            let at = sys::vm_map(handle, 0, size.next_multiple_of(4096), 0, vm::READ).ok()?;
+            // SAFETY: mapped just above for at least `size` bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
+            (bytes[..4] == 0x1921_0106u32.to_be_bytes()).then_some(bytes)
+        });
+        if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
         let count = boot.value_u64("frames").unwrap_or(4).clamp(1, 600) as usize;
         // Taking the group raises isp_sys and maps the firmware: the registers below need that power.
         let space = match DmaSpace::platform_at(authority, device, 16384, heap_top) {
@@ -530,7 +556,7 @@ mod driver {
         };
         let mut isp = Isp { r, space, surfaces: Vec::new(), channels: Vec::new(), command_iova: 0, command_at: 0, pause,
             firmware_log: boot.value("firmware-log") == Some("1"), log_lines: 0, meta: Vec::new(), frames: Vec::new(),
-            done: Vec::new(), failed: None };
+            done: Vec::new(), failed: None, calibration, calibration_iova: 0 };
         if io::read32(isp.r.control + CONTROL) & RUN != 0 {
             return (1, String::from("isp: coprocessor already running; refusing to take it over"));
         }

@@ -43,13 +43,16 @@ def dcp_service(settings):
             f'%display-stride=$display-stride %display-format=$display-format {registers} {settings}').rstrip()
 
 
+CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
+
+
 def camera_service(settings):
     """The built-in camera's ISP driver with its kernel resources; `settings` are extra %key=value options."""
     registers = ' '.join(f'@resource/apple-isp-{n}={n} %{n}-base=$apple-isp-{n}-base %{n}-size=$apple-isp-{n}-size'
                          for n in ('coproc', 'words', 'power'))
     return (f'native apple-isp {registers} @resource/apple-isp-dma=dma %device=$apple-isp-dma '
             '%heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio '
-            f'%mbox2=$apple-isp-mbox2 {settings}').rstrip()
+            f'%mbox2=$apple-isp-mbox2 @{CAMERA_CALIBRATION}=calibration {settings}').rstrip()
 
 
 # Wi-Fi: PMGR and pinctrl own power and reset for the PCIe Wi-Fi group, the SMC its radio rail; apple-pcie-link
@@ -213,6 +216,8 @@ def main():
     parser.add_argument('--camera', nargs='?', const='', metavar='SETTINGS',
                         help='start the built-in camera driver (apple-isp); SETTINGS are its %%key=value options, '
                              'e.g. "%%frames=8 %%preset=0"')
+    parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
+                        help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
@@ -296,6 +301,11 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
+    camera_record = None
+    if args.camera is not None:
+        sys.path.insert(0, str(ROOT / 'aarch64/apple'))
+        from camera_calibration import calibration
+        camera_calibration, camera_record = calibration(args.camera_daemon)
     # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
     helper = out / 'kmsg'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
@@ -306,6 +316,10 @@ def main():
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
         archive.addfile(entry, io.BytesIO(resolv))
+        if args.camera is not None:
+            entry = tarfile.TarInfo(CAMERA_CALIBRATION[1:])
+            entry.mode, entry.size = 0o444, len(camera_calibration)
+            archive.addfile(entry, io.BytesIO(camera_calibration))
         if args.wifi:
             entry = tarfile.TarInfo('usr/lib/dross/firmware/wifi-4387.bin')
             entry.mode, entry.size = 0o444, len(wifi_firmware)
@@ -332,7 +346,7 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp, 'camera': args.camera,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp, 'camera': args.camera, 'camera_calibration': camera_record,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Exercises the camera service through broker views. Exit 0 if every step behaves.
+//! Bootstrap: `view`, a broker view with `camera:camera` and `camera/status:camera`; optional `denied`, a
+//! view without `camera`, which must be refused. `%frames=N` (default 8), `%mode=N` (default 0).
+//! Logs frame statistics, never frame content.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
+use oscar_camera::{Error, SERVICE, STATUS_SERVICE, client::Camera};
+dross_rt::main!(main);
+
+fn deadline() -> Deadline {
+    Deadline::from_now(Duration::from_secs(10))
+}
+
+fn connect(broker: &mut directory::Client, name: &str, tries: usize) -> Option<Camera> {
+    (0..tries).find_map(|_| match broker.connect(name, schema::PROTOCOL_CAMERA, directory::ENDPOINT_RIGHTS, deadline()) {
+        Ok(connection) => Some(Camera::new(connection.endpoint)),
+        Err(_) => {
+            dross_rt::thread::sleep(Duration::from_millis(200));
+            None
+        }
+    })
+}
+
+fn run(b: &Bootstrap) -> Result<(), &'static str> {
+    let view = b.handle("view").ok_or("no view")?;
+    // SAFETY: the bootstrap's handles, used only here.
+    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    if let Some(denied) = b.handle("denied") {
+        let mut other = directory::Client::new(unsafe { OwnedHandle::from_raw(denied) });
+        let mut status = connect(&mut other, STATUS_SERVICE, 150).ok_or("status connect without authority")?;
+        if connect(&mut other, SERVICE, 1).is_some() { return Err("a view without camera authority reached the camera"); }
+        if status.start(0, deadline()).err() != Some(Error::Denied) { return Err("a status connection could start the camera"); }
+        if status.describe(deadline()).err() != Some(Error::Denied) { return Err("a status connection could describe the camera"); }
+        println!("camera-check: without authority: camera refused, status allowed");
+    }
+    let mut status = connect(&mut broker, STATUS_SERVICE, 150).ok_or("status connect")?;
+    let mut camera = connect(&mut broker, SERVICE, 150).ok_or("connect")?;
+    let before = status.status(deadline()).map_err(|_| "status")?;
+    if before.streaming { return Err("streaming before start"); }
+    let modes = camera.describe(deadline()).map_err(|_| "describe")?;
+    for (index, mode) in modes.iter().enumerate() {
+        println!("camera-check: mode {index}: {}x{} stride {} at {}.{:03} Hz", mode.width, mode.height, mode.stride,
+            mode.millihertz / 1000, mode.millihertz % 1000);
+    }
+    let index = b.value_u64("mode").unwrap_or(0) as u32;
+    let count = b.value_u64("frames").unwrap_or(8).clamp(2, 600);
+    if camera.frame(0, deadline()).err() != Some(Error::BadState) { return Err("a frame before start"); }
+    let started = sys::clock();
+    let stream = camera.start(index, deadline()).map_err(|_| "start")?;
+    if !status.status(deadline()).map_err(|_| "status")?.streaming { return Err("not streaming after start"); }
+    let mut second = connect(&mut broker, SERVICE, 5).ok_or("second connect")?;
+    if second.start(index, deadline()).err() != Some(Error::Busy) { return Err("a second client could start"); }
+    let (mut first, mut last, mut sequence) = (0, 0, 0);
+    for number in 1..=count {
+        let frame = camera.frame(2_000, deadline()).map_err(|_| "frame")?;
+        if frame.sequence <= sequence { return Err("frame sequence did not advance"); }
+        sequence = frame.sequence;
+        if number == 1 { first = frame.timestamp; }
+        last = frame.timestamp;
+        let pixels = stream.pixels(&frame).ok_or("frame buffer")?;
+        let (stride, width, height) = (stream.mode.stride as usize, stream.mode.width as usize, stream.mode.height as usize);
+        let (mut sum, mut low, mut high, mut samples) = (0u64, 255u8, 0u8, 0u64);
+        for row in (0..height).step_by(4) {
+            for &value in pixels[row * stride..row * stride + width].iter().step_by(4) {
+                sum += value as u64;
+                low = low.min(value);
+                high = high.max(value);
+                samples += 1;
+            }
+        }
+        if number <= 8 || number == count {
+            println!("camera-check: frame {number}: sequence {} buffer {} luma mean {} min {low} max {high}", frame.sequence,
+                frame.buffer, sum / samples);
+        }
+    }
+    let rate = (count - 1) * 1_000_000_000_000 / (last - first).max(1);
+    println!("camera-check: {count} frames of {}x{}, first after {} ms, {}.{:03} frames/s", stream.mode.width, stream.mode.height,
+        (first.saturating_sub(started)) / 1_000_000, rate / 1000, rate % 1000);
+    camera.stop(deadline()).map_err(|_| "stop")?;
+    let after = status.status(deadline()).map_err(|_| "status")?;
+    if after.streaming { return Err("streaming after stop"); }
+    if after.frames < before.frames + count { return Err("frame count did not advance"); }
+    // A client that goes away without stopping must not leave the camera on.
+    let abandoned = second.start(index, deadline()).map_err(|_| "second start")?;
+    second.frame(2_000, deadline()).map_err(|_| "second frame")?;
+    drop(abandoned);
+    drop(second);
+    let until = sys::after_ms(3_000);
+    while status.status(deadline()).map_err(|_| "status")?.streaming {
+        if sys::clock() >= until { return Err("camera stayed on after its client left"); }
+        dross_rt::thread::sleep(Duration::from_millis(20));
+    }
+    println!("camera-check: camera off after its client left");
+    Ok(())
+}
+
+fn main(handle: Handle) -> i32 {
+    let b = Bootstrap::read(handle).expect("camera-check bootstrap");
+    match run(&b) {
+        Ok(()) => {
+            println!("camera-check: pass");
+            0
+        }
+        Err(what) => {
+            println!("camera-check: FAIL: {what}");
+            1
+        }
+    }
+}

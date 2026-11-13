@@ -115,6 +115,13 @@ ORDINAL WIFI_CONTROL SAVE_NETWORK 6
 ORDINAL WIFI_CONTROL LIST_NETWORKS 7
 # Management only: remove a saved network.
 ORDINAL WIFI_CONTROL FORGET_NETWORK 8
+# The camera. `camera` streams frames to one client at a time; `camera/status` answers only STATUS.
+PROTOCOL CAMERA 0x4d41434f 1
+ORDINAL CAMERA DESCRIBE 0
+ORDINAL CAMERA STATUS 1
+ORDINAL CAMERA START 2
+ORDINAL CAMERA FRAME 3
+ORDINAL CAMERA STOP 4
 # Shared power policy; platform backends retain raw hardware ownership.
 PROTOCOL POWER 0x5257504f 1
 ORDINAL POWER DESCRIBE 0
