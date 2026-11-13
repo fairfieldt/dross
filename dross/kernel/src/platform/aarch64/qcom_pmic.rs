@@ -347,7 +347,7 @@ fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
 }
 
 fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
-    let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0 };
+    let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0, last_stray: 0 };
     let armed = [control.armed[0], control.armed[1], control.armed[2]];
     let r = controls::irq_service(arbiter, armed, &mut counts);
     control.counts[..3].copy_from_slice(&counts.edges);
