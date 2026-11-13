@@ -24,6 +24,12 @@ A driver or service that must be replaceable runs from an init `service` line (u
   five seconds of starting waits five seconds first.
 - A new build replaces the running one when it appears at `/tmp/services/NAME` (or `%shipped=PATH`). Init looks
   every three seconds; when the file differs from what runs, it asks the program to stop and starts the file.
+- At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
+  only to be replaced. So a line whose `%shipped` path is on a disk goes after the line that mounts that disk;
+  otherwise the path is missing when the line runs, and the disk's build replaces the built-in once it appears.
+- The built-in is the fallback. A shipped file that is not a 64-bit ELF executable for this machine never
+  replaces a running build. A shipped build that does not start, or exits with an error within five seconds of
+  starting, gives way to the built-in, which runs until a different build is shipped.
 - Each run gets `service/stop`, `service-start` (1, 2, ...) and, after a handoff, `service/handoff`.
 
 ### 2. Stop: quiesce, optionally hand over, exit
@@ -39,11 +45,13 @@ The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
   init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
   handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
   pinned, so the device can keep using them.
-- Then it exits. Init allows five seconds from the stop request; after that it terminates the process.
+- Then it exits. Init allows five seconds from the stop request (`%stop-ms=MS` on the line, up to a minute);
+  after that it terminates the process.
 - A crash is a stop without a handoff. The kernel must make that safe on its own (section 3).
 
 Test: user/service-check/test-vm.py (AArch64 QEMU under HVF) covers a crash restart, a shipped build replacing
-a running one, and a handoff of bytes and a page of memory.
+a running one, a handoff of bytes and a page of memory, a capsule given to every start, a build shipped before
+boot running from the first start, and a shipped build that fails at once giving way to the built-in.
 
 ### 3. Grants: what the kernel guarantees between runs
 

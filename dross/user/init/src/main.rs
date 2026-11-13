@@ -629,7 +629,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
             }
         }
     }
-    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms,
+    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
         values: core::mem::take(&mut args.values), cpu })
 }
 

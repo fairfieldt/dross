@@ -115,25 +115,38 @@ pub struct Service {
     pub pci: Option<Handle>,
     /// How long a stop request is given before the run is ended.
     pub stop_ms: u64,
+    /// A shipped build that failed at its start (size, sum), passed over until another is shipped.
+    pub failed: Option<(u64, u64)>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
 // SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
 unsafe impl Send for Service {}
 
-/// A file's bytes summed, to tell one shipped program from the next. None: no such file.
-fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64)> {
+/// This machine's ELF e_machine.
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = 0xb7;
+#[cfg(target_arch = "x86_64")]
+const MACHINE: u16 = 0x3e;
+#[cfg(target_arch = "riscv64")]
+const MACHINE: u16 = 0xf3;
+
+/// A shipped file: its memory, size, bytes summed (to tell one shipped program from the next), and whether it
+/// is a 64-bit little-endian ELF executable for this machine. None: no such file.
+fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64, bool)> {
     let memory = sys::unix_image(system?, path).ok()?;
     let size = sys::mem_size(memory).unwrap_or(0);
     let sum = sys::vm_map(memory, 0, size.next_multiple_of(4096).max(4096), 0, dross_abi::vm::READ).map(|at| {
         // SAFETY: mapped just now for at least `size` bytes.
         let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
         let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &byte| (sum ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
+            && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
         let _ = sys::vm_unmap(at, size.next_multiple_of(4096).max(4096));
-        sum
+        (sum, valid)
     });
     match sum {
-        Ok(sum) if size != 0 => Some((memory, size, sum)),
+        Ok((sum, valid)) if size != 0 => Some((memory, size, sum, valid)),
         _ => {
             let _ = sys::close(memory);
             None
@@ -145,7 +158,17 @@ impl Service {
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
     fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<(u64, u64)>)> {
-        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path));
+        // A shipped build that is not this machine's program, or that failed at its start, is passed over until
+        // another is shipped: the built-in runs instead.
+        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
+            if valid && self.failed != Some((size, sum)) { return Some((memory, size, sum)); }
+            let _ = sys::close(memory);
+            if !valid && self.failed != Some((size, sum)) {
+                println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
+            }
+            self.failed = Some((size, sum));
+            None
+        });
         let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
             if let Some(handoff) = handoff { handoff.discard(); }
             return None;
@@ -196,6 +219,10 @@ impl Service {
             Ok(process) => Some((process, ours, shipped.map(|(_, size, sum)| (size, sum)))),
             Err(error) => {
                 println!("service {}: {error:?}", self.name);
+                if let Some((_, size, sum)) = shipped {
+                    println!("service {}: the shipped build did not start; the next start runs the built-in", self.name);
+                    self.failed = Some((size, sum));
+                }
                 for handle in given { let _ = sys::close(handle); }
                 let _ = sys::close(ours);
                 None
@@ -222,12 +249,13 @@ impl Service {
                 match sys::process_wait(process, sys::after_ms(WATCH_MS)) {
                     Ok(code) => break code,
                     Err(_) => {
-                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).map(|(memory, size, sum)| {
+                        // A file that is not a program for this machine leaves the running one alone.
+                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
                             let _ = sys::close(memory);
-                            (size, sum)
+                            valid.then_some((size, sum))
                         });
                         // A file that has gone leaves the running program alone.
-                        if now.is_none() || now == running { continue; }
+                        if now.is_none() || now == running || now == self.failed { continue; }
                         println!("service {}: a new program was shipped; stopping the old one", self.name);
                         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
                         let deadline = sys::after_ms(self.stop_ms);
@@ -249,6 +277,11 @@ impl Service {
             };
             let _ = sys::close(stop);
             println!("service {}: exited with {code}", self.name);
+            // A shipped build that fails as soon as it starts is not used again until another is shipped.
+            if running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+                println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
+                self.failed = running;
+            }
             // Without a handoff the next run starts its devices afresh: pcid turns off their bus mastering and
             // interrupts and frees their domains first. With one, they stay as the run left them.
             if handoff.is_none() { self.release_pci(process); }
