@@ -27,9 +27,9 @@ I2C gauge (stage 2), and covers stage 1's charger decode and stage 3's reads.
 
 | Piece | State |
 |---|---|
-| `driver/pmi8998-battery` (replaces the planned `driver/qcom-smb2`) | Done, host-tested (17 tests). 32 reads, 81 registers on slave 2: REVID, PMIC fuel gauge (BATT_SOC `0x4000`, BATT_INFO `0x4100`), charger CHGR, USBIN, MISC. Decodes as R11 does. `tools/check-sources.py`: 302 values against pinned R11 and L612 files, 0 mismatches. `PROVENANCE.md` cites each. No writes, no gauge SRAM |
+| `driver/pmi8998-battery` (replaces the planned `driver/qcom-smb2`) | Done, host-tested (18 tests, one replaying the OnePlus 6's boot). 32 reads, 81 registers on slave 2: REVID, PMIC fuel gauge (BATT_SOC `0x4000`, BATT_INFO `0x4100`), charger CHGR, USBIN, MISC. Decodes as R11 does. `tools/check-sources.py`: 302 values against pinned R11 and L612 files, 0 mismatches. `PROVENANCE.md` cites each. No writes, no gauge SRAM |
 | Grants | Done. `resource/qcom-pmic-revid-read` (`0x0100`), `-charger-read` (`0x1000-0x16ff`, section 6), `-fg-read` (`0x4000-0x41ff`), read only; `qcom-spmi` tests every battery read against them |
-| dwc3d `%ufs-check=battery` | Built for both phones (`capture-console-image.py --ufs-check battery`); three samples a second apart over the USB console. Not yet booted |
+| dwc3d `%ufs-check=battery` | Built for both phones (`capture-console-image.py --ufs-check battery`); three samples a second apart over the USB console. Booted once on each phone (below); the 6 lost its verdict line, now fixed by running the samples on the console thread |
 | Shell battery | `pmi8998_battery::status::Poller` answers `StatusSource::battery` (cached, 30 s); not merged into `oscar/phone-shell` |
 | I2C gauge, soak, powerd, writes | Not started |
 
@@ -38,6 +38,36 @@ The percent printed here is the **PMIC gauge's**, not the TI gauge Android shows
 `qpnp-fg-gen3.c:5526-5528` only changes which gauge answers), so it keeps running across the reboot into Dross.
 The 6T's overlay (DTBO entry 21) carries the same profile data under the name `OP_3700mAh`; whether the PMIC
 estimate tracks Android's level on either phone is for the first boots to show.
+
+**First boots, 2026-11-12** (`results/oneplus-6/battery-20261112/console-1.log`,
+`results/oneplus-6t/battery-20261112/console-1.log`). Both phones: PMI8998 v2.1, every read answered, the
+samples steady over 2 s.
+
+| | OnePlus 6 | 6T |
+|---|---|---|
+| Gauge | 100 % (raw `ff`, ready), 4331 mV, 97 mA out, 25.0 C | 100 %, 4326 mV, 161 mA out, 25.0 C |
+| USB | SDP, Type-C 1.5 A advertised, online | the same |
+| Input limit | 500 mA in force; `USBIN_ICL_OPTIONS` `03` (register mode), `USBIN_CURRENT_LIMIT_CFG` `0x14` | the same |
+| Charger | taper phase, enabled; **fast-charge current setting 0** (`0x1061 = 00`, post-JEITA current `0x100a = 00`); pre-charge 250 mA; float 4350 mV; hard JEITA on, soft limits on, 1000 mA cold/hot reduction | the same |
+| Watchdog | off (`WD_CFG 00`); timeouts `0f` (bark 128 s, bite 8 s); `WDOG_STATUS` bit 0 (`BARK_BITE_STATUS`) set | the same |
+| Errors | none | none |
+
+What follows from them, unconfirmed until a lower charge level is seen:
+
+- The battery takes no charge under Dross: the fast-charge current is 0 and both phones gave current out while
+  the charger said taper. Which side left it at 0 (Android at full, its shutdown path, or the bootloader) is not
+  known; a boot below 100 % settles whether it stays 0. If it does, a long session drains the battery even on a
+  charger, and stage 5 needs a charge-current write, not only the input limit.
+- The current sign is the stock driver's: positive out of the battery (R11 `qpnp-fg-gen3.c:3562` negates it for
+  time-to-full; `:3748-3751` uses it as is for time-to-empty), and with no charge current allowed a nonzero
+  current can only be out.
+- Both phones read exactly 298.0 K (`0x4150 = a8 04`). That may be a default rather than a thermistor reading;
+  stock takes temperature from the TI gauge. Compare with `dumpsys battery` before trusting it.
+- `Poller` shows charging only with the stock state *and* a fast-charge current above zero, so these phones show
+  100 % without a charging mark.
+- A line one thread logs while another reads the log ring is dropped from the ring (`log_ring::user_line` uses
+  `try_lock`); that is the likely loss of the 6's verdict. dwc3d now samples on the thread that reads the log.
+  Any program that logs from a second thread beside the USB console can lose lines the same way.
 
 ## 1. Summary
 

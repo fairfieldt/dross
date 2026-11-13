@@ -74,7 +74,7 @@ fn console_lines() {
     assert_eq!(
         s.charger_line().to_string(),
         "charger state=charging phase=fast step=0 en=1 fcc=500mA pre=150mA fv=4350.0mV jeita=hard:1 soft:f cc-1000mA \
-         temp=0 err=00 wd=0 bark=16s bite=3 stop=0 barked=0"
+         temp=0 err=00 wd=0 bark=16s bite=3 stop=0 wd-sts=0"
     );
     assert_eq!(s.brief().to_string(), "soc=82% vbat=4109mV ibat=-350mA(in) temp=34.3C usb=1 state=charging");
     let raw = decode::Raw(&sample(&plugged()), 0..2).to_string();
@@ -279,6 +279,46 @@ fn take_reads_the_table_in_order_and_stops_at_a_failure() {
     assert_eq!((failure.read, failure.error), (Read { address: 0x1306, bytes: 8 }, 7));
     assert_eq!(fake.log.last(), Some(&(0x1306, 8)));
     assert_eq!(fake.log.len(), READS.iter().position(|r| r.address == 0x1306).unwrap() + 1);
+}
+
+/// The raw lines of the OnePlus 6's sample 3 (results/oneplus-6/battery-20261112/console-1.log, lines 97-100).
+const ONEPLUS6_SAMPLE3: [&str; 4] = [
+    "0102:01.02.51.15 4005:10 4006:80 4009:ff.ff 4010:c2 4046:80 4105:11 4106:01.00 4109:00 4110:00 4150:a8.04 41a0:9c.8a.c8.00",
+    "1004:02.61 1006:44.00.00.73.00.9f.16.f0 1010:00 1042:01.00.00 1050:38.02.3f.40 1060:0a.00.03 1070:73 1090:1f.0e.28",
+    "1304:02.63 1306:02.11.01.01.00.40.10.80 130e:51.00 1310:10 1340:00 1366:03 1370:14 1380:c4",
+    "1600:00.01.01.01.02.65 1606:02.14.00.00.00.95.01.00 1610:80 1651:00.00.0f",
+];
+fn parse_raw(lines: &[&str]) -> BTreeMap<u16, u8> {
+    let mut m = BTreeMap::new();
+    for item in lines.iter().flat_map(|l| l.split(' ')) {
+        let (address, bytes) = item.split_once(':').unwrap();
+        let address = u16::from_str_radix(address, 16).unwrap();
+        for (i, b) in bytes.split('.').enumerate() {
+            m.insert(address + i as u16, u8::from_str_radix(b, 16).unwrap());
+        }
+    }
+    m
+}
+
+#[test]
+fn the_oneplus_6_boot_decodes_as_it_printed() {
+    let regs = parse_raw(&ONEPLUS6_SAMPLE3);
+    let s = summary(&regs);
+    // The raw lines round-trip.
+    let n = READS.len();
+    let raw: Vec<_> = [0..12, 12..20, 20..28, 28..n].into_iter().map(|r| decode::Raw(&sample(&regs), r).to_string()).collect();
+    assert_eq!(raw, ONEPLUS6_SAMPLE3);
+    assert_eq!(s.problem(), None);
+    assert_eq!(s.gauge_line().to_string(),
+               "gauge soc=100% raw=ff/ff ready=1 empty=0 alg=1 vbat=4331mV ibat=97mA(out) temp=25.0C missing=0 jeita=0 sts=80/00/00");
+    assert_eq!(s.brief().to_string(), "soc=100% vbat=4331mV ibat=97mA(out) temp=25.0C usb=1 state=charging");
+    // Taper phase, so "charging" to the stock rule, but FAST_CHARGE_CURRENT_CFG is 0 and so is the post-JEITA current.
+    let c = s.charger;
+    assert_eq!((c.phase(), c.state(), c.fcc_ma(), c.status[4]), (Phase::Taper, State::Charging, 0, 0));
+    // The watchdog timer is off; WDOG_STATUS bit 0 is set.
+    assert_eq!((c.watchdog_enabled(), c.wdog_status), (false, 0x01));
+    // The status bar does not call that charging.
+    assert_eq!(Battery::from_summary(&s), Some(Battery { percent: 100, charging: false }));
 }
 
 #[test]

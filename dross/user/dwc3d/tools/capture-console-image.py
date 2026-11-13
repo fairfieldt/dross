@@ -350,7 +350,7 @@ x = {
                 'high, the amplifier in reset and never written.' if a.ufs_check == 'amp-probe' else '')
              + (' Then the kernel\'s fixed speaker test tone (ADSP_SPEAKER_TONE) on the board\'s admitted amplifier, '
                 'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else '')
-             + (' Once the console is up (or 4 s after Run/Stop), a dwc3d thread takes three samples a second apart '
+             + (' Once the console is up (or 4 s after Run/Stop), dwc3d\'s console loop takes three samples a second apart '
                 'of the PMI8998 REVID, fuel gauge (BATT_SOC, BATT_INFO) and SMB2 charger (CHGR, USBIN, MISC) '
                 'registers listed in driver/pmi8998-battery READS: SPMI reads only, through the kernel\'s '
                 'qcom-pmic-revid/charger/fg read grants; no PMIC write, no gauge SRAM access.'
