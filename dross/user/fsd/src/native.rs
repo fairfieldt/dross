@@ -733,12 +733,18 @@ impl Objects {
         source: Option<&str>,
         assets: Option<&str>,
         assets_only: bool,
+        wifi: Option<&str>,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
         let root = self.root.clone();
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         let assets = assets.map(|assets| ("assets", assets.trim_end_matches('/'), false));
+        // Private Wi-Fi network store, outside the Files root; only the Wi-Fi
+        // owner's broker rules name it. Absent directory: no service.
+        let wifi = wifi
+            .filter(|path| CString::new(*path).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR)))
+            .map(|path| ("wifi", path.trim_end_matches('/'), writable));
         let source = source.map(|source| {
             let is_directory = CString::new(source)
                 .is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR));
@@ -760,6 +766,7 @@ impl Objects {
         .filter(|_| !assets_only)
         .chain(programs.filter(|_| !assets_only))
         .chain(source.filter(|_| !assets_only))
+        .chain(wifi.filter(|_| !assets_only))
         .chain(assets)
         {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
@@ -1126,6 +1133,7 @@ pub fn start(
     assets: Option<&str>,
     assets_only: bool,
     writable: bool,
+    wifi: Option<&str>,
     notify: Handle,
 ) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
@@ -1142,7 +1150,7 @@ pub fn start(
         if assets_only && assets.is_none() {
             return Err(String::from("assets-only requires assets-root"));
         }
-        objects.register(admin, writable, programs, source, assets, assets_only)?;
+        objects.register(admin, writable, programs, source, assets, assets_only, wifi)?;
     }
     Ok(Some(objects))
 }

@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod profile;
 pub mod service;
 pub mod wire;
+pub mod store;
 
 use alloc::vec::Vec;
 

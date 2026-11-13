@@ -76,6 +76,20 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
             rights::READ | rights::WRITE | rights::TRANSFER,
         ));
     }
+    // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
+    // calibration for the firmware, hex-encoded.
+    if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/wifi@0,0") {
+        for (property, name) in [("local-mac-address", "wifi-mac"), ("brcm,cal-blob", "wifi-cal")] {
+            if let Some(value) = node.property(property).map(|p| p.value).filter(|v| !v.is_empty() && v.len() <= 8192) {
+                description.push_str(name);
+                description.push(' ');
+                for b in value {
+                    description.push_str(&format!("{b:02x}"));
+                }
+                description.push('\n');
+            }
+        }
+    }
     let (producer, consumer) = ChannelEnd::pair();
     producer
         .write(Message::new(description.into_bytes(), grants))

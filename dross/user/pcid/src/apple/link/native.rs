@@ -114,7 +114,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -126,7 +126,8 @@ fn seed_roles(meta: &Bootstrap) -> bool {
 const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
 fn link_descriptor(meta: &Bootstrap) -> bool {
     meta.handles.len() == link::WINDOWS.len() + WIFI_WINDOWS.len()
-        && meta.values.len() == 19 + 2 * WIFI_WINDOWS.len()
+        && meta.values.len() - meta.values.iter().filter(|(n, _)| n == "wifi-mac" || n == "wifi-cal").count()
+            == 19 + 2 * WIFI_WINDOWS.len()
         && WIFI_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
             meta.handles[link::WINDOWS.len() + i].0 == *name
                 && meta.value_u64(&format!("{name}-base")) == Some(*base)
@@ -144,6 +145,13 @@ fn link_descriptor(meta: &Bootstrap) -> bool {
                 && meta.value_u64(&format!("{}-base", w.name)) == Some(w.base)
                 && meta.value_u64(&format!("{}-size", w.name)) == Some(link::PAGE_BYTES)
         })
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 struct MmioPage {
@@ -294,6 +302,7 @@ pub struct Seed {
     pub deny: Option<OwnedHandle>,
     pub firmware: Option<OwnedHandle>,
     pub ethernet: Option<OwnedHandle>,
+    pub store: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -487,7 +496,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=8) {
+        if !matches!(seed.handle_count(), 5..=9) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -521,6 +530,11 @@ impl Seed {
             },
             ethernet: if meta.handle("ethernet").is_some() {
                 Some(take(&mut seed, &meta, "ethernet")?)
+            } else {
+                None
+            },
+            store: if meta.handle("store").is_some() {
+                Some(take(&mut seed, &meta, "store")?)
             } else {
                 None
             },
@@ -564,7 +578,11 @@ pub struct Native<P> {
     mode: link::cold_deny::Mode,
     firmware: Option<OwnedHandle>,
     ethernet: Option<OwnedHandle>,
+    store: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
+    /// Loader MAC and calibration from the device tree, if present.
+    wifi_mac: Option<[u8; 6]>,
+    wifi_cal: Option<Vec<u8>>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -580,6 +598,7 @@ impl<P: PinCtrl> Native<P> {
             deny,
             firmware,
             ethernet,
+            store,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -655,7 +674,10 @@ impl<P: PinCtrl> Native<P> {
             mode,
             firmware,
             ethernet,
+            store,
             wifi_windows,
+            wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
+            wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {
                 let mut trace = Vec::new();
                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
