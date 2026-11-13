@@ -9,6 +9,9 @@ Needs no administrator rights and changes no settings. Run it before the boot, b
 
     python3 dross/phone/usb_host.py --key target/IMAGE/phone-client --out results/.../usb/network-N.json
 
+With --shell (a dev session image) it prints the ssh command and opens an interactive shell on the phone instead of
+the scripted session; the shell ends when you leave it or when the phone's session ends.
+
 Exit status: 0 if the session ran to its end, 1 if frames moved but the session didn't, 2 if the device or its
 interface never appeared, 3 if no frame came back. Only the Dross device and its interface are recorded.
 """
@@ -84,13 +87,23 @@ def counters(text, name):
     return None
 
 
-def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sleep):
+def ssh_command(key, target, name, *extra):
+    """ssh to the phone's link-local address on interface `name`, with only this image's key and no saved host keys
+    (each image has a fresh host key)."""
+    return ['ssh', '-6', '-F', '/dev/null', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=3',
+            '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', '-o', 'LogLevel=ERROR',
+            '-i', str(key), *extra, f'root@{target}%{name}']
+
+
+def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sleep, shell=subprocess.call):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True, help='new JSON record')
     p.add_argument('--key', type=Path, required=True, help="the image's phone-client key")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device')
     p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
     p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')
+    p.add_argument('--shell', action='store_true', help='open an interactive shell on the phone instead')
     p.add_argument('--for', dest='duration', type=float, help='seconds to keep trying once it appears (default hold + 60)')
     a = p.parse_args(argv)
     if a.duration is None:
@@ -141,7 +154,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     record['interface'] = name
     note('interface', name=name)
 
-    results = {'ping6': None, 'ssh': None, 'ssh_partial': None}
+    results = {'ping6': None, 'ssh': None, 'ssh_partial': None, 'phone': None}
     session = []
     first = {'active': None, 'inet': None}
     traffic = {'first': None, 'last': None}
@@ -161,8 +174,10 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
                 results['ping6'] = text
                 phone = PHONE_IP6 if target == PHONE_IP6 else sorted(others)[0]
                 note('ping6 replied', target=target, phone=phone)
-                session.append(threading.Thread(target=ssh, args=(phone,), daemon=True))
-                session[-1].start()
+                results['phone'] = phone
+                if not a.shell:
+                    session.append(threading.Thread(target=ssh, args=(phone,), daemon=True))
+                    session[-1].start()
                 return
             sleep(0.3)
 
@@ -171,10 +186,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         rounds = max(1, int(a.hold / a.every))
         script = (f'uname -a; i=0; while [ $i -lt {rounds} ]; do echo "tick $i $(cat /proc/uptime 2>/dev/null || date)"; '
                   f'i=$((i+1)); sleep {a.every:g}; done; uname -a; echo ssh-ok')
-        command = ['ssh', '-6', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
-                   '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=3',
-                   '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', '-o', 'LogLevel=ERROR',
-                   '-i', str(a.key), f'root@{target}%{name}', script]
+        command = ssh_command(a.key, target, name, '-o', 'BatchMode=yes') + [script]
         while not gone.is_set() and now() - seen < a.duration:
             begun = stamp()
             status, text = runner(command, a.hold + 30)
@@ -212,7 +224,22 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             traffic['last'] = snapshot
         if session and not session[0].is_alive():
             break
+        if a.shell and results['phone']:
+            break
         sleep(0.1)
+    if a.shell and results['phone']:
+        command = ssh_command(a.key, results['phone'], name, '-t')
+        print('\nThe phone is up. To connect from another terminal:\n  ' + ' '.join(command) + '\n'
+              "Opening a shell now. It ends when you leave it or when the phone's session ends.\n", file=sys.stderr, flush=True)
+        note('shell opened')
+        status = shell(command)
+        note('shell closed', status=status)
+        gone.set()
+        for worker in workers:
+            worker.join(timeout=10)
+        record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic, ping6=results['ping6'],
+                      shell_status=status, ether_matches=record.get('ether') == HOST_MAC)
+        return finish(0, f'interactive shell ended with status {status}')
     gone.set()
     for worker in workers + session:
         worker.join(timeout=a.hold + 40)

@@ -67,6 +67,22 @@ On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot;
 gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.254.64.2. It waits for 1209:0002, opens its
 `/dev/cu.usbmodem*` with DTR set and saves the text. It needs no administrator rights.
 
+## A dev session
+
+`tools/capture-console-image.py --unix dross/unix/target/aarch64 --network --session-ms 600000` builds an image that stays
+up for 10 min while a host drives the bus: the console, the network, Dropbear behind `tcp6-relay` on the phone's IPv6
+link-local address, and the kernel's USB session (it feeds the probe watchdog only while the controller shows the host's
+frames moving; 10 min is the kernel's cap). Before booting it, on the Mac:
+
+```
+python3 dross/phone/usb_console.py --out results/.../usb/console-N.log
+python3 dross/phone/usb_host.py --key IMAGE-DIR/phone-client --out results/.../usb/shell-N.json --shell
+```
+
+The second prints the `ssh -6 ... root@fe80::64:72ff:fe6f:7373%enN` command and opens a shell on the phone. Unplugging
+the cable, or the Mac sleeping, ends the session within about 18 s; otherwise the phone reboots to Android when the
+session span ends. macOS keeps a network service for the device ("dross console and network"); leave it to macOS.
+
 ## Choices that need a phone to confirm
 
 **ACM before ECM.** A serial port needs no addresses on either end and macOS binds it with the built-in AppleUSBACM

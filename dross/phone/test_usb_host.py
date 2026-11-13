@@ -102,6 +102,19 @@ class Test(unittest.TestCase):
                                runner=runner, now=clock.now, sleep=clock.sleep)
         self.assertEqual(status, 1)
 
+    def test_shell_mode_opens_an_interactive_ssh_once_ping6_answers(self):
+        runner, calls = self.fake_runner(address_after=10 ** 9)
+        opened = []
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--shell'], lister=lambda: tree('en9'),
+                               runner=runner, shell=lambda command: opened.append(command) or 0)
+        self.assertEqual(status, 0)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0][-1], 'root@fe80::64:72ff:fe6f:7373%en9')
+        self.assertIn('-t', opened[0])
+        self.assertNotIn('BatchMode=yes', opened[0], 'interactive')
+        self.assertFalse(any(c[0] == 'ssh' for c in calls), 'no scripted session')
+        self.assertEqual(json.loads(self.out.read_text())['shell_status'], 0)
+
     def test_no_device_is_status_2(self):
         clock = Clock()
         status = usb_host.main(['--out', str(self.out), '--key', '/k', '--wait', '1'], lister=lambda: tree()[:1],
