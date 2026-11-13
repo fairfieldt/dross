@@ -437,6 +437,9 @@ const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
 /// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
 /// first. It's the scene as the server composes it, pointer and all, whatever draws the display. For tests.
 pub const SCREENSHOT: &[u8] = b"SHOT";
+/// From the same channel: a press and release of the pointer's button at this place (i32 x, then y, in the server's own
+/// pixels), as if from the seat. A test on a machine nobody is at has no other hand. No answer.
+pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
 /// What a tray message asks for.
 enum TrayRequest {
     Icon(u32, Option<Canvas>),
@@ -1144,8 +1147,17 @@ fn run_common(
                 }
             }
         }
-        if let Some(channel) = screenshot
-            && let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0)
+        let asked = screenshot.and_then(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0).ok().map(|(n, _)| (channel, n)));
+        if let Some((_, 12)) = asked
+            && bytes[..4] == *SCREENSHOT_CLICK
+        {
+            let x = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            for down in [true, false] {
+                queue(&mut connections, server.input(Input::Pointer { x, y, down }));
+            }
+        }
+        if let Some((channel, 4)) = asked
             && bytes[..4] == *SCREENSHOT
         {
             let (width, height) = server.dimensions();

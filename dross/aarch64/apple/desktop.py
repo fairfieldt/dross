@@ -133,7 +133,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                        'check /usr/bin/kmsg 0 /tmp/boot.log']
             line += ' %offset=$display-offset %scale=2'
             if screenshot_port:
-                # A test's pictures of the screen: `nc ADDRESS PORT > screen.ppm` from the wired network.
+                # A test's pictures of the screen, and its clicks: `nc ADDRESS PORT < /dev/null > screen.ppm` from the wired network.
                 line += ' @shot=screenshot'
                 after.append(f'native oscar-screenshot @shot=windowd @shotnet=network %port={screenshot_port}')
             if agx:
@@ -182,7 +182,7 @@ def main():
     parser.add_argument('--wifi-check', action='store_true', help='with --wifi: log one read of the Wi-Fi control service')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
-    parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port')
+    parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" line')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()

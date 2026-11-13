@@ -581,7 +581,16 @@ def tray(work, accel):
         (work / 'screenshot-from-guest.ppm').write_bytes(b'P6\n%s %s\n255\n' % (width, height) + own)
         if (magic, int(width), int(height), maximum) != (b'P6', 1280, 800, b'255') or own != screen(socket_path, work, 'settle')[2]:
             raise RuntimeError('oscar-screenshot does not match the display')
-        print('ok oscar-screenshot: the guest\'s own picture matches the display', flush=True)
+        # Its click is a click: it closes the battery panel reopened here, as the pointer's would.
+        click(qmp_path, *BATTERY)
+        reopened = settle('the battery panel again', closed)
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
+            client.sendall(b'click %d %d\n' % BATTERY)
+            client.shutdown(socket.SHUT_WR)
+            while client.recv(1 << 20):
+                pass
+        closed = settle('the battery panel closing on a remote click', reopened)
+        print('ok oscar-screenshot: the guest\'s own picture matches the display, and its click closes a panel', flush=True)
         # Wired: its panel, then the cable out and back.
         click(qmp_path, *WIRED)
         wired = settle('the network panel', closed)
