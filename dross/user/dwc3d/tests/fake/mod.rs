@@ -5,13 +5,12 @@
 //! Anything Linux's driver takes care never to do is a `violation`, which fails the test on the spot.
 pub mod host;
 
-use dma_memory::{CACHE_LINE, DmaMemory, SplitView};
+use dma_memory::DmaMemory;
 use dwc3d::Bus;
 use dwc3d::regs::*;
 use dwc3d::trb::{self, CSP, HWO, IOC, LINK, LST, TYPE_MASK, Trb};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ops::Range;
 use std::rc::Rc;
 
 /// Above 4 GiB, so a driver dropping the high half of an address gets found out.
@@ -23,63 +22,33 @@ macro_rules! violation {
     ($($arg:tt)*) => { panic!("{} {}", CONTROLLER, format!($($arg)*)) };
 }
 
-#[derive(Default, Clone, Copy)]
-struct Line {
-    /// Written by the CPU since its last flush. A cache could write it back at any moment.
-    cpu_dirty: bool,
-    /// Written by the device since the CPU's last invalidate.
-    device_wrote: bool,
-    /// How many TRBs in this line the device has fetched and not finished.
-    device_owns: u32,
-}
-
-/// SplitView, which catches a missing sync by showing stale bytes, plus the rule it can't see: a line has one owner at a time. Without
-/// this, sharing a line between a CPU-written and a device-written TRB would pass here and lose data on a phone.
+/// The driver's DMA memory: Normal non-cacheable on the phone (`native::NcDma`), so the CPU and the device see one copy and there is
+/// no cache line to own. A TRB the device has fetched is still the device's: the CPU rewriting one before the device gives it back
+/// is a violation.
 pub struct Memory {
-    view: SplitView,
-    lines: RefCell<Vec<Line>>,
-    /// Flushes and invalidates that overlap these ranges do nothing, for tests that the fake notices.
-    pub drop_flushes: Cell<Option<(usize, usize)>>,
-    pub drop_invalidates: Cell<Option<(usize, usize)>>,
+    bytes: RefCell<Vec<u8>>,
+    /// Bytes of TRBs the device has fetched and not finished, by offset.
+    owned: RefCell<std::collections::BTreeSet<usize>>,
 }
 
 impl Memory {
     pub fn new(bytes: usize) -> Rc<Memory> {
-        Rc::new(Memory {
-            view: SplitView::new(DMA_BASE, bytes),
-            lines: RefCell::new(vec![Line::default(); bytes.div_ceil(CACHE_LINE)]),
-            drop_flushes: Cell::new(None),
-            drop_invalidates: Cell::new(None),
-        })
-    }
-    fn touched(offset: usize, length: usize) -> Range<usize> {
-        offset / CACHE_LINE..(offset + length.max(1)).div_ceil(CACHE_LINE)
-    }
-    fn overlaps(range: Option<(usize, usize)>, offset: usize, length: usize) -> bool {
-        range.is_some_and(|(start, end)| offset < end && start < offset + length)
+        Rc::new(Memory { bytes: RefCell::new(vec![0; bytes]), owned: RefCell::new(Default::default()) })
     }
     /// A device DMA read.
     pub fn device_read(&self, offset: usize, bytes: &mut [u8]) {
-        self.view.device_read(offset, bytes);
+        bytes.copy_from_slice(&self.bytes.borrow()[offset..offset + bytes.len()]);
     }
     /// A device DMA write.
     pub fn device_write(&self, offset: usize, bytes: &[u8]) {
-        let mut lines = self.lines.borrow_mut();
-        for line in Self::touched(offset, bytes.len()) {
-            if lines[line].cpu_dirty {
-                violation!("the device wrote line {line:#x} while the CPU holds it dirty; a write-back would lose this");
-            }
-            lines[line].device_wrote = true;
-        }
-        self.view.device_write(offset, bytes);
+        self.bytes.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
     fn own(&self, offset: usize, owned: bool) {
-        let mut lines = self.lines.borrow_mut();
-        let state = &mut lines[offset / CACHE_LINE];
+        let mut set = self.owned.borrow_mut();
         if owned {
-            state.device_owns += 1;
+            set.insert(offset);
         } else {
-            state.device_owns -= 1;
+            set.remove(&offset);
         }
     }
 }
@@ -89,54 +58,24 @@ pub struct Dma(pub Rc<Memory>);
 
 impl DmaMemory for Dma {
     fn device_address(&self) -> u64 {
-        self.0.view.device_address()
+        DMA_BASE
     }
     fn len(&self) -> usize {
-        self.0.view.len()
+        self.0.bytes.borrow().len()
     }
     fn read(&self, offset: usize, bytes: &mut [u8]) {
-        self.0.view.read(offset, bytes);
+        self.0.device_read(offset, bytes);
     }
     fn write(&self, offset: usize, bytes: &[u8]) {
-        let mut lines = self.0.lines.borrow_mut();
-        for line in Memory::touched(offset, bytes.len()) {
-            if lines[line].device_owns != 0 {
-                violation!("the CPU wrote line {line:#x}, which holds a TRB the device owns");
-            }
-            if lines[line].device_wrote {
-                violation!("the CPU wrote line {line:#x} without invalidating what the device wrote there");
-            }
-            lines[line].cpu_dirty = true;
+        let owned = self.0.owned.borrow();
+        if let Some(trb) = owned.range(offset.saturating_sub(15)..offset + bytes.len()).next() {
+            violation!("the CPU wrote {offset:#x}+{}, over the TRB at {trb:#x} the device holds", bytes.len());
         }
-        self.0.view.write(offset, bytes);
+        drop(owned);
+        self.0.bytes.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
-    fn flush(&self, offset: usize, length: usize) {
-        // Dropping a flush keeps whatever comes before the dropped range, so a short flush can be modelled too.
-        if let Some((start, _)) = self.0.drop_flushes.get().filter(|&range| Memory::overlaps(Some(range), offset, length)) {
-            if offset < start {
-                self.0.view.flush(offset, start - offset);
-            }
-            return;
-        }
-        let mut lines = self.0.lines.borrow_mut();
-        for line in Memory::touched(offset, length) {
-            lines[line].cpu_dirty = false;
-        }
-        self.0.view.flush(offset, length);
-    }
-    fn invalidate(&self, offset: usize, length: usize) {
-        if Memory::overlaps(self.0.drop_invalidates.get(), offset, length) {
-            return;
-        }
-        let mut lines = self.0.lines.borrow_mut();
-        for line in Memory::touched(offset, length) {
-            if lines[line].cpu_dirty {
-                violation!("the CPU invalidated line {line:#x} with writes it hadn't flushed");
-            }
-            lines[line].device_wrote = false;
-        }
-        self.0.view.invalidate(offset, length);
-    }
+    fn flush(&self, _offset: usize, _length: usize) {}
+    fn invalidate(&self, _offset: usize, _length: usize) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -523,7 +462,7 @@ impl Fake {
     }
 
     fn offset(&self, address: u64) -> usize {
-        if address < DMA_BASE || address >= DMA_BASE + self.memory.view.len() as u64 {
+        if address < DMA_BASE || address >= DMA_BASE + self.memory.bytes.borrow().len() as u64 {
             violation!("DMA to {address:#x}, outside the driver's memory");
         }
         (address - DMA_BASE) as usize
@@ -981,6 +920,42 @@ impl Fake {
             };
             self.emit_endpoint(ep, EVENT_XFERNOTREADY, status as u32);
         }
+    }
+
+    /// A host's OUT data packet on the control pipe. The controller takes OUT transfers only in whole packets.
+    pub fn control_out(&mut self, address: u32, bytes: &[u8]) -> Token {
+        if !self.answers(address) {
+            return Token::Silence;
+        }
+        if self.eps[EP0_OUT].stalled || self.eps[EP0_IN].stalled {
+            return Token::Stall;
+        }
+        let Some(cached) = self.eps[EP0_OUT].cached.front().copied() else {
+            self.not_ready(EP0_OUT, ControlStage::Data);
+            return Token::Nak;
+        };
+        match cached.trb.control & TYPE_MASK {
+            trb::CONTROL_DATA => {}
+            trb::CONTROL_SETUP => {
+                self.not_ready(EP0_OUT, ControlStage::Data);
+                return Token::Nak;
+            }
+            other => violation!("OUT data token on EP0 found a TRB of type {other:#x}"),
+        }
+        if (cached.trb.size & trb::SIZE_MASK) % 64 != 0 {
+            violation!("an EP0 OUT data TRB of {} bytes isn't a whole number of packets", cached.trb.size & trb::SIZE_MASK);
+        }
+        if bytes.len() > 64 || bytes.len() as u32 > cached.remaining {
+            violation!("a {} byte control packet overruns a TRB with {} left", bytes.len(), cached.remaining);
+        }
+        self.memory.device_write(self.offset(cached.trb.pointer + cached.moved as u64), bytes);
+        self.eps[EP0_OUT].cached[0].remaining -= bytes.len() as u32;
+        self.eps[EP0_OUT].cached[0].moved += bytes.len() as u32;
+        let short = bytes.len() < 64;
+        if short || self.eps[EP0_OUT].cached[0].remaining == 0 {
+            self.finish_trb(EP0_OUT, short, false);
+        }
+        Token::Ack
     }
 
     /// One packet from the front TRB, by DMA from what the device can see. A TRB that runs out finishes on its own.

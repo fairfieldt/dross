@@ -790,7 +790,6 @@ pub fn request_resched() {
 
 /// The timer fired: wake expired sleepers; the time slice may be over.
 pub fn timer_interrupt() {
-    platform::cpu_tick();
     let pc = cpu::this();
     let now = platform::ticks();
     // Bound each interrupt and allocate no temporary expiry list. Remaining due
@@ -1111,9 +1110,7 @@ pub fn idle() -> ! {
         for due in [collection, partial].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
-        platform::cpu_idle(true);
         arch::idle_wait();
-        platform::cpu_idle(false);
         HALTED.fetch_and(!bit, Ordering::AcqRel);
     }
 }

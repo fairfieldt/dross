@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""usb_console.py against a fake USB tree and a pseudo-terminal standing in for the phone's port."""
+import io
+import json
+import subprocess
+import os
+import pty
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import usb_console
+
+
+def tree(port=None, vendor=0x1209, product=0x0002):
+    """What `ioreg -a -r -c IOUSBHostDevice -l` gives: another device first, then the phone with its ACM children."""
+    serial = {'IOObjectClass': 'IOSerialBSDClient'}
+    if port:
+        serial['IOCalloutDevice'] = port
+    phone = {
+        'idVendor': vendor, 'idProduct': product, 'Device Speed': 2, 'USB Product Name': 'dross console',
+        'USB Serial Number': '0264726F7373', 'IOPowerManagement': {'CurrentPowerState': 2},
+        'IORegistryEntryChildren': [
+            {'IOObjectClass': 'IOUSBHostInterface', 'IORegistryEntryChildren': [{'IOObjectClass': 'AppleUSBACMControl'}]},
+            {'IOObjectClass': 'IOUSBHostInterface', 'IORegistryEntryChildren': [
+                {'IOObjectClass': 'AppleUSBACMData', 'IORegistryEntryChildren': [serial]}]},
+        ],
+    }
+    other = {'idVendor': 0x046d, 'idProduct': 0x085c, 'USB Product Name': 'a camera', 'USB Serial Number': 'XYZ'}
+    return [other, phone]
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.out = Path(self.dir.name) / 'console.log'
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def record(self):
+        return json.loads(self.out.with_name('console.log.json').read_text())
+
+    def test_finds_only_the_dross_device_and_its_port(self):
+        kept, ports = usb_console.find(tree('/dev/cu.usbmodem1'))
+        self.assertEqual(ports, ['/dev/cu.usbmodem1'])
+        self.assertEqual(kept['USB Product Name'], 'dross console')
+        self.assertNotIn('IOPowerManagement', kept)
+        self.assertIsNone(usb_console.find(tree('/dev/cu.x', product=0x0001)), 'the network alone has no console')
+        # The console and network device of network-image-1 (network-boot-1: the tool waited for 0002 only).
+        self.assertEqual(usb_console.find(tree('/dev/cu.usbmodem1', product=0x0003))[1], ['/dev/cu.usbmodem1'])
+
+    def test_no_device_ends_at_the_wait_with_status_2(self):
+        clock = Clock()
+        status = usb_console.main(['--out', str(self.out), '--wait', '1'], lister=lambda: tree()[:1],
+                                  now=clock.now, sleep=clock.sleep)
+        self.assertEqual(status, 2)
+        record = self.record()
+        self.assertNotIn('device', record)
+        self.assertNotIn('a camera', json.dumps(record), 'no other device is recorded')
+
+    def test_a_device_without_a_port_is_status_3(self):
+        clock = Clock()
+        status = usb_console.main(['--out', str(self.out), '--wait', '1'], lister=lambda: tree(None),
+                                  now=clock.now, sleep=clock.sleep)
+        self.assertEqual(status, 3)
+        self.assertEqual(self.record()['device']['Device Speed'], 2)
+
+    def test_reads_the_text_until_the_device_leaves(self):
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        lines = b'[    1.000000] qcom-probe-guard: armed\n[    9.100000] dwc3d: usb: configured hs=1\n'
+        polls = []
+
+        def lister():
+            polls.append(1)
+            return tree(path if len(polls) > 2 else None)
+
+        def phone():
+            time.sleep(0.3)
+            os.write(master, lines[:30])
+            time.sleep(0.1)
+            os.write(master, lines[30:])
+            time.sleep(0.3)
+            os.close(master)
+
+        threading.Thread(target=phone, daemon=True).start()
+        echo = io.StringIO()
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '5', '--poll', '0.01'],
+                                  lister=lister, echo=echo)
+        os.close(slave)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.out.read_bytes(), lines)
+        self.assertEqual(echo.getvalue(), lines.decode())
+        record = self.record()
+        self.assertEqual(record['bytes'], len(lines))
+        self.assertEqual([e['event'] for e in record['events']], ['device', 'port', 'opened', 'first text', 'closed'])
+        self.assertIn(record['reason'], ['the device left', 'the port closed'])
+
+    def test_text_sent_before_the_port_is_set_raw_is_kept(self):
+        # The phone sends as soon as open() raises DTR, before the tool changes the line settings.
+        master, slave = pty.openpty()
+        os.write(master, b'first line\n')
+        time.sleep(0.05)
+        fd = usb_console.open_port(os.ttyname(slave))
+        time.sleep(0.05)
+        try:
+            self.assertEqual(os.read(fd, 100), b'first line\n')
+        finally:
+            for f in (fd, slave, master):
+                os.close(f)
+        # TCSAFLUSH would discard it (on a pty it first waits for the echo to drain, so check the mode itself).
+        modes = []
+        real = usb_console.tty.setraw
+        usb_console.tty.setraw = lambda fd, when: modes.append(when)
+        try:
+            master, slave = pty.openpty()
+            os.close(usb_console.open_port(os.ttyname(slave)))
+            os.close(slave)
+            os.close(master)
+        finally:
+            usb_console.tty.setraw = real
+        self.assertEqual(modes, [usb_console.termios.TCSANOW])
+
+    def test_a_failing_ioreg_is_one_more_look(self):
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        calls = []
+
+        def lister():
+            calls.append(1)
+            if len(calls) <= 3:
+                raise subprocess.CalledProcessError(1, ['ioreg'])
+            return tree(path, product=0x0003)
+
+        def phone():
+            time.sleep(0.3)
+            os.write(master, b'line\n')
+            time.sleep(0.2)
+            os.close(master)
+
+        threading.Thread(target=phone, daemon=True).start()
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '5', '--poll', '0.01'],
+                                  lister=lister, echo=io.StringIO())
+        os.close(slave)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.out.read_bytes(), b'line\n')
+        self.assertEqual(self.record()['ioreg_failures'], 3)
+
+    def test_never_overwrites_a_record(self):
+        self.out.write_text('kept')
+        with self.assertRaises(SystemExit):
+            usb_console.main(['--out', str(self.out)], lister=lambda: [])
+        self.assertEqual(self.out.read_text(), 'kept')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,5 +1,53 @@
 # Apple Wi-Fi bring-up
 
+## Running driver
+
+`src/pcie.rs` brings the BCM4387 from cold to running firmware and drives it.
+It follows the pinned brcmfmac sources step by step: CR4 halt and D11 disable,
+the PCIe2 watchdog reset, CR4 RAM sizing, firmware/NVRAM/random-seed download,
+CR4 start, the shared area, the five common rings with DMA indices, polled
+MSGbuf ioctls and events, CLM/txcap/calibration upload, escan, a
+firmware-supplicant join (open, WPA2-PSK, WPA3-SAE) and a TX flow ring.
+Bring-up polls. Before host-ready, `start` lets the bus owner route the
+function's MSI (`Bus::enable_msi`) and unmasks the D2H doorbells, as brcmfmac
+does; the firmware traps if MSI is switched on later. Once running, the owner
+sleeps on the MSI, clearing doorbell status (`acknowledge_interrupt`) before
+each drain of the completion rings.
+`src/pcie_tests.rs` runs the whole sequence against a CPU model of the chip
+and firmware.
+
+The hardware owner is `apple-pcie-link %mode=wifi`
+(`dross/user/pcid/src/apple/link/native_wifi.rs`). After the cold link, BAR
+assignment and the retained DART domain, it maps one 1 MiB DMA region at IOVA
+`0x100000`, enables bus mastering on the root port and Wi-Fi function, and runs
+the driver over whole-BAR0 and BAR2 windows granted by the kernel. The kernel
+also grants the first PCIe MSI vector (AIC 793), bound under the PCIe fault
+scope so that a link fault masks it; the owner points the port's MSI doorbell
+(0xfffff000, 32 vectors from base 0) and the function's MSI capability at it. With an
+`ethernet` channel and bundled credentials it joins and serves OETH to a
+second `unix-netd` running DHCP.
+
+Build and run on pinkerton (hallow lease required for the run):
+
+```sh
+python3 dross/aarch64/apple/build-wifi-packet.py --out $PWD/target/wifi-packet-N \
+  --cache $PWD/target/wifi-cache \
+  --private /Users/fairfieldt/dev/dross/results/apple-m2/20261110-preflight/wifi-otp/boot-data-1 \
+  [--credentials ~/.config/dross/wifi-test.json]
+gpuq --on hallow request 'Wi-Fi run' --est 6 --owner '#TASK'
+python3 dross/aarch64/apple/wifi-capture.py --ticket N --inputs target/wifi-packet-N \
+  --out /Users/fairfieldt/dev/dross/results/apple-m2/wifi-pcie/run-N
+```
+
+The firmware module comes from the macOS Wi-Fi files on pinkerton
+(`/usr/share/firmware/wifi/C-4387__s-C2`: `maldives.trx`, the TPHN/u/4.7
+NVRAM, `hokkaido.clmb`, `hokkaido.txcb`) and the loader's private MAC and
+calibration. `wifi-capture.py` keeps one SSH session re-reading kmsg every two
+seconds, so a stall still leaves the log; early chip steps pause 2.2 s each so
+every step reaches that log first.
+
+## Codec groundwork
+
 This first increment implements firmware/control preparation for the J413 M2
 Air. It does not execute PCIe/DART operations, start a radio, associate or pass
 packets. The existing Deck DWFI bootstrap and OETH path remain operationally

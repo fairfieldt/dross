@@ -22,8 +22,8 @@ pub struct Nic {
     _space: DmaSpace,
 }
 impl Nic {
-    pub fn new(pci: Pci) -> Self {
-        let bdf = pci.find(0x8086, 0x100e, 0).expect("QEMU e1000");
+    pub fn new(pci: Pci, index: u64) -> Self {
+        let bdf = pci.find(0x8086, 0x100e, index).expect("QEMU e1000");
         let device = pci.open(bdf).expect("claim e1000");
         let mmio = device.map_bar(0).expect("e1000 BAR");
         let mut space = device.dma_space().expect("e1000 DMA domain");

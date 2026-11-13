@@ -58,6 +58,7 @@ pub fn init(fdt: &fdt::Fdt<'_>, dtb: u64, image: (u64, u64), limit: u64) {
     ) {
         reserve(s as u64, (e - s) as u64);
     }
+    if let Some((base, bytes)) = crate::dma_noncached::reservation() { reserve(base,bytes); }
     kept[..nk].sort_unstable();
     // A tree can describe RAM with several nodes, and firmware may leave some empty.
     let ram = ram_nodes(fdt).flat_map(|n| n.reg().into_iter().flatten());

@@ -1,0 +1,18 @@
+[package]
+name = "tcp6-relay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "tcp6-relay"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+
+[[bin]]
+name = "tcp6-relay-check"
+test = false
+bench = false

@@ -162,6 +162,9 @@ pub struct Rtkit {
     pub iop: u16,
     started: u64,
     messages: alloc::collections::VecDeque<(u8, u64)>,
+    /// Print the firmware's syslog entries (entry size, count) once it publishes the layout.
+    pub syslog: bool,
+    syslog_layout: Option<(usize, usize)>,
 }
 impl Rtkit {
     /// Radio's bounded post-start path. Legacy send/work remain unchanged.
@@ -280,6 +283,8 @@ impl Rtkit {
             iop: 0,
             started: 0,
             messages: alloc::collections::VecDeque::new(),
+            syslog: false,
+            syslog_layout: None,
         }
     }
     pub fn receive(&mut self) -> Option<(u8, u64)> {
@@ -343,6 +348,40 @@ impl Rtkit {
         println!("RTKit buffer: endpoint {ep}, address {address:#x}, {size} bytes");
         self.buffers.push((ep, address, size, storage));
     }
+    /// One syslog entry, as m1n1's rtkit.c reads it: header, unknown word,
+    /// 24-byte context, then the message, in a buffer this owner allocated.
+    fn print_syslog(&self, index: usize) {
+        let (Some((size, count)), true) = (self.syslog_layout, self.syslog) else {
+            return;
+        };
+        let Some(buffer) = self
+            .buffers
+            .iter()
+            .find(|b| b.0 == 2)
+            .and_then(|b| b.3.as_ref())
+        else {
+            return;
+        };
+        let entry = 8 + 24 + size;
+        if index >= count || (index + 1) * entry > buffer.len {
+            return;
+        }
+        let mut bytes = alloc::vec![0u8; entry];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: inside the syslog buffer's live mapping, checked above.
+            *byte =
+                unsafe { ((buffer.ptr as usize + index * entry + i) as *const u8).read_volatile() };
+        }
+        let text = |b: &[u8]| {
+            let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+            alloc::string::String::from(alloc::string::String::from_utf8_lossy(b).trim_end())
+        };
+        println!(
+            "RTKit syslog {}: {}",
+            text(&bytes[8..32]),
+            text(&bytes[32..])
+        );
+    }
     pub fn work(&mut self) {
         for _ in 0..256 {
             if io::read32(self.mailbox + 0x114) & (1 << 17) != 0 {
@@ -396,12 +435,17 @@ impl Rtkit {
                 || ep == 4 && matches!(kind, 8 | 12)
                 || ep == 8 && (msg >> 56) == 2
             {
+                if ep == 2 {
+                    self.print_syslog(msg as u8 as usize);
+                }
                 if ep == 8 {
                     assert_eq!(msg & 0x00ffffff00000000, 0, "unsupported OSLog channel");
                 }
                 self.send(ep, msg);
             } else if ep == 2 && kind == 8 {
                 // Firmware publishes its log layout; no reply is required.
+                self.syslog_layout =
+                    Some((((msg >> 24) & 0xffff) as usize, (msg & 0xffff) as usize));
             } else if ep >= 0x20 {
                 assert!(self.messages.len() < 32, "RTKit application mailbox limit");
                 self.messages.push_back((ep, msg));

@@ -24,6 +24,12 @@ full DCP control follows separately.
   read-only native SMC/PMIC RTC source path and real production Files/bootstrap
   CPU qualification. RTC replies are injected; physical UTC remains unavailable
   until hardware transport, counter/offset and ownership are accepted.
+- [x] Native payload boot from RAM (2026-11-12, `boot-storage/ram-1`, `ram-2`): the
+  m1n1-prepared desktop reaches SSH in 16 s with fresh firmware entropy, native
+  RTC UTC within 1 s of pinkerton, the external data disk, an SSH host key kept
+  on that disk and a boot-state installation ID unchanged across boots.
+- [ ] Installed USB gate: an installed-format object RAM-chainloaded with the cable
+  attached did not come up as the `dross-installed` proxy; cause not yet known.
 - [ ] Installed cold boot without pinkerton or a development cable, with actual
   GPU/MTP/SMC metadata, fresh entropy, external data identity, persistent keys
   and settings, target UTC, and update/rollback acceptance. No media, bootstrap
@@ -230,10 +236,12 @@ Remaining baseline acceptance:
   without that, pages loaded before link-up failed as unreachable.
 - [x] Browser in the full desktop with the AGX owner keeps its profile on the
   USB disk: a page's localStorage written in one boot is read back in the next.
-  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. These AGX
-  desktops did not unmount cleanly (init refused the graphics drain with the AGX
-  owner), leaving the journal dirty; a non-AGX writable boot replayed it. End
-  writable AGX desktops with powerd's restart.
+  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. The first
+  AGX desktops did not unmount cleanly (init refused the graphics drain with the
+  AGX owner), leaving the journal dirty; a non-AGX writable boot replayed it.
+  Built with `cargo xtask image hallow --browser ... -- --agx`, the desktop ends
+  through powerd's SMC restart: init drains with the AGX owner retained, the
+  next boot mounts a clean journal, and hallow is back at m1n1 in about 99 s.
 - [ ] Longer mixed application/file/network sessions, and launcher-palette
   Browser use on hardware (passes in the VM).
 - [x] Retire device VMs on each final private file close, including partial
@@ -266,6 +274,13 @@ Remaining baseline acceptance:
   workload again fails its120s bound. A bounded receive-before-poll candidate
   is being tested; selected-request gains alone cannot qualify it. CPU damage
   remains the production path and GPU applications retain hardware rendering.
+  The AGX owner then slept a fixed 1 ms between passes, so every GPU call
+  waited for the next pass. With each endpoint bound to the owner's wakeup
+  (`m2/display` d813c8d3), the same Native85 packet runs the damage candidate
+  at 135.6 ms per frame instead of 409.0 ms (918 instead of 363 frames in
+  120 s); sync calls return in about 50 µs. Each whole-window frame is still
+  87 serialized hardware jobs, so the candidate stays rejected.
+  Evidence: `results/apple-m2/m2-display/agxd-wake/native-wake-1/`.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
@@ -276,6 +291,22 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
+  apple-dcpd now drives the running DCP on hallow through iBoot's display
+  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
+  streams on iBoot's tables, which sit in a carveout above the RAM it hands
+  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
+  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
+  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
+  faults. The window server's `scanout` channel uses that path, so a
+  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
+  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
+  IOMFB, needed for brightness, modes and swap completion, also works
+  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
+  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
+  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
+  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
+  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
+  no DART faults. The brightness change was accepted but not observed.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -504,6 +535,35 @@ under the run's primary results.
   (48.00 kHz); report counters advance 256,000 ticks of 24 MHz per period. The
   amplifiers stay in hardware shutdown throughout. Audio boots use the bundle's
   RAM root and wired SSH only. Evidence: `audio/transport-native-3/acceptance.json`.
+- [x] Protected speaker lease loop, amplifiers muted. Native108 starts the
+  speaker and sense transports with AP88 low, then in the kernel's 250 ms window
+  sets up all four amplifiers in mute (TDM slots per macaudio) by +135 ms and
+  starts sense capture on ADMAC 11. Each contiguous 4096-frame capture with four
+  gain readbacks renews the lease (first with 22 ms to spare, four in all); after
+  a planned stop the kernel cuts AP88 2.6µs past the deadline. Evidence:
+  `audio/lease-native-1/acceptance.json`.
+- [x] Live I/V sense under the lease, amplifiers active at muted volume.
+  Native133 powers the amplifiers' V/I sense (PWR_CTRL bits 3/4) and keeps all
+  amplifier interrupts masked: the owner has no AP11 handler, and an unmasked
+  one starved the system in Native128. All eight sense channels are live
+  (RMS 7–33 counts, peaks ≤139). After two muted renewals the amplifiers go
+  active with DVC read back at mute and zero samples; three more renewals pass
+  the live-sense gate, then the kernel cuts AP88 2.7µs past the deadline. With
+  sense dead (Native117) the gate refused renewal and the kernel cut AP88. Only
+  derived sense values are logged; audio boots end with the SMC restart.
+  Evidence: `audio/lease-native-5/acceptance.json`, `lease-native-2/`.
+- [x] Low-level unmuted speaker playback under the Asahi thermal model.
+  `dross-speaker-model` (pinned speakersafetyd a87e6da, qualified natively)
+  runs as its own process and receives each 4096-frame I/V block as a frozen
+  read-only copy. Native149: after a muted first period the model's limits
+  (−12.5 dB woofers, −19.6 dB tweeters at warm startup) admit −20 dB, the
+  amplifiers play a −20 dBFS 750 Hz tone, and live sense carries it (woofer
+  I/V RMS ~170/195 counts). Every period needs a model decision (3.3 ms),
+  verified gains and clean documented fault latches to renew; when the
+  four-block custody ends the kernel cuts AP88 2.3µs past the deadline.
+  INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
+  reset and unaffected by a latch clear. Evidence:
+  `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -584,7 +644,13 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   planning, plus a dormant RO inventory capsule and negotiated ADT collector.
   These activate no hardware executor. Same-boot metadata, power/access review,
   firmware retention and exclusive ownership precede Identify or block reads.
+- [x] Read-only GPT read through the installed proxy's m1n1 NVMe calls
+  (`boot-storage/gpt-1`): four partitions and the 499,290,112-byte gap after the
+  Dross stub. iBoot leaves ANS powered with its CPU stopped.
 - [ ] Native ANS owner with RTKit, NVMMU/SART controls and bounded queues/reset.
+  `apple-ans` booted ANS's RTKit with SART-allowed buffers, enabled the controller,
+  passed Identify (controller) and put the coprocessor to sleep; the namespace list
+  is unsupported, so namespace 1 is used. The GPT read check is next.
   The internal SSD is not an ordinary PCI NVMe device for driver integration.
 - [ ] Read-only device/partition identification and hash verification.
 - [ ] Partition-bounded block authority and an agreed dross data layout that
@@ -686,22 +752,33 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   Installed recovery is verified; the cause remains unknown. The next paired
   control changes only the mode to topology, with the same Image and actors.
   Core mutation, reset and RAM discovery still need their own native gates.
-- [ ] Measure installed RAM after a qualified same-session passive sequence.
-  EROM apertures are address windows, not capacity. The reference chip reset
-  sequence must be reconciled with retained DMA ownership before core stores;
-  [passive discovery requirements](../../../driver/apple-wifi/PASSIVE.md)
-  records the current native-owner and authority gaps.
-- [ ] Fault delivery, containment, data interrupts and device DMA isolation.
-  All reserved IRQs remain masked in the accepted run 50 cohort. The scoped
-  IRQ782/error-mask and shared-controller ownership successors have source/CPU
-  evidence; their physical qualification remains separate. No BME, MSI, RID,
-  firmware, data or RF activation occurred. Run 49 refused before any DART
-  control store; run 48's earlier publication state remains unknown.
-- [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
-  acknowledgements.
-- [ ] Scan, join, authentication, credentials and radio control; verify supported
-  security modes rather than infer them from another machine's driver.
-- [ ] Existing OETH/Netstack3 data path, DNS/TCP/TLS and exact transfers.
+- [x] Running driver: `apple-pcie-link %mode=wifi` with `driver/apple-wifi`
+  (see its README). Run 8 on hallow, from m2/wifi 66532c5: CR4 halt and D11
+  disable, the PCIe2 watchdog reset and CR4 RAM sizing (16 banks, 0x1f9000);
+  firmware/NVRAM/seed download in 0.55 s; firmware 20.10.1214.0.8.7.210 up
+  620 ms after CR4 start; DMA-index rings, polled MSGbuf; CLM, txcap and
+  calibration accepted. Evidence `results/apple-m2/wifi-pcie/run-1` .. `run-8`.
+  The earlier whole-machine stalls were non-posted (nGnRnE) stores to a PCIe
+  BAR; the kernel now maps the Wi-Fi BAR windows posted (nGnRE), as Linux does.
+  The Wi-Fi requester is routed to DART stream 0 (RID2SID) before bus mastering.
+- [x] Scan and WPA2-Personal join: escan (scan_ver 3) finds 43-45 BSS on 2.4
+  and 5 GHz; the firmware supplicant joins a WPA2/WPA3 transition network on
+  5 GHz with a host-derived PMK (PBKDF2, 262-byte `brcmf_wsec_pmk_le`), wpaie
+  and MFP chosen from the AP's RSN element.
+- [x] OETH/Netstack3 data path: a second `unix-netd` on the Wi-Fi link gets a
+  DHCP lease, resolves example.com and fetches it over HTTP (200, page title
+  checked) through its own broker view (`wifi-http-check`).
+- [x] Interrupts: the kernel grants the function's MSI (AIC 793) under the
+  PCIe fault scope; the owner routes it before host-ready and sleeps on it
+  and on OETH. TLS and measured transfers: `--check tls` downloads 3 x 10 MB
+  from speed.cloudflare.com with certificate checks. Same session, one boot
+  each: polling 56-66 Mbit/s, MSI 72-76 Mbit/s (2709 interrupts).
+  Evidence `results/apple-m2/wifi-pcie/runs-14-19.md`.
+- [x] Common Wi-Fi control API (`wifi/control`): scan, join, disconnect and
+  radio off/on with automatic rejoin (5.5 s, run 13), saved networks on the
+  device.
+- [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
+  hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
 
 The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.

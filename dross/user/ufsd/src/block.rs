@@ -2,7 +2,7 @@
 //! INFO=0, READ=1, WRITE=2, FLUSH=3. Replies start with a negative errno or zero.
 use crate::Error;
 use crate::hci::Hardware;
-use crate::safety::Disk;
+use crate::safety::{Disk, View};
 use dma_memory::DmaMemory;
 
 const EIO: i64 = -5;
@@ -14,6 +14,21 @@ const WRITE: u8 = 2;
 const FLUSH: u8 = 3;
 
 pub const REQUEST_BYTES: usize = 16;
+
+/// The existing wire protocol needs only a bounded partition view. Implementors
+/// retain their own command gate; this trait grants no raw CDB or DMA access.
+pub trait BlockDevice {
+    fn view(&self) -> &View;
+    fn read(&mut self, lba: u64, count: u32) -> crate::Result<()>;
+    fn write(&mut self, lba: u64, count: u32) -> crate::Result<()>;
+    fn flush(&mut self) -> crate::Result<()>;
+}
+impl<H: Hardware, C: DmaMemory, W: DmaMemory> BlockDevice for Disk<H, C, W> {
+    fn view(&self) -> &View { Disk::view(self) }
+    fn read(&mut self, lba: u64, count: u32) -> crate::Result<()> { Disk::read(self,lba,count) }
+    fn write(&mut self, lba: u64, count: u32) -> crate::Result<()> { Disk::write(self,lba,count) }
+    fn flush(&mut self) -> crate::Result<()> { Disk::flush(self) }
+}
 
 /// The channel to the client.
 pub trait Channel {
@@ -65,9 +80,9 @@ impl Server {
 
     /// Serves one request of the given length, which may be longer than the array holds. Nothing in a request reaches
     /// the disk until it is exactly the right shape.
-    pub fn serve<H: Hardware, C: DmaMemory, W: DmaMemory>(
+    pub fn serve<D: BlockDevice>(
         &mut self,
-        disk: &mut Disk<H, C, W>,
+        disk: &mut D,
         request: &[u8; REQUEST_BYTES],
         length: usize,
     ) -> Reply {
@@ -94,7 +109,7 @@ impl Server {
     }
 
     /// Serves until the client goes away.
-    pub fn run<H: Hardware, C: DmaMemory, W: DmaMemory, Ch: Channel>(&mut self, disk: &mut Disk<H, C, W>, channel: &mut Ch) {
+    pub fn run<D: BlockDevice, Ch: Channel>(&mut self, disk: &mut D, channel: &mut Ch) {
         let mut request = [0; REQUEST_BYTES];
         while let Some(length) = channel.receive(&mut request) {
             let reply = self.serve(disk, &request, length);

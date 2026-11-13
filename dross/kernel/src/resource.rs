@@ -23,6 +23,8 @@ pub enum Kind {
     Iommu,
     /// A device/stream group on an SoC, without a PCI BDF namespace.
     SocDma,
+    /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
+    PlatformPower,
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,
@@ -42,6 +44,26 @@ pub enum Kind {
     SioAdmacDeny,
     /// Exact one-use initial-boot all-stream PCIe deny-only factory.
     PcieColdDeny,
+    /// Fixed platform-issued GPU PAS13 authentication. No root resource,
+    /// physical mapping, caller-selected PAS ID or raw secure-call authority.
+    GpuZapAuth,
+    /// One fixed SDM845 MSS startup. No root grant, raw SMC, target range or transport authority.
+    MssStart,
+    /// Fixed modem IPCRTR/WLFW discovery; no raw FIFO/packet/epoch authority.
+    WlfwDiscovery,
+    /// One fixed copied ADSP metadata inventory. No power, PAS, mapping,
+    /// caller-selected SMEM host/range or transport authority.
+    AdspInventory,
+    /// Fixed PAS1 shutdown only. No generic PAS, DSP/SMEM or START authority.
+    AdspPrepare,
+    AdspStart,
+    /// One platform-issued trusted NV publisher bootstrap. Transferable once to
+    /// its native producer; sub-resources cannot create another grant.
+    RmtfsPublisher,
+    /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
+    PmicRead,
+    /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
+    PmicControl,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -62,7 +84,8 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
-        if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny) { return Err(Error::AccessDenied); }
+        if matches!(self.kind,Kind::AudioCutoff|Kind::SioAdmacDeny|Kind::PcieColdDeny
+            |Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl) { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

@@ -5,6 +5,7 @@ use crate::{Error, Result};
 
 pub mod reg {
     pub const CAP: usize = 0x00;
+    pub const VERSION: usize = 0x08;
     pub const IS: usize = 0x20;
     pub const IE: usize = 0x24;
     pub const HCS: usize = 0x30;

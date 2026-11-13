@@ -14,6 +14,7 @@ import sys
 import urllib.request
 from m1n1_rtc import patch_sources
 from m1n1_guard import patch_sources as guard_sources, GUARD
+from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
 from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
@@ -81,6 +82,8 @@ def guard_symbols(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
+    parser.add_argument('--chainloading', action='store_true',
+                        help='installed stage 1: m1n1 that can chainload a file from a FAT partition on the internal SSD')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('This host setup currently supports Apple Silicon macOS.')
@@ -117,13 +120,14 @@ def main():
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
     names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h',
-             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h')
+             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h', 'rust/src/chainload.rs')
     run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', *(':(exclude)' + name for name in names))
     originals = {name: subprocess.check_output(['git', '-C', source, 'show', 'HEAD:' + name], text=True) for name in names}
     patched_sources = patch_sources(originals)
     patched_sources['src/payload.c'] = align_initrd_source(originals['src/payload.c'])
     patched_sources = guard_sources(patched_sources)
     patched_sources = installed_sources(patched_sources)
+    patched_sources = chainload_sources(patched_sources)
     for name, text in patched_sources.items():
         path = source / name
         if path.read_text() not in (originals[name], text):
@@ -140,7 +144,7 @@ def main():
     linker = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld.lld'
     if not linker.is_file():
         parser.error(f'Missing Rust ELF linker: {linker}')
-    run('make', '-j4', f'LD={linker}', cwd=source)
+    run('make', '-j4', f'LD={linker}', *(['CHAINLOADING=1'] if args.chainloading else []), cwd=source)
     proxy_env = dict(os.environ, LLDDIR=str(linker.parent) + '/', PYTHONPATH=str(source / 'proxyclient'))
     run(python, '-c', 'from m1n1.asm import ARMAsm; '
         'stub = ARMAsm("ldr x1, =0x8020bc800; br x1", 0x800000000); '
@@ -157,6 +161,8 @@ def main():
         'dross_installed_boot': INSTALLED,
         'dross_installed_product': INSTALLED_PRODUCT,
         'dross_installed_gate_ms': GATE_MS,
+        'chainloading': args.chainloading,
+        'dross_chainload_rollback': ROLLBACK,
         'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),

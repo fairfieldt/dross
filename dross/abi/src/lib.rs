@@ -12,6 +12,8 @@ pub mod audio_cutoff;
 pub mod sio_admac_deny;
 pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
+pub mod touch;
+pub mod pmic;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -24,6 +26,105 @@ pub mod sys {
     pub const PCIE_COLD_DENY:u64=122;
     /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
     pub const AUDIO_CUTOFF:u64=117;
+    /// (PAS13 authority, immutable OEM ELF Memory READ, 0, 0, 0, 0).
+    /// Fixed GPU ZAP authentication; no caller-selected physical address or SMC.
+    pub const AUTHENTICATE_ZAP: u64 = 149;
+    /// (mutable owned RAM Memory WRITE, offset, length, dma::sync operation, 0, 0).
+    /// Synchronize cache-line-isolated DMA backing to/from the point of coherency.
+    /// Does not allocate, expose physical addresses, or grant device access.
+    pub const DMA_CACHE_SYNC: u64 = 148;
+    /// Private Normal-NC RAM; requires a writable platform DMA domain. No physical address is returned.
+    pub const DMA_MEMORY_NC_CREATE: u64 = 150;
+    /// (exact PlatformPower authority WRITE,0,0,0,0,0) -> opaque current-process/epoch lease.
+    /// The kernel retains actual acknowledged owners until reset; no raw votes or physical addresses.
+    pub const PLATFORM_POWER_ACQUIRE: u64 = 151;
+    /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
+    /// Fixed retention-bit operation; no arbitrary clock register/power value.
+    pub const GPU_GX_CONTROL:u64=152;
+    /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
+    /// Status only; the authenticated session remains kernel-owned until reset.
+    pub const MSS_START: u64 = 153;
+    /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE, sealedBacking READ|WRITE,0,0,0) -> session.
+    /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
+    pub const WLFW_DISCOVER:u64=154;
+    /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
+    /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
+    pub const ADSP_INVENTORY: u64 = 124;
+    /// (actual current-process Cold5 PowerLease WRITE, fixed operation,
+    /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
+    /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
+    pub const TOUCH_SESSION: u64 = 125;
+    /// (one-shot transferable publisher grant WRITE, actual UFS PowerLease WRITE,
+    /// actual UFS Domain WRITE,0,0,0) -> process-bound nontransferable issuer.
+    pub const RMTFS_PUBLISHER_BIND:u64=126;
+    /// (issuer WRITE,fs1 READ/noWRITE,fs2 READ/noWRITE,fsg READ/noWRITE,fsc READ/noWRITE,0).
+    /// Trusted finite user-driver attestation; kernel private copy, no media-read proof.
+    pub const RMTFS_BACKING_SEAL:u64=127;
+    /// (exact AdspPrepare WRITE, actual profile6 PowerLease WRITE, immutable MDT READ,0,0,0).
+    /// Fixed cold PAS1 InitImage+MemSetup -> opaque process/epoch-bound initialized session.
+    /// No DSP LOAD/Auth/SMEM mapping, IRQ, raw SMC/address or timer operand.
+    pub const ADSP_PREPARE:u64=128;
+    /// (exact AdspStart WRITE, Initialized READ, fixed immutable LOAD bundle READ,0,0,0).
+    /// Same original lifecycle; fixed PAS1 Auth/fresh host2 Ready -> opaque Running.
+    /// No caller address, PAS selector, timing, IRQ or APR operands.
+    pub const ADSP_START:u64=129;
+    /// (AdspRunning READ,0,0,0,0,0) -> raw AVCS state. Once per Running: attach the
+    /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
+    /// No packet, service, address or timing operand; any failure quarantines.
+    pub const ADSP_CORE_STATE:u64=130;
+    /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
+    /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
+    pub const WLAN_START:u64=131;
+    /// (ready WlfwSession WRITE, step bound in ns,0,0,0,0) -> datagrams delivered to ports.
+    /// One bounded pass over the session WLFW discovery returned: serve the
+    /// modem's RMTFS, RFSA, TFTP and locator requests, route datagrams to held
+    /// ports, check the modem is alive. The bound is at most 50 ms and is cut to
+    /// the step's watchdog window. Refused NotSupported unless the image allows a
+    /// modem session (`dross,modem-session-ms`); completed steps may pet the
+    /// watchdog for that span only. The caller sleeps between steps.
+    pub const MODEM_SERVE: u64 = 132;
+    /// (ready WlfwSession WRITE, service number,0,0,0,0) -> local port number.
+    /// A local port bound to a service the modem has announced; NotFound until it
+    /// has. At most four ports.
+    pub const QRTR_OPEN: u64 = 133;
+    /// (ready WlfwSession WRITE, local port, request Memory READ, length,0,0).
+    /// Copy `length` bytes (1..=4096) from the start of the Memory and queue them as
+    /// one datagram to the port's service; the next MODEM_SERVE writes it. The
+    /// router answers the modem's flow control; the caller never does.
+    pub const QRTR_SEND: u64 = 134;
+    /// (ready WlfwSession WRITE, local port, output Memory WRITE of at least 4096 bytes,0,0,0) -> bytes.
+    /// The oldest datagram queued for the port, written at offset 0; zero when none.
+    /// A response to the port's outstanding request is never dropped; the oldest
+    /// indication is when the queue is full. The sender is the port's service.
+    pub const QRTR_RECV: u64 = 135;
+    // 136 is unused (it was MODEM_ATTACH on phone/gps: a second link to the modem
+    // cannot be held while WLFW discovery holds the edge, and would not serve the
+    // modem's file requests).
+    // 137-140 are held for phone/bluetooth's UART calls; 141-143 for the Wi-Fi
+    // path's own calls (scan, association).
+    /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
+    /// one fixed 0.5 s, -30 dBFS, 1 kHz speaker test tone over the open APR
+    /// channel (OnePlus 6 MAX98927 on QUAT MI2S, lowest gains), then everything
+    /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
+    /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
+    pub const ADSP_SPEAKER_TONE: u64 = 144;
+    /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
+    /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
+    /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
+    pub const ADSP_SPEAKER_PROBE: u64 = 155;
+    /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
+    /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
+    /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
+    /// `dross,usb-session-ms` allowed (at most 10 min). ShouldWait while another guarded operation is in flight;
+    /// NotSupported without a session. No operand: nothing a caller says can count as progress.
+    pub const USB_SESSION_STEP: u64 = 147;
+    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
+    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
+    /// address range and the kernel's fixed read table.
+    pub const PMIC: u64 = 145;
+    /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
+    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
+    pub const PMIC_CONTROL: u64 = 146;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -355,6 +456,18 @@ pub mod irq {
 }
 
 pub mod dma {
+    /// Device-side instruction/privilege attributes. Accepted only by the
+    /// scoped Adreno GPU domain; CPU mappings of this memory remain NX.
+    pub const EXECUTE: u64 = 1 << 2;
+    pub const PRIVILEGED: u64 = 1 << 3;
+    pub mod sync {
+        /// Both range ends must have this alignment. Drivers must keep CPU and
+        /// device ownership of different structures in separate aligned spans.
+        pub const ALIGN: u64 = 128;
+        pub const CLEAN: u64 = 1;
+        pub const INVALIDATE: u64 = 2;
+        pub const CLEAN_INVALIDATE: u64 = 3;
+    }
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
     /// Device addresses no domain maps on x86: a device write here is an
@@ -379,6 +492,13 @@ pub mod dma {
         /// The trusted supervisor has stopped allocations and proved reset/quiescence
         /// for the entire scope. Returns bytes unpinned, not bytes physically freed.
         pub const RECLAIM_DOMAIN: u64 = 3;
+        /// Pin an existing RAM Memory handle the owner was given, whose every
+        /// 16 KiB granule is aligned and physically contiguous, and copy out one
+        /// u64 physical address per granule. RECLAIM ends the pin. The bytes stay
+        /// charged to their creator and do not count against the private budget.
+        pub const IMPORT: u64 = 4;
+        /// Largest imported Memory.
+        pub const MAX_IMPORT: u64 = 64 << 20;
         pub const GRANULE: u64 = 16 << 10;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
         /// Conservative default total across private custody scopes, independent

@@ -597,7 +597,7 @@ fn request(operation: u8, lba: u64, count: u32) -> Vec<u8> {
 #[test]
 fn the_block_protocol_checks_before_the_device_sees_anything() {
     let mut controller = running();
-    let mut service = Service { writable: true, last_error: None };
+    let mut service = Service { writable: true, range: None, last_error: None };
     assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: 512, blocks: BLOCKS });
     for bad in [
         request(1, 0, 0),
@@ -625,7 +625,7 @@ fn the_block_protocol_checks_before_the_device_sees_anything() {
 #[test]
 fn read_only_means_no_write_reaches_the_controller() {
     let mut controller = running();
-    let mut service = Service { writable: false, last_error: None };
+    let mut service = Service { writable: false, range: None, last_error: None };
     assert_eq!(service.answer(&mut controller, &request(1, 0, 8)), Reply::Status(0));
     let commands = controller.hw.0.borrow().io_commands;
     assert_eq!(service.answer(&mut controller, &request(2, 0, 8)), Reply::Status(EROFS));
@@ -636,7 +636,7 @@ fn read_only_means_no_write_reaches_the_controller() {
     fake.0.borrow_mut().write_protected = true;
     let mut protected = self::controller(fake);
     protected.start().unwrap();
-    let mut service = Service { writable: true, last_error: None };
+    let mut service = Service { writable: true, range: None, last_error: None };
     assert_eq!(service.answer(&mut protected, &request(2, 0, 8)), Reply::Status(EROFS));
 }
 
@@ -687,4 +687,46 @@ fn ans2_without_booted_firmware_is_refused() {
     // SAFETY: fresh memory, kept for the test's life.
     let mut controller = unsafe { Controller::new_apple(fake, memory(APPLE_CONTROL_BYTES), memory(WINDOW)) };
     assert_eq!(controller.start(), Err(Error::Unsupported("ANS2 firmware not booted")));
+}
+
+#[test]
+fn a_bound_partition_is_the_whole_device() {
+    use crate::partition::Range;
+    let mut controller = running();
+    let mut service = Service { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None };
+    assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: BLOCK as u32, blocks: 2000 });
+    let bytes = window(&controller, 2 * BLOCK);
+    bytes.fill(0x5a);
+    assert_eq!(service.answer(&mut controller, &request(2, 0, 2)), Reply::Status(0));
+    // It landed at the partition's first block, and nowhere before it.
+    {
+        let state = controller.hw.0.borrow();
+        assert!(state.disk[1000 * BLOCK..1002 * BLOCK].iter().all(|&b| b == 0x5a));
+        assert!(state.disk[..1000 * BLOCK].iter().all(|&b| b == 0));
+    }
+    let commands = controller.hw.0.borrow().io_commands;
+    for (lba, count) in [(1999, 2), (2000, 1), (u64::MAX, 1)] {
+        assert_eq!(service.answer(&mut controller, &request(2, lba, count)), Reply::Status(EINVAL));
+        assert_eq!(service.answer(&mut controller, &request(1, lba, count)), Reply::Status(EINVAL));
+    }
+    assert_eq!(controller.hw.0.borrow().io_commands, commands);
+    // A partition that doesn't fit the namespace serves nothing.
+    service.range = Some(Range { first: BLOCKS - 10, blocks: 20 });
+    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(EINVAL));
+}
+
+#[test]
+fn binding_reads_the_table_through_the_controller() {
+    use crate::partition::{self, tests::{table, DATA, MACOS}, bind, BindError, Range};
+    let mut controller = running();
+    let (header, entries) = table(2, (1000, 4999));
+    {
+        let mut state = controller.hw.0.borrow_mut();
+        state.disk[BLOCK..2 * BLOCK].copy_from_slice(&header[..BLOCK]);
+        state.disk[2 * BLOCK..2 * BLOCK + entries.len()].copy_from_slice(&entries);
+    }
+    assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Ok(Range { first: 1000, blocks: 4000 }));
+    assert_eq!(bind(&mut controller, &partition::guid(MACOS).unwrap()), Err(BindError::Table(partition::Error::WrongType)));
+    controller.hw.0.borrow_mut().disk[BLOCK] ^= 1;
+    assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Err(BindError::Table(partition::Error::NoTable)));
 }

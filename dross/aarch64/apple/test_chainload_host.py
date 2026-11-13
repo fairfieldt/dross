@@ -1,0 +1,140 @@
+"""m1n1's own chainload code, with dross's rollback patch, reading dross-boot from a disk image.
+
+The image has 4 KiB blocks like hallow's SSD, a GPT with an APFS-typed entry and a FAT32 dross-boot partition
+formatted with 4 KiB sectors by mtools, and files laid out by stage2_slots.py. chainload-host runs m1n1's
+chainload.rs, gpt.rs and nvme.rs against it. Needs the chainloading host tools and mtools; skips otherwise.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+import zlib
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import stage2_slots
+
+BLOCK = 4096
+TOOLS = ROOT / 'dross/target/install-tools'
+FAT_FIRST, FAT_BLOCKS = 256, 81920   # 320 MiB at 1 MiB: FAT32 needs at least 65525 clusters
+APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
+FAT_TYPE = uuid.UUID('EBD0A0A2-B9E5-4433-87C0-68B6B72699C7')
+
+
+def gpt_disk(path, boot_guid, blocks=FAT_FIRST + FAT_BLOCKS + 64):
+    entries = bytearray(128 * 128)
+    def put(i, kind, unique, first, last, name):
+        struct.pack_into('<16s16sQQQ', entries, i * 128, kind.bytes_le, unique.bytes_le, first, last, 0)
+        entries[i * 128 + 56:i * 128 + 56 + len(name) * 2] = name.encode('utf-16-le')
+    put(0, APFS, uuid.uuid4(), 6, FAT_FIRST - 1, 'Container')
+    put(1, FAT_TYPE, boot_guid, FAT_FIRST, FAT_FIRST + FAT_BLOCKS - 1, 'dross-boot')
+    header = bytearray(BLOCK)
+    struct.pack_into('<8s4sIIIQQQQ16sQIII', header, 0, b'EFI PART', b'\0\0\1\0', 92, 0, 0, 1, blocks - 1, 6,
+                     blocks - 34, uuid.uuid4().bytes_le, 2, 128, 128, zlib.crc32(entries))
+    struct.pack_into('<I', header, 16, zlib.crc32(header[:92]))
+    with open(path, 'wb') as disk:
+        disk.truncate(blocks * BLOCK)
+        disk.seek(BLOCK)
+        disk.write(header)
+        disk.write(entries)
+
+
+class ChainloadHostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        host = TOOLS / 'host-tools.json'
+        if not host.exists() or not shutil.which('mformat') or not shutil.which('mcopy'):
+            raise unittest.SkipTest('needs host-setup.py --chainloading --out dross/target/install-tools and mtools')
+        manifest = json.loads(host.read_text())
+        cls.work = ROOT / 'target/chainload-host-tests'
+        cls.work.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, M1N1_SOURCE=manifest['source_cache'], CARGO_TARGET_DIR=str(ROOT / 'target/chainload-host'))
+        subprocess.run(['cargo', 'build', '--offline', '--quiet', '--manifest-path', str(HERE / 'chainload-host/Cargo.toml')],
+                       env=env, check=True)
+        cls.host = ROOT / 'target/chainload-host/debug/chainload-host'
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(dir=self.work))
+        self.guid = uuid.uuid4()
+        self.disk = self.tmp / 'disk.img'
+        gpt_disk(self.disk, self.guid)
+        image = f'{self.disk}@@{FAT_FIRST * BLOCK}'
+        subprocess.run(['mformat', '-i', image, '-M', str(BLOCK), '-T', str(FAT_BLOCKS), '-F', '-v', 'DROSSBOOT', '::'],
+                       check=True, capture_output=True)
+        self.image = image
+        self.root = self.tmp / 'root'
+        self.root.mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def make(self, name, size, seed):
+        path = self.tmp / name
+        path.write_bytes(bytes((seed + i * 7) & 255 for i in range(256)) * (size // 256))
+        return path
+
+    def publish(self):
+        """Copy the slot directory into the FAT partition, replacing what's there."""
+        subprocess.run(['mdeltree', '-i', self.image, '::dross'], capture_output=True)
+        subprocess.run(['mcopy', '-s', '-i', self.image, str(self.root / 'dross'), '::'], check=True)
+
+    def load(self, spec):
+        out = self.tmp / 'loaded.bin'
+        out.unlink(missing_ok=True)
+        result = subprocess.run([self.host, self.disk, spec, out], capture_output=True, text=True)
+        return (out.read_bytes() if result.returncode == 0 else None), result.stdout
+
+    def spec(self):
+        return f'{self.guid};dross/boot.bin;dross/rollback;dross/previous.bin'
+
+    def test_current_previous_rollback_and_fallback(self):
+        first = self.make('first.bin', 40 << 20, 1)   # large enough to span many FAT clusters
+        second = self.make('second.bin', 3 << 20, 2)
+        stage2_slots.install(self.root, first)
+        self.publish()
+        loaded, log = self.load(self.spec())
+        self.assertEqual(loaded, first.read_bytes(), log)
+        slots = stage2_slots.install(self.root, second)
+        self.assertEqual(slots['previous'], stage2_slots.sha(first))
+        self.publish()
+        self.assertEqual(self.load(self.spec())[0], second.read_bytes())
+        # The marker selects the previous image.
+        stage2_slots.rollback(self.root)
+        self.publish()
+        loaded, log = self.load(self.spec())
+        self.assertEqual(loaded, first.read_bytes())
+        self.assertIn('Rollback marker dross/rollback present', log)
+        stage2_slots.clear(self.root)
+        self.publish()
+        self.assertEqual(self.load(self.spec())[0], second.read_bytes())
+        # A current image that can't be opened falls back.
+        (self.root / 'dross/boot.bin').unlink()
+        self.publish()
+        loaded, log = self.load(self.spec())
+        self.assertEqual(loaded, first.read_bytes())
+        self.assertIn("can't be opened", log)
+
+    def test_plain_spec_and_wrong_partition(self):
+        stage2_slots.install(self.root, self.make('only.bin', 1 << 20, 3))
+        self.publish()
+        self.assertEqual(self.load(f'{self.guid};dross/boot.bin')[0], (self.tmp / 'only.bin').read_bytes())
+        self.assertIsNone(self.load(f'{uuid.uuid4()};dross/boot.bin')[0])
+        self.assertIsNone(self.load(f'{self.guid};dross/missing.bin')[0])
+
+    def test_rollback_needs_a_previous_image(self):
+        with self.assertRaises(SystemExit):
+            stage2_slots.rollback(self.root)
+        stage2_slots.install(self.root, self.make('one.bin', 1 << 20, 4))
+        with self.assertRaises(SystemExit):
+            stage2_slots.rollback(self.root)
+
+
+if __name__ == '__main__':
+    unittest.main()

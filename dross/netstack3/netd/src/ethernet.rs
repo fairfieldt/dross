@@ -7,6 +7,8 @@ use oscar_netstack3_engine::Engine;
 const MAX_TX: usize = 32;
 pub struct Ethernet {
     channel: OwnedHandle,
+    /// Which of the engine's links: 0 for the first, 1 for the second.
+    link: usize,
     pub info: Info,
     tx: VecDeque<Vec<u8>>,
     pub dropped_rx: u64,
@@ -19,10 +21,23 @@ impl Ethernet {
         let Packet::Info(info) = decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? else {
             return Err(Error::InvalidArgs);
         };
+        Self::with_info(channel, info, 0)
+    }
+    /// The driver's first message, if it has sent it: ShouldWait until then.
+    pub fn info(channel: &OwnedHandle) -> Result<Info, Error> {
+        let mut bytes = [0u8; MAX_PACKET];
+        let n = receive(channel, &mut bytes, 0)?;
+        match decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? {
+            Packet::Info(info) => Ok(info),
+            _ => Err(Error::InvalidArgs),
+        }
+    }
+    pub fn with_info(channel: OwnedHandle, info: Info, link: usize) -> Result<Self, Error> {
         let mut tx = VecDeque::new();
         tx.try_reserve_exact(MAX_TX).map_err(|_| Error::NoMemory)?;
         Ok(Self {
             channel,
+            link,
             info,
             tx,
             dropped_rx: 0,
@@ -65,7 +80,7 @@ impl Ethernet {
                                     self.info.mac
                                 ));
                             }
-                            match engine.receive_ethernet(frame) {
+                            match engine.receive_ethernet_on(self.link, frame) {
                                 Ok(()) => {}
                                 Err(
                                     oscar_netstack3_engine::Error::Invalid
@@ -85,7 +100,7 @@ impl Ethernet {
                                 ));
                             }
                             self.info.link = link;
-                            engine.set_link(link.up);
+                            engine.set_link_on(self.link, link.up);
                         }
                         Packet::Info(info)
                             if info.mac == self.info.mac && info.mtu == self.info.mtu =>
@@ -99,7 +114,7 @@ impl Ethernet {
                                 ));
                             }
                             self.info.link = info.link;
-                            engine.set_link(info.link.up);
+                            engine.set_link_on(self.link, info.link.up);
                         }
                         _ => return Err(Error::InvalidArgs),
                     }
@@ -113,7 +128,7 @@ impl Ethernet {
         }
         self.flush()?;
         while self.tx.len() < MAX_TX {
-            let Some(frame) = engine.take_ethernet() else {
+            let Some(frame) = engine.take_ethernet_on(self.link) else {
                 break;
             };
             if !(14..=oscar_ethernet::MAX_FRAME).contains(&frame.len()) {

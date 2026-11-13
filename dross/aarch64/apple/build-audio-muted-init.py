@@ -25,11 +25,27 @@ AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio
                    '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                       '@!hardware/apple-audio-playback=playback %cpu=0')}
+                       '@!hardware/apple-audio-playback=playback %cpu=0'),
+         # Muted amplifiers, sense capture and kernel lease renewal, then a planned cut.
+         'lease': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback %cpu=0'),
+         # The lease under the Asahi thermal model, with a low-level unmuted tone.
+         'model': ('native dross-speaker-model @speakermodel=feedback\n'
+                   'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
+                   '@speakermodel=model %cpu=0')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
-          ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr')]
+          ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr'), ('apple-watchdog', 'apple-watchdog'),
+          ('apple-smc', 'apple-smc'), ('powerd', 'powerd')]
 # RAM root and wired SSH only: no internal or external disk, display, SMC or MTP.
-BASE = """channel ethernet
+BASE = """channel sessiondone
+channel smc
+channel smcpower
+channel smcready
+channel smcsystem
+channel powersystem
+channel powerready
+channel ethernet
 channel netready
 channel pmgraudio
 channel pmgrready
@@ -40,21 +56,28 @@ require netready 30000 7265616479
 check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey
 start /usr/sbin/dropbear -F -s -p 192.168.0.206:22 -r /tmp/m2-hostkey
 check /usr/bin/kmsg 0 /tmp/boot.log
+native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds
+native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready %chip=$apple-smc-chip %board=$apple-smc-board @smcsystem=restart
+require smcready 5000 7265616479
+native powerd @smcpower=smc @powerready=ready @smcsystem=smc-system @powersystem=system
+require powerready 5000 7265616479
 native apple-pmgr @hardware/apple-pmgr=hardware @pmgrready=ready @pmgraudio=audio
 require pmgrready 5000 7265616479
 """ + LOW + """
 check /bin/busybox 0 uname -a
-sleep 604800000
+# The session ends at run.py --runtime; init then restarts hallow through powerd and the SMC.
+require sessiondone 90000000 646f6e65
+reboot powersystem
 """
 
 
 def configuration(mode):
-    lines = BASE.splitlines()
-    lines.insert(lines.index(LOW) + 1, AUDIO[mode])
+    lines = (['channel speakermodel'] if mode == 'model' else []) + BASE.splitlines()
+    lines[lines.index(LOW) + 1:lines.index(LOW) + 1] = AUDIO[mode].split('\n')
     text = '\n'.join(lines) + '\n'
-    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'reboot', 'fsd', 'disk'):
+    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'fsd', 'disk'):
         assert word not in text.lower(), word
-    assert text.count('native apple-audio ') == 1 and lines[-1] == 'sleep 604800000'
+    assert text.count('native apple-audio ') == 1 and lines[-1] == 'reboot powersystem'
     return text
 
 
@@ -74,6 +97,8 @@ def main():
     ap.add_argument('--work', type=Path, default=ROOT / 'target/audio-muted-init')
     ap.add_argument('--out', type=Path, required=True, help='new inputs directory under target/')
     ap.add_argument('--mode', choices=sorted(AUDIO), default='codec')
+    ap.add_argument('--model', type=Path,
+                    help='dross-speaker-model built per toolchain/speaker-safety (required for --mode model)')
     a = ap.parse_args()
     out = a.out.resolve()
     assert out.is_relative_to(ROOT / 'target') and not out.exists(), 'fresh --out under target/'
@@ -91,7 +116,7 @@ def main():
     for package, name in ACTORS:
         command += ['-p', package, '--bin', name]
     run(command)
-    run(common + ['-p', 'apple-audio', '--features', 'native', '--bin', 'apple-audio'])
+    run(common + ['-p', 'apple-audio', '--features', 'native,feedback-native', '--bin', 'apple-audio'])
     run(common + ['--manifest-path', DROSS / 'user/apple-pinctrl/Cargo.toml', '--features', 'native',
                   '--bin', 'apple-pinctrl'])
     run(common + ['--manifest-path', DROSS / 'user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',
@@ -101,6 +126,10 @@ def main():
     for name in names:
         (modules / name).write_bytes(compact((release / name).read_bytes()))
     (modules / 'unix-netd').write_bytes(compact(a.netd.read_bytes()))
+    if a.mode == 'model':
+        assert a.model, '--mode model needs --model'
+        (modules / 'dross-speaker-model').write_bytes(compact(a.model.read_bytes()))
+        names.append('dross-speaker-model')
     run(['cargo', 'build', '--locked', '--release', '--config', 'profile.release.debug=0',
          '--target', 'aarch64-unknown-none-softfloat', '--target-dir', work / 'kernel', '-p', 'dross'],
         env=dict(env, DROSS_A64_INIT=str(modules / 'init')))

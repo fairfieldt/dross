@@ -1,0 +1,152 @@
+[
+  {
+    "path": "drivers/remoteproc/qcom_q6v5_mss.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/remoteproc/qcom_q6v5_mss.c",
+    "bytes": 62749,
+    "sha256": "d76df78ae58de5784f7850a4c006a3a3220532e52064d8db88c91a1ed075d2df"
+  },
+  {
+    "path": "drivers/remoteproc/qcom_q6v5.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/remoteproc/qcom_q6v5.c",
+    "bytes": 9584,
+    "sha256": "5f1f5974b8f142b1894e8defc557723e60f585bbf766e2b417c265bf9797caf2"
+  },
+  {
+    "path": "drivers/remoteproc/qcom_sysmon.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/remoteproc/qcom_sysmon.c",
+    "bytes": 20014,
+    "sha256": "ac9134027510ad57eb9159ad88d589a830939f6ce974bc9c17e9bbf7844ed9d6"
+  },
+  {
+    "path": "drivers/soc/qcom/rmtfs_mem.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/rmtfs_mem.c",
+    "bytes": 9253,
+    "sha256": "2a8560cad4852e82de2e278c3b6d2af1f228be667ca0a21bce95fce35d42b415"
+  },
+  {
+    "path": "oneplus/pil-q6v5-mss.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/pil-q6v5-mss.c",
+    "bytes": 14112,
+    "sha256": "b6cd8ab0e40a69406d99dd9b9c927598f3a954e265ef5a65c5cad3ade1355460"
+  },
+  {
+    "path": "oneplus/peripheral-loader.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/peripheral-loader.c",
+    "bytes": 39725,
+    "sha256": "bb76e69c51781969553b08bb615e7b17cecec9bdee9857c06705bbc0a3391f2d"
+  },
+  {
+    "path": "include/linux/firmware/qcom/qcom_scm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/firmware/qcom/qcom_scm.h",
+    "bytes": 5203,
+    "sha256": "47390ea0f7d1fb6c3c298ed0fd13ee0275618e84d68ea43f0f2ac10448c448a1"
+  },
+  {
+    "path": "sdm845.dtsi",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "bytes": 151194,
+    "sha256": "e7af1c639d7548cb03a728aa85367a68c4964f18ef1d9ad39f91c5090dac8457"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.c",
+    "bytes": 53938,
+    "sha256": "8f1fbf64363590ea3c55b5bf4267a301792948473df9d837f4efa0206b9a5001"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.h",
+    "bytes": 4977,
+    "sha256": "d9cc584a5ff50cf8701a7775ad0f2e94f1b46683d0549e8871847c9122394881"
+  },
+  {
+    "path": "oneplus/pil-msa.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/pil-msa.c",
+    "bytes": 27507,
+    "sha256": "345d88acd8bb7b9c13ed19969c4cf8e4f1e71dffbbd5832c9bfb8046a39eeed5"
+  },
+  {
+    "path": "oneplus/pil-q6v5.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/pil-q6v5.c",
+    "bytes": 23912,
+    "sha256": "6fcf7686f3982ea54c8d70301ba76ee93e4fd9317919de4c23ad020d3d2c014f"
+  },
+  {
+    "path": "include/dt-bindings/firmware/qcom,scm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/dt-bindings/firmware/qcom,scm.h",
+    "bytes": 1338,
+    "sha256": "cfe40837bd64dfe3b85e72a7cba7d6091f3080ca5f65e4b0126fdefd383879ed"
+  },
+  {
+    "path": "oneplus/secure_buffer.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/secure_buffer.c",
+    "bytes": 10258,
+    "sha256": "b7524c2bedfd68286076cbb9a78326c2f93468a57234c37e3430d04a5a62218f"
+  },
+  {
+    "path": "drivers/clk/qcom/gcc-sdm845.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/clk/qcom/gcc-sdm845.c",
+    "bytes": 109579,
+    "sha256": "d023a64d51239f15196ed1e307771a5f2447f1cb1f95d683b3515995122766a6"
+  },
+  {
+    "path": "drivers/clk/qcom/clk-rpmh.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/clk/qcom/clk-rpmh.c",
+    "bytes": 29352,
+    "sha256": "300c5821d463ac712766cda1938832936d48b318152b458abe5f0aec858b050d"
+  },
+  {
+    "path": "drivers/pmdomain/qcom/rpmhpd.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/pmdomain/qcom/rpmhpd.c",
+    "bytes": 23376,
+    "sha256": "287adcf6a3699600079cb324c5abf17f13a2e8734e891e2a8808c3d48097d33c"
+  },
+  {
+    "path": "drivers/clk/qcom/clk-branch.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/clk/qcom/clk-branch.c",
+    "bytes": 4934,
+    "sha256": "913cdda2b6ed31b05f37a0b3467a6a03e12a92b041382f7f760e287e5afeb59b"
+  },
+  {
+    "path": "drivers/clk/qcom/clk-branch.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/clk/qcom/clk-branch.h",
+    "bytes": 3807,
+    "sha256": "d1cdd6eda43aaf475916c3e429ed70f83786b63a2cf1037d2639abf159b6519a"
+  },
+  {
+    "path": "drivers/soc/qcom/smp2p.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/smp2p.c",
+    "bytes": 17911,
+    "sha256": "372f7eca2129e779693843e032facbb62b245c526446414d19cbb4ee3cb3f465"
+  },
+  {
+    "path": "oneplus/smp2p.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/smp2p.c",
+    "bytes": 14653,
+    "sha256": "40442902ecf4921473b172e3008cf397e987755e590b13f0c4da09439d67f194"
+  },
+  {
+    "path": "oneplus/smp2p_private.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/smp2p_private.h",
+    "bytes": 8003,
+    "sha256": "cb3f2498054811aa6e611170fec731ef7c013c635865f1a433154a917c923bf0"
+  },
+  {
+    "path": "oneplus/msm_smp2p.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/msm_smp2p.c",
+    "bytes": 57398,
+    "sha256": "47098b78c58dc44e660ad0fa82239f03a2c7f4818de50ae3a38c988a6d3d6173"
+  },
+  {
+    "path": "oneplus/smem.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/smem.h",
+    "bytes": 7440,
+    "sha256": "a51ae5f6388e7ed604a06473c6dddd3baab5394c01334ba258bc1e25eefd4597"
+  },
+  {
+    "path": "oneplus/sdm845-smp2p.dtsi",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/arch/arm64/boot/dts/qcom/sdm845-smp2p.dtsi",
+    "bytes": 8704,
+    "sha256": "fd30d7398a99978102fc6b952e93cd4043d7c9404bd9f10de46b0dedc337229e"
+  }
+]
