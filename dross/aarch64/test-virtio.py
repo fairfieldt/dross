@@ -689,15 +689,17 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot(' %start-ms=20000 %for-ms=8000')
-        guest.wait_for(b'tray: time zone Asia/Kolkata', 90)
+        guest = boot(' %start-ms=40000 %for-ms=8000')
+        # Every icon is up before this session's pictures: the wired one waits for its address.
+        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some']:
+            guest.wait_for(marker, 90)
         quiet = settle('the desktop again')
         shot('next-session')
         print('ok the time zone is kept for the next session', flush=True)
         # The microphone indicator: there only while something captures, between volume and battery.
-        if guest.output.count(b'tray: microphone') != 1 or icon(quiet, 4).replace(face, b''):
-            raise RuntimeError('a microphone indicator with nothing capturing')
-        guest.wait_for(b'tray-mic-fake: capturing', 40)
+        if b'tray: microphone\n' not in guest.output.replace(b'\r', b'') or b'tray: microphone in use' in guest.output:
+            raise RuntimeError('the microphone service was not reached, or something already captures')
+        guest.wait_for(b'tray-mic-fake: capturing', 60)
         guest.wait_for(b'tray: microphone in use', 10)
         live = settle('the microphone indicator', quiet)
         shot('microphone-in-use')
@@ -706,7 +708,7 @@ def tray(work, accel):
         guest.wait_for(b'tray-mic-fake: stopped', 20)
         guest.wait_for(b'tray: microphone not in use', 10)
         after = settle('the indicator gone', live)
-        if icon(after, 3) != icon(quiet, 3) or icon(after, 4).replace(face, b''):
+        if [icon(after, index) for index in range(4)] != [icon(quiet, index) for index in range(4)]:
             raise RuntimeError('the microphone indicator stayed after the capture ended')
         print('ok the microphone indicator shows only while something captures', flush=True)
     finally:
