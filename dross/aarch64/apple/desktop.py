@@ -88,7 +88,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, camera=False,
-                  camera_test=None, camera_check=None, disk_log=False):
+                  camera_test=None, camera_check=None, disk_log=False, camera_settings=''):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -183,7 +183,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 else:
                     result.append(dcp_service(dcp))
             if camera:
-                result.append(camera_service('@camadmin=services'))
+                result.append(camera_service(f'@camadmin=services {camera_settings}'.rstrip()))
             elif camera_test is not None:
                 result.append(camera_service(camera_test))
             if camera_check is not None:
@@ -254,6 +254,8 @@ def main():
                         help='with writable storage: kernel log snapshots to /dross-m2/home/.netlog/boot.log every 3 s, '
                              'for boots that reset before the log can be read over SSH (build-power-test.py --log)')
     parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
+    parser.add_argument('--camera-settings', default='', metavar='SETTINGS',
+                        help='with --camera: %%key=value options for the driver, e.g. "%%delay-ms=12000"')
     parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
                         help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
                              'e.g. "%%frames=60 %%mode=0"')
@@ -403,7 +405,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  args.camera, args.camera_test, args.camera_check, args.disk_log))
+                                  args.camera, args.camera_test, args.camera_check, args.disk_log, args.camera_settings))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
