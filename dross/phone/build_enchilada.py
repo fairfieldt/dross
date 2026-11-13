@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the finite native kernel/init boot tested on the OnePlus 6 A6003."""
+"""Build the finite native kernel/init boot for the OnePlus 6 A6003 or 6T A6013, as the mainline tree names."""
 import argparse
 import os
 from pathlib import Path
@@ -51,8 +51,9 @@ def main():
         p.error('configuration must be nonempty; at most 44 additional modules are supported')
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()),
-                              fdt.parse(a.mainline_dtb.read_bytes()))
+    mainline = fdt.parse(a.mainline_dtb.read_bytes())
+    board = enchilada_dtb.board(mainline)
+    tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()), mainline)
     if a.probe_watchdog:
         chosen = tree.find('/chosen')
         if chosen is None:
@@ -66,7 +67,7 @@ def main():
         if not a.probe_watchdog or not 1 <= a.modem_session_seconds <= 60:
             p.error('--modem-session-seconds needs --probe-watchdog and 1-60')
         chosen.set('dross,modem-session-ms', (a.modem_session_seconds * 1000).to_bytes(4, 'big'))
-    (out / 'dross-enchilada.dtb').write_bytes(tree.pack())
+    (out / f'dross-{board}.dtb').write_bytes(tree.pack())
 
     def run(*args, env=None):
         subprocess.run([str(v) for v in args], cwd=ROOT, env=env, check=True)
@@ -89,7 +90,7 @@ def main():
     image = mkboot.build((out / 'dross.Image').read_bytes(), tree.pack(),
                          (out / 'native.bundle').read_bytes())
     abl_sim.load(image, 8)
-    target = out / 'dross-enchilada.img'
+    target = out / f'dross-{board}.img'
     target.write_bytes(image)
     print(f'{target}: {len(image)} bytes; no phone commands were run')
 
