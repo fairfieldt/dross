@@ -16,6 +16,7 @@ from m1n1_rtc import patch_sources
 from m1n1_guard import patch_sources as guard_sources, GUARD
 from m1n1_symbols import base_offsets
 from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
+from m1n1_fastread import patch_sources as fastread_sources, VERSION as FASTREAD
 from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
@@ -116,7 +117,8 @@ def main():
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
     names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h',
-             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h', 'rust/src/chainload.rs')
+             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h', 'rust/src/chainload.rs',
+             'src/nvme.c', 'src/nvme.h', 'rust/src/nvme.rs')
     run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', *(':(exclude)' + name for name in names))
     originals = {name: subprocess.check_output(['git', '-C', source, 'show', 'HEAD:' + name], text=True) for name in names}
     patched_sources = patch_sources(originals)
@@ -124,6 +126,7 @@ def main():
     patched_sources = guard_sources(patched_sources)
     patched_sources = installed_sources(patched_sources)
     patched_sources = chainload_sources(patched_sources)
+    patched_sources = fastread_sources(patched_sources)
     for name, text in patched_sources.items():
         path = source / name
         if path.read_text() not in (originals[name], text):
@@ -159,6 +162,7 @@ def main():
         'dross_installed_gate_ms': GATE_MS,
         'chainloading': args.chainloading,
         'dross_chainload_rollback': ROLLBACK,
+        'dross_chainload_fastread': FASTREAD,
         'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),

@@ -3,7 +3,8 @@
 
 Read-only: m1n1's NVMe driver reads the GPT and the FAT file. Run after RAM-loading the chainloading m1n1 (no
 payload) with chainload.py -r, under a hallow lease, with the host-tools venv Python.
-Usage: chainload-probe.py --tools DIR --spec 'UUID;dross/boot.bin' --expect LOCALFILE
+Usage: chainload-probe.py --tools DIR --spec 'UUID;dross/boot.bin' --expect LOCALFILE [--reboot]
+--reboot restarts hallow afterwards, back to the installed proxy.
 """
 import argparse
 import hashlib
@@ -21,6 +22,7 @@ def main():
     p.add_argument('--spec', required=True)
     p.add_argument('--expect', type=Path, required=True)
     p.add_argument('--port', default='/dev/cu.usbmodemRP40JV9R5W1')
+    p.add_argument('--reboot', action='store_true')
     a = p.parse_args()
     manifest = json.loads((a.tools / 'host-tools.json').read_text())
     # Offsets from the load base, not ELF addresses (m1n1_symbols).
@@ -57,7 +59,11 @@ def main():
         tail = iface.readmem(image + size - 65536, 65536)
         report['head_matches'] = head == expect[:65536]
         report['tail_matches'] = tail == expect[-65536:]
-    print(json.dumps(report))
+    report['tools'] = str(a.tools)
+    report['fastread'] = manifest.get('dross_chainload_fastread')
+    print(json.dumps(report), flush=True)
+    if a.reboot:
+        proxy.reboot()
 
 
 if __name__ == '__main__':
