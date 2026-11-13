@@ -228,6 +228,14 @@ machine. This keeps the kernel part small and makes the UART reusable (the debug
 The alternative, start-up inside the kernel as touch does, would put a 217 KiB download and a
 packet parser in the kernel for no gain.
 
+**Between qca-bt and bt-host** (agreed with the M2 Bluetooth lane, #2051): `bt-host` stays
+sans-I/O (`handle_packet(now, PacketType, bytes)`, `poll_transmit()`, `tick`) and holds all
+protocol code. Each platform's transport crate, after its own start-up and vendor commands, offers
+a non-blocking `send(PacketType, &[u8])` and `recv() -> Option<(PacketType, Vec<u8>)>` before
+`Host::start` sends `HCI_Reset`. Here that is `qca_bt::link::Link::send` and `Link::recv` on the
+link `Startup::into_link` returns. No H4 byte crosses: qca-bt adds and strips the type byte, and
+in-band sleep stays inside it.
+
 **Polling first, no interrupt.** With automatic RTS the engine stops the chip when the receive
 FIFO is nearly full (Linux programs the threshold to depth minus 2 and leaves manual RTS off:
 `qcom-geni-se.c` `geni_se_init`, `qcom_geni_serial.c:229-244`). So a polled reader loses nothing;

@@ -8,7 +8,9 @@
 //! - [`h4`]: H4 packet framing and a streaming receiver that also recognises the in-band sleep
 //!   bytes between packets.
 //! - [`ibs`]: the host side of in-band sleep, driven by explicit times.
-//! - [`link`]: a byte queue over a [`port::Port`] that applies in-band sleep to every packet.
+//! - [`link`]: a byte queue over a [`port::Port`] that applies in-band sleep to every packet;
+//!   after start-up its `send` and `recv` are the host stack's transport, packets without H4
+//!   type bytes.
 //! - [`vendor`]: the Qualcomm vendor commands and events, and the firmware file names.
 //! - [`tlv`]: patch and configuration (NVM) file checks, the NVM tag edits and segmenting.
 //! - [`startup`]: power pulses, version query, baud switch, downloads, reset, and shutdown, as
@@ -16,7 +18,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(any(test, feature = "fake"))]
 extern crate alloc;
 
 pub mod h4;

@@ -717,6 +717,66 @@ fn shutdown_after_startup() {
     assert_eq!(port.busy_line_changes, 0);
 }
 
+// ---- Transport for the host stack (Link::send, Link::recv) ----
+
+/// Receive with [`Link::recv`] until `until_ms`, advancing the fake clock, as `fake::pump` does
+/// with `poll`.
+fn recv_until(link: &mut Link<FakePort>, until_ms: u64) -> Vec<(PacketType, Vec<u8>)> {
+    let mut got = Vec::new();
+    loop {
+        while let Some(p) = link.recv().expect("fake port") {
+            got.push(p);
+        }
+        let now = link.port().now_us();
+        if now >= until_ms * 1000 {
+            return got;
+        }
+        let mut next = until_ms * 1000;
+        if let Some(t) = link.port().next_event() {
+            next = next.min(t);
+        }
+        if let Some(t) = link.deadline() {
+            next = next.min(t * 1000);
+        }
+        link.port().advance_to_us(next.max(now + 1));
+    }
+}
+
+#[test]
+fn transport_round_trips_against_the_fake_chip_after_startup() {
+    let f = patch(300, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    r.unwrap();
+    assert!(link.ibs_enabled());
+    let t0 = link.port().now_us() / 1000;
+    // The controller sleeps first, so every packet below needs a wake in each direction.
+    assert!(recv_until(&mut link, t0 + 300).is_empty());
+    assert_eq!(link.port().chip.ibs_counts.sent_sleeps, 1);
+
+    // Read_Local_Version, then LE_Read_Buffer_Size, one at a time as bt-host's single command
+    // credit sends them: opcode, length, parameters.
+    link.send(PacketType::Command, &[0x01, 0x10, 0]).unwrap();
+    assert_eq!(recv_until(&mut link, t0 + 350), [(PacketType::Event, vec![0x0E, 4, 1, 0x01, 0x10, 0])]);
+    link.send(PacketType::Command, &[0x02, 0x20, 0]).unwrap();
+    assert_eq!(recv_until(&mut link, t0 + 400), [(PacketType::Event, vec![0x0E, 4, 1, 0x02, 0x20, 0])]);
+    // ACL out: the chip receives exactly these bytes as one ACL packet.
+    let acl = [0x40, 0x00, 5, 0, 1, 0, 4, 0, 0x0A];
+    link.send(PacketType::Acl, &acl).unwrap();
+    assert!(recv_until(&mut link, t0 + 500).is_empty());
+
+    let chip = &link.port().chip;
+    let commands: Vec<_> = chip.commands().map(|(op, p, _)| (op, p.to_vec())).collect();
+    assert_eq!(commands[commands.len() - 2..], [(0x1001, vec![]), (0x2002, vec![])]);
+    assert_eq!(chip.log.last(), Some(&Record::Acl(acl.to_vec())));
+    assert!(!chip.log.iter().any(|r| matches!(r, Record::DroppedAsleep(_))));
+    assert_eq!(chip.framing_errors, 0);
+    // Sleep bytes went both ways, and none came out of recv.
+    let c = link.ibs().counters();
+    assert!(c.sent_wakes >= 1 && c.received_wake_acks >= 1 && c.received_wakes >= 1 && c.received_sleeps >= 1);
+    assert_eq!(link.stats().framing_errors, 0);
+}
+
 // ---- Link queues ----
 
 /// A port whose transmitter can be blocked, with injected input and a set clock.
@@ -787,6 +847,32 @@ fn link_holds_packets_and_keeps_room_for_sleep_bytes() {
     link.port().inbox.extend([0x07, 0x04, 0x0E, 0x00]);
     assert!(link.poll().unwrap().is_some());
     assert_eq!(link.stats().framing_errors, 1);
+}
+
+#[test]
+fn transport_adds_and_strips_the_h4_type_byte_and_keeps_sleep_bytes_inside() {
+    let mut link = Link::new(TestPort::default());
+    link.set_ibs(true);
+    // Out: the link adds one type byte, behind a wake; nothing else.
+    link.send(PacketType::Command, &[0x03, 0x0C, 0]).unwrap();
+    assert_eq!(core::mem::take(&mut link.port().sent), [h4::IBS_WAKE]);
+    link.port().inbox.push_back(h4::IBS_WAKE_ACK);
+    assert_eq!(link.recv().unwrap(), None);
+    assert_eq!(core::mem::take(&mut link.port().sent), [h4::COMMAND, 0x03, 0x0C, 0]);
+    link.send(PacketType::Acl, &[0x40, 0x00, 1, 0, 0x55]).unwrap();
+    assert_eq!(core::mem::take(&mut link.port().sent), [h4::ACL, 0x40, 0x00, 1, 0, 0x55]);
+    // In: sleep bytes around and between packets are answered here; packets come out without
+    // their type byte.
+    link.port().inbox.extend([h4::IBS_WAKE, h4::EVENT, 0x0E, 4, 1, 0x03, 0x0C, 0, h4::IBS_SLEEP]);
+    link.port().inbox.extend([h4::IBS_WAKE, h4::ACL, 0x40, 0x20, 2, 0, 0xAB, 0xCD]);
+    assert_eq!(link.recv().unwrap(), Some((PacketType::Event, vec![0x0E, 4, 1, 0x03, 0x0C, 0])));
+    assert_eq!(link.recv().unwrap(), Some((PacketType::Acl, vec![0x40, 0x20, 2, 0, 0xAB, 0xCD])));
+    assert_eq!(link.recv().unwrap(), None);
+    let c = link.ibs().counters();
+    assert_eq!((c.received_wakes, c.received_sleeps), (2, 1));
+    assert_eq!(c.sent_wake_acks, 2);
+    // A malformed packet is refused before anything is queued.
+    assert!(matches!(link.send(PacketType::Command, &[0x03, 0x0C, 5]), Err(crate::link::LinkError::Frame(_))));
 }
 
 // ---- A transmit that never finishes (bt-stage3-1) ----

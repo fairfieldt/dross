@@ -5,6 +5,12 @@
 //! lands inside a packet. While in-band sleep is disabled (start-up, as `QCA_IBS_DISABLED`)
 //! packets go straight to the queue; the controller's wake indications are still answered,
 //! as Linux answers them.
+//!
+//! After start-up, [`Link::send`] and [`Link::recv`] are the whole transport a host stack needs
+//! (`driver/bt-host`'s `handle_packet` and `poll_transmit`): packets without their H4 type byte,
+//! in and out, with in-band sleep handled inside. Nothing else on the link is for the host.
+
+use alloc::vec::Vec;
 
 use crate::h4::{self, IbsByte, Item, PacketType, Receiver};
 use crate::ibs::Ibs;
@@ -209,6 +215,21 @@ impl<P: Port> Link<P> {
             return Err(LinkError::QueueFull);
         }
         self.enqueue(&[kind.byte()], packet)
+    }
+
+    /// Transport for the host stack, after start-up: queue one packet of `kind`, given without
+    /// its H4 type byte, which the link adds. Never waits: [`LinkError::QueueFull`] means poll
+    /// with [`Link::recv`] and offer the same packet again. In-band sleep wakes the controller
+    /// first when it is on.
+    pub fn send(&mut self, kind: PacketType, packet: &[u8]) -> Result<(), LinkError<P::Error>> {
+        self.send_packet(kind, packet)
+    }
+
+    /// Transport for the host stack, after start-up: one [`Link::poll`] step, returning the next
+    /// whole packet with its type and without its H4 type byte. Sleep bytes never come out of
+    /// here. `None` when no whole packet has arrived; never waits.
+    pub fn recv(&mut self) -> Result<Option<(PacketType, Vec<u8>)>, LinkError<P::Error>> {
+        Ok(self.poll()?.map(|p| (p.kind, p.bytes.to_vec())))
     }
 
     /// Hand queued bytes to the port without reading.
