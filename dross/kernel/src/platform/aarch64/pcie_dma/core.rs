@@ -87,11 +87,15 @@ pub trait Backend {
     fn externally_blocked(&self)->bool{false}
     fn contiguous(memory: &Self::Memory, offset: u64, length: u64) -> Option<u64>;
 }
-struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, cold_only: bool, trace: &'a mut Trace }
+/// `held`: inside `block`, the power words its opening check read. Each read in a block checks only what keeps
+/// the read safe (power, clocks, reset, link: `live`); function identity, command and bus numbers are checked at
+/// the block's start and end. One full check per read cost 15 MMIO reads, 8 of them PCIe config reads, and made a
+/// DMA CREATE hold its CPU for 64 ms on hallow.
+struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, cold_only: bool, trace: &'a mut Trace, held: Option<[u32; 4]> }
 impl<'a, B: Backend> Access<'a, B> {
     fn new(io: &'a mut B, lease: &'a Lease, closing_ok: bool, trace: &'a mut Trace) -> Result<Self, Error> {
         let now = io.now();
-        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, cold_only:false, trace })
+        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, cold_only:false, trace, held: None })
     }
     fn tick(&mut self) -> Result<(), Error> {
         if self.cold_only && self.io.cold_blocked() { return Err(Error::AccessDenied); }
@@ -119,7 +123,8 @@ impl<'a, B: Backend> Access<'a, B> {
         }
         Ok(words)
     }
-    fn fixed(&mut self) -> Result<[u32; 4], Error> {
+    /// Power on, clocks running, out of reset, link up: what a read needs to be safe.
+    fn live(&mut self) -> Result<[u32; 4], Error> {
         let power = self.power()?;
         for (offset, set, clear) in [(0x800, 1, 0), (0x804, 1, 0), (0x814, 1, 0), (0x208, 1, 4)] {
             let value = self.raw(Register::Port(offset))?;
@@ -127,6 +132,10 @@ impl<'a, B: Backend> Access<'a, B> {
                 self.trace.fail(if value==u32::MAX{Rule::NotAllOnes}else{Rule::Masked},Some(Register::Port(offset)),if value==u32::MAX{u32::MAX as u64}else{set as u64},(set|clear)as u64,value as u64,true);return Err(Error::Busy);
             }
         }
+        Ok(power)
+    }
+    fn fixed(&mut self) -> Result<[u32; 4], Error> {
+        let power = self.live()?;
         for (rid, id, command) in [(0, 0x100c106b, 2), (0x100, 0x443314e4, 2), (0x101, 0x5f7114e4, 0)] {
             let found=self.raw(Register::Config(rid,0))?;
             if found!=id{self.trace.fail(Rule::Equal,Some(Register::Config(rid,0)),id as u64,u32::MAX as u64,found as u64,true);return Err(Error::Busy)}
@@ -138,6 +147,13 @@ impl<'a, B: Backend> Access<'a, B> {
         Ok(power)
     }
     fn read(&mut self, r: Register) -> Result<u32, Error> {
+        if let Some(held) = self.held {
+            let now = self.live()?;
+            if now != held {for(i,(a,b))in held.iter().zip(now).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
+            let value = self.raw(r)?;
+            self.trace.observe(r,value);
+            return Ok(value);
+        }
         let before = self.fixed()?;
         let value = self.raw(r)?;
         let after=self.fixed()?;
@@ -147,6 +163,7 @@ impl<'a, B: Backend> Access<'a, B> {
     }
     fn write_dart(&mut self, offset: u16, value: u32) -> Result<(), Error> {
         if !matches!(offset, 0x80 | 0xc00 | 0xc20 | 0x1000 | 0x1400) { return Err(Error::AccessDenied); }
+        if self.held.is_some() { return Err(Error::AccessDenied); }
         let before = self.fixed()?;
         self.tick()?;
         self.io.barrier();
@@ -156,6 +173,18 @@ impl<'a, B: Backend> Access<'a, B> {
         let after=self.fixed()?;
         if before!=after{for(i,(a,b))in before.iter().zip(after).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
         Ok(())
+    }
+    /// Reads with the full check at the start and the end only (see `held`). Writes never go in a block.
+    fn block<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.held.is_some() { return f(self); }
+        let before = self.fixed()?;
+        self.held = Some(before);
+        let result = f(self);
+        self.held = None;
+        let result = result?;
+        let after = self.fixed()?;
+        if before!=after{for(i,(a,b))in before.iter().zip(after).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
+        Ok(result)
     }
     fn expect_raw(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<u32,Error>{let found=self.read(r)?;if found&mask!=expected{self.trace.fail(if mask==u32::MAX{Rule::Equal}else{Rule::Masked},Some(r),expected as u64,mask as u64,found as u64,true);return Err(error)}Ok(found)}
     fn expect(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<(),Error>{self.expect_raw(r,expected,mask,error).map(|_|())}
@@ -180,6 +209,10 @@ const SNAPSHOT_DART:[u16;9]=[0,4,8,12,0x200,0x208,0x104,0x80,0x100];
 struct Snapshot { fixed:[u32;12], config: config::Manifest, enables: Vec<u32>, tcr: Vec<u32>, ttbr: Vec<u32>, routes: [u32; 64] }
 impl Snapshot {
     fn read<B: Backend>(a: &mut Access<'_, B>, profile: Profile, geometry: Geometry) -> Result<Self, Error> {
+        // Reads only, so one block: the full check before and after, the live check before each read.
+        a.block(|a| Self::read_block(a, profile, geometry))
+    }
+    fn read_block<B: Backend>(a: &mut Access<'_, B>, profile: Profile, geometry: Geometry) -> Result<Self, Error> {
         a.trace.snapshot();a.trace.stage(Stage::ConfigFirst);
         let config = config::inspect(a)?;a.trace.stage(Stage::Parameters);
         let mut fixed=[0;12];
@@ -289,7 +322,7 @@ impl<B: Backend> Engine<B> {
         self.state = Some(state);
         let state = self.state.as_mut().unwrap();
         let mut a = Access::new(&mut self.backend, lease, false,&mut self.trace)?;
-        a.trace.stage(Stage::Discovery);config::discover(&mut a)?;
+        a.trace.stage(Stage::Discovery);a.block(|a|config::discover(a))?;
         let baseline = Snapshot::read(&mut a, self.profile, geometry)?;
         a.trace.stage(Stage::Inactive);
         if !baseline.inactive(){baseline.inactive_refusal(a.trace);return Err(Error::Busy)}

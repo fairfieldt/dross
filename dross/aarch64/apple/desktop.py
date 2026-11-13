@@ -79,7 +79,7 @@ BOOT_UPDATE_SERVICES_LINES = [
     'service apple-ans ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                     for n in ('coprocessor', 'nvme', 'sart'))
     + f' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition={DROSSBOOT_GUID} %writable=1',
-    'service boot-update @bootslots=block @bootview=view %command=apply']
+    'service boot-update @+bootslots=block @bootview=view %command=apply']
 BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
@@ -132,7 +132,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
     result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
-              'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
+              'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin', 'channel watchdogend'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
@@ -146,7 +146,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (BOOT_UPDATE_CHANNELS if boot_update else []) \
         + (['channel miccheck2'] if mic_restart else [])
     power = ('service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
-             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
+             '@sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
              '@unix-power=power-menu/unix')
     if wifi:
@@ -172,6 +172,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 f'%{name}-size=$apple-mtp-{name}-size']
     mtp += ['@resource/apple-mtp-dma=dma', '@resource/apple-mtp-irq=irq', '%device=$apple-mtp-dma',
             '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
+            # RTKit management messages wake the owner instead of a 1 ms poll.
+            '@resource/apple-mtp-mailbox-irq=mailbox-irq', '%mailbox-irq=$apple-mtp-mailbox-irq',
             '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
             '%width=$display-width', '%height=$display-height']
     after = []
@@ -179,7 +181,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if ('tailscale' in line and not tailscale) or 'DROSS_SOURCE_SHA=' in line:
             continue
         if line.startswith('native virtiod '):
-            result += ['service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
+            result += ['service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending '
                        '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
                        usb, smc + (' @smcradio=radio %radio-profile=$apple-smc-radio-profile' if wifi else ''),
                        'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',

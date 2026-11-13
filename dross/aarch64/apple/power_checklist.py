@@ -22,6 +22,8 @@ CONF = [
     ('reboot/poweroff from a shell reach powerd', lambda c: '@unix-power=power-menu/unix' in c),
     ('SMC owner has the SPMI grant', lambda c: '@resource/apple-smc-spmi=spmi' in c),
     ('session ends through powerd', lambda c: '\nreboot powersystem\n' in c and '@sessiondone=session' in c),
+    ('a session end that hangs still resets (watchdog told)',
+     lambda c: '@watchdogend=watchdog' in c and '@watchdogend=ending' in c),
     ('Wi-Fi is a suspend participant (Wi-Fi images)',
      lambda c: 'apple-pcie-link %mode=wifi' not in c or ('@wifisuspend=participant/wifi' in c and '@wifisuspend=power-participant' in c)),
     ('display is a suspend participant (display images)',

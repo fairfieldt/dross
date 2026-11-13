@@ -71,7 +71,7 @@ class BootUpdate(unittest.TestCase):
         ans = next(line for line in text.splitlines() if line.startswith('service apple-ans '))
         self.assertIn(f'%partition={desktop.DROSSBOOT_GUID}', ans.split())
         self.assertIn('@bootslots=block', ans.split())
-        self.assertIn('service boot-update @bootslots=block @bootview=view %command=apply', text)
+        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply', text)
         self.assertIn('channel bootslots\n', text)
         broker = next(line for line in text.splitlines() if line.startswith('broker '))
         self.assertIn('@bootview=view/bootupdate %rules/bootupdate=files:files', broker)

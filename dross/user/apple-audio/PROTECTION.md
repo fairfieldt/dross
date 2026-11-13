@@ -269,3 +269,66 @@ and m1n1
 [`cf37927d`](https://github.com/AsahiLinux/m1n1/tree/cf37927d6bf47c502136e7d2c9e61f946b0b8745).
 Exact source hashes, line findings and qualification are retained under primary
 `results/apple-m2/20261110-preflight/audio/protection-path-1/`.
+
+## Thermal margin and decision timing
+
+Numbers from the pinned speakersafetyd a87e6da `conf/apple/j413.conf` and its
+`types.rs` model; the native adapter starts every session at its worst case
+(coil at t_limit).
+
+| | tr_coil | tau_coil | tr_magnet | tau_magnet | Z |
+|---|---|---|---|---|---|
+| Tweeters | 104.9 °C/W | 1.85 s | 200 °C/W | 70 s | 3.72 Ω |
+| Woofers | 32.1 °C/W | 4.70 s | 20.0 °C/W | 66.5 s | 4.00 Ω |
+
+t_limit is 140 °C and t_window 20 °C, so the model limits from 120 °C, with
+5 °C of hysteresis. Upstream treats 150 °C (t_limit + t_headroom) as a model
+failure.
+
+**Worst drive.** Amplifier level 18.5 dBV and DVC −20 dB at any software volume
+give at most −1.5 dBV (0.84 V) for a full-scale sine. A full-scale square has
+twice that power, upstream's own peak assumption. That is 0.38 W into a tweeter
+and 0.35 W into a woofer. The coil approaches magnet + P·tr_coil with time
+constant tau_coil, so it heats at most P·tr_coil/tau_coil:
+
+- tweeters: 21.6 °C/s;
+- woofers: 2.4 °C/s;
+- magnets: at most 1.1 °C/s.
+
+**Policy.** The owner plays only while the model limits nothing, which means
+below 120 °C estimated. On the first decision that asks for any attenuation it
+sets every amplifier to DVC mute, and it unmutes when the limits clear. Renewal
+goes on while muted.
+
+The earlier rule played until a limit fell below the −20 dB cap. With
+upstream's tweeter min_gain of −21.1 dB (0.295 W allowed against 38 W peak),
+that is reached only at about 139 °C. Each owner start begins at the
+worst-case estimate, so the speakers stay muted for about 3 s while it cools
+below 120 °C.
+
+**Decision budget, 100 ms (`feedback::BUDGET_NS`).** A sample is in a block
+that ends at most 85.3 ms after it plays. That block's decision may come up to
+100 ms later, and the mute takes about 10 ms over I2C. Worst case, the mute
+lands 195 ms after the hottest sample: at most +4.2 °C on a tweeter coil above
+the 120 °C limit point, so at most 124 °C. The old 20 ms budget gave 115 ms and
++2.5 °C.
+
+The budget changes nothing else:
+- The kernel's deadline is fixed from each capture's end: renew at completion
+  + 250 ms − 4.001 ms. It is not counted from the decision.
+- A late decision only moves the moment the mute can happen.
+- Excursion depends on the instantaneous drive. The DVC cap and the
+  amplifiers' DC-block settings bound that, not decision timing.
+
+**With no decisions at all** (owner or model stopped), the kernel cuts AP88
+246 ms after the last renewed capture ends, plus at most 2 ms SDZ. That is at
+most 333 ms after a sample plays: +7.2 °C, so no more than 127 °C from the
+120 °C the owner allows while unmuted, still 13 °C below t_limit. The bound
+holds even if the owner is wrong about the model, because the kernel enforces
+it.
+
+A 64 ms CPU stall at boot (a long kernel call while Wi-Fi mapped DMA on the
+owner's CPU) made a decision miss the old 20 ms budget and cut the speakers
+until reboot. The budget absorbs such stalls. The stall itself is a kernel bug,
+fixed separately.
+
