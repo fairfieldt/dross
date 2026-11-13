@@ -19,6 +19,8 @@
 //! the 6T's TFA9894 revision register (the kernel's ADSP_SPEAKER_PROBE) and leaves the amplifier in reset.
 //! `%ufs-check=tone` does the ADSP start, then the kernel's fixed speaker test tone (ADSP_SPEAKER_TONE), which needs
 //! the Apps/UFS domain this process installs.
+//! `%ufs-check=battery` (with the three `resource/qcom-pmic-*-read` battery grants) prints the PMI8998 fuel gauge and
+//! charger state three times, a second apart, from PMIC reads only (driver/pmi8998-battery); it uses no UFS either.
 use crate::console::{Console, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
@@ -280,6 +282,10 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         adsp_start(boot, started, then);
         return;
     }
+    if name == "battery" {
+        battery(boot, started);
+        return;
+    }
     let Some(ufs) = slot.as_mut() else { return };
     if name == "wifi-gate" {
         wifi_gate(boot, slot, started);
@@ -361,6 +367,102 @@ enum After {
     /// The kernel's fixed speaker test tone.
     Tone,
 }
+/// PMIC reads through the kernel's three battery grants (`resource/qcom-pmic-{revid,charger,fg}-read`), in the order
+/// of `pmi8998_battery::GRANTS`.
+struct Pmic([Handle; 3]);
+impl pmi8998_battery::Reader for Pmic {
+    /// The call's error and the kernel's `LAST_FAILURE` word (kind << 32 | arbiter status).
+    type Error = (dross_rt::Error, u64);
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), Self::Error> {
+        let read = pmi8998_battery::Read { address, bytes: out.len() as u8 };
+        let grant = pmi8998_battery::grant_for(read).ok_or((dross_rt::Error::InvalidArgs, 0))?;
+        let flat = (pmi8998_battery::SLAVE as u64) << 16 | address as u64;
+        match sys::pmic(self.0[grant], dross_rt::abi::pmic::READ, flat, out.len() as u64) {
+            Ok(value) => {
+                out.copy_from_slice(&value.to_le_bytes()[..out.len()]);
+                Ok(())
+            }
+            Err(error) => Err((error, sys::pmic(self.0[grant], dross_rt::abi::pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0))),
+        }
+    }
+}
+
+/// Samples the battery check takes, a second apart.
+const BATTERY_SAMPLES: u32 = 3;
+
+/// `%ufs-check=battery`: the read-only battery summary of driver/pmi8998-battery, on a thread of its own so the console
+/// keeps being served. PMIC reads only, through the kernel's read grants; it writes no charger or gauge register.
+fn battery(boot: &Bootstrap, started: u64) {
+    let mut handles = [Handle(0); 3];
+    for (slot, (name, _, _)) in handles.iter_mut().zip(pmi8998_battery::GRANTS) {
+        let mut full = alloc::string::String::from("resource/");
+        full.push_str(name);
+        let Some(handle) = boot.handle(&full) else {
+            println!("usb: UFS check battery: {full} missing; nothing read");
+            return;
+        };
+        *slot = handle;
+    }
+    let thread = dross_rt::thread::spawn_with(
+        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
+        move || {
+            use pmi8998_battery::decode::{Raw, Summary};
+            let mut pmic = Pmic(handles);
+            let mut last = None;
+            for n in 1..=BATTERY_SAMPLES {
+                if n > 1 {
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
+                }
+                let sample = match pmi8998_battery::Sample::take(&mut pmic) {
+                    Ok(sample) => sample,
+                    Err(failure) => {
+                        println!(
+                            "usb: UFS check battery: FAIL read {:04x}x{}: {:?} k{} s{:x} t={}ms",
+                            failure.read.address,
+                            failure.read.bytes,
+                            failure.error.0,
+                            failure.error.1 >> 32,
+                            failure.error.1 as u32,
+                            milliseconds() - started
+                        );
+                        return;
+                    }
+                };
+                let summary = Summary::decode(&sample);
+                println!("battery: sample {n} t={}ms", milliseconds() - started);
+                if n == 1 {
+                    println!("battery: {}", summary.pmic_line());
+                }
+                println!("battery: {}", summary.gauge_line());
+                println!("battery: {}", summary.usb_line());
+                println!("battery: {}", summary.charger_line());
+                // Every register as read, for the record: REVID and gauge, CHGR, USBIN, MISC.
+                for range in [0..12, 12..20, 20..28, 28..pmi8998_battery::READS.len()] {
+                    println!("battery: raw {}", Raw(&sample, range));
+                }
+                if let Some(problem) = summary.problem() {
+                    println!("usb: UFS check battery: FAIL sample {n}: {} t={}ms", problem.name(), milliseconds() - started);
+                    return;
+                }
+                last = Some(summary);
+            }
+            if let Some(summary) = last {
+                println!(
+                    "usb: UFS check battery: PASS {BATTERY_SAMPLES} samples; {} t={}ms",
+                    summary.brief(),
+                    milliseconds() - started
+                );
+            }
+        },
+    );
+    match thread {
+        Ok(handle) => {
+            let _ = handle.detach();
+        }
+        Err(error) => println!("usb: UFS check battery: no thread {error:?}"),
+    }
+}
+
 /// The ADSP start on a thread of its own, then `then`. A failure may leave the DSP mid-start, so the thread then keeps
 /// its handles until reset, as phone-adsp-startcheck parks; on success the DSP keeps running until the reboot.
 fn adsp_start(boot: &Bootstrap, started: u64, then: After) {

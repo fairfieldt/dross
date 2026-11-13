@@ -440,6 +440,7 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
+ "pmi8998-battery",
  "ufsd",
 ]
 
@@ -640,6 +641,10 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
 ]
+
+[[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
 
 [[package]]
 name = "pmm"
