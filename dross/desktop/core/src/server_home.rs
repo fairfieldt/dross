@@ -357,6 +357,12 @@ fn paint_sprite(c: &mut impl Painter, sprite: &Sprite, x: i32, y: i32, scale: u3
     }
 }
 
+/// The touch shell has a status bar, except on a screen too short to share with the keyboard while that is up:
+/// a phone on its side would leave an app 83 units.
+pub(super) fn bar_shown(seat: &TextSeat, screen_height: u32) -> bool {
+    seat.mobile && !(seat.visible && screen_height < 500)
+}
+
 /// A name on up to two lines of `columns` letters, broken at a space where there is one.
 pub fn label_lines(name: &str, columns: usize) -> [String; 2] {
     let cut = |text: &str| text.chars().take(columns).collect::<String>();
@@ -425,7 +431,7 @@ impl Server {
     }
     /// How much of the top of the screen the status bar has. None of it outside the touch shell.
     pub fn status_height(&self) -> u32 {
-        if self.text_seat.mobile { self.status_layout().bar.h } else { 0 }
+        if bar_shown(&self.text_seat, self.screen.height()) { self.status_layout().bar.h } else { 0 }
     }
     pub fn status_layout(&self) -> StatusLayout {
         self.text_seat.shell.status(self.screen.width())
@@ -447,8 +453,8 @@ impl Server {
         if !self.text_seat.mobile {
             return false;
         }
-        let shell = &self.text_seat.shell;
         let begins = down && !self.down && self.capture.is_none() && y < self.status_height() as i32;
+        let shell = &self.text_seat.shell;
         if !(shell.bar_down || begins) {
             return false;
         }

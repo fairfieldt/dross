@@ -211,7 +211,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     # Hold a letter while a second finger transfers focus to a secret field. Its release must be revoked.
     fields=re.findall(r'inputcheck: field 1 (-?\d+) (-?\d+) (\d+) (\d+)',(out/'qemu.log').read_text(errors='replace'))
     if not fields:raise RuntimeError('guest did not publish its test field geometry')
-    fx,fy,fw,fh=map(int,fields[-1]);fx=round((3+fx+fw/2)*scale);fy=round((home['status']+24+fy+fh/2)*scale)
+    fx,fy,fw,fh=map(int,fields[-1]);fx=round((3+fx+fw/2)*scale);fy=round(((0 if lh<500 else home['status'])+24+fy+fh/2)*scale)  # a short screen has no status bar while the keyboard is up
     qmp.touch(0,'begin',qx,qy,width,height)
     qmp.touch(1,'begin',fx,fy,width,height)
     qmp.touch(1,'end',fx,fy,width,height)

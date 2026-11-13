@@ -292,3 +292,32 @@ fn a_finger_leaves_no_pointer_on_the_screen_and_a_mouse_brings_it_back() {
     s.paint_reference(&mut expected);
     assert_eq!(s.render().pixels(), expected.pixels());
 }
+
+#[test]
+fn a_phone_on_its_side_gives_the_bar_to_the_app_while_the_keyboard_is_up() {
+    use oscar_desktop::input::{InputOptions, TextState};
+    let mut s = Server::new(780, 360).unwrap();
+    s.set_input_service(99, true);
+    s.request(99, Packet::new(1, 0, Message::CreateShared { width: 780, height: s.keyboard_height(), title: String::new() }));
+    let w = window(&mut s, 1, "App");
+    assert_eq!(s.status_height(), BAR_H);
+    let tall = s.work_size();
+    let state = TextState { widget: 7, revision: 1, options: InputOptions::default(), context: String::new(), anchor: 0, focus: 0, caret: Rect::new(4, 4, 1, 16), complete: true };
+    s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
+    assert_eq!(s.status_height(), 0);
+    assert_eq!(s.work_size().1, tall.1 + BAR_H - s.keyboard_height());
+    assert_eq!(s.window_rect(w).unwrap().1, 0);
+    let mut expected = Canvas::new(780, 360).unwrap();
+    s.paint_reference(&mut expected);
+    assert_eq!(s.render().pixels(), expected.pixels());
+    s.request(1, Packet::new(1, w, Message::EditorState(None)));
+    assert_eq!((s.status_height(), s.work_size()), (BAR_H, tall));
+    assert_eq!(s.window_rect(w).unwrap().1, BAR_H as i32);
+    // Upright there is room for both.
+    let mut s = phone(PHONES[0]);
+    s.request(99, Packet::new(1, 0, Message::CreateShared { width: 360, height: s.keyboard_height(), title: String::new() }));
+    let w = window(&mut s, 1, "App");
+    let state = TextState { widget: 7, revision: 1, options: InputOptions::default(), context: String::new(), anchor: 0, focus: 0, caret: Rect::new(4, 4, 1, 16), complete: true };
+    s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
+    assert_eq!(s.status_height(), BAR_H);
+}

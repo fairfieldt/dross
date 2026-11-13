@@ -3,8 +3,9 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
-//! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
+//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
+//! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the

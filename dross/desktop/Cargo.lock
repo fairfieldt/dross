@@ -1432,9 +1432,11 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-intl",
+ "oscar-keyboard",
  "oscar-msgc",
  "oscar-text",
  "oscar-ui",
+ "png",
 ]
 
 [[package]]

@@ -560,7 +560,7 @@ pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], minute: Option<u6
             bounds.h as i32 - p.canvas.height() as i32 - if seat.mobile { NAV as i32 } else { desktop::TASKBAR_H as i32 },
         );
     }
-    if seat.mobile {
+    if super::home::bar_shown(seat, bounds.h) {
         super::home::paint_status(seat, minute, c);
     }
 }
