@@ -1821,12 +1821,24 @@ impl Uat {
         bytes: &[u8],
     ) -> Result<(), Error> {
         let cpu = self.owned_client_buffer(buffer, offset, bytes.len() as u64)?;
-        for (index, byte) in bytes.iter().enumerate() {
-            // SAFETY: checked exact retained owner Memory and logical range.
-            unsafe {
-                ((cpu + index as u64) as *mut u8).write_volatile(*byte);
-            }
-        }
+        // Ordinary write-back RAM: a plain copy. Publication's barrier orders it
+        // before the GPU or firmware may read it.
+        // SAFETY: checked exact retained owner Memory and logical range.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), cpu as *mut u8, bytes.len()) };
+        core::sync::atomic::compiler_fence(Ordering::Release);
+        Ok(())
+    }
+    /// Zeroes `bytes` of an owner buffer from `offset`, as `write_owner` with zeros.
+    pub(crate) fn zero_owner(
+        &mut self,
+        buffer: OwnerBuffer,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        let cpu = self.owned_client_buffer(buffer, offset, bytes)?;
+        // SAFETY: checked exact retained owner Memory and logical range.
+        unsafe { core::ptr::write_bytes(cpu as *mut u8, 0, bytes as usize) };
+        core::sync::atomic::compiler_fence(Ordering::Release);
         Ok(())
     }
     pub(crate) fn write_owner32(
