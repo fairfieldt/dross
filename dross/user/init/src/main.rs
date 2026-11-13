@@ -598,12 +598,51 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
         return false;
     };
     let mut buf = [0u8; 64];
-    let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
+    let got = read_serving_stop(end, &mut buf, sys::after_ms(ms));
     println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
     if got.is_ok_and(|(n, _)| &buf[..n] == b"bootloader") {
         RESTART_REASON.store(dross_rt::abi::restart::BOOTLOADER, core::sync::atomic::Ordering::Relaxed);
     }
     got.is_ok()
+}
+
+/// Reads one message from `end` by `deadline`, answering unixd's `stop` meanwhile as `sleep` does: a phone in
+/// normal use spends its whole life in `wait usbdone`, and a `reboot` from its shell waits for that answer.
+fn read_serving_stop(end: Handle, buf: &mut [u8], deadline: u64) -> sys::Result<(usize, usize)> {
+    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
+    if listener.0 == 0 {
+        return sys::channel_read(end, buf, &mut [], deadline);
+    }
+    let wake = sys::notify_create()?;
+    let _ = sys::channel_bind(end, wake, 1);
+    let _ = sys::channel_bind(listener, wake, 2);
+    let got = loop {
+        match sys::channel_read(end, buf, &mut [], 0) {
+            Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
+            other => break other,
+        }
+        let _ = serve_stop(listener, 0);
+        if sys::clock() >= deadline {
+            break Err(dross_rt::Error::TimedOut);
+        }
+        let _ = sys::notify_wait(wake, deadline);
+    };
+    let _ = sys::close(wake);
+    got
+}
+
+/// Answers one `stop` from unixd's reset if it comes by `deadline`; false if nothing more will (deadline or closed).
+fn serve_stop(listener: Handle, deadline: u64) -> bool {
+    let mut request = [0u8; 4];
+    match sys::channel_read(listener, &mut request, &mut [], deadline) {
+        Ok((4, 0)) if &request == b"stop" => {
+            let status = if drain_graphics() { 0i64 } else { -16i64 };
+            let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+            true
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
 }
 
 fn sleep(words: &[&str]) {
@@ -612,17 +651,7 @@ fn sleep(words: &[&str]) {
     // A reboot (unixd's reset) asks init to drain native graphics and waits for the
     // answer, so a configured sleep must serve that request rather than outlast it.
     let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
-    while listener.0 != 0 && sys::clock() < end {
-        let mut request = [0u8; 4];
-        match sys::channel_read(listener, &mut request, &mut [], end) {
-            Ok((4, 0)) if &request == b"stop" => {
-                let status = if drain_graphics() { 0i64 } else { -16i64 };
-                let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
+    while listener.0 != 0 && sys::clock() < end && serve_stop(listener, end) {}
     if sys::clock() < end {
         let _ = sys::notify_wait(sys::notify_create().unwrap(), end);
     }
