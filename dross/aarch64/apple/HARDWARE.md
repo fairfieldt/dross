@@ -394,13 +394,17 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   audio/power run timed out without output; the controlled power repeat passed
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
-  The kernel now drives both CPU clusters' performance states (Linux's
-  apple-soc-cpufreq layout): lowest state when a cluster's CPUs all halt,
-  otherwise its busiest CPU with headroom, up to 3.504 GHz on P (m1n1 left
-  1.968 GHz). A fixed eight-thread load plus SMC restart takes 30.5 s instead of
-  34.5 s, twice each. Evidence: `power-cpufreq/`. Idle power, sustained clocks,
-  deeper idle states and GPU clocks remain open.
-- [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
+  Idle cores enter Apple's deep WFI (CYC_OVRD WFI mode 3): steady idle system
+  power 9.72 W instead of 11.42 W, three boots each, wired network unaffected
+  (`power-wfi-ab/`). Clusters stay at m1n1's states (E 7, P 6). A kernel
+  governor was removed: dropping clusters on idle ran blocking IPC at the lowest
+  clock (#2026's composition frame 349 ms instead of 98 ms), and runs with it,
+  including P held at its top state, lost the wired network
+  (`power-idle-ab/`). States above m1n1's and GPU clocks remain open.
+- [x] Thermal behavior at the loader's clocks: a 5.5-minute all-core load runs
+  at constant throughput, adds about 2.4 W and levels off at 53.9 C on the
+  hottest of 112 SMC sensors (`power-soak/`). No dross thermal policy is needed
+  at these clocks; revisit if higher P states return.
 - [x] Read-only current lid state through the sole SMC owner and common OPWR
   interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
   independent clients read the open lid and reuse a connection after a consumed

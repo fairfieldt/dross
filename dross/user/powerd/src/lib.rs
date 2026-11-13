@@ -8,6 +8,7 @@ pub mod client;
 pub mod coordinator;
 pub mod events;
 pub mod lid;
+pub mod participant;
 pub mod platform;
 pub mod provider;
 pub mod restart;
