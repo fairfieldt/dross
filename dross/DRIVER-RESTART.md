@@ -25,8 +25,11 @@ A driver or service that must be replaceable runs from an init `service` line (u
 - A new build replaces the running one when it appears at `/tmp/services/NAME` (or `%shipped=PATH`). Init looks
   every three seconds; when the file differs from what runs, it asks the program to stop and starts the file.
 - At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
-  only to be replaced. So a line whose `%shipped` path is on a disk goes after the line that mounts that disk;
-  otherwise the path is missing when the line runs, and the disk's build replaces the built-in once it appears.
+  only to be replaced. So a line whose `%shipped` path is on a disk goes after the `require`/`wait` that the disk's
+  server signals; otherwise the path is missing when the line runs. user/init/tools/init_conf_check.py enforces
+  it, and every bundle is packed through it (rv64/pack.py): a path under a `mount` must follow that disk's ready
+  line, one on no mount (the root, or a link onto a disk) must follow every disk's and any `root` line, and
+  /tmp is never on a disk.
 - The built-in is the fallback. A shipped file that is not a 64-bit ELF executable for this machine never
   replaces a running build. A shipped build that does not start, or exits with an error within five seconds of
   starting, gives way to the built-in, which runs until a different build is shipped.
