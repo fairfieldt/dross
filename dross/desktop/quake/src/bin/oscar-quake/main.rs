@@ -41,10 +41,13 @@ fn bootstrap() -> Bootstrap {
 /// The engine's arguments and data directory. Natively the arguments are the launcher's `arg` values and the directory
 /// its value `quake`; as a Linux program the launcher puts `-basedir` in argv.
 fn arguments(b: &Bootstrap, width: u32, height: u32) -> (Vec<String>, String) {
-    let _ = b;
     let mut argv: Vec<String> = std::env::args().collect();
     if cfg!(target_os = "dross") {
         argv.extend(["-basedir".to_string(), "/".to_string()]);
+        // A timedemo the desktop asks for (desktop.py --quake-demo).
+        if let Some(demo) = b.value("demo") {
+            argv.extend(["+timedemo".to_string(), demo.to_string()]);
+        }
     }
     data::engine_arguments(&argv, width, height, audio::available())
 }

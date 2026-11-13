@@ -72,7 +72,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  quake=False):
+                  quake=False, quake_demo=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -210,6 +210,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 # The native vkQuake on the GPU instead of QuakeGL on softpipe. Its data is in the user's files
                 # (folder Quake), which the launcher grants it.
                 line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                if quake_demo:
+                    line += f' %demo={quake_demo}'
         result.append(line)
         result += after
         after.clear()
@@ -249,6 +251,7 @@ def main():
     parser.add_argument('--quake', type=Path, metavar='FILE',
                         help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
                              'with its data in the folder Quake of the user\'s files; needs --agx')
+    parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
@@ -264,6 +267,8 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
+    if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
+        parser.error('--quake-demo takes a demo name and needs --quake')
     if (args.windowd_gpu or args.vkcheck or args.quake) and not args.agx:
         parser.error('--windowd-gpu, --vkcheck and --quake need --agx: they render through the AGX owner.')
     if args.gateway not in args.address.network:
@@ -371,7 +376,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, quake=bool(args.quake)))
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, quake=bool(args.quake), quake_demo=args.quake_demo))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
