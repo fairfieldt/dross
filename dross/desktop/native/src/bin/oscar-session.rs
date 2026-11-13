@@ -58,7 +58,11 @@ fn main(bootstrap: Handle) -> i32 {
     // platform adapter and the same window capabilities.
     let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
         let native = cfg!(target_arch = "x86_64") || b.value("windowd") == Some("native");
-        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
+        let mut child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
+        // The CPU window server, which a native GPU one starts in its place if it can't use the GPU.
+        if native && let Some(cpu) = b.handle("module/oscar-windowd") {
+            child = child.handle("fallback/oscar-windowd", cpu);
+        }
         let process = if native {
             bootstrap::spawn(image, "oscar-windowd-gpu", child, u64::MAX)
         } else {

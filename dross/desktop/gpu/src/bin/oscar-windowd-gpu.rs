@@ -31,7 +31,9 @@ fn main() {
         assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
     }
     #[cfg(target_os = "dross")]
-    dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
+    if let Err(e) = dross_native_vulkan::initialize(&b) {
+        cpu_instead(&b, format_args!("no GPU: {e}"));
+    }
     let width = b
         .value_u64("width")
         .and_then(|v| u32::try_from(v).ok())
@@ -58,9 +60,11 @@ fn main() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("windowd graphics: {e:#}");
+            #[cfg(all(target_os = "dross", not(feature = "turnip")))]
+            cpu_instead(&b, "the renderer failed");
             #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
             hold_uncertain("renderer initialization failed");
-            #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+            #[cfg(not(target_os = "dross"))]
             std::process::exit(1);
         }
     };
@@ -177,6 +181,40 @@ fn main() {
         }
     }
     std::process::exit(code);
+}
+
+/// Before it has used the display or the scanout: the CPU window server (`fallback/oscar-windowd`, from the
+/// session) takes over with everything this one was given but the GPU's, and this one waits for it. With no
+/// fallback, it exits as it did before there was one.
+#[cfg(target_os = "dross")]
+fn cpu_instead(b: &dross_rt::bootstrap::Bootstrap, why: impl std::fmt::Display) -> ! {
+    use dross_rt::bootstrap::{Builder, spawn};
+    let Some(image) = b.handle("fallback/oscar-windowd") else {
+        eprintln!("windowd: {why}");
+        std::process::exit(1);
+    };
+    eprintln!("windowd: {why}; composing on the CPU instead");
+    let mut child = Builder::default();
+    for (name, handle) in &b.handles {
+        if !matches!(name.as_str(), "gpu" | "scanout" | "fallback/oscar-windowd")
+            && name != dross_rt::protocol::gpu::VULKAN_DRIVER
+        {
+            child = child.handle(name, *handle);
+        }
+    }
+    for (key, value) in &b.values {
+        child = child.value(key, value);
+    }
+    match spawn(image, "oscar-windowd", child, u64::MAX) {
+        Ok(process) => {
+            let code = dross_rt::sys::process_wait(process, u64::MAX).unwrap_or(1);
+            std::process::exit(code as i32)
+        }
+        Err(e) => {
+            eprintln!("windowd: the CPU window server didn't start: {e:?}");
+            std::process::exit(1)
+        }
+    }
 }
 
 #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
