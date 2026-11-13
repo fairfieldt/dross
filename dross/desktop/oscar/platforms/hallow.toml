@@ -13,6 +13,7 @@ channels = [
     "channel powermenu",
     "channel powerready",
     "channel poweradmin",
+    "channel watchdogend",
     "channel disk",
     "channel seat 2",
     "channel smc",
@@ -22,11 +23,11 @@ channels = [
 # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down, and from a
 # shell's reboot and poweroff, then restarts or powers off through the SMC.
 drivers = [
-    "service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds",
+    "service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds",
     "native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
     "service apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart @smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board @resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size",
     "require smcready 5000 7265616479",
-    "service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin @unix-power=power-menu/unix",
+    "service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin @unix-power=power-menu/unix",
     "require powerready 5000 7265616479",
     "native apple-mtp @resource/apple-mtp-asc=asc %asc-base=$apple-mtp-asc-base %asc-size=$apple-mtp-asc-size @resource/apple-mtp-mailbox=mailbox %mailbox-base=$apple-mtp-mailbox-base %mailbox-size=$apple-mtp-mailbox-size @resource/apple-mtp-dockirq=dockirq %dockirq-base=$apple-mtp-dockirq-base %dockirq-size=$apple-mtp-dockirq-size @resource/apple-mtp-fifo=fifo %fifo-base=$apple-mtp-fifo-base %fifo-size=$apple-mtp-fifo-size @resource/apple-mtp-dma=dma @resource/apple-mtp-irq=irq %device=$apple-mtp-dma %irq=$apple-mtp-irq %sram-base=$apple-mtp-sram-base %sram-size=$apple-mtp-sram-size @resource/apple-mtp-mailbox-irq=mailbox-irq %mailbox-irq=$apple-mtp-mailbox-irq @smc=gpio @module/tpmtfw-j413.bin=firmware @seat=seat %width=$display-width %height=$display-height",
 ]

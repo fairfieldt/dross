@@ -103,6 +103,13 @@ fn main(boot: Handle) -> i32 {
     // through init's `require` on the `session` channel, once.
     let events = b.handle("events");
     let mut session = b.handle("session");
+    // The watchdog, told when the session ends, so a session end that hangs still resets the machine.
+    let watchdog = b.handle("watchdog");
+    let ending = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"ending", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -233,6 +240,7 @@ fn main(boot: Handle) -> i32 {
                         if let Some(system) = &mut system {
                             system.choose(powerd::system::Action::PowerOff);
                         }
+                        ending();
                         let _ = sys::channel_write(end, b"done", &[]);
                     }
                 }
@@ -250,6 +258,7 @@ fn main(boot: Handle) -> i32 {
                 if let Some(end) = session.take() {
                     println!("powerd: {action:?} requested");
                     system.choose(action);
+                    ending();
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
                 // The session is ending (now or already): the requester need not end the run itself.
