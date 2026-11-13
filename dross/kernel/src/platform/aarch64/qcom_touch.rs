@@ -822,7 +822,7 @@ pub(super) fn encode_report(value:&qcom_geni::rmi4::reporting::Report,epoch:u64,
     use dross_abi::touch;
     let mut bytes=[0;4096];bytes[..4].copy_from_slice(if operation==touch::CONFIGURE{touch::CONFIGURED_MAGIC}else{touch::POLL_MAGIC});
     bytes[4..8].copy_from_slice(&touch::VERSION.to_le_bytes());bytes[8..16].copy_from_slice(&epoch.to_le_bytes());
-    bytes[16..24].copy_from_slice(&time.to_le_bytes());bytes[24..26].copy_from_slice(&1079u16.to_le_bytes());bytes[26..28].copy_from_slice(&2279u16.to_le_bytes());
+    bytes[16..24].copy_from_slice(&time.to_le_bytes());bytes[24..26].copy_from_slice(&value.max.0.to_le_bytes());bytes[26..28].copy_from_slice(&value.max.1.to_le_bytes());
     bytes[28]=value.status;bytes[29]=u8::from(value.seed);bytes[30]=if value.frame.is_some(){touch::FRAME}else{touch::NO_FRAME};
     if let Some(frame)=value.frame{bytes[31]=frame.count;for(i,c)in frame.contacts[..usize::from(frame.count)].iter().enumerate(){let at=32+i*8;bytes[at]=c.id;bytes[at+1]=c.pressure;bytes[at+2..at+4].copy_from_slice(&c.x.to_le_bytes());bytes[at+4..at+6].copy_from_slice(&c.y.to_le_bytes());}}
     bytes

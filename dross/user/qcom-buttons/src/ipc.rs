@@ -3,7 +3,7 @@
 //! supervisor that owns the desktop seat, which turns each into an `Input::SeatKey`. The record carries a sequence number
 //! from 1 with no gaps, a nonzero epoch and a nonzero time; a terminal record ends the worker, and the receiver then
 //! says which keys the supervisor must release so a dead worker cannot leave a key down.
-use crate::{Edge, Event, Key};
+use crate::{Edge, Event, Key, Position};
 
 pub const BYTES: usize = 48;
 const MAGIC: &[u8; 4] = b"BTW1";
@@ -23,13 +23,46 @@ pub enum Fault {
     Handles,
 }
 
+/// The alert slider as a state, not as keys: one of three positions, or unknown while no single pin is low.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SliderState {
+    Position(Position),
+    Unknown,
+}
+impl SliderState {
+    const fn code(self) -> u8 {
+        match self {
+            SliderState::Position(Position::Silent) => 0,
+            SliderState::Position(Position::Vibrate) => 1,
+            SliderState::Position(Position::Ring) => 2,
+            SliderState::Unknown => 0xff,
+        }
+    }
+    const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => SliderState::Position(Position::Silent),
+            1 => SliderState::Position(Position::Vibrate),
+            2 => SliderState::Position(Position::Ring),
+            0xff => SliderState::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Payload {
+    Key(Event),
+    Slider(SliderState),
+    /// Terminates the worker: it is a cancellation, never a key release.
+    Terminal,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record {
     pub sequence: u64,
     pub epoch: u64,
     pub time_ns: u64,
-    /// None terminates the worker: it is a cancellation, never a key release.
-    pub event: Option<Event>,
+    pub payload: Payload,
 }
 
 impl Record {
@@ -43,13 +76,17 @@ impl Record {
         b[8..16].copy_from_slice(&self.sequence.to_le_bytes());
         b[16..24].copy_from_slice(&self.epoch.to_le_bytes());
         b[24..32].copy_from_slice(&self.time_ns.to_le_bytes());
-        match self.event {
-            Some(e) => {
+        match self.payload {
+            Payload::Key(e) => {
                 b[32] = e.key.usage();
                 b[33] = (e.edge == Edge::Press) as u8;
                 b[36..40].copy_from_slice(&e.at_ms.to_le_bytes());
             }
-            None => b[34] = 1,
+            Payload::Terminal => b[34] = 1,
+            Payload::Slider(state) => {
+                b[34] = 2;
+                b[32] = state.code();
+            }
         }
         Ok(b)
     }
@@ -66,23 +103,32 @@ impl Record {
         }
         let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let (sequence, epoch, time_ns) = (u64_at(8), u64_at(16), u64_at(24));
-        let terminal = bytes[34];
-        if sequence == 0 || epoch == 0 || time_ns == 0 || terminal > 1 || bytes[35] != 0 || bytes[40..].iter().any(|&b| b != 0) {
+        let kind = bytes[34];
+        if sequence == 0 || epoch == 0 || time_ns == 0 || kind > 2 || bytes[35] != 0 || bytes[40..].iter().any(|&b| b != 0) {
             return Err(Fault::Fields);
         }
-        let event = if terminal == 1 {
-            if bytes[32] != 0 || bytes[33] != 0 || bytes[36..40] != [0; 4] {
-                return Err(Fault::Fields);
+        let payload = match kind {
+            1 => {
+                if bytes[32] != 0 || bytes[33] != 0 || bytes[36..40] != [0; 4] {
+                    return Err(Fault::Fields);
+                }
+                Payload::Terminal
             }
-            None
-        } else {
-            let key = Key::ALL.into_iter().find(|k| k.usage() == bytes[32]).ok_or(Fault::Fields)?;
-            if bytes[33] > 1 {
-                return Err(Fault::Fields);
+            2 => {
+                if bytes[33] != 0 || bytes[36..40] != [0; 4] {
+                    return Err(Fault::Fields);
+                }
+                Payload::Slider(SliderState::from_code(bytes[32]).ok_or(Fault::Fields)?)
             }
-            Some(Event { key, edge: if bytes[33] == 1 { Edge::Press } else { Edge::Release }, at_ms: u32::from_le_bytes(bytes[36..40].try_into().unwrap()) })
+            _ => {
+                let key = Key::ALL.into_iter().find(|k| k.usage() == bytes[32]).ok_or(Fault::Fields)?;
+                if bytes[33] > 1 {
+                    return Err(Fault::Fields);
+                }
+                Payload::Key(Event { key, edge: if bytes[33] == 1 { Edge::Press } else { Edge::Release }, at_ms: u32::from_le_bytes(bytes[36..40].try_into().unwrap()) })
+            }
         };
-        Ok(Record { sequence, epoch, time_ns, event })
+        Ok(Record { sequence, epoch, time_ns, payload })
     }
 }
 
@@ -91,6 +137,8 @@ impl Record {
 pub enum Output {
     /// Send `Input::SeatKey { usage, state, modifiers: 0 }`.
     Key { usage: u8, pressed: bool },
+    /// The slider moved or was first read; it is a state for the shell, never a key.
+    Slider(SliderState),
     /// The worker ended: send a release for each usage in `release[..count]`, then nothing more.
     Terminal { release: [u8; 3], count: usize },
 }
@@ -101,6 +149,7 @@ pub struct Receiver {
     last: u64,
     closed: bool,
     down: [bool; 3],
+    slider: Option<SliderState>,
 }
 
 impl Receiver {
@@ -125,8 +174,12 @@ impl Receiver {
             return Err(Fault::Sequence);
         }
         self.last = r.sequence;
-        match r.event {
-            Some(e) => {
+        match r.payload {
+            Payload::Slider(state) => {
+                self.slider = Some(state);
+                Ok(Output::Slider(state))
+            }
+            Payload::Key(e) => {
                 let pressed = e.edge == Edge::Press;
                 // A press of a key already down, or a release of one that is up, is a worker fault.
                 if self.down[e.key.index()] == pressed {
@@ -136,7 +189,7 @@ impl Receiver {
                 self.down[e.key.index()] = pressed;
                 Ok(Output::Key { usage: e.key.usage(), pressed })
             }
-            None => {
+            Payload::Terminal => {
                 self.closed = true;
                 let mut release = [0u8; 3];
                 let mut count = 0;
@@ -150,6 +203,11 @@ impl Receiver {
                 Ok(Output::Terminal { release, count })
             }
         }
+    }
+
+    /// The last slider state accepted.
+    pub fn slider(&self) -> Option<SliderState> {
+        self.slider
     }
 
     /// The worker vanished without a terminal record: what to release.

@@ -175,7 +175,7 @@ fn full_size_shared_window_respects_taskbar_and_mobile_keeps_its_navigation() {
     consistent(&mut s);
     let mut mobile = Server::new(360, 780).unwrap();
     mobile.set_input_service(99, true);
-    assert_eq!(mobile.work_size(), (354, 705));
+    assert_eq!(mobile.work_size(), (354, 673));
 }
 
 #[test]

@@ -16,7 +16,7 @@ from module import compact
 from pack import pack
 
 CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
-         'lid-button': 'Restart'}
+         'lid-button': 'Restart', 'unix-poweroff': 'PowerOff', 'unix-reboot': 'Restart'}
 
 
 def main():
@@ -33,7 +33,11 @@ def main():
     def run(*command, env=None):
         subprocess.run(command, cwd=ROOT, check=True, env={**os.environ, **(env or {})})
 
-    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'powerd')
+    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'powerd', '-p', 'dross-unixd')
+    # The Unix root with BusyBox, as unix/build.py stages it.
+    rootfs = ROOT / 'unix/target/aarch64/esp/modules/rootfs.tar'
+    if not rootfs.is_file():
+        run('python3', 'unix/build.py', '--arch', 'aarch64')
     crate = work / 'fixture'
     (crate / 'src').mkdir(parents=True, exist_ok=True)
     (crate / 'src/main.rs').write_bytes((ROOT / 'user/powerd/fixtures/session_power_native.rs').read_bytes())
@@ -58,7 +62,7 @@ panic = "abort"
     inputs = work / 'inputs'
     inputs.mkdir(exist_ok=True)
     binaries = {}
-    for name in ['init', 'powerd', 'session-power-fixture']:
+    for name in ['init', 'powerd', 'unixd', 'session-power-fixture']:
         binaries[name] = inputs / name
         binaries[name].write_bytes(compact((target / 'aarch64-unknown-none/release' / name).read_bytes()))
     run('cargo', 'build', *common, '--target', 'aarch64-unknown-none-softfloat', '-p', 'dross',
@@ -70,7 +74,8 @@ panic = "abort"
         (inputs / 'case').write_text(case)
         bundle = inputs / f'{case}.bundle'
         pack(bundle, [('init', binaries['session-power-fixture']), ('production-init', binaries['init']), ('powerd', binaries['powerd']),
-                      ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case')], include_entropy=False)
+                      ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case'),
+                      ('unixd', binaries['unixd']), ('rootfs.tar', rootfs)], include_entropy=False)
         for cpus in [1, 4]:
             command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', 'hvf', '-cpu', 'host',
                        '-smp', str(cpus), '-m', '1G', '-kernel', str(image), '-initrd', str(bundle), '-nographic',

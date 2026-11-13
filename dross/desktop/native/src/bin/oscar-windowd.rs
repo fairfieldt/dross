@@ -1,13 +1,16 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("windowd bootstrap");
     let _ = sys::close(bootstrap);
-    oscar_desktop_native::windowd::run(b, |server, display| {
+    let status = oscar_desktop_native::windowd::run(b, |server, display| {
         let (canvas, damage) = server.render_damage();
         display.present_damage(canvas, &damage);
         Ok(())
-    })
+    });
+    dross_rt::println!("windowd: ended {status}; the display goes back to the kernel");
+    status
 }

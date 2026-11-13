@@ -19,6 +19,10 @@ def phone_configuration(configuration, display):
         raise ValueError('expected one unmodified desktop session and launcher')
     index = sessions[0]
     lines[index] += ' @keyboard=client/keyboard %mobile=1 %scale=3'
+    # The 6T's camera, as phone.py estimates it. On its side the shell has no layout for it yet.
+    if display['orientation'] == 'portrait':
+        lines[index] += ' %cutout=150x96'
+    lines[launchers[0]] += ' %touch=1'
     lines.insert(index, 'channel keyboard')
     lines.insert(index + 2, 'native oscar-keyboard @keyboard=window '
                  f"%width={display['logical_width']} %screen-height={display['logical_height']}")
