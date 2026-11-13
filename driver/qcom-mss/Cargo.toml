@@ -9,6 +9,7 @@ description = "SDM845 bounded MBA/RMB modem startup and scoped VMID ownership"
 
 [dependencies]
 qcom-mdt = { path = "../qcom-mdt" }
+sha2 = { version = "=0.10.9", default-features = false }
 
 [dev-dependencies]
 qcom-platform = { path = "../../dross/user/qcom-platform" }

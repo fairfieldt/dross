@@ -183,6 +183,14 @@ impl Lu {
         self.stable = self.data.clone();
         self
     }
+    pub fn with_attributed_table(mut self, partitions: &[(&str, u64, u64, u64)]) -> Lu {
+        for (index, block) in self.data.chunks_mut(self.block_size).enumerate() {
+            block.fill((index % 251) as u8 + 1);
+        }
+        gpt::image::write_attributed(&mut self.data, self.block_size, partitions);
+        self.stable = self.data.clone();
+        self
+    }
     pub fn blocks(&self) -> u64 {
         self.sparse.as_ref().map_or((self.data.len() / self.block_size) as u64, |s|s.blocks)
     }

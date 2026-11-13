@@ -35,19 +35,33 @@ fn retain() -> ! {
     }
 }
 
-/// NV snapshot, modem start and WLFW discovery, as the Wi-Fi gate runs them
-/// (ufsd::rfsa). Returns the WLFW session; what keeps it alive is never released.
+/// Firmware (the boot modules if the image has them, else read and sealed from
+/// the active slot's modem partition), then the NV snapshot, modem start and
+/// WLFW discovery as the Wi-Fi gate runs them (ufsd::rfsa). Returns the WLFW
+/// session; what keeps it alive is never released.
 fn bring_up(boot: Bootstrap) -> Option<Handle> {
     use ufsd::{
+        modem_load,
         native::{Registers, sdm845_dma},
         probe::NvStaging,
-        rfsa::{self, Inputs},
+        rfsa::{self, Firmware, Inputs},
     };
-    let inputs = Inputs::from_boot(&boot)?;
+    // Staging is private CPU memory and must exist before any UFS DMA.
     let staging = NvStaging::allocate_native().ok()?;
     let lease = sys::platform_power_acquire(boot.handle("resource/qcom-ufs-power")?).ok()?;
-    let registers = Registers::sdm845(&boot).ok()?;
     let mut space = sdm845_dma(&boot).ok()?;
+    let firmware = match Firmware::from_boot(&boot) {
+        Some(firmware) => firmware,
+        None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, &mut space) {
+            Ok(firmware) => firmware,
+            Err(e) => {
+                println!("modemd: firmware from the modem partition: {e}");
+                return None;
+            }
+        },
+    };
+    let inputs = Inputs::with_firmware(&boot, firmware)?;
+    let registers = Registers::sdm845(&boot).ok()?;
     let started = rfsa::start(&inputs, staging, lease, registers, &mut space, retain)?;
     let session = started.session;
     // The domain, the MSS lease and the sealed backing live as long as the modem.
@@ -79,8 +93,10 @@ impl Modem {
         Self { phase: Phase::Down(Some(boot)), wanted: None, loc: None, closing: None }
     }
 
+    /// The grants are here; the firmware comes from the boot image or the modem partition.
     fn ready(boot: &Bootstrap) -> bool {
-        ufsd::rfsa::Inputs::from_boot(boot).is_some() && boot.handle("resource/qcom-ufs-power").is_some()
+        let placeholder = ufsd::rfsa::Firmware { mba: Handle(0), bundle: Handle(0), wlan: Handle(0) };
+        ufsd::rfsa::Inputs::with_firmware(boot, placeholder).is_some() && boot.handle("resource/qcom-ufs-power").is_some()
     }
 
     /// One turn of the owner's loop. Returns true while the modem needs serving

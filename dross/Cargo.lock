@@ -744,6 +744,7 @@ name = "qcom-mss"
 version = "0.1.0"
 dependencies = [
  "qcom-mdt",
+ "sha2",
 ]
 
 [[package]]
