@@ -23,65 +23,6 @@ impl core::fmt::Display for Guid<'_> {
     }
 }
 
-/// Dross's partition on LUN 0 (probe::gpt_update): prints the table before, the plan and the table after, which the
-/// update has read back block by block and through both copies. Writes only the four table blocks, and only if the
-/// table is exactly the one `plan` was made from.
-pub fn dross_partition(registers: Registers, space: &mut DmaSpace, plan: &crate::gpt_edit::Plan) -> Outcome {
-    use crate::probe::gpt_update::GptUpdate;
-    let control = match Buffer::new(space, CONTROL_BYTES) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("gpt: control allocation refused {e:?}; no DMA requests");
-            return Outcome::Incomplete;
-        }
-    };
-    let (d0, d1) = plan.dross();
-    let (u0, u1) = plan.userdata_after();
-    println!(
-        "gpt: plan lun0 blocks={} userdata {}..={} -> {u0}..={u1}; dross {d0}..={d1} ({} MiB) type={} id={}",
-        plan.lun_blocks,
-        plan.userdata.0,
-        plan.userdata.1,
-        (plan.take * u64::from(plan.block_bytes)) >> 20,
-        Guid(&crate::gpt_edit::DROSS_TYPE),
-        Guid(&plan.unique)
-    );
-    let mut update = match GptUpdate::attach(Hci::new(registers), control, plan) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("gpt: LUN 0 refused {e:?}; nothing written");
-            return Outcome::Retain;
-        }
-    };
-    let result = update.run(plan);
-    let complete = match &result {
-        Ok(done) => {
-            for (when, table) in [("before", &done.before), ("after", &done.after)] {
-                for p in table.iter() {
-                    println!("gpt: {when} {} {}..={} MiB={}", p.name, p.first, p.last, ((p.last - p.first + 1) * u64::from(plan.block_bytes)) >> 20);
-                }
-            }
-            if done.written == 0 {
-                println!("gpt: the table already has the dross partition; nothing written");
-            } else {
-                println!("gpt: wrote {} blocks (backup, then primary), synced, read back and both copies check: PASS", done.written);
-            }
-            true
-        }
-        Err(e) => {
-            println!("gpt: FAIL {e:?}");
-            false
-        }
-    };
-    let stopped = update.finish();
-    println!("gpt: lists={stopped:?}");
-    match (stopped.is_ok() && !update.uncertain(), complete) {
-        (false, _) => Outcome::Retain,
-        (true, true) => Outcome::Complete,
-        (true, false) => Outcome::Incomplete,
-    }
-}
-
 /// `registers` holds the UFS lease; `space` is the Apps/UFS domain its holder installed.
 pub fn all_luns(registers: Registers, space: &mut DmaSpace) -> Outcome {
     let control = match Buffer::new(space, CONTROL_BYTES) {

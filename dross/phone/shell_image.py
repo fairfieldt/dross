@@ -19,9 +19,10 @@ To restart it into Android from the Mac: python3 dross/phone/usb_console.py --re
 Holding power for about 12 s resets it when it answers neither.
 
 Programs and files go on a disk mounted at /disk, with /oscar on it as on a desktop's root disk, so ship.py's
-paths are the same everywhere and the launcher lists what is shipped. The disk is the phone's own `dross`
-partition on UFS (LUN 0, carved from the end of userdata by ufsd's gpt-dross check), served by phone-modemd, which
-owns UFS; fsd formats it the first time it finds no filesystem, and what is shipped or saved survives restarts.
+paths are the same everywhere and the launcher lists what is shipped. The disk is the phone's whole `userdata`
+partition on UFS (LUN 0, Android's data partition as the GPT has it; Dross is the phone's OS), served by
+phone-modemd, which owns UFS. Android's file system on it is cleared the first time, fsd formats it then, and what
+is shipped or saved survives restarts.
 
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
@@ -91,7 +92,7 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
          '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
          '@resource/qcom-mss-start=resource/qcom-mss-start',
          '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
-# The disk's block device, on channel `disk`: phone-modemd serves the `dross` partition (user/phone-modemd/src/
+# The disk's block device, on channel `disk`: phone-modemd serves the `userdata` partition (user/phone-modemd/src/
 # storage.rs) and fsd asks it as `@disk=block`.
 DISK = '@disk=disk'
 DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
@@ -319,16 +320,17 @@ def main():
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until Settings asks. '
                     if a.bluetooth else '')
-                 + 'The phone\'s dross partition (LUN 0, after userdata) as the disk for people\'s files and shipped '
-                 'programs, served by phone-modemd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT extent '
-                 'only; fsd formats it once if it has no filesystem. Elsewhere UFS is read only: the GPT, the modem '
-                 'partition and the NV snapshot. No GPU, no Wi-Fi association.',
+                 + 'The phone\'s userdata partition (LUN 0, the last partition, whole) as the disk for people\'s files '
+                 'and shipped programs, served by phone-modemd: READ(10), WRITE(10) and SYNCHRONIZE CACHE inside its GPT '
+                 'extent only. The first time, Android\'s f2fs or ext4 there has its first 16 blocks zeroed, and fsd '
+                 'formats it. Elsewhere UFS is read only: the GPT, the modem partition and the NV snapshot. No GPU, '
+                 'no Wi-Fi association.',
         'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
             'dwc3d across an unplug and a replug',
-            'fsd on the dross partition and ship.py against a phone; the clean unmount at restart'] if a.probe is None else []),
+            'fsd on the userdata partition and ship.py against a phone; the clean unmount at restart'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')

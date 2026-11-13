@@ -1,8 +1,10 @@
 //! The phone's UFS, owned here: the UFS lease and the Apps/UFS domain are taken when the process starts (the USB
 //! console's bank goes beside that domain), and one controller is shared by the two things that use it.
 //!
-//! - Dross's own disk: LUN 0's `dross` partition (ufsd::probe::dross_disk, READ(10), WRITE(10) and SYNCHRONIZE
-//!   CACHE inside its extent only), served on `disk` with the block protocol that fsd speaks, on a thread of its own.
+//! - Dross's own disk: LUN 0's `userdata` partition, whole (ufsd::probe::userdata_disk: READ(10), WRITE(10) and
+//!   SYNCHRONIZE CACHE inside its extent only), served on `disk` with the block protocol that fsd speaks, on a thread
+//!   of its own. The first time it opens, Android's file system on it is replaced (its first blocks zeroed), so that
+//!   fsd formats it; Dross's own file system is left as it is.
 //! - The modem's start-up (modem.rs), which reads the modem partition and the NV snapshot with probes of its own. It
 //!   borrows the controller: the disk is flushed and its transfer list stopped first, and the disk opens again on
 //!   the next request after the start-up has finished with UFS. fsd waits for that request meanwhile.
@@ -15,8 +17,7 @@ use ufsd::{
     block::{BlockDevice, Channel, REQUEST_BYTES, Server},
     hci::Hci,
     native::{BlockChannel, Buffer, CpuWindow, Registers},
-
-    probe::{CONTROL_BYTES, Probe, dross_disk::DrossDisk, scratch::ScratchWindow},
+    probe::{CONTROL_BYTES, Probe, scratch::ScratchWindow, userdata_disk::UserdataDisk},
 };
 
 /// The window fsd maps, the same memory for the life of the process, whichever disk value is open on it.
@@ -41,7 +42,7 @@ impl ScratchWindow for Window {
     }
 }
 
-type Disk = DrossDisk<Registers, Buffer, Window>;
+type Disk = UserdataDisk<Registers, Buffer, Window>;
 
 pub struct Ufs {
     /// Never dropped: a dropped Apps/UFS domain stays failed until restart, and the USB console's bank is beside it.
@@ -51,6 +52,8 @@ pub struct Ufs {
     disk: Option<Disk>,
     /// The controller's state is unknown (a probe failed mid-request, or did not stop): nothing attaches again.
     broken: bool,
+    /// The disk has been looked at for Android's file system, which happens once per boot.
+    checked: bool,
 }
 // SAFETY: a `Ufs` is only ever reached through `Owner`'s mutex, so one thread at a time uses the controller mapping,
 // the domain and the probe; nothing in it is tied to the thread that made it.
@@ -64,7 +67,7 @@ pub fn take(boot: &Bootstrap) -> Option<(Handle, Owner)> {
     let regs = boot.handle("resource/qcom-ufs-regs")?;
     let lease = sys::platform_power_acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
     let space = ufsd::native::sdm845_dma(boot).inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}")).ok()?;
-    let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false };
+    let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false, checked: false };
     Some((lease, Arc::new(Mutex::new(ufs))))
 }
 
@@ -91,7 +94,7 @@ impl Ufs {
         Some(&mut self.space)
     }
 
-    /// The disk, opened if it isn't: LUN 0 identified and the `dross` extent read from its GPT.
+    /// The disk, opened if it isn't: LUN 0 identified and the `userdata` extent read from its GPT.
     fn disk(&mut self, window: &Window) -> Option<&mut Disk> {
         if self.broken {
             return None;
@@ -112,17 +115,34 @@ impl Ufs {
                 }
             };
             let opened = match probe.identify_lun0() {
-                Ok(_) => DrossDisk::open(probe, window.clone()),
+                Ok(_) => UserdataDisk::open(probe, window.clone()),
                 Err(e) => Err((probe, e)),
             };
             match opened {
-                Ok(disk) => {
+                Ok(mut disk) => {
                     let v = *disk.view();
-                    println!("modemd: disk: LUN 0 blocks {}..={} ({} MiB)", v.first, v.first + v.blocks - 1, (v.blocks * 4096) >> 20);
+                    println!(
+                        "modemd: disk: userdata, LUN 0 blocks {}..={} ({} MiB)",
+                        v.first,
+                        v.first + v.blocks - 1,
+                        (v.blocks * 4096) >> 20
+                    );
+                    if !self.checked {
+                        match disk.replace_android() {
+                            Ok(Some(old)) => println!("modemd: disk: Android's {old:?} cleared; fsd formats a new disk"),
+                            Ok(None) => {}
+                            Err(e) => {
+                                println!("modemd: disk: Android's file system not cleared ({e:?}); not served");
+                                self.broken = disk.uncertain() || disk.stop().is_err();
+                                return None;
+                            }
+                        }
+                        self.checked = true;
+                    }
                     self.disk = Some(disk);
                 }
                 Err((mut probe, e)) => {
-                    println!("modemd: disk: no dross partition to serve ({e:?})");
+                    println!("modemd: disk: no userdata partition to serve ({e:?})");
                     self.broken |= probe.finish().is_err() || probe.uncertain();
                     return None;
                 }
@@ -138,7 +158,7 @@ impl Ufs {
     }
 }
 
-/// Serves `channel` (fsd's `block`) from LUN 0's `dross` partition on a thread of its own, until fsd goes away.
+/// Serves `channel` (fsd's `block`) from LUN 0's `userdata` partition on a thread of its own, until fsd goes away.
 pub fn serve(owner: Owner, channel: Handle) -> bool {
     let window = match CpuWindow::new() {
         Ok(w) => Window(Arc::new(w)),

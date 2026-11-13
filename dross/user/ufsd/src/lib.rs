@@ -8,7 +8,6 @@ use alloc::string::String;
 
 pub mod block;
 pub mod gpt;
-pub mod gpt_edit;
 pub mod modem_fat;
 pub mod hci;
 pub mod qcom;

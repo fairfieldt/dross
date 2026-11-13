@@ -17,10 +17,8 @@ mod nv_snapshot;
 pub use nv_snapshot::{NvSnapshot, NvStaging, PAYLOAD_BLOCKS};
 #[path = "scratch.rs"]
 pub mod scratch;
-#[path = "gpt_update.rs"]
-pub mod gpt_update;
-#[path = "dross_disk.rs"]
-pub mod dross_disk;
+#[path = "userdata_disk.rs"]
+pub mod userdata_disk;
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;
@@ -497,7 +495,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         }
     }
     /// One WRITE(10) of `bytes` (one block, at most SMALL_BYTES) to this probe's LUN. No gate: every caller checks
-    /// the command against its own fence first (gpt_update's sealed blocks, dross_disk's extent).
+    /// the command against its own fence first (userdata_disk's extent).
     fn write_one(&mut self, cdb: &Cdb, bytes: &[u8]) -> Result<()> {
         if bytes.len() > SMALL_BYTES || cdb[0] != scsi::WRITE_10 {
             return Err(Error::Refused(Refusal::Gate));

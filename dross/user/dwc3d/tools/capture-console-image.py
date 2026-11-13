@@ -37,10 +37,10 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'gpt-survey', 'gpt-dross', 'wifi-gate', 'modem-partition', 'adsp-start', 'amp-probe', 'tone',
+p.add_argument('--ufs-check', choices=['nv-inventory', 'gpt-survey', 'wifi-gate', 'modem-partition', 'adsp-start', 'amp-probe', 'tone',
                                       'battery'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
-                    'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; gpt-survey, every LUN\'s GPT read-only (ufsd::survey); gpt-dross, Dross\'s partition carved from the end of userdata on LUN 0 (ufsd::gpt_edit, the only GPT write), with --gpt-*; wifi-gate, the RMTFS '
+                    'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; gpt-survey, every LUN\'s GPT read-only (ufsd::survey); wifi-gate, the RMTFS '
                     'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
                     'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
                     'own thread; amp-probe, that ADSP start, then the 6T TFA9894 revision read with the amplifier left '
@@ -53,13 +53,7 @@ for name in ['mba', 'bundle', 'wlan']:
 p.add_argument('--board-dir', type=Path, help='with --ufs-check wifi-gate: the bdwlan.* files of BOARD-DATA.json')
 p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start, amp-probe or tone: the directory with adsp.mdt and '
                'adsp.b02..b13')
-p.add_argument('--gpt-lun-blocks', type=int, help="with --ufs-check gpt-dross: LUN 0's size in 4096-byte blocks, as surveyed")
-p.add_argument('--gpt-userdata', help='with --ufs-check gpt-dross: FIRST-LAST, userdata now, inclusive, as surveyed')
-p.add_argument('--gpt-take', type=int, help='with --ufs-check gpt-dross: blocks taken from the end of userdata for dross')
 a = p.parse_args()
-gpt_args = [a.gpt_lun_blocks, a.gpt_userdata, a.gpt_take]
-if (a.ufs_check == 'gpt-dross') != all(v is not None for v in gpt_args) or any(v is not None for v in gpt_args) and a.ufs_check != 'gpt-dross':
-    raise SystemExit('--ufs-check gpt-dross takes --gpt-lun-blocks, --gpt-userdata and --gpt-take, and only it does')
 wifi = a.ufs_check == 'wifi-gate'
 # modem-partition: the Wi-Fi gate's grants and board data, with the MBA, modem and wlanmdsp read from the phone's
 # own modem partition and sealed (ufsd::modem_load), never packed here.
@@ -213,11 +207,6 @@ if wifi:
     args += ['@module/mba=firmware/mba', '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp']
     for key, name in [('mba', 'mba.mbn'), ('bundle', 'modem.bundle'), ('wlan', 'wlanmdsp.mbn')]:
         shutil.copyfile(inputs[key], out / name)
-if a.ufs_check == 'gpt-dross':
-    import uuid
-    # A fresh unique GUID for the new entry, kept in the record (and so in results/).
-    args += [f'%gpt-lun-blocks={a.gpt_lun_blocks}', f'%gpt-userdata={a.gpt_userdata}', f'%gpt-take={a.gpt_take}',
-             f'%gpt-unique={uuid.uuid4()}']
 if a.ufs_check == 'battery':
     # The three PMIC read grants the battery reads lie in (driver/pmi8998-battery GRANTS); no control grant.
     args += [f'@resource/{n}=resource/{n}' for n in ['qcom-pmic-revid-read', 'qcom-pmic-charger-read', 'qcom-pmic-fg-read']]
@@ -374,16 +363,7 @@ x = {
                 'of the PMI8998 REVID, fuel gauge (BATT_SOC, BATT_INFO) and SMB2 charger (CHGR, USBIN, MISC) '
                 'registers listed in driver/pmi8998-battery READS: SPMI reads only, through the kernel\'s '
                 'qcom-pmic-revid/charger/fg read grants; no PMIC write, no gauge SRAM access.'
-                if a.ufs_check == 'battery' else '')
-             + (f' Once the console is up, dwc3d writes LUN 0\'s GPT once (ufsd::probe::gpt_update): it reads both '
-                f'copies and, only if they are sound, agree and show userdata at {a.gpt_userdata} ending the usable '
-                f'range of a {a.gpt_lun_blocks}-block LUN, shortens userdata by {a.gpt_take} blocks at its end and adds '
-                'a dross entry (type 4bf2d2b4-c6be-49c9-b187-59f5782decfa, the unique GUID in this config, no '
-                'attributes) over exactly those blocks. It writes the backup entries and header, SYNCHRONIZE CACHE, '
-                'then the primary entries and header, SYNCHRONIZE CACHE, each WRITE(10) checked against the sealed '
-                'block and bytes; it reads every block back and both copies again. A table already edited is left '
-                'alone. Userdata\'s file system is not touched and no longer fits: Android needs its data formatted '
-                'before it can boot normally.' if a.ufs_check == 'gpt-dross' else ''),
+                if a.ufs_check == 'battery' else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
