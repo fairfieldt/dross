@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Stage the phone's Unix root archive: BusyBox, Dropbear and the scripts of the loopback SSH check.
+
+Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The host and
+client keys are made fresh in --out for each image and never leave it: the check only runs `dbclient` to
+127.0.0.1 on the phone. Prints the files it wrote.
+"""
+import argparse
+import io
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'unix'))
+from architecture import ARCHITECTURES  # noqa: E402
+
+SSHD = '''mkdir -p /etc/dropbear
+/usr/sbin/dropbearconvert openssh dropbear /etc/phone-hostkey /etc/dropbear/hostkey >/dev/null 2>&1
+echo "unix: sshd on 127.0.0.1:22"
+exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 127.0.0.1:22
+'''
+# A bounded check: five tries a second apart, then a named failure. Its last line is the stage's result.
+CHECK = '''echo "unix: shell up on $(uname -sm)"
+/usr/sbin/dropbearconvert openssh dropbear /etc/phone-client /tmp/client >/dev/null 2>&1 || { echo "unix: FAIL client key"; exit 1; }
+i=0
+while :; do
+  if out=$(/usr/sbin/dbclient -y -y -i /tmp/client -p 22 root@127.0.0.1 'uname -m; id -u' 2>/tmp/dbclient.err); then break; fi
+  i=$((i+1))
+  if [ $i -ge 5 ]; then echo "unix: FAIL loopback ssh after $i tries: $(cat /tmp/dbclient.err)"; exit 1; fi
+  sleep 1
+done
+set -- $out
+if [ "$1" != aarch64 ] || [ "$2" != 0 ]; then echo "unix: FAIL loopback ssh said: $out"; exit 1; fi
+echo "usb: unix ok, loopback ssh ok ($1, uid $2, try $((i+1)))"
+'''
+
+
+def keys(out):
+    """Fresh ed25519 host and client keys, OpenSSH format, for this image only."""
+    for name in ['phone-hostkey', 'phone-client']:
+        key = out / name
+        if not key.exists():
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'dross-phone-' + name, '-f', str(key)],
+                           check=True)
+    return out / 'phone-hostkey', out / 'phone-client'
+
+
+def stage(unix, out):
+    arch = ARCHITECTURES['aarch64']
+    busybox = unix / 'src/busybox-1.37.0'
+    dropbear = unix / 'src/dropbear-2026.94'
+    host, client = keys(out)
+    archive_path = out / 'rootfs.tar'
+    with tarfile.open(archive_path, 'w', format=tarfile.USTAR_FORMAT) as archive:
+        def data(name, content, mode=0o644, elf=False):
+            if elf:
+                arch.check_elf(content, name)
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = mode
+            archive.addfile(info, io.BytesIO(content))
+        data('bin/busybox', (busybox / 'busybox_unstripped').read_bytes(), 0o755, elf=True)
+        for binary in ['dropbear', 'dropbearkey', 'dropbearconvert', 'dbclient']:
+            data('usr/sbin/' + binary, (dropbear / binary).read_bytes(), 0o755, elf=True)
+        data('etc/phone-hostkey', host.read_bytes(), 0o600)
+        data('etc/phone-client', client.read_bytes(), 0o600)
+        data('root/.ssh/authorized_keys', (out / 'phone-client.pub').read_bytes(), 0o600)
+        data('etc/phone-sshd.sh', SSHD.encode())
+        data('etc/phone-ssh-check.sh', CHECK.encode())
+        data('usr/share/licenses/busybox/LICENSE', (busybox / 'LICENSE').read_bytes())
+        data('usr/share/licenses/dropbear/LICENSE', (dropbear / 'LICENSE').read_bytes())
+        for path in (busybox / 'busybox.links').read_text().splitlines():
+            info = tarfile.TarInfo(path.lstrip('/'))
+            info.type = tarfile.SYMTYPE
+            info.linkname = '/bin/busybox'
+            info.mode = 0o777
+            archive.addfile(info)
+        data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
+        data('etc/group', b'root:x:0:\n')
+        data('etc/shells', b'/bin/sh\n/bin/ash\n')
+        data('etc/os-release', b'NAME=Oscar\nID=oscar\n')
+    return archive_path
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--unix', type=Path, required=True, help='unix/target/aarch64 of this checkout')
+    p.add_argument('--out', type=Path, required=True)
+    a = p.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    print(stage(a.unix.resolve(), a.out.resolve()))
+
+
+if __name__ == '__main__':
+    main()

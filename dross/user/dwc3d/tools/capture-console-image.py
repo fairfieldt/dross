@@ -8,6 +8,10 @@ QUSB2 sequence and starts a high-speed CDC-ACM device (1209:0002). Once a host p
 port it sends the kernel log, from the oldest record kept, as text. At --until-ms on the boot clock
 it leaves the bus and exits, and init reboots before the probe watchdog's bark. Inputs are the
 board DTBs, read from results/; outputs go to --out under target/.
+
+With --unix (plan stage 3) the console runs beside Unix: unixd with a root archive from
+phone/stage_unix.py, unix-netd with no transport (loopback only), Dropbear on 127.0.0.1:22 and a
+bounded dbclient check. init waits for the console to leave the bus before it reboots.
 """
 import argparse
 import hashlib
@@ -25,6 +29,7 @@ p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada 
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 p.add_argument('--until-ms', type=int, default=12000, help='boot-clock time at which the console stops (at most 13000)')
+p.add_argument('--unix', type=Path, help="this checkout's unix/target/aarch64, from unix/build.py --arch aarch64")
 a = p.parse_args()
 if not 3000 <= a.until_ms <= 13000:
     raise SystemExit('--until-ms must leave the console time to run and stop before the 15 s bark')
@@ -62,7 +67,8 @@ registry = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve() 
 
 
 def source(f):
-    return not (any(f.is_relative_to(root / b) for b in ['target', 'dross/target', 'driver/target'])
+    return not (any(f.is_relative_to(root / b) for b in ['target', 'dross/target', 'driver/target', 'dross/unix/target',
+                                                                       'dross/netstack3/target'])
                 or f.is_relative_to(registry) or f.is_relative_to(out))
 
 
@@ -91,6 +97,19 @@ metadata.add(Path(__file__).resolve())
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+unix = a.unix.resolve() if a.unix else None
+if unix:
+    if unix != (root / 'dross/unix/target/aarch64').resolve():
+        raise SystemExit("--unix must be this checkout's unix/target/aarch64")
+    # Built from the pinned sources in unix/build.py; recorded by hash, with the build's manifest.
+    inputs.update({'unixd': unix / 'kernel/aarch64-unknown-none/release/unixd',
+                   'unix-netd': unix / 'native/aarch64-unknown-none/release/unix-netd',
+                   'busybox': unix / 'src/busybox-1.37.0/busybox_unstripped',
+                   'busybox.links': unix / 'src/busybox-1.37.0/busybox.links',
+                   'dropbear': unix / 'src/dropbear-2026.94/dropbear',
+                   'dropbearconvert': unix / 'src/dropbear-2026.94/dropbearconvert',
+                   'dbclient': unix / 'src/dropbear-2026.94/dbclient',
+                   'unix-build-manifest': unix / 'build-manifest.json'})
 input_before = {k: describe(f) for k, f in inputs.items()}
 out.mkdir(parents=True)
 shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
@@ -104,8 +123,26 @@ args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-
         '@resource/system=resource/system', f'%usb-until-ms={a.until_ms}']
 # dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
 # screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
-(out / 'input.conf').write_text(f'check-timeout {a.until_ms + 1500}\nnative-check dwc3d 0 ' + ' '.join(args)
-                                + '\nsleep 500\nreboot\n')
+if unix:
+    import sys
+    sys.path.insert(0, str(root / 'dross/phone'))
+    import stage_unix
+    stage_unix.stage(unix, out)
+    for name in ['unixd', 'unix-netd']:
+        shutil.copyfile(inputs[name], out / name)
+    # The console starts first and runs beside the rest; dwc3d signals `usbdone` when it has left the bus, and init
+    # waits for that before the reboot. Every wait and check is bounded so the reboot still precedes the bark.
+    (out / 'input.conf').write_text(
+        'channel usbdone\nchannel netready\nnetservice netservice\n'
+        'native dwc3d @usbdone=done ' + ' '.join(args) + '\n'
+        'native unix-netd @netservice=service @netready=ready\n'
+        'wait netready 3000\n'
+        'start /bin/busybox sh /etc/phone-sshd.sh\n'
+        'check-timeout 7000\ncheck /bin/busybox 0 sh /etc/phone-ssh-check.sh\n'
+        f'wait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
+else:
+    (out / 'input.conf').write_text(f'check-timeout {a.until_ms + 1500}\nnative-check dwc3d 0 ' + ' '.join(args)
+                                    + '\nsleep 500\nreboot\n')
 env = dict(os.environ, CARGO_NET_OFFLINE='true')
 commands = []
 began = time.time_ns()
@@ -117,13 +154,20 @@ with (out / 'build.log').open('w') as log:
          '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(out / 'cargo-dwc3d')], root / 'dross')
     run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/dwc3d'),
          str(out / 'dwc3d.elf')], root / 'dross')
+    extra = []
+    if unix:
+        extra = ['--module', 'unixd=' + str(out / 'unixd'), '--module', 'unix-netd=' + str(out / 'unix-netd'),
+                 '--module', 'rootfs.tar=' + str(out / 'rootfs.tar')]
     run(['python3', 'phone/build_enchilada.py', '--stock-dtb', str(out / 'stock-input.dtb'),
          '--mainline-dtb', str(out / 'mainline-input.dtb'), '--out', str(out), '--config', str(out / 'input.conf'),
-         '--module', 'dwc3d=' + str(out / 'dwc3d.elf'), '--probe-watchdog'], root / 'dross', CARGO_TARGET_DIR=str(out / 'cargo'))
+         '--module', 'dwc3d=' + str(out / 'dwc3d.elf'), '--probe-watchdog', *extra], root / 'dross',
+        CARGO_TARGET_DIR=str(out / 'cargo'))
 shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
 graphs, unknown, changed = {}, [], []
 for label, base in [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
-                    ('build', out / 'cargo/release'), ('dwc3d', out / 'cargo-dwc3d/aarch64-unknown-none')]:
+                    ('build', out / 'cargo/release'), ('dwc3d', out / 'cargo-dwc3d/aarch64-unknown-none')]
+                   + ([('unixd', unix / 'kernel/aarch64-unknown-none'), ('unix-netd', root / 'dross/netstack3/target/service-build/aarch64/aarch64-unknown-none')]
+                      if unix else []):
     rows = []
     for f in sorted(deps(base)):
         if not source(f):
@@ -142,7 +186,7 @@ for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
 names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
-         'native.bundle', 'dross-enchilada.img', 'build.log']
+         'native.bundle', 'dross-enchilada.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -153,12 +197,16 @@ x = {
     'graphs': graphs, 'metadata': [before[f] for f in sorted(metadata)], 'inputs': input_before,
     'artifacts': artifacts, 'unknown_source_inputs': unknown, 'changed_source_inputs': changed,
     'config': (out / 'input.conf').read_text(),
+    'unix_packages': json.loads((unix / 'build-manifest.json').read_text())['packages'] if unix else None,
     'scope': 'UFS power and Apps SMMU domain (UFS unused); USB power profile 7 (S7A/L1/L12/BOB/L24 and SN11 votes, '
              'GPLL0 vote, USB30_PRIM GDSC, controller reset pulse, master 200 MHz and mock UTMI 19.2 MHz, five '
              'controller branches, ahb2phy branch, QUSB2 PHY reset pulse); private Apps SMMU bank for stream 0x740; '
              'non-cacheable DMA memory; dwc3-qcom UTMI select and VBUS override; DWC3 attach; the handed tree\'s '
              'QUSB2 init sequence and PLL check; Run/Stop; CDC-ACM 1209:0002 serving the kernel log once DTR is '
-             'set; off the bus at usb-until-ms; reboot. No ECM, netd, charger, Type-C or VBUS sensing.',
+             'set; off the bus at usb-until-ms; reboot. No ECM, charger, Type-C or VBUS sensing.'
+             + (' Beside it: unixd and a root archive (static BusyBox 1.37.0, Dropbear 2026.94, keys made for this '
+                'image), unix-netd with no transport (loopback only), Dropbear on 127.0.0.1:22, five dbclient tries '
+                'with uname -m and id -u.' if unix else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
