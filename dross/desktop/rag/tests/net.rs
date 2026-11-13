@@ -498,18 +498,29 @@ fn a_newer_asking_takes_the_place_of_the_one_it_was_waiting_for() {
     let next = queue.take().unwrap();
     assert_eq!(lane(&next.request), Lane::Listing);
     assert!(queue.is_empty());
-    // The groups pane and a thread are each their own; a write is nobody's to replace.
+    // The groups pane's questions are each their own, a thread is one thing, and a
+    // write is nobody's to replace.
     let mut queue = Queue::new();
     for request in [
         Request::Subs,
         Request::Me,
+        Request::Accounts,
         Request::Comments { group: "rust".into(), link: "a".into(), sort: CommentSort::Best },
         Request::Vote { id: "t3_a".into(), dir: Vote::Up },
         Request::Vote { id: "t3_b".into(), dir: Vote::Up },
     ] {
         queue.push(job(request));
     }
-    assert_eq!(queue.len(), 4, "a write is never dropped for a newer one");
+    assert_eq!(queue.len(), 6, "a write is never dropped for a newer one");
+    // Asking the same question again is the one thing that does drop it: the older
+    // answer is already wrong by the time it would come back.
+    let mut queue = Queue::new();
+    queue.push(job(Request::Me));
+    queue.push(job(Request::Subs));
+    queue.push(job(Request::Me));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(lane(&queue.take().unwrap().request), Lane::Groups);
+    assert_eq!(lane(&queue.take().unwrap().request), Lane::Groups);
 }
 
 #[test]

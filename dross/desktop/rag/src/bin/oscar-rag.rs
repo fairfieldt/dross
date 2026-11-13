@@ -163,6 +163,11 @@ fn connector(b: &Bootstrap, network: &NativeNetwork) -> MaybeTls<Socks5<NativeNe
 }
 
 dross_rt::main!(main);
+/// The line the network thread keeps for one exchange (2.4).
+fn note(line: &str) {
+    println!("{line}");
+}
+
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("rag bootstrap");
     let _ = sys::close(bootstrap);
@@ -207,7 +212,16 @@ fn main(bootstrap: Handle) -> i32 {
     // What the last run left, if there is somewhere to have left it (2.6).
     let mut keep = Keeping::open(&b);
     let said = keep.read(store::SETTINGS).unwrap_or_default();
-    let settings = store::Settings::parse(&said);
+    let mut settings = store::Settings::parse(&said);
+    // Where qoi is (1.11): what the last run's Server dialog settled on is what this one
+    // asks at, and what the launcher passed as `rag` is what it falls back to. With
+    // neither the window asks, before anything else, where to ask; with either it opens
+    // the groups. The port is the one the address implies: 443 with certificates to
+    // trust, 80 without.
+    let tls = b.handle("ca").is_some();
+    if settings.server.is_none() {
+        settings.server = b.value("rag").filter(|at| !at.is_empty()).map(String::from);
+    }
     let read = keep.read(store::READ).unwrap_or_default();
     let drafts = keep.read(store::DRAFTS).unwrap_or_default();
     app.restore(&mut ui, &settings);
@@ -220,16 +234,19 @@ fn main(bootstrap: Handle) -> i32 {
     if let Ok(text) = core::str::from_utf8(&drafts) {
         app.load_drafts(text);
     }
-    // Where qoi is, if the launcher knows. Without it every ask says what it couldn't
-    // reach, and File > Server is where a person puts it (1.11).
-    let tls = b.handle("ca").is_some();
-    let where_ = b
-        .value("rag")
-        .filter(|at| !at.is_empty())
+    // Where to ask, from the above; what is already on its way keeps the address it was
+    // asked at (1.11).
+    let where_ = settings
+        .server
+        .as_deref()
         .map(|at| address(at, tls))
         .unwrap_or_default();
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
-    let client = Client::new(connector(&b, &network), where_);
+    let mut client = Client::new(connector(&b, &network), where_);
+    // One line per exchange: what was asked, what came back, how much, how long (2.4).
+    // Nothing else here writes to the log, and none of these lines carries a title, a
+    // name, a body or the query of an address.
+    client.log = Some(note);
     let (replies, arrivals) = channel();
     let net = Net::start(client, move |reply| {
         let _ = replies.send(reply);

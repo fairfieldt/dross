@@ -85,6 +85,22 @@ pub struct Queue {
     waiting: VecDeque<Job>,
 }
 
+/// Whether a newer asking makes an unsent older one not worth doing (2.4).
+///
+/// A list and a thread are one thing whatever they're about: the person has moved on,
+/// so what was on its way is already the wrong answer. Who is signed in, what they are
+/// subscribed to and which accounts there are are three questions, and asking one of
+/// them again doesn't make the others pointless — a window that opens asks all three
+/// at once (1.4, 1.11), and dropping two of them leaves the groups pane forever half.
+fn replaces(old: &Request, newer: &Request) -> bool {
+    use Lane::*;
+    match (lane(old), lane(newer)) {
+        (Listing, Listing) | (Thread, Thread) => true,
+        (Groups, Groups) => core::mem::discriminant(old) == core::mem::discriminant(newer),
+        _ => false,
+    }
+}
+
 impl Queue {
     pub fn new() -> Self {
         Self::default()
@@ -95,13 +111,12 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
-    /// Adds a job. A newer groups, listing or thread takes the place of the one it was
-    /// waiting for: the user asked again, and the older answer is already wrong.
+    /// Adds a job. A newer listing or thread takes the place of the one it was waiting
+    /// for, and so does a newer asking of the same question about the groups pane:
+    /// the user asked again, and the older answer is already wrong.
     pub fn push(&mut self, job: Job) {
         let asked = lane(&job.request);
-        if matches!(asked, Lane::Groups | Lane::Listing | Lane::Thread) {
-            self.waiting.retain(|old| lane(&old.request) != asked);
-        }
+        self.waiting.retain(|old| !replaces(&old.request, &job.request));
         // A picture goes behind what's waiting, and behind anything that comes after it
         // too: it is the one thing that may wait.
         if asked == Lane::Picture {
