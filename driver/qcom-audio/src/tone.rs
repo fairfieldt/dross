@@ -61,6 +61,11 @@ pub const PEAK: i16 = 8231;
 /// setting comes from audio2-source-comparison-1.json in the same directory.
 pub const MAX_PEAK: i16 = 8231;
 const _: () = assert!(PEAK <= MAX_PEAK);
+/// The OnePlus 6T's level, -18 dBFS: 32768 x 10^(-18/20) = 4125. Its TFA9894
+/// at speaker gain code 4 played the -12 dBFS tone louder than the 6 does
+/// ("that was pretty loud", fajita-tone-2), so its tone is 6 dB lower.
+pub const PEAK_TFA9894: i16 = 4125;
+const _: () = assert!(PEAK_TFA9894 <= MAX_PEAK);
 /// 20 ms linear fade in and out.
 pub const FADE_FRAMES: usize = 960;
 
@@ -703,7 +708,15 @@ const WAVE: [i16; 48] = [
 /// Bytes `offset..offset + out.len()` of the mapping (`fill_pcm` in pieces, so
 /// the kernel needs no buffer as large as the tone). Both must be whole frames.
 pub fn pcm_at(offset: usize, out: &mut [u8]) -> Result<()> {
-    if offset % 4 != 0 || out.len() % 4 != 0 || offset.checked_add(out.len()).is_none_or(|end| end > MAPPING_BYTES) {
+    pcm_at_peak(offset, out, PEAK)
+}
+/// As `pcm_at`, with the sine scaled to `peak` (at most PEAK).
+pub fn pcm_at_peak(offset: usize, out: &mut [u8], peak: i16) -> Result<()> {
+    if offset % 4 != 0
+        || out.len() % 4 != 0
+        || offset.checked_add(out.len()).is_none_or(|end| end > MAPPING_BYTES)
+        || !(0..=PEAK).contains(&peak)
+    {
         return Err(Error::Invalid);
     }
     let frames = PCM_BYTES / 4;
@@ -711,7 +724,8 @@ pub fn pcm_at(offset: usize, out: &mut [u8]) -> Result<()> {
         let frame = offset / 4 + i;
         let sample = if frame < frames {
             let envelope = frame.min(frames - 1 - frame).min(FADE_FRAMES) as i32;
-            (i32::from(WAVE[frame % 48]) * envelope / FADE_FRAMES as i32) as i16
+            let wave = i32::from(WAVE[frame % 48]) * i32::from(peak) / i32::from(PEAK);
+            (wave * envelope / FADE_FRAMES as i32) as i16
         } else {
             0
         };

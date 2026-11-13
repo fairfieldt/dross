@@ -599,3 +599,30 @@ fn tone_2_last_reply_decodes_as_the_clock_off_success() {
     assert_eq!(tx.last(), Some(&(Stage::ClockOff, 100 + 13)));
     assert_eq!(t.cleanup_failures().0, 0);
 }
+
+/// The 6T's tone: the same sine and fades 6 dB lower, -18 dBFS.
+#[test]
+fn the_6t_tone_is_the_same_sine_six_db_lower() {
+    assert_eq!(tone::PEAK_TFA9894, 4125);
+    assert!((20.0 * (f64::from(tone::PEAK_TFA9894) / 32768.0).log10() + 18.0).abs() < 0.01);
+    let mut quiet = vec![0u8; tone::MAPPING_BYTES];
+    for (i, chunk) in quiet.chunks_mut(16_384).enumerate() {
+        tone::pcm_at_peak(i * 16_384, chunk, tone::PEAK_TFA9894).unwrap();
+    }
+    let samples: Vec<i16> = quiet.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+    assert_eq!(samples.iter().map(|s| s.unsigned_abs()).max(), Some(4125));
+    // Mid-tone, one period follows 4125 sin(2 pi k / 48) within the table's
+    // rounding and the integer scaling's truncation.
+    for (i, s) in samples[2 * 960..2 * 1008].iter().step_by(2).enumerate() {
+        let expected = 4125.0 * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin();
+        assert!((f64::from(*s) - expected).abs() <= 1.5, "{i}");
+    }
+    // At PEAK it is the 6's tone, byte for byte; above PEAK it is refused.
+    let mut loud = vec![0u8; 16_384];
+    let mut six = vec![0u8; 16_384];
+    tone::pcm_at_peak(0, &mut loud, tone::PEAK).unwrap();
+    tone::pcm_at(0, &mut six).unwrap();
+    assert_eq!(loud, six);
+    assert_eq!(tone::pcm_at_peak(0, &mut [0; 4], tone::PEAK + 1), Err(Error::Invalid));
+    assert_eq!(tone::pcm_at_peak(0, &mut [0; 4], -1), Err(Error::Invalid));
+}

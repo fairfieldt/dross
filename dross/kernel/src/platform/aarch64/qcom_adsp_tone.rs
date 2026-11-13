@@ -128,6 +128,11 @@ impl RunningSession {
             crate::println!("qcom-tone: FAIL no speaker amplifier admitted; nothing played");
             return Err(Error::NotSupported);
         };
+        // The 6's level, or the 6T's 6 dB lower (tone::PEAK_TFA9894).
+        let (peak, dbfs) = match amp {
+            speaker::Amp::Max98927 => (tone::PEAK, -12),
+            speaker::Amp::Tfa9894 => (tone::PEAK_TFA9894, -18),
+        };
         let deadline = inner.custody.deadline()?;
         let end = started.saturating_add(TONE_BUDGET_NS).min(deadline.saturating_sub(TONE_END_MARGIN_NS));
         if end < started.saturating_add(TONE_MIN_NS) {
@@ -171,7 +176,7 @@ impl RunningSession {
         pcm.resize(CHUNK, 0);
         for offset in (0..tone::MAPPING_BYTES).step_by(CHUNK) {
             let piece = &mut pcm[..CHUNK.min(tone::MAPPING_BYTES - offset)];
-            tone::pcm_at(offset, piece).map_err(kernel)?;
+            tone::pcm_at_peak(offset, piece, peak).map_err(kernel)?;
             memory.write(offset as u64, piece)?;
         }
         drop(pcm);
@@ -384,7 +389,7 @@ impl RunningSession {
         }
         if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
-                "qcom-tone: PASS {} ms 1 kHz at -12 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
+                "qcom-tone: PASS {} ms 1 kHz at {dbfs} dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
                 tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
             );
             return Ok(());
