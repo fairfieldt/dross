@@ -23,7 +23,7 @@ fn private_endpoint_authority_is_not_in_request_bytes() {
         assert!(Authority::Observe.permits(domain, Operation::ReadState));
     }
     assert!(Authority::Audio.permits(Domain::Gpio, Operation::ReadState));
-    for domain in [Domain::AudioDma, Domain::Mca1] {
+    for domain in [Domain::AudioDma, Domain::Mca1, Domain::Mca2] {
         assert!(Authority::Audio.permits(domain, Operation::EnsureOn));
         assert!(!Authority::Wifi.permits(domain, Operation::EnsureOn));
         assert!(!Authority::Observe.permits(domain, Operation::EnsureOn));
@@ -40,7 +40,7 @@ fn exact_request_shape_and_finite_caller_deadline_are_required() {
     assert_eq!(Request::decode(&b, 1, 1), None);
     assert_eq!(Request::decode(&b[..31], 0, 1), None);
     assert_eq!(Request::decode(&b, 0, request().deadline), None);
-    for (i, value) in [(0, 0), (4, 2), (6, 6), (8, 0), (24, 1)] {
+    for (i, value) in [(0, 0), (4, 2), (6, 7), (8, 0), (24, 1)] {
         let mut changed = b;
         changed[i] = value;
         assert_eq!(Request::decode(&changed, 0, 1), None);

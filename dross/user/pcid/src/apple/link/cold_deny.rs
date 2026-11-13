@@ -6,6 +6,8 @@ use super::cold_progress::{self as progress, Stage};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     RetainedMap,
+    /// Retained mapping followed by the BCM4387 firmware bring-up.
+    Wifi,
     ColdDeny,
     ColdDenyProgress,
     ColdTopology,
@@ -14,7 +16,7 @@ pub enum Mode {
     ColdPassive1Progress,
 }
 impl Mode {
-    pub fn cold(self) -> bool { self != Self::RetainedMap }
+    pub fn cold(self) -> bool { !matches!(self, Self::RetainedMap | Self::Wifi) }
     pub fn topology(self) -> bool {
         matches!(self, Self::ColdTopology | Self::ColdTopologyProgress | Self::ColdPassive1 | Self::ColdPassive1Progress)
     }
@@ -36,6 +38,7 @@ impl Mode {
 pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
     match (value, dma, deny) {
         (None, 1, 0) => Some(Mode::RetainedMap),
+        (Some("wifi"), 1, 0) => Some(Mode::Wifi),
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
         (Some("cold-deny-progress"), 0, 1) => Some(Mode::ColdDenyProgress),
         (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),

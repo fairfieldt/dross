@@ -119,7 +119,7 @@ impl Engine {
     }
     pub fn udp_connect(&mut self, id: SocketId, remote: Option<IpEndpoint>) -> Result<(), Error> {
         let i = self.datagram_index(id)?;
-        if remote.is_some_and(|r| !self.link && !self.is_local_ip(r)) {
+        if remote.is_some_and(|r| !self.reaches(r.family()) && !self.is_local_ip(r)) {
             return Err(Error::NoRoute);
         }
         if remote.is_none() {
@@ -188,7 +188,7 @@ impl Engine {
         let remote = remote
             .or(self.datagrams[i].remote)
             .ok_or(Error::NotConnected)?;
-        if !self.link && !self.is_local_ip(remote) {
+        if !self.reaches(remote.family()) && !self.is_local_ip(remote) {
             return Err(Error::NoRoute);
         }
         // Keep UDP from filling core's much larger loopback queue between
@@ -408,11 +408,24 @@ impl Engine {
             }
         })
     }
-    pub(super) fn udp_link_down(&mut self) {
+    /// Connected sockets of one family that reach other hosts, when the link that carries that family goes down.
+    pub(super) fn udp_link_down(&mut self, family: Family) {
         for i in 0..self.datagrams.len() {
             if self.datagrams[i]
                 .remote
-                .is_some_and(|r| !self.is_local_ip(r))
+                .is_some_and(|r| r.family() == family && !self.is_local_ip(r))
+            {
+                self.datagrams[i].error = Some(Error::NoRoute);
+            }
+        }
+    }
+    /// Connected sockets from one link's address to other hosts, when that link goes down.
+    pub(super) fn udp_link_lost(&mut self, address: [u8; 4]) {
+        for i in 0..self.datagrams.len() {
+            let id = self.datagrams[i].id;
+            let remote = self.datagrams[i].remote;
+            if remote.is_some_and(|r| !self.is_local_ip(r))
+                && matches!(self.udp_local_addr(id), Ok(IpEndpoint::V4(e)) if e.address == address)
             {
                 self.datagrams[i].error = Some(Error::NoRoute);
             }

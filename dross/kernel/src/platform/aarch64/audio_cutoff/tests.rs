@@ -422,8 +422,8 @@ fn j413_muted_init_window_is_bounded_and_expiry_records_its_cut() {
     let start = io.now;
     c.begin_muted_init(1, e, &mut io).unwrap();
     let d = c.deadline().unwrap();
-    // 200 ms window minus the 4.001 ms IRQ/critical/SDZ/tick reserve.
-    assert_eq!(d - start, 200_000_000 - 4_001_000);
+    // 250 ms window minus the 4.001 ms IRQ/critical/SDZ/tick reserve.
+    assert_eq!(d - start, 250_000_000 - 4_001_000);
     assert!(io.high);
     assert_eq!(c.init_high_ns(), start);
     io.now = d + 5_750;
@@ -464,4 +464,42 @@ fn revoke_records_its_cut_without_a_deadline_overrun() {
     assert!(!io.high);
     let cut = c.last_cut().unwrap();
     assert_eq!((cut.reason, cut.deadline_ns), (Reason::Revoke, Some(d)));
+}
+#[test]
+fn j413_lease_renews_from_contiguous_captures_and_cuts_after_the_last() {
+    let mut c = Core::new(QualifiedLimits::j413_muted_init());
+    let mut io = Io::new();
+    let e = c.prepare_epoch(1, &mut io).unwrap();
+    c.begin_muted_init(1, e, &mut io).unwrap();
+    let high = io.now;
+    // Amplifier init, then two contiguous 4096-frame captures at 48 kHz.
+    let first = high + 130_000_000;
+    let mut start = first;
+    for (sequence, len) in [(1, 85_333_333), (2, 85_333_334)] {
+        io.now = start + len + 3_000_000;
+        let f = Feedback {
+            sequence,
+            command_serial: sequence + 10,
+            started_ns: start,
+            completed_ns: start + len,
+            gains_observed_ns: start + len + 2_000_000,
+            gain_mask: 15,
+        };
+        let r = c.renew(1, e, f, &mut io).unwrap();
+        assert_eq!(r.deadline_ns, Some(start + len + 250_000_000 - 4_001_000));
+        start += len;
+    }
+    assert_eq!(c.phase(), Phase::Protected);
+    // A gap between captures is not contiguous feedback: cut at once.
+    io.now = start + 100_000_000;
+    let gap = Feedback {
+        sequence: 3,
+        command_serial: 20,
+        started_ns: start + 1,
+        completed_ns: start + 1 + 85_333_333,
+        gains_observed_ns: start + 90_000_000,
+        gain_mask: 15,
+    };
+    assert_eq!(c.renew(1, e, gap, &mut io), Err(Error::Feedback));
+    assert!(!io.high);
 }
