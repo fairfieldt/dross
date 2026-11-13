@@ -7,8 +7,9 @@
 //! volume in effect is within the model's per-speaker limit, sense is live,
 //! gains read back as commanded and no documented fault latch is set. Once the
 //! model admits the test volume, the amplifiers play a low-level tone.
-//! When the finite feedback custody is used up, renewal stops and the kernel
-//! cuts AP88. Sense samples go only to the model; only derived values are logged.
+//! Spans recycle through the custody ring for LEASE_NS; then renewal stops and
+//! the kernel cuts AP88. Sense samples go only to the model; only derived
+//! values are logged.
 use super::*;
 use crate::{
     codec,
@@ -20,6 +21,13 @@ use dross_abi::audio_cutoff as op;
 /// full scale at the 18.5 dBV amplifier level (tens of mV, a few mW).
 const UNMUTE_DVC: u8 = 0x28;
 const TONE_AMPLITUDE: f64 = 0.1;
+/// Continuous model-gated lease length, then a planned stop and kernel cut.
+const LEASE_NS: u64 = 120_000_000_000;
+/// The tone plays for this many periods (about 2 s), then silence while the
+/// amplifiers stay active and the model keeps deciding.
+const TONE_PERIODS: u64 = 24;
+/// Log every period at first, then one summary line per this many periods.
+const LOG_EVERY: u64 = 50;
 /// RX fill: distinguishes "DMA never wrote" from "the line carried zeros".
 const FILL: i16 = 0x7f7f;
 /// Clean and invalidate the CPU cache over a DMA range (EL0 DC CIVAC, UCI set).
@@ -406,8 +414,8 @@ impl Owner {
                 say("sense ring error; no renewal");
                 renewing = false;
             }
-            if ring & (1 << 8) == 0 && k < crate::periods::PERIODS as u64 && renewing {
-                let slot = k * sense::PERIOD_BYTES;
+            if ring & (1 << 8) == 0 && renewing {
+                let slot = (k % sense::PERIODS as u64) * sense::PERIOD_BYTES;
                 civac(rx.ptr + slot, sense::PERIOD_BYTES);
                 let samples = unsafe {
                     core::slice::from_raw_parts((rx.ptr + slot) as *const i16, (sense::PERIOD_BYTES / 2) as usize)
@@ -439,23 +447,28 @@ impl Owner {
                     }
                 }
                 let observed = sys::clock();
+                // The block is in the model request: refill, clean and republish the span.
+                unsafe { core::slice::from_raw_parts_mut((rx.ptr + slot) as *mut i16, samples.len()).fill(FILL) };
+                civac(rx.ptr + slot, sense::PERIOD_BYTES);
+                let republished = client.publish_one(&mut fifo, sys::clock());
                 k += 1;
                 let attenuation = decision.as_ref().map(|d| d.0.attenuation_mb);
                 let sensed = stats.as_ref().is_some_and(live);
                 let faulted = latch_values.iter().any(|l| l.faulted());
                 let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
                 let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
-                dross_rt::println!(
+                let verbose = k <= 4 || k % LOG_EVERY == 0 || k == TONE_PERIODS + 1;
+                if verbose { dross_rt::println!(
                     "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",
                     modeled - now,
                     latch_values.map(|l| l.raw),
                     last_deadline as i64 - observed as i64
-                );
+                ); }
                 let decision = match decision {
-                    Ok(d) if sensed && quiet && !faulted && gain_mask == 15 => d,
+                    Ok(d) if sensed && quiet && !faulted && gain_mask == 15 && republished.is_ok() => d,
                     other => {
                         dross_rt::println!(
-                            "audio-lease: no renewal (model {:?}, live {sensed}, faulted {faulted}, gains {gain_mask:#x}); muting, kernel cut follows",
+                            "audio-lease: no renewal at period {k} (model {:?}, live {sensed}, faulted {faulted}, gains {gain_mask:#x}, republish {republished:?}); muting, kernel cut follows",
                             other.map(|d| d.0.attenuation_mb)
                         );
                         renewing = false;
@@ -479,7 +492,9 @@ impl Owner {
                 };
                 match sys::audio_cutoff_renew(cutoff, epoch, &f) {
                     Ok(d) => {
-                        dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
+                        if verbose {
+                            dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
+                        }
                         last_deadline = d;
                     }
                     Err(e) => {
@@ -510,8 +525,14 @@ impl Owner {
                     dvc = UNMUTE_DVC;
                     unmuted = true;
                 }
-                if k == crate::periods::PERIODS as u64 {
-                    say("feedback custody used up: no further renewal, kernel cut follows");
+                if unmuted && k == TONE_PERIODS {
+                    // Silence from here on; the amplifiers stay active.
+                    unsafe { core::ptr::write_bytes(tx.ptr as *mut u8, 0, tx_bytes) };
+                    civac(tx.ptr, tx_bytes as u64);
+                    say("tone ends; amplifiers stay active on silence");
+                }
+                if observed >= anchor + LEASE_NS {
+                    dross_rt::println!("audio-lease: planned stop after {k} model-gated periods; kernel cut follows");
                     renewing = false;
                 }
             }
