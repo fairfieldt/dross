@@ -74,6 +74,7 @@ name = "audiod"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]
@@ -1706,6 +1707,20 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-quake",
+]
+
+[[package]]
+name = "oscar-recorder"
+version = "0.1.0"
+dependencies = [
+ "audiod",
+ "dross-rt",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
