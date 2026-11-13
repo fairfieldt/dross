@@ -14,6 +14,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <spawn.h>
@@ -184,10 +186,17 @@ static void netlink_checks(void){
  char byte;check("netlink has nothing unasked",recv(s,&byte,1,MSG_DONTWAIT)==-1&&errno==EAGAIN);
  struct{struct nlmsghdr h;struct ifinfomsg i;}change={.h={.nlmsg_len=sizeof(change),.nlmsg_type=RTM_NEWLINK,.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK,.nlmsg_seq=8}};
  char reply[256];int got=send(s,&change,sizeof(change),0)==sizeof(change)?recv(s,reply,sizeof(reply),0):-1;
- check("netlink refuses changes",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-EOPNOTSUPP);
+ check("netlink refuses a change to no link",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-ENODEV);
+ change.i.ifi_index=1;change.i.ifi_change=IFF_UP;change.h.nlmsg_seq=9;
+ got=send(s,&change,sizeof(change),0)==sizeof(change)?recv(s,reply,sizeof(reply),0):-1;
+ check("netlink changes only added links",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-EOPNOTSUPP);
+ const unsigned char any[4]={0};int found_route=0;
+ check("netlink lists routes",netlink_dump(s,RTM_GETROUTE,RTM_NEWROUTE,(const char*)any,0,&found_route)>=0);
  close(s);
- s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK};
- check("netlink can't listen for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==-1&&errno==EOPNOTSUPP);close(s);
+ s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK|RTMGRP_IPV4_RULE};
+ socklen_t named=sizeof(group);
+ check("netlink listens for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==0&&getsockname(s,(struct sockaddr*)&group,&named)==0&&group.nl_groups==(RTMGRP_LINK|RTMGRP_IPV4_RULE));
+ int member=RTNLGRP_IPV4_ROUTE;check("netlink joins a group",setsockopt(s,SOL_NETLINK,NETLINK_ADD_MEMBERSHIP,&member,sizeof member)==0);close(s);
  check("netlink is route only",socket(AF_NETLINK,SOCK_RAW,NETLINK_GENERIC)==-1&&errno==EPROTONOSUPPORT);
 }
 static void many_messages_checks(void){
@@ -309,6 +318,7 @@ static void icmp_checks(void){
   check("BusyBox ping needs root",as_user(command)==0);
  }else puts("unix: skip BusyBox ping: no /usr/bin/ping (ship.py --net-tools installs it)");
 }
+#include "tun.c"
 static void namespace_checks(void) {
  char path[64];int count;
  for(count=0;count<4096;count++){snprintf(path,sizeof(path),"/tmp/entry-%d",count);int fd=open(path,O_CREAT|O_WRONLY,0600);if(fd<0)break;close(fd);}
@@ -438,7 +448,7 @@ int main(int argc,char **argv) {
  #if defined(__x86_64__)
  check("Go's runtime and net package",run("/bin/gocheck 10.0.2.15/24")==0);
 #endif
- flock_checks();network_checks();icmp_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
+ flock_checks();network_checks();icmp_checks();tun_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  // Without staged identities, which a network boot won't carry, they're made here from this boot's entropy.
  int staged=access("/etc/test-hostkey",F_OK)==0;

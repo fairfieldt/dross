@@ -30,6 +30,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if let Some(result) = pty::open(p, &path, flags) {
         return result;
     }
+    if let Some(result) = super::tun::open(p, &path, flags) {
+        return result;
+    }
     // A descriptor's file again (libgpud_drm hands RADV its buffer memfd as /proc/self/fd/N); it shares the
     // offset, unlike Linux, which opens the file anew.
     if let Some(fd) = path

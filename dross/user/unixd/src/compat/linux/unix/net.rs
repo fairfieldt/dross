@@ -17,6 +17,17 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// A new channel to netd's ONET service: `ONET`, `kind` and three zero bytes, then `payload`, with the other end. This end.
+pub(super) fn open(kind: u8, payload: &[u8]) -> Result<Arc<ChannelEnd>, Errno> {
+    let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
+    let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
+    let mut request = alloc::vec![b'O', b'N', b'E', b'T', kind, 0, 0, 0];
+    request.extend_from_slice(payload);
+    service
+        .write(Message::new(request, alloc::vec![Entry::new(Object::Channel(b))]))
+        .map_err(|_| EAGAIN)?;
+    Ok(endpoint)
+}
 /// What SO_SNDBUF and SO_RCVBUF read as before a program sets them: netd's TCP window, 1 MiB.
 const BUFFER_DEFAULT: u64 = 1 << 20;
 /// SO_SNDBUF, SO_RCVBUF and their FORCE forms: which of `Socket::buffers`.
@@ -113,7 +124,7 @@ impl Drop for Guard<'_> {
     }
 }
 impl Socket {
-    fn with_endpoint(endpoint: Arc<ChannelEnd>, kind: Kind) -> Self {
+    pub(super) fn with_endpoint(endpoint: Arc<ChannelEnd>, kind: Kind) -> Self {
         Self {
             endpoint,
             busy: WaitCell::new(false),
@@ -133,23 +144,25 @@ impl Socket {
         matches!(self.kind, Kind::Ping | Kind::Raw)
     }
     fn new(kind: Kind) -> Result<Arc<Self>, Errno> {
-        let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
-        let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
-        service
-            .write(Message::new(
-                match kind {
-                    Kind::Tcp => b"ONET\x01\0\0\0".to_vec(),
-                    Kind::Udp => b"ONET\x02\0\0\0".to_vec(),
-                    Kind::Ping | Kind::Raw => b"ONET\x03\0\0\0".to_vec(),
-                },
-                alloc::vec![Entry::new(Object::Channel(b))],
-            ))
-            .map_err(|_| EAGAIN)?;
+        let endpoint = open(
+            match kind {
+                Kind::Tcp => 1,
+                Kind::Udp => 2,
+                Kind::Ping | Kind::Raw => 3,
+            },
+            &[],
+        )?;
         let socket = Arc::new(Self::with_endpoint(endpoint, kind));
         socket.rpc(0, &[])?;
         Ok(socket)
     }
-    fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
+    pub(super) fn endpoint(&self) -> &Arc<ChannelEnd> {
+        &self.endpoint
+    }
+    pub(super) fn dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+    pub(super) fn rpc(&self, op: u32, bytes: &[u8]) -> Result<Message, Errno> {
         if self.dead.load(Ordering::Acquire) {
             return Err(5);
         }
@@ -378,6 +391,8 @@ pub(super) struct Interface {
     pub prefix: u8,
     pub mtu: u32,
     pub address: [u8; 4],
+    /// The default route's next hop, zero if none.
+    pub gateway: [u8; 4],
 }
 pub(super) fn interface() -> Option<Interface> {
     let reply = Socket::new(Kind::Udp).ok()?.rpc(14, &[]).ok()?;
@@ -388,6 +403,7 @@ pub(super) fn interface() -> Option<Interface> {
         prefix: info[7],
         mtu: u32::from_le_bytes(info[8..12].try_into().ok()?),
         address: info[12..16].try_into().ok()?,
+        gateway: info[16..20].try_into().ok()?,
     })
 }
 fn get(p: &Process, fd: u64) -> Result<Arc<Socket>, Errno> {
