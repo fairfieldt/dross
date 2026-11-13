@@ -47,7 +47,7 @@ class Grants(unittest.TestCase):
             self.assertEqual(sorted(re.findall(r'@([^=\s]+)=', config(mode))), sorted(names), mode)
 
     def test_every_name_a_program_asks_for_is_given_by_the_modes_that_run_it(self):
-        for program in ['buttonscheck', 'indicatorcheck', 'pmiccheck']:
+        for program in ['buttonscheck', 'indicatorcheck', 'pmiccheck', 'buttonsd']:
             source = (HERE / program / 'src/main.rs').read_text()
             asked = set(re.findall(r'"((?:resource|hardware)/[a-z0-9-]+)"', source)) - {'hardware/qcom-tlmm-gpio'}
             modes = [m for m, p in SPEC['program'].items() if p == program]
