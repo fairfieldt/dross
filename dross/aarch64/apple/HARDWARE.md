@@ -494,9 +494,18 @@ under the run's primary results.
   sets up all four amplifiers in mute (TDM slots per macaudio) by +135 ms and
   starts sense capture on ADMAC 11. Each contiguous 4096-frame capture with four
   gain readbacks renews the lease (first with 22 ms to spare, four in all); after
-  a planned stop the kernel cuts AP88 2.6µs past the deadline. Sense values were
-  all zero in mute; the cause is being separated. Only derived sense values are
-  logged. Evidence: `audio/lease-native-1/acceptance.json`.
+  a planned stop the kernel cuts AP88 2.6µs past the deadline. Evidence:
+  `audio/lease-native-1/acceptance.json`.
+- [x] Live I/V sense under the lease, amplifiers active at muted volume.
+  Native133 powers the amplifiers' V/I sense (PWR_CTRL bits 3/4) and keeps all
+  amplifier interrupts masked: the owner has no AP11 handler, and an unmasked
+  one starved the system in Native128. All eight sense channels are live
+  (RMS 7–33 counts, peaks ≤139). After two muted renewals the amplifiers go
+  active with DVC read back at mute and zero samples; three more renewals pass
+  the live-sense gate, then the kernel cuts AP88 2.7µs past the deadline. With
+  sense dead (Native117) the gate refused renewal and the kernel cut AP88. Only
+  derived sense values are logged; audio boots end with the SMC restart.
+  Evidence: `audio/lease-native-5/acceptance.json`, `lease-native-2/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
