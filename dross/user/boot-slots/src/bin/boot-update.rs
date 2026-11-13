@@ -8,6 +8,11 @@
 //!   confirm | revert       a trial booted OK | failed: see boot-slots
 //!   rollback | clear       the manual rollback marker
 //!   check-write            writes, reads back and removes dross/write-check.txt; the slots stay as they were
+//!   apply                  the service's mode: if the user's files hold .dross-boot/update/pending (one line: the
+//!                          image's SHA-256, then `trial` for a trial), installs .dross-boot/update/boot.bin, writes
+//!                          .dross-boot/update/result and removes the staged image; with nothing pending it only
+//!                          logs the slots, so an ordinary boot writes nothing to the boot partition
+//! Files come from `@files` (an fsd directory) or `@view` (a broker view with `files:files`).
 //! It logs one `boot-update: ...` result line and exits 0 on success.
 #![no_std]
 #![no_main]
@@ -21,7 +26,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
-    protocol::filesystem::{Directory, open_flags::READ},
+    protocol::{directory, filesystem::{Directory, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}}, schema},
     sys,
 };
 dross_rt::main!(main);
@@ -126,12 +131,35 @@ fn sha256_of(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The user's files: `@files`, or the `files` service through the broker view `@view`.
+fn files(boot: &Bootstrap) -> Outcome<Directory> {
+    if let Some(files) = boot.handle("files") {
+        // SAFETY: the bootstrap's handle, used only here.
+        return Directory::new(unsafe { OwnedHandle::from_raw(files) }).map_err(|e| format!("files: {e:?}"));
+    }
+    let view = boot.handle("view").ok_or("no @files or @view")?;
+    // SAFETY: the bootstrap's handle, used only here.
+    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let mut last = None;
+    for _ in 0..150 {
+        match broker.connect("files", schema::PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon()) {
+            Ok(connection) => return Directory::new(connection.endpoint).map_err(|e| format!("files: {e:?}")),
+            Err(error) => last = Some(error),
+        }
+        dross_rt::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!("files service: {last:?}"))
+}
+
 fn install(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let path = boot.value("image").ok_or("install needs %image")?;
     let sha256 = boot.value("sha256").and_then(sha256_of).ok_or("install needs %sha256 (64 hex digits)")?;
-    let files = boot.handle("files").ok_or("install needs @files")?;
-    // SAFETY: the bootstrap's handle, used only here.
-    let mut root = Directory::new(unsafe { OwnedHandle::from_raw(files) }).map_err(|e| format!("files: {e:?}"))?;
+    let mut root = files(boot)?;
+    install_from(&mut root, path, sha256, boot.value("trial") == Some("1"), fs)
+}
+
+fn install_from(root: &mut Directory, path: &str, sha256: [u8; 32], trial: bool,
+                fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let mut file = root.open(path, READ, soon()).map_err(|e| format!("{path}: {e:?}"))?;
     let size = file.info(soon()).map_err(|e| format!("{path}: {e:?}"))?.size;
     let mut at = 0u64;
@@ -149,10 +177,48 @@ fn install(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) 
         Ok(filled)
     };
     let started = sys::clock();
-    let status = boot_slots::install(fs, size, sha256, &mut source, boot.value("trial") == Some("1"))?;
+    let status = boot_slots::install(fs, size, sha256, &mut source, trial)?;
     let ms = (sys::clock() - started) / 1_000_000;
     println!("boot-update: installed {size} bytes from {path} in {ms} ms");
     Ok(status)
+}
+
+const PENDING: &str = ".dross-boot/update/pending";
+const STAGED: &str = ".dross-boot/update/boot.bin";
+const RESULT: &str = ".dross-boot/update/result";
+
+fn write_file(root: &mut Directory, path: &str, text: &str) -> Result<(), FileError> {
+    let mut file = root.open(path, WRITE | CREATE | TRUNCATE, soon())?;
+    file.write_all(0, text.as_bytes(), soon())?;
+    file.sync(soon())
+}
+
+/// Installs a staged image if one is pending; otherwise only reports. The result and the outcome go to RESULT.
+fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
+    let mut root = files(boot)?;
+    let pending = match root.open(PENDING, READ, soon()) {
+        Ok(mut file) => String::from_utf8(file.read_to_end(256, soon()).map_err(|e| format!("{PENDING}: {e:?}"))?)
+            .map_err(|_| String::from("pending is not text"))?,
+        Err(FileError::NotFound) => {
+            println!("boot-update: nothing pending");
+            return Ok(boot_slots::status(fs));
+        }
+        Err(error) => return Err(format!("{PENDING}: {error:?}")),
+    };
+    let mut words = pending.split_whitespace();
+    let sha256 = words.next().and_then(sha256_of).ok_or("pending: no SHA-256")?;
+    let trial = words.next() == Some("trial");
+    // Take the request first, so a failure isn't retried at every start.
+    let _ = root.remove(PENDING, soon());
+    let outcome = install_from(&mut root, STAGED, sha256, trial, fs);
+    let text = match &outcome {
+        Ok(status) => format!("installed {pending}: {status:?}\n"),
+        Err(error) => format!("failed {pending}: {error}\n"),
+    };
+    let _ = write_file(&mut root, RESULT, &text);
+    let _ = root.remove(STAGED, soon());
+    let _ = root.sync(soon());
+    outcome
 }
 
 fn run(boot: &Bootstrap) -> Outcome<Status> {
@@ -168,6 +234,7 @@ fn run(boot: &Bootstrap) -> Outcome<Status> {
         "rollback" => boot_slots::rollback(&fs),
         "clear" => boot_slots::clear(&fs),
         "check-write" => boot_slots::check_write(&fs),
+        "apply" => apply(boot, &fs),
         other => Err(format!("unknown %command={other}")),
     };
     fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
