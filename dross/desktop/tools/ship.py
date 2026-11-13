@@ -183,6 +183,9 @@ def built(name, build, directory, *, env=None):
 def put(host, path, content, keep=False, mode=None):
     """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
     digest = hashlib.sha256(content).hexdigest()
+    # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
+    # the launcher reads the file it names.
+    path = remote(host, f'if [ -L {path} ]; then readlink -f {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
     folder, name = path.rsplit('/', 1)
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
