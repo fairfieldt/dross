@@ -51,6 +51,20 @@ const SESSION_TAIL_MS: u64 = 11_000;
 /// How often the session step runs: a pet needs 2 s since the last one, and a step must start with 2 s left.
 const STEP_MS: u64 = 500;
 
+/// A power lease, asked for again for up to 3 s while the coordinator or the boot guard is at another holder's turn
+/// (Busy, ShouldWait): a session has several programs acquiring as it starts.
+fn acquire(power: Handle) -> Result<Handle, dross_rt::Error> {
+    let give_up = sys::after_ms(3000);
+    loop {
+        match sys::platform_power_acquire(power) {
+            Err(dross_rt::Error::Busy | dross_rt::Error::ShouldWait) if sys::clock() < give_up => {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 struct Region {
     base: u64,
     length: u64,
@@ -226,7 +240,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
         && boot.value("ufs-check").is_some()
     {
         // Kept, with its domain, for the side check after Run/Stop.
-        let lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
+        let lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
         let space = step(
             "Apps SMMU domain",
             DmaSpace::platform(dma, group, 4096).map_err(|_| Error::Power("Apps SMMU domain")),
@@ -235,7 +249,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     } else if let (Some(power), Some(dma), Some(group)) =
         (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
     {
-        let _lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
+        let _lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
         step(
             "Apps SMMU domain",
             sys::raw(dross_rt::abi::sys::DMA_DOMAIN_CREATE, [dma.0 as u64, group, 0, 0, 0, 0])
@@ -246,7 +260,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     let usb_dma = step("USB grants", required(boot, "resource/qcom-usb-dma"))?;
     let group = step("USB grants", boot.value_u64("qcom-usb-dma-group").ok_or(Error::Power("qcom-usb-dma-group")))?;
     println!("usb: power");
-    let _lease = step("USB power", sys::platform_power_acquire(power).map_err(|_| Error::Power("USB power")))?;
+    let _lease = step("USB power", acquire(power).map_err(|_| Error::Power("USB power")))?;
     println!("usb: map");
     let mut qscratch = step("map", Region::map(boot, "resource/qcom-usb-qscratch", qcom::QSCRATCH_BASE, qcom::QSCRATCH_BYTES))?;
     let mut phy = step("map", Region::map(boot, "resource/qcom-usb-phy", qcom::QUSB2_BASE, qcom::QUSB2_BYTES))?;

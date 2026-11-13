@@ -69,11 +69,15 @@ USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-d
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
        '@resource/system=resource/system']
+# The Bluetooth controller's patch and configuration, as phone/plans/bluetooth.md pins them: the files of the OTA's
+# bluetooth partition image, the same on both phones' images.
+BT_FIRMWARE = {'crbtfw21': ('image/crbtfw21.tlv', 217676, 'd2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862'),
+               'crnv21': ('image/crnv21.bin', 4619, '12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b')}
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
 
 
-def configuration(board, probe_ms):
+def configuration(board, probe_ms, bluetooth=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
@@ -85,19 +89,27 @@ def configuration(board, probe_ms):
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
-        end = [f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
                      *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
-        'channel tcp6', 'netservice netservice',
+        'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
         # The service broker. Programs reach what a machine has through it; here the location service's place is
         # kept for the modem owner (phone-modemd @locadmin=services), which is not in this image yet, so GPS says
-        # there is no receiver.
-        'broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location',
+        # there is no receiver. Bluetooth's owner registers on its own admin end.
+        'broker @locadmin=admin/location @services=view/desktop '
+        + ('@btadmin=admin/bluetooth %rules/desktop=location/control:location,bluetooth/control:bluetooth'
+           if bluetooth else '%rules/desktop=location/control:location'),
         'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
+        # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
+        # nothing until something asks for power.
+        *(['native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
+           '@module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 '
+           f'%bt-patch-bytes={BT_FIRMWARE["crbtfw21"][1]} %bt-nvm-bytes={BT_FIRMWARE["crnv21"][1]} '
+           f'%session-ms={session_ms}'] if bluetooth else []),
         # The phone's fixed link-local address on the cable; nothing is routed beyond it.
         'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
         '@tcp6=native/network',
@@ -133,6 +145,9 @@ def main():
     p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB; it names the board')
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
+    p.add_argument('--bluetooth', type=Path, metavar='IMAGE',
+                   help="the OTA's bluetooth partition image (FAT): adds Bluetooth's owner, btd, with the controller's "
+                        'patch and configuration from it, checked against their pinned hashes')
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
@@ -155,7 +170,13 @@ def main():
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
-    (out / 'input.conf').write_text(configuration(board, a.probe))
+    if a.bluetooth:
+        inputs['bluetooth'] = a.bluetooth.resolve()
+        for name, (path, length, digest) in BT_FIRMWARE.items():
+            subprocess.run(['mcopy', '-i', str(inputs['bluetooth']), '::' + path, str(out / name)], check=True)
+            if (out / name).stat().st_size != length or sha(out / name) != digest:
+                p.error(f'{path} in {a.bluetooth} is not the pinned file')
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -186,6 +207,9 @@ def main():
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
+        if a.bluetooth:
+            run([*cargo, '--manifest-path', 'phone/btcheck/Cargo.toml', '--bin', 'phone-btd',
+                 '--target-dir', str(out / 'cargo-btd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
@@ -193,6 +217,8 @@ def main():
                    module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
                    module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
                    f'rootfs.tar={out / "rootfs.tar"}',
+                   *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
+                      *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
@@ -204,7 +230,8 @@ def main():
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-buttonsd.elf', 'tcp6-relay.elf', 'unixd.elf',
-             'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP]]
+             'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
@@ -224,6 +251,8 @@ def main():
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
                     'kernel renews. Nothing ends the boot but a reset (hold power about 12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
+                 + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
+                    'this image asks yet. ' if a.bluetooth else '')
                  + 'No GPU, Wi-Fi or storage.',
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',

@@ -16,7 +16,7 @@
 //! Bootstrap: `services`, a broker admin connection on which it registers `bluetooth/control`;
 //! `resource/qcom-bt-power`; `firmware/crbtfw21` and `firmware/crnv21` with their lengths
 //! `%bt-patch-bytes` and `%bt-nvm-bytes`; `%session-ms` (default 12000, inside a boot without a
-//! USB session; at most 600000); `done`, optional.
+//! USB session; at most 600000; 0 for a phone in normal use, which has no end); `done`, optional.
 //!
 //! In a session (init.conf), with the modules `btd` (this program), `crbtfw21`, `crnv21` and
 //! `serviced` (the broker):
@@ -71,7 +71,11 @@ fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => {
             let started = sys::clock();
-            let session_ms = boot.value_u64("session-ms").unwrap_or(FINITE_MS).min(SESSION_MAX_MS);
+            // `%session-ms=0` is a phone in normal use (phone/WATCHDOG.md): no end. The figure is only large.
+            let session_ms = match boot.value_u64("session-ms") {
+                Some(0) => u64::MAX / 4000,
+                asked => asked.unwrap_or(FINITE_MS).min(SESSION_MAX_MS),
+            };
             let code = run(&boot, started, session_ms);
             if let Some(done) = boot.handle("done") {
                 let _ = sys::channel_write(done, b"done", &[]);
@@ -121,7 +125,11 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> i32 {
         }
     };
     let mut platform = Phone { authority, lease: None, server, at_ready: None };
-    println!("serving bluetooth/control for {} s; Bluetooth off", session_ms / 1000);
+    if session_ms > SESSION_MAX_MS {
+        println!("serving bluetooth/control; Bluetooth off");
+    } else {
+        println!("serving bluetooth/control for {} s; Bluetooth off", session_ms / 1000);
+    }
     let end_us = started / 1000 + session_ms * 1000;
     let mut service = Service::new(Radio::new(Files { patch, nvm }, entropy), end_us);
     while !service.step(&mut platform) {}
