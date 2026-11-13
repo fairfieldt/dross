@@ -8,8 +8,12 @@
 
 extern crate alloc;
 
+pub mod age;
 pub mod api;
+pub mod model;
+pub mod read;
 pub mod reddit;
 pub mod request;
+pub mod rows;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));

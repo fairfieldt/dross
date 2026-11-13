@@ -2,3 +2,72 @@
 
 # The link a hidden passage of a post or a comment stands behind, until it is opened (1.7).
 spoiler = {{Spoiler}}
+
+# Ages, not dates (1.2). The short form is what fits at the end of a list row: "3 h",
+# "2 d" (1.5). The long one is what a thread says where there is room for the words.
+age_now = {{now}}
+age_short_minutes = {{{$count :number} m}}
+age_short_hours = {{{$count :number} h}}
+age_short_days = {{{$count :number} d}}
+age_short_months = {{{$count :number} mo}}
+age_short_years = {{{$count :number} y}}
+
+age_long_now = {{just now}}
+age_long_minutes = .input {$count :number}
+  .match $count
+  one {{{$count} minute ago}}
+  * {{{$count} minutes ago}}
+
+age_long_hours = .input {$count :number}
+  .match $count
+  one {{{$count} hour ago}}
+  * {{{$count} hours ago}}
+
+age_long_days = .input {$count :number}
+  .match $count
+  one {{{$count} day ago}}
+  * {{{$count} days ago}}
+
+age_long_months = .input {$count :number}
+  .match $count
+  one {{{$count} month ago}}
+  * {{{$count} months ago}}
+
+age_long_years = .input {$count :number}
+  .match $count
+  one {{{$count} year ago}}
+  * {{{$count} years ago}}
+
+# The post list (1.5). The detail line is built from these parts with ` · ` between them,
+# in the order 1.5 gives.
+detail_points = .input {$count :number}
+  .match $count
+  one {{{$count} point}}
+  * {{{$count} points}}
+
+detail_comments = .input {$count :number}
+  .match $count
+  one {{{$count} comment}}
+  * {{{$count} comments}}
+
+detail_new = .input {$count :number}
+  .match $count
+  one {{{$count} new}}
+  * {{{$count} new}}
+
+pinned = {{Pinned}}
+nsfw = {{NSFW}}
+kind_picture = {{Picture}}
+kind_gallery = {{Gallery}}
+kind_video = {{Video}}
+
+load_more = {{Load more posts}}
+loading_posts = {{Loading…}}
+no_posts = {{No posts.}}
+no_unread_posts = {{No unread posts.}}
+
+# The groups pane (1.4).
+group_front = {{Front page}}
+group_all = {{All}}
+heading_subscribed = {{Subscribed}}
+heading_other = {{Other}}

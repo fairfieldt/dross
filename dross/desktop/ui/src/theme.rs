@@ -26,6 +26,9 @@ pub struct Theme {
     pub accent: u32,
     /// Text that goes somewhere when used. It has to read on the face and on paper, which the accent doesn't.
     pub link: u32,
+    /// Text that warns: what a program marks rather than removes. Dark enough for the
+    /// face and the paper both, and not a color a control is drawn in.
+    pub red: u32,
     pub tooltip: u32,
 }
 impl Default for Theme {
@@ -49,6 +52,7 @@ impl Default for Theme {
             terminal_ink: Desktop::TERMINAL_TEXT,
             accent: Desktop::TAB,
             link: 0x1a3f8f,
+            red: 0x8a1c1c,
             tooltip: 0xf7e9b0,
         }
     }

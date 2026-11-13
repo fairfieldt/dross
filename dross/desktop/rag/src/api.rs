@@ -144,12 +144,20 @@ fn number(value: &Value, key: &str) -> Option<i64> {
 }
 /// A count that can't be negative.
 fn count(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
+    count_of(value.get(key)?)
+}
+/// A count that can't be negative, from a value that is the count itself.
+pub fn count_of(field: &Value) -> Option<u64> {
+    field.as_u64()
 }
 /// A time in seconds since 1970, which comes as a float. Nothing outside a plausible
 /// range is a thing Reddit says.
 fn seconds(value: &Value, key: &str) -> Option<i64> {
-    let field = value.get(key)?;
+    seconds_of(value.get(key)?)
+}
+/// A time in seconds, from a value that is the time itself. `read` finds these in the
+/// file it keeps, where a mark is an array rather than an object.
+pub fn seconds_of(field: &Value) -> Option<i64> {
     let whole = field
         .as_i64()
         .or_else(|| field.as_f64().map(|f| f as i64))?;
@@ -412,6 +420,11 @@ pub struct Post {
     pub selftext: String,
 }
 impl Post {
+    /// A post a moderator pinned, either by sticking it or by distinguishing it (1.5).
+    pub fn pinned(&self) -> bool {
+        self.stickied || self.distinguished != Distinguished::None
+    }
+
     /// A link post is one whose `hint` is `link`, or whose domain isn't its own page (2.2).
     pub fn is_link(&self) -> bool {
         self.kind == Kind::Link || !self.domain.starts_with("self.")
@@ -675,7 +688,12 @@ fn base36(id: &str) -> bool {
 
 /// A fullname of one kind, which is what a post's `id` and a comment's `parent_id` are.
 fn named<'a>(value: &'a Value, key: &str, prefix: &str) -> Option<&'a str> {
-    let id = text(value, key, MAX_NAME)?;
+    named_id(text(value, key, MAX_NAME)?, prefix)
+}
+
+/// A fullname of one kind, on its own rather than as a field of something: `read` keeps
+/// posts by theirs, and a key is only as good as the name it is.
+pub fn named_id<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
     (id.strip_prefix(prefix).is_some_and(base36)).then_some(id)
 }
 
