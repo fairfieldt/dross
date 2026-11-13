@@ -15,7 +15,7 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
 use core::time::Duration;
-use oscar_http::{Connector, Error};
+use oscar_http::{Connector, Error, Phases, pool::Pool};
 
 /// A JSON reply no bigger than this (2.4). A page of posts is a few hundred KiB;
 /// anything near a megabyte more than that isn't the answer.
@@ -196,9 +196,9 @@ pub fn failed(why: &Error) -> Failure {
         Error::Protocol("body too long") => Failure::TooBig,
         // A body that ended before its length, or a head that never came: the peer
         // stopped answering, which is the connection dropping (1.11).
-        Error::Protocol("short HTTP body" | "short HTTP chunk" | "no response from the server") => {
-            Failure::Unreachable
-        }
+        Error::Protocol("short HTTP body" | "short HTTP chunk") => Failure::Unreachable,
+        // The connection ended before an answer: the same thing from the other side.
+        Error::Closed => Failure::Unreachable,
         // The head wasn't HTTP at all.
         Error::Protocol(_) => Failure::Unreadable,
         // Nothing here asks without waiting; if it ever does, it's a dropped connection.
@@ -213,10 +213,34 @@ fn timed_out(why: &str) -> bool {
     words.contains("timed out") || words.contains("timeout") || words.contains("would block")
 }
 
-/// One line for the log: what was asked, what came back, how much, how long (2.4).
-/// Never a title, a name, a body or the query of an address — none of those are here.
-pub fn said(request: &Request, status: u16, bytes: usize, millis: u64) -> String {
-    format!("rag: {} {status} {bytes}B {millis}ms", kind(request))
+/// What one exchange took, in whole milliseconds, in the same parts for every kind of
+/// request. `connect` is zero when the connection was one already had, which is the one
+/// number that says whether keeping them is working; `waiting` is the server thinking,
+/// and `body` is the wire. Together they say where the time went without being argued
+/// about (2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub connect: u64,
+    pub waiting: u64,
+    pub body: u64,
+    pub reused: bool,
+}
+
+/// One line for the log: what was asked, what came back, how much, how long, and where
+/// that long went (2.4). Never a title, a name, a body or the query of an address —
+/// none of those are here.
+pub fn said(request: &Request, status: u16, bytes: usize, millis: u64, cost: Cost) -> String {
+    let Cost {
+        connect,
+        waiting,
+        body,
+        reused,
+    } = cost;
+    let held = if reused { "kept" } else { "new" };
+    format!(
+        "rag: {} {status} {bytes}B {millis}ms {held} connect {connect}ms wait {waiting}ms body {body}ms",
+        kind(request)
+    )
 }
 /// The line for a request that never got a status.
 pub fn said_failed(request: &Request, why: &Failure, millis: u64) -> String {
@@ -267,11 +291,14 @@ pub fn tag(why: &Failure) -> &'static str {
     }
 }
 
-/// Carries requests out over `connector`, always to one address.
+/// Carries requests out over connections that are kept to one address, so that the
+/// second request to a server isn't a second TCP handshake and a second TLS handshake.
+///
+/// It never asks again for something a server was seen to receive. A connection that had
+/// been kept and has since been closed is not that: nobody read the request, so sending
+/// it again on a fresh connection is asking once.
 pub struct Client<C: Connector> {
-    connector: C,
-    /// `HOST:PORT`: what the `Host` header says, and what is connected to.
-    address: String,
+    pool: Pool<C>,
     /// How long to wait for each part of an exchange (2.4). A test asks for a short one.
     pub timeouts: oscar_http::Timeouts,
     /// Nanoseconds on a clock that only goes forward, for the log's milliseconds.
@@ -283,8 +310,7 @@ pub struct Client<C: Connector> {
 impl<C: Connector> Client<C> {
     pub fn new(connector: C, address: String) -> Self {
         Self {
-            connector,
-            address,
+            pool: Pool::new(connector, address, platform::clock),
             timeouts: oscar_http::Timeouts {
                 connect: CONNECT,
                 read: ANSWER,
@@ -295,21 +321,24 @@ impl<C: Connector> Client<C> {
         }
     }
     pub fn address(&self) -> &str {
-        &self.address
+        self.pool.address()
     }
     /// Where to ask next. An address that doesn't answer is found out by the Server
     /// dialog, which then sets this (1.11).
     pub fn set_address(&mut self, address: String) {
-        self.address = address;
+        self.pool.set_address(address);
     }
     /// One request, start to finish. This waits for the network, so it belongs on the
-    /// network thread and nowhere else. It never retries (2.4).
+    /// network thread and nowhere else. It never asks a server twice for what it was
+    /// seen to receive (2.4); a connection that had gone quiet in the meantime is not
+    /// that, and is asked again on a fresh one.
     pub fn ask(&mut self, job: &Job) -> Answer {
         let began = (self.clock)();
-        // What came back on the wire, for the log line (2.4). A request that never got
-        // an answer has none to say.
+        // What came back on the wire, and what each part of it cost, for the log line
+        // (2.4). A request that never got an answer has neither to say.
         let mut read = 0;
-        let answer = self.once(&job.request, &mut read);
+        let mut cost = Cost::default();
+        let answer = self.once(&job.request, &mut read, &mut cost);
         let millis = ((self.clock)().saturating_sub(began)) / 1_000_000;
         if let Some(log) = self.log {
             match &answer {
@@ -320,19 +349,28 @@ impl<C: Connector> Client<C> {
                         (Some(status), _) => (status, read),
                         (None, _) => (0, 0),
                     };
-                    log(&said(&job.request, status, bytes, millis));
+                    log(&said(&job.request, status, bytes, millis, cost));
                 }
             }
         }
         answer
     }
 
-    fn once(&mut self, request: &Request, read: &mut usize) -> Answer {
+    fn once(&mut self, request: &Request, read: &mut usize, cost: &mut Cost) -> Answer {
+        // Out of time is said by the clock, not by the peer's words for it: a host's TCP
+        // and dross's describe the same wait in different sentences.
+        fn late(why: &Error, began: u64, now: u64, allowed: Duration) -> Failure {
+            if now.saturating_sub(began) >= allowed.as_nanos() as u64 {
+                Failure::TimedOut
+            } else {
+                failed(why)
+            }
+        }
         // A request whose names aren't names was never going to be understood (2.2).
         let Some(exchange) = request.exchange() else {
             return Answer::Failed(Failure::Unreadable);
         };
-        if self.address.is_empty() {
+        if self.pool.address().is_empty() {
             return Answer::Failed(Failure::NoServer);
         }
         let mut headers: Vec<(&str, &str)> = vec![("Accept", exchange.accept)];
@@ -348,33 +386,44 @@ impl<C: Connector> Client<C> {
             headers: &headers,
             body: exchange.body.as_deref().map(str::as_bytes),
         };
-        let began = (self.clock)();
-        let sending = oscar_http::send(&mut self.connector, &self.address, &wire, self.timeouts);
-        // Out of time is said by the clock, not by the peer's words for it: a host's TCP
-        // and dross's describe the same wait in different sentences.
-        let late = |why: &Error| {
-            if (self.clock)().saturating_sub(began) >= self.timeouts.read.as_nanos() as u64 {
-                Failure::TimedOut
-            } else {
-                failed(why)
-            }
+        let now = self.clock;
+        let allowed = self.timeouts.read;
+        let began = now();
+        let sending = self.pool.send(&wire, self.timeouts);
+        let exchange = match sending {
+            Ok(exchange) => exchange,
+            Err(why) => return Answer::Failed(late(&why, began, now(), allowed)),
         };
-        let mut response = match sending {
-            Ok(response) => response,
-            Err(why) => return Answer::Failed(late(&why)),
+        let Phases {
+            connect,
+            waiting,
+            reused,
+        } = exchange.phases;
+        *cost = Cost {
+            connect: connect / 1_000_000,
+            waiting: waiting / 1_000_000,
+            body: 0,
+            reused,
         };
+        let mut response = exchange.response;
         let status = response.status();
         let limit = if lane(request) == Lane::Picture {
             MAX_PICTURE
         } else {
             MAX_JSON
         };
-        match response.read_to_end(limit) {
+        let body_began = now();
+        let body = response.read_to_end(limit);
+        cost.body = now().saturating_sub(body_began) / 1_000_000;
+        // The connection goes back for the next request when the answer ended where its
+        // length said it would, and is closed otherwise.
+        self.pool.return_response(response);
+        match body {
             Ok(bytes) => {
                 *read = bytes.len();
                 interpret(request, status, &bytes)
             }
-            Err(why) => Answer::Failed(late(&why)),
+            Err(why) => Answer::Failed(late(&why, began, now(), allowed)),
         }
     }
 }

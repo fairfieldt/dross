@@ -181,6 +181,11 @@ def main():
     parser.add_argument('--no-build', action='store_true')
     parser.add_argument('--keys', action='store_true', help='drive it after the first screen')
     parser.add_argument('--anon', action='store_true', help='answer /api/me with no account')
+    parser.add_argument(
+        '--close',
+        action='store_true',
+        help='have the server hang up after every answer, as qoi does today',
+    )
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -194,7 +199,7 @@ def main():
 
     log = out / 'requests.log'
     log.unlink(missing_ok=True)
-    server, _ = fake_qoi.start(0, args.anon, log)
+    server, _ = fake_qoi.start(0, args.anon, log, args.close)
     port = server.server_address[1]
     print(f'fake qoi on 127.0.0.1:{port}', flush=True)
 

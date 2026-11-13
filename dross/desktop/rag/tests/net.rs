@@ -9,17 +9,19 @@ use oscar_http::host::HostNetwork;
 use oscar_rag::{
     api::{self, ApiError, Code, Kind},
     net::{self, Client, Job, Lane, Queue, interpret, lane},
-    request::{Answer, CommentSort, Failure, Request, SearchSort, Sort, Submit, Top, UserSort, Vote},
+    request::{
+        Answer, CommentSort, Failure, Request, SearchSort, Sort, Submit, Top, UserSort, Vote,
+    },
 };
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        mpsc::{RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// What one connection gets: a whole response, or nothing at all, or only part of one.
@@ -61,46 +63,66 @@ impl Server {
             // Never blocking on anything for long: a server told to be silent holds its
             // connection, and a thread stuck in `accept` would never hear the test ends.
             socket.set_nonblocking(true).unwrap();
-            loop {
+            'server: loop {
                 match over.recv_timeout(Duration::from_millis(20)) {
                     Err(RecvTimeoutError::Timeout) => {}
                     _ => return,
                 }
-                let Ok((mut peer, _)) = socket.accept() else { continue };
+                let Ok((mut peer, _)) = socket.accept() else {
+                    continue;
+                };
                 // A connection from a nonblocking listener is nonblocking too; reading
-                // its request to the end needs that not to be so.
+                // its request needs that not to be so.
                 peer.set_nonblocking(false).unwrap();
-                let mut bytes = Vec::new();
-                let mut piece = [0; 8192];
-                let began = Instant::now();
-                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") && began.elapsed() < Duration::from_secs(5) {
-                    match peer.read(&mut piece) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => bytes.extend_from_slice(&piece[..count]),
+                // And it answers again on a connection the client kept, as qoi does:
+                // what is recorded is one entry per request, not per connection.
+                // Nothing more to read is this connection ending, not the server: the
+                // next one is still asked.
+                while let Some(head) = reads(&mut peer, &over) {
+                    let said = head.lines().next().unwrap_or_default().to_string();
+                    asked.lock().unwrap().push(head);
+                    let reply = reply(&said);
+                    if reply.silence {
+                        // Hold it open, so that only the client's own time ends it.
+                        *held.lock().unwrap() = Some(peer);
+                        continue 'server;
+                    }
+                    let body = reply.body.as_bytes();
+                    let length = if reply.cut {
+                        body.len() + 4096
+                    } else {
+                        body.len()
+                    };
+                    let line = format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {length}\r\n\r\n",
+                        reply.status
+                    );
+                    if peer.write_all(line.as_bytes()).is_err()
+                        || (!reply.cut && peer.write_all(body).is_err())
+                    {
+                        break 'server;
+                    }
+                    if peer.flush().is_err() {
+                        break;
+                    }
+                    if reply.cut {
+                        // An answer that stops short of its own length leaves nowhere to
+                        // start a next request from, so this hangs up on it.
+                        break;
                     }
                 }
-                let head = String::from_utf8_lossy(&bytes).into_owned();
-                let said = head.lines().next().unwrap_or_default().to_string();
-                asked.lock().unwrap().push(head);
-                let reply = reply(&said);
-                if reply.silence {
-                    // Hold it open, so that only the client's own time ends it.
-                    *held.lock().unwrap() = Some(peer);
-                    continue;
-                }
-                let body = reply.body.as_bytes();
-                let length = if reply.cut { body.len() + 4096 } else { body.len() };
-                let line = format!("HTTP/1.1 {} X\r\nContent-Length: {length}\r\n\r\n", reply.status);
-                let _ = peer.write_all(line.as_bytes());
-                if !reply.cut {
-                    let _ = peer.write_all(body);
-                }
-                let _ = peer.flush();
             }
         });
-        Server { address, seen, stop, hold: waiting, thread: Some(handle) }
+        Server {
+            address,
+            seen,
+            stop,
+            hold: waiting,
+            thread: Some(handle),
+        }
     }
-    /// What was asked, in order, one entry per connection.
+    /// What was asked, in order: one entry per request, however few connections they
+    /// came over.
     fn asked(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
@@ -131,12 +153,68 @@ impl Drop for Server {
     }
 }
 
+/// One request off the wire, head and body both, or nothing when the client has gone.
+///
+/// A connection that is kept says nothing between requests; that is waited out quietly,
+/// with the test's own ending checked in between, so that a connection nobody is using
+/// doesn't hold the server's thread past the test.
+fn reads(peer: &mut TcpStream, over: &Receiver<()>) -> Option<String> {
+    let _ = peer.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut piece = [0; 8192];
+    let head = loop {
+        match peer.read(&mut piece) {
+            Ok(0) => return None,
+            Err(why) if matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                match over.try_recv() {
+                    Err(TryRecvError::Empty) => continue,
+                    _ => return None,
+                }
+            }
+            Err(_) => return None,
+            Ok(count) => {
+                bytes.extend_from_slice(&piece[..count]);
+                if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (at, bytes.len());
+                }
+            }
+        }
+    };
+    // The body belongs to this request. Left on the wire it would be read as the next.
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut want = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut have = bytes[head.0 + 4..head.1].len();
+    while have < want {
+        match peer.read(&mut piece) {
+            Ok(0) => break,
+            Ok(count) => {
+                have += count;
+                want = want.min(have);
+            }
+            Err(_) => break,
+        }
+    }
+    Some(text)
+}
+
 fn job(request: Request) -> Job {
-    Job { id: 1, generation: 1, request }
+    Job {
+        id: 1,
+        generation: 1,
+        request,
+    }
 }
 
 fn said(body: impl Into<String>) -> Reply {
-    Reply { status: 200, body: body.into(), ..Reply::default() }
+    Reply {
+        status: 200,
+        body: body.into(),
+        ..Reply::default()
+    }
 }
 
 /// The answers are the same fixtures `tests/api.rs` reads, so a shape is said once.
@@ -172,7 +250,12 @@ fn refused() -> &'static str {
 }
 
 fn listing(group: &str) -> Request {
-    Request::Listing { group: group.into(), sort: Sort::Hot, t: Top::All, after: None }
+    Request::Listing {
+        group: group.into(),
+        sort: Sort::Hot,
+        t: Top::All,
+        after: None,
+    }
 }
 
 /// Whether an answer is one to a write.
@@ -182,7 +265,12 @@ fn is_write(answer: &Answer) -> bool {
 
 /// The path a request was asked for, of the last connection.
 fn asked_path(server: &Server) -> String {
-    server.last().split(' ').nth(1).unwrap_or_default().to_string()
+    server
+        .last()
+        .split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .to_string()
 }
 
 // --- every endpoint, on the wire ---
@@ -206,11 +294,20 @@ fn every_reading_request_is_a_get_to_the_path_it_describes() {
         (Request::Subs, "/api/subs"),
         (listing("rust"), "/api/r/rust?sort=hot&limit=25"),
         (
-            Request::Listing { group: "rust".into(), sort: Sort::Top, t: Top::Week, after: Some("t3_z".into()) },
+            Request::Listing {
+                group: "rust".into(),
+                sort: Sort::Top,
+                t: Top::Week,
+                after: Some("t3_z".into()),
+            },
             "/api/r/rust?sort=top&t=week&after=t3_z&limit=25",
         ),
         (
-            Request::User { name: "seaofbroccoli".into(), sort: UserSort::New, after: None },
+            Request::User {
+                name: "seaofbroccoli".into(),
+                sort: UserSort::New,
+                after: None,
+            },
             "/api/user/seaofbroccoli?sort=new&limit=25",
         ),
         (
@@ -224,7 +321,11 @@ fn every_reading_request_is_a_get_to_the_path_it_describes() {
             "/api/search?q=nested%20closures&sub=rust&sort=new&limit=25",
         ),
         (
-            Request::Comments { group: "rust".into(), link: "z1".into(), sort: CommentSort::Best },
+            Request::Comments {
+                group: "rust".into(),
+                link: "z1".into(),
+                sort: CommentSort::Best,
+            },
             "/api/r/rust/comments/z1?sort=best",
         ),
         (
@@ -237,13 +338,25 @@ fn every_reading_request_is_a_get_to_the_path_it_describes() {
             },
             "/api/more?link=z1&parent=t1_c1&ids=c2,c3&sort=top",
         ),
-        (Request::About { group: "rust".into() }, "/api/r/rust/about"),
+        (
+            Request::About {
+                group: "rust".into(),
+            },
+            "/api/r/rust/about",
+        ),
     ];
     for (request, wanted) in cases {
         let answer = server.ask(request.clone());
-        assert!(!matches!(answer, Answer::Failed(_)), "{request:?} came back as {answer:?}");
+        assert!(
+            !matches!(answer, Answer::Failed(_)),
+            "{request:?} came back as {answer:?}"
+        );
         assert_eq!(asked_path(&server), wanted, "what {request:?} asked for");
-        assert!(server.last().ends_with("HTTP/1.1"), "it is HTTP/1.1: {}", server.last());
+        assert!(
+            server.last().ends_with("HTTP/1.1"),
+            "it is HTTP/1.1: {}",
+            server.last()
+        );
     }
     // One connection per asking: nothing was asked twice (2.4).
     assert_eq!(server.asked().len(), 11);
@@ -252,29 +365,39 @@ fn every_reading_request_is_a_get_to_the_path_it_describes() {
 #[test]
 fn an_answer_is_read_as_the_thing_it_is() {
     let server = Server::answering(said(page()));
-    let Answer::Listing(page) = server.ask(listing("rust")) else { panic!("a page is a listing") };
+    let Answer::Listing(page) = server.ask(listing("rust")) else {
+        panic!("a page is a listing")
+    };
     assert!(!page.posts.is_empty());
     assert_eq!(page.posts[0].kind, Kind::Text);
 
     let server = Server::answering(said(me()));
-    let Answer::Me(who) = server.ask(Request::Me) else { panic!("that is who is signed in") };
+    let Answer::Me(who) = server.ask(Request::Me) else {
+        panic!("that is who is signed in")
+    };
     assert!(who.signed_in());
     assert_eq!(who.name.as_deref(), Some("dross"));
 
     let server = Server::answering(said(accounts()));
-    let Answer::Accounts(list) = server.ask(Request::Accounts) else { panic!("those are the accounts") };
+    let Answer::Accounts(list) = server.ask(Request::Accounts) else {
+        panic!("those are the accounts")
+    };
     assert_eq!(list.names, ["dross", "alt"]);
     assert_eq!(list.current.as_deref(), Some("dross"));
 
     let server = Server::answering(said(subs()));
-    let Answer::Subs(groups) = server.ask(Request::Subs) else { panic!("those are subscriptions") };
+    let Answer::Subs(groups) = server.ask(Request::Subs) else {
+        panic!("those are subscriptions")
+    };
     assert!(groups.contains(&"rust".to_string()));
 
     let server = Server::answering(said(health()));
     assert_eq!(server.ask(Request::Health), Answer::Health);
 
     let server = Server::answering(said(about()));
-    let Answer::About(group) = server.ask(Request::About { group: "rust".into() }) else {
+    let Answer::About(group) = server.ask(Request::About {
+        group: "rust".into(),
+    }) else {
         panic!("that is what a group calls itself")
     };
     assert_eq!(group.title, "Rust");
@@ -283,15 +406,27 @@ fn an_answer_is_read_as_the_thing_it_is() {
 #[test]
 fn a_thread_and_a_more_are_read_as_themselves() {
     let server = Server::answering(said(thread()));
-    let asked = Request::Comments { group: "rust".into(), link: "z1".into(), sort: CommentSort::Best };
-    let Answer::Thread(open) = server.ask(asked) else { panic!("that is a thread") };
+    let asked = Request::Comments {
+        group: "rust".into(),
+        link: "z1".into(),
+        sort: CommentSort::Best,
+    };
+    let Answer::Thread(open) = server.ask(asked) else {
+        panic!("that is a thread")
+    };
     assert_eq!(open.post.id, "t3_z1");
     assert!(!open.comments.is_empty());
 
     let server = Server::answering(said(more()));
-    let asked =
-        Request::More { link: "z1".into(), parent: Some("t1_c1".into()), ids: vec!["c6".into()], sort: CommentSort::Best };
-    let Answer::More(things) = server.ask(asked) else { panic!("those are comments that came back") };
+    let asked = Request::More {
+        link: "z1".into(),
+        parent: Some("t1_c1".into()),
+        ids: vec!["c6".into()],
+        sort: CommentSort::Best,
+    };
+    let Answer::More(things) = server.ask(asked) else {
+        panic!("those are comments that came back")
+    };
     assert!(!things.is_empty());
 }
 
@@ -302,21 +437,43 @@ fn a_write_is_a_post_with_a_json_body() {
     let server = Server::moving(|asked| match asked.split(' ').nth(1).unwrap_or_default() {
         "/api/account" => said(accounts()),
         "/api/vote" => said(vote()),
-        "/api/subscribe" => Reply { status: 204, body: String::new(), ..Reply::default() },
+        "/api/subscribe" => Reply {
+            status: 204,
+            body: String::new(),
+            ..Reply::default()
+        },
         _ => said(vote()),
     });
     let cases: Vec<(Request, &str)> = vec![
-        (Request::Vote { id: "t3_a".into(), dir: Vote::Up }, r#"{"id":"t3_a","dir":"1"}"#),
-        (Request::Vote { id: "t1_c".into(), dir: Vote::None }, r#"{"id":"t1_c","dir":"0"}"#),
         (
-            Request::Comment { parent: "t3_a".into(), text: "A reply".into() },
+            Request::Vote {
+                id: "t3_a".into(),
+                dir: Vote::Up,
+            },
+            r#"{"id":"t3_a","dir":"1"}"#,
+        ),
+        (
+            Request::Vote {
+                id: "t1_c".into(),
+                dir: Vote::None,
+            },
+            r#"{"id":"t1_c","dir":"0"}"#,
+        ),
+        (
+            Request::Comment {
+                parent: "t3_a".into(),
+                text: "A reply".into(),
+            },
             r#"{"parent":"t3_a","text":"A reply"}"#,
         ),
         (
             Request::Submit {
                 group: "rust".into(),
                 title: "A title".into(),
-                kind: Submit::Text { text: "Body".into(), nsfw: false },
+                kind: Submit::Text {
+                    text: "Body".into(),
+                    nsfw: false,
+                },
             },
             r#"{"sr":"rust","title":"A title","kind":"self","text":"Body"}"#,
         ),
@@ -324,23 +481,47 @@ fn a_write_is_a_post_with_a_json_body() {
             Request::Submit {
                 group: "rust".into(),
                 title: "A title".into(),
-                kind: Submit::Link { url: "https://x.test/a".into(), nsfw: true },
+                kind: Submit::Link {
+                    url: "https://x.test/a".into(),
+                    nsfw: true,
+                },
             },
             r#"{"sr":"rust","title":"A title","kind":"link","url":"https://x.test/a","nsfw":"true"}"#,
         ),
         // A real true, which is what qoi checks for; a string is a 400.
-        (Request::Subscribe { group: "rust".into(), subscribe: true }, r#"{"sub":"rust","subscribe":true}"#),
-        (Request::Subscribe { group: "rust".into(), subscribe: false }, r#"{"sub":"rust","subscribe":false}"#),
+        (
+            Request::Subscribe {
+                group: "rust".into(),
+                subscribe: true,
+            },
+            r#"{"sub":"rust","subscribe":true}"#,
+        ),
+        (
+            Request::Subscribe {
+                group: "rust".into(),
+                subscribe: false,
+            },
+            r#"{"sub":"rust","subscribe":false}"#,
+        ),
     ];
     for (request, body) in cases {
         let answer = server.ask(request.clone());
-        assert!(is_write(&answer), "{request:?} didn't answer as a write: {answer:?}");
+        assert!(
+            is_write(&answer),
+            "{request:?} didn't answer as a write: {answer:?}"
+        );
         let head = server.asked().last().unwrap().clone();
-        assert!(head.starts_with("POST "), "{request:?} wasn't a POST: {head}");
+        assert!(
+            head.starts_with("POST "),
+            "{request:?} wasn't a POST: {head}"
+        );
         assert!(head.contains("Content-Type: application/json"), "{head}");
         assert!(head.contains("Content-Length:"), "{head}");
         // The body is what the request said it was, and nothing else (2.2).
-        let sent = head.split_once("\r\n\r\n").map(|(_, rest)| rest).unwrap_or_default();
+        let sent = head
+            .split_once("\r\n\r\n")
+            .map(|(_, rest)| rest)
+            .unwrap_or_default();
         assert_eq!(sent, body, "{request:?} sent the wrong body");
     }
 }
@@ -350,13 +531,18 @@ fn choosing_an_account_is_a_write_that_answers_with_the_accounts() {
     // qoi's `/api/account` passes through nothing of Reddit's: it says who is in use
     // now (2.2), which is what the Sign in dialog redraws itself from.
     let server = Server::answering(said(accounts()));
-    let Answer::Accounts(list) = server.ask(Request::SelectAccount { name: "dross".into() }) else {
+    let Answer::Accounts(list) = server.ask(Request::SelectAccount {
+        name: "dross".into(),
+    }) else {
         panic!("that is the accounts")
     };
     assert_eq!(list.current.as_deref(), Some("dross"));
     let head = server.asked()[0].clone();
     assert!(head.starts_with("POST /api/account "), "{head}");
-    assert_eq!(head.split_once("\r\n\r\n").unwrap().1, r#"{"name":"dross"}"#);
+    assert_eq!(
+        head.split_once("\r\n\r\n").unwrap().1,
+        r#"{"name":"dross"}"#
+    );
 }
 
 #[test]
@@ -369,8 +555,15 @@ fn a_picture_is_its_bytes_and_is_asked_of_media() {
     assert!(!bytes.is_empty());
     // It is asked of `/media?u=`, with the address encoded as one value, and the media
     // accept header (2.2).
-    assert_eq!(asked_path(&server), "/media?u=https%3A%2F%2Fpreview.redd.it%2Fx.jpg%3Fwidth%3D960");
-    assert!(server.asked()[0].contains("Accept: image/jpeg, image/png"), "{}", server.asked()[0]);
+    assert_eq!(
+        asked_path(&server),
+        "/media?u=https%3A%2F%2Fpreview.redd.it%2Fx.jpg%3Fwidth%3D960"
+    );
+    assert!(
+        server.asked()[0].contains("Accept: image/jpeg, image/png"),
+        "{}",
+        server.asked()[0]
+    );
 }
 
 // --- what goes wrong, and what it says ---
@@ -379,19 +572,63 @@ fn a_picture_is_its_bytes_and_is_asked_of_media() {
 #[test]
 fn each_of_the_servers_own_errors_comes_back_as_itself() {
     let cases: Vec<(u16, &str, Code, &str)> = vec![
-        (429, r#"{"error":"too many","code":"rate_limited","retry_after":17}"#, Code::RateLimited, "rate-limited"),
-        (401, r#"{"error":"sign in","code":"reauth_required"}"#, Code::Reauth, "reauth"),
-        (403, r#"{"error":"private","code":"forbidden"}"#, Code::Forbidden, "forbidden"),
-        (404, r#"{"error":"gone","code":"not_found"}"#, Code::NotFound, "not-found"),
-        (403, r#"{"error":"blocked","code":"blocked"}"#, Code::Blocked, "blocked"),
-        (403, r#"{"error":"prove it","code":"challenge"}"#, Code::Challenge, "blocked"),
-        (502, r#"{"error":"reddit","code":"upstream"}"#, Code::Upstream, "upstream"),
+        (
+            429,
+            r#"{"error":"too many","code":"rate_limited","retry_after":17}"#,
+            Code::RateLimited,
+            "rate-limited",
+        ),
+        (
+            401,
+            r#"{"error":"sign in","code":"reauth_required"}"#,
+            Code::Reauth,
+            "reauth",
+        ),
+        (
+            403,
+            r#"{"error":"private","code":"forbidden"}"#,
+            Code::Forbidden,
+            "forbidden",
+        ),
+        (
+            404,
+            r#"{"error":"gone","code":"not_found"}"#,
+            Code::NotFound,
+            "not-found",
+        ),
+        (
+            403,
+            r#"{"error":"blocked","code":"blocked"}"#,
+            Code::Blocked,
+            "blocked",
+        ),
+        (
+            403,
+            r#"{"error":"prove it","code":"challenge"}"#,
+            Code::Challenge,
+            "blocked",
+        ),
+        (
+            502,
+            r#"{"error":"reddit","code":"upstream"}"#,
+            Code::Upstream,
+            "upstream",
+        ),
     ];
     for (status, body, code, word) in cases {
-        let server = Server::answering(Reply { status, body: body.into(), ..Reply::default() });
+        let server = Server::answering(Reply {
+            status,
+            body: body.into(),
+            ..Reply::default()
+        });
         let retry_after = (code == Code::RateLimited).then_some(17);
         let message = body.split('"').nth(3).unwrap_or_default().to_string();
-        let wanted = Failure::Api(ApiError { status, code: Some(code), retry_after, message });
+        let wanted = Failure::Api(ApiError {
+            status,
+            code: Some(code),
+            retry_after,
+            message,
+        });
         assert_eq!(server.ask(Request::Subs), Answer::Failed(wanted.clone()));
         // The log says what went wrong in one word (2.4).
         assert_eq!(net::tag(&wanted), word);
@@ -402,7 +639,11 @@ fn each_of_the_servers_own_errors_comes_back_as_itself() {
 #[test]
 fn a_failure_that_says_nothing_still_says_its_status() {
     for status in [400u16, 403, 404, 500, 503] {
-        let server = Server::answering(Reply { status, body: "not json".into(), ..Reply::default() });
+        let server = Server::answering(Reply {
+            status,
+            body: "not json".into(),
+            ..Reply::default()
+        });
         let Answer::Failed(Failure::Api(error)) = server.ask(Request::Subs) else {
             panic!("{status} with a body that isn't JSON is still an error")
         };
@@ -416,7 +657,12 @@ fn a_failure_that_says_nothing_still_says_its_status() {
 fn a_body_that_isnt_an_answer_says_so() {
     // A body that isn't JSON, one that is JSON but isn't this shape, and one with a
     // field of the wrong type: all of them are 2.2's "unreadable".
-    for body in ["not json at all", "[1,2,3]", r#"{"posts":"not a list"}"#, r#"{"subs":[1,2]}"#] {
+    for body in [
+        "not json at all",
+        "[1,2,3]",
+        r#"{"posts":"not a list"}"#,
+        r#"{"subs":[1,2]}"#,
+    ] {
         let server = Server::answering(said(body));
         assert_eq!(
             server.ask(Request::Subs),
@@ -436,18 +682,30 @@ fn a_connection_that_cannot_be_made_is_unreachable() {
         port
     };
     let mut client = Client::new(HostNetwork, format!("127.0.0.1:{port}"));
-    assert_eq!(client.ask(&job(Request::Subs)), Answer::Failed(Failure::Unreachable));
+    assert_eq!(
+        client.ask(&job(Request::Subs)),
+        Answer::Failed(Failure::Unreachable)
+    );
 }
 
 #[test]
 fn a_server_that_never_answers_is_out_of_time() {
-    let server = Server::answering(Reply { silence: true, ..Reply::default() });
+    let server = Server::answering(Reply {
+        silence: true,
+        ..Reply::default()
+    });
     // The time to wait is 2.4's; a test doesn't wait half a minute for one, so this one
     // asks for a tenth of a second and gets the same kind of answer.
     let mut client = server.client();
-    client.timeouts =
-        oscar_http::Timeouts { connect: Duration::from_millis(500), read: Duration::from_millis(100), write: Duration::from_millis(500) };
-    assert_eq!(client.ask(&job(Request::Subs)), Answer::Failed(Failure::TimedOut));
+    client.timeouts = oscar_http::Timeouts {
+        connect: Duration::from_millis(500),
+        read: Duration::from_millis(100),
+        write: Duration::from_millis(500),
+    };
+    assert_eq!(
+        client.ask(&job(Request::Subs)),
+        Answer::Failed(Failure::TimedOut)
+    );
 }
 
 #[test]
@@ -460,8 +718,15 @@ fn a_body_past_the_limit_stops_the_exchange() {
 #[test]
 fn a_connection_that_stops_early_is_unreachable() {
     // It promises a body and sends none: the peer hangs up mid-answer (1.11's first row).
-    let server = Server::answering(Reply { body: "{}".repeat(400), cut: true, ..Reply::default() });
-    assert_eq!(server.ask(Request::Subs), Answer::Failed(Failure::Unreachable));
+    let server = Server::answering(Reply {
+        body: "{}".repeat(400),
+        cut: true,
+        ..Reply::default()
+    });
+    assert_eq!(
+        server.ask(Request::Subs),
+        Answer::Failed(Failure::Unreachable)
+    );
 }
 
 #[test]
@@ -469,7 +734,10 @@ fn a_program_with_no_address_asks_nothing() {
     // 1.11: with no address from either place the dialog opens at start; nothing is
     // asked until there is one.
     let mut client = Client::new(HostNetwork, String::new());
-    assert_eq!(client.ask(&job(Request::Subs)), Answer::Failed(Failure::NoServer));
+    assert_eq!(
+        client.ask(&job(Request::Subs)),
+        Answer::Failed(Failure::NoServer)
+    );
 }
 
 #[test]
@@ -483,7 +751,11 @@ fn a_request_that_isnt_valid_never_reaches_the_server() {
         after: None,
     });
     assert_eq!(answer, Answer::Failed(Failure::Unreadable));
-    assert!(server.asked().is_empty(), "it was asked anyway: {:?}", server.asked());
+    assert!(
+        server.asked().is_empty(),
+        "it was asked anyway: {:?}",
+        server.asked()
+    );
 }
 
 // --- the queue's rules (2.4) ---
@@ -505,9 +777,19 @@ fn a_newer_asking_takes_the_place_of_the_one_it_was_waiting_for() {
         Request::Subs,
         Request::Me,
         Request::Accounts,
-        Request::Comments { group: "rust".into(), link: "a".into(), sort: CommentSort::Best },
-        Request::Vote { id: "t3_a".into(), dir: Vote::Up },
-        Request::Vote { id: "t3_b".into(), dir: Vote::Up },
+        Request::Comments {
+            group: "rust".into(),
+            link: "a".into(),
+            sort: CommentSort::Best,
+        },
+        Request::Vote {
+            id: "t3_a".into(),
+            dir: Vote::Up,
+        },
+        Request::Vote {
+            id: "t3_b".into(),
+            dir: Vote::Up,
+        },
     ] {
         queue.push(job(request));
     }
@@ -526,14 +808,24 @@ fn a_newer_asking_takes_the_place_of_the_one_it_was_waiting_for() {
 #[test]
 fn a_picture_waits_behind_everything_else() {
     let mut queue = Queue::new();
-    let picture = || Request::Picture { url: "https://preview.redd.it/x.jpg".into() };
+    let picture = || Request::Picture {
+        url: "https://preview.redd.it/x.jpg".into(),
+    };
     queue.push(job(picture()));
     queue.push(job(picture()));
     // Asked first, done last: the posts and the comments come first.
     queue.push(job(Request::Subs));
-    queue.push(job(Request::Vote { id: "t3_a".into(), dir: Vote::Up }));
-    let order: Vec<Lane> = (0..4).map(|_| lane(&queue.take().unwrap().request)).collect();
-    assert_eq!(order, [Lane::Groups, Lane::Other, Lane::Picture, Lane::Picture]);
+    queue.push(job(Request::Vote {
+        id: "t3_a".into(),
+        dir: Vote::Up,
+    }));
+    let order: Vec<Lane> = (0..4)
+        .map(|_| lane(&queue.take().unwrap().request))
+        .collect();
+    assert_eq!(
+        order,
+        [Lane::Groups, Lane::Other, Lane::Picture, Lane::Picture]
+    );
 }
 
 #[test]
@@ -541,7 +833,9 @@ fn an_answer_is_read_the_same_handed_over_as_it_came() {
     // `interpret` is what the client does with a status and a body; a test can hand it
     // the same bytes without a server, which is how the shapes are checked twice.
     let request = listing("rust");
-    let Answer::Listing(list) = interpret(&request, 200, page().as_bytes()) else { panic!("that is a page") };
+    let Answer::Listing(list) = interpret(&request, 200, page().as_bytes()) else {
+        panic!("that is a page")
+    };
     assert_eq!(list.posts[0].kind, Kind::Text);
     assert_eq!(
         interpret(&request, 404, r#"{"code":"not_found"}"#.as_bytes()),
@@ -553,8 +847,14 @@ fn an_answer_is_read_the_same_handed_over_as_it_came() {
         }))
     );
     // A write that answered nothing did it (2.2).
-    let vote = Request::Vote { id: "t3_a".into(), dir: Vote::Up };
-    assert_eq!(interpret(&vote, 204, b""), Answer::Wrote(Box::new(api::Write::Done { made: None })));
+    let vote = Request::Vote {
+        id: "t3_a".into(),
+        dir: Vote::Up,
+    };
+    assert_eq!(
+        interpret(&vote, 204, b""),
+        Answer::Wrote(Box::new(api::Write::Done { made: None }))
+    );
 }
 
 #[test]
@@ -563,7 +863,10 @@ fn a_write_reddit_refused_keeps_its_own_words() {
     let Answer::Wrote(write) = server.ask(Request::Submit {
         group: "rust".into(),
         title: "A title".into(),
-        kind: Submit::Text { text: String::new(), nsfw: false },
+        kind: Submit::Text {
+            text: String::new(),
+            nsfw: false,
+        },
     }) else {
         panic!("a refusal is still an answer to a write")
     };
@@ -572,10 +875,69 @@ fn a_write_reddit_refused_keeps_its_own_words() {
 }
 
 #[test]
+fn the_second_request_to_a_server_is_on_the_connection_it_already_has() {
+    // The whole reason for keeping them: on a link with a long round trip, a handshake
+    // per request is seconds. The log line is the proof, and the server's count of what
+    // it had to open is the proof behind that.
+    let server = Server::answering(said(me()));
+    let mut client = server.client();
+    assert!(matches!(client.ask(&job(Request::Me)), Answer::Me(_)));
+    assert!(matches!(client.ask(&job(Request::Me)), Answer::Me(_)));
+    assert!(matches!(client.ask(&job(Request::Me)), Answer::Me(_)));
+    assert_eq!(
+        server.asked().len(),
+        3,
+        "three requests, which is what they were counted as"
+    );
+    assert!(
+        server
+            .asked()
+            .iter()
+            .all(|head| head.contains("Connection: keep-alive")),
+        "every one of them asks to be kept: {head}",
+        head = server.asked()[0],
+    );
+}
+
+#[test]
 fn one_line_is_said_per_exchange_and_none_of_it_is_a_persons_words() {
-    // The line itself: kind, status, bytes, milliseconds (2.4). Nothing else.
-    assert_eq!(net::said(&listing("rust"), 200, 1, 12), "rag: listing 200 1B 12ms");
-    assert_eq!(net::said_failed(&Request::Me, &Failure::TimedOut, 30_000), "rag: me timed-out 30000ms");
+    // The line itself: kind, status, bytes, milliseconds, and where the milliseconds went
+    // (2.4). Nothing else.
+    assert_eq!(
+        net::said(
+            &listing("rust"),
+            200,
+            1,
+            12,
+            net::Cost {
+                connect: 8,
+                waiting: 3,
+                body: 1,
+                reused: false
+            }
+        ),
+        "rag: listing 200 1B 12ms new connect 8ms wait 3ms body 1ms"
+    );
+    assert_eq!(
+        net::said(
+            &listing("rust"),
+            200,
+            1,
+            4,
+            net::Cost {
+                connect: 0,
+                waiting: 3,
+                body: 1,
+                reused: true
+            }
+        ),
+        "rag: listing 200 1B 4ms kept connect 0ms wait 3ms body 1ms",
+        "a kept connection says so, which is the number that says the pooling works"
+    );
+    assert_eq!(
+        net::said_failed(&Request::Me, &Failure::TimedOut, 30_000),
+        "rag: me timed-out 30000ms"
+    );
     let failed = net::said_failed(
         &Request::Me,
         &Failure::Api(ApiError {
@@ -592,7 +954,10 @@ fn one_line_is_said_per_exchange_and_none_of_it_is_a_persons_words() {
     let server = Server::answering(said(page()));
     let mut client = server.client();
     client.log = Some(capture);
-    assert!(matches!(client.ask(&job(listing("rust"))), Answer::Listing(_)));
+    assert!(matches!(
+        client.ask(&job(listing("rust"))),
+        Answer::Listing(_)
+    ));
 }
 
 fn capture(_: &str) {}
@@ -604,7 +969,10 @@ fn the_host_header_is_the_address_it_was_asked_for() {
     assert_eq!(client.address(), server.address);
     assert_eq!(client.ask(&job(Request::Health)), Answer::Health);
     let head = server.asked()[0].clone();
-    assert!(head.contains(&format!("Host: {}", server.address)), "{head}");
+    assert!(
+        head.contains(&format!("Host: {}", server.address)),
+        "{head}"
+    );
     // And it can be pointed somewhere else, which is what the Server dialog does (1.11).
     client.set_address("elsewhere.test:80".into());
     assert_eq!(client.address(), "elsewhere.test:80");
@@ -619,7 +987,10 @@ fn the_host_header_is_the_address_it_was_asked_for() {
 fn a_request_is_asked_once_and_never_again() {
     let server = Server::answering(said(r#"{"ok": false}"#));
     // `/api/health` says it isn't well. That is an answer, not a reason to ask again.
-    assert_eq!(server.ask(Request::Health), Answer::Failed(Failure::Unreadable));
+    assert_eq!(
+        server.ask(Request::Health),
+        Answer::Failed(Failure::Unreadable)
+    );
     assert_eq!(server.asked().len(), 1);
 }
 
@@ -638,9 +1009,27 @@ fn what_a_request_is_called_is_one_word_and_nothing_more() {
         (Request::Health, "health"),
         (Request::Subs, "subs"),
         (listing("rust"), "listing"),
-        (Request::Picture { url: "https://x.test/a.jpg".into() }, "picture"),
-        (Request::Vote { id: "t3_a".into(), dir: Vote::Up }, "vote"),
-        (Request::User { name: "seaofbroccoli".into(), sort: UserSort::Hot, after: None }, "user"),
+        (
+            Request::Picture {
+                url: "https://x.test/a.jpg".into(),
+            },
+            "picture",
+        ),
+        (
+            Request::Vote {
+                id: "t3_a".into(),
+                dir: Vote::Up,
+            },
+            "vote",
+        ),
+        (
+            Request::User {
+                name: "seaofbroccoli".into(),
+                sort: UserSort::Hot,
+                after: None,
+            },
+            "user",
+        ),
     ];
     for (request, word) in cases {
         assert_eq!(net::kind(&request), word);
@@ -654,6 +1043,12 @@ fn what_a_request_is_called_is_one_word_and_nothing_more() {
         t: Top::All,
         after: None,
     };
-    assert!(search.exchange().unwrap().path.contains("a%20title"), "it is asked for");
-    assert_eq!(net::said(&search, 200, 0, 0), "rag: search 200 0B 0ms");
+    assert!(
+        search.exchange().unwrap().path.contains("a%20title"),
+        "it is asked for"
+    );
+    assert_eq!(
+        net::said(&search, 200, 0, 0, net::Cost::default()),
+        "rag: search 200 0B 0ms new connect 0ms wait 0ms body 0ms"
+    );
 }
