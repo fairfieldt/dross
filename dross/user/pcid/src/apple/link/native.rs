@@ -635,6 +635,9 @@ pub struct Native<P> {
     bt_firmware: Option<OwnedHandle>,
     bt_services: Option<OwnedHandle>,
     bt_windows: Vec<OwnedHandle>,
+    /// The Bluetooth function's writable ECAM mapping once Bluetooth has started (the cold-link
+    /// `bluetooth` page is read-only); what `bluetooth::configure` takes after a power cycle.
+    pub(super) bt_config: Option<u64>,
     /// Loader Bluetooth address and calibration from the device tree, if present.
     bt_address: Option<[u8; 6]>,
     bt_cal: Option<Vec<u8>>,
@@ -750,6 +753,7 @@ impl<P: PinCtrl> Native<P> {
             bt_firmware,
             bt_services,
             bt_windows,
+            bt_config: None,
             bt_address: meta.value("bt-addr").and_then(unhex).and_then(|v| v.try_into().ok()),
             bt_cal: meta.value("bt-cal").and_then(unhex),
             bt_bf_cal: meta.value("bt-bf-cal").and_then(unhex),

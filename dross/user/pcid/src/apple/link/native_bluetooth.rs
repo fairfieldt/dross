@@ -276,6 +276,7 @@ impl<P: PinCtrl> Native<P> {
         let config = Mapped::map(windows.pop().unwrap(), BT_WINDOWS[0].1, BT_WINDOWS[0].2)?.address;
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
         configure(config, port, root)?;
+        self.bt_config = Some(config);
         let bus = BluetoothBus {
             config,
             bar2: Mapped::map(bar2_window, BT_WINDOWS[1].1, BT_WINDOWS[1].2)?,
