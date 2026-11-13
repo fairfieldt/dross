@@ -131,3 +131,32 @@ transitions. Stale RX is counted and dropped; future generations, duplicate
 Link events, repeated Info, bad envelopes and attachments fail the worker.
 Malformed IP packets are counted drops. READY also permits a down link.
 Peer closure requires a fresh service and fresh capabilities.
+
+## A second Ethernet link
+
+Optional `ethernet2` is a second OETH channel beside `ethernet`, such as Wi-Fi beside
+wired. It carries IPv4 only, with its own settings: `ip2`, `prefix2` (default 24),
+`gateway2`, `dhcp2` and `dns-server2`. It needs exactly one of `ip2` or `dhcp2 1`; it
+has no default address. `ethernet2` cannot be combined with `ip-link`, and its settings
+without it are rejected. `dhcp-renew-s` applies to both links.
+
+Its driver may send Info at any time, or never: the service starts without waiting for
+it and adds the link when Info arrives. If that driver closes or misbehaves, the link
+is stopped and logged and the first link carries on. If the `ethernet` driver closes
+before its Info (no wired NIC), the service starts with loopback only and the second
+link alone carries external traffic.
+
+Each link has its own ARP, transmit queue, link state and DHCP client. The default
+route leaves by the first link that is up and has an address and a router, so the
+first link is preferred and the second takes over while it is down. Each link also
+has a routing table chosen by source address, so an existing connection keeps leaving
+by the link whose address it uses after the default moves. A link going down stops
+only connections from its address. While no link is up, the first link keeps its
+routes, as a single link always has.
+
+DNS lookups go to the preferred link's `dns-server` (`dns-server2` for the second),
+else to the first DNS server in its DHCP lease, else to the other link's. A lookup
+already under way keeps its server. With a resolver grant, `dns-server` is required
+only when no link uses DHCP or has `dns-server2`. A graph with only `ethernet` behaves
+as before, except that DHCP now asks for DNS servers and uses the lease's when
+`dns-server` is not set.
