@@ -4,10 +4,13 @@
 //! asks the platform backend (on Apple, the sole SMC owner) for the fixed
 //! sequence. An acknowledgement means the commands were accepted, not that the
 //! machine stopped: init keeps its kernel fallback.
+//! If init hasn't asked within SESSION_END_NS of powerd ending the session (applications or disks that never
+//! finish), powerd asks the platform owner itself, without the unmount: a session end never hangs.
 //!
-//! A second channel, `system/initctl`, carries a root shell's `initctl reset` from
-//! init's control thread: the same one request per boot, but on the forced routes,
-//! and the action it names is run whatever the session chose.
+//! A second channel, `system/initctl`, carries a root shell's `initctl reset` from init's control thread: the
+//! same one request per boot, on the forced routes, and the action it names runs whatever the session chose.
+//! Each tick takes a forced request first, then the overdue bound, then init's session-end request; whichever
+//! runs first takes the one request, and the others get none (powerd parks), so they never both reach the SMC.
 use crate::restart::{Reply, Request, Route, Status, check_channel, receipt, REQUEST_BYTES, REPLY_BYTES};
 use dross_rt::{Error, Handle, sys};
 
@@ -113,6 +116,8 @@ impl Backend for Native {
     }
 }
 
+/// How long init has, from powerd ending the session, to finish it and ask for the platform action.
+pub const SESSION_END_NS: u64 = 60_000_000_000;
 pub struct Service {
     control: Option<Handle>,
     /// `system/initctl`: init's control thread, for `initctl reset`.
@@ -120,6 +125,8 @@ pub struct Service {
     backend: Native,
     engine: Engine,
     chosen: Option<Action>,
+    /// When powerd stops waiting for init and acts itself.
+    overdue: Option<u64>,
 }
 impl Service {
     /// At least one of `control` (the session end's) and `forced` (`initctl reset`'s) is given.
@@ -130,19 +137,24 @@ impl Service {
         for channel in control.iter().chain(forced.iter()) {
             check_channel(*channel)?;
         }
-        Ok(Self { control, forced, backend: Native::new(smc)?, engine: Engine::new(), chosen: None })
+        Ok(Self { control, forced, backend: Native::new(smc)?, engine: Engine::new(), chosen: None, overdue: None })
     }
-    /// The user's choice from the desktop, which replaces init's configured action (not a forced one).
+    /// The user's choice as powerd ends the session; it replaces init's configured action (not a forced one), and
+    /// starts the SESSION_END_NS bound.
     pub fn choose(&mut self, action: Action) {
         self.chosen = Some(action);
+        self.overdue.get_or_insert(sys::clock().saturating_add(SESSION_END_NS));
     }
     /// After a request, powerd sends nothing more to the platform owner.
     pub const fn taken(&self) -> bool {
         self.engine.taken()
     }
     pub fn step(&mut self) {
+        if self.taken() {
+            return;
+        }
         // A forced request first: it is what a root shell asks for when the session end is stuck.
-        if let Some(channel) = self.forced.filter(|_| !self.taken()) {
+        if let Some(channel) = self.forced {
             match read(channel, decode_forced) {
                 Read::Nothing => {}
                 Read::Invalid => {
@@ -154,10 +166,20 @@ impl Service {
                     let status = self.engine.run(&mut self.backend, action, request);
                     receipt(format_args!("powerd: forced {action:?} status={status:?}"));
                     let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.forced_route()), &[]);
+                    return;
                 }
             }
         }
-        let Some(channel) = self.control.filter(|_| !self.taken()) else {
+        // Then the session end's bound: init never asked.
+        let now = sys::clock();
+        if let Some(action) = self.chosen.filter(|_| self.overdue.is_some_and(|at| now >= at)) {
+            let request = Request { epoch: now.max(1), deadline: now.saturating_add(1_900_000_000) };
+            receipt(format_args!("powerd: the session end did not finish in 60 s; {action:?} without it"));
+            let status = self.engine.run(&mut self.backend, action, request);
+            receipt(format_args!("powerd: {action:?} status={status:?}"));
+            return;
+        }
+        let Some(channel) = self.control else {
             return;
         };
         match read(channel, decode) {
