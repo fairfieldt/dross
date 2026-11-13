@@ -79,7 +79,8 @@ BOOT_UPDATE_SERVICES_LINES = [
     'service apple-ans ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                     for n in ('coprocessor', 'nvme', 'sart'))
     + f' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition={DROSSBOOT_GUID} %writable=1',
-    'service boot-update @+bootslots=block @bootview=view %command=apply']
+    # After the desktop's lines: having run 30 s is its sign that a trial boot came up (dross-boot-slot, set by stage 1).
+    'service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot']
 BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
 # The kernel log of this boot and the three before it, on the writable disk (unix/probe/logd.c).
 LOG_ROOT = '/dross-m2/log'
@@ -317,8 +318,6 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(camera_service(f'@camadmin=services {camera_settings}'.rstrip()))
             elif camera_test is not None:
                 result.append(camera_service(camera_test))
-            if boot_update:
-                result += BOOT_UPDATE_SERVICES_LINES
             if camera_check is not None:
                 # One client with camera authority and one view without: streams, then checks the camera went off.
                 # A service that checks only when shipped (camera-check %run-from-start): the image boots without
@@ -373,6 +372,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                     line += ' @module/oscar-quake=module/oscar-quake'
                 if quake_demo:
                     line += f' %demo={quake_demo}'
+        if line.startswith('service oscar-tray ') and boot_update:
+            after += BOOT_UPDATE_SERVICES_LINES
         if line.startswith('service oscar-tray '):
             # The tray, which init runs as a service: Wi-Fi control through its own view, the system volume.
             if wifi:
