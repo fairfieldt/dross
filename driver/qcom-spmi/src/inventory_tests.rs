@@ -68,3 +68,18 @@ fn packing() {
     assert_eq!(failure_code(Error::Timeout(0)), (4, 0));
     assert_eq!(failure_code(Error::UnsupportedVersion(0x2001_0000)), (9, 0x2001_0000));
 }
+
+#[test]
+fn every_battery_read_is_allowed_and_in_its_named_grant() {
+    for read in pmi8998_battery::READS {
+        let at = flat(pmi8998_battery::SLAVE, read.address);
+        assert!(read_allowed(at, read.bytes as u64), "{:04x}x{}", read.address, read.bytes);
+        let grant = pmi8998_battery::grant_for(read).expect("battery grant");
+        let (name, first, length) = pmi8998_battery::GRANTS[grant];
+        assert!(READ_GRANTS.iter().any(|&row| row == (name, pmi8998_battery::SLAVE, first, length)), "{name}");
+    }
+    // Nothing else on slave 2 is readable: not the gauge's memory interface, the RRADC, BCL or the PD PHY.
+    for address in [0x0000u16, 0x0800, 0x1700, 0x4200, 0x4400, 0x4500, 0xc000] {
+        assert!(!read_allowed(flat(2, address), 1), "2:{address:04x}");
+    }
+}

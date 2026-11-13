@@ -234,6 +234,22 @@ also logs the battery percentage, charger and charging state when they change.
 hallow (`--action reboot|poweroff|kernel`, `--button`); run it with `run.py
 --runtime N`, adding `--power-off` for a power-off.
 
+## Suspend to idle
+
+Closing the lid suspends; opening it or pressing the power button resumes.
+Nothing is powered down by powerd itself: idle CPUs already sit in deep WFI,
+and each participating driver decides what quiesce means for its device. A
+driver takes part through one private channel whose end it names
+`power-participant`; powerd holds the other as `participant/NAME` and calls
+participants in launch order to quiesce and in reverse order to resume
+(`powerd::participant`: `PMQ1`/`PMR1` requests with a deadline at most 5 s
+ahead, `PMA1` replies, 0 done or -2 refused). A refusal or a missed deadline
+aborts the suspend and resumes every participant already quiesced. While
+suspended, the button resumes instead of powering off, and the release after
+that press is ignored. Only the lid and the power button wake the machine.
+`tools/check-session-power.py` covers both lid paths with a stand-in
+participant. The desktop wires Wi-Fi as the first participant.
+
 ## Coordination boundary
 
 `coordinator::Plan` holds up to16 distinct owners with separate quiesce/resume

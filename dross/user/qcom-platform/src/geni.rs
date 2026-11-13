@@ -14,36 +14,44 @@ use crate::{
 pub enum Engine {
     Touch12,
     Speaker4,
+    /// Bluetooth UART: QUP wrapper 0 serial engine 6 (Linux v6.12
+    /// gcc-sdm845.c:556-563 RCG 0x17754; :2265-2281 branch, halt 0x17750,
+    /// vote 0x5200c bit 16; :2445-2470 wrapper 0 AHB branches, bits 6 and 7).
+    Uart6,
 }
 impl Engine {
     pub fn controller(self) -> u32 {
         match self {
             Self::Touch12 => 0xa90000,
             Self::Speaker4 => 0x890000,
+            Self::Uart6 => 0x898000,
         }
     }
     pub fn wrapper(self) -> u32 {
         match self {
             Self::Touch12 => 0xac0000,
-            Self::Speaker4 => 0x8c0000,
+            Self::Speaker4 | Self::Uart6 => 0x8c0000,
         }
     }
     pub fn root(self) -> u32 {
         match self {
             Self::Touch12 => 0x184d8,
             Self::Speaker4 => 0x174f4,
+            Self::Uart6 => 0x17754,
         }
     }
     pub fn branches(self) -> [u32; 3] {
         match self {
             Self::Touch12 => [0x1800c, 0x18010, 0x184d4],
             Self::Speaker4 => [0x17004, 0x17008, 0x174f0],
+            Self::Uart6 => [0x17004, 0x17008, 0x17750],
         }
     }
     pub fn votes(self) -> u32 {
         match self {
             Self::Touch12 => (1 << 20) | (1 << 21) | (1 << 26),
             Self::Speaker4 => (1 << 6) | (1 << 7) | (1 << 14),
+            Self::Uart6 => (1 << 6) | (1 << 7) | (1 << 16),
         }
     }
 }
@@ -283,6 +291,150 @@ impl TouchPower {
         Ok(())
     }
 }
+/// Controller-only votes for one GENI engine, the same words and order as
+/// TouchPower::hold_controller and qcom_audio::speaker_power: MX and CX at their
+/// maximum corner, XO, the five QUP buses, GPLL0, then the engine's three GCC
+/// branch votes and their halt bits, then two identical running observations.
+/// No rail, pin, RCG/DFS, rate or engine register is written; on any error the
+/// votes are retained and the plan stays Uncertain.
+pub struct ControllerPower {
+    engine: Engine,
+    domains: [Command; 3],
+    buses: [Command; 5],
+    state: State,
+}
+impl ControllerPower {
+    pub fn prepare(db: &Database<'_>, engine: Engine) -> Result<Self> {
+        let mx = db.find("mx.lvl")?.require(ARC)?;
+        let cx = db.find("cx.lvl")?.require(ARC)?;
+        let xo = db.find("xo.lvl")?.require(ARC)?;
+        let domains = [
+            Command { address: mx.address, data: mx.arc_max_corner()? },
+            Command { address: cx.address, data: cx.arc_max_corner()? },
+            Command { address: xo.address, data: 3 },
+        ];
+        let mut groups = [(0u8, Command::default()); 5];
+        for (i, name) in BUSES.into_iter().enumerate() {
+            let r = db.find(name)?;
+            let a = r.bcm_aux()?;
+            groups[i] = (a.vcd, Command { address: r.address, data: a.scalar_boot_vote()? });
+        }
+        if domains.iter().enumerate().any(|(i, c)| domains[..i].iter().any(|o| o.address == c.address))
+            || groups.iter().enumerate().any(|(i, (_, c))| groups[..i].iter().any(|(_, o)| o.address == c.address))
+        {
+            return Err(Error::MalformedDb);
+        }
+        groups.sort_unstable_by_key(|&(v, c)| (v, c.address));
+        let mut buses = [Command::default(); 5];
+        for (i, &(v, mut c)) in groups.iter().enumerate() {
+            if i + 1 == groups.len() || groups[i + 1].0 != v {
+                c.data |= 1 << 30
+            }
+            buses[i] = c;
+        }
+        Ok(Self { engine, domains, buses, state: State::Prepared })
+    }
+    /// Merge into the singleton's ledger before it freezes. The words equal the
+    /// touch and speaker controller words, so the ledger accepts either order.
+    pub fn register_boot_policy(&self, db: &Database<'_>, ledger: &mut Ledger) -> Result<()> {
+        for c in self.domains {
+            ledger.register_fixed(c)?;
+        }
+        for name in BUSES {
+            ledger.register_bcm(db.find(name)?, BcmEncoding::Scalar)?;
+        }
+        Ok(())
+    }
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    /// Sole shared coordinator/RSC only, once. ControllerHeld means the votes
+    /// were acknowledged and the branches run; it says nothing about the engine.
+    pub fn hold(&mut self, io: &mut impl Registers, rsc: &mut Rsc) -> Result<ClockObservation> {
+        if self.state != State::Prepared {
+            return Err(Error::Poisoned);
+        }
+        self.state = State::Uncertain;
+        for command in self.domains {
+            rsc.send(io, &[command])?;
+        }
+        rsc.send(io, &self.buses)?;
+        crate::update(io, Block::Gcc, 0x52000, 1, 1)?;
+        crate::wait(io, Block::Gcc, 0x52000, 1, 1, 1000)?;
+        let mask = self.engine.votes();
+        crate::update(io, Block::Gcc, 0x5200c, mask, mask)?;
+        crate::wait(io, Block::Gcc, 0x5200c, mask, mask, 1000)?;
+        for at in self.engine.branches() {
+            crate::wait(io, Block::Gcc, at, 1 << 31, 0, 200)?;
+        }
+        let first = observe_clock(io, self.engine)?;
+        let second = observe_clock(io, self.engine)?;
+        stable_controller(&first, &second)?;
+        self.state = State::ControllerHeld;
+        Ok(first)
+    }
+}
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+    fn bus() -> crate::tests::Bus {
+        let mut b = crate::tests::Bus::new();
+        b.registers.insert((0, 0x5200c), 0xa5000100);
+        b
+    }
+    #[test]
+    fn uart6_votes_only_gpll0_and_its_three_branch_bits() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let mut p = ControllerPower::prepare(&db, Engine::Uart6).unwrap();
+        let mut b = bus();
+        let mut r = Rsc::claim(&b, crate::tests::layout()).unwrap();
+        let mut ledger = Ledger::new();
+        p.register_boot_policy(&db, &mut ledger).unwrap();
+        r.install_ledger(ledger).unwrap();
+        let before = r.completed();
+        let o = p.hold(&mut b, &mut r).unwrap();
+        assert_eq!(p.state(), State::ControllerHeld);
+        assert_eq!(r.completed() - before, 4);
+        assert_eq!(o.engine, Engine::Uart6);
+        assert!(o.controller_running());
+        let gcc: std::vec::Vec<_> = b.writes.iter().filter(|(k, _, _)| *k == Block::Gcc).map(|&(_, at, v)| (at, v)).collect();
+        assert_eq!(gcc, [(0x52000, 1), (0x5200c, 0xa5000100 | 1 << 6 | 1 << 7 | 1 << 16)]);
+        let writes = b.writes.len();
+        assert_eq!(p.hold(&mut b, &mut r), Err(Error::Poisoned));
+        assert_eq!(b.writes.len(), writes);
+    }
+    #[test]
+    fn stopped_branch_or_root_refuses_and_stays_uncertain() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        for (at, value) in [(0x17750, 1u32 << 31), (0x17754, 1 << 31)] {
+            let mut p = ControllerPower::prepare(&db, Engine::Uart6).unwrap();
+            let mut b = bus();
+            b.registers.insert((0, at), value);
+            let mut r = Rsc::claim(&b, crate::tests::layout()).unwrap();
+            let mut ledger = Ledger::new();
+            p.register_boot_policy(&db, &mut ledger).unwrap();
+            r.install_ledger(ledger).unwrap();
+            assert!(p.hold(&mut b, &mut r).is_err());
+            assert_eq!(p.state(), State::Uncertain);
+        }
+    }
+    #[test]
+    fn touch_and_uart6_controller_words_share_one_ledger() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let mut ledger = Ledger::new();
+        TouchPower::prepare(&db).unwrap().register_boot_policy(&db, &mut ledger).unwrap();
+        let count = ledger.entries().len();
+        let uart = ControllerPower::prepare(&db, Engine::Uart6).unwrap();
+        ledger.register_profile(|candidate| uart.register_boot_policy(&db, candidate)).unwrap();
+        assert_eq!(ledger.entries().len(), count);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +579,35 @@ impl PerformanceBank {
     pub fn cxo_19m2(&self) -> bool {
         self.configuration & ((7 << 8) | (3 << 12)) == 0 && self.configuration & 31 <= 1
     }
+    /// The bank's rate as Linux v6.12 clk_rcg2_dfs_populate_freq decodes it
+    /// (clk-rcg2.c:1382-1428, calc_rate :159-168): source select bits 10:8,
+    /// half-integer divider bits 4:0 (0 counts as 1), mode bits 13:12 with
+    /// 16-bit M and N = ~N + M. Parents are QUP gcc_parent_map_0
+    /// (gcc-sdm845.c:113-117) at their nominal rates: XO 19.2 MHz, GPLL0
+    /// 600 MHz, GPLL0 out-even 300 MHz (the rates ftbl_gcc_qupv3_wrap0_s0
+    /// rows :435-449 assume). None for another source or a zero N.
+    pub fn rate_hz(&self) -> Option<u64> {
+        let parent: u64 = match self.configuration >> 8 & 7 {
+            0 => 19_200_000,
+            1 => 600_000_000,
+            6 => 300_000_000,
+            _ => return None,
+        };
+        let hid = match self.configuration & 31 {
+            0 => 1,
+            h => u64::from(h),
+        };
+        let mut rate = parent * 2 / (hid + 1);
+        if self.configuration >> 12 & 3 != 0 {
+            let m = u64::from(self.m & 0xffff);
+            let n = u64::from(!self.n & 0xffff) + m;
+            if n == 0 {
+                return None;
+            }
+            rate = rate * m / n;
+        }
+        Some(rate)
+    }
 }
 #[cfg(test)]
 mod dfs_tests {
@@ -446,6 +627,39 @@ mod dfs_tests {
         for selector in [8, 0x21, 0x100, u32::MAX] {
             assert_eq!(performance_offsets(selector), Err(Error::Unsupported));
         }
+    }
+    /// Every ftbl_gcc_qupv3_wrap0_s0_clk_src row (gcc-sdm845.c:435-449),
+    /// encoded as clk-rcg2 programs a bank: CFG = (2h - 1) | source << 8 |
+    /// dual-edge mode when M/N is used, M = m, N = ~(n - m).
+    #[test]
+    fn bank_rates_decode_every_qup_frequency_table_row() {
+        let rows: [(u64, u32, u32, u32, u32); 15] = [
+            (7_372_800, 6, 1, 384, 15625),
+            (14_745_600, 6, 1, 768, 15625),
+            (19_200_000, 0, 1, 0, 0),
+            (29_491_200, 6, 1, 1536, 15625),
+            (32_000_000, 6, 1, 8, 75),
+            (48_000_000, 6, 1, 4, 25),
+            (64_000_000, 6, 1, 16, 75),
+            (80_000_000, 6, 1, 4, 15),
+            (96_000_000, 6, 1, 8, 25),
+            (100_000_000, 6, 5, 0, 0),
+            (102_400_000, 6, 1, 128, 375),
+            (112_000_000, 6, 1, 28, 75),
+            (117_964_800, 6, 1, 6144, 15625),
+            (120_000_000, 6, 4, 0, 0),
+            (128_000_000, 1, 1, 16, 75),
+        ];
+        for (hz, source, hid, m, n) in rows {
+            let mode = if n != 0 { 2 << 12 } else { 0 };
+            let bank = PerformanceBank { configuration: hid | source << 8 | mode, m, n: !(n.wrapping_sub(m)) };
+            assert_eq!(bank.rate_hz(), Some(hz), "{hz}");
+        }
+        let unknown = PerformanceBank { configuration: 5 << 8, m: 0, n: 0 };
+        assert_eq!(unknown.rate_hz(), None);
+        let zero_n = PerformanceBank { configuration: 6 << 8 | 2 << 12, m: 0, n: 0xffff };
+        assert_eq!(zero_n.rate_hz(), None);
+        assert_eq!(PerformanceBank { configuration: 0, m: 0, n: 0 }.rate_hz(), Some(19_200_000));
     }
     #[test]
     fn dfs_target_requires_known_actual_bank_not_static_root_cfg_or_nominal_pll() {

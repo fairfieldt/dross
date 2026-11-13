@@ -11,6 +11,7 @@ use dross_abi::Error;
 
 use crate::mem;
 
+
 #[path = "memory/retirement.rs"]
 mod retirement;
 #[cfg(feature="memory-retirement-fixture")]
@@ -49,6 +50,9 @@ enum Kind {
     FirmwareNoncached(u64),
     /// Immutable boot module frames, pinned for the machine lifetime.
     Module(u64),
+    /// Owned frames holding a pinned firmware file copied in by MEM_SEAL_FIRMWARE: no writable alias exists or can
+    /// be made, so it is trusted as a boot module is (`is_immutable`).
+    Sealed(Vec<u64>),
     /// Firmware frames that the kernel does not own.
     Borrowed(u64),
     /// A device's registers or other non-RAM range.
@@ -1593,6 +1597,44 @@ impl Memory {
         Ok(())
     }
 
+    /// MEM_SEAL_FIRMWARE: copy `length` bytes of `source` into fresh frames charged to `account`, hash the copy and
+    /// keep it only if it is a pinned firmware file (`qcom_mss::seal`). The caller may hold `source` writable; nothing
+    /// reaches the copy. The result is never writable and its tail page is zero, as a boot module's is. A preemption
+    /// window opens after every 64 KiB of copying and hashing: a bundle is 60 MB and its hash is in software.
+    #[cfg(target_arch = "aarch64")]
+    pub fn seal_firmware(source: &Memory, length: u64, account: Arc<Account>) -> Result<(Memory, qcom_mss::seal::Pin), Error> {
+        use qcom_mss::seal;
+        struct From<'a>(&'a Memory);
+        impl seal::Source for From<'_> {
+            fn read(&mut self, offset: u64, out: &mut [u8]) -> qcom_mss::Result<()> {
+                self.0.read(offset, out).map_err(|_| qcom_mss::Error::Range)
+            }
+        }
+        struct Into<'a>(&'a Memory);
+        impl seal::Copy for Into<'_> {
+            fn write(&mut self, offset: u64, bytes: &[u8]) -> qcom_mss::Result<()> {
+                self.0.write(offset, bytes).map_err(|_| qcom_mss::Error::Range)
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> qcom_mss::Result<()> {
+                self.0.read(offset, out).map_err(|_| qcom_mss::Error::Range)
+            }
+        }
+        if length == 0 || length > source.size() || !source.is_ram() || source.is_immutable() || !seal::pinned_length(length) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut copy = Self::anonymous_preemptible(length.next_multiple_of(PAGE), false, false, account)?;
+        // What is hashed is the copy, which only this call holds, so nothing done to `source` meanwhile can make the
+        // kept bytes differ from the pinned ones.
+        let pin = seal::identify(length, &mut From(source), &mut Into(&copy), &mut crate::sched::preemption_window)
+            .map_err(|e| if e == qcom_mss::Error::Format { Error::AccessDenied } else { Error::InvalidArgs })?;
+        let Kind::Pages(frames) = core::mem::replace(&mut copy.kind, Kind::Sealed(Vec::new())) else {
+            unreachable!("anonymous memory is owned pages");
+        };
+        copy.kind = Kind::Sealed(frames);
+        copy.writable = false;
+        Ok((copy, pin))
+    }
+
     /// A boot module: read-only, its frames stay where the loader put them.
     pub fn module(phys: u64, size: u64) -> Memory {
         Memory {
@@ -1667,7 +1709,7 @@ impl Memory {
     /// A module view has no writable alias, including in firmware or a pager.
     pub fn is_immutable(&self) -> bool {
         match &self.kind {
-            Kind::Module(_) => true,
+            Kind::Module(_) | Kind::Sealed(_) => true,
             Kind::Slice(source, _) => source.is_immutable(),
             // Composition DAGs can repeat children exponentially; a conservative
             // false avoids unbounded inspection work for caller-built graphs.
@@ -1745,7 +1787,7 @@ impl Memory {
     pub fn page_phys(&self, i: usize) -> u64 {
         match &self.kind {
             Kind::Slice(source, offset) => source.page_phys(i + (*offset / PAGE) as usize),
-            Kind::Pages(v) => v[i],
+            Kind::Pages(v) | Kind::Sealed(v) => v[i],
             Kind::SharedPages(v) => v.phys(i),
             Kind::Contiguous(p)
             | Kind::DmaNoncached(p)
@@ -1957,7 +1999,7 @@ impl Drop for Memory {
     fn drop(&mut self) {
         if let Some(lease) = &self._lease { lease.release(); }
         if let Kind::Paged(paged) = &self.kind { paged.pager.release(); }
-        if let Kind::Pages(frames) = &mut self.kind {
+        if let Kind::Pages(frames) | Kind::Sealed(frames) = &mut self.kind {
             // These constructors never attach pager/lease/child-Memory state.
             // Existing mapping/DMA Arcs still define the last-release boundary.
             debug_assert!(self._lease.is_none());
@@ -1976,7 +2018,7 @@ impl Drop for Memory {
                     if physical != 0 { mem::free_phys(physical, 1); }
                 }
             }
-            Kind::Pages(_) => unreachable!(),
+            Kind::Pages(_) | Kind::Sealed(_) => unreachable!(),
             Kind::Slice(_, _) | Kind::SharedPages(_) | Kind::Module(_)
             | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) | Kind::View(_) => {}
         }

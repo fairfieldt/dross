@@ -22,7 +22,13 @@ fn main(boot: Handle) -> i32 {
     let channel = b.handle("window").expect("input connection");
     let notify = sys::notify_create().expect("keyboard notification");
     sys::channel_bind(channel, notify, 1).expect("bind keyboard");
-    let mut window = Window::open(channel, width, keyboard.height, "").expect("input surface");
+    let mut window = match Window::open(channel, width, keyboard.height, "") {
+        Ok(window) => window,
+        Err(error) => {
+            dross_rt::println!("keyboard: no input surface ({error:?}); the window server has gone");
+            return 1;
+        }
+    };
     let mut canvas = Canvas::new(width, keyboard.height).expect("keyboard canvas");
     let (mut session, mut state) = (0u64, None::<TextState>);
     let mut sequence = 0u32;

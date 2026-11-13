@@ -12,6 +12,28 @@ use dross_rt::{
     println, sys,
 };
 use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service};
+
+/// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
+struct Participants(alloc::vec::Vec<Handle>);
+impl powerd::suspend::Participants for Participants {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn call(&mut self, index: usize, request: powerd::participant::Request) -> Option<powerd::participant::Reply> {
+        let channel = self.0[index];
+        sys::channel_write(channel, &request.encode(), &[]).ok()?;
+        let mut bytes = [0u8; powerd::participant::BYTES + 1];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, h) = sys::channel_read(channel, &mut bytes, &mut handles, request.deadline).ok()?;
+        for handle in &handles[..h] {
+            let _ = sys::close(*handle);
+        }
+        powerd::participant::Reply::decode(&bytes[..n], h, request)
+    }
+}
 dross_rt::main!(main);
 
 fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
@@ -80,8 +102,18 @@ fn main(boot: Handle) -> i32 {
     let events = b.handle("events");
     let mut session = b.handle("session");
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
-    let menu = b.handle("power-menu");
-    for channel in [events, menu].into_iter().flatten() {
+    // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
+    let menus: alloc::vec::Vec<Handle> = b.handles.iter()
+        .filter(|(name, _)| name == "power-menu" || name.starts_with("power-menu/"))
+        .map(|(_, h)| *h)
+        .collect();
+    let mut participants = Participants(
+        b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
+    );
+    let mut suspend = powerd::suspend::Coordinator::new();
+    // A press that resumes is followed by its release, which must not end the session.
+    let mut swallow_release = false;
+    for channel in events.into_iter().chain(menus.iter().copied()) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -108,7 +140,7 @@ fn main(boot: Handle) -> i32 {
     });
     assert!(
         provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
-            || events.is_some() || menu.is_some(),
+            || events.is_some() || !menus.is_empty(),
         "power endpoint required"
     );
     if let Some(provider) = &provider {
@@ -156,6 +188,28 @@ fn main(boot: Handle) -> i32 {
             while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
                 let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
                 println!("powerd: {event:?}");
+                use powerd::suspend::Decision;
+                const BUDGET_NS: u64 = 4_000_000_000;
+                match powerd::suspend::decide(suspend.state(), event) {
+                    Decision::Suspend => {
+                        match suspend.suspend(&mut participants, BUDGET_NS) {
+                            Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
+                            Err(i) => println!("powerd: participant {i} refused; suspend aborted and resumed"),
+                        }
+                        continue;
+                    }
+                    Decision::Resume => {
+                        suspend.resume(&mut participants, BUDGET_NS);
+                        swallow_release = event == powerd::platform::Event::PowerButton { pressed: true };
+                        println!("powerd: resumed");
+                        continue;
+                    }
+                    Decision::Ignore => continue,
+                    Decision::Ordinary => {}
+                }
+                if core::mem::take(&mut swallow_release) && event == (powerd::platform::Event::PowerButton { pressed: false }) {
+                    continue;
+                }
                 if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
                     if let Some(end) = session.take() {
                         println!("powerd: power button ends the session");
@@ -167,7 +221,7 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
-        if let Some(channel) = menu {
+        for &channel in &menus {
             let mut bytes = [0u8; 5];
             while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
                 let action = match &bytes[..4] {
@@ -175,11 +229,14 @@ fn main(boot: Handle) -> i32 {
                     b"poff" => powerd::system::Action::PowerOff,
                     _ => continue,
                 };
-                if let (Some(system), Some(end)) = (&mut system, session.take()) {
-                    println!("powerd: {action:?} chosen from the desktop");
+                let Some(system) = &mut system else { continue };
+                if let Some(end) = session.take() {
+                    println!("powerd: {action:?} requested");
                     system.choose(action);
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
+                // The session is ending (now or already): the requester need not end the run itself.
+                let _ = sys::channel_write(channel, b"ok", &[]);
             }
         }
         let now = sys::clock();

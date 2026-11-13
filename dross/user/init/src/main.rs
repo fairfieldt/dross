@@ -83,6 +83,10 @@ fn main(boot: Handle) -> i32 {
     if let Some((listener, _)) = shutdown {
         SHUTDOWN_LISTENER.store(listener.0, core::sync::atomic::Ordering::Relaxed);
     }
+    // `reboot` and `poweroff` from a Linux program reach powerd's session end through `unix-power`, when init.conf
+    // gives powerd that channel (`@unix-power=power-menu/unix`): unixd holds the other end as `power-request`.
+    let unix_power = (b.handle("module/unixd").is_some() && conf.contains("@unix-power="))
+        .then(|| sys::channel_create().expect("unix power request channel"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -96,6 +100,9 @@ fn main(boot: Handle) -> i32 {
             terminal_observed::note_special_grant("unixd", "native-shutdown", client);
             seed = seed.handle("native-shutdown", client);
         }
+        if let Some((_, theirs)) = unix_power {
+            seed = seed.handle("power-request", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -108,6 +115,9 @@ fn main(boot: Handle) -> i32 {
     }
     // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
+    if let Some((ours, _)) = unix_power {
+        channels.push(("unix-power", alloc::vec![ours]));
+    }
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
         let Some(senders) = senders.filter(|s| (1..=16).contains(s)) else {
@@ -783,7 +793,10 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "network")) => Some((service, schema::PROTOCOL_NETWORK)),
                 Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
+                Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
                 Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
+                Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
+                Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

@@ -22,11 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 FACE = bytes([0xaa]) * 3
 
 
-def ask(address, port, click=None, timeout=20):
-    """The screen as (width, height, RGB bytes), after an optional click."""
+def ask(address, port, crop=None, timeout=20):
+    """The screen, or the part of it in `crop` (x, y, width, height), as (width, height, RGB bytes)."""
     with socket.create_connection((address, port), timeout=timeout) as client:
-        if click:
-            client.sendall(b'click %d %d\n' % click)
+        if crop:
+            client.sendall(b'crop %d %d %d %d\n' % crop)
         client.shutdown(socket.SHUT_WR)
         data = b''
         while chunk := client.recv(1 << 20):
@@ -60,7 +60,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--address', default='192.168.0.206')
     parser.add_argument('--port', type=int, default=5999)
-    parser.add_argument('--runtime', type=int, default=240)
+    parser.add_argument('--runtime', type=int, default=300)
     args = parser.parse_args()
     out = args.out.resolve()
     capture = subprocess.Popen([sys.executable, str(ROOT / 'aarch64/apple/capture-network.py'), '--ticket', str(args.ticket),
@@ -74,8 +74,8 @@ def main():
         started = time.monotonic()
         shots = out / 'screens'
         count = 0
-        def shot(name, click=None):
-            """A picture after an optional click. The click is sent once; the picture is asked for until it comes, as
+        def shot(name, click=None, part=None):
+            """A picture, of `part` of the screen if given, after an optional click. The click is sent once; the picture is asked for until it comes, as
             the wired network here can be slow or away for a while."""
             nonlocal count
             if click:
@@ -92,7 +92,7 @@ def main():
                 time.sleep(1.5)
             for attempt in range(8):
                 try:
-                    width, height, pixels = ask(args.address, args.port, timeout=60)
+                    width, height, pixels = ask(args.address, args.port, part, timeout=60)
                     break
                 except (OSError, RuntimeError, ValueError) as error:
                     say(f'{name}: picture {type(error).__name__}')
@@ -117,9 +117,12 @@ def main():
         say(f'screen reachable {time.monotonic() - started:.0f} s after start')
         # Wi-Fi joins a few seconds after the desktop appears.
         time.sleep(15)
-        width, height, pixels = shot('desktop')
+        width, height, _ = shot('desktop')
+        # From here on only the corner a step is about: whole pictures take this link many seconds each.
+        left, right = (0, height - 440, 340, 440), (width - 340, height - 440, 340, 440)
+        _, _, pixels = shot('tray', part=left)
         def slot(pixels, index):
-            return b''.join(pixels[((height - 24 + y) * width + 6 + 22 * index) * 3:][:48] for y in range(16))
+            return b''.join(pixels[((440 - 24 + y) * 340 + 6 + 22 * index) * 3:][:48] for y in range(16))
         # Three slots: a fourth would sit under the tray's dividing line.
         icons = [index for index in range(3) if len(slot(pixels, index).replace(FACE, b'')) >= 48 and slot(pixels, index)[:3] == FACE]
         say(f'{width}x{height}, tray icons in slots {icons}')
@@ -128,33 +131,33 @@ def main():
         at = lambda index: (14 + 22 * index, height - 16)
         wired, wifi, battery = at(0), at(1), at(2)
         before = slot(pixels, 1)
-        shot('wifi-panel', wifi)
+        shot('wifi-panel', wifi, left)
         # The scan takes a few seconds on a real radio.
         time.sleep(8)
-        shot('wifi-networks')
+        shot('wifi-networks', part=left)
         # The joined network is the first row; its buttons are Forget and Disconnect.
         row, right_button = (60, height - 307), (250, height - 60)
         say(f'panels done {time.monotonic() - started:.0f} s after start')
-        shot('wifi-row-chosen', row)
-        shot('wifi-disconnected', right_button)
+        shot('wifi-row-chosen', row, left)
+        shot('wifi-disconnected', right_button, left)
         time.sleep(3)
-        _, _, pixels = shot('wifi-after-disconnect')
+        _, _, pixels = shot('wifi-after-disconnect', part=left)
         say('Wi-Fi icon changed on disconnect' if slot(pixels, 1) != before else 'Wi-Fi icon unchanged after the disconnect click')
         # The network stays chosen, and is saved, so its button is now Join. The click is sent without waiting for a
         # picture, and what follows is watched from outside: a join takes the radio some seconds.
-        shot('wifi-join', (270, height - 60))
+        shot('wifi-join', (270, height - 60), left)
         time.sleep(12)
-        _, _, pixels = shot('wifi-after-join')
+        _, _, pixels = shot('wifi-after-join', part=left)
         say('Wi-Fi icon as when joined, after joining again' if slot(pixels, 1) == before else 'FAIL: Wi-Fi icon not as when joined, 12 s after the join click')
-        shot('wifi-closed', wifi)
-        shot('battery-panel', battery)
-        shot('battery-closed', battery)
-        shot('network-panel', wired)
-        shot('network-closed', wired)
+        shot('wifi-closed', wifi, left)
+        shot('battery-panel', battery, left)
+        shot('battery-closed', battery, left)
+        shot('network-panel', wired, left)
+        shot('network-closed', wired, left)
         # The clock, in local time, and its list of time zones.
         clock = (width - 36, height - 16)
-        shot('time-zones', clock)
-        shot('time-zones-closed', clock)
+        shot('time-zones', clock, right)
+        shot('time-zones-closed', clock, right)
         say(f'steps done {time.monotonic() - started:.0f} s after start')
     def guarded():
         try:

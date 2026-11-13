@@ -7,7 +7,7 @@ use crate::{
 use alloc::{format, string::String, vec::Vec};
 use oscar_ui::{
     Backend, Event, Id, Ui,
-    widgets::{Button, Checkbox, Column, Icon, Label, List, ListRow, Mark, Row, Scroll, TextArea},
+    widgets::{Button, Checkbox, Column, Icon, Label, List, ListRow, Mark, Row, Scroll, Slider, TextArea},
 };
 use oscar_wifi_control::{
     Bss, Error, Link, Radio, Result, ScanRequest, ScanState, Security, Ssid, Status, capability,
@@ -19,6 +19,7 @@ pub const WIFI_SIZE: (u32, u32) = (300, 340);
 pub const BATTERY_SIZE: (u32, u32) = (220, 84);
 pub const NETWORK_SIZE: (u32, u32) = (220, 84);
 pub const ZONE_SIZE: (u32, u32) = (280, 360);
+pub const VOLUME_SIZE: (u32, u32) = (240, 84);
 
 const SECOND: u64 = 1_000_000_000;
 /// How long after one scan the next starts, while the panel is open. Starting one holds a real radio's service, and
@@ -562,5 +563,50 @@ impl ZonePanel {
             }
             None => Outcome::Stay,
         }
+    }
+}
+
+/// The system volume: a slider and a mute box. What the user sets is taken with `take_wanted`.
+pub struct VolumePanel {
+    level: Id<Slider>,
+    mute: Id<Checkbox>,
+    wanted: Option<crate::volume::Volume>,
+}
+impl VolumePanel {
+    pub fn build<B: Backend>(ui: &mut Ui<B>, volume: crate::volume::Volume) -> Self {
+        let root = ui.root();
+        let page = ui.add(root, Column::new().padding(10).gap(8));
+        let level = ui.add(page, Slider::new(m::volume_level(), 0, 100).step(5).with_value(volume.level as i64));
+        let mute = ui.add(page, Checkbox::new(m::volume_mute()).checked(volume.muted));
+        ui.focus(level);
+        Self { level, mute, wanted: None }
+    }
+    /// Shows what the service says, unless the user has just set something else.
+    pub fn show<B: Backend>(&mut self, ui: &mut Ui<B>, volume: crate::volume::Volume) {
+        if self.wanted.is_none() {
+            ui.update(self.level, |slider, cx| {
+                if slider.value() != volume.level as i64 {
+                    slider.set_value(volume.level as i64);
+                    cx.repaint();
+                }
+            });
+            ui.update(self.mute, |check, _| check.set_checked(volume.muted));
+        }
+    }
+    /// What the user set since last asked.
+    pub fn take_wanted(&mut self) -> Option<crate::volume::Volume> {
+        self.wanted.take()
+    }
+    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Outcome {
+        match event {
+            Event::CloseRequested | Event::WindowFocus(false) => return Outcome::Close,
+            Event::Changed(id) if id == self.level || id == self.mute => {
+                let level = ui.get(self.level).map_or(0, |slider| slider.value()).clamp(0, 100) as u8;
+                let muted = ui.get(self.mute).is_some_and(|check| check.is_checked());
+                self.wanted = Some(crate::volume::Volume { level, muted });
+            }
+            _ => {}
+        }
+        Outcome::Stay
     }
 }
