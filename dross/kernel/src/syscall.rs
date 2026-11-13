@@ -1959,7 +1959,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
-                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+                crate::board::qcom_pmic::control(&authority,&p,a[1],a[2],a[3])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
