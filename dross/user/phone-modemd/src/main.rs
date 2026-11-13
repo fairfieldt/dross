@@ -2,7 +2,9 @@
 //!
 //! Bootstrap: `services` (a broker admin connection) to register on; the grants
 //! `ufsd::rfsa::Inputs` takes plus the UFS power, registers and DMA grants and
-//! values. `%backend=fake` serves the scripted fake instead, needing only
+//! values, and the board data module firmware/bdwlan. The MBA, modem and
+//! wlanmdsp are read from the active slot's modem partition and sealed, unless
+//! the image carries them as boot modules (test images). `%backend=fake` serves the scripted fake instead, needing only
 //! `services`, so the GPS app can be run where there is no modem.
 #![no_std]
 #![no_main]

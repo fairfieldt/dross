@@ -237,6 +237,10 @@ impl<B: Bytes> Fat<B> {
     pub fn sector_bytes(&self) -> u64 {
         self.sector
     }
+    /// The partition reader back, to finish it.
+    pub fn into_bytes(self) -> B {
+        self.bytes
+    }
 }
 
 /// The MSS bundle layout of pack-modem.py: "DROSSMSS", version 1, part count,
