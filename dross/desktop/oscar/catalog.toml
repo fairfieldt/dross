@@ -24,7 +24,7 @@
 #             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data)
 #   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
-#   listed    false for a desktop part the launcher starts itself rather than lists
+#   listed    false for a desktop part that ships with the apps but isn't listed (the tray, which init runs as a service)
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
 #
 # Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
