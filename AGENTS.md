@@ -25,6 +25,8 @@ Dross is one cross-platform OS with one set of applications. Don't give a machin
 list or its own way to deploy: apps come from the shared program table and launcher registry, built for each
 architecture, and reach running machines through the shared tools (`dross/desktop/tools/ship.py`). Extend those
 for a new target rather than adding a parallel one; per-device code belongs in drivers and services, not apps.
+An app may adapt its functionality and UI to the platform (screen size, touch, available services), but inside
+the same app and code base: no forks, no phone-only or desktop-only copies that drift apart.
 
 # GPU job length
 
