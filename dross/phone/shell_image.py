@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a OnePlus 6 image that boots into Oscar's touch shell; no phone commands.
+"""Build a OnePlus 6 or 6T image that boots into Oscar's touch shell; no phone commands.
 
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
 notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for the length of the
@@ -28,8 +28,10 @@ sys.path.insert(0, str(ROOT / 'phone'))
 import enchilada_dtb  # noqa: E402
 import fdt  # noqa: E402
 
-# Panel pixels, as aarch64/phone.py has them for the same phone; the notch is an estimate until it is measured.
-PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)}}
+# Panel pixels, as aarch64/phone.py has them for the same phones (the 6's notch, the 6T's teardrop); the
+# cutouts are estimates until they are measured. The board comes from the mainline tree's compatible.
+PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)},
+         'fajita': {'size': (1080, 2340), 'cutout': (150, 96)}}
 SCALE = 3
 APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
@@ -87,7 +89,7 @@ def sha(path):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
-    p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB; it names the board')
+    p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB; it names the board')
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
     p.add_argument('--session-ms', type=int, default=240_000, help='how long the shell stays up (10000..600000)')
@@ -100,8 +102,7 @@ def main():
     inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
-        # qcom-touchd and the kernel's touch session know the OnePlus 6's sensor and panel only.
-        p.error(f'no touch shell for {board} yet')
+        p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
@@ -159,7 +160,8 @@ def main():
                  'end. No GPU, Wi-Fi or storage.',
         'unverified': ['phone-buttonsd beside the touch worker, and for longer than 55 s without its guard steps',
                        'the battery reads: no phone boot has made them yet',
-                       'the notch estimate'],
+                       'the cutout estimate'] + (['the whole shell on the 6T: its touch sensor, keys and battery '
+                                                    'have not been read by Dross'] if board == 'fajita' else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')
