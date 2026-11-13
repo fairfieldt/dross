@@ -111,6 +111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-isp"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [

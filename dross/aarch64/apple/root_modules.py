@@ -9,11 +9,13 @@ PREFIX = 'usr/lib/dross/modules/'
 APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 # Wi-Fi's owners, relocated as well when a desktop includes them.
 WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
+# The camera's ISP driver.
+CAMERA_SERVICES = ('apple-isp',)
 
 
 def relocate(modules, configuration, names=APPLE_SERVICES):
     names = tuple(names)
-    if (len(names) != len(set(names)) or any(name not in APPLE_SERVICES + WIFI_SERVICES for name in names)
+    if (len(names) != len(set(names)) or any(name not in APPLE_SERVICES + WIFI_SERVICES + CAMERA_SERVICES for name in names)
             or not {'init', 'unixd', 'rootfs.tar'} <= modules.keys()):
         raise ValueError('invalid root-module selection or missing bootstrap')
     if any(name not in modules for name in names):

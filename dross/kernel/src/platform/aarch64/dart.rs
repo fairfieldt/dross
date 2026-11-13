@@ -14,7 +14,7 @@ const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_admac, register_asc, register_adopted_asc};
+pub use groups::{register, register_admac, register_asc, register_adopted_asc, register_isp};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -95,6 +95,7 @@ impl LegacyDomain {
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
         let (adopted, window) = match group.master {
             Master::AdoptedAsc { window, .. } => (true, window),
+            Master::Isp { .. } => (false, (0, 1 << 32)),
             _ => (false, (PAGE, 1 << 32)),
         };
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
@@ -117,7 +118,24 @@ impl LegacyDomain {
                 Master::AdoptedAsc { control, .. } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
                 }
+                Master::Isp { control, power } => {
+                    // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off; request active as
+                    // Linux's apple_pmgr_ps_set does (target in bits 3:0, actual in 7:4, flags written zero).
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    if word >> 4 & 15 != 15 {
+                        io::write32(power, word & !(0xf | 3 << 8 | 1 << 28) | 0xf);
+                        let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
+                        while io::read32(power) >> 4 & 15 != 15 {
+                            if crate::platform::ticks() >= until { return Err(Error::TimedOut); }
+                            core::hint::spin_loop();
+                        }
+                        crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
+                    }
+                    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 { return Err(Error::Busy); }
+                }
             }
+            let isp = matches!(group.master, Master::Isp { .. });
             let mut streams = Vec::new();
             streams.try_reserve(group.streams.len()).map_err(|_| Error::NoMemory)?;
             for &(base, sid) in &group.streams {
@@ -133,6 +151,8 @@ impl LegacyDomain {
                     }
                 } else {
                     if io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
+                    // The ISP's DARTs serve nothing else: turn every stream off first, as Linux's reset does.
+                    if isp { io::write32(base + 0xc20, u32::MAX); }
                     if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
                 }
                 streams.push(Stream { base, sid });
@@ -171,6 +191,10 @@ impl LegacyDomain {
             io::write32(stream.base + 0xc00 + (stream.sid / 32) as u64 * 4, 1 << (stream.sid % 32));
             stream.flush()?;
             assert_eq!(io::read32(stream.base + 0x1000 + stream.sid as u64 * 4), 1, "DART translation/bypass state");
+        }
+        for &(physical, len, iova) in &domain.group.firmware {
+            domain.map_firmware(physical, len, iova)?;
+            crate::println!("dart: device group {device} maps firmware memory {physical:#x}+{len:#x} at {iova:#x}");
         }
         crate::irq::enable_dart_irq(domain.group.irq);
         crate::println!("dart: device group {device}, {} streams, 16 KiB pages, translated DMA", domain.streams.len());
@@ -228,6 +252,29 @@ impl LegacyDomain {
             let address = iova + position;
             let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
             unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1 | 2); }
+        }
+        state.devices.push((iova, len));
+        for stream in &self.streams { stream.flush()?; }
+        Ok(())
+    }
+
+    /// Map firmware memory the boot loader kept out of RAM, read/write and cached. Only the kernel
+    /// calls this, with ranges from the device tree's reserved memory; drivers cannot unmap it.
+    fn map_firmware(&self, physical: u64, len: u64, iova: u64) -> Result<(), Error> {
+        const DRAM: u64 = 0x8_0000_0000;
+        if len == 0 || (physical | len | iova) % PAGE != 0 || physical < DRAM || physical >> 44 != 0 || mem::overlaps_ram(physical, len)
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
+        state.devices.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Self::second_level(&mut state, iova, len)?;
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1); }
         }
         state.devices.push((iova, len));
         for stream in &self.streams { stream.flush()?; }
