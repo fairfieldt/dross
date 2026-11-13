@@ -37,16 +37,3 @@ refuses any write that touches a peripheral's offset `0xd0` (the unlock register
 The inventory read table in `src/inventory.rs` comes from `dross/phone/plans/buttons-vibration-led.md` sections 4
 and 11 (R11 `qpnp-power-on.c` SHA256 `348ac68806a3fe136ac6ae47aa59498f20872b879500759086b575e0652bf9ae`; Linux v6.12
 `pinctrl-spmi-gpio.c`, `leds-qcom-lpg.c`; R11 `leds-qpnp-haptics.c`).
-
-## LED sequence (R11 stock driver)
-
-led-2 and led-3 (results/oneplus-6/port-20261111/buttons/) showed Linux v6.12's LPG enable sequence does not match this
-phone: the enable control reads back only its source bit. The LED now follows the R11 drivers that run on it:
-
-- [`drivers/pwm/pwm-qpnp.c`](https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845/blob/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/pwm/pwm-qpnp.c),
-  SHA256 `e9501efffbb76969e44695c4bc1a9ced9663815eed06f5a5c41e94a31e23cc9b`: LPG-lite subtype 0x11, control bits (high 7, low 6, source 2; no output bit), size and clock fields,
-  value then sync, value again after enable, glitch removal set after the PWM runs.
-- [`drivers/leds/leds-qpnp.c`](https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845/blob/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/leds/leds-qpnp.c),
-  SHA256 `e2fa441091b28856ba68b2bad28c0c6a4779fcef4557894313f6b5d452102996`: `qpnp_rgb_init` (TRILED source select = phone supply), `qpnp_rgb_set` (pwm_config, enable bit, pwm_enable).
-
-`tools/check-controls.py --lpg --haptics --pwm --leds` compares 53 facts.

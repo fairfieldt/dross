@@ -2,7 +2,7 @@
 //! Kernel owner of the SDM845 SPMI PMIC arbiter. The engine and the named control sequences are driver/qcom-spmi; this
 //! file admits the exact stock node, maps the blocks a read needs (core, ownership table, EE 0 observer), probes lazily
 //! on the first call (after the finite probe watchdog is armed) and answers `PMIC` read calls against fixed ranges.
-//! `PMIC_CONTROL` calls (key interrupts, LED, vibration) additionally map the 4 KiB write-channel page of each
+//! `PMIC_CONTROL` calls (key interrupts, vibration) additionally map the 4 KiB write-channel page of each
 //! channel a profile needs and the EE 0 accumulated-status page; every write still goes through the crate's
 //! per-profile write list, with read-back. Key pins on the TLMM are handled here with the qcom-tlmm table.
 //! Sources: driver/qcom-spmi/PROVENANCE.md; node /soc/qcom,spmi@c440000 in
@@ -254,11 +254,9 @@ struct Control {
     stray: [u32; 2],
     pins: [u64; 4],
     last_pulse_end: u64,
-    /// TRILED source select as found, restored when the LED goes fully off.
-    led_source: Option<u8>,
 }
 static CONTROL: Mutex<Control> =
-    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0, led_source: None });
+    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
 
 pub(crate) fn control_admitted() -> bool {
     SERVICE.lock().state != State::Absent
@@ -283,15 +281,15 @@ fn ctl_failure(e: controls::CtlError) -> Error {
     }
 }
 
-/// Map what controls need once: the write-channel page of every channel the three profiles use (never more), the
+/// Map what controls need once: the write-channel page of every channel the two profiles use (never more), the
 /// accumulated-status page of EE 0, and the four slider and hall pin pages.
 fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error> {
     if control.mapped {
         return Ok(());
     }
     let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
-    let mut apids = [0u16; 8];
-    for (slot, ppid) in apids.iter_mut().zip([0x008u16, 0x0c4, 0x0c5, 0x3b3, 0x3b4, 0x3b5, 0x3c0, 0x3d0]) {
+    let mut apids = [0u16; 4];
+    for (slot, ppid) in apids.iter_mut().zip([0x008u16, 0x0c4, 0x0c5, 0x3c0]) {
         *slot = arbiter.apid_for(ppid).ok_or(Error::NotFound)?;
     }
     let mmio = arbiter.regs();
@@ -432,23 +430,6 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
             control.counts.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs)
         }
         (c::PROFILE_KEYS_IRQ, c::IRQ_STRAY) => control.stray.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs),
-        (c::PROFILE_LED, c::LED_SET) => {
-            let ch = *controls::LedChannel::ALL.get(a as usize).ok_or(Error::InvalidArgs)?;
-            let duty = u16::try_from(b).map_err(|_| Error::InvalidArgs)?;
-            if duty != 0 && control.led_source.is_none() {
-                // R11 `qpnp_rgb_init`: the TRILED draws from the phone supply. Remember what was there.
-                let old = controls::led_source(arbiter, controls::LED_SOURCE_PHONE_SUPPLY).map_err(ctl_failure)?;
-                control.led_source = Some(old);
-            }
-            controls::led_set(arbiter, ch, duty).map_err(ctl_failure).map(|r| r.ctl as u64 | (r.triled as u64) << 8)
-        }
-        (c::PROFILE_LED, c::LED_ALL_OFF) => {
-            let off = controls::led_all_off(arbiter).map_err(ctl_failure);
-            if let Some(old) = control.led_source.take() {
-                controls::led_source(arbiter, old).map_err(ctl_failure)?;
-            }
-            off.map(|_| 0)
-        }
         (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
             if a > 0xff || b == 0 || b > controls::HAP_MAX_MS as u64 {
                 return Err(Error::InvalidArgs);

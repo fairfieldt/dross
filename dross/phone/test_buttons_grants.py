@@ -29,7 +29,7 @@ def config(mode):
 class Grants(unittest.TestCase):
     def test_table_names_are_unique(self):
         self.assertEqual(len(KERNEL_NAMES), len(set(KERNEL_NAMES)))
-        self.assertGreaterEqual(len(KERNEL_NAMES), 14)
+        self.assertEqual(len(KERNEL_NAMES), 13)
 
     def test_every_init_conf_handle_has_a_kernel_grant(self):
         for mode in SPEC['program']:
@@ -47,7 +47,7 @@ class Grants(unittest.TestCase):
             self.assertEqual(sorted(re.findall(r'@([^=\s]+)=', config(mode))), sorted(names), mode)
 
     def test_every_name_a_program_asks_for_is_given_by_the_modes_that_run_it(self):
-        for program in ['buttonscheck', 'indicatorcheck']:
+        for program in ['buttonscheck', 'indicatorcheck', 'pmiccheck']:
             source = (HERE / program / 'src/main.rs').read_text()
             asked = set(re.findall(r'"((?:resource|hardware)/[a-z0-9-]+)"', source)) - {'hardware/qcom-tlmm-gpio'}
             modes = [m for m, p in SPEC['program'].items() if p == program]
@@ -73,9 +73,8 @@ class Grants(unittest.TestCase):
                 self.assertIn(name, SPEC['grants'][mode])
         for mode in ['unattended', 'keys', 'slider']:
             self.assertNotIn('resource/qcom-keys-irq-control', SPEC['grants'][mode])
-        self.assertIn('resource/qcom-led-control', SPEC['grants']['led'])
         self.assertIn('resource/qcom-vibra-control', SPEC['grants']['vibra'])
-        self.assertNotIn('resource/qcom-vibra-control', SPEC['grants']['led'])
+        self.assertNotIn('resource/qcom-vibra-control', SPEC['grants']['irq-keys'])
 
     def test_kernel_builds_its_grants_from_the_table_not_by_hand(self):
         self.assertIn('qcom_spmi::grants', KERNEL)

@@ -109,7 +109,7 @@ pub mod sys {
     /// address range and the kernel's fixed read table. Number provisional: #2020 assigns it at merge.
     pub const PMIC: u64 = 145;
     /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
-    /// Named PMIC and pin control (key interrupts, LED, vibration); no register address or value operand.
+    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
     /// Number provisional: #2020 assigns it at merge.
     pub const PMIC_CONTROL: u64 = 146;
     /// (exact DeviceTimestamp resource READ), other operands zero.

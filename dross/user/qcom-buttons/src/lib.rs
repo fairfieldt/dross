@@ -4,6 +4,9 @@
 //! GPIO6 level bit 0 (volume down and up, 0 = pressed), TLMM pins 126, 52, 24 (slider, 0 = that position).
 //! Plan: dross/phone/plans/buttons-vibration-led.md sections 4.3, 4.4 and 6.4.
 #![no_std]
+pub mod ipc;
+#[cfg(test)]
+mod ipc_tests;
 #[cfg(test)]
 mod tests;
 

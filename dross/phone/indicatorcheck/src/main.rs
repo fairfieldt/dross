@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Notification LED and vibration motor check (plan buttons-vibration-led.md stages 5 and 6).
-//! Mode `led`: red, green and blue in turn at 25 % duty, a 1 Hz blink, then off with a read-back. Mode `vibra`:
-//! three short pulses (50 ms, 100 ms, 100 ms), each started, timed and stopped inside the kernel call, with the
+//! Vibration motor check (plan buttons-vibration-led.md stage 6). Mode `vibra`: three short pulses (50 ms, 100 ms, 100 ms), each started, timed and stopped inside the kernel call, with the
 //! busy bit, module enable and play bit read afterwards. All writes are the kernel's named operations, each read
-//! back there. No wait here may outlast the 15 s boot watchdog, so the sequences are a few seconds. Exits 0.
+//! back there. The whole run is a few seconds, well inside the 15 s boot watchdog. Exits 0.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
@@ -39,51 +37,6 @@ fn sleep_ms(n: Handle, ms: u64) {
 /// A PMI8998 (slave 3) register by its 16-bit address; the read call takes the flat `slave << 16 | address`.
 fn rd(h: Handle, address: u64, n: u64) -> Option<u64> {
     sys::pmic(h, pmic::READ, 3 << 16 | address, n).ok()
-}
-
-fn led(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
-    let (Some(lpg), Some(tri)) = (boot.handle("resource/qcom-pmic-lpg-read"), boot.handle("resource/qcom-pmic-triled-read")) else {
-        out!("led: no read grants");
-        return false;
-    };
-    let mut ok = true;
-    let mut set = |ch: u64, duty: u64, what: &str| match sys::pmic_control(control, ctl::LED_SET, ch, duty) {
-        Ok(r) => out!("led {what} duty {duty}: ctl {:02x} triled {:02x}", r & 0xff, (r >> 8) & 0xff),
-        Err(e) => {
-            out!("ERR led {what} duty {duty} {e:?}");
-            ok = false;
-        }
-    };
-    // Duty 128 of 512 is the most the kernel accepts. Channels: 0 blue, 1 green, 2 red.
-    for (ch, name) in [(2u64, "red"), (1, "green"), (0, "blue")] {
-        out!("led {name} t={}", boot_ms());
-        set(ch, 128, name);
-        sleep_ms(n, 1500);
-        set(ch, 0, name);
-        sleep_ms(n, 300);
-    }
-    out!("led blink t={}", boot_ms());
-    for _ in 0..2 {
-        set(1, 128, "blink");
-        sleep_ms(n, 500);
-        set(1, 0, "blink");
-        sleep_ms(n, 500);
-    }
-    let off = sys::pmic_control(control, ctl::LED_ALL_OFF, 0, 0);
-    if off.is_err() {
-        out!("ERR led off {off:?}");
-        ok = false;
-    }
-    // Read back: TRILED enable clear and each channel's control register in its output-off state.
-    let en = rd(tri, 0xd046, 1);
-    let c3 = rd(lpg, 0xb346, 1);
-    let c4 = rd(lpg, 0xb446, 1);
-    let c5 = rd(lpg, 0xb546, 1);
-    let readback = en.map(|v| v & 0xe0) == Some(0) && [c3, c4, c5].iter().all(|c| c.map(|v| v & 0xc0) == Some(0));
-    let src = rd(tri, 0xd045, 1);
-    out!("led: source select after {:?} (found 3 on the phone)", src);
-    out!("led: off readback {} (triled {:?} ctl {:?} {:?} {:?})", if readback { "ok" } else { "FAILED" }, en, c3, c4, c5);
-    ok && readback
 }
 
 fn vibra(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
@@ -126,20 +79,19 @@ fn run(handle: Handle) -> i32 {
             return 0;
         }
     };
-    let mode = boot.value("mode").unwrap_or("led");
+    let mode = boot.value("mode").unwrap_or("vibra");
     let Ok(n) = sys::notify_create() else {
         out!("indicator: no timer");
         sys::log_written();
         return 0;
     };
-    let name = if mode == "vibra" { "resource/qcom-vibra-control" } else { "resource/qcom-led-control" };
-    let Some(control) = boot.handle(name) else {
-        out!("indicator: no {name}");
+    let Some(control) = boot.handle("resource/qcom-vibra-control") else {
+        out!("indicator: no resource/qcom-vibra-control");
         sys::log_written();
         return 0;
     };
     out!("indicator: {mode} start t={started}");
-    let ok = if mode == "vibra" { vibra(&boot, control, n) } else { led(&boot, control, n) };
+    let ok = vibra(&boot, control, n);
     let _ = Error::BadHandle;
     out!("indicator: DONE {} {mode} t={}", if ok { "PASS" } else { "FAIL" }, boot_ms());
     sys::log_written();

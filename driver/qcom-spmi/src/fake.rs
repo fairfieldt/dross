@@ -38,9 +38,6 @@ pub struct FakeArbiter {
     pub pmic_writes: Vec<(u32, u8)>,
     /// PMIC addresses that silently ignore writes, to exercise read-back checks.
     pub ignore_writes: HashSet<u32>,
-    /// LPG channels (PPIDs) whose enable control bits 7 and 5 take effect only when `0x47` is written, as on the phone.
-    pub commit_on_sync: HashSet<u16>,
-    pending_ctl: HashMap<u16, u8>,
     /// Refuse to map a channel page for a read-only look at a foreign channel.
     pub deny_map: bool,
     pending: HashMap<u64, u32>,
@@ -69,8 +66,6 @@ impl FakeArbiter {
             arb_status: HashMap::new(),
             pmic_writes: Vec::new(),
             ignore_writes: HashSet::new(),
-            commit_on_sync: HashSet::new(),
-            pending_ctl: HashMap::new(),
             deny_map: false,
             pending: HashMap::new(),
             rdata: HashMap::new(),
@@ -121,20 +116,6 @@ impl FakeArbiter {
                     return;
                 }
                 _ => {}
-            }
-        }
-        if self.commit_on_sync.contains(&ppid) {
-            if low == 0x46 {
-                // Bits 7 and 5 wait for the sync; the others are live.
-                self.pending_ctl.insert(ppid, value & 0xa0);
-                let old = self.pmic.get(&key).copied().unwrap_or(0) & 0xa0;
-                self.pmic.insert(key, old | value & !0xa0);
-                return;
-            }
-            if low == 0x47 {
-                let k = (ppid as u32) << 8 | 0x46;
-                let live = self.pmic.get(&k).copied().unwrap_or(0) & !0xa0;
-                self.pmic.insert(k, live | self.pending_ctl.get(&ppid).copied().unwrap_or(0));
             }
         }
         self.pmic.insert(key, value);

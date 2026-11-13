@@ -2,8 +2,8 @@
 """Build the polled keys and slider boot image (unattended or attended) and record every linked source; no phone commands.
 
 The image arms the finite probe watchdog, publishes the PON and GPIO5/6 PMIC read grants and four TLMM pin pages
-as read-only mappings, and runs phone-buttonscheck once (modes irq-* also arm the key interrupts; led and vibra run
-phone-indicatorcheck with the LED or motor control profile). unattended: one 3 s wait with no press. keys: a person presses
+as read-only mappings, and runs phone-buttonscheck once (modes irq-* also arm the key interrupts; inventory runs
+phone-pmiccheck, the read-only PMIC and pin inventory; vibra runs phone-indicatorcheck with the motor control profile). unattended: one 3 s wait with no press. keys: a person presses
 volume down, volume up and power (each under 2 s, up to 15 s per prompt). slider: the person moves the slider top,
 middle, bottom (15 s per prompt). Waits step the kernel's KeyWait guard, which may pet the watchdog for 60 s from
 arming. The console is held, then the phone reboots to Android. No PMIC or pin write exists. Inputs are the board

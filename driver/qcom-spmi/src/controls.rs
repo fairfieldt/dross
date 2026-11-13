@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Named PMIC control operations: key interrupts, the notification LED and the vibration motor. Nothing here is a
+//! Named PMIC control operations: key interrupts and the vibration motor. Nothing here is a
 //! general register write. Each profile has a fixed list of writable registers; the transport refuses every other
 //! address (and `0xd0` always), and every write that can be read back is read back and compared.
 //!
-//! Sequences follow the OnePlus R11 `pwm-qpnp.c` and `leds-qpnp.c` for the LED (the stock driver for this phone's
-//! LPG-lite channels; Linux v6.12 `leds-qcom-lpg.c` disagrees on two bits, see `led_set`), Linux v6.12 `spmi-pmic-arb.c`
-//! (`qpnpint_irq_unmask/mask/ack/set_type`) and R11 `leds-qpnp-haptics.c` (buffer mode, LRA);
-//! see PROVENANCE.md. Values for this phone come from the stock tree and the pmic-inv-2 console
-//! (results/oneplus-6/port-20261111/buttons/pmic-inv-2/console-transcript.txt).
+//! Sequences follow Linux v6.12 `spmi-pmic-arb.c` (`qpnpint_irq_unmask/mask/ack/set_type`) and the OnePlus R11
+//! `leds-qpnp-haptics.c` (buffer mode, LRA); see PROVENANCE.md. Values for this phone come from the stock tree and the
+//! pmic-inv-2 console (results/oneplus-6/port-20261111/buttons/pmic-inv-2/console-transcript.txt).
 use crate::{Arbiter, Error, Regs, MAX_PERIPHS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Irq,
-    Led,
     Vibra,
 }
 
@@ -43,9 +40,6 @@ pub fn write_allowed(profile: Profile, slave: u8, address: u16) -> bool {
     match profile {
         // Interrupt type, polarity, latched clear, enable set and clear of the key sources only.
         Profile::Irq => slave == 0 && matches!(page, 0x08 | 0xc4 | 0xc5) && (0x11..=0x16).contains(&low),
-        Profile::Led => {
-            slave == 3 && (matches!(page, 0xb3 | 0xb4 | 0xb5) && (0x41..=0x47).contains(&low) || page == 0xd0 && matches!(low, 0x45 | 0x46))
-        }
         Profile::Vibra => {
             slave == 3 && page == 0xc0 && matches!(low, 0x46 | 0x4e | 0x54 | 0x55 | 0x5e | 0x60..=0x67 | 0x70)
         }
@@ -175,144 +169,6 @@ pub fn irq_ack<R: Regs>(arb: &mut Arbiter<R>, i: usize) -> Result<(), CtlError> 
     let bit = 1u8 << s.bit;
     arb.irq_clear(apid, bit)?;
     Guard::new(arb, Profile::Irq).write(slave, base | QPNP_LATCHED_CLR, &[bit], &[0])
-}
-
-// ------------------------------------------------------------------------------------------------------- LED
-
-/// The notification LED's channels: LPG channel base page, TRILED enable bit. Linux `pmi8998_lpg_data`:
-/// `0xb300` bit 5 (blue), `0xb400` bit 6 (green), `0xb500` bit 7 (red).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LedChannel {
-    Blue,
-    Green,
-    Red,
-}
-impl LedChannel {
-    pub const ALL: [LedChannel; 3] = [LedChannel::Blue, LedChannel::Green, LedChannel::Red];
-    const fn base(self) -> u16 {
-        match self {
-            LedChannel::Blue => 0xb300,
-            LedChannel::Green => 0xb400,
-            LedChannel::Red => 0xb500,
-        }
-    }
-    const fn triled(self) -> u8 {
-        match self {
-            LedChannel::Blue => 1 << 5,
-            LedChannel::Green => 1 << 6,
-            LedChannel::Red => 1 << 7,
-        }
-    }
-}
-/// Duty ceiling in 9-bit counts (25 % of 512); the LED is only ever driven dim.
-pub const LED_MAX_DUTY: u16 = 128;
-const TRILED_SRC_SEL: u16 = 0xd045;
-const TRILED_EN_CTL: u16 = 0xd046;
-const LPG_SIZE_CLK: u16 = 0x41;
-const LPG_PREDIV: u16 = 0x42;
-const PWM_TYPE: u16 = 0x43;
-const PWM_VALUE: u16 = 0x44;
-const PWM_ENABLE_CTL: u16 = 0x46;
-const PWM_SYNC: u16 = 0x47;
-/// R11 `QPNP_EN_GLITCH_REMOVAL_MASK`. R11 sets it to enable glitch removal after the PWM runs and clears it while
-/// configuring; Linux v6.12 names the same bit the other way round. This phone runs R11.
-const GLITCH_BIT: u8 = 1 << 5;
-/// R11 `QPNP_SET_PWM_CLK` for a 9-bit PWM on clock 19.2 MHz writes `3 | (9 - 6) << 4 = 0x33` (stock `qcom,supported-sizes`
-/// are 6 and 9). Bit 5 does not exist on this LPG-lite channel (led-4, results/oneplus-6/port-20261111/buttons/led-4: `0x33`
-/// read back `0x13`; the channel reports type 0x13, subtype 0x11); the size field is bit 4 alone, as Linux v6.12 writes for
-/// `LPG_SUBTYPE_LPG_LITE`. `0x13` is what the hardware latches from R11's value, so it is written directly and verified.
-/// Pre-divider 1 and exponent 5 give 512 * 32 / 19.2 MHz = 0.853 ms, the largest period not above 1 ms.
-const SIZE_CLK: u8 = 3 | 1 << 4;
-const PREDIV_EXP: u8 = 5;
-/// R11 `qpnp_set_control`: for this LPG-lite subtype (`QPNP_LPG_S_CHAN_SUB_TYPE`, 0x11) the output bit 5 is not used;
-/// enabled PWM mode is high (bit 7), low (bit 6) and PWM source (bit 2); disabled is the source bit alone.
-const CTL_OFF: u8 = 1 << 2;
-const CTL_ON: u8 = CTL_OFF | 1 << 7 | 1 << 6;
-/// led-2 and led-3 (results/oneplus-6/port-20261111/buttons/) read `0x04` after every control write, with or without the
-/// sync: only the source bit reads back, so that is all the read-back can confirm; the light is the test of the rest.
-const CTL_VERIFIED: u8 = 1 << 2;
-/// R11 `RGB_LED_SRC_SEL` mask and `RGB_LED_SOURCE_VPH_PWR`.
-const SRC_MASK: u8 = 0x03;
-const SRC_VPH_PWR: u8 = 0x01;
-
-/// What the LED registers read back at the end: the channel's enable control and the TRILED enable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LedReport {
-    pub ctl: u8,
-    pub triled: u8,
-}
-
-/// Write the TRILED enable bit and read it back. A mismatch is reported in the result, not an error: red did not read
-/// back in led-3 (the charge indicator may own it), and the light itself is the test.
-fn triled_update<R: Regs>(g: &mut Guard<'_, R>, mask: u8, value: u8) -> Result<u8, CtlError> {
-    let old = g.read1(3, TRILED_EN_CTL)?;
-    let new = old & !mask | value & mask;
-    g.write(3, TRILED_EN_CTL, &[new], &[0])?;
-    g.read1(3, TRILED_EN_CTL)
-}
-
-/// R11 `qpnp_rgb_init`: the TRILED source is the phone supply. Returns the previous value of the field so the caller
-/// can put it back (it read 3 on the phone, not R11's 1).
-pub fn led_source<R: Regs>(arb: &mut Arbiter<R>, value: u8) -> Result<u8, CtlError> {
-    let mut g = Guard::new(arb, Profile::Led);
-    let old = g.read1(3, TRILED_SRC_SEL)? & SRC_MASK;
-    if old != value & SRC_MASK {
-        g.update(3, TRILED_SRC_SEL, SRC_MASK, value & SRC_MASK)?;
-    }
-    Ok(old)
-}
-pub const LED_SOURCE_PHONE_SUPPLY: u8 = SRC_VPH_PWR;
-
-/// R11 `qpnp_rgb_set` with `pwm_config` and `pwm_enable`: value and sync, clock and period, glitch removal off, PWM
-/// source control, the TRILED enable bit, then PWM mode enabled (control), the value written again with a sync, and
-/// glitch removal on.
-pub fn led_set<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel, duty: u16) -> Result<LedReport, CtlError> {
-    if duty == 0 {
-        return led_off(arb, ch);
-    }
-    if duty > LED_MAX_DUTY {
-        return Err(CtlError::Invalid);
-    }
-    let base = ch.base();
-    let mut g = Guard::new(arb, Profile::Led);
-    let value = [duty as u8, (duty >> 8) as u8];
-    g.write(3, base | PWM_VALUE, &value, &[0xff, 0x01])?;
-    g.write(3, base | PWM_SYNC, &[1], &[0])?;
-    g.write(3, base | LPG_SIZE_CLK, &[SIZE_CLK], &[0xff])?;
-    g.write(3, base | LPG_PREDIV, &[PREDIV_EXP], &[0xff])?;
-    g.update(3, base | PWM_TYPE, GLITCH_BIT, 0)?;
-    g.write(3, base | PWM_ENABLE_CTL, &[CTL_OFF], &[CTL_VERIFIED])?;
-    let triled = triled_update(&mut g, ch.triled(), ch.triled())?;
-    g.write(3, base | PWM_ENABLE_CTL, &[CTL_ON], &[0])?;
-    g.write(3, base | PWM_VALUE, &value, &[0xff, 0x01])?;
-    g.write(3, base | PWM_SYNC, &[1], &[0])?;
-    g.update(3, base | PWM_TYPE, GLITCH_BIT, GLITCH_BIT)?;
-    let ctl = g.read1(3, base | PWM_ENABLE_CTL)?;
-    if ctl & CTL_VERIFIED != CTL_ON & CTL_VERIFIED {
-        return Err(CtlError::Readback(3, base | PWM_ENABLE_CTL, CTL_ON & CTL_VERIFIED, ctl & CTL_VERIFIED));
-    }
-    Ok(LedReport { ctl, triled })
-}
-
-pub fn led_off<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel) -> Result<LedReport, CtlError> {
-    let base = ch.base();
-    let mut g = Guard::new(arb, Profile::Led);
-    // `pwm_disable` (control back to the PWM source alone), then the TRILED enable bit off, even if the first fails.
-    let ctl = g.write(3, base | PWM_ENABLE_CTL, &[CTL_OFF], &[CTL_VERIFIED]).and_then(|_| g.read1(3, base | PWM_ENABLE_CTL));
-    let triled = triled_update(&mut g, ch.triled(), 0)?;
-    Ok(LedReport { ctl: ctl?, triled })
-}
-
-/// Every channel off, whatever else fails; the first error is returned after all three were tried.
-pub fn led_all_off<R: Regs>(arb: &mut Arbiter<R>) -> Result<(), CtlError> {
-    let mut first = Ok(());
-    for ch in LedChannel::ALL {
-        let r = led_off(arb, ch).map(|_| ());
-        if first.is_ok() {
-            first = r;
-        }
-    }
-    first
 }
 
 // ------------------------------------------------------------------------------------------------ vibration motor

@@ -611,3 +611,21 @@ Local:
   layout lesson), `dross/phone/WATCHDOG.md`, `dross/phone/README.md` (rules),
   `driver/qcom-geni/PROVENANCE.md` and `driver/qcom-geni/tools/` (models for provenance and
   source checks).
+
+## Status, 2026-11-12 (branch phone/buttons)
+
+Hardware-verified: the read-only PMIC and pin inventory (pmic-inv-2: arbiter v5, 262 channels, channels owned by EE 0);
+polled power, volume and slider (attended-1, tested by a person); slider interrupts through TLMM (irq-slider-2: 31 edges, 0
+stray, 0 missed); a vibration pulse started, timed and stopped in the kernel (vibra-3: the motor ran, `status 82 enable 80`
+after the start, `00 00 00` after the stop; the final readback bug is fixed). Unconfirmed: the PMIC key interrupt path
+(irq-keys-2 masked the line at the first press; the fix is in irq-keys, unbooted). Settled: volume down is PM8998 GPIO5 only;
+RESIN is not a key on this phone (results/.../resin-sources-1.md).
+
+Parked, and removed from the branch: the notification LED. Five runs (led-1 to led-5) never showed light. What was tried and
+learned: (1) the LPG enable control `0x46` reads back only its source bit 2, never bits 7, 6 or 5, with or without the
+sync write (led-2, led-3); (2) bit 5 of the size/clock register `0x41` does not exist on this LPG-lite channel (type 0x13,
+subtype 0x11); (3) the stock R11 sequence (`pwm-qpnp.c`, `leds-qpnp.c`) sets control `0xC4`, TRILED source select 1 and
+glitch removal last, and Linux v6.12 sets `0xA4` and the opposite glitch polarity; both were run; (4) TRILED enable bits
+read back for green and blue but not red (the charge indicator may own it, `0xD047 = 0xE0`); (5) the SEC_ACCESS unlock
+(`0xD0`) is used by R11 only in its DTEST mode. The next attempt should read the channel registers and TRILED state on a
+phone with the LED lit by Android (6T `cmd notification` or the charge light) and replay exactly that.

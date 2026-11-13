@@ -64,5 +64,5 @@ fn pin_pages_and_interrupt_lines_match_the_tlmm_crate_and_the_stock_tree() {
 #[test]
 fn control_profiles_are_distinct() {
     let profiles: Vec<u64> = GRANTS.iter().filter_map(|r| if let Kind::Control { profile } = r.kind { Some(profile) } else { None }).collect();
-    assert_eq!(profiles, [1, 2, 3]);
+    assert_eq!(profiles, [1, 2]);
 }

@@ -35,15 +35,14 @@ const PMIC_READ: u8 = READ | TRANSFER | DUPLICATE;
 const CONTROL: u8 = WRITE | TRANSFER | DUPLICATE;
 const PAGE: u8 = READ | MAP | TRANSFER | DUPLICATE;
 
-pub const GRANTS: [Row; 14] = [
+pub const GRANTS: [Row; 13] = [
     Row { name: "resource/qcom-pmic-pon-read", kind: Kind::PmicRead { slave: 0, first: 0x0800, len: 0x100 }, rights: PMIC_READ },
     Row { name: "resource/qcom-pmic-keys-read", kind: Kind::PmicRead { slave: 0, first: 0xc400, len: 0x200 }, rights: PMIC_READ },
     Row { name: "resource/qcom-pmic-haptics-read", kind: Kind::PmicRead { slave: 3, first: 0xc000, len: 0x100 }, rights: PMIC_READ },
     Row { name: "resource/qcom-pmic-lpg-read", kind: Kind::PmicRead { slave: 3, first: 0xb300, len: 0x300 }, rights: PMIC_READ },
     Row { name: "resource/qcom-pmic-triled-read", kind: Kind::PmicRead { slave: 3, first: 0xd000, len: 0x100 }, rights: PMIC_READ },
     Row { name: "resource/qcom-keys-irq-control", kind: Kind::Control { profile: 1 }, rights: CONTROL },
-    Row { name: "resource/qcom-led-control", kind: Kind::Control { profile: 2 }, rights: CONTROL },
-    Row { name: "resource/qcom-vibra-control", kind: Kind::Control { profile: 3 }, rights: CONTROL },
+    Row { name: "resource/qcom-vibra-control", kind: Kind::Control { profile: 2 }, rights: CONTROL },
     Row { name: "resource/qcom-spmi-irq", kind: Kind::Irq { intid: 513 }, rights: CONTROL },
     Row { name: "resource/qcom-tlmm-irq", kind: Kind::Irq { intid: 240 }, rights: CONTROL },
     Row { name: "hardware/qcom-tlmm-gpio24", kind: Kind::PinPage { pin: 24, page: 0x03D1_8000 }, rights: PAGE },

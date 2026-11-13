@@ -42,10 +42,6 @@ fn write_lists_are_exact() {
     ] {
         assert!(!write_allowed(Irq, slave, addr), "{addr:04x}");
     }
-    assert!(write_allowed(Led, 3, 0xb341) && write_allowed(Led, 3, 0xb547) && write_allowed(Led, 3, 0xd046) && write_allowed(Led, 3, 0xd045));
-    for (slave, addr) in [(3u8, 0xb340u16), (3, 0xb348), (3, 0xb250), (3, 0xb650), (3, 0xb3d0), (3, 0xd044), (3, 0xd047), (3, 0xd0d0), (3, 0xb000), (0, 0xb341), (3, 0xb3e2)] {
-        assert!(!write_allowed(Led, slave, addr), "{addr:04x}");
-    }
     for low in [0x46u16, 0x4e, 0x54, 0x55, 0x5e, 0x60, 0x67, 0x70] {
         assert!(write_allowed(Vibra, 3, 0xc000 | low));
     }
@@ -54,7 +50,7 @@ fn write_lists_are_exact() {
     }
     assert!(!write_allowed(Vibra, 0, 0xc046) && !write_allowed(Vibra, 3, 0xc146));
     // No profile ever writes the unlock register of any peripheral.
-    for p in [Irq, Led, Vibra] {
+    for p in [Irq, Vibra] {
         for slave in 0..16u8 {
             for page in 0..=255u16 {
                 assert!(!write_allowed(p, slave, page << 8 | 0xd0));
@@ -66,12 +62,12 @@ fn write_lists_are_exact() {
 #[test]
 fn no_profile_reaches_pon_reset_charger_or_regulators() {
     // Every writable address of every profile, enumerated: none is in PON configuration, or any other page.
-    for p in [Profile::Irq, Profile::Led, Profile::Vibra] {
+    for p in [Profile::Irq, Profile::Vibra] {
         for slave in 0..16u8 {
             for addr in 0..=0xffffu16 {
                 if write_allowed(p, slave, addr) {
                     let page = (addr >> 8) as u8;
-                    assert!(matches!((slave, page), (0, 0x08 | 0xc4 | 0xc5) | (3, 0xb3..=0xb5 | 0xc0 | 0xd0)), "{slave}:{addr:04x}");
+                    assert!(matches!((slave, page), (0, 0x08 | 0xc4 | 0xc5) | (3, 0xc0)), "{slave}:{addr:04x}");
                     if slave == 0 && page == 0x08 {
                         assert!((0x0811..=0x0816).contains(&addr), "PON {addr:04x}");
                     }
@@ -149,26 +145,6 @@ fn a_disarmed_source_raises_nothing() {
     a.regs().fire(0x0c5, 0);
     assert_eq!(a.irq_status(190), 0);
     assert_eq!(a.acc_status(190 / 32), 0);
-}
-
-#[test]
-fn led_duty_is_capped() {
-    let mut a = open(phone());
-    assert_eq!(led_set(&mut a, LedChannel::Red, LED_MAX_DUTY + 1), Err(CtlError::Invalid));
-    assert_eq!(led_set(&mut a, LedChannel::Red, 511), Err(CtlError::Invalid));
-    assert_eq!(a.into_regs().pmic_writes.len(), 0);
-}
-
-#[test]
-fn led_readback_mismatch_is_reported_and_stops_the_sequence() {
-    let mut f = phone();
-    f.ignore_writes.insert(0x3b344);
-    let mut a = open(f);
-    assert_eq!(led_set(&mut a, LedChannel::Blue, 10), Err(CtlError::Readback(3, 0xb344, 10, 0)));
-    // The enable and TRILED steps after the failed value write were not reached.
-    let f = a.into_regs();
-    assert_eq!(f.get(3, 0xb346), 0);
-    assert_eq!(f.get(3, 0xd046), 0);
 }
 
 #[test]
@@ -263,23 +239,6 @@ fn pulse_passes_scale_with_the_request() {
     }
 }
 
-fn lpg_phone() -> FakeArbiter {
-    let mut f = phone();
-    for p in [0x3b3u16, 0x3b4, 0x3b5] {
-        f.commit_on_sync.insert(p);
-    }
-    f
-}
-
-#[test]
-fn triled_readback_is_reported_not_enforced() {
-    let mut f = lpg_phone();
-    f.ignore_writes.insert(0x3d046);
-    let mut a = open(f);
-    let r = led_set(&mut a, LedChannel::Green, 64).unwrap();
-    assert_eq!(r.triled & 0x40, 0, "reported as not set");
-}
-
 #[test]
 fn vibra_start_reports_what_it_read_and_does_not_require_the_enable_bit_to_read_back() {
     let mut f = phone();
@@ -289,83 +248,6 @@ fn vibra_start_reports_what_it_read_and_does_not_require_the_enable_bit_to_read_
     assert_eq!(r.enable, 0);
     // The stop still turns everything off and reports.
     assert_eq!(vibra_stop(&mut a).unwrap().enable, 0);
-}
-
-#[test]
-fn led_set_follows_the_r11_sequence_for_the_lpg_lite_channel() {
-    let mut a = open(lpg_phone());
-    let r = led_set(&mut a, LedChannel::Red, 128).unwrap();
-    assert_eq!(r.triled, 0x80);
-    assert_eq!(r.ctl & 0x04, 0x04);
-    let f = a.into_regs();
-    assert_eq!(f.get(3, 0xb541), 0x13, "9-bit size (bit 4), 19.2 MHz clock select");
-    assert_eq!(f.get(3, 0xb542), 0x05);
-    assert_eq!(f.get(3, 0xb544), 128);
-    assert_eq!(f.get(3, 0xb545), 0);
-    assert_eq!(f.get(3, 0xb547), 1);
-    assert_eq!(f.get(3, 0xb543) & 0x20, 0x20, "R11 sets the glitch bit last");
-    assert_eq!(f.get(3, 0xd046), 0x80);
-    let keys: std::vec::Vec<u32> = f.pmic_writes.iter().map(|w| w.0).collect();
-    // Value, then sync, first; the glitch bit last; the TRILED enable before the control write that turns PWM on.
-    assert_eq!(&keys[..3], &[0x3b544, 0x3b545, 0x3b547]);
-    assert_eq!(keys.last(), Some(&0x3b543));
-    let triled = keys.iter().position(|&k| k == 0x3d046).unwrap();
-    let on = f.pmic_writes.iter().position(|w| w.0 == 0x3b546 && w.1 == 0xc4).unwrap();
-    assert!(triled < on, "TRILED enable before PWM mode on");
-    // The value is written again after the control, then synced.
-    assert_eq!(&keys[on + 1..on + 4], &[0x3b544, 0x3b545, 0x3b547]);
-    for k in keys {
-        assert!(write_allowed(Profile::Led, 3, ((k >> 8) as u16 & 0xff) << 8 | (k & 0xff) as u16));
-    }
-}
-
-#[test]
-fn led_channels_map_to_the_right_bits_and_off_returns_the_control_to_the_pwm_source() {
-    let mut a = open(lpg_phone());
-    for ch in LedChannel::ALL {
-        led_set(&mut a, ch, 64).unwrap();
-    }
-    assert_eq!(a.regs().get(3, 0xd046), 0xe0);
-    led_off(&mut a, LedChannel::Green).unwrap();
-    assert_eq!(a.regs().get(3, 0xd046), 0xa0);
-    led_all_off(&mut a).unwrap();
-    let f = a.into_regs();
-    assert_eq!(f.get(3, 0xd046), 0);
-    for base in [0xb3u16, 0xb4, 0xb5] {
-        assert_eq!(f.get(3, base << 8 | 0x46) & 0x44, 0x04);
-    }
-    // The ATC register (0xd047) is never written.
-    assert!(f.pmic_writes.iter().all(|w| w.0 != 0x3d047));
-}
-
-#[test]
-fn led_source_select_is_set_to_the_phone_supply_and_restored() {
-    let mut f = lpg_phone();
-    f.set(3, 0xd045, 3);
-    f.set(3, 0xd047, 0xe0);
-    let mut a = open(f);
-    assert_eq!(led_source(&mut a, LED_SOURCE_PHONE_SUPPLY), Ok(3));
-    assert_eq!(a.regs().get(3, 0xd045), 1);
-    assert_eq!(led_source(&mut a, 3), Ok(1));
-    assert_eq!(a.regs().get(3, 0xd045), 3);
-    // Only the two source bits are written; nothing else of 0xd0xx.
-    let f = a.into_regs();
-    assert!(f.pmic_writes.iter().all(|w| w.0 == 0x3d045));
-    // Setting the value it already has writes nothing.
-    let mut f = lpg_phone();
-    f.set(3, 0xd045, 1);
-    let mut a = open(f);
-    assert_eq!(led_source(&mut a, 1), Ok(1));
-    assert_eq!(a.into_regs().pmic_writes.len(), 0);
-}
-
-#[test]
-fn only_the_source_bit_of_the_control_register_is_verified_because_only_it_reads_back() {
-    // Bits 7 and 6 do not read back on the phone (led-2, led-3); a register that drops bit 2 is caught.
-    let mut f = lpg_phone();
-    f.ignore_writes.insert(0x3b346);
-    let mut a = open(f);
-    assert_eq!(led_set(&mut a, LedChannel::Blue, 64), Err(CtlError::Readback(3, 0xb346, 0x04, 0x00)));
 }
 
 fn armed_all(a: &mut Arbiter<FakeArbiter>) {
