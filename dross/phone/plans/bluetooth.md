@@ -156,9 +156,11 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 3. 115200 baud, flow control off: send `0xFC`. Wait 100 ms. Reopen the port, flow control on.
 4. Version query: command `0xFC00` with one byte `0x19`. The answer is a vendor event (`0xFF`)
    holding product, patch version, ROM version and SoC id.
-5. Baud switch: flow control off; send `01 48 FC 01 11` (index 17 = 3.2 Mbaud); wait until the
-   last bit has left; wait 1-10 ms; change the host baud; flow control on. The chip's reply
-   arrives at the new speed within 100 ms and is dropped, not matched to a command.
+5. Baud switch: flow control off (RTS not ready); send `01 48 FC 01 11` (index 17 = 3.2 Mbaud,
+   `btqca.h` `enum qca_baudrate`); wait until the last bit has left; wait 1-10 ms
+   (`usleep_range(1000, 10000)`; Dross 10); change the host baud; flow control on. The chip's
+   reply, held by our RTS until then, arrives at the new speed within 100 ms and is dropped, not
+   matched to a command (`hci_qca.c:1464-1550`, `:1192-1215`).
 6. Patch: the whole file in segments of at most 243 bytes, each as command `0xFC00` with bytes
    `0x1E`, length, data. With download mode 3 only the last segment is answered (vendor event,
    type `0x04`, one result byte). 896 segments, about 223 kB on the wire: 0.7 s at 3.2 Mbaud,
@@ -408,6 +410,35 @@ unchanged. btcheck now takes its lease through `PLATFORM_POWER_ACQUIRE` 151 (mai
 boot. The record lists main's other boot-path changes. Expected on the console: as for
 bt-stage3-6.
 
+Result, bt-stage3-7 (`bt-stage3-boot-7`): FIRST CHIP REPLY, FAIL at the baud switch. RTS asserted as
+bt-stage3-6 intended; the version came 104 ms after 0xFC: product `0x0000000a`, patch `0x0001`, ROM
+`0x0201`, SoC `0x400102..`, first bytes `04 ff 0e 00 02 0a 00 00`. Then the RCG went to 102.4 MHz
+(`cfg=2601 m=80 n=ff08 d=fe88`, root on), 16 more bytes came in with one more framing error and
+one break, no vendor event was decoded, and start-up stopped at `Timeout(Baud)`; the bytes
+themselves were not printed.
+
+Checked for bt-stage3-8 (`bt-stage3-8-sources.log`): the clock is as Linux and R11 run it. The
+row is `gcc-sdm845.c:445` F(102400000, GPLL0_OUT_EVEN, 1, 128, 375): 300 MHz x 128/375; CFG
+`0x2601` = pre-divider 1 (2h-1), source 6 (`gcc_parent_map_0`, `:113-117`), dual-edge M/N; N =
+`~(n-m)` = `0xff08`, D = `~n` (2d clamped to [m, 2(n-m)]) = `0xfe88` (`clk-rcg2.c:396-446`). 32
+clocks per bit below wrapper 2.5 (`qcom_geni_serial.c:75`, `:1292-1296`, `geni-se.h:297`); R11 always
+32 (`msm_geni_serial.c:106`) and picks 102.4 MHz, divider 1, for 3.2 M (`:1869-1935`). The NVM's
+tag 17 byte 2 is `0x11` = index 17 = 3.2 M, the byte we send. The one difference is time: Linux
+holds RTS not ready for `usleep_range(1000, 10000)` after the command has left, then two
+`set_termios` (`hci_qca.c:1351-1365`, `:1515`, `:1526`); Dross held it 2 ms. The controller answers
+only when RTS is ready and at the rate its UART runs then; a controller still at 115200 after 2 ms
+would give exactly framing errors and a break at 3.2 Mbaud. Not proven: the bytes were not kept.
+
+Image bt-stage3-8 (`bt-stage3-image-8.json`): the settle after the baud command is 10 ms, Linux's
+upper bound (qca-bt `BAUD_SETTLE_MS`). The host fake's controller now switches its UART 5 ms after
+the command (unknown on the real chip) and its answer leaves at the rate it runs when RTS is
+ready, so the start-up fails at the baud switch with 2 ms and passes with 10 ms. btcheck keeps
+the bytes from the baud command on (up to 64, hex; bytes the kernel drops with a GP1 or parity
+error never arrive) with the counters just before and after the 3.2 Mbaud line change; on a baud
+timeout it sends the version query at 3.2 Mbaud and, unanswered, at 115200, and prints which
+answers. `%bt-baud=115200` stops after the version ("baud stage skipped"; diagnostics only, the
+patch would take 19 s at 115200). No kernel change; the write list is bt-stage3-6's.
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -513,7 +544,7 @@ data, and the frame is checked for that before it is kept.
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
 | Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5; RTS pin still high), the read started with `UART_PARAM_RFR_OPEN` and restarted after each line change (bt-stage3-6). Then by what bt-stage3-6 shows: RTS pin still high under flow: one boot with manual RFR ready (`0x80000001`, `UART_MANUAL_RFR_EN | UART_RFR_READY`, v6.12 `qcom_geni_serial.c:64-66`) in the version wait, which separates the engine's automatic RFR from the pin path (GPIO46 function and pull, IO macro); RTS low but no byte (RX never low): S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
-| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
+| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 waits 10 ms and prints the bytes, then probes both rates if still unanswered |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
 | Rail word conflict with Wi-Fi | Ledger refuses the profile at boot | Kernel prints which word | One agreed L25A value (decision below) |
 | Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |

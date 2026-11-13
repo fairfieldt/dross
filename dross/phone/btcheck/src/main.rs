@@ -27,6 +27,17 @@
 //! line (engine and pin) and the RTS pin. Those separate a TX pin that never
 //! moves, an RTS never asserted and a chip that never answers.
 //!
+//! From the baud command on it keeps the bytes received (up to 64; bytes the
+//! kernel drops with a parity or GP1 error never arrive) and prints them in hex
+//! with the error counters just before and just after the line goes to 3.2
+//! Mbaud. If no answer comes at 3.2 Mbaud, it sends the version query once at
+//! 3.2 Mbaud and, unanswered, once at 115200, and prints which rate the
+//! controller answers at and the bytes each query brought.
+//!
+//! `%bt-baud=115200` (diagnostics only; the default is 3200000) stops after the
+//! version at 115200 and prints "baud stage skipped": the patch would take
+//! about 19 s at 115200, longer than the boot.
+//!
 //! ```text
 //! check-timeout 10000
 //! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
@@ -48,7 +59,10 @@ use qca_bt::{
     link::{Link, LinkError},
     port::{Line, Port},
     startup::{Config, Shutdown, Stage, Startup, Step},
-    vendor::{POWER_OFF_PULSE, POWER_ON_PULSE},
+    vendor::{
+        EDL_PATCH_CMD_OPCODE, EDL_PATCH_VER_REQ_CMD, HCI_EV_VENDOR, POWER_OFF_PULSE, POWER_ON_PULSE,
+        QCA_BAUDRATE_3200000, baud_frame,
+    },
 };
 dross_rt::main!(main);
 
@@ -66,6 +80,10 @@ const START_BUDGET_MS: u64 = 6000;
 const START_REPLY_MS: u64 = 3000;
 /// Bound on the pre-shutdown answer at shutdown.
 const REPLY_MS: u64 = 1000;
+/// Bytes kept from the baud command on, and from each rate probe.
+const CAPTURE: usize = 64;
+/// Wait for the version answer in each rate probe.
+const PROBE_MS: u64 = 200;
 /// Loopback pattern: no 0xFC (power on) and no 0xC0 (power off).
 const PATTERN: [u8; 8] = [0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96];
 
@@ -169,6 +187,52 @@ struct WaitSamples {
     cts_high: u32,
 }
 
+/// Bytes received from a point on (the baud command, a probe): the first
+/// CAPTURE of them, how many in all, and when the first came.
+#[derive(Clone, Copy)]
+struct Capture {
+    bytes: [u8; CAPTURE],
+    len: usize,
+    total: u64,
+    first_ns: Option<u64>,
+}
+impl Capture {
+    const fn new() -> Self {
+        Self { bytes: [0; CAPTURE], len: 0, total: 0, first_ns: None }
+    }
+    fn push(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() && self.first_ns.is_none() {
+            self.first_ns = Some(sys::clock());
+        }
+        let keep = bytes.len().min(CAPTURE - self.len);
+        self.bytes[self.len..self.len + keep].copy_from_slice(&bytes[..keep]);
+        self.len += keep;
+        self.total += bytes.len() as u64;
+    }
+    /// The kept bytes in hex, 32 to a line in groups of four.
+    fn print_hex(&self) {
+        for (i, chunk) in self.bytes[..self.len].chunks(32).enumerate() {
+            let mut line = String::new();
+            for (j, b) in chunk.iter().enumerate() {
+                if j > 0 && j % 4 == 0 {
+                    line.push(' ');
+                }
+                line.push_str(&format!("{b:02x}"));
+            }
+            println!("btcheck:   {:2}-{:2}: {line}", i * 32, i * 32 + chunk.len() - 1);
+        }
+    }
+}
+/// The line change to 3.2 Mbaud: when, and the error counters just before and
+/// just after it.
+#[derive(Clone, Copy)]
+struct Switch {
+    baud_sent_ns: u64,
+    at_ns: u64,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
 /// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
 /// left, the looks around the power bytes, every byte received, and the last
 /// refused call.
@@ -186,6 +250,10 @@ struct Uart {
     rx_bytes: u64,
     rx_first: [u8; 8],
     rx_first_len: usize,
+    /// From the baud command on; then each probe's own.
+    capture: Option<Capture>,
+    baud_sent_ns: Option<u64>,
+    switch: Option<Switch>,
     /// The last call the kernel refused and its error.
     refused: Option<(&'static str, Error)>,
 }
@@ -204,8 +272,40 @@ impl Uart {
             rx_bytes: 0,
             rx_first: [0; 8],
             rx_first_len: 0,
+            capture: None,
+            baud_sent_ns: None,
+            switch: None,
             refused: None,
         }
+    }
+    /// The bytes after the baud command and the counters around the switch.
+    fn print_baud(&self) {
+        let Some(sw) = self.switch else { return };
+        let errors = |w: Option<u64>| match w.map(counters) {
+            Some([_, framing, brk, _]) => format!("framing {framing} break {brk}"),
+            None => String::from("counters refused"),
+        };
+        println!(
+            "btcheck: 3.2 Mbaud {} us after the baud command left; before it {}, after it {}",
+            (sw.at_ns - sw.baud_sent_ns) / 1000,
+            errors(sw.before),
+            errors(sw.after)
+        );
+        let Some(c) = self.capture else { return };
+        match c.first_ns {
+            Some(t) if t >= sw.at_ns => println!(
+                "btcheck: {} bytes after the baud command, first {} us after the switch",
+                c.total,
+                (t - sw.at_ns) / 1000
+            ),
+            Some(t) => println!(
+                "btcheck: {} bytes after the baud command, first {} us before the switch",
+                c.total,
+                (sw.at_ns - t) / 1000
+            ),
+            None => println!("btcheck: no byte after the baud command"),
+        }
+        c.print_hex();
     }
     /// Drain the RX FIFO (qca-bt discards these bytes at the port reopen in
     /// any case), then record a look at `at`.
@@ -259,6 +359,7 @@ impl Uart {
         if self.rx_first_len > 0 {
             println!("btcheck: first bytes in: {:02x?}", &self.rx_first[..self.rx_first_len]);
         }
+        self.print_baud();
     }
     /// Polls the state word from the send of a power byte until the
     /// transmitter is idle with its FIFO empty or `window_ms` has passed,
@@ -316,6 +417,13 @@ impl Port for Uart {
             self.pulse_ms = Some(now_ms());
             self.tx_samples[1] = Some(self.sample_tx(sent_ns, SAMPLE_ON_MS)?);
         }
+        if self.baud_sent_ns.is_none()
+            && self.line == Some(Line::Init115200NoFlow)
+            && bytes.starts_with(&baud_frame(QCA_BAUDRATE_3200000)[..3])
+        {
+            self.baud_sent_ns = Some(sent_ns);
+            self.capture = Some(Capture::new());
+        }
         Ok(taken)
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
@@ -337,6 +445,9 @@ impl Port for Uart {
         self.rx_first[self.rx_first_len..self.rx_first_len + keep].copy_from_slice(&buf[..keep]);
         self.rx_first_len += keep;
         self.rx_bytes += n as u64;
+        if let Some(c) = self.capture.as_mut() {
+            c.push(&buf[..n]);
+        }
         Ok(n)
     }
     fn set_line(&mut self, line: Line) -> Result<(), Error> {
@@ -351,6 +462,9 @@ impl Port for Uart {
         if line == Line::Init115200NoFlow && self.looks[BEFORE_OFF].is_some() && self.looks[AFTER_OFF].is_none() {
             self.look(AFTER_OFF)?;
         }
+        // The counters just before and after the first change to 3.2 Mbaud.
+        let switching = line == Line::Run3200000Flow && self.switch.is_none();
+        let before = if switching { sys::uart_counters(self.lease).ok() } else { None };
         // The kernel refuses a line change while a byte is still leaving;
         // give the transmitter up to 5 ms, then ask once more.
         let mut r = sys::uart_line(self.lease, state, false);
@@ -362,6 +476,10 @@ impl Port for Uart {
             r = sys::uart_line(self.lease, state, false);
         }
         self.check(call, r)?;
+        if switching && let Some(baud_sent_ns) = self.baud_sent_ns {
+            let at_ns = sys::clock();
+            self.switch = Some(Switch { baud_sent_ns, at_ns, before, after: sys::uart_counters(self.lease).ok() });
+        }
         self.line = Some(line);
         if line == Line::Init115200Flow && self.pulse_ms.is_some() {
             // Flow back on as soon as the power-on byte has left; then qca-bt's
@@ -406,6 +524,15 @@ impl Verdict {
 
 fn stage3(boot: &Bootstrap) -> i32 {
     let mut v = Verdict { first: None };
+    // %bt-baud: 3200000 (default) runs the whole start-up; 115200 stops after the version.
+    let version_only = match boot.value_u64("bt-baud") {
+        None | Some(3_200_000) => false,
+        Some(115_200) => true,
+        Some(n) => {
+            println!("btcheck: stage 3 FAIL at config: bt-baud={n} (115200 or 3200000)");
+            return 1;
+        }
+    };
     let Some(authority) = boot.handle("resource/qcom-bt-power") else {
         println!("btcheck: stage 3 FAIL at power: no resource/qcom-bt-power");
         return 1;
@@ -461,7 +588,7 @@ fn stage3(boot: &Bootstrap) -> i32 {
             }
         }
     }
-    let ok = controller(lease, patch, &mut nvm, &mut v);
+    let ok = controller(lease, patch, &mut nvm, &mut v, version_only);
     match sys::uart_counters(lease) {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
@@ -475,7 +602,7 @@ fn stage3(boot: &Bootstrap) -> i32 {
     }
     match (ok, v.first) {
         (true, None) => {
-            println!("btcheck: stage 3 PASS");
+            println!("btcheck: stage 3 PASS{}", if version_only { " (version only, bt-baud=115200)" } else { "" });
             0
         }
         (_, first) => {
@@ -554,7 +681,9 @@ fn stage_name(stage: Stage) -> &'static str {
 }
 
 /// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
-fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict) -> bool {
+/// With `version_only`, the start-up stops once the version is read: no baud
+/// switch, no download, the power-off byte only.
+fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict, version_only: bool) -> bool {
     let uart = Uart::new(lease);
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(uart, config);
@@ -566,6 +695,8 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
     // chip's power-up, after it to the link.
     let mut baseline = None;
     let mut started = false;
+    let mut versioned = false;
+    let mut baud_timeout = false;
     loop {
         if now_ms() > deadline {
             println!("btcheck: start-up over {START_BUDGET_MS} ms");
@@ -591,6 +722,11 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                     ver.soc_id,
                     version_ms.unwrap_or(from) - from
                 );
+                if version_only {
+                    println!("btcheck: baud stage skipped (bt-baud=115200): no switch, no download");
+                    versioned = true;
+                    break;
+                }
                 if names.patch.file() != "crbtfw21.tlv" || names.nvm.file() != "crnv21.bin" {
                     println!("btcheck: controller asks {} and {}; only crbtfw21/crnv21 are packed", names.patch.file(), names.nvm.file());
                     v.fail("files");
@@ -624,11 +760,12 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                 }
                 u.print_looks(if matches!(e, E::Timeout(Stage::Version)) { "after the version timeout" } else { "at the failure" });
                 v.fail(stage);
+                baud_timeout = matches!(e, E::Timeout(Stage::Baud));
                 break;
             }
         }
     }
-    if started {
+    if started || versioned {
         s.port().print_looks("");
     }
     if started && let Some(r) = s.report() {
@@ -644,6 +781,9 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
         );
     }
     let mut link = s.into_link();
+    if baud_timeout {
+        probe_rates(&mut link);
+    }
     let mut ready = false;
     if started {
         match host(&mut link, deadline) {
@@ -699,7 +839,66 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
             v.fail("shutdown");
         }
     }
+    if version_only {
+        return versioned && v.first.is_none();
+    }
     started && ready && v.first.is_none()
+}
+
+/// After the baud switch timed out: the version query once at 3.2 Mbaud (the
+/// line as left) and, unanswered, once at 115200 with flow, each waiting
+/// PROBE_MS for a vendor event. One line per query says whether it was
+/// answered, with the bytes it brought and the error counters it added.
+/// Separates a controller still at 115200, one at 3.2 Mbaud whose first
+/// answer was lost, and a host 3.2 Mbaud that the controller cannot hear.
+fn probe_rates(link: &mut Link<Uart>) {
+    for line in [Line::Run3200000Flow, Line::Init115200Flow] {
+        let rate = if line == Line::Run3200000Flow { "3.2 Mbaud" } else { "115200" };
+        let u = link.port();
+        if u.line != Some(line) && u.set_line(line).is_err() {
+            u.print_refusal();
+            return;
+        }
+        let before = sys::uart_counters(u.lease).ok();
+        link.flush();
+        if link.discard_input().is_err() {
+            link.port().print_refusal();
+            return;
+        }
+        link.port().capture = Some(Capture::new());
+        if link.send_command(EDL_PATCH_CMD_OPCODE, &[EDL_PATCH_VER_REQ_CMD]).is_err() {
+            link.port().print_refusal();
+            return;
+        }
+        let until = now_ms() + PROBE_MS;
+        let mut answered = false;
+        while !answered && now_ms() < until {
+            match link.poll() {
+                Ok(Some(p)) => answered = p.kind == PacketType::Event && p.bytes.first() == Some(&HCI_EV_VENDOR),
+                Ok(None) => sys::yield_now(),
+                Err(_) => {
+                    link.port().print_refusal();
+                    return;
+                }
+            }
+        }
+        let u = link.port();
+        let after = sys::uart_counters(u.lease).ok();
+        let added = match (before.map(counters), after.map(counters)) {
+            (Some([_, f0, b0, _]), Some([_, f1, b1, _])) => format!("framing +{} break +{}", f1 - f0, b1 - b0),
+            _ => String::from("counters refused"),
+        };
+        let c = u.capture.take().unwrap_or(Capture::new());
+        println!(
+            "btcheck: version query at {rate}: {}, {} bytes, {added}",
+            if answered { "answered" } else { "no answer" },
+            c.total
+        );
+        c.print_hex();
+        if answered {
+            return;
+        }
+    }
 }
 
 /// driver/bt-host start-up over the link: HCI_Reset, Read_Local_Version,
