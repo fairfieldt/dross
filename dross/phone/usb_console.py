@@ -11,6 +11,15 @@ It writes the text to --out, a record (device properties, times, byte count, why
 --out with .json added, and prints the text as it arrives. Only the Dross device's properties are
 recorded. Exit status: 0 if any text arrived, 1 if the port opened but sent nothing, 2 if the
 device never appeared, 3 if it appeared without a serial port.
+
+A phone in normal use has no end of its own. To restart it from the Mac:
+
+    python3 dross/phone/usb_console.py --restart
+
+This writes the console's one request (`dross: restart`) to the port and waits for the device to leave the bus. The
+phone shuts down as at the end of any image and comes back in Android. Exit status: 0 once the device has left, 2 if
+there was no device, 3 if it had no port, 4 if it was still there 30 s after the request. Holding power for about
+12 s remains the way out when the phone does not answer.
 """
 import argparse
 import errno
@@ -28,6 +37,8 @@ import tty
 from pathlib import Path
 
 VENDOR = 0x1209
+# console.rs RESTART: the line, alone, that asks a phone in normal use to restart.
+RESTART = b'dross: restart\n'
 # descriptors.rs: PRODUCT_CONSOLE and PRODUCT_CONSOLE_AND_NETWORK. Both have the console at interfaces 0-1.
 PRODUCTS = (0x0002, 0x0003)
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
@@ -82,13 +93,56 @@ def open_port(path):
     return fd
 
 
+def restart(wait, poll, lister, now, sleep):
+    """Asks the phone to restart and waits for it to leave the bus. Returns the exit status."""
+    began = now()
+    found = None
+    while now() - began < wait:
+        found = find(listing(lister) or [])
+        if found and found[1]:
+            break
+        sleep(poll)
+    if not found:
+        print('usb_console: no Dross console device', file=sys.stderr)
+        return 2
+    if not found[1]:
+        print('usb_console: the device has no serial port', file=sys.stderr)
+        return 3
+    try:
+        fd = open_port(found[1][0])
+        os.write(fd, RESTART)
+    except OSError as error:
+        print(f'usb_console: could not write to {found[1][0]}: {error}', file=sys.stderr)
+        return 3
+    asked = now()
+    left = False
+    while now() - asked < 30:
+        devices = listing(lister)
+        if devices is not None and not find(devices):
+            left = True
+            break
+        sleep(poll)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    print('usb_console: ' + ('the phone is restarting' if left else 'asked, but the device is still there after 30 s'),
+          file=sys.stderr)
+    return 0 if left else 4
+
+
 def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys.stdout):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--out', type=Path, required=True, help='new file for the console text')
+    p.add_argument('--out', type=Path, help='new file for the console text')
+    p.add_argument('--restart', action='store_true', help='ask a phone in normal use to restart, and wait for it to go')
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
     p.add_argument('--read', type=float, default=900, help='at most this many seconds of reading once the port is open')
     p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
     a = p.parse_args(argv)
+    if a.restart:
+        return restart(min(a.wait, 10), a.poll, lister, now, sleep)
+    if a.out is None:
+        p.error('--out is required to read the console')
     out = a.out.resolve()
     sidecar = out.with_name(out.name + '.json')
     if out.exists() or sidecar.exists():

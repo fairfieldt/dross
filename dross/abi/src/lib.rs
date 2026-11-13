@@ -37,6 +37,7 @@ pub mod sys {
     pub const DMA_MEMORY_NC_CREATE: u64 = 150;
     /// (exact PlatformPower authority WRITE,0,0,0,0,0) -> opaque current-process/epoch lease.
     /// The kernel retains actual acknowledged owners until reset; no raw votes or physical addresses.
+    /// ShouldWait while another guarded operation (a USB session step, a touch poll) is in flight.
     pub const PLATFORM_POWER_ACQUIRE: u64 = 151;
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.

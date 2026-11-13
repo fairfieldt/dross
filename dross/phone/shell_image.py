@@ -6,9 +6,17 @@ notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power
 phone is up, and oscar-touch-seat passes their contacts and keys to the window server's seat.
 oscar-phone-status reads the battery from the PMIC for the status bar.
 
-The phone runs until it is reset: no cable, no session and no end. The hardware watchdog is not armed and
-guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). dwc3d offers the USB console (the kernel log, 1209:0002) whenever a host is
-plugged in. To reset the phone, hold power for about 12 s.
+The phone runs until it is restarted: no cable, no session and no end. The hardware watchdog is not armed and
+guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). Whenever a
+host is plugged in, dwc3d offers it the USB console (the kernel log) and a network (1209:0003), with Dropbear
+behind it on the phone's link-local address: the Unix side of unix/build.py --arch aarch64, which must have been
+run in this checkout. The image's own key for root is --out/phone-client:
+
+    python3 dross/phone/usb_host.py --key OUT/phone-client --out NEW.json --shell
+    python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key OUT/phone-client PROGRAM
+
+To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
+Holding power for about 12 s resets it when it answers neither.
 
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
@@ -59,6 +67,10 @@ USB = ['@resource/qcom-usb-power=resource/qcom-usb-power',
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
        '@resource/system=resource/system']
+# The Bluetooth controller's patch and configuration, as phone/plans/bluetooth.md pins them: the files of the OTA's
+# bluetooth partition image, the same on both phones' images.
+BT_FIRMWARE = {'crbtfw21': ('image/crbtfw21.tlv', 217676, 'd2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862'),
+               'crnv21': ('image/crnv21.bin', 4619, '12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b')}
 # phone-modemd, the modem owner: the UFS lease and domain, the RMTFS, MSS and WLFW grants and the board data, as
 # dwc3d's modem-partition check takes them. The MBA, modem and wlanmdsp come from the phone's own modem partition.
 MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
@@ -73,30 +85,44 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
 TAIL_MS = 11_000
 
 
-def configuration(board, probe_ms):
+def configuration(board, probe_ms, bluetooth=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
-        # 0 is no end, to both workers. init has nothing more to do: it sleeps (ten years) rather than exit.
+        # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
+        # the host asked for a restart, which is the only thing dwc3d says in normal use.
         usb, session_ms = '%usb-stay=1', 0
-        end = ['sleep 315360000000', 'reboot', '']
+        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot', '']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
-        end = [f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
+        end = [*(['wait btdone 5000'] if bluetooth else []), f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
                      *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
-        'channel keyboard', 'channel locadmin', 'channel services',
+        'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
+        'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
         # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
-        # phone-modemd registers and serves; the modem starts the first time GPS asks for it.
-        'broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location',
+        # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
+        # registers on its own admin end.
+        'broker @locadmin=admin/location @services=view/desktop '
+        + ('@btadmin=admin/bluetooth %rules/desktop=location/control:location,bluetooth/control:bluetooth'
+           if bluetooth else '%rules/desktop=location/control:location'),
         # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
         'native phone-modemd @locadmin=services ' + ' '.join(MODEM),
-        'native dwc3d @usbdone=done ' + ' '.join(USB) + ' ' + usb,
+        'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
+        # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
+        # nothing until something asks for power.
+        *(['native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
+           '@module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 '
+           f'%bt-patch-bytes={BT_FIRMWARE["crbtfw21"][1]} %bt-nvm-bytes={BT_FIRMWARE["crnv21"][1]} '
+           f'%session-ms={session_ms}'] if bluetooth else []),
+        # The phone's fixed link-local address on the cable; nothing is routed beyond it.
+        'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
+        '@tcp6=native/network',
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
@@ -112,6 +138,10 @@ def configuration(board, probe_ms):
         + f' %session-ms={session_ms} %guard-steps=0',
         'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
         'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
+        # The shell is up by here whatever the network does. Then SSH, for a host on the cable.
+        'wait netready 5000',
+        'native tcp6-relay @tcp6=network %port=22',
+        'start /bin/busybox sh /etc/phone-sshd.sh',
         *end])
 
 
@@ -125,6 +155,9 @@ def main():
     p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB; it names the board')
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
+    p.add_argument('--bluetooth', type=Path, metavar='IMAGE',
+                   help="the OTA's bluetooth partition image (FAT), or a directory with its two files: adds Bluetooth's owner, btd, with the controller's "
+                        'patch and configuration from it, checked against their pinned hashes')
     p.add_argument('--board-dir', type=Path, required=True,
                    help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
@@ -136,6 +169,13 @@ def main():
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
     inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+    unix = ROOT / 'unix/target/aarch64'
+    built = {'unixd': unix / 'kernel/aarch64-unknown-none/release/unixd',
+             'unix-netd': unix / 'native/aarch64-unknown-none/release/unix-netd',
+             'unix-build-manifest': unix / 'build-manifest.json'}
+    if not all(path.is_file() for path in built.values()):
+        p.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
+    inputs.update(built)
     # The board data files phone-modemd gets, one record each, as driver/wcn3990/BOARD-DATA.json names them.
     for row in json.loads((REPO / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
         inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
@@ -145,7 +185,17 @@ def main():
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
-    (out / 'input.conf').write_text(configuration(board, a.probe))
+    if a.bluetooth:
+        inputs['bluetooth'] = a.bluetooth.resolve()
+        for name, (path, length, digest) in BT_FIRMWARE.items():
+            if inputs['bluetooth'].is_dir():
+                # The two files already copied out of the image, for a build host without mtools.
+                (out / name).write_bytes((inputs['bluetooth'] / Path(path).name).read_bytes())
+            else:
+                subprocess.run(['mcopy', '-i', str(inputs['bluetooth']), '::' + path, str(out / name)], check=True)
+            if (out / name).stat().st_size != length or sha(out / name) != digest:
+                p.error(f'{path} in {a.bluetooth} is not the pinned file')
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -162,6 +212,10 @@ def main():
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
+        run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
+        # BusyBox, Dropbear and this image's own host and client keys.
+        import stage_unix
+        stage_unix.stage(unix, out)
         run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
         run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')])
@@ -175,10 +229,18 @@ def main():
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
                  '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
+        if a.bluetooth:
+            run([*cargo, '--manifest-path', 'phone/btcheck/Cargo.toml', '--bin', 'phone-btd',
+                 '--target-dir', str(out / 'cargo-btd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
+                   module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
+                   module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
+                   f'rootfs.tar={out / "rootfs.tar"}',
+                   *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
+                      *[f'{name}={out / name}' for name in BT_FIRMWARE]] if a.bluetooth else []),
                    module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
@@ -191,7 +253,9 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
+             'tcp6-relay.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
@@ -206,18 +270,22 @@ def main():
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
                  ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
-                 'dwc3d as the USB console with USB power profile 7; phone-modemd with the UFS, RMTFS, MSS and WLFW '
+                 'dwc3d as the USB console and network with USB power profile 7; unixd with BusyBox and Dropbear, '
+                 'unix-netd at 169.254.64.2 and tcp6-relay to port 22; phone-modemd with the UFS, RMTFS, MSS and WLFW '
                  'grants and the board data, serving location/control, which reads the modem firmware from the active '
                  "slot's modem partition and starts the modem the first time a client starts GPS. "
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
-                    'kernel renews. Nothing ends the boot but a reset (hold power about 12 s). ' if a.probe is None else
+                    'kernel renews. Nothing ends the boot but a restart (usb_console.py --restart, or hold power about '
+                    '12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
+                 + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
+                    'this image asks yet. ' if a.bluetooth else '')
                  + 'No GPU, no Wi-Fi association; storage is the read-only modem partition and the NV snapshot.',
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
             'dwc3d across an unplug and a replug',
-            'phone-modemd and GPS in the normal-use shell'] if a.probe is None else []),
+            'phone-modemd and GPS beside the Unix side and btd'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')

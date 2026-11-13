@@ -1123,6 +1123,25 @@ mod console {
     }
 
     #[test]
+    fn only_the_restart_line_alone_asks_for_a_restart() {
+        let mut world = opened();
+        let asked = |world: &World| world.console.as_ref().unwrap().0.restart;
+        for other in [&b"reboot\n"[..], b"\n\n", b"dross: restart now\n", b"x dross: restart\n", b"dross: restart"] {
+            world.write_console(other);
+            assert!(!asked(&world), "{:?}", core::str::from_utf8(other));
+        }
+        // The line above was left unfinished: this newline ends it, and it is the request.
+        world.write_console(b"\n");
+        assert!(asked(&world));
+        // Split across packets, and with a carriage return, as a terminal sends it.
+        let mut world = opened();
+        world.write_console(b"dross: res");
+        assert!(!asked(&world));
+        world.write_console(b"tart\r\n");
+        assert!(asked(&world));
+    }
+
+    #[test]
     fn nothing_is_sent_until_a_host_program_opens_the_port() {
         let mut world = configured();
         world.log("qcom-probe-guard: armed\n");
