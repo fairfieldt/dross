@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
 from desktop_profile import geometry, phone_configuration
 from fetch_git import fetch as fetch_git
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
 # rv64 is on sys.path for the shared bundle packer, but has a different
 # fetch_tools module. Bind this profile to its own pinned architecture even if
 # another builder has already imported the unqualified module name.
@@ -31,6 +33,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    parser.add_argument('--platform', choices=['aarch64', 'hallow'], default='aarch64',
+                        help='the catalog platform whose apps it carries (desktop/oscar/catalog.toml)')
     parser.add_argument('--profile', choices=['desktop', '6t'], default='desktop')
     parser.add_argument('--orientation', choices=['portrait', 'landscape'], default='portrait')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
@@ -69,61 +73,34 @@ def main():
         run([sys.executable, 'unix/build.py', '--arch', 'aarch64'])
     run(['sh', 'aarch64/build.sh', 'virtio'])
     run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'])
-    if args.browser:
-        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-             '--target', 'aarch64-unknown-none', '-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'])
-    for package, feature in [('oscar-launcher', 'native'), ('oscar-notepad', 'app'),
-                             ('oscar-scrawl', 'app'), ('oscar-six', 'app'), ('oscar-ui-native', 'native'),
-                             ('oscar-trash', 'app'), ('oscar-tray', 'native')]:
-        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-             '--target', 'aarch64-unknown-none', '-p', package, '--features', feature, '--bins'])
+    # The desktop itself; the apps come from the catalog, below.
+    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
+         '--target', 'aarch64-unknown-none', '-p', 'oscar-launcher', '--features', 'native', '--bins'])
     if display:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', 'oscar-keyboard', '--features', 'native', '--bins'])
-    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-         '--target', 'aarch64-unknown-none', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'],
-        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
-                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
-    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-         '--target', 'aarch64-unknown-none', '-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'],
-        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
-                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
-    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-         '--target', 'aarch64-unknown-none', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bin', 'oscar-chat-gui'],
-        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
-                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
-    run([sys.executable, 'user/python/build.py', 'aarch64'])
-    environment = dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld',
-                       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=yes -C target-feature=+crt-static')
-    for package in ['oscar-term', 'six-run']:
-        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
-             '--target', 'aarch64-unknown-linux-musl', '-p', package, '--features', 'app', '--bins'], env=environment)
-    run(['sh', 'desktop/doom/build-musl.sh'], env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'))
     unix = ROOT / 'unix/target/aarch64/esp/modules'
     loader = out / 'ld-musl-aarch64.so.1'
     with tarfile.open(unix / 'rootfs.tar') as archive:
         loader.write_bytes(archive.extractfile('lib/ld-musl-aarch64.so.1').read())
-    run(['sh', 'desktop/quakegl/build-musl.sh'],
-        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64', MESA=str(mesa), MUSL=str(loader)))
+    inputs = {'oscar-browser-window': args.browser} if args.browser else {}
+    apps = app_catalog.build(args.platform, dict(MESA=str(mesa), MUSL=str(loader)), inputs)
+    apps_conf = out / 'apps.conf'
+    apps_conf.write_bytes(app_catalog.apps_conf(args.platform, {'browser'} if args.browser else ()))
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    musl = ROOT / 'desktop/target/aarch64-unknown-linux-musl/release'
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
-                 'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal', 'oscar-tray']
-    grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
+    grants = '@module/apps.conf=apps ' + ' '.join(f'@module/{n}=module/{n}' for n in sorted(apps))
     # The browser gets copies of exactly these read-only assets, checked against their lengths and hashes.
     browser_assets = [('tls-roots.pem', args.browser_roots, 'asset/tls-roots', 'tls-roots'),
                       ('NotoSans-Regular.ttf', ROOT / 'desktop/fonts/NotoSans-Regular.ttf', 'font/noto-sans', 'noto-sans'),
                       ('NotoSans-Bold.ttf', ROOT / 'desktop/fonts/NotoSans-Bold.ttf', 'font/noto-sans-bold', 'noto-sans-bold')] if args.browser else []
     browser = ''
     if args.browser:
-        browser = (' @module/oscar-browser-window=module/oscar-browser-window'
-                   ' @module/oscar-native-supervisor=module/oscar-native-supervisor'
-                   ' @resolver=grant/oscar-browser-window/resolver %gpu-software=1')
+        browser = ' @resolver=grant/oscar-browser-window/resolver %gpu-software=1'
         for name, path, role, key in browser_assets:
             data = path.read_bytes()
             assert 0 < len(data) <= 1 << 20, path
@@ -164,17 +141,11 @@ reboot
                             'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache /disk/.tmp-tools\n')
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
-    modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
-                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
-                                          'oscar-chat-gui', 'oscar-terminal', 'oscar-tray']]
+    modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher']]
     if display:
         modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]
-    modules += [('oscar-python', ROOT / 'target/micropython/cargo/aarch64-unknown-none/release/oscar-python')]
-    modules += [(n, musl / n) for n in ['oscar-term', 'six-run', 'oscar-doom']]
-    modules += [('oscar-quakegl', ROOT / 'desktop/target/quakegl-musl-aarch64/bin/oscar-quakegl')]
+    modules += sorted(apps.items())
     modules += [('unix-netd', unix / 'unix-netd')]
-    if args.browser:
-        modules += [('oscar-browser-window', args.browser.resolve()), ('oscar-native-supervisor', desktop / 'oscar-native-supervisor')]
     programs = {}
     for name, path in modules:
         with path.open('rb') as executable:
@@ -230,7 +201,7 @@ reboot
             notices = mesa.parent / 'licenses'
         if notices.exists():
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
-    modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
+    modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
     modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem'),
                 ('lichess-ca', ROOT / 'desktop/lichess/ca/roots.pem')]
@@ -256,11 +227,13 @@ reboot
         (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
         run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)]
             + ([str(tools_archive)] if tools_archive else []))
-    manifest = {'source_sha': args.source_sha, 'profile': args.profile, 'geometry': display,
+    manifest = {'source_sha': args.source_sha, 'platform': args.platform, 'profile': args.profile, 'geometry': display,
                 'git': git_manifest, 'tools': tools_manifest,
                 'data_initial': {'bytes': disk.stat().st_size,
                                  'sha256': hashlib.file_digest(disk.open('rb'), 'sha256').hexdigest()}, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
                 'programs': programs,
+                'apps': app_catalog.record(args.platform, {n: p.read_bytes() for n, p in apps.items()}, args.source_sha,
+                                           app_catalog.protocol_version(), {'browser'} if args.browser else ()),
                 'browser_assets': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path, _, _ in browser_assets},
                 'tailnet': json.loads((out / 'tailnet/manifest.json').read_text()),
                 'files': {p.name: {'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest(),

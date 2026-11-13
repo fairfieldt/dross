@@ -21,10 +21,14 @@ from module import compact
 from pack import pack, unpack
 from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES
 from firmware import FIRMWARE_SHA256
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
 
 
 def startup(value):
-    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake', 'browser'}
+    """Apps to start with the desktop, by their catalog IDs (desktop/oscar/catalog.toml); `chat` is Oscar's."""
+    shipped = app_catalog.platform('hallow', {'browser'})
+    allowed = {entry.id for entry in shipped.entries if entry.listed} | {'chat'}
     entries = value.split(',')
     if not entries or len(entries) != len(set(entries)) or not set(entries) <= allowed:
         raise argparse.ArgumentTypeError('Use unique application names separated by commas: ' + ', '.join(sorted(allowed)))
@@ -268,6 +272,8 @@ def main():
         parser.error('Firmware differs from the validated J413 13.5 cohort.')
     manifest = json.loads((inputs / 'manifest.json').read_text())
     source = inputs / 'desktop.bundle'
+    if manifest.get('platform', 'hallow') != 'hallow':
+        parser.error('Base desktop was built for another platform\'s apps: build it with aarch64/build-desktop.py --platform hallow.')
     if manifest['architecture'] != 'aarch64' or hashlib.sha256(source.read_bytes()).hexdigest() != manifest['files']['desktop.bundle']['sha256']:
         parser.error('Base desktop bundle does not match its AArch64 manifest.')
     data = source.read_bytes()

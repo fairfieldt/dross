@@ -90,7 +90,7 @@ class RuntimeLoaderTest(unittest.TestCase):
                  patch.dict(ship.PROGRAMS, {'test-app': (recipe, output)}, clear=True), \
                  patch.object(ship, 'tailscale_binaries', return_value=[]), \
                  patch.object(ship.subprocess, 'check_output', return_value=str(sysroot)), \
-                 patch.object(package_apps.app_catalog, 'manifest', return_value={}):
+                 patch.object(package_apps.app_catalog, 'record', return_value={}):
                 programs = package_apps.build(out, '1' * 40, musl_libc=loader)
                 self.assertEqual(programs['test-app'], b'image runtime')
                 self.assertEqual((out / 'programs/test-app').read_bytes(), b'image runtime')

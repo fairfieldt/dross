@@ -3,6 +3,8 @@
 import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, urllib.request
 from pathlib import Path
 
+import app_catalog
+
 desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
 native = desktop / 'target/x86_64-unknown-none/release'
@@ -12,27 +14,12 @@ MUSL = ('--target', 'x86_64-unknown-linux-musl')
 MUSL_ENV = {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
             'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
 DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-# Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built elsewhere.
-PROGRAMS = {
-    'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
-    'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
-    'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
-    'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
-    'oscar-lichess': (('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess', *NONE), native),
-    'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
-    'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
-    'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
-    'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
-    'oscar-doom': (None, musl),
-    'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
-    'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
-    'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
-    'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
-    'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
-    'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
-    # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
-    'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
-}
+# Program: what builds it and where it lands, for every app and helper in the catalog (desktop/oscar/catalog.toml). A
+# tuple is cargo's arguments, a path a program to run, and None is built elsewhere. The tray isn't in the launcher's
+# list: the launcher starts it by itself, for the taskbar's status icons.
+PROGRAMS = app_catalog.ship_programs()
+# The catalog platform whose list of programs goes to a machine.
+PLATFORM = 'indite'
 # The desktop itself: a new one runs after a reboot.
 CORE = {
     'oscar-session': (DESKTOP, native),
@@ -59,7 +46,7 @@ ssh_options = []
 
 
 def protocol_version():
-    return re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    return app_catalog.protocol_version()
 
 
 def ssh_command(host, command):
@@ -108,7 +95,7 @@ def put(host, path, content, keep=False, mode=None):
 def ship_launcher_for_apps(host):
     """A launcher leaves out what it can't read in the list of programs, and only one from since `files,network` can read
     that. Sends the new one along. It runs after a reboot, so until then those programs aren't listed."""
-    lines = (desktop / 'oscar/apps.conf').read_text().splitlines()
+    lines = app_catalog.apps_conf(PLATFORM).decode().splitlines()
     fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
     if not any(',' in words[4] for words in fields):
         return False
@@ -166,7 +153,7 @@ def ship_system(host, machine):
     for name, path in DATA.items():
         changed += put(host, f'/oscar/data/{name}', path.read_bytes())
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
-    changed += put(host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM))
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
     for name, content in tailscale_binaries():
         changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
@@ -245,6 +232,7 @@ def ship_tools(host):
 
 
 def main():
+    global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
@@ -252,9 +240,12 @@ def main():
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
+    parser.add_argument('--platform', default=PLATFORM, help='the catalog platform whose list of programs it sends (default %(default)s)')
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     args = parser.parse_args()
+    PLATFORM = args.platform
+    app_catalog.platform(PLATFORM)
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
     if not (args.program or args.apps or args.system or args.tools):
@@ -271,7 +262,7 @@ def main():
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)
-        put(args.host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
             print('A new launcher went with it, as the list needs one. Reboot to use it.')

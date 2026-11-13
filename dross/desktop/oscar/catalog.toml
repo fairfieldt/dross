@@ -1,0 +1,228 @@
+# Dross's applications: one list for every platform.
+#
+# Each platform's image builder takes its app set from this file (desktop/tools/app_catalog.py); none keeps its own.
+# The launcher's list (`apps.conf`) in each image is generated from it, and `cargo xtask image` fails an image that
+# lacks an app here without a recorded reason, or carries one that isn't here (app_catalog.py check).
+#
+# [apps.ID]   ID is what the user types in the launcher.
+#   name      what the launcher shows
+#   program   the program's module, /oscar/bin/VERSION/PROGRAM
+#   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
+#   size      the window the launcher asks for
+#   reach     what the launcher gives it: files, source, assets, network, datagram, gpu, linux, audio
+#   helpers   other programs it starts, which ship with it
+#   needs     capabilities it can't run without
+#   uses      capabilities it uses when the platform has them, and what it does without
+#   data      data it reads, and where it comes from
+#   listed    false for a desktop part the launcher starts itself rather than lists
+#   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
+#
+# Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
+# the CPU), gl (OpenGL for Linux programs: hardware, or softpipe on the CPU), network, audio, files (a writable disk
+# for the user's files), camera, microphone.
+#
+# [platforms.NAME]   one per `cargo xtask image NAME` that has a desktop
+#   provides         the capabilities its image gives programs
+#   exceptions.ID    an app it doesn't ship as the catalog says, and why. `substitute` names what it ships in its
+#                    place until the reason is gone; `unless` names a build input that brings the app in.
+# Remove an exception as soon as its reason is gone: the check then requires the app.
+
+[apps.terminal]
+name = "Terminal"
+program = "oscar-term"
+runs = "linux"
+size = "760x500"
+reach = []
+
+[apps.notepad]
+name = "Notepad"
+program = "oscar-notepad"
+runs = "native"
+size = "560x420"
+reach = ["files"]
+uses = { files = "edits without saving" }
+
+[apps.scrawl]
+name = "Scrawl"
+program = "oscar-scrawl"
+runs = "native"
+size = "800x600"
+reach = ["files"]
+uses = { files = "edits without saving" }
+data = { en-words = "desktop/scrawl/data/en-words.txt, in the image" }
+
+[apps.six]
+name = "Six"
+program = "oscar-six"
+runs = "native"
+size = "900x640"
+reach = ["source", "linux"]
+helpers = ["six-run"]
+uses = { files = "opens no project" }
+
+[apps.oscar-chat]
+name = "Oscar"
+program = "oscar-chat-gui"
+runs = "native"
+size = "520x400"
+reach = ["network"]
+uses = { network = "says it can't reach the server" }
+
+[apps.lichess]
+name = "Lichess"
+program = "oscar-lichess"
+runs = "native"
+size = "720x800"
+reach = ["network"]
+uses = { network = "says it can't reach lichess.org" }
+data = { lichess-ca = "desktop/lichess/ca/roots.pem, in the image" }
+
+[apps.webb3]
+name = "webb3"
+program = "oscar-webb3"
+runs = "native"
+size = "960x680"
+reach = ["files", "network"]
+uses = { network = "says it can't reach the server", files = "keeps no drafts" }
+data = { webb3-ca = "desktop/webb3/ca/roots.pem, in the image" }
+
+[apps.python]
+name = "Python"
+program = "oscar-python"
+runs = "native"
+size = "640x400"
+reach = ["files"]
+helpers = ["oscar-terminal"]
+uses = { files = "runs without saving" }
+
+[apps.controls]
+name = "Every Control"
+program = "oscar-controls"
+runs = "native"
+size = "640x520"
+reach = []
+
+[apps.doom]
+name = "Doom"
+program = "oscar-doom"
+runs = "linux"
+size = "640x400"
+reach = []
+data = { iwad = "Freedoom's freedoom1.wad, in the image" }
+
+[apps.quake]
+name = "Quake"
+program = "oscar-quake"
+runs = "linux"
+size = "960x600"
+reach = ["audio"]
+needs = ["vulkan"]
+uses = { gpu = "renders on the CPU through lavapipe", audio = "plays silent" }
+data = { pak = "the player's id1/pak0.pak, from --quake-data" }
+# On AArch64 the same engine is a native program on dross-native-vulkan (Honeykrisp), with the pak files granted
+# read-only as grant/oscar-quake/quake/id1/PAK (task #2056).
+on.aarch64 = { runs = "native", reach = ["gpu", "audio"] }
+
+[apps.quake-wgpu]
+name = "Quake wgpu"
+program = "oscar-quake-session"
+runs = "native"
+size = "640x400"
+reach = ["assets", "datagram"]
+helpers = ["oscar-quake-wgpu", "oscar-quakeserver"]
+needs = ["gpu"]
+# RISC-V renders through the remote wgpu service on r600's GLES.
+on.riscv64 = { helpers = ["oscar-quake-wgpu", "oscar-quakeserver", "oscar-wgpu-service"] }
+data = { pak = "the player's id1/pak0.pak, from --quake-data" }
+
+[apps.browser]
+name = "Browser"
+program = "oscar-browser-window"
+runs = "native"
+size = "800x600"
+reach = ["gpu"]
+helpers = ["oscar-native-supervisor"]
+needs = ["network"]
+uses = { gpu = "renders on the CPU" }
+data = { tls-roots = "the CA roots PEM, from --browser-roots" }
+
+[apps.tray]
+name = "Tray"
+program = "oscar-tray"
+runs = "native"
+listed = false
+uses = { network = "shows no network icon", audio = "shows no volume", files = "uses the default time zone" }
+
+
+# Programs a platform ships in an app's place, recorded in that platform's exception.
+[substitutes.oscar-quakegl]
+runs = "linux"
+size = "640x400"
+reach = ["audio"]
+
+[platforms.deck]
+arch = "x86_64"
+builder = "deck/build-desktop.py"
+provides = ["gpu", "vulkan", "network", "files"]
+
+[platforms.indite]
+arch = "x86_64"
+builder = "desktop/tools/build-mac-desktop.py"
+provides = ["gpu", "vulkan", "network", "files"]
+
+[platforms.five]
+arch = "riscv64"
+builder = "rv64/build-desktop.py"
+provides = ["gpu", "gl", "network", "files"]
+
+[platforms.aarch64]
+arch = "aarch64"
+builder = "aarch64/build-desktop.py"
+provides = ["gl", "network", "files"]
+
+[platforms.hallow]
+arch = "aarch64"
+builder = "aarch64/apple/desktop.py"
+provides = ["gl", "network", "files", "audio"]
+
+
+# Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan. Until a platform has one, it runs QuakeSpasm.
+[platforms.five.exceptions.quake]
+substitute = "oscar-quakegl"
+reason = "No Vulkan here yet: Cedar (TeraScale 2) has no Vulkan driver, and the pinned RISC-V Mesa (desktop/gpu/build-mesa-rv64.sh) is built without LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL instead."
+
+[platforms.aarch64.exceptions.quake]
+substitute = "oscar-quakegl"
+reason = "No Vulkan here yet: the pinned AArch64 Mesa is built without LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe OpenGL instead."
+
+[platforms.hallow.exceptions.quake]
+substitute = "oscar-quakegl"
+reason = "oscar-quake on Honeykrisp is being ported (task #2056). Until it lands, QuakeSpasm runs on softpipe OpenGL."
+
+# Quake wgpu: a second Quake renderer, through wgpu.
+[platforms.aarch64.exceptions.quake-wgpu]
+reason = "Needs a hardware GPU: QEMU virt and the OnePlus 6T desktop have none for programs."
+
+[platforms.hallow.exceptions.quake-wgpu]
+reason = "Its AGX path is built only for the native-GPU regression image (aarch64/apple/prepare-desktop-regression.py), not the desktop."
+
+# Browser: Servo, built outside the image because the build takes hours.
+[platforms.deck.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.indite.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.five.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.aarch64.exceptions.browser]
+unless = "browser"
+reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
+
+[platforms.hallow.exceptions.browser]
+unless = "browser"
+reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
+
+[platforms.five.exceptions.tray]
+reason = "rv-desktop's session gives the launcher no status services yet, so the tray would have nothing to show."

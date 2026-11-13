@@ -1,4 +1,4 @@
-"""Build the existing app list and prepare a new data tree without touching a disk."""
+"""Build the catalog's apps for an x86_64 platform and prepare a new data tree without touching a disk."""
 import hashlib
 import json
 import os
@@ -15,7 +15,8 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha, *, musl_libc=None):
+def build(out, source_sha, *, musl_libc=None, platform='deck'):
+    """Every program the catalog ships on `platform` (an x86_64 one), stripped, and its record in apps-manifest.json."""
     environment = dict(os.environ)
     if musl_libc is not None:
         loader = Path(musl_libc).resolve(strict=True)
@@ -26,7 +27,7 @@ def build(out, source_sha, *, musl_libc=None):
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
     programs = {name: ship.built(name, recipe, directory, env=environment)
                 for name, (recipe, directory) in ship.PROGRAMS.items()}
-    record=app_catalog.manifest(programs,source_sha,ship.protocol_version())
+    record = app_catalog.record(platform, programs, source_sha, ship.protocol_version())
     directory = out / 'programs'
     directory.mkdir(parents=True, exist_ok=True)
     for name, data in programs.items():

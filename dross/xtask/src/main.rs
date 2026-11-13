@@ -28,7 +28,10 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
            at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake)
 
-  --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
+  --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
+
+Every desktop's apps come from desktop/oscar/catalog.toml; desktop/tools/app_catalog.py check fails an image that
+differs from it (desktop/APPS.md).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -207,6 +210,12 @@ fn run(args: &[String]) -> Result<()> {
     // ends, a process's bootstrap message, the broker's seed. Fail here rather than on the machine.
     let out = b.o.out.display().to_string();
     b.run("python3", &["user/init/tools/init_conf_check.py", &out], &[])?;
+    // Every desktop carries the one app catalog's apps (desktop/oscar/catalog.toml), no more and no fewer, except
+    // where the catalog records why.
+    if desktop_image(&b.o) {
+        let platform = b.o.platform.clone();
+        b.run("python3", &["desktop/tools/app_catalog.py", "check", &platform, &out], &[])?;
+    }
     let mut files = BTreeMap::new();
     for path in &artifacts {
         let name = path.strip_prefix(&b.o.out).unwrap_or(path).display().to_string();
@@ -217,6 +226,16 @@ fn run(args: &[String]) -> Result<()> {
     fs::write(b.o.out.join("image.json"), serde_json::to_string_pretty(&record).unwrap() + "\n").map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string_pretty(&record).unwrap());
     Ok(())
+}
+
+/// Whether this build is a desktop, rather than a GPU check or a benchmark image with no launcher.
+fn desktop_image(o: &Options) -> bool {
+    let checks = ["--check", "--full-check", "--bench", "--s3-cycles"];
+    match o.platform.as_str() {
+        "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
+        "five" | "aarch64" | "hallow" => true,
+        _ => false,
+    }
 }
 
 fn sha256(path: &Path) -> Result<String> {
@@ -342,7 +361,8 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let (base, desktop) = (work.join("base").display().to_string(), work.join("desktop").display().to_string());
     let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
-    let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--out".into(), base.clone(), "--source-sha".into(), source.clone()];
+    let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--platform".into(), "hallow".into(), "--out".into(), base.clone(),
+                                "--source-sha".into(), source.clone()];
     match (&b.o.browser, &b.o.browser_roots) {
         (Some(browser), Some(roots)) => desktop_args.extend(["--browser".into(), browser.display().to_string(),
                                                              "--browser-roots".into(), roots.display().to_string()]),

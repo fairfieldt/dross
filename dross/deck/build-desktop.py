@@ -15,6 +15,7 @@ import sys
 from build import ROOT, package, run, boot_return_policy
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
 import package_apps
 import x86_tools
 import pi_runtime
@@ -146,7 +147,7 @@ def add_full_check_files(args, files):
         return
     native = ROOT / 'desktop/target/x86_64-unknown-none/release'
     files.update(args.programs)
-    files['apps.conf'] = (ROOT / 'desktop/oscar/apps.conf').read_bytes()
+    files['apps.conf'] = app_catalog.apps_conf(args.profile)
     files['oscar-launcher'] = (native / 'oscar-launcher').read_bytes()
     files['dross-quake-launcher-fixture'] = (ROOT / 'toolchain/launcher-fixture/target/x86_64-unknown-none/release/dross-quake-launcher-fixture').read_bytes()
 
@@ -583,7 +584,7 @@ def main(profile="deck"):
         if profile == 'deck':
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
-        args.programs = package_apps.build(OUT, source_sha=args.source_sha,
+        args.programs = package_apps.build(OUT, source_sha=args.source_sha, platform=profile,
                                           musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
@@ -704,7 +705,7 @@ def stage(args, mesa, target):
         args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
     if not args.check or args.full_check:
         files['serviced'] = (binaries / 'serviced').read_bytes()
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
     files['dross.elf'] = (binaries / 'dross').read_bytes()
     files['gpud'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
@@ -761,7 +762,7 @@ def stage_mac(args, mesa, target):
     if bench:
         files['selftest-bench'] = (binaries / 'selftest').read_bytes()
         files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
         for name in FONTS:
@@ -775,7 +776,7 @@ def stage_mac(args, mesa, target):
             files[name] = (desktop / 'fonts' / name).read_bytes()
     else:
         files.update(args.programs)
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
     add_full_check_files(args, files)

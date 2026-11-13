@@ -1,0 +1,78 @@
+# Applications
+
+Dross has one set of applications for every platform. They are listed in [oscar/catalog.toml](oscar/catalog.toml), and every
+platform's image takes its apps from there:
+
+- `cargo xtask image PLATFORM` builds each program from the same source and features on every architecture
+  (`tools/app_catalog.py`, `recipe`). It writes the launcher's list (`apps.conf`) from the catalog and gives it to
+  the launcher as `apps`, so the launcher lists exactly the catalog's apps.
+- Each image's build runs `tools/app_catalog.py check PLATFORM DIR`, which fails if the image lacks a catalog app or
+  carries one the catalog doesn't ship there.
+- `tools/ship.py` sends the same programs and list to a running machine.
+- `tools/test_app_catalog.py` checks the catalog, that no builder keeps its own list, and the image check itself. It is a
+  step of the stability suite (`stability/run.py`, `host-app-catalog`).
+
+A platform declares the capabilities it gives programs (`provides`): `gpu`, `vulkan`, `gl`, `network`, `audio`,
+`files`, `camera`, `microphone`. An app lists what it can't run without (`needs`), and what it uses when it's there and
+does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
+whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
+with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
+until the reason is gone. Remove the exception when the reason is gone.
+
+## What each platform ships
+
+From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro
+6,1), `five` (HiFive Unmatched), `aarch64` (QEMU virt and the OnePlus 6T), `hallow` (M2 MacBook Air). A cell says how the
+app runs there: as a Dross program (`native`) or a Linux program (`linux`).
+
+| App | deck | indite | five | aarch64 | hallow |
+| --- | --- | --- | --- | --- | --- |
+| Terminal (`oscar-term`) | linux | linux | linux | linux | linux |
+| Notepad (`oscar-notepad`) | native | native | native | native | native |
+| Scrawl (`oscar-scrawl`) | native | native | native | native | native |
+| Six (`oscar-six`) | native | native | native | native | native |
+| Oscar (`oscar-chat-gui`) | native | native | native | native | native |
+| Lichess (`oscar-lichess`) | native | native | native | native | native |
+| webb3 (`oscar-webb3`) | native | native | native | native | native |
+| Python (`oscar-python`) | native | native | native | native | native |
+| Every Control (`oscar-controls`) | native | native | native | native | native |
+| Doom (`oscar-doom`) | linux | linux | linux | linux | linux |
+| Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | oscar-quakegl (linux) |
+| Quake wgpu (`oscar-quake-session`) | native | native | native | no | no |
+| Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` |
+| Tray (`oscar-tray`) | native | native | no | native | native |
+What isn't the catalog's own app, and why:
+
+| App | Platform | Why |
+| --- | --- | --- |
+| Quake | five | No Vulkan yet: Cedar has no Vulkan driver, and the pinned RISC-V Mesa has no LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL in its place. |
+| Quake | aarch64 | No Vulkan yet: the pinned AArch64 Mesa has no LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe. |
+| Quake | hallow | oscar-quake on Honeykrisp, as a native program, is being ported (task #2056). QuakeSpasm on softpipe until then. |
+| Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
+| Browser | deck, indite, five | Servo is built only for AArch64 so far. |
+| Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |
+| Tray | five | rv-desktop's session gives the launcher no status services yet. |
+
+Rag (`oscar-rag`, tasks #2047 and #2048) isn't in the catalog yet: it isn't on main. It gets one entry when it lands.
+
+## Before the catalog
+
+What each image shipped at da36fa3e, the integration head this replaced. Each builder kept its own list:
+
+| | x86: Deck, Mac Pro | RISC-V: Unmatched | AArch64: virt, 6T | AArch64: M2 hallow |
+| --- | --- | --- | --- | --- |
+| Builder | `deck/build-desktop.py` | `rv64/build-desktop.py` | `aarch64/build-desktop.py` | `aarch64/apple/desktop.py` on the AArch64 build |
+| Launcher's list | `desktop/oscar/apps.conf`, bundled | `apps.conf` rewritten for RISC-V, bundled | the launcher's built-in list, filtered by the modules present | as AArch64 |
+| Programs built by | `tools/ship.py` table | its own `NATIVE` table and steps | its own cargo loops | as AArch64 |
+| Terminal, Doom | Linux | Linux | Linux | Linux |
+| Notepad, Scrawl, Six, Oscar, Lichess, webb3, Python, Every Control | native | native | native | native |
+| Quake | vkQuake (`oscar-quake`), Linux, RADV through gpud, no audio | QuakeSpasm (`oscar-quakegl`), Linux, r600 OpenGL | QuakeSpasm, softpipe | QuakeSpasm, softpipe, audio with `--audio` |
+| Quake wgpu | native, gpud Vulkan | native, GLES through oscar-wgpu-service | absent | absent (only in the native-GPU regression image) |
+| Browser | absent | absent | with `--browser`, on the CPU | with `--browser`, on the AGX with `--agx` |
+| Rag | absent | absent | absent | absent |
+| Tray | yes | absent | yes | yes |
+
+The catalog keeps what each platform could run and records why for everything else. Two things changed for the user:
+the M2 and AArch64 launchers now list from the catalog rather than the launcher's built-in list (the same apps; webb3's
+window is 960x680 as elsewhere, and Oscar's command is `oscar-chat` as elsewhere), and Quake is named "Quake" everywhere,
+with an audio stream where the platform has audio.
