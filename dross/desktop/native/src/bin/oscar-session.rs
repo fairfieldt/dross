@@ -39,6 +39,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
     }
+    // A platform's status service, for the touch shell's status bar.
+    if let Some(status) = b.handle("status") {
+        wb = wb.handle("status", status);
+    }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {
         if n.starts_with("client/") {

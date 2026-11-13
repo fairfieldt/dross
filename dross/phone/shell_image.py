@@ -2,15 +2,16 @@
 """Build a OnePlus 6 image that boots into Oscar's touch shell; no phone commands.
 
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
-notch. qcom-touchd reads the touchscreen for the length of the session and oscar-touch-seat passes its
-contacts to the window server's seat. dwc3d is the USB console (the kernel log, 1209:0002) and holds a USB
+notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for the length of the
+session, and oscar-touch-seat passes their contacts and keys to the window server's seat. oscar-phone-status
+reads the battery from the PMIC for the status bar. dwc3d is the USB console (the kernel log, 1209:0002) and holds a USB
 session: the kernel feeds the probe watchdog only while a host on the cable keeps the bus running, so
 without one the phone resets after about 18 s. At the end of the session dwc3d leaves the bus and init
 reboots.
 
 Home lists Notepad, Scrawl and Every Control: the programs that need no disk, network or Linux. The clock
-is the image's build time plus the time since boot, in UTC. Wi-Fi and the battery are left out of the
-status bar: nothing reads them yet.
+is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
+reads it yet. The battery is left out too whenever a sample fails a read or a check.
 """
 import argparse
 import hashlib
@@ -32,7 +33,14 @@ PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)}}
 SCALE = 3
 APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
-DESKTOP = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard', 'oscar-launcher', *APPS]
+DESKTOP = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
+           'oscar-launcher', *APPS]
+# As phone/buttonscheck/grants.json gives them to buttonsd's self test.
+KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
+        'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126',
+        'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
+# driver/pmi8998-battery GRANTS: read-only.
+BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
 # As user/dwc3d/tools/capture-console-image.py gives them to the console.
 USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
        '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
@@ -51,10 +59,11 @@ def configuration(board, session_ms):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
     return '\n'.join([
-        'channel usbdone', 'channel frames', 'channel seat', 'channel launch', 'channel keyboard',
+        'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
+        'channel keyboard',
         'native dwc3d @usbdone=done ' + ' '.join(USB) + f' %usb-until-ms={until} %usb-session-ms={session_ms}',
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
-        '@launch=launcher @keyboard=client/keyboard %app=none %mobile=1 '
+        '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
         f'%offset=$display-offset %format=$display-format %scale={SCALE}',
         f'native oscar-keyboard @keyboard=window %width={width // SCALE} %screen-height={height // SCALE}',
@@ -63,7 +72,11 @@ def configuration(board, session_ms):
         # The sensor after the screen is up, as the window check ordered them.
         'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
         f'%session-ms={session_ms}',
-        'native oscar-touch-seat @frames=frames @seat=seat',
+        # The USB session keeps the boot alive, so the key worker takes no watchdog steps of its own.
+        'native phone-buttonsd @keys=keys ' + ' '.join(f'@{name}={name}' for name in KEYS)
+        + f' %session-ms={session_ms} %guard-steps=0',
+        'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
+        'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
         f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', ''])
 
 
@@ -114,7 +127,9 @@ def main():
              '-p', 'oscar-scrawl', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
              'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-scrawl/app,'
              'oscar-keyboard/native,oscar-ui-native/native', *[x for name in DESKTOP for x in ('--bin', name)]])
+        run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
+                   module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS]]
@@ -124,7 +139,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', *[f'{name}.elf' for name in DESKTOP]]
+             'dwc3d.elf', 'qcom-touchd.elf', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
@@ -136,13 +151,14 @@ def main():
         'artifacts': {n: {'bytes': (out / n).stat().st_size, 'sha256': sha(out / n)} for n in names},
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
-                 'qcom-touchd with the Cold5 touch authority for the session, through oscar-touch-seat to the seat; '
+                 'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
+                 'for the session, through oscar-touch-seat to the seat; oscar-phone-status with the three '
+                 'read-only PMIC battery grants; '
                  'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
                  'them, and a USB session that feeds the probe watchdog while a host drives the bus; reboot at the '
-                 'end. No GPU, Wi-Fi, battery, storage or buttons.',
-        'unverified': ['the CPU window server on this panel: how fast it repaints 1080x2280',
-                       'touch polls and USB session steps sharing the probe watchdog past 60 s',
-                       'the touch (Cold5) and USB/UFS power leases held together',
+                 'end. No GPU, Wi-Fi or storage.',
+        'unverified': ['phone-buttonsd beside the touch worker, and for longer than 55 s without its guard steps',
+                       'the battery reads: no phone boot has made them yet',
                        'the notch estimate'],
     }
     record.parent.mkdir(parents=True, exist_ok=True)

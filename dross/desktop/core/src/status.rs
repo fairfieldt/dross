@@ -41,6 +41,27 @@ impl Battery {
     }
 }
 
+/// What a platform's status service tells the window server, a line a message: `battery=80+`, `wifi=3`, `wifi=off`,
+/// and `battery=-` or `wifi=-` for one it can't read now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    Wifi(Option<Wifi>),
+    Battery(Option<Battery>),
+}
+impl Report {
+    pub fn parse(line: &str) -> Option<Self> {
+        let (name, value) = line.trim_end().split_once('=')?;
+        let unknown = value == "-";
+        match name {
+            "wifi" if unknown => Some(Self::Wifi(None)),
+            "wifi" => Wifi::parse(value).map(|wifi| Self::Wifi(Some(wifi))),
+            "battery" if unknown => Some(Self::Battery(None)),
+            "battery" => Battery::parse(value).map(|battery| Self::Battery(Some(battery))),
+            _ => None,
+        }
+    }
+}
+
 /// Where the status bar's values come from. Each is asked once a frame, so an answer must not block.
 pub trait StatusSource {
     /// Seconds on the wall clock, as `Server::set_wall_time` takes them.

@@ -6,7 +6,7 @@ use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
-    status::{Battery, Cutout, StatusSource, Wifi},
+    status::{Battery, Cutout, Report, StatusSource, Wifi},
 };
 
 struct Pending {
@@ -431,11 +431,34 @@ pub const LAUNCHER_APPS: &[u8] = b"APPS";
 /// What it hears, with a command from that list, when the program is tapped on Home.
 pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
 
-/// The wall clock from the boot's epoch, and a fixed radio and battery.
+/// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
 struct BootStatus {
     boot_epoch: Option<u64>,
     wifi: Option<Wifi>,
     battery: Option<Battery>,
+    /// A platform's status service, if the session has one (`status`): it sends `Report` lines.
+    service: Option<Handle>,
+}
+impl BootStatus {
+    /// Takes in what the service has said. If it has gone, what it reported goes too.
+    fn hear(&mut self) {
+        let Some(channel) = self.service else { return };
+        let mut bytes = [0; 64];
+        for _ in 0..8 {
+            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                Ok((n, _)) => match core::str::from_utf8(&bytes[..n]).ok().and_then(Report::parse) {
+                    Some(Report::Wifi(wifi)) => self.wifi = wifi,
+                    Some(Report::Battery(battery)) => self.battery = battery,
+                    None => {}
+                },
+                Err(e) if idle(e) => break,
+                Err(_) => {
+                    (self.service, self.wifi, self.battery) = (None, None, None);
+                    break;
+                }
+            }
+        }
+    }
 }
 impl StatusSource for BootStatus {
     fn wall_time(&mut self) -> Option<u64> {
@@ -937,6 +960,7 @@ fn run_common(
         boot_epoch: b.value_u64("boot-epoch").filter(|v| *v != 0),
         wifi: b.value("wifi").and_then(Wifi::parse),
         battery: b.value("battery").and_then(Battery::parse),
+        service: b.handle("status"),
     };
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
@@ -1380,6 +1404,7 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
+        status.hear();
         server.poll_status(&mut status);
         let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {

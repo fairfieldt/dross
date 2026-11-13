@@ -321,3 +321,14 @@ fn a_phone_on_its_side_gives_the_bar_to_the_app_while_the_keyboard_is_up() {
     s.request(1, Packet::new(1, w, Message::EditorState(Some(state))));
     assert_eq!(s.status_height(), BAR_H);
 }
+
+#[test]
+fn a_status_service_reports_a_line_at_a_time() {
+    assert_eq!(Report::parse("battery=80+\n"), Some(Report::Battery(Some(Battery { percent: 80, charging: true }))));
+    assert_eq!(Report::parse("battery=-"), Some(Report::Battery(None)));
+    assert_eq!(Report::parse("wifi=off"), Some(Report::Wifi(Some(Wifi::Off))));
+    assert_eq!(Report::parse("wifi=-"), Some(Report::Wifi(None)));
+    for wrong in ["", "battery", "battery=", "battery=120", "wifi=9", "volume=3", "=5"] {
+        assert_eq!(Report::parse(wrong), None, "{wrong}");
+    }
+}

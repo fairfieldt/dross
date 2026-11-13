@@ -27,6 +27,9 @@
 //!     |input| send_seat(input))?;
 //! // when the worker process exits without a terminal record: for i in bridge.abandon() { send_seat(i)? }
 //! ```
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+use alloc::{vec, vec::Vec};
 use oscar_desktop::protocol::{Input, KeyState};
 use qcom_buttons::ipc::{BYTES, Fault, Output, Receiver, SliderState};
 
