@@ -24,7 +24,7 @@ LOW = 'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-
 AUDIO = {
          # Codec IDs in the kernel's muted-init window: the CS42L84 headphone codec (read-only), then the amplifiers.
          'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                   '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
+                   '@hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-jack=jack %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                        '@!hardware/apple-audio-playback=playback %cpu=0'),

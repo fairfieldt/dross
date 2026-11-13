@@ -10,6 +10,11 @@ fn main(handle: Handle) -> i32 {
     let mut supervisor = dross_rt::service::Service::from(&boot);
     match apple_audio::native::Owner::from_bootstrap(&boot) {
         Ok(mut owner) => {
+            if let Some(jack) = boot.handle("jack") {
+                if let Err(e) = owner.attach_jack(jack) {
+                    dross_rt::println!("audio: headphone reset capsule refused {e:?}");
+                }
+            }
             match (boot.handle("playback"), boot.handle("cutoff")) {
                 (Some(playback), Some(cutoff)) => match boot.handle("model") {
                     Some(model) => {
