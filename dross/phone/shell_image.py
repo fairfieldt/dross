@@ -186,13 +186,16 @@ def main():
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
     if a.bluetooth:
-        inputs['bluetooth'] = a.bluetooth.resolve()
+        source = a.bluetooth.resolve()
+        if not source.is_dir():
+            inputs['bluetooth'] = source
         for name, (path, length, digest) in BT_FIRMWARE.items():
-            if inputs['bluetooth'].is_dir():
+            if source.is_dir():
                 # The two files already copied out of the image, for a build host without mtools.
-                (out / name).write_bytes((inputs['bluetooth'] / Path(path).name).read_bytes())
+                inputs['bluetooth/' + name] = source / Path(path).name
+                (out / name).write_bytes(inputs['bluetooth/' + name].read_bytes())
             else:
-                subprocess.run(['mcopy', '-i', str(inputs['bluetooth']), '::' + path, str(out / name)], check=True)
+                subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
     (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
