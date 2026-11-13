@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
+pub mod engine;
 
 pub const MESSAGE_BYTES: usize = 64;
 pub const ACK: u64 = 1;
