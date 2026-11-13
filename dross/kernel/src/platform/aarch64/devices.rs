@@ -86,6 +86,10 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Keep the platform collection in its own message as owners are added;
         // init expands it without changing any individual grant or its rights.
         let mut description = String::from("apple-platform-version 1\n");
+        // Which DROSSBOOT slot stage 1 loaded (m1n1_trial): boot, previous or trial; none for RAM boots.
+        let slot = fdt.find_node("/chosen").and_then(|n| n.property("dross,boot-slot")).and_then(|p| p.as_str())
+            .filter(|s| matches!(*s, "boot" | "previous" | "trial")).unwrap_or("none");
+        description.push_str(&format!("dross-boot-slot {slot}\n"));
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);
@@ -247,6 +251,9 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     // The mailbox is selected by the MTP phandle, rather than the first ASC on the machine.
     let mailbox = mtp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("MTP mailbox phandle");
     assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
+    // RTKit management and log messages raise this level interrupt while the inbox holds any;
+    // with it the owner sleeps instead of polling the mailbox.
+    let mailbox_irq = interrupt_named(&mailbox, "recv-not-empty");
     let Some(dock) = find("apple,t8112-dockchannel") else { return; };
     let Some(hid) = dock.children().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,dockchannel-hid"))) else { return; };
     let mut registers = mtp.reg().expect("MTP registers");
@@ -286,6 +293,10 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&format!("@resource/apple-mtp-irq\n@resource/apple-mtp-dma\napple-mtp-irq {irq}\napple-mtp-dma {group}\napple-mtp-granule 16384\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+    if let Some(irq) = mailbox_irq {
+        text.push_str(&format!("@resource/apple-mtp-mailbox-irq\napple-mtp-mailbox-irq {irq}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    }
 }
 
 /// The top of the DCP's device-address window the kernel keeps for display registers.

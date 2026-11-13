@@ -20,6 +20,7 @@ native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-serv
 require fsready 60000 7265616479
 native oscar-session @display=display
 native oscar-launcher @services=services %rag=rd.tdf.sh %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home
+service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot
 '''
@@ -47,6 +48,12 @@ class Programs(unittest.TestCase):
         self.assertNotIn('programs', text)
         self.assertNotIn('/dross-m2/oscar', text)
 
+    def test_a_writable_disk_keeps_the_kernel_log(self):
+        lines = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/dross-m2/log')
+        self.assertLess(lines.index('require fsready 60000 7265616479'), logd)
+        self.assertNotIn('logd', configure())
+
 
 class Rag(unittest.TestCase):
     def launcher(self, **options):
@@ -71,7 +78,10 @@ class BootUpdate(unittest.TestCase):
         ans = next(line for line in text.splitlines() if line.startswith('service apple-ans '))
         self.assertIn(f'%partition={desktop.DROSSBOOT_GUID}', ans.split())
         self.assertIn('@bootslots=block', ans.split())
-        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply', text)
+        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot', text)
+        lines = text.splitlines()
+        self.assertGreater(next(i for i, l in enumerate(lines) if l.startswith('service boot-update ')),
+                           next(i for i, l in enumerate(lines) if l.startswith('native oscar-launcher ')))
         self.assertIn('channel bootslots\n', text)
         broker = next(line for line in text.splitlines() if line.startswith('broker '))
         self.assertIn('@bootview=view/bootupdate %rules/bootupdate=files:files', broker)

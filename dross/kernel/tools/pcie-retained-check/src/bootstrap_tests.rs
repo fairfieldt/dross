@@ -1,6 +1,14 @@
 use crate::{board::pcie_dma::bootstrap,object::Object};
 use std::{vec::Vec,string::String};
-fn dtb()->Vec<u8>{std::fs::read(std::env::var("DROSS_PCIE_TEST_DTB").expect("required exact bootstrap DTB fixture")).unwrap()}
+/// The pinned J413 tree (sha256 b1ad35f2...): fixtures/t8112-j413.dtb, or DROSS_PCIE_TEST_DTB as qualify.py passes it.
+fn dtb()->Vec<u8>{
+ let path=std::env::var("DROSS_PCIE_TEST_DTB").unwrap_or_else(|_|concat!(env!("CARGO_MANIFEST_DIR"),"/fixtures/t8112-j413.dtb").into());
+ std::fs::read(&path).unwrap_or_else(|e|panic!("bootstrap DTB fixture {path}: {e}"))
+}
+/// Clears the legacy groups a registry test registered, even when it fails, so one failure does not leave
+/// conflicting groups that refuse every later PCIe reservation.
+struct ClearGroups;
+impl Drop for ClearGroups{fn drop(&mut self){crate::dart_groups::GROUPS.lock().groups.clear();}}
 fn collect(bytes:&[u8])->(String,Vec<crate::object::Entry>){let t=fdt::Fdt::new(bytes).unwrap();let mut s=String::new();let mut h=Vec::new();bootstrap::resources(&t,&mut s,&mut h);(s,h)}
 fn word(b:&[u8],at:usize)->usize{u32::from_be_bytes(b[at..at+4].try_into().unwrap())as usize}
 fn put(b:&mut[u8],at:usize,value:usize){b[at..at+4].copy_from_slice(&(value as u32).to_be_bytes())}
@@ -19,6 +27,7 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
  let total=out.len();put(&mut out,4,total);put(&mut out,12,strings_at);put(&mut out,32,ns+key.len()+1);put(&mut out,36,n+extra.len());out
 }
 #[test]fn actual_bootstrap_emits_exact_capsule_and_single_restricted_resource(){
+ let _clear=ClearGroups;
  let conflicts=[(0x681008000,0,111),(0x681008000,15,111),(0x681007000,2,111),(0x68100b000,2,111),(0x300000000,0,781),(0x300000000,0,782),(0x300000000,0,793),(0x300000000,0,824)];
  for (base,sid,irq) in conflicts {
   crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();

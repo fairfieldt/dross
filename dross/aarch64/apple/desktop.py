@@ -79,8 +79,11 @@ BOOT_UPDATE_SERVICES_LINES = [
     'service apple-ans ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                     for n in ('coprocessor', 'nvme', 'sart'))
     + f' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition={DROSSBOOT_GUID} %writable=1',
-    'service boot-update @+bootslots=block @bootview=view %command=apply']
+    # After the desktop's lines: having run 30 s is its sign that a trial boot came up (dross-boot-slot, set by stage 1).
+    'service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot']
 BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
+# The kernel log of this boot and the three before it, on the writable disk (unix/probe/logd.c).
+LOG_ROOT = '/dross-m2/log'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
 PROGRAMS_ROOT = '/dross-m2/oscar'
@@ -172,6 +175,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 f'%{name}-size=$apple-mtp-{name}-size']
     mtp += ['@resource/apple-mtp-dma=dma', '@resource/apple-mtp-irq=irq', '%device=$apple-mtp-dma',
             '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
+            # RTKit management messages wake the owner instead of a 1 ms poll.
+            '@resource/apple-mtp-mailbox-irq=mailbox-irq', '%mailbox-irq=$apple-mtp-mailbox-irq',
             '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
             '%width=$display-width', '%height=$display-height']
     after = []
@@ -193,7 +198,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             continue
         if line.startswith('require fsready ') and writable_root:
             # Where ship.py's programs land; created before the launcher first looks.
-            result += [line, f'check /bin/busybox 0 mkdir -p /disk{PROGRAMS_ROOT}/bin/{PROTOCOL_VERSION}']
+            result += [line, f'check /bin/busybox 0 mkdir -p /disk{PROGRAMS_ROOT}/bin/{PROTOCOL_VERSION}',
+                       f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}']
             continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
@@ -312,8 +318,6 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(camera_service(f'@camadmin=services {camera_settings}'.rstrip()))
             elif camera_test is not None:
                 result.append(camera_service(camera_test))
-            if boot_update:
-                result += BOOT_UPDATE_SERVICES_LINES
             if camera_check is not None:
                 # One client with camera authority and one view without: streams, then checks the camera went off.
                 # A service that checks only when shipped (camera-check %run-from-start): the image boots without
@@ -361,9 +365,16 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if quake:
                 # The native vkQuake on the GPU instead of QuakeGL on softpipe. Its data is in the user's files
                 # (folder Quake), which the launcher grants it.
-                line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                # The catalog's hallow base grants no Quake module (QuakeGL is no longer listed for it); an older base
+                # grants QuakeGL's, which this replaces.
+                if '@module/oscar-quakegl=module/oscar-quakegl' in line:
+                    line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                elif '@module/oscar-quake=module/oscar-quake' not in line:
+                    line += ' @module/oscar-quake=module/oscar-quake'
                 if quake_demo:
                     line += f' %demo={quake_demo}'
+        if line.startswith('service oscar-tray ') and boot_update:
+            after += BOOT_UPDATE_SERVICES_LINES
         if line.startswith('service oscar-tray '):
             # The tray, which init runs as a service: Wi-Fi control through its own view, the system volume.
             if wifi:
@@ -610,17 +621,18 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration
         camera_calibration, camera_record = calibration(args.camera_daemon)
-    # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
-    helper = out / 'kmsg'
-    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
-                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    # A nonblocking snapshot is also usable from SSH after windowd owns the screen; logd keeps the log on the disk.
+    for tool in ['kmsg', 'logd']:
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / f'unix/probe/{tool}.c'), '-o', str(out / tool)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     if mic:
         # The shell's microphone meter: it opens /dev/microphone, which asks the user.
         meter = out / 'mic-level'
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
-        archive.add(helper, arcname='usr/bin/kmsg')
+        for tool in ['kmsg', 'logd']:
+            archive.add(out / tool, arcname=f'usr/bin/{tool}')
         if mic:
             archive.add(meter, arcname='usr/bin/mic-level')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()

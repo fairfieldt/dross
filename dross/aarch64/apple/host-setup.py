@@ -17,6 +17,7 @@ from m1n1_guard import patch_sources as guard_sources, GUARD
 from m1n1_symbols import base_offsets
 from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
 from m1n1_chainload import patch_image_sources, ADT_VERSION
+from m1n1_trial import patch_sources as trial_sources, VERSION as TRIAL
 from m1n1_fastread import patch_sources as fastread_sources, VERSION as FASTREAD
 from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS, CLAIM_MS
 
@@ -129,6 +130,7 @@ def main():
     patched_sources = chainload_sources(patched_sources)
     patched_sources = fastread_sources(patched_sources)
     patched_sources = patch_image_sources(patched_sources)
+    patched_sources = trial_sources(patched_sources)
     for name, text in patched_sources.items():
         path = source / name
         if path.read_text() not in (originals[name], text):
@@ -167,6 +169,7 @@ def main():
         'dross_chainload_rollback': ROLLBACK,
         'dross_chainload_fastread': FASTREAD,
         'dross_chainload_adt': ADT_VERSION,
+        'dross_chainload_trial': TRIAL,
         'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
