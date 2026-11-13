@@ -298,10 +298,39 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
+    // PMIC reads, controls, their two interrupt lines and the slider and hall pin pages, only in a finite probe boot.
+    // One table (driver/qcom-spmi/src/grants.rs) names every one of them and the rights it carries; the image builders
+    // and host tests read the same table, and every row must be duplicable because init forwards handles with `dup`.
+    if super::qcom_pmic::register(fdt).is_ok() {
+        use qcom_spmi::grants::{self, Kind as G};
+        let pinctrl = fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]));
+        let bits = |r: u8| {
+            (if r & grants::READ != 0 { rights::READ } else { 0 }) | (if r & grants::WRITE != 0 { rights::WRITE } else { 0 })
+                | (if r & grants::TRANSFER != 0 { rights::TRANSFER } else { 0 }) | (if r & grants::DUPLICATE != 0 { rights::DUPLICATE } else { 0 })
+                | (if r & grants::MAP != 0 { rights::MAP } else { 0 })
+        };
+        for row in grants::GRANTS {
+            let resource = |kind, base, size| Object::Resource(Arc::new(Resource { kind, base, size }));
+            let object = match row.kind {
+                G::PmicRead { slave, first, len } => resource(Kind::PmicRead, (slave as u64) << 16 | first as u64, len as u64),
+                G::Control { profile } => resource(Kind::PmicControl, profile, 1),
+                G::Irq { intid } => resource(Kind::Irq, intid, 1),
+                G::PinPage { page, .. } => {
+                    if !pinctrl { continue; }
+                    super::devices::delegate_mmio_window(page, 4096);
+                    Object::Memory(Arc::new(Memory::device(page, 4096)))
+                }
+            };
+            description.push_str(&format!("@{}\n", row.name));
+            grants.push(Entry::with_rights(object, bits(row.rights)));
+        }
+    }
     if let Err(error) = super::qcom_watchdog_runtime::arm_if_requested(fdt) {
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
         super::power::psci_reset();
     }
+    // The message carries at most MSG_HANDLES handles and init reads that many; a grant past it would be silently missing.
+    crate::println!("qcom: bootstrap handles {}/{}",grants.len(),dross_abi::MSG_HANDLES);
     let (producer,consumer)=ChannelEnd::pair();
     producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
     text.push_str("@hardware/qcom-platform\n");

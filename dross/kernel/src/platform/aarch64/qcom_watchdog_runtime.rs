@@ -32,6 +32,8 @@ const WLFW_DISCOVERY_BUDGET_NS: u64 = 10_000_000_000;
 const WLFW_DISCOVERY_MIN_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
+/// One step of a bounded wait for a key press; same shape and pet window as a touch poll.
+const KEY_WAIT_BUDGET_NS: u64 = 1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
 // A person needs far more than the 18 s bite to answer an on-screen prompt, and
 // a modem location session runs for minutes. WATCHDOG.md allows only the owner
@@ -96,6 +98,7 @@ enum Kind {
     TouchDiscover,
     TouchConfigure,
     TouchPoll,
+    KeyWait,
     WlanStart,
     ModemServe,
     UsbSession,
@@ -271,7 +274,7 @@ impl<R: Registers> Core<R> {
         // must never pet, has not begun - a modem serve step for the session
         // length from its own first step, and nothing else at all.
         let (after, span) = match kind {
-            Kind::TouchPoll => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
+            Kind::TouchPoll | Kind::KeyWait => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
             Kind::WlfwDiscovery => {
                 (0, if self.wlan_start_used { 0 } else { TOUCH_PET_SPAN_NS })
             }
@@ -844,6 +847,11 @@ pub(super) fn borrow_wlan_start() -> Result<FiniteGuard, Error> {
 /// retains this actual ticket through shared-lock release and page publication.
 pub(super) fn borrow_rmtfs_snapshot()->Result<FiniteGuard,Error>{
     with_core(|c|c.borrow_rmtfs_snapshot(crate::time::now_ns())).map(|ticket|FiniteGuard{ticket,completed:false})
+}
+/// One step of waiting for a key. Pets like a touch poll: not in the first two seconds, only inside the 60 s
+/// from arming, only after the previous pet's reset is proven. No other kind of wait may pet.
+pub(super) fn borrow_key_wait() -> Result<FiniteGuard, Error> {
+    borrow(Kind::KeyWait, KEY_WAIT_BUDGET_NS)
 }
 pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
     borrow(Kind::AdspInventory, ADSP_INVENTORY_BUDGET_NS)

@@ -340,6 +340,34 @@ fn resets(m: &Rc<RefCell<Model>>) -> usize {
     m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count()
 }
 #[test]
+fn key_wait_steps_pet_like_touch_polls_and_stop_after_sixty_seconds() {
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    at(&m, 1_000_000_000);
+    let t = c.borrow(Kind::KeyWait, 1_000_000_000, KEY_WAIT_BUDGET_NS).unwrap();
+    assert_eq!(t.expires, 2_000_000_000);
+    c.complete(t, 1_001_000_000).unwrap();
+    assert_eq!(resets(&m), armed, "no pet in the first two seconds");
+    at(&m, 3_000_000_000);
+    let t = c.borrow(Kind::KeyWait, 3_000_000_000, KEY_WAIT_BUDGET_NS).unwrap();
+    c.complete(t, 3_001_000_000).unwrap();
+    assert_eq!(resets(&m), armed + 1);
+    // Past 60 s from arming there is no pet, so the boot ends under the watchdog.
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    at(&m, 61_000_000_000);
+    let t = c.borrow(Kind::KeyWait, 61_000_000_000, KEY_WAIT_BUDGET_NS);
+    if let Ok(t) = t { let _ = c.complete(t, 61_001_000_000); }
+    assert_eq!(resets(&m), armed);
+    // A step is one exclusive ticket and abandoning it faults the guard.
+    let (mut c, m) = fixture();
+    at(&m, 1_000_000_000);
+    let t = c.borrow(Kind::KeyWait, 1_000_000_000, KEY_WAIT_BUDGET_NS).unwrap();
+    assert_eq!(c.borrow(Kind::KeyWait, 1_000_000_000, KEY_WAIT_BUDGET_NS), Err(Error::Busy));
+    c.abandon(t);
+    assert_eq!(c.state, State::Faulted);
+}
+#[test]
 fn completed_touch_polls_pet_after_two_seconds_and_extend_the_window() {
     let (mut c, m) = fixture();
     let armed = resets(&m);

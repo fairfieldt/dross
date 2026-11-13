@@ -432,6 +432,14 @@ pub fn qrtr_recv(session: Handle, port: u32, out: Handle) -> Result<usize> {
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
+/// One read-only SPMI PMIC operation (`dross_abi::pmic`) on a `PmicRead` resource.
+pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
+    syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
+}
+/// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
+pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
+    syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
+}
 /// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
 /// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.
 pub fn adsp_prepare(authority:Handle,power:Handle,metadata:Handle)->Result<Handle>{

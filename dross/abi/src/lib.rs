@@ -9,6 +9,7 @@ pub mod pm;
 pub mod task;
 pub mod io;
 pub mod touch;
+pub mod pmic;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -101,6 +102,14 @@ pub mod sys {
     /// `dross,usb-session-ms` allowed (at most 10 min). ShouldWait while another guarded operation is in flight;
     /// NotSupported without a session. No operand: nothing a caller says can count as progress.
     pub const USB_SESSION_STEP: u64 = 147;
+    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
+    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
+    /// address range and the kernel's fixed read table. Number provisional: #2020 assigns it at merge.
+    pub const PMIC: u64 = 145;
+    /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
+    /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
+    /// Number provisional: #2020 assigns it at merge.
+    pub const PMIC_CONTROL: u64 = 146;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
