@@ -60,7 +60,9 @@ def find(devices, vendor=VENDOR, product=PRODUCT):
 
 def open_port(path):
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    tty.setraw(fd)
+    # open() raises DTR and the phone starts sending at once. tty.setraw's default TCSAFLUSH would discard what has
+    # arrived since: console-1 lost its first 1020 bytes that way (results/oneplus-6/port-20261111/usb/console-1.log).
+    tty.setraw(fd, termios.TCSANOW)
     try:
         # Opening raises DTR already; set it explicitly too, since the device holds its log until it sees DTR.
         fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))

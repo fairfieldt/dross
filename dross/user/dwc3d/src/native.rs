@@ -263,30 +263,19 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
             Err(error) => break Err(error),
         }
     };
+    // The verdict goes out over USB too: the host has read everything up to the closing line once the queue is empty,
+    // and the verdict follows it. Only the last line, after the device leaves the bus, is the screen's alone.
     println!("usb: console closing at {} ms, {} bytes sent", milliseconds(), console.totals.sent);
-    // Give the host what is queued, this line included, then leave the bus.
-    let drain_until = milliseconds() + DRAIN_MS;
-    while milliseconds() < drain_until && driver.console_open() {
-        if driver.poll().is_err() {
-            break;
-        }
-        console.poll(&mut driver, &mut log);
-        if console.drained() && driver.send_backlog() == 0 {
-            break;
-        }
-        let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
-    }
+    drain(&mut driver, &mut console, &mut log, wake);
     let stats = driver.stats();
-    let unread = driver.send_backlog();
-    let (dsts, _) = driver.core_status();
-    let halted = driver.stop();
+    let unread = driver.send_backlog() + !console.drained() as usize;
     match (&result, opened) {
         (Ok(()), true) => println!(
-            "usb: PASS console: host read the kernel log, {} bytes sent, {unread} transfers unread, halted={}",
-            console.totals.sent, halted as u8
+            "usb: PASS console: host read the kernel log, {} bytes sent, {unread} transfers unread",
+            console.totals.sent
         ),
         _ => println!(
-            "usb: FAIL console: {result:?} configured={} opened={} resets={} connects={} setups={} last={:02x}/{:02x} suspends={} dsts={dsts:08x} halted={}",
+            "usb: FAIL console: {result:?} configured={} opened={} resets={} connects={} setups={} last={:02x}/{:02x} suspends={}",
             stats.configured,
             opened as u8,
             stats.resets,
@@ -295,14 +284,33 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
             stats.last_request.0,
             stats.last_request.1,
             stats.suspends,
-            halted as u8
         ),
     }
+    drain(&mut driver, &mut console, &mut log, wake);
+    let (dsts, _) = driver.core_status();
+    let unread = driver.send_backlog();
+    let halted = driver.stop();
+    println!("usb: off the bus, {} bytes sent, {unread} transfers unread, dsts={dsts:08x} halted={}", console.totals.sent, halted as u8);
     sys::log_written();
     match result {
         Ok(()) if opened => Ok(()),
         Ok(()) => Err(Error::Run),
         Err(error) => Err(error),
+    }
+}
+
+/// Gives the host up to DRAIN_MS to read what is queued, the source's newest lines included.
+fn drain(driver: &mut Driver<Region, NcDma>, console: &mut Console, log: &mut KernelLog, wake: Handle) {
+    let until = milliseconds() + DRAIN_MS;
+    while milliseconds() < until && driver.console_open() {
+        if driver.poll().is_err() {
+            break;
+        }
+        console.poll(driver, log);
+        if console.drained() && driver.send_backlog() == 0 {
+            break;
+        }
+        let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
     }
 }
 

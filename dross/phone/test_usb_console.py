@@ -107,6 +107,31 @@ class Test(unittest.TestCase):
         self.assertEqual([e['event'] for e in record['events']], ['device', 'port', 'opened', 'first text', 'closed'])
         self.assertIn(record['reason'], ['the device left', 'the port closed'])
 
+    def test_text_sent_before_the_port_is_set_raw_is_kept(self):
+        # The phone sends as soon as open() raises DTR, before the tool changes the line settings.
+        master, slave = pty.openpty()
+        os.write(master, b'first line\n')
+        time.sleep(0.05)
+        fd = usb_console.open_port(os.ttyname(slave))
+        time.sleep(0.05)
+        try:
+            self.assertEqual(os.read(fd, 100), b'first line\n')
+        finally:
+            for f in (fd, slave, master):
+                os.close(f)
+        # TCSAFLUSH would discard it (on a pty it first waits for the echo to drain, so check the mode itself).
+        modes = []
+        real = usb_console.tty.setraw
+        usb_console.tty.setraw = lambda fd, when: modes.append(when)
+        try:
+            master, slave = pty.openpty()
+            os.close(usb_console.open_port(os.ttyname(slave)))
+            os.close(slave)
+            os.close(master)
+        finally:
+            usb_console.tty.setraw = real
+        self.assertEqual(modes, [usb_console.termios.TCSANOW])
+
     def test_never_overwrites_a_record(self):
         self.out.write_text('kept')
         with self.assertRaises(SystemExit):
