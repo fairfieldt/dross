@@ -446,6 +446,9 @@ pub const SCREENSHOT: &[u8] = b"SHOT";
 /// From the same channel: a press and release of the pointer's button at this place (i32 x, then y, in the server's own
 /// pixels), as if from the seat. A test on a machine nobody is at has no other hand. No answer.
 pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
+/// From the same channel: a press and release of a key (u32 HID usage, then u32 modifiers), as if from the seat's
+/// keyboard, so a test can reach what only keys open (Super-Space's launcher). No answer.
+pub const SCREENSHOT_KEY: &[u8] = b"KEYS";
 /// What a tray message asks for.
 enum TrayRequest {
     Icon(u32, Option<Canvas>),
@@ -1174,6 +1177,17 @@ fn run_common(
             let y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
             for down in [true, false] {
                 queue(&mut connections, server.input(Input::Pointer { x, y, down }));
+            }
+        }
+        if let Some((_, 12)) = asked
+            && bytes[..4] == *SCREENSHOT_KEY
+        {
+            let usage = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let modifiers = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            if let (Ok(usage), Ok(modifiers)) = (u8::try_from(usage), u8::try_from(modifiers)) {
+                for state in [KeyState::Press, KeyState::Release] {
+                    queue(&mut connections, server.input(Input::SeatKey { usage, state, modifiers }));
+                }
             }
         }
         if let Some((channel, 4)) = asked

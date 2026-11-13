@@ -18,7 +18,7 @@ use dross_rt::{
     protocol::network::{Endpoint, Network, TcpStream, listener_rights, stream_rights},
     sys,
 };
-use oscar_desktop_native::windowd::{SCREENSHOT, SCREENSHOT_CLICK};
+use oscar_desktop_native::windowd::{SCREENSHOT, SCREENSHOT_CLICK, SCREENSHOT_KEY};
 
 fn soon(seconds: u64) -> Deadline {
     Deadline::from_now(Duration::from_secs(seconds))
@@ -66,29 +66,31 @@ fn picture(windowd: Handle) -> Option<Vec<u8>> {
     image
 }
 
-/// `click X Y` or `tap X Y`, if that's what the connection says first, and whether a picture follows. One that says
-/// nothing is only asking for a picture.
-fn click(stream: &mut TcpStream) -> Option<(i32, i32, bool)> {
+/// `click X Y`, `tap X Y` or `key USAGE MODIFIERS` (a HID keyboard usage and modifier byte, e.g. `key 44 8` for
+/// Super-Space), if that's what the connection says first, and whether a picture follows. One that says nothing is
+/// only asking for a picture.
+fn click(stream: &mut TcpStream) -> Option<(&'static [u8], i32, i32, bool)> {
     use dross_rt::protocol::network::ReadResult;
     let Ok(ReadResult::Data(data)) = stream.read_wait(64, Deadline::from_now(Duration::from_millis(700))) else { return None };
     let line = core::str::from_utf8(data.bytes()).ok()?;
     let mut words = line.split_whitespace();
-    let picture = match words.next()? {
-        "click" => true,
-        "tap" => false,
+    let (kind, picture) = match words.next()? {
+        "click" => (SCREENSHOT_CLICK, true),
+        "tap" => (SCREENSHOT_CLICK, false),
+        "key" => (SCREENSHOT_KEY, true),
         _ => return None,
     };
-    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?, picture))
+    Some((kind, words.next()?.parse().ok()?, words.next()?.parse().ok()?, picture))
 }
 
 fn send(stream: &mut TcpStream, windowd: Handle) -> bool {
-    if let Some((x, y, picture)) = click(stream) {
+    if let Some((kind, x, y, picture)) = click(stream) {
         let mut request = [0; 12];
-        request[..4].copy_from_slice(SCREENSHOT_CLICK);
+        request[..4].copy_from_slice(kind);
         request[4..8].copy_from_slice(&x.to_le_bytes());
         request[8..].copy_from_slice(&y.to_le_bytes());
         let _ = sys::channel_write(windowd, &request, &[]);
-        println!("screenshot: click {x} {y}");
+        println!("screenshot: {} {x} {y}", if kind == SCREENSHOT_KEY { "key" } else { "click" });
         if !picture {
             let sent = stream.write_all(b"ok\n", soon(5)).is_ok();
             let _ = stream.shutdown_send(soon(5));
