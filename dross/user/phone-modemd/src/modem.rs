@@ -7,6 +7,7 @@
 //! this process serves its file requests in short steps until the device
 //! restarts, whether or not a location session runs.
 use crate::loc::{Loc, Port};
+use crate::utc::BootUtc;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
@@ -99,12 +100,18 @@ pub struct Modem {
     closing: Option<Loc>,
     /// Operating-mode reads asked so far: each session's has its own transaction.
     reads: u16,
+    /// The boot's UTC (`%utc-epoch`, `%utc-from`), injected in each session when the loader gave it.
+    utc: Option<BootUtc>,
 }
 
 impl Modem {
     /// `boot` holds the grants `ufsd::rfsa::Inputs` and the UFS lease need.
     pub fn new(boot: Bootstrap) -> Self {
-        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None, reads: 0 }
+        let utc = BootUtc::from_values(boot.value("utc-epoch"), boot.value("utc-from"));
+        if utc.is_none() {
+            println!("modemd: no boot UTC from the loader; the modem finds the time itself");
+        }
+        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None, reads: 0, utc }
     }
 
     fn storage(boot: Bootstrap) -> Option<Grants> {
@@ -182,7 +189,7 @@ impl Modem {
                 }
             }
             self.reads = self.reads.wrapping_add(1).max(1);
-            match Loc::begin(port, dms.as_ref(), self.reads, now) {
+            match Loc::begin(port, dms.as_ref(), self.reads, self.utc, now) {
                 Ok(loc) => self.loc = Some(loc),
                 Err(e) => println!("modemd: location session refused {e:?}"),
             }

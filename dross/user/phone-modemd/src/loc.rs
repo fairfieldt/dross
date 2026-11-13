@@ -2,7 +2,11 @@
 //! QRTR_OPEN/SEND/RECV), with qcom-loc's client. The owner serves the modem in
 //! its own loop; this only moves datagrams and keeps the counts. Each session
 //! also reads the modem's operating mode once (crate::opmode), on the DMS port.
-use crate::{opmode, stats::Stats};
+use crate::{
+    opmode,
+    stats::Stats,
+    utc::{self, BootUtc},
+};
 use alloc::vec::Vec;
 use dross_rt::{Error, Handle, abi::vm, println, sys};
 use oscar_location_control::Status;
@@ -85,13 +89,23 @@ pub struct Loc {
     started: u64,
     failed: bool,
     mode: Option<ModeRead>,
+    /// The boot's UTC, if the loader gave one, and whether it is still to be injected.
+    utc: Option<BootUtc>,
+    inject_due: bool,
 }
 
 impl Loc {
     /// Begin a session: the operating-mode request on `dms` (numbered
     /// `transaction`; its answer is taken by `step` and never holds the session
-    /// up), then revision, engine lock, NMEA types, events, start.
-    pub fn begin(port: &Port, dms: Option<&Port>, transaction: u16, now: u64) -> Result<Self, Error> {
+    /// up), then revision, engine lock, NMEA types, events, start. Once it runs,
+    /// `step` injects `utc`.
+    pub fn begin(
+        port: &Port,
+        dms: Option<&Port>,
+        transaction: u16,
+        utc: Option<BootUtc>,
+        now: u64,
+    ) -> Result<Self, Error> {
         let server = Server { service: ids::SERVICE, instance: u32::from(ids::VERSION), address: SERVER };
         let client =
             Client::new(Address { node: 1, port: port.number }, server, Config::default()).map_err(|_| Error::InvalidArgs)?;
@@ -103,7 +117,8 @@ impl Loc {
             }
             None => None,
         };
-        let mut loc = Self { client, stats: Stats::default(), started: now, failed: false, mode };
+        let mut loc =
+            Self { client, stats: Stats::default(), started: now, failed: false, mode, utc, inject_due: utc.is_some() };
         let out = loc.client.begin(ms(now)).map_err(|_| Error::InvalidArgs)?;
         loc.handle(port, out, now)?;
         Ok(loc)
@@ -159,9 +174,26 @@ impl Loc {
                     println!("modemd: location service restarted t={t}ms");
                     self.failed = true;
                 }
+                Report::Injected { id: ids::msg::INJECT_UTC_TIME, result } => match result {
+                    Ok(()) => println!("modemd: time injected t={t}ms"),
+                    Err(cause) => println!("modemd: time refused {cause:?} t={t}ms"),
+                },
                 Report::Event(d) => match d.event {
                     Event::Nmea(text) => self.stats.nmea(text, t),
-                    Event::Position(p) => self.stats.position(p.status, p.latitude.is_some(), t),
+                    Event::Position(p) => {
+                        let first = self.stats.first_fix_ms().is_none();
+                        self.stats.position(p.status, p.latitude.is_some(), t);
+                        if first && self.stats.first_fix_ms().is_some() {
+                            // Times only: the coordinates are never read here.
+                            match (self.utc, p.utc_ms) {
+                                (Some(utc), Some(fix)) => println!(
+                                    "modemd: first fix t={t}ms; boot UTC {} ms behind the fix's",
+                                    utc.behind_ms(fix, now)
+                                ),
+                                _ => println!("modemd: first fix t={t}ms; no boot UTC"),
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -187,7 +219,20 @@ impl Loc {
             }
         }
         let out = self.client.tick(ms(now)).map_err(|_| Error::InvalidArgs)?;
-        self.handle(port, out, now)
+        self.handle(port, out, now)?;
+        // The time goes in once the session runs (the client takes assistance only then), once per session.
+        if let Some(utc) = self.utc
+            && self.inject_due
+            && self.client.step() == Step::Running
+            && !self.client.busy()
+        {
+            self.inject_due = false;
+            match self.client.inject_time(utc.at(now), utc::UNCERTAINTY_MS, ms(now)) {
+                Ok(out) => self.handle(port, out, now)?,
+                Err(e) => println!("modemd: time not injected {e:?}"),
+            }
+        }
+        Ok(())
     }
 
     /// Ask the modem to stop the session. It closes on a later `step`.

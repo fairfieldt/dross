@@ -83,7 +83,10 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
          '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
          '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
          '@resource/qcom-mss-start=resource/qcom-mss-start',
-         '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
+         '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan',
+         # The boot's UTC and where it came from: run.py boot writes the host's clock, and phone-modemd injects it
+         # into each location session only when the kernel says the loader gave it.
+         '%utc-epoch=$boot-epoch', '%utc-from=$boot-utc-from']
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
 

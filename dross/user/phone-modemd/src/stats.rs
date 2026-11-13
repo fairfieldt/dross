@@ -55,6 +55,10 @@ impl Stats {
             self.first_fix_ms = Some(t_ms.min(u32::MAX as u64 - 1) as u32);
         }
     }
+    /// When the session's first fix came, in ms after Start.
+    pub fn first_fix_ms(&self) -> Option<u32> {
+        self.first_fix_ms
+    }
     pub fn heard(&self, t_ms: u64) -> u8 {
         self.heard.iter().filter(|h| t_ms.saturating_sub(h.2) < HEARD_MS).count().min(255) as u8
     }

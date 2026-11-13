@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod opmode;
 pub mod stats;
+pub mod utc;
 
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod loc;

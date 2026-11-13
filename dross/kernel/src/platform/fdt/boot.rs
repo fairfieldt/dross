@@ -457,7 +457,8 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
             size as u64,
         )))));
     }
-    text.push_str(&alloc::format!("@resource/system\nboot-epoch {epoch}\n"));
+    // boot-utc-from says whether boot-epoch is this boot's UTC (loader) or the bundle's packaging time.
+    text.push_str(&alloc::format!("@resource/system\nboot-epoch {epoch}\nboot-utc-from {clock_source}\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(
         Kind::System,
         1,

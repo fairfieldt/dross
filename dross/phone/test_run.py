@@ -27,6 +27,7 @@ class FakeFastboot:
             return subprocess.CompletedProcess(command, 0, 'ABC123\tfastboot\n' if self.online else '', '')
         self.commands.append(args)
         if args[0] == 'boot':
+            self.sent = Path(args[1]).read_bytes()
             if self.hangs:
                 raise subprocess.TimeoutExpired(command, kwargs['timeout'])
             if self.boot_code == 0 and self.drops_after_boot:
@@ -47,10 +48,38 @@ class RunTests(unittest.TestCase):
         sleep.start()
         self.addCleanup(sleep.stop)
 
-    def boot(self, fake, image=None):
+    def boot(self, fake, image=None, utc=False):
+        """Without `utc` unless asked: the session handling is the same either way."""
         with patch('run.subprocess.run', fake), patch('builtins.print') as printed:
-            status = run.boot(image or self.image, None)
+            status = run.boot(image or self.image, None, utc=utc, clock=lambda: 1794557086.9)
         return status, ' '.join(str(call.args[0]) for call in printed.call_args_list)
+
+    def test_the_host_utc_goes_in_a_copy_that_is_removed_after(self):
+        fake = FakeFastboot()
+        status, said = self.boot(fake, utc=True)
+        self.assertEqual(status, 0)
+        copy = self.image.with_name('boot.img.utc')
+        self.assertEqual(fake.commands, [['boot', str(copy)]])
+        self.assertFalse(copy.exists())
+        self.assertIn('Boot UTC 1794557086', said)
+        loaded = run.abl_sim.load(fake.sent, 8)
+        self.assertEqual(run.fdt.parse(loaded.appended_dtb).find('/chosen').props['dross,boot-epoch'],
+                         (1794557086).to_bytes(8, 'big'))
+        # Only the DTB changed: the kernel and bundle are the image's own.
+        original = run.abl_sim.load(self.image.read_bytes(), 8)
+        self.assertEqual((loaded.image, loaded.ramdisk), (original.image, original.ramdisk))
+
+    def test_the_copy_is_removed_when_nothing_is_sent(self):
+        fake = FakeFastboot(online=False)
+        status, _ = self.boot(fake, utc=True)
+        self.assertEqual(status, 2)
+        self.assertFalse(self.image.with_name('boot.img.utc').exists())
+
+    def test_a_bundle_survives_the_utc_copy(self):
+        self.image.write_bytes(build(kernel(), DTB, b'DROSSRV1' + bytes(5000)))
+        fake = FakeFastboot()
+        self.assertEqual(self.boot(fake, utc=True)[0], 0)
+        self.assertEqual(run.abl_sim.load(fake.sent, 8).ramdisk, b'DROSSRV1' + bytes(5000))
 
     def test_okay_and_usb_drop_means_look_at_the_screen(self):
         fake = FakeFastboot()
