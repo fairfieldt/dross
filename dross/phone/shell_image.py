@@ -52,15 +52,23 @@ KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware
         'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
-# As user/dwc3d/tools/capture-console-image.py gives them to the console. The UFS grants go to the modem owner
-# when it joins the image; until then they stay here, where every boot so far has had them: whether the USB bank
-# comes up with nobody installing the Apps/UFS domain first has not been tried.
-USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
-       '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
+# As user/dwc3d/tools/capture-console-image.py gives them to the console, without the UFS grants: those belong
+# to the modem owner, which installs the Apps/UFS domain when it starts (the USB bank goes beside it).
+USB = ['@resource/qcom-usb-power=resource/qcom-usb-power',
        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
        '@resource/system=resource/system']
+# phone-modemd, the modem owner: the UFS lease and domain, the RMTFS, MSS and WLFW grants and the board data, as
+# dwc3d's modem-partition check takes them. The MBA, modem and wlanmdsp come from the phone's own modem partition.
+MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
+         '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
+         '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
+         '@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
+         '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
+         '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
+         '@resource/qcom-mss-start=resource/qcom-mss-start',
+         '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
 
@@ -83,10 +91,11 @@ def configuration(board, probe_ms):
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services',
-        # The service broker. Programs reach what a machine has through it; here the location service's place is
-        # kept for the modem owner (phone-modemd @locadmin=services), which is not in this image yet, so GPS says
-        # there is no receiver.
+        # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
+        # phone-modemd registers and serves; the modem starts the first time GPS asks for it.
         'broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location',
+        # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
+        'native phone-modemd @locadmin=services ' + ' '.join(MODEM),
         'native dwc3d @usbdone=done ' + ' '.join(USB) + ' ' + usb,
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
@@ -116,6 +125,8 @@ def main():
     p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB; it names the board')
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
+    p.add_argument('--board-dir', type=Path, required=True,
+                   help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
@@ -124,7 +135,7 @@ def main():
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
-    inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+    inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve(), 'board-dir': a.board_dir.resolve()}
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
@@ -148,6 +159,9 @@ def main():
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
+        run([*cargo, '-p', 'phone-modemd', '--features', 'native', '--bin', 'phone-modemd', '--target-dir', str(user)])
+        run([sys.executable, str(REPO / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
+             '--out', str(out / 'bdwlan.bundle')])
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
@@ -162,6 +176,8 @@ def main():
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
+                   module(user / 'aarch64-unknown-none/release/phone-modemd', 'phone-modemd'),
+                   f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
@@ -172,7 +188,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
