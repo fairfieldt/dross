@@ -431,24 +431,31 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
 }
 
-/// Bluetooth UART, stage 2: one fixed read-only inventory of GENI engine 6
-/// under this process's held profile 8 lease (from `resource/qcom-bt-power`),
-/// printed by the kernel. Returns the verdict word: bits 7:0 the clock path
-/// letter, bit 8 pins differ from stock, bit 9 attach-ready, bit 10 PASS.
+/// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
+/// (from `resource/qcom-bt-power`): the kernel's inventory, pin routing and
+/// engine attach, once. Returns the result word (dross_abi UART_ATTACH).
 pub fn uart_attach(lease: Handle) -> Result<u64> {
     syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
-/// Reserved for stage 3 (one line state from a fixed list); NotSupported now.
-pub fn uart_line(link: Handle, state: u64) -> Result<()> {
-    syscall(n::UART_LINE, [link.0 as u64, state, 0, 0, 0, 0]).map(|_| ())
+/// One fixed line state (0-3) and internal loopback; returns the divider.
+pub fn uart_line(lease: Handle, state: u64, loopback: bool) -> Result<u64> {
+    syscall(n::UART_LINE, [lease.0 as u64, state, loopback as u64, 0, 0, 0])
 }
-/// Reserved for stage 3 (bounded transmit); NotSupported now.
-pub fn uart_send(link: Handle, bytes: &[u8]) -> Result<usize> {
-    syscall(n::UART_SEND, [link.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0]).map(|n| n as usize)
+/// Queue up to one TX FIFO of bytes; returns the state word (bits 31:0 taken,
+/// 32 transmitter idle, 33 FIFO empty, 34 RX level, 35 CTS level).
+pub fn uart_send(lease: Handle, bytes: &[u8]) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0])
 }
-/// Reserved for stage 3 (drain received bytes); NotSupported now.
-pub fn uart_recv(link: Handle, out: &mut [u8]) -> Result<usize> {
-    syscall(n::UART_RECV, [link.0 as u64, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0]).map(|n| n as usize)
+/// Drain received bytes into `out`; returns how many (0 when none).
+pub fn uart_recv(lease: Handle, out: &mut [u8]) -> Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    syscall(n::UART_RECV, [lease.0 as u64, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0]).map(|n| n as usize)
+}
+/// The UART error counters word (dross_abi UART_RECV with no buffer).
+pub fn uart_counters(lease: Handle) -> Result<u64> {
+    syscall(n::UART_RECV, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.

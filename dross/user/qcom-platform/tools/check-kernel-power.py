@@ -5,9 +5,12 @@ The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_aop, qcom_mss_io,
 qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth cases (--dtb
 must then be a tree with stock DTBO entry 5 applied) check that profile 8
-writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh, and
-that UART_ATTACH's stage 2 inventory writes nothing and reads no engine word
-while the SE6 branch is stopped. The native AOP mapping boundary is
+writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh and sends
+Wi-Fi's exact L7A/L17A/L25A words; that UART_ATTACH, on the hand-off stage 2
+measured, writes only GPIO45-48 CTL and listed engine 6 words and reads no
+engine word while the SE6 branch is stopped; that UART_LINE writes only the
+SE6 RCG (the two gcc-sdm845.c rows, clk-rcg2 shared-ops order) and the
+engine divider; and that UART_SEND/RECV stay inside one FIFO per call. The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -45,6 +48,8 @@ pub mod io{
  pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
  pub fn write32(a:u64,v:u32){let mut m=crate::model().lock().unwrap();m.writes.push((a,v));m.words.insert(a,v);
   if a==0x179e0d08{m.words.insert(0x179e0d04,0);}
+  // The SE6 RCG latches a configuration update at once.
+  if a==0x117754{m.words.insert(a,v&!1);}
   if a==0x179e0d14&&v&(1<<24)!=0&&!m.fail_arc{m.words.insert(0x179e0d04,1);for i in 0..16{m.words.insert(0x179e0d3c+i*20,(1<<8)|(1<<16));}}
   if a==0x1799000c{m.words.insert(0xc300028,0xffff);m.words.insert(0xc300014,0xffff);if m.words.get(&0xc30002c)==Some(&0xffff){m.words.insert(0xc300030,0xffff);}if m.words.get(&0xc300100)==Some(&96){m.words.insert(0xc300100,0);}}
  }
@@ -162,7 +167,7 @@ fn adsp_database()->Vec<u8> {
  fn bt_database()->Vec<u8>{
   let arc:&[u8]=&[0,0,48,0,128,0,0,1];let bcm=|vcd:u8|->[u8;8]{[1,0,0,0,1,0,vcd,0]};
   let (cn,qup,sn)=(bcm(2),bcm(4),bcm(2));
-  let groups:[(u16,&[(&str,&[u8])]);2]=[(3,&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)]),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
+  let groups:[(u16,&[(&str,&[u8])]);3]=[(3,&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)]),(4,&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[])]),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
   let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
   for (group,(kind,entries)) in groups.into_iter().enumerate(){
    let h=8+group*16;let auxiliary=at+entries.len()*24;
@@ -176,9 +181,24 @@ fn adsp_database()->Vec<u8> {
    }at=next;
   }bytes
  }
- /// Writes outside the RSC: only GPLL0 (GCC 0x52000 bit 0) and GCC 0x5200c bits 6, 7, 16.
+ /// Writes outside the RSC.
  fn bt_gcc_writes()->Vec<(u64,u32)>{model().lock().unwrap().writes.iter().copied().filter(|&(a,_)|!(0x179e0000..0x179e4000).contains(&a)).collect()}
+ /// RPMh commands as (address, data): TCS0 slot 0 address then data.
+ fn rsc_commands()->Vec<(u32,u32)>{model().lock().unwrap().writes.windows(2).filter(|w|w[0].0==0x179e0d34&&w[1].0==0x179e0d38).map(|w|(w[0].1,w[1].1)).collect()}
+ const ENGINE_WRITES:[u64;36]=[0x20,0x24,0x28,0x48,0x4c,0x22c,0x254,0x25c,0x260,0x264,0x268,0x26c,0x270,0x280,0x284,0x288,0x28c,0x294,0x2a4,0x2a8,0x2ac,0x600,0x604,0x614,0x618,0x630,0x634,0x644,0x648,0x700,0x80c,0x810,0x814,0xe18,0xe1c,0xe30];
+ const PIN_CTL:[u64;4]=[0x352d000,0x352e000,0x352f000,0x3530000];
+ /// Every non-RSC write since `from` is a listed engine 6 word, a GPIO45-48
+ /// CTL, the SE6 RCG's CMD/CFG/M/N/D, or one of the profile's two GCC votes.
+ fn bt_writes_allowed(from:usize){
+  for &(a,v) in &model().lock().unwrap().writes[from..]{
+   if (0x179e0000..0x179e4000).contains(&a){continue;}
+   let ok=(a>=0x898000&&ENGINE_WRITES.contains(&(a-0x898000)))||PIN_CTL.contains(&a)||(0x117754..=0x117764).contains(&a)||a==0x152000||a==0x15200c;
+   assert!(ok,"write {a:#x}={v:#x} outside the stage 3 list");
+  }
+ }
+ fn engine_word(a:u64)->Option<u32>{model().lock().unwrap().writes.iter().rev().find(|w|w.0==0x898000+a).map(|w|w.1)}
  fn bt_case(){
+  use platform::qcom_bt_uart as bt;
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);
   let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
@@ -195,35 +215,91 @@ fn adsp_database()->Vec<u8> {
   if case=="bt-clock-off"{
    assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();
    assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
-   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);return;
+   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
+   assert!(rsc_commands().iter().all(|&(a,_)|a>>16!=4),"no rail vote after a refused clock");return;
   }
   let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
+  // Wi-Fi's words for L7A, L17A, L25A: voltage, HPM, enable; one request each, last.
+  let rails=[(0x40010,1800),(0x40018,7),(0x40014,1),(0x40020,1304),(0x40028,7),(0x40024,1),(0x40030,3104),(0x40038,7),(0x40034,1)];
+  let sent=rsc_commands();assert!(sent.len()>=9);assert_eq!(sent[sent.len()-9..],rails);
+  assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
   let writes=model().lock().unwrap().writes.len();
   let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert_eq!(lease.verify_mss_owner(&process),Err(Error::WrongType));
-  // Stage 2 inventory: engine 6 reporting UART firmware, 16-word FIFOs, DFS
-  // on with 19.2, 7.3728 and 102.4 MHz banks, stock pins.
+  // Not attached yet: no step reaches the engine.
+  assert_eq!(bt::line(&process,&lease,2,0),Err(Error::NotSupported));
+  assert_eq!(bt::send(&process,&lease,b"x"),Err(Error::NotSupported));
+  // The phone's stage 2 hand-off (bt-stage2-boot-1): UART firmware, 32-word
+  // FIFOs, wrapper 0x10010000, DFS off with the RCG at XO, pins function 0.
   let engine_read=|m:&Model|m.reads.iter().any(|a|(0x898000..0x89c000).contains(a));
   {let mut m=model().lock().unwrap();m.reads.clear();
    if case=="bt-stopped"{m.words.insert(0x117750,1<<31);}
-   for(a,v)in[(0x898068,0x0200u32),(0x898e24,0x2010_0000),(0x898e28,0x2010_0000),(0x8c0004,0x1000_0000),(0x117768,1|1<<1),
-    (0x117774,1|6<<8|2<<12),(0x1177b4,384),(0x1177f4,!(15625u32-384)),(0x117778,1|6<<8|2<<12),(0x1177b8,128),(0x1177f8,!(375u32-128)),
-    (0x352d000,1<<2),(0x352e000,1<<2|1),(0x352f000,1<<2|3),(0x3530000,1<<2)]{m.words.insert(a,v);}}
+   for(a,v)in[(0x898068,0x0202u32),(0x898e24,0x2020_0000),(0x898e28,0x2020_0000),(0x898048,0x11),(0x8c0004,0x1001_0000),(0x117758,0x0010_0000),(0x117768,0x20),
+    (0x352d000,1),(0x352e000,1),(0x352f000,3),(0x3530000,1)]{m.words.insert(a,v);}}
   let writes=model().lock().unwrap().writes.len();
-  let result=platform::qcom_bt_uart::attach(&process,&lease);
-  assert_eq!(model().lock().unwrap().writes.len(),writes);
-  if case=="bt-stopped"{assert_eq!(result,Err(Error::Busy));assert!(!engine_read(&model().lock().unwrap()));}
-  else{
-   let word=result.unwrap();assert_eq!(word&0xff,u64::from(b'a'));
-   assert_eq!(word&!0xff,platform::qcom_bt_uart::HANDOFF_OK|platform::qcom_bt_uart::PASS);
-   let m=model().lock().unwrap();assert!(engine_read(&m));
-   assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read");
+  let result=bt::attach(&process,&lease);
+  if case=="bt-stopped"{
+   assert_eq!(result,Err(Error::Busy));assert!(!engine_read(&model().lock().unwrap()));assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),writes);return;
   }
-  assert_eq!(platform::qcom_bt_uart::attach(&process,&lease),Err(Error::Busy));
-  assert_eq!(platform::qcom_bt_uart::attach(&other,&lease),Err(Error::Busy));
-  assert_eq!(model().lock().unwrap().writes.len(),writes);
+  let word=result.unwrap();assert_eq!(word&0xff,u64::from(b'c'));
+  assert_eq!(word&!0xff,bt::PINS_DIFFER|bt::HANDOFF_OK|bt::PASS|bt::ATTACHED_PORT);
+  {let m=model().lock().unwrap();assert!(engine_read(&m));
+   assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read at attach");
+   let pins:Vec<(u64,u32)>=m.writes[writes..].iter().copied().filter(|w|(0x3400000..0x4000000).contains(&w.0)).collect();
+   assert_eq!(pins,[(0x352d000,4),(0x352e000,5),(0x352f000,7),(0x3530000,4)]);
+   assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");}
+  bt_writes_allowed(writes);
+  assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));
+  assert_eq!(bt::line(&other,&lease,2,0),Err(Error::AccessDenied));
+  assert_eq!(bt::line(&process,&lease,4,0),Err(Error::InvalidArgs));
+  assert_eq!(bt::line(&process,&lease,0,2),Err(Error::InvalidArgs));
+  // 115200 with flow control: the 7.3728 MHz row, then divider 2.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,2,0),Ok(2));
+  let rcg=|from:usize|->Vec<(u64,u32)>{model().lock().unwrap().writes[from..].iter().copied().filter(|w|(0x100000..0x200000).contains(&w.0)).collect()};
+  assert_eq!(rcg(at),[(0x117754,2),(0x11775c,384),(0x117760,0xc476),(0x117764,0xc2f6),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
+  assert_eq!(engine_word(0x48),Some(2<<4|1));assert_eq!(engine_word(0x4c),Some(2<<4|1));
+  assert_eq!(engine_word(0x25c).map(|v|v&2),Some(0),"CTS honoured");assert_eq!(engine_word(0x2ac),Some(0),"RTS automatic");
+  // 2400 without flow control: same rate, no GCC write, divider 96.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,0,0),Ok(96));assert!(rcg(at).is_empty());
+  assert_eq!(engine_word(0x48),Some(96<<4|1));assert_eq!(engine_word(0x25c).map(|v|v&2),Some(2));assert_eq!(engine_word(0x2ac),Some(1<<31|1<<1));
+  // 3.2 Mbaud: the 102.4 MHz row over the 7.3728 MHz one, divider 1.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,3,0),Ok(1));
+  assert_eq!(rcg(at),[(0x117754,2),(0x11775c,128),(0x117760,0xff08),(0x117764,0xfe88),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
+  assert_eq!(engine_word(0x48),Some(1<<4|1));
+  // A transmit still running refuses a line change and a send.
+  model().lock().unwrap().words.insert(0x898040,1);
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,1,0),Err(Error::Busy));
+  let word=bt::send(&process,&lease,b"abc").unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&1,0);
+  assert_eq!(model().lock().unwrap().writes.len(),at);
+  model().lock().unwrap().words.insert(0x898040,0);
+  // Send: one command, all words into the FIFO at once.
+  let at=model().lock().unwrap().writes.len();
+  let word=bt::send(&process,&lease,&[1,2,3,4,5]).unwrap();assert_eq!(word&0xffff_ffff,5);
+  {let m=model().lock().unwrap();let fifo:Vec<u32>=m.writes[at..].iter().filter(|w|w.0==0x898700).map(|w|w.1).collect();assert_eq!(fifo,[0x04030201,5]);
+   assert!(m.writes[at..].contains(&(0x898270,5)));assert!(m.writes[at..].contains(&(0x898600,1<<27)));}
+  // At most one 32-word FIFO per call.
+  let word=bt::send(&process,&lease,&[0x55;256]).unwrap();assert_eq!(word&0xffff_ffff,128);
+  // Status only: RX and CTS levels.
+  model().lock().unwrap().words.insert(0x898908,3);
+  let word=bt::send(&process,&lease,&[]).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>34&3,3);
+  // Receive: one word, an overrun counted once.
+  {let mut m=model().lock().unwrap();m.words.insert(0x898804,1);m.words.insert(0x898780,0x44434241);m.words.insert(0x898640,1<<25);}
+  let mut out=[0u8;8];assert_eq!(bt::recv(&process,&lease,&mut out),Ok(4));assert_eq!(&out[..4],b"ABCD");
+  {let mut m=model().lock().unwrap();m.words.insert(0x898804,0);m.words.insert(0x898640,0);}
+  assert_eq!(bt::recv(&process,&lease,&mut out),Ok(0));
+  assert_eq!(bt::recv(&process,&lease,&mut []),Ok(1));
+  // Loopback on, then off, at 115200.
+  assert_eq!(bt::line(&process,&lease,2,1),Ok(2));assert_eq!(engine_word(0x22c),Some(3));
+  assert_eq!(bt::line(&process,&lease,2,0),Ok(2));assert_eq!(engine_word(0x22c),Some(0));
+  bt_writes_allowed(writes);
+  assert_eq!(bt_gcc_writes().iter().filter(|w|(0x100000..0x200000).contains(&w.0)&&!(0x117754..=0x117764).contains(&w.0)).count(),2,"no other GCC write");
  }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}

@@ -96,19 +96,32 @@ pub mod sys {
     /// setup: no MSA ranges, no firmware, no handshake. MODEM_SERVE, QRTR_OPEN,
     /// QRTR_SEND and QRTR_RECV are called on the link this returns.
     pub const MODEM_ATTACH: u64 = 136;
-    /// (Bluetooth PowerLease WRITE,0,0,0,0,0). The OnePlus 6 Bluetooth UART,
-    /// GENI serial engine 6 of QUP wrapper 0, under this process's held
-    /// Bluetooth clock profile. Stage 2 (phone/plans/bluetooth.md): one fixed
-    /// read-only inventory of the engine, its clock generator and its pins,
-    /// printed on the console; returns the verdict word. No register, divider,
-    /// rate or pin operand. Numbers 137-140 are provisional.
+    /// (Bluetooth PowerLease WRITE,0,0,0,0,0) -> word. The OnePlus 6 Bluetooth
+    /// UART, GENI serial engine 6 of QUP wrapper 0, under this process's held
+    /// Bluetooth profile (phone/plans/bluetooth.md). Once per boot: a fixed
+    /// read-only inventory of the engine, its clock and its pins, printed;
+    /// then, for the measured hand-off only, GPIO45-48 to qup6 and the engine
+    /// attached in polled FIFO mode. Word: bits 7:0 the clock path letter,
+    /// bit 8 pins were not stock, bit 9 engine idle with UART firmware,
+    /// bit 10 inventory passed, bit 11 attached. No register, divider, rate
+    /// or pin operand. Numbers 137-140 are provisional.
     pub const UART_ATTACH: u64 = 137;
-    /// Reserved: one line state from a fixed list (baud and flow control).
-    /// Refused with NotSupported until stage 3.
+    /// (lease, state, loopback,0,0,0) -> divider. One fixed line state: 0 2400
+    /// baud and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200
+    /// and 3 3,200,000 baud with hardware flow control; loopback 1 joins RX to
+    /// TX and CTS to RTS inside the engine. The kernel sets the engine clock
+    /// (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished.
     pub const UART_LINE: u64 = 138;
-    /// Reserved: bounded transmit on an attached UART. NotSupported until stage 3.
+    /// (lease, bytes, len,0,0,0) -> word. When the previous transmit has
+    /// finished, queues up to one TX FIFO (128 bytes here) as one transmit;
+    /// never waits for the line. Word: bits 31:0 bytes taken (0 while the
+    /// previous transmit runs, or for len 0), bit 32 transmitter idle, bit 33
+    /// TX FIFO empty, bit 34 RX level, bit 35 CTS level.
     pub const UART_SEND: u64 = 139;
-    /// Reserved: drain received bytes of an attached UART. NotSupported until stage 3.
+    /// (lease, out, len,0,0,0) -> count. Drains what the RX FIFO holds now, up
+    /// to len (at most 256); 0 when nothing came. With len 0, the error
+    /// counters instead: bits 15:0 overrun, 31:16 framing, 47:32 break, 55:48
+    /// parity, 62:56 cancelled transmits (saturating), bit 63 port poisoned.
     pub const UART_RECV: u64 = 140;
     // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:

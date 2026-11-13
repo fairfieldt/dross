@@ -34,8 +34,9 @@ pub const TOUCH: u64 = 4;
 pub const TOUCH_COLD: u64 = 5;
 /// Fixed ADSP load-state/proxy/bandwidth hold only, never PAS or DSP startup.
 pub const ADSP: u64 = 6;
-/// Fixed Bluetooth UART controller votes only (wrapper 0 bus clocks and the
-/// SE6 clock, qcom_bt_uart.rs); no rail, pin, rate or engine authority.
+/// Fixed Bluetooth power (qcom_platform::bt::BtPower): wrapper 0 bus clocks
+/// and the SE6 clock, then L7A/L17A/L25A with Wi-Fi's words. The pins, the SE6
+/// rate and engine 6 are written only by qcom_bt_uart.rs under this lease.
 /// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, because
 /// phone/usb-device takes 7, slot 5 and Profile::Usb = 5; slot 5 is unused
 /// here. Provisional: the platform coordinator assigns the numbers at merge.
@@ -165,8 +166,9 @@ pub(super) fn register_optional_adsp(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     registration.adsp=true;Ok(())
 }
 
-/// Optional fixed Bluetooth UART controller votes, merged last as their own
-/// transactional profile: a refusal drops only them. Reads no MMIO.
+/// Optional fixed Bluetooth power (controller votes and the three shared
+/// WCN3990 rails), merged last as its own transactional profile: a refusal
+/// drops only it. Reads no MMIO.
 pub(super) fn register_optional_bt(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     let mut registry=REGISTRY.lock();
     if registry.owner.is_some(){return Err(Error::Busy);}
@@ -180,7 +182,7 @@ pub(super) fn register_optional_bt(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     r.bt=true;Ok(())
 }
 fn bt_policy(db:&Database<'_>,ledger:&mut Ledger)->common::Result<()> {
-    let plan=common::geni::ControllerPower::prepare(db,common::geni::Engine::Uart6)?;
+    let plan=common::bt::BtPower::prepare(db)?;
     ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))
 }
 
@@ -281,7 +283,7 @@ enum Receipt {
     Touch(Held<super::qcom_geni_power::ControllerHeld>),
     TouchCold(Held<super::qcom_touch::SensorHeld>),
     Adsp(Held<super::qcom_adsp_power::AdspHeld>),
-    Bt(Held<super::qcom_bt_uart::ClocksHeld>),
+    Bt(Held<super::qcom_bt_uart::BtHeld>),
 }
 pub struct Lease {
     ready: common::publication::Publication,
@@ -395,8 +397,8 @@ impl Owner {
                 && qcom_audio::speaker_power::SpeakerPower::prepare(&db)
                     .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
                     .is_ok();
-            // The Bluetooth UART controller votes join last, as their own
-            // transactional profile; their words equal touch's and speaker's.
+            // The Bluetooth profile joins last, as its own transactional profile;
+            // its words equal touch's/speaker's (clocks) and Wi-Fi's (rails).
             let bt = r.bt && bt_policy(&db, &mut ledger).is_ok();
             (ufs, gpu, mss, touch, adsp, wlan, speaker, bt, ledger)
         };
@@ -593,8 +595,8 @@ impl Owner {
             BT => {
                 if !self.bt{return Err(Error::NotSupported);}
                 let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
-                // SAFETY: fixed controller-vote adapter (the touch/speaker words)
-                // under the sole RSC/ledger and the caller's finite guard.
+                // SAFETY: fixed adapter (the touch/speaker clock words, Wi-Fi's
+                // rail words) under the sole RSC/ledger and the caller's finite guard.
                 let held=unsafe{self.coordinator.acquire(Profile::Bluetooth,|io,rsc|{
                     super::qcom_bt_uart::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
@@ -1075,11 +1077,12 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
         Ok(())
     })
 }
-/// One fixed read-only Bluetooth UART operation (qcom_bt_uart::attach) under
-/// this process's held profile 8 lease. The registry lock serializes it with
-/// every power transaction. No RPMh traffic or write; a refusal of the reads
-/// does not quarantine, as nothing changed.
-pub(super) fn bt_read_only<T>(
+/// One fixed Bluetooth UART step (qcom_bt_uart: attach, line, send, receive)
+/// under this process's held profile 8 lease. The registry lock serializes it
+/// with every power transaction. No RPMh traffic; the only writes are
+/// qcom_bt_uart's fixed pin, SE6 RCG and engine 6 words. A refused step does
+/// not quarantine: no vote changed.
+pub(super) fn bt_operation<T>(
     process: &Arc<Process>,
     lease: &LeaseArc,
     operation: impl FnOnce(&KernelRegisters) -> Result<T, Error>,

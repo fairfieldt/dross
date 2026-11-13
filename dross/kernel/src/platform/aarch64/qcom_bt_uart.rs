@@ -3,28 +3,45 @@
 //! 0x898000+0x4000, wrapper 0x8c0000+0x6000), pins GPIO45 CTS, 46 RTS, 47 TX,
 //! 48 RX in function qup6. Plan: phone/plans/bluetooth.md.
 //!
-//! Power profile 8 holds only the controller votes (geni::ControllerPower with
-//! Engine::Uart6: MX/CX/XO, the QUP buses, GPLL0, GCC 0x5200c bits 6, 7 and
-//! 16), the words the touch and speaker profiles already send. No rail, pin,
-//! rate generator, DFS or engine register is written by this file.
+//! Power profile 8 (qcom_platform::bt::BtPower): the engine's controller votes
+//! (MX/CX/XO, the QUP buses, GPLL0, GCC 0x5200c bits 6, 7 and 16; the touch and
+//! speaker words), then L7A 1800 mV, L17A 1304 mV and L25A 3104 mV in HPM, the
+//! words wlan.rs votes for Wi-Fi. No off-vote; rfclka2 is not voted.
 //!
 //! Admission reads only the handed FDT: the stock UART node with ABL's DTBO
 //! entry 5 applied (status "ok"), its wrapper, GCC and TLMM, the stock pin
 //! states it names, and `/vendor/bt_wcn3990`. No MMIO is read until a held
 //! profile 8 lease shows the branches running.
 //!
-//! UART_ATTACH at stage 2 is a read-only inventory, taken twice and compared:
-//! the SE6 clock (votes, halts, RCG CMD/CFG/M/N/D, DFS control 0x17768 and the
-//! eight DFS banks, clk-rcg2.c:52-57), thirteen engine status words, the
-//! wrapper version (0x8c0004) and the CTL/IO words of GPIO45-48. It prints the
-//! decoded values and which clock path of the plan (section 6) they select.
+//! Stage 3 (plan sections 6 and 7). Every call runs under the caller's held
+//! lease and the power registry lock, and is a bounded step:
+//! - UART_ATTACH, once per boot: the stage 2 read-only inventory, taken twice
+//!   and compared (SE6 clock, engine status words, wrapper version, DFS banks,
+//!   GPIO45-48), printed; refused unless both snapshots match, the engine runs
+//!   UART firmware with no command active, FIFO mode and DMA off, and DFS is
+//!   off (clock path (c), the one stage 2 measured). Then GPIO45-48 to qup6 with
+//!   stock's pulls at 2 mA, read back, and the engine attached in FIFO mode
+//!   (qcom_geni::uart::Port::attach), receive running, polled, no interrupt.
+//! - UART_LINE: one fixed line state. Boot2400NoFlow and Init115200* run the
+//!   SE6 RCG at 7.3728 MHz (dividers 96 and 2), Run3200000Flow at 102.4 MHz
+//!   (divider 1), 32 clocks per bit; the RCG is written only when the rate
+//!   changes (qcom_platform::bt::program_rate), with the transmitter idle.
+//! - UART_SEND: at most one TX FIFO of bytes (32 words) as one transmit
+//!   command, only when the previous one has finished; never waits for the
+//!   line. Reports transmitter idle, TX FIFO empty, and the RX and CTS levels.
+//! - UART_RECV: drains what the RX FIFO holds, once; or the error counters.
+//!
+//! Registers written, all here: GPIO45-48 CTL bits 8:0; the SE6 RCG CMD, CFG,
+//! M, N and D (0x117754-0x117764); the engine 6 UART words uart.rs programs
+//! (ENGINE_WRITES). The profile's votes are written by qcom_power.
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::{Error, io};
-use qcom_geni::uart::{self, Inventory, Oversampling};
+use qcom_geni::uart::{self, Inventory, LineState, Oversampling, Port, TxState};
 use qcom_platform::{
     self as common, Block, Registers,
+    bt::{BtPower, Rcg, UART_102M4, UART_7M3728},
     cmd_db::Database,
-    geni::{ClockObservation, ControllerPower, Engine, PerformanceBank, State},
+    geni::{ClockObservation, Engine, PerformanceBank},
     rpmh::Rsc,
 };
 use spin::Mutex;
@@ -33,7 +50,8 @@ const SE: u64 = 0x898000;
 const SE_BYTES: u64 = 0x4000;
 const WRAPPER: u64 = 0x8c0000;
 const WRAPPER_BYTES: u64 = 0x6000;
-/// GCC page with the wrapper 0 branches and the SE6 RCG and DFS banks (read only).
+/// GCC page with the wrapper 0 branches, the SE6 RCG and its DFS banks; only
+/// the RCG's CMD/CFG/M/N/D are ever written (Se6Rcg).
 const GCC_QUP0: u64 = 0x117000;
 /// R11 pinctrl-sdm845-v2.c:1492-1495: EAST tile 0x100000, TLMM 0x3400000 +
 /// tile + 0x1000 x gpio (same rule as v6.12 pinctrl-sdm845.c:1161-1164).
@@ -168,15 +186,25 @@ fn common_error(e: common::Error) -> Error {
         _ => Error::NotSupported,
     }
 }
+fn geni_error(e: qcom_geni::Error) -> Error {
+    use qcom_geni::Error as G;
+    match e {
+        G::Busy | G::Poisoned => Error::Busy,
+        G::Timeout => Error::TimedOut,
+        G::BadRequest => Error::InvalidArgs,
+        G::Unsupported | G::Mapping => Error::NotSupported,
+        G::Malformed | G::Nack | G::Arbitration | G::Bus | G::Incomplete | G::DeviceReset => Error::OutOfRange,
+    }
+}
 /// Profile 8's receipt: built only from acknowledged votes and two identical
 /// running observations; kept until reset.
-pub(super) struct ClocksHeld {
-    power: ControllerPower,
+pub(super) struct BtHeld {
+    power: BtPower,
     clock: ClockObservation,
 }
-impl ClocksHeld {
+impl BtHeld {
     pub(super) fn verify_held(&self) -> Result<(), Error> {
-        if self.power.state() == State::ControllerHeld && self.clock.controller_running() {
+        if self.power.state() == common::bt::State::Held && self.clock.controller_running() {
             Ok(())
         } else {
             Err(Error::Busy)
@@ -184,48 +212,53 @@ impl ClocksHeld {
     }
 }
 /// Under the sole coordinator and a live finite guard (the caller's).
-pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>) -> Result<ClocksHeld, Error> {
+pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>) -> Result<BtHeld, Error> {
     if ADMITTED.lock().is_none() {
         return Err(Error::NotSupported);
     }
-    let mut power = ControllerPower::prepare(db, Engine::Uart6).map_err(common_error)?;
+    let mut power = BtPower::prepare(db).map_err(common_error)?;
     let clock = power.hold(io, rsc).map_err(|e| {
-        crate::println!("qcom-bt-uart: clock votes refused {e:?}");
+        crate::println!("qcom-bt-uart: votes refused {e:?}");
         common_error(e)
     })?;
     crate::println!(
-        "qcom-bt-uart: votes {:08x} halts {:08x} {:08x} {:08x}",
+        "qcom-bt-uart: votes {:08x} halts {:08x} {:08x} {:08x}; L7A 1800, L17A 1304, L25A 3104 mV HPM; rfclka2 not voted",
         clock.votes,
         clock.branches[0],
         clock.branches[1],
         clock.branches[2]
     );
-    Ok(ClocksHeld { power, clock })
+    Ok(BtHeld { power, clock })
 }
 
-// ---- Stage 2: read-only inventory (UART_ATTACH) ----
+// ---- Read-only inventory (stage 2, the first half of UART_ATTACH) ----
 
 /// Engine words read (geni-se.h:78-118): status 0x40, M/S clock 0x48/0x4c,
 /// FIFO interface 0x64, firmware 0x68, clock select 0x7c, DMA mode 0x258,
 /// line inputs 0x908, FIFO parameters 0xe24/0xe28 (the plan's ten), plus the
 /// GSI event enable 0xe18 and TX/RX FIFO status 0x800/0x804 that
 /// uart::inventory and check_handoff need. All are status words with no read
-/// side effect; the FIFO data windows (0x700, 0x780) are never read.
+/// side effect; the FIFO data windows (0x700, 0x780) are never read here.
 const ENGINE_READS: [u32; 13] = [0x40, 0x48, 0x4c, 0x64, 0x68, 0x7c, 0x258, 0x800, 0x804, 0x908, 0xe18, 0xe24, 0xe28];
 /// Wrapper QUP_HW_VER (qcom-geni-se.c QUP_HW_VER_REG).
 const WRAPPER_VERSION: u64 = 4;
-/// Stock CTL bits 8:0 (pull 1:0, function 5:2, drive 8:6; R11
-/// pinctrl-sdm845-v2.c PINGROUP): qup6 is function 1 on GPIO45-48
-/// (:1492-1495) and 2 mA is drive 0; CTS and RX no pull, RTS pull-down, TX
-/// pull-up, as the admitted stock pin states say.
+/// CTL bits 8:0 (pull 1:0, function 5:2, drive 8:6; R11 pinctrl-sdm845-v2.c
+/// PINGROUP :32-73): qup6 is function 1 on GPIO45-48 (:1492-1495, and v6.12
+/// pinctrl-sdm845.c:1161-1164), 2 mA is drive 0 (R11 pinctrl-msm.c:332,
+/// arg / 2 - 1); pulls from R11 sdm845-pinctrl.dtsi qupv3_se6_4uart_pins
+/// (:2273-2311), which the admitted stock tree names: CTS and RX no pull (0),
+/// RTS pull-down (1), TX pull-up (3) (R11 pinctrl-msm.c:215-218).
 const STOCK_CTL: [u32; 4] = [1 << 2, 1 << 2 | 1, 1 << 2 | 3, 1 << 2];
+const CTL_FIELDS: u32 = 0x1ff;
 const ROLES: [&str; 4] = ["CTS", "RTS", "TX", "RX"];
-/// Verdict word bits: 7:0 the clock path letter ('a', 'b', 'c' or '-'),
-/// bit 8 pins differ from stock, bit 9 check_handoff accepted the engine,
-/// bit 10 PASS. Mirrored in phone/btcheck.
+/// UART_ATTACH result word bits: 7:0 the clock path letter ('a', 'b', 'c' or
+/// '-'), bit 8 pins differed from stock at hand-off, bit 9 check_handoff
+/// accepted the engine, bit 10 the inventory passed, bit 11 the pins are in
+/// qup6 and the engine is attached. Mirrored in phone/btcheck.
 pub(crate) const PINS_DIFFER: u64 = 1 << 8;
 pub(crate) const HANDOFF_OK: u64 = 1 << 9;
 pub(crate) const PASS: u64 = 1 << 10;
+pub(crate) const ATTACHED_PORT: u64 = 1 << 11;
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 
 /// Engine 6 window for uart::inventory: the listed reads only, never a write.
@@ -301,80 +334,51 @@ impl core::fmt::Display for Mhz {
         write!(f, "{whole}.{fraction:0digits$}")
     }
 }
-fn pull(ctl: u32) -> &'static str {
-    ["none", "down", "keeper", "up"][(ctl & 3) as usize]
-}
 
-/// Print the inventory; returns the verdict word.
+/// Print the inventory; returns the verdict word (bits 10:0).
 fn report(s: &Snapshot, matched: bool) -> u64 {
     let e = &s.engine;
     crate::println!(
-        "bt-uart: fw={:08x} protocol={} fifo-if={} dma={} gsi={:x}",
+        "bt-uart: fw={:08x} protocol={} fifo-if={} dma={} gsi={:x} status={:08x} txw={} rx={:08x}",
         e.fw_revision,
         e.protocol(),
         if e.fifo_disabled { "off" } else { "on" },
         if e.dma_mode { "on" } else { "off" },
-        e.gsi_events
-    );
-    crate::println!(
-        "bt-uart: status={:08x} txw={} rx={:08x} mclk={:08x} sclk={:08x} clksel={:x}",
+        e.gsi_events,
         e.status,
         e.tx_words,
-        e.rx_status,
-        e.m_clock,
-        e.s_clock,
-        e.clock_select
+        e.rx_status
     );
+    let oversampling = Oversampling::from_wrapper_version(s.wrapper);
     crate::println!(
-        "bt-uart: tx fifo {}x{} bit, rx fifo {}x{} bit, ios={:x} rx={} cts={}",
+        "bt-uart: fifo tx {}x{} rx {}x{} bit; wrapper {:08x}: {} clocks per bit; ios={:x}",
         e.tx_depth(),
         e.tx_width(),
         e.rx_depth(),
         e.rx_width(),
-        e.ios,
-        e.rx_high() as u8,
-        e.cts_high() as u8
+        s.wrapper,
+        oversampling.clocks(),
+        e.ios
     );
-    let oversampling = Oversampling::from_wrapper_version(s.wrapper);
-    crate::println!("bt-uart: wrapper version {:08x}: {} clocks per bit", s.wrapper, oversampling.clocks());
     let c = &s.clock;
     let dfs = c.dfs & 1 != 0;
     let root = PerformanceBank { configuration: c.configuration, m: c.m, n: c.n };
-    crate::println!(
-        "bt-uart: RCG cmd={:08x} cfg={:08x} m={:x} n={:x} dfs={:08x}",
-        c.command,
-        c.configuration,
-        c.m,
-        c.n,
-        c.dfs
-    );
     match (dfs, root.rate_hz()) {
-        (true, _) => crate::println!("bt-uart: DFS on, level {}, engine bank {}", c.dfs >> 1 & 15, e.clock_bank()),
-        (false, Some(hz)) => crate::println!("bt-uart: DFS off, RCG {} MHz", Mhz(hz)),
-        (false, None) => crate::println!("bt-uart: DFS off, RCG rate unknown"),
+        (true, _) => crate::println!("bt-uart: RCG cfg={:08x} dfs={:08x}: DFS on, level {}, engine bank {}", c.configuration, c.dfs, c.dfs >> 1 & 15, e.clock_bank()),
+        (false, Some(hz)) => crate::println!("bt-uart: RCG cmd={:08x} cfg={:08x} dfs={:08x}: DFS off, {} MHz", c.command, c.configuration, c.dfs, Mhz(hz)),
+        (false, None) => crate::println!("bt-uart: RCG cmd={:08x} cfg={:08x} dfs={:08x}: DFS off, rate unknown", c.command, c.configuration, c.dfs),
     }
-    for (level, b) in s.banks.iter().enumerate() {
-        match b.rate_hz() {
-            Some(hz) => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: {} MHz", b.configuration, b.m, b.n, Mhz(hz)),
-            None => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: ?", b.configuration, b.m, b.n),
+    // The banks matter only under DFS.
+    if dfs {
+        for (level, b) in s.banks.iter().enumerate() {
+            match b.rate_hz() {
+                Some(hz) => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: {} MHz", b.configuration, b.m, b.n, Mhz(hz)),
+                None => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: ?", b.configuration, b.m, b.n),
+            }
         }
     }
-    let mut differ = false;
-    for (i, (&(gpio, _), [ctl, input])) in PINS.iter().zip(s.pins).enumerate() {
-        let stock = ctl & 0x1ff == STOCK_CTL[i];
-        differ |= !stock;
-        crate::println!(
-            "bt-uart: GPIO{gpio} {} ctl={ctl:x} f{} pull {} {}mA in={} {}",
-            ROLES[i],
-            ctl >> 2 & 15,
-            pull(ctl),
-            ((ctl >> 6 & 7) + 1) * 2,
-            input & 1,
-            if stock { "stock" } else { "NOT stock" }
-        );
-    }
+    let differ = s.pins.iter().zip(STOCK_CTL).any(|([ctl, _], stock)| ctl & CTL_FIELDS != stock);
     let handoff = uart::check_handoff(e);
-    crate::println!("bt-uart: attach check {:?}", handoff);
     // Which start-up and run rates the clock already offers exactly.
     let rates: [Option<u64>; 8] = s.banks.map(|b| b.rate_hz());
     let reach = |baud| {
@@ -390,29 +394,165 @@ fn report(s: &Snapshot, matched: bool) -> u64 {
         (true, true, false) => b'b',
         (true, false, _) => b'-',
     };
-    let why = match path {
-        b'a' => "banks make 2400, 115200 and 3.2M",
-        b'b' => "banks lack 3.2M, use a fallback",
-        b'c' => "DFS off, kernel writes the RCG",
-        _ => "banks lack a start-up rate, replan",
-    };
-    crate::println!(
-        "bt-uart: verdict path ({}): {why}; pins {}",
-        path as char,
-        if differ { "need writing" } else { "as stock" }
-    );
-    crate::println!("bt-uart: snapshots {}", if matched { "match" } else { "DIFFER" });
     let pass = matched && e.protocol() == uart::PROTOCOL_UART;
-    crate::println!("bt-uart: stage 2 {}", if pass { "PASS" } else { "FAIL" });
+    crate::println!(
+        "bt-uart: attach check {:?}; path ({}); pins {}; snapshots {}; inventory {}",
+        handoff,
+        path as char,
+        if differ { "not stock" } else { "stock" },
+        if matched { "match" } else { "DIFFER" },
+        if pass { "PASS" } else { "FAIL" }
+    );
     u64::from(path)
         | if differ { PINS_DIFFER } else { 0 }
         | if handoff.is_ok() { HANDOFF_OK } else { 0 }
         | if pass { PASS } else { 0 }
 }
 
-/// UART_ATTACH, stage 2: once per boot, under this process's held profile 8
-/// lease and the power registry lock. Two read-only snapshots, compared, then
-/// the report. Writes nothing.
+// ---- Stage 3 writes: pins, SE6 rate, engine 6 ----
+
+/// GPIO45-48 to qup6 with stock's pulls at 2 mA, as R11 msm_pinmux_set_mux
+/// (pinctrl-msm.c:145-176) and msm_config_group_set (:287-373) leave them:
+/// CTL bits 8:0 replaced, OE (bit 9) and the rest kept, no IO or interrupt
+/// register touched. A pin already in that state is not written. Each CTL is
+/// read back; one line is printed.
+fn route_pins() -> Result<(), Error> {
+    let mut seen = [(0u32, 0u32); 4];
+    for (i, &(_, page)) in PINS.iter().enumerate() {
+        let at = crate::mem::map_mmio(page, 4096);
+        let before = io::read32(at);
+        let want = before & !CTL_FIELDS | STOCK_CTL[i];
+        if before != want {
+            io::write32(at, want);
+        }
+        seen[i] = (before, io::read32(at));
+    }
+    crate::println!(
+        "bt-uart: pins qup6: 45 CTS {:x}->{:x}, 46 RTS {:x}->{:x}, 47 TX {:x}->{:x}, 48 RX {:x}->{:x}",
+        seen[0].0,
+        seen[0].1,
+        seen[1].0,
+        seen[1].1,
+        seen[2].0,
+        seen[2].1,
+        seen[3].0,
+        seen[3].1
+    );
+    for (i, (before, after)) in seen.into_iter().enumerate() {
+        if after & 0x3ff != (before & !CTL_FIELDS | STOCK_CTL[i]) & 0x3ff {
+            crate::println!("bt-uart: GPIO{} {} did not take qup6", PINS[i].0, ROLES[i]);
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+
+/// The SE6 RCG's CMD, CFG, M, N and D (GCC 0x17754-0x17764), nothing else,
+/// for qcom_platform::bt::program_rate and Rcg::read.
+struct Se6Rcg;
+impl Se6Rcg {
+    fn at(b: Block, o: u32) -> common::Result<u64> {
+        let root = Engine::Uart6.root();
+        if b != Block::Gcc || o % 4 != 0 || !(root..=root + 16).contains(&o) {
+            return Err(common::Error::Mapping);
+        }
+        Ok(crate::mem::map_mmio(GCC_QUP0, 4096) + u64::from(o - 0x17000))
+    }
+}
+impl Registers for Se6Rcg {
+    fn read(&self, b: Block, o: u32) -> common::Result<u32> {
+        Ok(io::read32(Self::at(b, o)?))
+    }
+    fn write(&mut self, b: Block, o: u32, v: u32) -> common::Result<()> {
+        io::write32(Self::at(b, o)?, v);
+        Ok(())
+    }
+    fn now_us(&self) -> u64 {
+        crate::time::now_ns() / 1000
+    }
+    fn pause(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Engine 6 words uart.rs writes (qcom_geni::uart::reg): FORCE_DEFAULT 0x20,
+/// OUTPUT_CTRL 0x24, CGC_CTRL 0x28, M/S clock 0x48/0x4c, LOOPBACK 0x22c,
+/// BYTE_GRAN 0x254, TX_TRANS_CFG 0x25c, TX_PACK0/1 0x260/0x264, TX_WORD_LEN
+/// 0x268, TX_STOP_BIT_LEN 0x26c, TX_TRANS_LEN 0x270, RX_TRANS_CFG 0x280,
+/// RX_PACK0/1 0x284/0x288, RX_WORD_LEN 0x28c, RX_STALE_CNT 0x294,
+/// TX/RX_PARITY_CFG 0x2a4/0x2a8, MANUAL_RFR 0x2ac, M command/control
+/// 0x600/0x604, M IRQ enable/clear 0x614/0x618, S command/control
+/// 0x630/0x634, S IRQ enable/clear 0x644/0x648, TX FIFO 0x700, TX/RX/RFR
+/// watermarks 0x80c/0x810/0x814, GSI events 0xe18, SE IRQ enable 0xe1c, DMA
+/// general config 0xe30 (clock gating only). Never a DMA address or length.
+const ENGINE_WRITES: [u32; 36] = [
+    0x20, 0x24, 0x28, 0x48, 0x4c, 0x22c, 0x254, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270, 0x280, 0x284, 0x288, 0x28c,
+    0x294, 0x2a4, 0x2a8, 0x2ac, 0x600, 0x604, 0x614, 0x618, 0x630, 0x634, 0x644, 0x648, 0x700, 0x80c, 0x810, 0x814,
+    0xe18, 0xe1c, 0xe30,
+];
+/// Further words uart.rs reads once attached: CGC_CTRL, the transfer and
+/// parity configs, the M/S IRQ status, enable and S command control, and the
+/// RX FIFO (0x780, which pops a word).
+const ENGINE_RUN_READS: [u32; 11] = [0x28, 0x25c, 0x280, 0x2a4, 0x2a8, 0x610, 0x614, 0x634, 0x640, 0x644, 0x780];
+/// IOS bit 0 RX level, bit 1 CTS level (SE_GENI_IOS).
+const IOS: u32 = 0x908;
+const ENGINE_DMA_CFG: u32 = 0xe30;
+/// Engine 6 for the attached port: the listed words only.
+struct EngineIo(u64);
+impl EngineIo {
+    fn new() -> Self {
+        Self(crate::mem::map_mmio(SE, SE_BYTES))
+    }
+}
+impl qcom_geni::Registers for EngineIo {
+    fn read32(&self, o: u32) -> qcom_geni::Result<u32> {
+        if !ENGINE_READS.contains(&o) && !ENGINE_RUN_READS.contains(&o) && o != ENGINE_DMA_CFG {
+            return Err(qcom_geni::Error::Mapping);
+        }
+        Ok(io::read32(self.0 + u64::from(o)))
+    }
+    fn write32(&mut self, o: u32, v: u32) -> qcom_geni::Result<()> {
+        if !ENGINE_WRITES.contains(&o) {
+            return Err(qcom_geni::Error::Mapping);
+        }
+        io::write32(self.0 + u64::from(o), v);
+        Ok(())
+    }
+    fn now_us(&self) -> u64 {
+        crate::time::now_ns() / 1000
+    }
+    /// About 1 us, so a poll count is a bound in microseconds.
+    fn pause(&mut self) {
+        let until = crate::time::now_ns().saturating_add(1000);
+        while crate::time::now_ns() < until {
+            core::hint::spin_loop();
+        }
+    }
+}
+/// Bound on uart.rs's own waits (stopping a running read at attach,
+/// cancelling a failed transmit): 1000 polls, about 1 ms.
+const POLLS: u32 = 1000;
+/// Bytes UART_SEND copies in and UART_RECV hands out per call.
+pub(crate) const SEND_MAX: usize = 256;
+pub(crate) const RECV_MAX: usize = 256;
+
+struct BtPort {
+    port: Port<EngineIo>,
+    oversampling: Oversampling,
+    /// Bytes one transmit command may hold: the whole TX FIFO.
+    fifo_bytes: usize,
+    /// The rate the RCG was last programmed to and read back at.
+    rate: Option<u32>,
+    loopback: bool,
+    /// An RCG write failed; the rate is unknown. Only RECV still works.
+    broken: bool,
+}
+static PORT: Mutex<Option<BtPort>> = Mutex::new(None);
+
+/// UART_ATTACH: once per boot, under this process's held profile 8 lease and
+/// the power registry lock. Two read-only snapshots, compared and printed;
+/// then, only for the measured hand-off (inventory PASS, an idle UART engine,
+/// DFS off), the pins and the engine. Returns the result word.
 pub(crate) fn attach(
     process: &alloc::sync::Arc<crate::process::Process>,
     lease: &super::qcom_power::LeaseArc,
@@ -423,11 +563,163 @@ pub(crate) fn attach(
     if ATTACHED.swap(true, Ordering::AcqRel) {
         return Err(Error::Busy);
     }
-    super::qcom_power::bt_read_only(process, lease, |gcc| {
+    super::qcom_power::bt_operation(process, lease, |gcc| {
         let (a, b) = snapshot(gcc).and_then(|a| snapshot(gcc).map(|b| (a, b))).map_err(|why| {
-            crate::println!("bt-uart: stage 2 FAIL: {why}");
+            crate::println!("bt-uart: inventory FAIL: {why}");
             Error::Busy
         })?;
-        Ok(report(&a, a == b))
+        let word = report(&a, a == b);
+        if word & PASS == 0 || word & HANDOFF_OK == 0 || word & 0xff != u64::from(b'c') {
+            crate::println!("bt-uart: attach refused: needs inventory PASS, an idle UART engine and path (c)");
+            return Ok(word);
+        }
+        route_pins()?;
+        let port = Port::attach(EngineIo::new(), POLLS).map_err(|e| {
+            crate::println!("bt-uart: engine attach refused {e:?}");
+            geni_error(e)
+        })?;
+        let oversampling = Oversampling::from_wrapper_version(a.wrapper);
+        let fifo_bytes = usize::from(a.engine.tx_depth()) * 4;
+        crate::println!(
+            "bt-uart: engine 6 attached: FIFO mode, polled, read running, RTS watermark {} words",
+            a.engine.rx_depth() - 2
+        );
+        *PORT.lock() = Some(BtPort { port, oversampling, fifo_bytes, rate: None, loopback: false, broken: false });
+        Ok(word | ATTACHED_PORT)
+    })
+}
+
+fn with_port<T>(
+    process: &alloc::sync::Arc<crate::process::Process>,
+    lease: &super::qcom_power::LeaseArc,
+    operation: impl FnOnce(&mut BtPort) -> Result<T, Error>,
+) -> Result<T, Error> {
+    super::qcom_power::bt_operation(process, lease, |_| {
+        let mut slot = PORT.lock();
+        operation(slot.as_mut().ok_or(Error::NotSupported)?)
+    })
+}
+
+/// UART_LINE: state 0 Boot2400NoFlow, 1 Init115200NoFlow, 2 Init115200Flow,
+/// 3 Run3200000Flow; loopback 0 or 1 (SE_UART_LOOPBACK_CFG, RX from TX and
+/// CTS from RTS). Programs the SE6 RCG first when the line needs the other
+/// rate, then the engine (qcom_geni_serial_set_termios order: rate, then the
+/// divider). Refused while a transmit command or TX FIFO word remains.
+/// Returns the divider.
+pub(crate) fn line(
+    process: &alloc::sync::Arc<crate::process::Process>,
+    lease: &super::qcom_power::LeaseArc,
+    state: u64,
+    loopback: u64,
+) -> Result<u64, Error> {
+    let line = match state {
+        0 => LineState::Boot2400NoFlow,
+        1 => LineState::Init115200NoFlow,
+        2 => LineState::Init115200Flow,
+        3 => LineState::Run3200000Flow,
+        _ => return Err(Error::InvalidArgs),
+    };
+    if loopback > 1 {
+        return Err(Error::InvalidArgs);
+    }
+    with_port(process, lease, |p| {
+        if p.broken {
+            return Err(Error::Busy);
+        }
+        let row = if line == LineState::Run3200000Flow { UART_102M4 } else { UART_7M3728 };
+        let divider = uart::divider(row.hz, line.baud(), p.oversampling).map_err(geni_error)?;
+        let tx = p.port.tx_state().map_err(geni_error)?;
+        if !(tx.idle && tx.fifo_empty) {
+            return Err(Error::Busy);
+        }
+        if p.rate != Some(row.hz) {
+            p.rate = None;
+            match common::bt::program_rate(&mut Se6Rcg, row) {
+                Ok(r) => crate::println!(
+                    "bt-uart: RCG {} MHz: cmd={:x} cfg={:x} m={:x} n={:x} d={:x}, root on",
+                    Mhz(row.hz.into()),
+                    r.command,
+                    r.configuration,
+                    r.m,
+                    r.n,
+                    r.d
+                ),
+                Err(e) => {
+                    p.broken = true;
+                    crate::println!("bt-uart: RCG {} MHz refused {e:?}: {:x?}", Mhz(row.hz.into()), Rcg::read(&Se6Rcg));
+                    return Err(common_error(e));
+                }
+            }
+            p.rate = Some(row.hz);
+        }
+        if p.loopback != (loopback == 1) {
+            p.port.set_loopback(loopback == 1).map_err(geni_error)?;
+            p.loopback = loopback == 1;
+        }
+        p.port.set_line(line, row.hz, p.oversampling).map_err(geni_error)?;
+        Ok(u64::from(divider))
+    })
+}
+
+/// UART_SEND result: bits 31:0 bytes taken, bit 32 no transmit command
+/// active, bit 33 TX FIFO empty, bit 34 RX level, bit 35 CTS level.
+fn send_word(taken: usize, tx: TxState, ios: u32) -> u64 {
+    taken as u64
+        | u64::from(tx.idle) << 32
+        | u64::from(tx.fifo_empty) << 33
+        | u64::from(ios & 1) << 34
+        | u64::from(ios >> 1 & 1) << 35
+}
+/// UART_SEND: when the previous transmit command has finished, one new
+/// command for at most a TX FIFO of `bytes` (all written into the FIFO at
+/// once, so nothing waits for the line); otherwise, or for no bytes, only the
+/// state. Bounded by POLLS only on a cancel after an engine error.
+pub(crate) fn send(
+    process: &alloc::sync::Arc<crate::process::Process>,
+    lease: &super::qcom_power::LeaseArc,
+    bytes: &[u8],
+) -> Result<u64, Error> {
+    with_port(process, lease, |p| {
+        if p.broken {
+            return Err(Error::Busy);
+        }
+        let ios = || qcom_geni::Registers::read32(&EngineIo::new(), IOS).map_err(geni_error);
+        let tx = p.port.tx_state().map_err(geni_error)?;
+        if bytes.is_empty() || !(tx.idle && tx.fifo_empty) {
+            return Ok(send_word(0, tx, ios()?));
+        }
+        let n = bytes.len().min(p.fifo_bytes);
+        let tx = p.port.send(&bytes[..n], POLLS).map_err(|e| {
+            crate::println!("bt-uart: send of {n} refused {e:?}");
+            geni_error(e)
+        })?;
+        Ok(send_word(n, tx, ios()?))
+    })
+}
+/// UART_RECV with an empty buffer: bits 15:0 overrun, 31:16 framing (S_GP_IRQ_1),
+/// 47:32 break, 55:48 parity, 62:56 cancelled transmits, each saturating, and
+/// bit 63 the port is poisoned.
+fn counters_word(p: &BtPort) -> u64 {
+    let c = p.port.counters();
+    let sat = |v: u32, bits: u32| u64::from(v.min((1 << bits) - 1));
+    sat(c.overrun, 16)
+        | sat(c.framing, 16) << 16
+        | sat(c.brk, 16) << 32
+        | sat(c.parity, 8) << 48
+        | sat(c.tx_cancelled, 7) << 56
+        | u64::from(p.port.poisoned()) << 63
+}
+/// UART_RECV: one drain of the RX FIFO into `out` (at most RECV_MAX bytes),
+/// no waiting; or, for an empty `out`, the error counters.
+pub(crate) fn recv(
+    process: &alloc::sync::Arc<crate::process::Process>,
+    lease: &super::qcom_power::LeaseArc,
+    out: &mut [u8],
+) -> Result<u64, Error> {
+    with_port(process, lease, |p| {
+        if out.is_empty() {
+            return Ok(counters_word(p));
+        }
+        p.port.receive(out, 0).map(|n| n as u64).map_err(geni_error)
     })
 }
