@@ -13,5 +13,6 @@ pub mod popup;
 pub mod protocol;
 pub mod server;
 pub mod shell;
+pub mod status;
 pub mod terminal;
 pub mod theme;

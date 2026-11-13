@@ -5,7 +5,8 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
-    server::{Client, Delivery, MAX_WINDOWS, Server},
+    server::{Client, Delivery, MAX_WINDOWS, Server, home_apps},
+    status::{Battery, Cutout, StatusSource, Wifi},
 };
 
 struct Pending {
@@ -421,6 +422,28 @@ pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
 pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
 pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
 pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
+/// What a launcher sends for Home to show: a line for each program it offers, `COMMAND<tab>NAME`.
+pub const LAUNCHER_APPS: &[u8] = b"APPS";
+/// What it hears, with a command from that list, when the program is tapped on Home.
+pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
+
+/// The wall clock from the boot's epoch, and a fixed radio and battery.
+struct BootStatus {
+    boot_epoch: Option<u64>,
+    wifi: Option<Wifi>,
+    battery: Option<Battery>,
+}
+impl StatusSource for BootStatus {
+    fn wall_time(&mut self) -> Option<u64> {
+        self.boot_epoch.map(|epoch| epoch.saturating_add(sys::clock() / 1_000_000_000))
+    }
+    fn wifi(&mut self) -> Option<Wifi> {
+        self.wifi
+    }
+    fn battery(&mut self) -> Option<Battery> {
+        self.battery
+    }
+}
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
 const LAUNCHER_BIT: u64 = 62;
@@ -900,7 +923,13 @@ fn run_common(
         logical_height,
         scale
     );
-    let boot_epoch = b.value_u64("boot-epoch").filter(|v| *v != 0);
+    // What the touch shell's status bar shows. The clock is real; this profile's radio and battery are
+    // whatever its bootstrap says, until a platform has services to ask.
+    let mut status = BootStatus {
+        boot_epoch: b.value_u64("boot-epoch").filter(|v| *v != 0),
+        wifi: b.value("wifi").and_then(Wifi::parse),
+        battery: b.value("battery").and_then(Battery::parse),
+    };
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     if let Some(layouts) = b.value("layout") {
@@ -945,6 +974,9 @@ fn run_common(
         // SAFETY: main validated stride, height and the mapping, which lasts as long as this program, and
         // the display writes it only through this canvas from here on.
         unsafe { server.compose_in(memory) };
+    }
+    if let Some(cutout) = b.value("cutout").and_then(|text| Cutout::parse(text, scale)) {
+        server.set_cutout(cutout);
     }
     let input = b.handle("input").expect("trusted seat channel");
     let seat_thread = b.handle("cursor").map(|cursor| {
@@ -1038,11 +1070,19 @@ fn run_common(
                 // A launcher that's behind misses a press rather than holding up the desktop.
                 let _ = sys::channel_write(channel, LAUNCHER_HOT_KEY, &[]);
             }
+            if let Some(command) = server.take_home_open() {
+                let mut request = LAUNCHER_OPEN.to_vec();
+                request.extend_from_slice(command.as_bytes());
+                let _ = sys::channel_write(channel, &request, &[]);
+            }
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
+                    }
+                    Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
+                        server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
                     }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
@@ -1320,7 +1360,7 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
-        server.set_wall_time(boot_epoch.map(|epoch| epoch.saturating_add(sys::clock() / 1_000_000_000)));
+        server.poll_status(&mut status);
         if render(&mut server, &mut display).is_err() {
             return 1;
         }

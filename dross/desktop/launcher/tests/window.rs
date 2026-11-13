@@ -221,3 +221,27 @@ fn the_list_of_programs_says_how_to_start_each() {
         assert!(oscar_launcher::app_line(bad).is_none(), "{bad}");
     }
 }
+
+#[test]
+fn a_touch_session_gets_a_field_and_rows_a_finger_can_hit() {
+    use oscar_launcher::TOUCH_ROW;
+    let (mut ui, mut l) = opened();
+    let menu = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let field = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    let before = menu(&mut ui);
+    assert!(before.h / 4 < TOUCH_ROW && field(&mut ui).h < TOUCH_ROW);
+    l.finger_sized(&mut ui);
+    ui.frame().unwrap();
+    assert_eq!(menu(&mut ui).h, 4 * TOUCH_ROW);
+    assert!(field(&mut ui).h >= TOUCH_ROW);
+    // The third row is where a finger expects it, and typing still narrows the list.
+    let rect = menu(&mut ui);
+    let (x, y) = (rect.x + 20, rect.y + (TOUCH_ROW * 2 + TOUCH_ROW / 2) as i32);
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+    assert_eq!(settle(&mut ui, &mut l), Outcome::Launch(2));
+    typed(&mut ui, "do");
+    settle(&mut ui, &mut l);
+    assert_eq!(menu(&mut ui).h, TOUCH_ROW);
+    assert_eq!(shown(&mut ui), "Doom");
+}

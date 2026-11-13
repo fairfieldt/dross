@@ -4,7 +4,10 @@
 mod text_input;
 #[path = "server_desktop.rs"]
 mod desktop;
+#[path = "server_home.rs"]
+mod home;
 pub use desktop::AppIcon;
+pub use home::{HomeApp, HomeLayout, MAX_HOME_APPS, TOUCH, Target, home_apps, label_lines};
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     composer::{Composed, TestComposer},
@@ -877,6 +880,9 @@ impl Server {
         self.damage_desktop();
         if id.is_some() {
             self.text_seat.home = false;
+        } else if self.text_seat.mobile {
+            // Nothing is open, so there is nowhere else to be.
+            self.text_seat.home = true;
         }
         self.text_focus_changed(out);
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == id) {
@@ -1055,7 +1061,7 @@ impl Server {
                     x
                 },
                 y: if self.text_seat.mobile && child.is_none() {
-                    0
+                    self.status_height() as i32
                 } else {
                     y
                 },
@@ -1579,6 +1585,10 @@ impl Server {
         if self.touch_frame(input, &mut out) {
             return out;
         }
+        if matches!(input, Input::Pointer { .. }) && self.text_seat.pointer_hidden != self.text_seat.in_touch {
+            self.text_seat.pointer_hidden = self.text_seat.in_touch;
+            self.add_damage(self.screen.bounds());
+        }
         if self.panel_input(input, &mut out) {
             return out;
         }
@@ -1825,7 +1835,7 @@ impl Server {
         out
     }
     fn painted_cursor(&self) -> Option<Cursor> {
-        (!self.hardware_cursor).then_some(self.cursor)
+        (!self.hardware_cursor && !self.text_seat.pointer_hidden).then_some(self.cursor)
     }
     /// Stop painting the pointer: the display shows `cursor_state` instead.
     pub fn use_hardware_cursor(&mut self) {
@@ -1871,7 +1881,7 @@ impl Server {
         self.first_frame = false;
         let damage = core::mem::take(&mut self.damage);
         for rect in &damage {
-            let cursor = (!self.hardware_cursor).then_some(self.cursor);
+            let cursor = self.painted_cursor();
             Self::paint_visible(
                 &self.windows,
                 self.focus,
@@ -2056,7 +2066,7 @@ impl Server {
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }
-        text_input::paint_shell(seat, windows, c);
+        text_input::paint_shell(seat, windows, desktop.minute, c);
         desktop::paint(windows, focus, seat, desktop, c);
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let Some(cursor) = cursor else { return };

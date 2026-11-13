@@ -33,7 +33,7 @@ use dross_rt::{
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -270,6 +270,8 @@ const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     pending_hot_key: bool,
+    /// Commands tapped on Home, not yet started.
+    pending_open: Vec<String>,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -544,14 +546,13 @@ impl Desktop<'_> {
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
         let until = sys::after_ms(2000);
-        let mut reply = [0; 16];
+        let mut reply = [0; 256];
         loop {
             let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
             if nh != 0 {
                 return Err(Error::InvalidArgs);
             }
-            if &reply[..n] == LAUNCHER_HOT_KEY {
-                self.pending_hot_key = true;
+            if self.heard(&reply[..n]) {
                 continue;
             }
             if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
@@ -999,6 +1000,7 @@ impl Desktop<'_> {
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
         self.refresh();
+        self.publish();
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
             .map_err(|_| BackendError::Disconnected)?;
@@ -1025,6 +1027,9 @@ impl Desktop<'_> {
             programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
         }
         let mut launcher = Launcher::build(&mut ui, &programs);
+        if self.b.value("touch") == Some("1") {
+            launcher.finger_sized(&mut ui);
+        }
         loop {
             if self.stop_requested() {
                 return Ok(None);
@@ -1051,13 +1056,50 @@ impl Desktop<'_> {
         }
     }
 
-    fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 16];
-        let mut pressed = core::mem::take(&mut self.pending_hot_key);
-        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
-            pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
+    /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
+    fn heard(&mut self, message: &[u8]) -> bool {
+        if message == LAUNCHER_HOT_KEY {
+            self.pending_hot_key = true;
+        } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
+            && let Ok(command) = core::str::from_utf8(command)
+        {
+            // A few taps can wait behind a slow start. More than that is someone leaning on the screen.
+            if self.pending_open.len() < 4 {
+                self.pending_open.push(String::from(command));
+            }
+        } else {
+            return false;
         }
-        pressed
+        true
+    }
+
+    fn hot_key_pressed(&mut self) -> bool {
+        let mut bytes = [0u8; 256];
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            self.heard(&bytes[..n]);
+        }
+        core::mem::take(&mut self.pending_hot_key)
+    }
+
+    /// Tells the window server what Home can show: this list, which is also what the window searches.
+    fn publish(&self) {
+        let mut message = LAUNCHER_APPS.to_vec();
+        for app in &self.available {
+            message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
+        }
+        let _ = sys::channel_write(self.windowd, &message, &[]);
+    }
+
+    /// Starts, or brings forward, what was tapped on Home.
+    fn open_tapped(&mut self) {
+        for command in core::mem::take(&mut self.pending_open) {
+            let entry = self.available.iter().find(|entry| entry.command == command).cloned();
+            if let Some(entry) = entry
+                && let Err(error) = self.start(&entry)
+            {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+            }
+        }
     }
 }
 
@@ -1111,6 +1153,7 @@ fn main(bootstrap: Handle) -> i32 {
         .collect();
     let mut desktop = Desktop {
         pending_hot_key: false,
+        pending_open: Vec::new(),
         stopping: false,
         b: &b,
         grants,
@@ -1128,6 +1171,7 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
     };
     desktop.refresh();
+    desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
     for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
@@ -1145,7 +1189,9 @@ fn main(bootstrap: Handle) -> i32 {
             Err(_) => break 1,
         }
         desktop.reap();
-        if !desktop.hot_key_pressed() {
+        let pressed = desktop.hot_key_pressed();
+        desktop.open_tapped();
+        if !pressed {
             continue;
         }
         match desktop.run_window(notify) {

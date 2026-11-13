@@ -1,0 +1,131 @@
+//! What the touch shell's status bar shows, and where it comes from. A platform supplies a
+//! `StatusSource`; the window server asks it once a frame and repaints only when an answer changes.
+//! A source that doesn't know says `None`, and the bar leaves that item out.
+use crate::canvas::Rect;
+
+/// The most bars a Wi-Fi signal shows.
+pub const WIFI_BARS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wifi {
+    /// The radio is off, or there is no network.
+    Off,
+    /// Associated, with a signal of 0 to `WIFI_BARS` bars.
+    Connected(u8),
+}
+impl Wifi {
+    /// A fixed state as a profile writes it: `off`, or a number of bars.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            bars => bars.parse().ok().filter(|bars| *bars <= WIFI_BARS).map(Self::Connected),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    /// 0 to 100.
+    pub percent: u8,
+    pub charging: bool,
+}
+impl Battery {
+    /// A fixed state as a profile writes it: a percentage, with `+` after it while charging.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (number, charging) = match text.strip_suffix('+') {
+            Some(number) => (number, true),
+            None => (text, false),
+        };
+        let percent = number.parse().ok().filter(|percent| *percent <= 100)?;
+        Some(Self { percent, charging })
+    }
+}
+
+/// Where the status bar's values come from. Each is asked once a frame, so an answer must not block.
+pub trait StatusSource {
+    /// Seconds on the wall clock, as `Server::set_wall_time` takes them.
+    fn wall_time(&mut self) -> Option<u64>;
+    fn wifi(&mut self) -> Option<Wifi>;
+    fn battery(&mut self) -> Option<Battery>;
+}
+
+/// Values that don't change, for a profile with no radio or battery to ask: QEMU, and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FixedStatus {
+    pub wall_time: Option<u64>,
+    pub wifi: Option<Wifi>,
+    pub battery: Option<Battery>,
+}
+impl StatusSource for FixedStatus {
+    fn wall_time(&mut self) -> Option<u64> {
+        self.wall_time
+    }
+    fn wifi(&mut self) -> Option<Wifi> {
+        self.wifi
+    }
+    fn battery(&mut self) -> Option<Battery> {
+        self.battery
+    }
+}
+
+/// The part of the panel a camera takes out of the top edge, centered, in compositor units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cutout {
+    pub width: u32,
+    pub height: u32,
+}
+impl Cutout {
+    /// `WIDTHxHEIGHT` in panel pixels, as a profile writes it, in compositor units that cover all of it.
+    pub fn parse(text: &str, scale: u32) -> Option<Self> {
+        let (width, height) = text.split_once('x')?;
+        let (width, height): (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+        let scale = scale.max(1);
+        Some(Self { width: width.div_ceil(scale), height: height.div_ceil(scale) })
+    }
+    pub fn rect(self, screen_width: u32) -> Rect {
+        Rect::new((screen_width.saturating_sub(self.width) / 2) as i32, 0, self.width.min(screen_width), self.height)
+    }
+}
+
+/// The least a status bar is high.
+pub const BAR_H: u32 = 32;
+/// What the bar keeps clear at each side, for a panel's rounded corners.
+pub const SIDE: u32 = 18;
+const WELL_H: u32 = 22;
+pub(crate) const WIFI_W: u32 = 19;
+pub(crate) const BATTERY_W: u32 = 24;
+const GAP: u32 = 8;
+
+/// Where the status bar's parts go. The time is left of the cutout and the rest right of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusLayout {
+    pub bar: Rect,
+    /// The recessed well the time is in.
+    pub time: Rect,
+    pub wifi: Option<Rect>,
+    /// The battery's picture, and its percentage after it.
+    pub battery: Option<(Rect, Rect)>,
+}
+impl StatusLayout {
+    /// `char_w` is the width of one letter of the shell's font. `percent` is the battery's, if it has one to show.
+    pub fn new(width: u32, cutout: Cutout, char_w: u32, wifi: bool, percent: Option<u8>) -> Self {
+        let height = BAR_H.max(cutout.height);
+        let bar = Rect::new(0, 0, width, height);
+        let middle = |h: u32| (height.saturating_sub(h) / 2) as i32;
+        let time = Rect::new(SIDE as i32, middle(WELL_H), 5 * char_w + 14, WELL_H);
+        let mut right = width.saturating_sub(SIDE) as i32;
+        let battery = percent.map(|percent| {
+            let digits = if percent >= 100 { 4 } else if percent >= 10 { 3 } else { 2 };
+            let text = Rect::new(right - (digits * char_w) as i32, middle(16), digits * char_w, 16);
+            let picture = Rect::new(text.x - 4 - BATTERY_W as i32, middle(12), BATTERY_W, 12);
+            right = picture.x - GAP as i32;
+            (picture, text)
+        });
+        let wifi = wifi.then(|| Rect::new(right - WIFI_W as i32, middle(14), WIFI_W, 14));
+        Self { bar, time, wifi, battery }
+    }
+    /// Every part that draws something.
+    pub fn parts(&self) -> impl Iterator<Item = Rect> {
+        [Some(self.time), self.wifi, self.battery.map(|b| b.0), self.battery.map(|b| b.1)].into_iter().flatten()
+    }
+}

@@ -20,6 +20,8 @@ pub const WIDTH: u32 = 420;
 pub const HEIGHT: u32 = 190;
 
 const ROW_PAD: u32 = 4;
+/// What a row and the field are at least high for a finger, in the touch shell's unit (`oscar_desktop::server::TOUCH`).
+pub const TOUCH_ROW: u32 = 44;
 
 /// A program the launcher can start.
 #[derive(Clone)]
@@ -145,6 +147,10 @@ pub struct Results {
     names: Vec<String>,
     highlighted: usize,
     row_height: u32,
+    /// The least a row is high.
+    min_row: u32,
+    /// What's above the text in a row.
+    pad: u32,
 }
 impl Results {
     fn new() -> Self {
@@ -153,6 +159,8 @@ impl Results {
             names: Vec::new(),
             highlighted: 0,
             row_height: 20,
+            min_row: 0,
+            pad: ROW_PAD,
         }
     }
     fn show(&mut self, cx: &mut Cx, names: &[String], matching: &[usize]) {
@@ -162,7 +170,9 @@ impl Results {
         for &index in matching {
             let (text, style) = cx.interface_text(size);
             let layout = text.layout(&names[index], &style, None);
-            self.row_height = cx.to_logical(layout.height()) + ROW_PAD * 2;
+            let text = cx.to_logical(layout.height());
+            self.row_height = (text + ROW_PAD * 2).max(self.min_row);
+            self.pad = (self.row_height - text) / 2;
             self.rows.push(Row { index, layout });
         }
         self.highlighted = 0;
@@ -201,7 +211,7 @@ impl Widget for Results {
             cx.text(
                 &row.layout,
                 ROW_PAD as i32 * 2,
-                y + ROW_PAD as i32,
+                y + self.pad as i32,
                 if lit { selected_ink } else { ink },
             );
         }
@@ -310,6 +320,13 @@ impl Launcher {
             Some(index) => Outcome::Launch(index),
             None => Outcome::Stay,
         }
+    }
+
+    /// Makes the field and each row tall enough for a finger. For a session with no pointer but touch.
+    pub fn finger_sized<B: Backend>(&self, ui: &mut Ui<B>) {
+        ui.set_min_size(self.field, 0, TOUCH_ROW);
+        ui.update(self.results, |results, _| results.min_row = TOUCH_ROW);
+        self.refresh(ui);
     }
 
     /// Responds to one event from `Ui::wait`.

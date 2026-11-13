@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run real Oscar touch sessions at 6T (3x) or Deck (1x) native display geometry."""
+"""Run real Oscar touch sessions at OnePlus 6T or 6 (3x) or Deck (1x) native display geometry."""
 import argparse
 import hashlib
 import json
@@ -22,6 +22,13 @@ from pack import pack
 NATIVE = ROOT / 'target/aarch64-unknown-none/release'
 DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+# Portrait panel pixels. A cutout is the camera's WIDTHxHEIGHT at the top edge, centered; corners are the panel's
+# corner radius. Both are estimates from the phones' published dimensions until they're measured on the panels.
+DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner': 100},
+           '6': {'size': (1080, 2280), 'scale': 3, 'cutout': (330, 126), 'corner': 100},
+           'deck': {'size': (800, 1280), 'scale': 1, 'cutout': None, 'corner': 0}}
+# What the launcher offers here, in its order: the programs that need no disk, network or Linux.
+APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
 
 
 def build():
@@ -30,23 +37,27 @@ def build():
                     '--features', 'virtiod/native', '--bins'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
-                    '-p', 'oscar-notepad', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
-                    'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
+                    '-p', 'oscar-notepad', '-p', 'oscar-scrawl', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
+                    'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-scrawl/app,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
 
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-keyboard','--example','layout','--release'],cwd=ROOT,check=True)
+    subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
 
-def configuration(width, height, scale, check=False):
+def configuration(width, height, scale, check=False, cutout=None):
     # Initial launcher hints; windowd configures the actual mobile content bounds.
     cw, ch = width // scale - 12, height // scale - 28
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
+    # The radio and battery are fixed values here: this machine has neither.
+    status = '%wifi=3 %battery=80' + (f' %cutout={cutout[0]}x{cutout[1]}' if cutout else '')
     probe=(f'channel inputcheck\nnative oscar-inputcheck @inputcheck=window {fonts}\n' if check else '')
     return f'''channel seat
 channel launch
 channel keyboard
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
-native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @keyboard=client/keyboard {"@inputcheck=client/inputcheck" if check else ""} %app=none %mobile=1 %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale}
+native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @keyboard=client/keyboard {"@inputcheck=client/inputcheck" if check else ""} %app=none %mobile=1 {status} %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale}
 native oscar-keyboard @keyboard=window %width={width // scale} %screen-height={height // scale}
-native oscar-launcher @launch=windowd @module/oscar-notepad=module/oscar-notepad {fonts} %max-width={cw} %max-height={ch} {"" if check else "%start=notepad"}
+native oscar-launcher @launch=windowd {apps} {fonts} %max-width={cw} %max-height={ch} %touch=1
 {probe}sleep 86400000
 reboot
 '''
@@ -101,7 +112,7 @@ class Qmp:
         self.command('input-send-event',events=events)
         time.sleep(.10)
 
-    def screen(self, directory, name, expected):
+    def screen(self, directory, name, expected, panel=None):
         ppm = directory / f'{name}.ppm'
         self.command('screendump', filename=str(ppm))
         data = ppm.read_bytes()
@@ -109,18 +120,44 @@ class Qmp:
         width, height = map(int, geometry.split())
         if magic != b'P6' or maximum != b'255' or (width, height) != expected or len(pixels) != width * height * 3:
             raise RuntimeError(f'wrong scanout: {geometry!r}, expected {expected}')
-        raw = b''.join(b'\0' + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
-        def chunk(kind, body):
-            return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
-        (directory / f'{name}.png').write_bytes(b'\x89PNG\r\n\x1a\n'
-            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+        def png(path, pixels):
+            raw = b''.join(b'\0' + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
+            def chunk(kind, body):
+                return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
+            path.write_bytes(b'\x89PNG\r\n\x1a\n'
+                + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+                + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+        png(directory / f'{name}.png', pixels)
+        if panel:
+            png(directory / f'{name}-panel.png', panel_shape(pixels, width, height, *panel))
         ppm.unlink()
         return pixels
 
     def close(self):
         self.stream.close()
         self.socket.close()
+
+
+def panel_shape(pixels, width, height, cutout, corner):
+    """The scanout as the panel shows it: black where its corners and camera cutout are. The guest never sees this."""
+    shown = bytearray(pixels)
+    def black(x, y):
+        shown[(y * width + x) * 3:(y * width + x) * 3 + 3] = b'\0\0\0'
+    for y in range(corner):
+        for x in range(corner):
+            if (corner - x - .5) ** 2 + (corner - y - .5) ** 2 > corner ** 2:
+                for px, py in [(x, y), (width - 1 - x, y), (x, height - 1 - y), (width - 1 - x, height - 1 - y)]:
+                    black(px, py)
+    if cutout:
+        w, h = cutout
+        left, radius = (width - w) // 2, min(w // 2, h)
+        for y in range(h):
+            for x in range(w):
+                # Square at the edge of the glass, round at the bottom.
+                cx = min(max(x + .5, radius), w - radius)
+                if y + .5 <= h - radius or (x + .5 - cx) ** 2 + (y + .5 - (h - radius)) ** 2 <= radius ** 2:
+                    black(left + x, y)
+    return bytes(shown)
 
 
 def wait_for(child, log, marker, timeout):
@@ -136,9 +173,14 @@ def wait_for(child, log, marker, timeout):
         time.sleep(.1)
 
 
-def check(qmp, out, dimensions, child, scale):
+def check(qmp, out, dimensions, child, scale, cutout, panel):
     width,height=dimensions
     lw,lh=width//scale,height//scale
+    cw,ch=[-(-n//scale) for n in cutout] if cutout else (0,0)
+    home=json.loads(subprocess.check_output([str(ROOT/'desktop/target/release/examples/home'),str(lw),str(lh),str(cw),str(ch),str(len(APPS))],text=True))
+    def middle(rect):
+        x,y,w,h=rect
+        return round((x+w/2)*scale),round((y+h/2)*scale)
     layout=json.loads(subprocess.check_output([str(ROOT/'desktop/target/release/examples/layout'),str(lw),str(lh)],text=True))
     top=lh-48-layout['height']
     def center(name):
@@ -169,7 +211,7 @@ def check(qmp, out, dimensions, child, scale):
     # Hold a letter while a second finger transfers focus to a secret field. Its release must be revoked.
     fields=re.findall(r'inputcheck: field 1 (-?\d+) (-?\d+) (\d+) (\d+)',(out/'qemu.log').read_text(errors='replace'))
     if not fields:raise RuntimeError('guest did not publish its test field geometry')
-    fx,fy,fw,fh=map(int,fields[-1]);fx=round((3+fx+fw/2)*scale);fy=round((24+fy+fh/2)*scale)
+    fx,fy,fw,fh=map(int,fields[-1]);fx=round((3+fx+fw/2)*scale);fy=round((home['status']+24+fy+fh/2)*scale)
     qmp.touch(0,'begin',qx,qy,width,height)
     qmp.touch(1,'begin',fx,fy,width,height)
     qmp.touch(1,'end',fx,fy,width,height)
@@ -184,14 +226,23 @@ def check(qmp, out, dimensions, child, scale):
     if hidden==shown:raise RuntimeError('keyboard did not reopen')
     # Home and pull-down search use shell-owned space. Existing app documents stay alive.
     qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
-    qmp.screen(out,'home',dimensions)
-    qmp.touch(0,'begin',width//2,100*scale,width,height)
-    qmp.touch(0,'begin',width//2,160*scale,width,height)
-    qmp.touch(0,'end',width//2,160*scale,width,height)
+    qmp.screen(out,'home',dimensions,panel)
+    # The running programs are a tab away, and a row returns to one without starting it again.
+    qmp.tap(*middle(home['tabs'][1]),width,height);time.sleep(.3)
+    qmp.screen(out,'running',dimensions,panel)
+    qmp.tap(*middle(home['tabs'][0]),width,height);time.sleep(.3)
+    # A pull down that begins on an icon opens the launcher, and starts nothing.
+    px,py=middle(home['cells'][1])
+    qmp.touch(0,'begin',px,py,width,height)
+    qmp.touch(0,'begin',px,py+60*scale,width,height)
+    qmp.touch(0,'end',px,py+60*scale,width,height)
     time.sleep(.5)
-    word('notepad')
+    qmp.screen(out,'launcher',dimensions,panel)
+    word('no')
     time.sleep(.3)
-    qmp.screen(out,'search',dimensions)
+    qmp.screen(out,'search',dimensions,panel)
+    word('tepad')
+    time.sleep(.3)
     tap_key('Enter')
     wait_for(child,out/'qemu.log','launcher: started oscar-notepad',15)
     time.sleep(.4)
@@ -205,11 +256,21 @@ def check(qmp, out, dimensions, child, scale):
     log=(out/'qemu.log').read_text(errors='replace')
     if log.count('launcher: started oscar-notepad')!=1:raise RuntimeError('app activation duplicated a running app')
     wait_for(child,out/'qemu.log','inputcheck: case 3 passed',5)
+    # A tap on an icon starts its program; a second tap brings the same one forward.
+    for said in ['started','activated']:
+        qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+        qmp.tap(*middle(home['cells'][APPS.index('oscar-controls')]),width,height)
+        wait_for(child,out/'qemu.log',f'launcher: {said} oscar-controls',15)
+    time.sleep(.5)
+    qmp.screen(out,'app',dimensions,panel)
+    log=(out/'qemu.log').read_text(errors='replace')
+    if log.count('launcher: started oscar-controls')!=1 or 'launcher: started oscar-scrawl' in log:
+        raise RuntimeError('Home started the wrong program, or one twice')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--device',choices=['6t','deck'],default='6t')
+    parser.add_argument('--device',choices=list(DEVICES),default='6t',help='6t and 6 are the OnePlus phones')
     parser.add_argument('--orientation', choices=['portrait', 'landscape'])
     parser.add_argument('--desktop', type=Path, help='run an already-built persistent full 6T desktop directory')
     parser.add_argument('--no-build', action='store_true')
@@ -227,10 +288,14 @@ def main():
         if args.orientation and manifest['geometry']['orientation'] != args.orientation:
             parser.error('orientation does not match the built desktop')
         return subprocess.run([sys.executable, str(ROOT / 'aarch64/run-desktop.py'), str(args.desktop)], check=True).returncode
-    args.orientation=args.orientation or ('portrait' if args.device=='6t' else 'landscape')
-    dimensions=((1080,2340) if args.device=='6t' else (800,1280))
+    device=DEVICES[args.device]
+    args.orientation=args.orientation or ('landscape' if args.device=='deck' else 'portrait')
+    dimensions=device['size']
     if args.orientation=='landscape':dimensions=dimensions[::-1]
-    scale=3 if args.device=='6t' else 1
+    scale=device['scale']
+    # On its side the camera is at an end of the status bar's edge, not in it; the shell has no layout for that yet.
+    cutout=device['cutout'] if args.orientation=='portrait' else None
+    panel=(cutout,device['corner']) if device['corner'] else None
     out = (args.out or REPO / 'results' / f'phone-{time.time_ns()}').resolve()
     if out.exists() and any(out.iterdir()):
         parser.error('--out must be new or empty; existing evidence is never overwritten')
@@ -243,12 +308,12 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='run-', dir=target) as directory, tempfile.TemporaryDirectory(prefix='dross-phone-') as sockets:
         work = Path(directory)
-        conf = configuration(width, height,scale,args.check)
+        conf = configuration(width, height,scale,args.check,cutout)
         (work / 'init.conf').write_text(conf)
         (out / 'init.conf').write_text(conf)
         bundle = work / 'modules'
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'),
-                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-keyboard']],
+                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('init.conf', work / 'init.conf')])
         qmp_path = Path(sockets) / 'qmp'
@@ -267,19 +332,20 @@ def main():
                     'diff': subprocess.check_output(['git', 'diff'], cwd=REPO, text=True),
                     'limitations': ['QEMU virt, not Snapdragon hardware', 'orientation selected at boot, not live rotation',
                                     'integer compositor scaling includes glyphs',
-                                    'rectangular panel; no notch/corner mask or safe-area contract yet',
+                                    'rectangular scanout; *-panel.png draws an estimated cutout and corners over it',
+                                    'Wi-Fi and battery are fixed values, not services',
                                     'Notepad is editable; no filesystem is provided for open/save']}
         source_files = ['aarch64/phone.py', 'kernel/src/platform/aarch64/devices.rs',
                         'kernel/src/platform/aarch64/display.rs', 'desktop/native/src/windowd.rs',
                         'desktop/native/src/bin/oscar-session.rs', 'desktop/launcher/src/bin/oscar-launcher.rs',
-                        'desktop/core/src/input.rs','desktop/core/src/server_input.rs','desktop/core/src/protocol.rs',
+                        'desktop/core/src/input.rs','desktop/core/src/server_input.rs','desktop/core/src/server_home.rs','desktop/core/src/status.rs','desktop/core/src/protocol.rs',
                         'desktop/keyboard/src/lib.rs','desktop/keyboard/src/bin/oscar-keyboard.rs',
                         'desktop/ui/src/ui.rs','desktop/ui/src/widgets/text_area_input.rs',
                         'desktop/ui-native/src/bin/oscar-inputcheck.rs','user/virtiod/src/input.rs','user/usbd/src/seat.rs']
         metadata['sources'] = {name: (ROOT / name).read_text() for name in source_files}
         metadata['boot_sha256'] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                                   for path in [ROOT / 'target/dross-aarch64.Image', NATIVE / 'init', NATIVE / 'virtiod',
-                                               *[DESKTOP / name for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-keyboard']]]}
+                                               *[DESKTOP / name for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]]]}
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
         with (out / 'qemu-stderr.log').open('wb') as errors:
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=errors, stderr=subprocess.STDOUT)
@@ -287,16 +353,16 @@ def main():
             try:
                 wait_for(child, out / 'qemu.log', f'virtiod: display {width}x{height}', 60)
                 wait_for(child, out / 'qemu.log', f'windowd: {width // scale}x{height // scale} scale {scale}', 60)
-                wait_for(child, out / 'qemu.log', 'launcher: 1 programs', 60)
+                wait_for(child, out / 'qemu.log', f'launcher: {len(APPS)} programs', 60)
                 qmp = Qmp(qmp_path)
                 if args.check:
-                    check(qmp, out, dimensions, child,scale)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home/search, app activation\n')
+                    check(qmp, out, dimensions, child,scale,cutout,panel)
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)
-                    qmp.screen(out, 'desktop', dimensions)
-                    print(f'{args.device} {width}x{height}, scale {scale}. Cmd-Space opens the launcher. Close QEMU to stop. Evidence: {out}', flush=True)
+                    qmp.screen(out, 'desktop', dimensions, panel)
+                    print(f'{args.device} {width}x{height}, scale {scale}. Pull down on Home or press Cmd-Space to search. Close QEMU to stop. Evidence: {out}', flush=True)
                     child.wait()
                     if child.returncode != 0:
                         raise RuntimeError(f'QEMU exited {child.returncode}; see {out}')
