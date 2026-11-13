@@ -344,6 +344,14 @@ class Ship(unittest.TestCase):
         self.assertEqual([e for e in init_conf_check.check(conf) if 'logd' in e], [])
 
 
+    def test_the_launcher_reads_every_reach_word(self):
+        # A word apps.conf names that the launcher's parser doesn't know drops the app from the list without a word.
+        import re
+        source = (app_catalog.DESKTOP / 'launcher/src/lib.rs').read_text()
+        known = set(re.findall(r'"([a-z]+)" => Reach::', source)) | {'folder'}
+        self.assertEqual(set(app_catalog.REACH) - known, set())
+
+
 class LogCheck(unittest.TestCase):
     def test_listed_apps(self):
         want = ' '.join(row[0] for row in app_catalog.entries(app_catalog.apps_conf('aarch64')))
