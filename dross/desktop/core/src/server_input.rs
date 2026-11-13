@@ -25,12 +25,21 @@ pub(super) struct TextSeat {
     pub home_down: Option<(i32, i32)>,
     pub hidden: Vec<(u32, u64)>,
     pub apps: Vec<(Client, String)>,
+    pub shell: super::home::Shell,
+    /// A touch is being handled as the pointer.
+    pub in_touch: bool,
+    /// The pointer was last moved by a finger, so there is nothing to draw one at.
+    pub pointer_hidden: bool,
 }
 impl Server {
     /// Trusted bootstrap only; ordinary window connections cannot select an input service.
     pub fn set_input_service(&mut self, client: Client, mobile: bool) {
         self.text_seat.client = Some(client);
         self.text_seat.mobile = mobile;
+        // The touch shell starts on Home; the first window to take focus leaves it.
+        self.text_seat.home = mobile && self.focus.is_none();
+        // Nor is a pointer drawn until something that has one moves it.
+        self.text_seat.pointer_hidden = mobile;
     }
     pub fn keyboard_height(&self) -> u32 {
         if self.screen.height() < 500 {
@@ -55,7 +64,7 @@ impl Server {
             self.screen.width() - BORDER * 2,
             self.screen
                 .height()
-                .saturating_sub(nav + panel + TITLE_H + BORDER)
+                .saturating_sub(self.status_height() + nav + panel + TITLE_H + BORDER)
                 .max(80),
         )
     }
@@ -95,12 +104,13 @@ impl Server {
             out.push(d)
         }
     }
-    fn resize_input_area(&mut self, out: &mut Vec<Delivery>) {
+    pub(super) fn resize_input_area(&mut self, out: &mut Vec<Delivery>) {
         if !self.text_seat.mobile && self.text_seat.panel.is_none() {
             return;
         }
         if self.text_seat.mobile {
             let size = self.work_size();
+            let top = self.status_height() as i32;
             for w in &mut self.windows {
                 if w.popup {
                     continue;
@@ -108,12 +118,12 @@ impl Server {
                 if w.pending.is_none() {
                     if w.parent.is_none() {
                         w.x = 0;
-                        w.y = 0;
+                        w.y = top;
                         w.request_size(size, out);
                     } else {
                         let target = (w.front.width().min(size.0), w.front.height().min(size.1));
                         w.x = w.x.clamp(0, (size.0 as i32 - target.0 as i32).max(0));
-                        w.y = w.y.clamp(0, (size.1 as i32 - target.1 as i32).max(0));
+                        w.y = w.y.clamp(top, top + (size.1 as i32 - target.1 as i32).max(0));
                         w.request_size(target, out);
                     }
                 }
@@ -327,6 +337,8 @@ impl Server {
     pub fn show_home(&mut self, out: &mut Vec<Delivery>) {
         self.dismiss_popup(out);
         self.text_seat.home = true;
+        // Home opens where a person expects it: the first page of programs.
+        self.text_seat.shell.page = 0;
         self.set_focus(None, out);
         self.add_damage(self.screen.bounds());
     }
@@ -369,6 +381,9 @@ impl Server {
         let Input::Pointer { x, y, down } = input else {
             return false;
         };
+        if self.text_seat.nav_down.is_none() && self.text_seat.home_down.is_none() && self.status_pointer(y, down) {
+            return true;
+        }
         if self.text_seat.mobile
             && (y >= self.screen.height() as i32 - NAV as i32 || self.text_seat.nav_down.is_some())
         {
@@ -386,35 +401,7 @@ impl Server {
             return true;
         }
         if self.text_seat.mobile && self.text_seat.home {
-            if down {
-                self.text_seat.home_down.get_or_insert((x, y));
-            } else {
-                let Some((sx, sy)) = self.text_seat.home_down.take() else {
-                    return true;
-                };
-                if y - sy > 32 {
-                    self.launcher_wanted = true;
-                    return true;
-                }
-                if (sx - x).abs() > 24 || (sy - y).abs() > 24 {
-                    return true;
-                }
-                let row = y.saturating_sub(80) / 48;
-                if y < 80 {
-                    self.launcher_wanted = true;
-                } else if let Some(w) = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .filter(|w| !w.popup && w.parent.is_none())
-                    .nth(row as usize)
-                {
-                    let id = self.input_window(w.id);
-                    self.raise(id);
-                    self.text_seat.home = false;
-                    self.set_focus(Some(id), out);
-                }
-            }
+            self.home_pointer(x, y, down, out);
             return true;
         }
         if self.text_seat.primary.is_none()
@@ -531,46 +518,40 @@ impl Server {
             self.text_seat.home_down = None;
             return Some(out);
         }
+        self.text_seat.in_touch = true;
         let out = self.input(Input::Pointer {
             x,
             y,
             down: !matches!(phase, TouchPhase::Up),
         });
+        self.text_seat.in_touch = false;
         if phase == TouchPhase::Up {
             self.text_seat.primary = None;
         }
         Some(out)
     }
 }
-pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], c: &mut impl Painter) {
+pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], minute: Option<u64>, c: &mut impl Painter) {
     let bounds = c.bounds();
     if seat.mobile {
         if seat.home {
-            let search = Rect::new(12, 20, bounds.w - 24, 44);
-            crate::theme::bevel(c, search, Theme::FACE, false);
-            c.text(24, 32, "Search apps", Theme::INK, search);
-            for (row, w) in windows
-                .iter()
-                .rev()
-                .filter(|w| !w.popup && w.parent.is_none())
-                .enumerate()
-            {
-                let rect = Rect::new(12, 80 + row as i32 * 48, bounds.w - 24, 44);
-                crate::theme::bevel(c, rect, Theme::FACE, false);
-                c.text(24, rect.y + 10, &w.title, Theme::INK, rect);
-            }
+            super::home::paint_home(seat, windows, c);
         }
         let nav = Rect::new(0, bounds.h as i32 - NAV as i32, bounds.w, NAV);
         crate::theme::bevel(c, nav, Theme::PANEL, false);
-        c.text(8, nav.y + 8, "Home", Theme::INK, nav);
-        c.text(
-            bounds.w as i32 / 2 - 24,
-            nav.y + 8,
-            "Search",
-            Theme::INK,
-            nav,
-        );
-        c.text(bounds.w as i32 - 44, nav.y + 8, "Keys", Theme::INK, nav);
+        // A raised button over each part of the strip that takes a tap, clear of the panel's corners.
+        let quarter = bounds.w as i32 / 4;
+        let side = crate::status::SIDE as i32;
+        for (name, left, right) in [
+            ("Home", side, quarter - 4),
+            ("Search", quarter + 4, bounds.w as i32 - quarter - 4),
+            ("Keys", bounds.w as i32 - quarter + 4, bounds.w as i32 - side),
+        ] {
+            let button = Rect::new(left, nav.y + 5, (right - left).max(0) as u32, NAV - 10);
+            crate::theme::bevel(c, button, Theme::FACE, false);
+            let width = name.len() as i32 * crate::canvas::char_w();
+            c.text(button.x + (button.w as i32 - width) / 2, button.y + (button.h as i32 - crate::canvas::CHAR_H) / 2, name, Theme::INK, button);
+        }
     }
     if seat.visible
         && let Some(p) = &seat.panel
@@ -580,6 +561,9 @@ pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], c: &mut impl Pain
             0,
             bounds.h as i32 - p.canvas.height() as i32 - if seat.mobile { NAV as i32 } else { desktop::TASKBAR_H as i32 },
         );
+    }
+    if super::home::bar_shown(seat, bounds.h) {
+        super::home::paint_status(seat, minute, c);
     }
 }
 

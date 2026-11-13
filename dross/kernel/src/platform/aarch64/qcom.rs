@@ -267,6 +267,13 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                     if let Some(sequence)=super::qcom_usb_power::phy_sequence() {
                         description.push_str(&format!("qcom-usb-phy-seq {sequence}\n"));
                     }
+                    // The phone's own serial number, as its bootloader puts it on the command line: what tells two
+                    // phones on one host apart. Nothing else is taken from the word.
+                    let args=fdt.find_node("/chosen").and_then(|c|c.property("bootargs")).and_then(|p|p.as_str()).unwrap_or("");
+                    if let Some(serial)=args.split(' ').find_map(|word|word.strip_prefix("androidboot.serialno="))
+                        .filter(|s|(1..=32).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric())) {
+                        description.push_str(&format!("qcom-serial {serial}\n"));
+                    }
                     let dma=if ufs_dma_admitted {crate::iommu::register_usb()} else {Err(dross_abi::Error::NotSupported)};
                     match dma {
                         Ok(group)=>{

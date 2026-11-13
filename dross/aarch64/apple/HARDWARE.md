@@ -291,22 +291,25 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
-  apple-dcpd now drives the running DCP on hallow through iBoot's display
-  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
-  streams on iBoot's tables, which sit in a carveout above the RAM it hands
-  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
-  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
-  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
-  faults. The window server's `scanout` channel uses that path, so a
-  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
-  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
-  IOMFB, needed for brightness, modes and swap completion, also works
-  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
-  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
-  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
-  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
-  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
-  no DART faults. The brightness change was accepted but not observed.
+  apple-dcpd drives the running DCP on hallow through its IOMFB endpoint, as
+  Asahi Linux does. The kernel adopts the DCP, display and PIODMA DART streams on
+  iBoot's tables, which sit in a carveout above the RAM it hands over, and maps
+  the display registers into the DCP's DART itself. Start takes about 40 ms and
+  power-on under 10 ms; the panel's one mode, 2560×1664 at 60 Hz, is set (the
+  firmware reports 8000000b and digital-out state 1: already active); swaps
+  complete at the frame (301 in 5.009 s) and iBoot's framebuffer is restored by
+  swap, with no DART faults. A backlight value in a swap is accepted but its
+  effect was not observed (no camera). Evidence:
+  `results/apple-m2/m2-dcp/probe-3g/run-1`, `mode-state-1/run-1`.
+  The window server's `scanout` channel presents through those swaps, so a
+  GPU-rendered frame is scanned out with no CPU copy: oscar-windowd-gpu on
+  Honeykrisp imports the DCP surface and presents through IOMFB for a 60 s
+  desktop session at scale 2 without faults, with IOMFB as apple-dcpd's only
+  path (`m2/dcp` b18bcba3, `confirm-b18bcba3/gpu-1`; headless start, swaps and
+  restore in `confirm-b18bcba3/headless-1`), and the standard desktop still
+  boots with apple-dcpd in it (`merge-aa4ba34c/desktop-1`).
+  iBoot's display service also drove scanout (`probe-2c/run-1`) and was removed
+  once IOMFB covered it.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -568,12 +571,30 @@ under the run's primary results.
   INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
   reset and unaffected by a latch clear. Evidence:
   `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
+- [x] Continuous protected playback and the shared audio service. Native171:
+  the recycling custody ring keeps 1,407 contiguous model-gated periods for the
+  planned 120 s (sample clock at most 168µs ahead of nominal, about 1.4 ppm),
+  then the kernel cuts AP88 4.3µs past the deadline. In a second boot a native
+  client streams through audiod v2 (stream, factory and volume-control
+  endpoints, mixed in apple-audio): speaker sense follows the system volume
+  (level 100 → woofer I/V RMS ~169/195, 46 → ~18/20, about −20 dB; mute → noise
+  floor). The user heard the tone on the speakers. Evidence:
+  `audio/continuous-native-2/`, `audio/service-native-2/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
-- [ ] Internal microphone capture and the AOP/processing path.
+- [x] Internal microphone capture through the AOP. `apple-aop` holds the on-request `apple-aop` capsule (the AOP's
+  ASC, mailbox, boot-argument SRAM and its own ADMAC and DART, none shared with the speaker path), boots RTKit 12
+  and configures the three PDM microphones as Asahi's `aop_audio.rs` does. Mic run 2: iBoot leaves the AOP stopped
+  and its DART free; `aop-audio` is ready 114 ms after start; a 2 s capture is 96,000 frames of three-channel `f32`
+  at 48 kHz, RMS -68.8/-68.5/-68.7 dBFS in a quiet room with no implausible samples. The same through the broker's
+  `microphone` service (S16, 0 dropped), with `microphone/state` reading 0, 1, 0 around it; a view without the
+  microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
+  spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
+  [the owner's notes](../../user/apple-aop/README.md).
+- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
 - [ ] Continuous playback/capture, mixing, cancellation, latency and application
   integration. Current native audio has a finite-clip bring-up protocol.
 

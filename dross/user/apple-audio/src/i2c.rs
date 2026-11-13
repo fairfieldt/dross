@@ -255,33 +255,41 @@ impl<R: Registers> Controller<R> {
     }
     /// Combined register-pointer write, repeated START and one-byte READ+STOP.
     pub fn read_byte(&mut self, address: u8, offset: u8) -> Result<u8, Fault> {
-        self.transfer(address, offset, None)
+        self.transfer(address, &[offset], None)
     }
     /// One-byte register write: START, address, register, value+STOP.
     pub fn write_byte(&mut self, address: u8, offset: u8, value: u8) -> Result<(), Fault> {
-        self.transfer(address, offset, Some(value)).map(|_| ())
+        self.transfer(address, &[offset], Some(value)).map(|_| ())
     }
-    fn transfer(&mut self, address: u8, offset: u8, write: Option<u8>) -> Result<u8, Fault> {
+    /// As `read_byte`, for a device with 16-bit register addresses (high byte first).
+    pub fn read_byte16(&mut self, address: u8, register: u16) -> Result<u8, Fault> {
+        self.transfer(address, &register.to_be_bytes(), None)
+    }
+    /// As `write_byte`, for a device with 16-bit register addresses (high byte first).
+    pub fn write_byte16(&mut self, address: u8, register: u16, value: u8) -> Result<(), Fault> {
+        self.transfer(address, &register.to_be_bytes(), Some(value)).map(|_| ())
+    }
+    fn transfer(&mut self, address: u8, pointer: &[u8], write: Option<u8>) -> Result<u8, Fault> {
         if self.poisoned {
             return Err(self.fault(Kind::Poisoned, Stage::Prepare));
         }
         if !self.initialized {
             return Err(self.fault(Kind::NotInitialized, Stage::Prepare));
         }
-        if !self.bus.addresses().contains(&address) {
+        if !self.bus.admits(address) {
             return Err(self.fault(Kind::Address, Stage::Prepare));
         }
         // Once a transfer is attempted, any error is sticky. There is no
         // retry/reset-after-timeout or destructor hardware rollback.
         self.poisoned = true;
-        let result = self.transfer_inner(address, offset, write);
+        let result = self.transfer_inner(address, pointer, write);
         if result.is_ok() {
             self.poisoned = false;
             self.transfer_may_be_active = false;
         }
         result
     }
-    fn transfer_inner(&mut self, address: u8, offset: u8, write: Option<u8>) -> Result<u8, Fault> {
+    fn transfer_inner(&mut self, address: u8, pointer: &[u8], write: Option<u8>) -> Result<u8, Fault> {
         self.snapshot.status = self.read(STATUS, Stage::Prepare)?;
         self.check_idle(Stage::Prepare)?;
         if self.snapshot.status & BAD_FIFO != 0 || self.snapshot.status & TX_EMPTY == 0 {
@@ -294,7 +302,9 @@ impl<R: Registers> Controller<R> {
             .ok_or_else(|| self.fault(Kind::Clock, Stage::Transfer))?;
         self.transfer_may_be_active = true;
         self.write(TX, START | ((address as u32) << 1), Stage::Transfer)?;
-        self.write(TX, offset as u32, Stage::Transfer)?;
+        for &byte in pointer {
+            self.write(TX, byte as u32, Stage::Transfer)?;
+        }
         if let Some(value) = write {
             self.write(TX, STOP | value as u32, Stage::Transfer)?;
         } else {

@@ -4,3 +4,6 @@ reload = {{Reload}}
 new-tab = {{New tab}}
 address = {{Address}}
 invalid-address = {{Enter a valid address.}}
+tabs = {{Tabs}}
+close-tab = {{Close tab}}
+done = {{Done}}

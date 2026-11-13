@@ -1,7 +1,8 @@
 //! vkQuake in an Oscar window. The engine is unchanged: it renders with Vulkan through Mesa, and calls SDL 2 for
 //! everything else. Here is what those calls reach: `platform/sdl.c` and `platform.rs`, and `wsi.rs`, a Vulkan
 //! swapchain whose frames land in the window's native Memory. Bootstrap: `window`, and values `width` and `height`.
-//! The argument `-basedir` says where the player's data is.
+//! The argument `-basedir` says where the player's data is. An `audio` stream from the launcher gives it sound.
+mod audio;
 mod platform;
 mod wsi;
 
@@ -25,8 +26,11 @@ fn main() {
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
     platform::install(window);
+    if let Some(stream) = b.handle("audio") {
+        audio::install(stream);
+    }
     let argv: Vec<String> = std::env::args().collect();
-    let (arguments, directory) = data::engine_arguments(&argv, width, height);
+    let (arguments, directory) = data::engine_arguments(&argv, width, height, audio::available());
     if let Some(message) = data::missing(&directory) {
         println!("oscar-quake: {message}");
         platform::show(&message);

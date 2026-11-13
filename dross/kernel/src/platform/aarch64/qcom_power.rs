@@ -810,6 +810,14 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     };
     let guard = match provider(authority.base) {
         Ok(guard) => guard,
+        // Another guarded operation is in flight (a USB session step, a touch poll). The borrow took
+        // nothing and no hardware was touched, so ask again, as touch and USB session steps do.
+        Err(Error::Busy) => {
+            unsafe {
+                ticket.cancel_before_guard_arm();
+            }
+            return Err(Error::ShouldWait);
+        }
         Err(e) => {
             QUARANTINED.store(true, Ordering::Release);
             return Err(e);

@@ -72,9 +72,6 @@ impl ModeledEpoch {
             .ok_or(Error::Clock)
     }
     fn request(self, ordinal: usize, digest: [u8; 32]) -> Result<Request, Error> {
-        if ordinal >= crate::periods::PERIODS {
-            return Err(Error::Custody);
-        }
         let first_frame = ordinal as u64 * guard::FRAMES as u64;
         let start = self.boundary(first_frame)?;
         let end = self.boundary(first_frame + guard::FRAMES as u64)?;

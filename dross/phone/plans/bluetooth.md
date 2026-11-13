@@ -51,7 +51,8 @@ Observable on the phone, each from the console lines filmed by the camera:
    check under Android, without recording nearby devices).
 
 Out of scope: classic Bluetooth (BR/EDR), audio (A2DP, HFP), advertising and the peripheral role,
-pairing, bonding and encryption, HID devices, a persistent Bluetooth service or settings UI,
+pairing, bonding and encryption, HID devices, a settings UI (the session's service, btd, is
+built after the plan: "The long-lived owner" in section 7),
 Wi-Fi/Bluetooth coexistence tuning, low-power operation of the link, and using the phone's
 factory Bluetooth address.
 
@@ -662,6 +663,242 @@ below and one above, exact minimum and maximum, the median as its bin's lower ed
 the minimum). bt-discover-1 and -2 counted reports at the link and took RSSI per device. The
 known-peer check is not built: the image holds no peer address.
 
+Result, bt-discover-3 (`bt-discover-3-boot`, lease oneplus6 #55): STAGE 4 PASS. Patch 896 segments
+in 950 ms; HCI ready 1231 ms; scan 5002 ms, passive: 154 advertising reports, 25 devices, RSSI per
+report -97/-90/-41 dBm; power off idle; UART framing 4, no overrun; ADB back after 41 s.
+
+**Serving through the broker (btcheck stage 5, image bt-broker-1).** The owner stays inside
+btcheck, the process that holds power profile 8 and the UART lease: a separate `btd` would need
+the link handed across processes, and a finite boot gains nothing from it. Stage 5 registers
+`bluetooth/control` on its `services` grant (a broker admin connection) before it touches the
+chip, runs the stage 3 start-up, then `bt_owner::Serve`: the service of
+`dross/user/bluetooth-control` over bt-host on the receive-only link, answered with `Server::poll`
+from the owner's loop as wifi-control's server is. The host starts with the radio off (reset and
+start-up, no random address). Another process, `bluetooth-control-check %mode=counts` (packed as
+`btclient`, with a view whose rule is `bluetooth/control:bluetooth`), drives it with
+`counts::run`: Describe until ready, Status, SetPower(true) (start-up again and a random static
+address), one Discover read to its end, Pair and Connect with a made-up address, SetPower(false).
+It prints counts and RSSI per device only, then `PASS` or `FAIL at STEP`.
+
+Refusals on the phone, at two levels: the backend (`bt_owner::Phone`) answers Pair, Confirm,
+Connect and Disconnect with Denied before bt-host sees them, and describes only discover and
+power; no request selects an active scan, as the discovery configuration is the owner's
+(passive, LE only). Under it the link passes only start-up, event masks, the random address and
+passive scan parameters; any other command (active scan parameters, inquiry, a connection,
+advertising) or ACL data is refused and ends the run at "receive-only rule".
+
+The session ends when the client has discovered, powered off and gone; or 8.5 s after the first
+UART byte (`SESSION_MS`), when the owner powers off itself (up to 1 s) and the run fails at
+"client". Then the stage 3 shutdown (pre-shutdown command, power-off byte). Stage 5 passes only
+if the client's pair and connect were both refused. init.conf:
+
+```text
+check-timeout 12000
+channel btadmin
+channel btview
+broker @btadmin=admin/bluetooth @btview=view/check %rules/check=bluetooth/control:bluetooth
+native btclient @btview=view %mode=counts
+native-check btcheck 0 @btadmin=services @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=5 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
+sleep 1000
+reboot
+```
+
+init waits for btcheck (the owner), not for the client, so the chip is shut down before
+`reboot`. Worst case: about 0.3 s before the first UART byte, 8.5 s of session, 1 s forced
+power-off, 2 s shutdown bound, 1 s sleep: under 13 s, inside the 15 s probe watchdog. The
+expected run is about 7 s. Host tests (`dross/phone/bt-owner`): the client's session through
+the protocol codec and the server's dispatch (`server::answer`, what `Server::poll` sends) against
+qca-bt's fake chip and scripted controller; the refusals of pairing and connections; active
+scanning and inquiry refused at the link; a client that leaves the radio on; and that neither
+side's output holds an address or a name.
+
+### Acceptance runs (done items 1 and 2; image bt-accept-1)
+
+One image, booted again and again unattended: btcheck stage 4 (start-up, the owner's own passive
+scan of 5 s, power off, shutdown), whose last two btcheck lines are the result, each short
+enough for one console row with the prefix:
+
+```text
+btcheck: BT-ACCEPT PASS ready=NNNNms reports=R devices=D
+btcheck: BT-ACCEPT rssi=A/B/C overrun=0 framing=F
+```
+
+or `btcheck: BT-ACCEPT FAIL at STEP` (a start-up step, `no advertising report`, `random address`,
+`scan`, `scan time`, `host`, `link`, `receive-only rule`, `power off`, `time`, `uart errors`,
+`shutdown`, `ready`, `overrun`, `uart counters`); before the UART is attached a failure prints
+`btcheck: stage 4 FAIL at firmware|power|attach` instead. `ready` is the time from the first UART byte to
+HCI ready; `rssi` is per report, minimum/median (to 5 dB)/maximum, or `none`; `framing` counts the
+framing errors since attach, which come at the power bytes and the baud switch (4 in
+bt-discover-3); an error after the baud reply fails the run as `uart errors`.
+
+How to run (coordinator, under the `oneplus6` lease): boot `bt-accept-1/dross-enchilada.img` as
+bt-discover-3 was, keep the last console frame and `return.json`, wait for authorized ADB, repeat.
+Record each boot as `bt-accept-1-boot-N` with the two lines read off the frame. Stop at the first
+FAIL and keep that frame. A boot takes about 9 s on the phone and ADB returns about 41 s after
+the send.
+
+Acceptance:
+- Done item 1: 10 boots in a row with `BT-ACCEPT PASS` and `ready` under 3000 ms.
+- Done item 2: 5 of those in a row (the same boots) with `reports` at least 1 and the `devices`
+  and `rssi` values present. "Known peer seen" stays open: the image holds no peer address.
+- Done item 4 for these boots: `overrun=0` on every boot, no `uart errors` failure, and the
+  `ibs ... rx N bytes, 0 skipped` line above (bytes the receiver dropped).
+- ADB returns after every boot. Bluetooth under Android (done item 5) is checked once after the
+  batch, with the user's permission (stage 0).
+
+Entropy across boots of one image. `build_enchilada.py` packs a fresh 32-byte `entropy.seed` per
+build, but on this phone the kernel takes the boot loader's `/chosen/rng-seed` first and erases
+the bundled seed (`random: firmware seed` on enchilada boots:
+`results/oneplus-6/main-landing-1/enchilada-console-1.log:7`; `kernel/src/random.rs`,
+`platform/fdt/boot.rs` `tree`). So each boot is seeded by the loader, not by the image. And the
+only randomness the run uses is the random static address, which a passive scan never sends: had
+the loader given no seed, the repeated address would still never leave the phone. So the batch
+reuses one image. Not checked per boot: the `random:` line scrolls off the frame, and the seed's
+freshness is the loader's.
+
+### The long-lived owner (btd; image bt-shell-1, not yet booted)
+
+For a phone shell session, so a Settings panel can turn Bluetooth on and off and scan through
+`bluetooth/control`. One process, **btd** (`dross/phone/btcheck/src/btd.rs`, the package's second
+binary `phone-btd`), serves the service for the whole session; `bt_owner::radio` is its owner.
+It reuses what stage 5 tested on the phone: btcheck's UART port (moved to
+`dross/phone/btcheck/src/phone.rs`, shared by both binaries), qca-bt's start-up and shutdown,
+`bt_owner::Phone` (bt-host over the receive-only `PhoneLink`, passive LE-only discovery, Denied
+pairing and connections) and bluetooth-control's server. What is new is the power cycle:
+
+- **Bluetooth on** (SetPower(true)): qca-bt's whole start-up (power-off and power-on bytes,
+  version, baud switch, patch and NVM download, `HCI_Reset`), then bt-host's start-up and a fresh
+  random static address. Status shows On at HCI ready. The NVM file gets a fresh copy each time,
+  as start-up edits it in place.
+- **Bluetooth off** (SetPower(false)): bt-host's reset when the host is idle (a running scan is
+  instead cut short by the next step), then qca-bt's shutdown: the pre-shutdown command and the
+  power-off byte. Status shows Off once the byte has left. The rails stay voted (no off-vote).
+- A start-up failure, a host that stops answering, a link error or a refused command ends in the
+  shutdown with Bluetooth off; the next SetPower(true) tries again.
+- **Hardware at the first power-on.** btd registers the service at once and starts with
+  Bluetooth off, but takes power profile 8 and `UART_ATTACH` only when a client first asks for
+  power; from then it holds both to the session's end. Before that it touches nothing (no rails
+  voted when Bluetooth is never used), and its acquisition stays clear of the session's own at
+  start-up: dwc3d does not ask again when its acquisition meets another (Busy), so a concurrent
+  btd acquisition could stop the console and with it the USB session. If the profile or the UART
+  cannot be had, the service stays, described as unavailable.
+- **Session end:** `%session-ms` after btd starts it powers the controller off, prints the UART
+  counters and `btd: session PASS on=N off=N scans=S framing=F` (or `session FAIL at STEP ...`),
+  writes `done` on its `done` channel and exits.
+
+**Watchdog.** Power profile 8's acquisition borrows the probe guard for 5 s (`Kind::Power(8)`),
+once, and needs 6 s left on it; the held lease and the UART steps borrow nothing, so the lease
+lasts across watchdog windows. In a session the boot stays up because dwc3d's USB session steps
+(every 500 ms) pet while the host's frames move (`qcom_watchdog_runtime.rs`, `usb_session_step`).
+One kernel change: an acquisition whose guard borrow meets another guarded operation in flight
+(a USB session step, a touch poll) used to quarantine the whole power coordinator (and keep the
+acquisition gate), which in a shell session would end touch and the console too. It is now
+refused ShouldWait with nothing armed or written, as touch and USB steps already treat Busy
+(`qcom_power.rs` `acquire`; check-kernel-power.py `bt-guard-busy`, which failed before the
+change). btd asks again for up to 3 s.
+
+**Starting it in the shell session** (`phone/shell_image.py` on `oscar/phone-shell`): pack the
+modules `btd` (`phone-btd` through `rv64/module.py`), `crbtfw21` and `crnv21` (the verified
+files, section 4) and `serviced` (`-p dross-serviced --bin serviced`, the broker), and add to the
+configuration, after `dwc3d`:
+
+```text
+channel btadmin
+channel btdone
+channel btui
+broker @btadmin=admin/bluetooth @btui=view/bluetooth %rules/bluetooth=bluetooth/control:bluetooth
+native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=SESSION_MS
+```
+
+and `wait btdone 5000` after `wait usbdone ...`, before `reboot` (btd is long done by then; the
+line records that it powered the controller off). The Settings panel's process gets
+`@btui=view` and connects with `oscar_bluetooth_control::client` (`directory::Client::connect`
+to `bluetooth/control`, protocol `PROTOCOL_BLUETOOTH_CONTROL`), as `bluetooth-control-check`
+does. It should show Bluetooth as unavailable when Describe says so, Off/On from Status, and
+offer only discovery and power (the operations Describe lists). Device lists hold nearby
+devices' addresses and names: show them on screen only, never log them.
+
+**Test image bt-shell-1** (`results/oneplus-6/bluetooth-20261112/bt-shell-1-capture.py`): the
+shell session's mechanism without the shell (the shell is not on main): dwc3d as the USB console
+holding a USB session (`--probe-watchdog --usb-session-ms 40000`), btd, and two runs of
+`bluetooth-control-check %mode=counts` (packed as `btclient`) 5 s apart:
+
+```text
+check-timeout 20000
+channel usbdone
+channel btdone
+channel btadmin
+channel btview1
+channel btview2
+broker @btadmin=admin/bluetooth @btview1=view/first %rules/first=bluetooth/control:bluetooth @btview2=view/second %rules/second=bluetooth/control:bluetooth
+native dwc3d @usbdone=done USB-GRANTS %usb-until-ms=27000 %usb-session-ms=40000
+native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %session-ms=24000
+sleep 2000
+native-check btclient 0 @btview1=view %mode=counts
+sleep 5000
+native-check btclient 0 @btview2=view %mode=counts
+wait btdone 20000
+wait usbdone 15000
+sleep 300
+reboot
+```
+
+(USB-GRANTS: dwc3d's grants as `user/dwc3d/tools/capture-console-image.py` and the shell give
+them.) The 2 s before the first client keep btd's acquisition clear of dwc3d's. Each client:
+Describe, Status (Off), SetPower(true) (the whole start-up), one 5 s passive Discover, Pair and
+Connect refused, SetPower(false) (the shutdown). The boot lasts about 27 s, so the phone must be
+on a USB host that enumerates it (the session pets only while the host's frames move); without
+one the watchdog resets the phone about 18 s in. Expected console, in order (values vary with
+the room; btclient prints its lines after its power-off):
+
+```text
+btd: serving bluetooth/control for 24 s; Bluetooth off
+qcom-power: profile8 held, epoch1, 14 RPMh acknowledgements
+bt-uart: engine 6 attached: fw 202, wrapper 10010000, FIFO 32 words, DFS off; pins to qup6 ...
+btd: version product 0000000a patch 0001 rom 0201 soc 40010214
+btd: start-up: patch 896 segments in ~950 ms, nvm 20 in ~30 ms, reset ~110 ms
+btd: HCI 9 rev 0000, LMP 9 sub 02be, manufacturer 001d
+btd: LE ACL 251 bytes x 16
+btd: power on: HCI ready ~1230 ms after the first UART byte
+btd: scan ~5000 ms, passive: R advertising reports, D devices, RSSI per report ... dBm (median to 5 dB)
+btd: power off: pre-shutdown answered, power-off byte sent
+btd: uart overrun 0 framing F break 0 parity 0
+btclient: backend QualcommWcn3990 ready, ops 0x9, transports 0x1
+btclient: power Off, on after ~1300-1600 ms
+btclient: scan ~5000 ms: D LE, 0 BR/EDR devices
+btclient: RSSI per device min/median/max a/b/c dBm
+btclient: pair and connect refused: Denied, Denied
+btclient: power off after ~50 ms
+btclient: PASS
+init: btclient exited with Ok(0)
+btd: start-up: ...                       (the second client, 5 s later: the same without the
+btd: power on: HCI ready ~1230 ms ...     version, HCI and LE ACL lines; "on after ~1250 ms")
+...
+btclient: PASS
+btd: session over: Bluetooth off
+btd: denied 4 pair and connect requests
+btd: HCI ready at most ~1235 ms after the first UART byte, 2 power-ons
+btd: session PASS on=2 off=2 scans=2 framing=F
+init: wait btdone 20000: Ok("done")
+init: wait usbdone 15000: Ok("done")
+init: all checks passed
+```
+
+Failures: `btd: session FAIL at STEP on=N off=M scans=S` (power, time, files, a start-up step,
+host, link, receive-only rule, random address, no advertising report, scan, uart errors, power
+off, shutdown, overrun, uart counters) and `btclient: FAIL at STEP` (as stage 5). The first
+power-on includes the acquisition; the client allows 2 s from SetPower(true) to On.
+
+Host tests (`dross/phone/bt-owner`, `src/tests/radio.rs`), against qca-bt's fake chip and the
+scripted room, clients through the codec and the server's dispatch: two counts sessions with a
+pause, each power-on the whole start-up and each power-off the shutdown, the controller
+unpowered and the UART quiet between; five on/off cycles; off during a start-up and during a
+scan; Pair, Confirm, Connect and Disconnect Denied with Bluetooth on or off; an active scan and
+an inquiry refused at the link (Bluetooth goes off); the session's end with Bluetooth on and
+scanning (powered off, power-on refused after); a controller that never answers (powered off,
+tried again); a session that never powers on (nothing touched) and a refused acquisition
+(unavailable); no address or name in any line.
+
 ### Stage 7: connect and read (5 boots). First transmission; needs the user's go-ahead
 
 Purpose: the end-to-end goal. Set a random static address; create a connection to the known
@@ -681,8 +918,9 @@ Exit: the done-item-3 line on 5 boots in a row, and the peer's own log showing o
 | Host unit | UART register model, refusals, counters | `cargo test -p qcom-geni --lib` (from `driver/`) |
 | Host unit | Start-up against the fake controller, IBS, TLV | `cargo test --manifest-path driver/qca-bt/Cargo.toml` |
 | Host unit | HCI, L2CAP, ATT against scripted traces | `cargo test --manifest-path driver/bt-host/Cargo.toml` |
+| Host unit | The owner, alone and served to a client through the codec; the long-lived owner's power cycles; refusals; no address or name in output | `cargo test --manifest-path dross/phone/bt-owner/Cargo.toml` |
 | Source comparison | Segments and configuration edit vs pinned Linux C | `python3 driver/qca-bt/tools/check-source.py` |
-| Cross build | All three crates and `btcheck` | `cargo build --release --target aarch64-unknown-none` |
+| Cross build | All three crates, `btcheck` and `btd` | `cargo build --release --target aarch64-unknown-none` |
 | Kernel host harness | New profile in the power coordinator: missing metadata, partial acknowledgement, quarantine | extend `dross/user/qcom-platform/tools/check-kernel-power.py` |
 | Phone | Stages 2-7 | `build_enchilada.py --config ... --module ... --probe-watchdog`, then `record_boot.py` under the `oneplus6` lease |
 | Android | Stage 0, and Bluetooth still works after each batch | adb with the host-side filter |

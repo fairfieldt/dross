@@ -65,6 +65,19 @@ class GpuCompositor(unittest.TestCase):
             self.assertNotIn('scanout', text)
             self.assertNotIn('dcpready', text)
 
+    def test_vkcheck_runs_once_the_agx_owner_starts(self):
+        text = configure(agx=True, vkcheck=True)
+        self.assertEqual(text.count('native-check oscar-vkcheck 0 @+agx=gpu'), 1)
+        self.assertLess(text.index('native apple-agxd '), text.index('native-check oscar-vkcheck '))
+        self.assertLess(text.index('native-check oscar-vkcheck '), text.index('native oscar-session '))
+        with self.assertRaises(ValueError):
+            configure(vkcheck=True)
+
+    def test_observe_keeps_the_machine_up_after_the_session(self):
+        text = configure(observe=20)
+        self.assertTrue(text.endswith('reboot powersystem\nsleep 20000\n'))
+        self.assertTrue(configure().endswith('reboot powersystem\n'))
+
     def test_the_gpu_compositor_needs_the_agx_owner(self):
         with self.assertRaises(ValueError):
             configure(windowd_gpu=True)

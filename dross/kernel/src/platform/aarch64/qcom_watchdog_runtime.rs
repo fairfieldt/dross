@@ -82,6 +82,58 @@ const WLAN_START_MIN_NS: u64 = 3_000_000_000;
 const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
 const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
+// Normal use (`dross,deadline-guard` in /chosen, beside the probe request): the phone is a computer someone is
+// using, not a finite probe. The hardware watchdog is not armed and never written. The guard is the same state
+// machine over a counter kept here (`Count`), so every guarded operation keeps its budget, its deadline checks
+// and its once-per-boot rules, and none of them has to pet or be given a session. The kernel renews that counter
+// from its timer interrupt, which is what stands in for the pets: an operation's budget is always measured
+// against a countdown with at least 12 s left. Nothing here can reset the phone. The way out of a hang is the
+// PMIC's own power-key reset (hold power about 12 s: results/oneplus-6/port-20261111/buttons/resin-sources-1.md),
+// which Dross never touches.
+static KERNEL_FEEDS: AtomicBool = AtomicBool::new(false);
+/// What the guard counts on: the hardware watchdog for a probe, or a counter of its own in normal use.
+pub(super) enum Count {
+    Hardware(Mmio),
+    /// The registers as the hardware would show them, from the boot clock: `since` is the last RESET write. The
+    /// count is taken at each barrier, so the two STATUS reads of one sample agree as the hardware's do.
+    Deadline { words: [u32; 6], since: u64, count: u32 },
+}
+impl Registers for Count {
+    fn read32(&mut self, offset: usize) -> u32 {
+        match self {
+            Self::Hardware(io) => io.read32(offset),
+            Self::Deadline { count, .. } if offset == wdt::STATUS => *count << 1,
+            Self::Deadline { words, .. } => words.get(offset / 4).copied().unwrap_or(0),
+        }
+    }
+    fn write32(&mut self, offset: usize, value: u32) {
+        match self {
+            Self::Hardware(io) => io.write32(offset, value),
+            Self::Deadline { since, .. } if offset == wdt::RESET => *since = crate::time::now_ns(),
+            Self::Deadline { words, .. } => {
+                if let Some(word) = words.get_mut(offset / 4) {
+                    *word = value;
+                }
+            }
+        }
+    }
+    fn barrier(&mut self) {
+        match self {
+            Self::Hardware(io) => io.barrier(),
+            Self::Deadline { words, since, count } => {
+                let running = words[wdt::ENABLE / 4] & 1 != 0;
+                let ticks = crate::time::now_ns().saturating_sub(*since) / 1000 * u64::from(wdt::SOURCE_HZ) / 1_000_000;
+                *count = if running { ticks.min(u64::from(wdt::COUNTER_MASK)) as u32 } else { 0 };
+            }
+        }
+    }
+}
+/// The boot-clock time of the next look at the watchdog.
+static NEXT_FEED_NS: AtomicU64 = AtomicU64::new(0);
+/// How often the timer interrupt looks; a pet follows only 2 s after the last (`PET_AFTER_NS`).
+const FEED_LOOK_NS: u64 = 1_000_000_000;
+/// How soon it looks again when the guard was in use at that instant.
+const FEED_RETRY_NS: u64 = 10_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
@@ -149,6 +201,9 @@ struct Core<R> {
     rmtfs_used:bool,
     ready: bool,
     state: State,
+    /// Normal use: the timer interrupt feeds too, on any CPU, between a caller reading the clock and taking the
+    /// guard. A time before the last one seen is then that race, not a clock running backwards.
+    kernel_feeds: bool,
 }
 impl<R: Registers> Core<R> {
     fn new(
@@ -193,6 +248,7 @@ impl<R: Registers> Core<R> {
             rmtfs_used:false,
             ready: false,
             state: State::Armed,
+            kernel_feeds: false,
         })
     }
     fn fail<T>(&mut self, error: Error) -> Result<T, Error> {
@@ -200,6 +256,7 @@ impl<R: Registers> Core<R> {
         Err(error)
     }
     fn health(&mut self, now: u64) -> Result<u64, Error> {
+        let now = if self.kernel_feeds { now.max(self.last_now) } else { now };
         if self.state != State::Armed || self.owner.state() != wdt::State::Armed {
             return self.fail(Error::AccessDenied);
         }
@@ -229,7 +286,8 @@ impl<R: Registers> Core<R> {
         }
         let elapsed = now - self.last_now;
         let delta = u64::from(sample.counter() - self.last_counter);
-        if elapsed >= 5_000_000 {
+        // The rate is the hardware oscillator's to get wrong; the deadline guard's counter is the boot clock itself.
+        if elapsed >= 5_000_000 && !self.kernel_feeds {
             let rate = delta * 1_000_000_000 / elapsed;
             if !(MIN_HZ..=MAX_HZ).contains(&rate) {
                 return self.fail(Error::AccessDenied);
@@ -298,7 +356,8 @@ impl<R: Registers> Core<R> {
         if self.pet_span == 0 || self.rearm.is_some() {
             return Ok(());
         }
-        if now - self.armed_at < self.pet_after || now - self.pet_origin >= self.pet_span {
+        // In normal use the timer interrupt's feed may have moved `armed_at` past a caller's reading of the clock.
+        if now.saturating_sub(self.armed_at) < self.pet_after || now.saturating_sub(self.pet_origin) >= self.pet_span {
             return Ok(());
         }
         match self.owner.pet() {
@@ -494,12 +553,33 @@ impl<R: Registers> Core<R> {
             self.state = State::Faulted;
         }
     }
+    /// The kernel's own renewal in normal use, under the same rules as an operation's pet. A guard that is
+    /// faulted or fails its checks is not renewed: its operations are refused from then on.
+    fn feed(&mut self, now: u64) -> Result<(), Error> {
+        if self.state != State::Armed {
+            return Err(Error::AccessDenied);
+        }
+        self.health(now)?;
+        if self.rearm.is_some() || now.saturating_sub(self.armed_at) < PET_AFTER_NS {
+            return Ok(());
+        }
+        match self.owner.pet() {
+            Ok(readback) if readback.reset_observed() => {
+                self.armed_at = now;
+                self.last_now = now;
+                self.last_counter = readback.after.counter();
+            }
+            Ok(_) => self.rearm = Some(now),
+            Err(_) => return self.fail(Error::AccessDenied),
+        }
+        Ok(())
+    }
 }
 struct Pins {
     reset: Option<ResetPlatform>,
     prepared: Option<ResetPrepared>,
     claim: Option<ProgrammingClaim>,
-    owner: Option<Owner<Mmio>>,
+    owner: Option<Owner<Count>>,
 }
 impl Pins {
     fn new(reset: ResetPlatform) -> Self {
@@ -512,7 +592,7 @@ impl Pins {
     }
 }
 struct Armed {
-    core: Core<Mmio>,
+    core: Core<Count>,
     _pins: Pins,
 }
 enum Slot {
@@ -553,7 +633,7 @@ fn admit(fdt: &fdt::Fdt<'_>) -> Result<Option<Admission>, &'static str> {
     Ok(Some(Admission { reset }))
 }
 fn fresh_counter(
-    owner: &mut Owner<Mmio>,
+    owner: &mut Owner<Count>,
     initial: Snapshot,
     start: u64,
 ) -> Result<(u64, Snapshot), &'static str> {
@@ -585,6 +665,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
         return Ok(false);
     };
     let modem_session = modem_session_ms(fdt)?;
+    let deadline_only = fdt.find_node("/chosen").is_some_and(|c| c.property("dross,deadline-guard").is_some());
     {
         let mut slot = BOOT.lock();
         if !matches!(*slot, Slot::Empty) {
@@ -601,7 +682,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
         // SAFETY: descriptor admission and unique programming claim above.
         let io =
             unsafe { Mmio::new(mapped, wdt::BASE, wdt::BYTES) }.map_err(|_| "watchdog mapping")?;
-        pins.owner = Some(Owner::new(io));
+        pins.owner = Some(Owner::new(Count::Hardware(io)));
         if pins
             .owner
             .as_mut()
@@ -612,6 +693,11 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
             != 0
         {
             return Err("inherited watchdog is active");
+        }
+        if deadline_only {
+            // The hardware has been read, found off, and is left alone from here: the claim keeps everyone else
+            // off its page too.
+            pins.owner = Some(Owner::new(Count::Deadline { words: [0; 6], since: crate::time::now_ns(), count: 0 }));
         }
         pins.prepared = Some(super::qcom_recovery::prepare_reset_admitted(
             pins.reset.as_ref().unwrap(),
@@ -629,8 +715,13 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
             .arm(profile, &permit)
             .map_err(|_| "watchdog arm/readback")?;
         let sample_start = crate::time::now_ns();
-        let (sampled, snapshot) =
-            fresh_counter(pins.owner.as_mut().unwrap(), initial, sample_start)?;
+        let (sampled, snapshot) = if deadline_only {
+            // Nothing to qualify: one later sample, for the same records as a probe's.
+            let owner = pins.owner.as_mut().unwrap();
+            (crate::time::now_ns(), owner.snapshot().map_err(|_| "deadline guard sample")?)
+        } else {
+            fresh_counter(pins.owner.as_mut().unwrap(), initial, sample_start)?
+        };
         crate::println!(
             "qcom-probe-guard: enable={:08x} bark={} bite={} initial={} sampled={} elapsed_ns={}",
             snapshot.enable,
@@ -679,6 +770,19 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
         Ok(())
     })
     .map_err(|_| "finite guard activation")?;
+    if deadline_only {
+        with_core(|core| {
+            core.kernel_feeds = true;
+            // Nothing has to be given a session: the modem's and USB's steps are admitted for as long as the phone is up.
+            core.modem_span = u64::MAX;
+            core.usb_span = u64::MAX;
+            Ok(())
+        })
+        .map_err(|_| "normal-use activation")?;
+        KERNEL_FEEDS.store(true, Ordering::Release);
+        crate::println!("qcom-probe-guard: normal use: hardware watchdog not armed; operations keep their deadlines; hold power 12 s to reset");
+        return Ok(true);
+    }
     crate::println!("qcom-probe-guard: armed fixed15/18; only completed touch polls pet, for 60 s");
     if let Some(ms) = modem_session {
         with_core(|core| core.allow_modem_service(ms * 1_000_000)).map_err(|_| "modem session admission")?;
@@ -699,12 +803,40 @@ fn modem_session_ms(fdt: &fdt::Fdt<'_>) -> Result<Option<u64>, &'static str> {
     }
     Ok(Some(ms))
 }
-fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T, Error> {
+fn with_core<T>(f: impl FnOnce(&mut Core<Count>) -> Result<T, Error>) -> Result<T, Error> {
     let mut slot = BOOT.lock();
     match &mut *slot {
         Slot::Armed(armed) => f(&mut armed.core),
         _ => Err(Error::NotSupported),
     }
+}
+/// From the timer interrupt, on any CPU: renews the deadline guard's counter. Does nothing unless the image asked
+/// for normal use.
+pub(super) fn kernel_feed(now: u64) {
+    if !KERNEL_FEEDS.load(Ordering::Acquire) || now < NEXT_FEED_NS.load(Ordering::Acquire) {
+        return;
+    }
+    // The interrupt may have landed on a CPU that is inside the guard: look again shortly rather than wait for it.
+    let Some(mut slot) = BOOT.try_lock() else {
+        NEXT_FEED_NS.store(now + FEED_RETRY_NS, Ordering::Release);
+        return;
+    };
+    if let Slot::Armed(armed) = &mut *slot {
+        // The clock may have moved since the caller read it, and `health` refuses a time before its last.
+        let now = crate::time::now_ns();
+        if armed.core.feed(now).is_err() {
+            KERNEL_FEEDS.store(false, Ordering::Release);
+            drop(slot);
+            crate::println!("qcom-probe-guard: the guard faulted; guarded operations are refused until a reset");
+            return;
+        }
+    }
+    NEXT_FEED_NS.store(now + FEED_LOOK_NS, Ordering::Release);
+}
+/// When the timer must fire next for the feed, on the boot clock; `u64::MAX` outside normal use. An idle CPU
+/// with no other deadline would otherwise never take another timer interrupt.
+pub(super) fn kernel_feed_due() -> u64 {
+    if KERNEL_FEEDS.load(Ordering::Acquire) { NEXT_FEED_NS.load(Ordering::Acquire) } else { u64::MAX }
 }
 pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     CLAIMED.load(Ordering::Acquire)

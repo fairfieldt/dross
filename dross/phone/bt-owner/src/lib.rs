@@ -1,21 +1,32 @@
 //! The phone's Bluetooth owner after the WCN3990 start-up (phone/plans/bluetooth.md, stage 6).
 //!
 //! qca-bt starts the controller and hands over its [`Link`]; from there the owner runs the shared
-//! service of `oscar-bluetooth-control`: [`HostBackend`] (bt-host) over [`PhoneLink`], wrapped in
-//! a [`Controller`], polled from one loop. [`run`] is the first image's finite use of it, through
-//! the service's own requests as a managing client would make them: wait for power on (the
-//! host's start-up), one Discover with a passive LE-only configuration of [`SCAN_MS`], read its
-//! pages, then SetPower(false), which resets the controller and leaves it idle. The caller then
-//! shuts the chip down (pre-shutdown command and power-off byte).
+//! service of `oscar-bluetooth-control`: [`Phone`] (bt-host's [`HostBackend`] over [`PhoneLink`]),
+//! wrapped in a [`Controller`], polled from one loop. Two finite uses of it:
 //!
-//! Receive only. Discovery is configured passive with no inquiry, and [`PhoneLink`] passes only
-//! the commands of start-up, the event masks, the random address and a passive scan; any other
-//! command, and all ACL data, is refused and fails the run. Nothing advertises, connects or sends
-//! a scan request.
+//! - [`run`] (btcheck stage 4) drives the service itself, as a managing client would: wait for
+//!   power on (the host's start-up), one Discover with a passive LE-only configuration of
+//!   [`SCAN_MS`], read its pages, then SetPower(false), which resets the controller and leaves it
+//!   idle.
+//! - [`Serve`] (btcheck stage 5) leaves that to a client of `bluetooth/control` through the
+//!   broker: the host starts with the radio off, and the client powers it on, discovers and powers
+//!   it off. The owner ends when the client has done that and gone, or at [`SESSION_MS`], powering
+//!   off itself if the client did not.
+//!
+//! Either way the caller then shuts the chip down (pre-shutdown command and power-off byte).
+//!
+//! [`radio`] is the long-lived owner (btd): one process for a whole session, the controller
+//! powered only while Bluetooth is on, with the same service, refusals and link.
+//!
+//! Receive only, at two levels. [`Phone`] refuses Pair, Confirm, Connect and Disconnect with
+//! Denied before the host sees them, and its discovery is passive with no inquiry; no request can
+//! ask for an active scan. Under it, [`PhoneLink`] passes only the commands of start-up, the event
+//! masks, the random address and a passive scan; any other command, and all ACL data, is refused
+//! and fails the run. Nothing advertises, connects or sends a scan request.
 //!
 //! Privacy (plan section 5): discovery holds nearby devices' addresses and names in memory, in
-//! the backend and in the pages read here. Nothing of them is printed or kept: the output is
-//! counts and signal strength only, from the discovery's own counts (bt-host's
+//! the backend and in the pages read here or by a client. Nothing of them is printed or kept: the
+//! output is counts and signal strength only, from the discovery's own counts (bt-host's
 //! `DiscoveryComplete`, passed on in bluetooth-control's `Notice::Discovered`) and the number of
 //! devices in the pages. [`Summary`] holds no address, name or advertising data, and the device
 //! list is cleared by the power-off.
@@ -28,8 +39,10 @@ use bt_host::{
     hci::{PacketType as HciType, op},
 };
 use oscar_bluetooth_control::{
-    BackendKind, DiscoverRequest, DiscoveryState, MAX_DISCOVERED, Power, Transport,
+    BackendKind, Description, DeviceId, DiscoverRequest, DiscoveryState, Error, MAX_DISCOVERED, Pairing, Power,
+    Result as BtResult, Transport,
     host::{self, HostBackend, Link as _, Notice},
+    operation,
     service::{Authority, Backend, Controller},
     wire::{Reply, Request},
 };
@@ -47,6 +60,10 @@ const READY_MS: u64 = 2000;
 const SCAN_SLACK_MS: u64 = 2000;
 /// For the power-off's reset and start-up.
 const POWER_OFF_MS: u64 = 1000;
+/// [`Serve`]: from the first UART byte to the end of the client's session. A session takes about
+/// 5.5 s after HCI ready (1.2 s): power on, the scan, the pages, power off. With the forced
+/// power-off and the shutdown after it, the owner is done within 11.5 s of the first byte.
+pub const SESSION_MS: u64 = 8500;
 
 /// What every discovery here runs: LE only, passive (LE_Scan_Type 0: no scan requests), no
 /// inquiry. Interval and window as bt-host's default (60 ms, 30 ms).
@@ -91,39 +108,73 @@ pub struct LinkCounts {
     pub error: Option<String>,
 }
 
+/// Where a [`PhoneLink`] finds the qca-bt link: borrowed for one finite run (btcheck), or owned for
+/// one power-on of the long-lived owner ([`radio`]), which takes it back for the shutdown.
+pub trait Hold {
+    type Port: Port;
+    /// None once the link has been taken back.
+    fn get(&mut self) -> Option<&mut Link<Self::Port>>;
+}
+impl<P: Port> Hold for &mut Link<P> {
+    type Port = P;
+    fn get(&mut self) -> Option<&mut Link<P>> {
+        Some(&mut **self)
+    }
+}
+impl<P: Port> Hold for Option<Link<P>> {
+    type Port = P;
+    fn get(&mut self) -> Option<&mut Link<P>> {
+        self.as_mut()
+    }
+}
+
 /// bluetooth-control's [`host::Link`] over the qca-bt link: packets without H4 type bytes, in-band
 /// sleep inside. Refuses every packet but the receive-only commands. `random` fills its buffer from the kernel's entropy and says whether it
 /// could.
-pub struct PhoneLink<'a, P: Port, R: FnMut(&mut [u8]) -> bool> {
-    link: &'a mut Link<P>,
+pub struct PhoneLink<K, R> {
+    link: K,
     random: R,
     pub counts: LinkCounts,
 }
 
-impl<'a, P: Port, R: FnMut(&mut [u8]) -> bool> PhoneLink<'a, P, R>
+impl<K: Hold, R> PhoneLink<K, R>
 where
-    P::Error: core::fmt::Debug,
+    <K::Port as Port>::Error: core::fmt::Debug,
 {
-    pub fn new(link: &'a mut Link<P>, random: R) -> Self {
+    pub fn new(link: K, random: R) -> Self {
         Self { link, random, counts: LinkCounts::default() }
     }
-    pub fn port(&mut self) -> &mut P {
-        self.link.port()
-    }
-    pub fn now_ns(&mut self) -> u64 {
-        self.link.port().now_us().saturating_mul(1000)
-    }
     /// Keeps the first error; from then on the link is not used and [`host::Link::failed`] is true.
-    fn latch(&mut self, e: LinkError<P::Error>) {
+    fn latch(&mut self, e: LinkError<<K::Port as Port>::Error>) {
         if self.counts.error.is_none() {
             self.counts.error = Some(format!("{e:?}"));
         }
     }
 }
 
-impl<P: Port, R: FnMut(&mut [u8]) -> bool> host::Link for PhoneLink<'_, P, R>
+impl<P: Port, R> PhoneLink<&mut Link<P>, R> {
+    pub fn port(&mut self) -> &mut P {
+        self.link.port()
+    }
+    pub fn now_ns(&mut self) -> u64 {
+        self.link.port().now_us().saturating_mul(1000)
+    }
+}
+
+impl<P: Port, R> PhoneLink<Option<Link<P>>, R> {
+    /// The port, while the link is here.
+    pub fn port(&mut self) -> Option<&mut P> {
+        self.link.as_mut().map(Link::port)
+    }
+    /// The link, for the shutdown; nothing is sent or received after this.
+    pub fn take(&mut self) -> Option<Link<P>> {
+        self.link.take()
+    }
+}
+
+impl<K: Hold, R: FnMut(&mut [u8]) -> bool> host::Link for PhoneLink<K, R>
 where
-    P::Error: core::fmt::Debug,
+    <K::Port as Port>::Error: core::fmt::Debug,
 {
     fn send(&mut self, kind: HciType, packet: &[u8]) -> bool {
         if !receive_only(kind, packet) {
@@ -140,7 +191,8 @@ where
         if self.counts.error.is_some() {
             return false;
         }
-        match self.link.send(PacketType::Command, packet) {
+        let Some(link) = self.link.get() else { return false };
+        match link.send(PacketType::Command, packet) {
             Ok(()) => {
                 if u16::from_le_bytes([packet[0], packet[1]]) == op::LE_SET_RANDOM_ADDRESS {
                     self.counts.random_address_sent = true;
@@ -159,7 +211,8 @@ where
     }
     fn recv(&mut self) -> Option<(HciType, Vec<u8>)> {
         while self.counts.error.is_none() {
-            match self.link.recv() {
+            let link = self.link.get()?;
+            match link.recv() {
                 Ok(Some((PacketType::Event, bytes))) => return Some((HciType::Event, bytes)),
                 Ok(Some((PacketType::Acl, bytes))) => return Some((HciType::Acl, bytes)),
                 // Nothing else is for the host.
@@ -180,6 +233,87 @@ where
     /// The latched link or UART error.
     fn failed(&self) -> bool {
         self.counts.error.is_some()
+    }
+}
+
+/// bluetooth-control's backend on this phone: bt-host over the receive-only link, with a passive
+/// LE-only discovery. Pair, Confirm, Connect and Disconnect would make the radio transmit, so they
+/// are refused with Denied (and counted) before the host sees them; the description offers
+/// discovery and power only.
+pub struct Phone<L: host::Link> {
+    host: HostBackend<L>,
+    /// Requests refused with Denied.
+    pub denied: u32,
+}
+
+impl<L: host::Link> Phone<L> {
+    pub fn new(link: L) -> Self {
+        Self::with_discovery(link, passive())
+    }
+    /// [`Phone::new`] passes [`passive`]; tests pass others, to show the link refusing them.
+    fn with_discovery(link: L, config: DiscoveryConfig) -> Self {
+        Self { host: HostBackend::new(link, BackendKind::QualcommWcn3990, None).with_discovery(config), denied: 0 }
+    }
+    pub fn link(&mut self) -> &mut L {
+        self.host.link()
+    }
+    pub fn poll(&mut self, now: u64) {
+        self.host.poll(now)
+    }
+    pub fn notices(&mut self) -> Vec<Notice> {
+        self.host.notices()
+    }
+    /// A procedure runs (start-up, a reset, a discovery): poll soon.
+    pub fn busy(&self) -> bool {
+        self.host.busy()
+    }
+    fn deny(&mut self) -> BtResult<()> {
+        self.denied += 1;
+        Err(Error::Denied)
+    }
+}
+
+impl<L: host::Link> Backend for Phone<L> {
+    fn description(&self) -> Description {
+        let mut d = self.host.description();
+        d.operations &= operation::DISCOVER | operation::POWER;
+        d
+    }
+    fn power(&self) -> Power {
+        self.host.power()
+    }
+    fn address(&self) -> Option<[u8; 6]> {
+        self.host.address()
+    }
+    fn set_power(&mut self, on: bool, now: u64) -> BtResult<()> {
+        self.host.set_power(on, now)
+    }
+    fn start_discovery(&mut self, now: u64) -> BtResult<()> {
+        self.host.start_discovery(now)
+    }
+    fn discovery(&self) -> (DiscoveryState, &[oscar_bluetooth_control::Device]) {
+        self.host.discovery()
+    }
+    fn pair(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
+        self.deny()
+    }
+    fn pairing(&self) -> Pairing {
+        Pairing::IDLE
+    }
+    fn confirm(&mut self, _: bool, _: u64) -> BtResult<()> {
+        self.deny()
+    }
+    fn connect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
+        self.deny()
+    }
+    fn disconnect(&mut self, _: DeviceId, _: u64) -> BtResult<()> {
+        self.deny()
+    }
+    fn forget(&mut self, id: DeviceId) -> BtResult<()> {
+        self.host.forget(id)
+    }
+    fn devices(&self) -> Vec<oscar_bluetooth_control::Device> {
+        self.host.devices()
     }
 }
 
@@ -224,22 +358,128 @@ pub trait Env<P: Port> {
     fn idle(&mut self, port: &mut P);
     /// One console line (the kernel adds the program's prefix).
     fn line(&mut self, text: &str);
-    /// Answer `bluetooth/control` clients, if this run has any.
-    fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) {
+    /// [`Serve`]: answer `bluetooth/control` clients; returns how many are connected.
+    fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) -> usize {
         let _ = controller;
+        0
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
-    /// The host's start-up finished (power on).
+    /// The host's start-up finished.
     pub ready: bool,
+    /// From the first UART byte to the host's start-up being done.
+    pub ready_ms: Option<u64>,
     pub summary: Option<Summary>,
     /// SetPower(false) finished: the controller was reset and is idle.
     pub powered_off: bool,
     pub link: LinkCounts,
+    /// [`Serve`]: requests refused with Denied (pairing and connections).
+    pub denied: u32,
     /// The first failure, as the result line names it.
     pub failed: Option<&'static str>,
+}
+
+const MS: u64 = 1_000_000;
+
+/// A discovery's counts as `Notice::Discovered` gives them.
+#[derive(Clone, Copy)]
+struct Found {
+    le: usize,
+    classic: usize,
+    reports: u32,
+    rssi: RssiHistogram,
+    no_rssi: u32,
+}
+
+type PhoneController<'a, P, R> = Controller<Phone<PhoneLink<&'a mut Link<P>, R>>>;
+
+/// Moves packets, then reads the host's notices: prints the controller's lines at the first
+/// Ready, keeps a discovery's counts, and reports a host failure. Then checks the link: a refused
+/// packet or a link error ends the run. True if the run must end.
+fn advance<P, R, E>(c: &mut PhoneController<'_, P, R>, env: &mut E, out: &mut Outcome, begin_us: u64, found: &mut Option<Found>) -> bool
+where
+    P: Port,
+    P::Error: core::fmt::Debug,
+    R: FnMut(&mut [u8]) -> bool,
+    E: Env<P>,
+{
+    let now = c.backend().link().now_ns();
+    c.backend().poll(now);
+    let mut fatal = false;
+    for notice in c.backend().notices() {
+        match notice {
+            Notice::Ready(info) if !out.ready => {
+                out.ready = true;
+                let ready_ms = (now / 1000).saturating_sub(begin_us) / 1000;
+                out.ready_ms = Some(ready_ms);
+                let v = info.version;
+                env.line(&format!(
+                    "HCI {} rev {:04x}, LMP {} sub {:04x}, manufacturer {:04x}",
+                    v.hci_version, v.hci_subversion, v.lmp_version, v.lmp_subversion, v.company_id
+                ));
+                env.line(&format!(
+                    "LE ACL {} bytes x {}{}",
+                    info.le_buffer.acl_length,
+                    info.le_buffer.acl_packets,
+                    if info.shared_buffers { " (shared buffers)" } else { "" }
+                ));
+                env.line(&format!("HCI ready {ready_ms} ms after the first UART byte"));
+            }
+            // A later start-up: power on or off.
+            Notice::Ready(_) => {}
+            Notice::Discovered { le, classic, reports, rssi, rssi_unavailable } => {
+                *found = Some(Found { le, classic, reports, rssi, no_rssi: rssi_unavailable })
+            }
+            // A failed link is reported below with its error.
+            Notice::Failed(f) => {
+                if !c.backend().link().failed() {
+                    env.line(&format!("host failed at {:?}: {:?}", f.step, f.kind));
+                    out.failed.get_or_insert("host");
+                }
+                fatal = true;
+            }
+        }
+    }
+    fatal | link_fatal(&c.backend().link().counts, env, out)
+}
+
+/// A refused packet or a link error: printed once, as the run ends.
+fn link_fatal<P: Port, E: Env<P>>(counts: &LinkCounts, env: &mut E, out: &mut Outcome) -> bool {
+    let mut fatal = false;
+    if counts.refused > 0 {
+        env.line(&format!(
+            "refused {} packets that are not receive-only, first opcode {:04x}",
+            counts.refused,
+            counts.first_refused.unwrap_or(0)
+        ));
+        out.failed.get_or_insert("receive-only rule");
+        fatal = true;
+    }
+    if let Some(e) = &counts.error {
+        env.line(&format!("link failed {e}"));
+        out.failed.get_or_insert("link");
+        fatal = true;
+    }
+    fatal
+}
+
+/// A completed discovery's summary from its notice and its pages; the failure, if its counts are
+/// not those of a passive LE scan that heard something.
+fn judge(summary: Summary, found: Found, mut line: impl FnMut(&str)) -> Option<&'static str> {
+    line(&summary.line());
+    if found.le != summary.devices as usize || found.classic != 0 {
+        line(&format!("discovery notice differs: {} LE, {} BR/EDR devices", found.le, found.classic));
+        Some("scan")
+    } else if summary.classic != 0 {
+        Some("scan")
+    } else if summary.reports == 0 {
+        // With devices nearby, none heard is the radio or its clock (plan stage 6).
+        Some("no advertising report")
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,8 +488,6 @@ enum Phase {
     Scan { since: u64, deadline: u64, generation: u64 },
     PowerOff { deadline: u64 },
 }
-
-const MS: u64 = 1_000_000;
 
 /// Power on, one passive discovery, power off, through the service. `link` is the qca-bt link
 /// after start-up; `begin_us` the port time of the first UART byte, for the HCI ready line.
@@ -260,72 +498,17 @@ where
     R: FnMut(&mut [u8]) -> bool,
     E: Env<P>,
 {
-    let backend =
-        HostBackend::new(PhoneLink::new(link, random), BackendKind::QualcommWcn3990, None).with_discovery(passive());
-    let mut c = Controller::new(backend);
+    let mut c = Controller::new(Phone::new(PhoneLink::new(link, random)));
     let mut out = Outcome::default();
     let start = c.backend().link().now_ns();
     let mut phase = Phase::PowerOn { deadline: start + READY_MS * MS };
-    let mut discovered = None;
+    let mut found = None;
     loop {
-        let now = c.backend().link().now_ns();
-        c.backend().poll(now);
         // Host, link and receive-only failures end the run; the others still power off.
-        let mut fatal = false;
-        for notice in c.backend().notices() {
-            match notice {
-                Notice::Ready(info) if !out.ready => {
-                    out.ready = true;
-                    let v = info.version;
-                    env.line(&format!(
-                        "HCI {} rev {:04x}, LMP {} sub {:04x}, manufacturer {:04x}",
-                        v.hci_version, v.hci_subversion, v.lmp_version, v.lmp_subversion, v.company_id
-                    ));
-                    env.line(&format!(
-                        "LE ACL {} bytes x {}{}",
-                        info.le_buffer.acl_length,
-                        info.le_buffer.acl_packets,
-                        if info.shared_buffers { " (shared buffers)" } else { "" }
-                    ));
-                    env.line(&format!(
-                        "HCI ready {} ms after the first UART byte",
-                        (now / 1000).saturating_sub(begin_us) / 1000
-                    ));
-                }
-                // The power-off's start-up.
-                Notice::Ready(_) => {}
-                Notice::Discovered { le, classic, reports, rssi, rssi_unavailable } => {
-                    discovered = Some((le, classic, reports, rssi, rssi_unavailable))
-                }
-                // A failed link is reported below with its error.
-                Notice::Failed(f) => {
-                    if !c.backend().link().failed() {
-                        env.line(&format!("host failed at {:?}: {:?}", f.step, f.kind));
-                        out.failed.get_or_insert("host");
-                    }
-                    fatal = true;
-                }
-            }
-        }
-        env.serve(&mut c);
-        let counts = &c.backend().link().counts;
-        if counts.refused > 0 {
-            env.line(&format!(
-                "refused {} packets that are not receive-only, first opcode {:04x}",
-                counts.refused,
-                counts.first_refused.unwrap_or(0)
-            ));
-            out.failed.get_or_insert("receive-only rule");
-            fatal = true;
-        }
-        if let Some(e) = &counts.error {
-            env.line(&format!("link failed {e}"));
-            out.failed.get_or_insert("link");
-            fatal = true;
-        }
-        if fatal {
+        if advance(&mut c, env, &mut out, begin_us, &mut found) {
             break;
         }
+        let now = c.backend().link().now_ns();
         match phase {
             Phase::PowerOn { deadline } => {
                 if c.status().power == Power::On {
@@ -363,21 +546,20 @@ where
                         out.failed = Some("discover");
                         break;
                     };
-                    let Some((le, classic, reports, rssi, no_rssi)) = discovered else {
+                    let Some(f) = found else {
                         env.line("no discovery notice");
                         out.failed = Some("scan");
                         break;
                     };
-                    let summary = Summary { elapsed_ms: (now - since) / MS, reports, rssi, no_rssi, ..summary };
-                    env.line(&summary.line());
-                    if le != summary.devices as usize || classic != 0 {
-                        env.line(&format!("discovery notice differs: {le} LE, {classic} BR/EDR devices"));
-                        out.failed.get_or_insert("scan");
-                    } else if summary.classic != 0 {
-                        out.failed.get_or_insert("scan");
-                    } else if summary.reports == 0 {
-                        // With devices nearby, none heard is the radio or its clock (plan stage 6).
-                        out.failed.get_or_insert("no advertising report");
+                    let summary = Summary {
+                        elapsed_ms: (now - since) / MS,
+                        reports: f.reports,
+                        rssi: f.rssi,
+                        no_rssi: f.no_rssi,
+                        ..summary
+                    };
+                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
+                        out.failed.get_or_insert(step);
                     }
                     out.summary = Some(summary);
                     match c.handle(Authority::Manage, Request::SetPower(false), now) {
@@ -449,6 +631,234 @@ fn summarise<B: Backend>(c: &mut Controller<B>, generation: u64, now: u64) -> Op
         classic,
     })
 }
+
+/// btcheck stage 5: the owner serves `bluetooth/control` and a client drives it. The host starts
+/// with the radio off (reset, idle, no random address). A client powers it on, which sets a fresh
+/// random address, discovers and powers it off; the owner prints the discovery's counts as [`run`]
+/// does. The session is done when power is off after a completed discovery and no client is
+/// connected. At [`SESSION_MS`] after the first UART byte the owner ends it, powering off itself if
+/// the radio is not off, and the run fails at "client".
+///
+/// [`Serve::step`] is one pass of the loop, so tests can run a client between passes; [`Serve::run`]
+/// loops it with [`Env::idle`].
+pub struct Serve<'a, P: Port, R: FnMut(&mut [u8]) -> bool>
+where
+    P::Error: core::fmt::Debug,
+{
+    c: PhoneController<'a, P, R>,
+    out: Outcome,
+    begin_us: u64,
+    /// ns, port time.
+    session_end: u64,
+    found: Option<Found>,
+    /// When the newest discovery was first seen running, and its counts once complete.
+    scan_since: Option<u64>,
+    /// Once the session ran out: the forced power-off's deadline, and whether the host took it.
+    closing: Option<(u64, bool)>,
+}
+
+impl<'a, P, R> Serve<'a, P, R>
+where
+    P: Port,
+    P::Error: core::fmt::Debug,
+    R: FnMut(&mut [u8]) -> bool,
+{
+    pub fn new(link: &'a mut Link<P>, random: R, begin_us: u64) -> Self {
+        Self::with_backend(Phone::new(PhoneLink::new(link, random)), begin_us)
+    }
+    fn with_backend(backend: Phone<PhoneLink<&'a mut Link<P>, R>>, begin_us: u64) -> Self {
+        let mut c = Controller::new(backend);
+        let now = c.backend().link().now_ns();
+        // Before the first poll: the host's start-up ends with the radio off.
+        let _ = c.backend().set_power(false, now);
+        Self {
+            c,
+            out: Outcome::default(),
+            begin_us,
+            session_end: begin_us.saturating_mul(1000) + SESSION_MS * MS,
+            found: None,
+            scan_since: None,
+            closing: None,
+        }
+    }
+    /// The service as clients reach it.
+    pub fn controller(&mut self) -> &mut PhoneController<'a, P, R> {
+        &mut self.c
+    }
+    pub fn port(&mut self) -> &mut P {
+        self.c.backend().link().port()
+    }
+
+    fn finish(&mut self) -> Option<Outcome> {
+        let mut out = core::mem::take(&mut self.out);
+        out.link = self.c.backend().link().counts.clone();
+        out.denied = self.c.backend().denied;
+        Some(out)
+    }
+
+    /// One pass: move packets, serve clients, follow the session. Some when the owner is done.
+    pub fn step<E: Env<P>>(&mut self, env: &mut E) -> Option<Outcome> {
+        if advance(&mut self.c, env, &mut self.out, self.begin_us, &mut self.found) {
+            return self.finish();
+        }
+        let clients = env.serve(&mut self.c);
+        // A request that broke the link is caught here, before the next poll.
+        if link_fatal(&self.c.backend().link().counts, env, &mut self.out) {
+            return self.finish();
+        }
+        let now = self.c.backend().link().now_ns();
+        let status = self.c.status();
+        match status.discovery {
+            DiscoveryState::Running if self.scan_since.is_none() => self.scan_since = Some(now),
+            DiscoveryState::Complete => {
+                if let (Some(since), Some(f)) = (self.scan_since.take(), self.found.take()) {
+                    let devices = self.c.backend().discovery().1;
+                    let le = devices.iter().filter(|d| d.id.transport == Transport::Le).count() as u32;
+                    let summary = Summary {
+                        elapsed_ms: (now - since) / MS,
+                        reports: f.reports,
+                        devices: le,
+                        capped: devices.len() >= MAX_DISCOVERED,
+                        rssi: f.rssi,
+                        no_rssi: f.no_rssi,
+                        classic: devices.len() as u32 - le,
+                    };
+                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
+                        self.out.failed.get_or_insert(step);
+                    }
+                    if !self.c.backend().link().counts.random_address_sent {
+                        env.line("scanned without a random address");
+                        self.out.failed.get_or_insert("random address");
+                    }
+                    self.out.summary = Some(summary);
+                }
+            }
+            DiscoveryState::Failed if self.scan_since.take().is_some() => {
+                env.line("discovery failed");
+                self.out.failed.get_or_insert("scan");
+            }
+            _ => {}
+        }
+        if let Some((deadline, asked)) = self.closing {
+            if status.power == Power::Off && asked {
+                self.out.powered_off = true;
+                env.line("power off: controller reset, idle");
+                return self.finish();
+            }
+            if now > deadline {
+                env.line(&format!("power off not done in {POWER_OFF_MS} ms"));
+                self.out.failed.get_or_insert("power off");
+                return self.finish();
+            }
+            if !asked {
+                // The host refuses a reset while a procedure runs (a scan): ask again next pass.
+                match self.c.handle(Authority::Manage, Request::SetPower(false), now) {
+                    Ok(_) => self.closing = Some((deadline, true)),
+                    Err(Error::WouldBlock) => {}
+                    Err(e) => {
+                        env.line(&format!("SetPower(false) refused {e:?}"));
+                        self.out.failed.get_or_insert("power off");
+                        return self.finish();
+                    }
+                }
+            }
+            return None;
+        }
+        if self.out.summary.is_some() && status.power == Power::Off && clients == 0 {
+            self.out.powered_off = true;
+            env.line("power off: controller reset, idle");
+            if self.c.backend().denied > 0 {
+                env.line(&format!("denied {} pair and connect requests", self.c.backend().denied));
+            }
+            return self.finish();
+        }
+        if now > self.session_end {
+            env.line(&format!(
+                "session not done {SESSION_MS} ms after the first UART byte: {}",
+                if !self.out.ready {
+                    "host not ready"
+                } else if self.out.summary.is_none() {
+                    "no discovery"
+                } else if status.power != Power::Off {
+                    "radio not powered off"
+                } else {
+                    "client still connected"
+                }
+            ));
+            self.out.failed.get_or_insert("client");
+            if status.power == Power::Off {
+                self.out.powered_off = true;
+                return self.finish();
+            }
+            self.closing = Some((now + POWER_OFF_MS * MS, false));
+        }
+        None
+    }
+
+    /// Steps until done, idling between passes.
+    pub fn run<E: Env<P>>(mut self, env: &mut E) -> Outcome {
+        loop {
+            if let Some(out) = self.step(env) {
+                return out;
+            }
+            env.idle(self.port());
+        }
+    }
+}
+
+/// The batch acceptance result (plan section 7, "Acceptance runs"): two lines, each short enough
+/// for one row of the phone's console with btcheck's prefix, so a camera frame shows them whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Accept<'s> {
+    /// The run's first failure (btcheck's verdict), if any.
+    pub failed: Option<&'s str>,
+    pub ready_ms: Option<u64>,
+    pub summary: Option<Summary>,
+    /// UART_RECV counters at the end of the run: overrun and framing errors since attach.
+    pub overrun: Option<u64>,
+    pub framing: Option<u64>,
+}
+
+impl Accept<'_> {
+    /// The step the run failed at: btcheck's verdict, else no HCI ready, no scan, the UART
+    /// counters unread or an overrun.
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.or(if self.ready_ms.is_none() {
+            Some("ready")
+        } else if self.summary.is_none() {
+            Some("scan")
+        } else {
+            match (self.overrun, self.framing) {
+                (Some(0), Some(_)) => None,
+                (Some(_), Some(_)) => Some("overrun"),
+                _ => Some("uart counters"),
+            }
+        })
+    }
+    pub fn passed(&self) -> bool {
+        self.failure().is_none()
+    }
+    /// `BT-ACCEPT PASS ready=NNNNms reports=R devices=D` and `BT-ACCEPT rssi=A/B/C overrun=0
+    /// framing=F` (RSSI per report: min/median to 5 dB/max, or `none`); or `BT-ACCEPT FAIL at STEP`.
+    /// A run passes only with no failure, HCI ready, a summary and no overrun.
+    pub fn lines(&self) -> Vec<String> {
+        let (Some(ready), Some(s), Some(overrun), Some(framing), None) =
+            (self.ready_ms, self.summary, self.overrun, self.framing, self.failure())
+        else {
+            return alloc::vec![format!("BT-ACCEPT FAIL at {}", self.failure().unwrap_or("uart counters"))];
+        };
+        let rssi = match (s.rssi.min, s.rssi.median(), s.rssi.max) {
+            (Some(min), Some(median), Some(max)) => format!("{min}/{median}/{max}"),
+            _ => String::from("none"),
+        };
+        alloc::vec![
+            format!("BT-ACCEPT PASS ready={ready}ms reports={} devices={}", s.reports, s.devices),
+            format!("BT-ACCEPT rssi={rssi} overrun={overrun} framing={framing}"),
+        ]
+    }
+}
+
+pub mod radio;
 
 #[cfg(test)]
 mod tests;

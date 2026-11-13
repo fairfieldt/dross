@@ -3,15 +3,17 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
-//! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
+//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
+//! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
 //! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
-//! status services of its `services` view and an optional `wifi` view holding `wifi/control`.
+//! status services of its `services` view, an optional `wifi` view holding `wifi/control`, and an optional `volume`, the
+//! audio service's control endpoint.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -28,13 +30,14 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY, LAUNCHER_TRAY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_TRAY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -59,12 +62,16 @@ struct Entry {
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
     helper: Option<&'static str>,
+    /// It gets its own playback stream, when the launcher has the audio service.
+    audio: bool,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
 const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
+const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +83,12 @@ const ENTRIES: &[Entry] = &[
     Entry {
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
-        services: &[], helper: None,
+        services: &[], helper: None, audio: false,
+    },
+    Entry {
+        command: "gps", module: "module/oscar-gps", name: m::gps,
+        size: (340, 300), environment: Environment::Native, gpu: false,
+        services: &[LOCATION], helper: None, audio: false,
     },
     Entry {
         command: "terminal",
@@ -87,6 +99,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "notepad",
@@ -97,6 +110,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "six",
@@ -107,6 +121,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[SOURCE],
         helper: Some("six-run"),
+        audio: false,
     },
     Entry {
         command: "scrawl",
@@ -117,6 +132,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "oscar chat",
@@ -127,6 +143,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "doom",
@@ -137,6 +154,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "quake",
@@ -147,6 +165,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: true,
     },
     Entry {
         command: "quake-wgpu",
@@ -157,6 +176,7 @@ const ENTRIES: &[Entry] = &[
         gpu: true,
         services: &[ASSETS, DATAGRAM],
         helper: None,
+        audio: false,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -169,6 +189,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: true,
     },
     Entry {
         command: "lichess",
@@ -179,6 +200,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "webb3",
@@ -189,6 +211,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES, NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "python",
@@ -199,6 +222,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "controls",
@@ -209,6 +233,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
 ];
 /// A program that can be started, from either list.
@@ -222,6 +247,7 @@ struct App {
     gpu: bool,
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
+    audio: bool,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -234,6 +260,7 @@ impl App {
             gpu: entry.gpu,
             services: entry.services.to_vec(),
             helper: entry.helper,
+            audio: entry.audio,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -259,10 +286,13 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
-                    Reach::Linux | Reach::Gpu => None,
+                    Reach::Microphone => Some(MICROPHONE),
+                    Reach::Location => Some(LOCATION),
+                    Reach::Linux | Reach::Gpu | Reach::Audio => None,
                 })
                 .collect(),
             helper,
+            audio: line.reach.contains(&Reach::Audio),
         }
     }
 }
@@ -276,6 +306,8 @@ const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     pending_hot_key: bool,
+    /// Commands tapped on Home, not yet started.
+    pending_open: Vec<String>,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -283,6 +315,8 @@ struct Desktop<'a> {
     grants: Vec<(String, Handle)>,
     /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
     grants_wifi: Option<Handle>,
+    /// The system volume's control endpoint, where the session gives one, until the tray has it.
+    grants_volume: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -294,6 +328,26 @@ struct Desktop<'a> {
     checked_exits: CheckedExits,
 }
 impl Desktop<'_> {
+    /// A fresh playback stream from the audio service's factory, or none: the
+    /// program then runs silent. Bounded by the request's own deadline.
+    fn audio_stream(&self) -> Option<Handle> {
+        use audiod::stream::{self as st, Request};
+        let factory = self.b.handle("audio")?;
+        let deadline = sys::clock() + 1_000_000_000;
+        let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
+        sys::channel_write(factory, &request.encode(), &[]).ok()?;
+        let mut bytes = [0u8; st::MESSAGE_BYTES];
+        let mut handles = [Handle(0); 1];
+        let (n, count) = sys::channel_read(factory, &mut bytes, &mut handles, deadline).ok()?;
+        let status = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
+            if count == 1 {
+                let _ = sys::close(handles[0]);
+            }
+            return None;
+        }
+        Some(handles[0])
+    }
     fn stop_requested(&mut self) -> bool {
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
@@ -424,8 +478,13 @@ impl Desktop<'_> {
             };
             let connection = match connection {
                 Ok(connection) => connection,
-                // No disk here yet: these programs run without files, and can't save.
-                Err(error) if *protocol == PROTOCOL_FILES && *service != ASSETS.1 => {
+                // No disk here yet: these programs run without files, and can't save. A machine with no network or
+                // no receiver is the same: the program starts, finds its service missing and says so itself.
+                Err(error)
+                    if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
+                        || *service == NETWORK.1
+                        || *service == LOCATION.1 =>
+                {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
@@ -552,14 +611,13 @@ impl Desktop<'_> {
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
         let until = sys::after_ms(2000);
-        let mut reply = [0; 16];
+        let mut reply = [0; 256];
         loop {
             let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
             if nh != 0 {
                 return Err(Error::InvalidArgs);
             }
-            if &reply[..n] == LAUNCHER_HOT_KEY {
-                self.pending_hot_key = true;
+            if self.heard(&reply[..n]) {
                 continue;
             }
             if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
@@ -593,6 +651,11 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if entry.audio {
+            if let Some(stream) = self.audio_stream() {
+                boot = boot.handle("audio", stream);
+            }
         }
         for name in [
             "server",
@@ -1014,7 +1077,9 @@ impl Desktop<'_> {
         }
         // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
         let wifi = self.grants_wifi.take();
-        if view.is_none() && wifi.is_none() {
+        // The audio service's control endpoint, which sets the system volume and nothing else.
+        let volume = self.grants_volume.take();
+        if view.is_none() && wifi.is_none() && volume.is_none() {
             return Ok(());
         }
         let (ours, theirs) = sys::channel_create()?;
@@ -1029,6 +1094,9 @@ impl Desktop<'_> {
         }
         if let Some(wifi) = wifi {
             boot = boot.handle("wifi", wifi);
+        }
+        if let Some(volume) = volume {
+            boot = boot.handle("volume", volume);
         }
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
@@ -1063,6 +1131,7 @@ impl Desktop<'_> {
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
         self.refresh();
+        self.publish();
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
             .map_err(|_| BackendError::Disconnected)?;
@@ -1089,6 +1158,9 @@ impl Desktop<'_> {
             programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
         }
         let mut launcher = Launcher::build(&mut ui, &programs);
+        if self.b.value("touch") == Some("1") {
+            launcher.finger_sized(&mut ui);
+        }
         loop {
             if self.stop_requested() {
                 return Ok(None);
@@ -1115,13 +1187,50 @@ impl Desktop<'_> {
         }
     }
 
-    fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 16];
-        let mut pressed = core::mem::take(&mut self.pending_hot_key);
-        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
-            pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
+    /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
+    fn heard(&mut self, message: &[u8]) -> bool {
+        if message == LAUNCHER_HOT_KEY {
+            self.pending_hot_key = true;
+        } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
+            && let Ok(command) = core::str::from_utf8(command)
+        {
+            // A few taps can wait behind a slow start. More than that is someone leaning on the screen.
+            if self.pending_open.len() < 4 {
+                self.pending_open.push(String::from(command));
+            }
+        } else {
+            return false;
         }
-        pressed
+        true
+    }
+
+    fn hot_key_pressed(&mut self) -> bool {
+        let mut bytes = [0u8; 256];
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            self.heard(&bytes[..n]);
+        }
+        core::mem::take(&mut self.pending_hot_key)
+    }
+
+    /// Tells the window server what Home can show: this list, which is also what the window searches.
+    fn publish(&self) {
+        let mut message = LAUNCHER_APPS.to_vec();
+        for app in &self.available {
+            message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
+        }
+        let _ = sys::channel_write(self.windowd, &message, &[]);
+    }
+
+    /// Starts, or brings forward, what was tapped on Home.
+    fn open_tapped(&mut self) {
+        for command in core::mem::take(&mut self.pending_open) {
+            let entry = self.available.iter().find(|entry| entry.command == command).cloned();
+            if let Some(entry) = entry
+                && let Err(error) = self.start(&entry)
+            {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+            }
+        }
     }
 }
 
@@ -1175,10 +1284,12 @@ fn main(bootstrap: Handle) -> i32 {
         .collect();
     let mut desktop = Desktop {
         pending_hot_key: false,
+        pending_open: Vec::new(),
         stopping: false,
         b: &b,
         grants,
         grants_wifi: b.handle("wifi"),
+        grants_volume: b.handle("volume"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")
@@ -1193,6 +1304,7 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
     };
     desktop.refresh();
+    desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
     if let Err(error) = desktop.start_tray() {
         println!("launcher: {TRAY} didn't start: {error:?}");
@@ -1213,7 +1325,9 @@ fn main(bootstrap: Handle) -> i32 {
             Err(_) => break 1,
         }
         desktop.reap();
-        if !desktop.hot_key_pressed() {
+        let pressed = desktop.hot_key_pressed();
+        desktop.open_tapped();
+        if !pressed {
             continue;
         }
         match desktop.run_window(notify) {

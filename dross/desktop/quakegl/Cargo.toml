@@ -7,6 +7,8 @@ description = "QuakeSpasm in an Oscar window, for GPUs with OpenGL and no Vulkan
 
 [dependencies]
 dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi" }
+audiod = { path = "../../user/audiod", default-features = false }
 oscar-desktop = { path = "../core" }
 oscar-desktop-native = { path = "../native" }
 oscar-quake = { path = "../quake" }

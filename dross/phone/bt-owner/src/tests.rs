@@ -2,9 +2,16 @@
 //! controller behind it for the standard HCI commands and a room of three advertisers.
 extern crate std;
 
+mod radio;
+
 use super::*;
 use alloc::{string::ToString, vec};
 use bt_host::hci::op;
+use oscar_bluetooth_control::{
+    counts,
+    server,
+    wire::{RequestPacket, decode_reply, encode_request},
+};
 use qca_bt::{
     fake::{self, FakePort, Knobs, Record},
     startup::{Config, Shutdown, ShutdownReport, Startup, Step},
@@ -291,4 +298,246 @@ fn a_latched_link_error_surfaces_through_failed() {
     assert!(matches!(backend.notices().as_slice(), [Notice::Failed(_)]));
     backend.poll(now + 10_000 * MS);
     assert!(backend.notices().is_empty());
+}
+
+// Serve: the owner of stage 5 with a client of `bluetooth/control` driving it.
+
+fn entropy(b: &mut [u8]) -> bool {
+    b.fill(0x5A);
+    true
+}
+type Entropy = fn(&mut [u8]) -> bool;
+
+/// The owner's side of a served run: as TestEnv, with the number of connected clients.
+#[derive(Default)]
+struct ServeEnv {
+    lines: Vec<String>,
+    clients: usize,
+}
+impl Env<FakePort> for ServeEnv {
+    fn idle(&mut self, port: &mut FakePort) {
+        TestEnv::default().idle(port)
+    }
+    fn line(&mut self, text: &str) {
+        self.lines.push(text.to_string());
+    }
+    fn serve<B: Backend>(&mut self, _: &mut Controller<B>) -> usize {
+        self.clients
+    }
+}
+
+/// A client of the served owner. Each request goes through the protocol's codec and the server's
+/// dispatch (`server::answer`, what `Server::poll` sends back on the broker's channel); between
+/// requests the owner runs its loop, so the client's pauses are the owner's time.
+struct Wire<'s, 'a> {
+    serve: &'s mut Serve<'a, FakePort, Entropy>,
+    env: ServeEnv,
+    id: u64,
+    done: Option<Outcome>,
+}
+impl<'s, 'a> Wire<'s, 'a> {
+    fn new(serve: &'s mut Serve<'a, FakePort, Entropy>) -> Self {
+        Self { serve, env: ServeEnv { lines: Vec::new(), clients: 1 }, id: 0, done: None }
+    }
+    fn step(&mut self) {
+        if self.done.is_none() {
+            self.done = self.serve.step(&mut self.env);
+        }
+    }
+    /// The client leaves; the owner runs until it is done.
+    fn finish(mut self) -> (Outcome, Vec<String>) {
+        self.env.clients = 0;
+        while self.done.is_none() {
+            self.step();
+            if self.done.is_none() {
+                self.env.idle(self.serve.port());
+            }
+        }
+        (self.done.unwrap(), self.env.lines)
+    }
+}
+impl counts::Session for Wire<'_, '_> {
+    fn call(&mut self, request: Request) -> BtResult<Reply> {
+        self.id += 1;
+        let bytes = encode_request(&RequestPacket { request_id: self.id, request }).unwrap();
+        let now = self.serve.port().now_us() * 1000;
+        let reply = server::answer(self.serve.controller(), &bytes, 0, now).unwrap();
+        let reply = decode_reply(&reply, 0).unwrap();
+        assert_eq!((reply.request_id, reply.ordinal), (self.id, request.ordinal()));
+        self.step();
+        reply.result
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.serve.port().now_us() / 1000
+    }
+    fn pause(&mut self, ms: u64) {
+        let until = self.serve.port().now_us() + ms * 1000;
+        while self.serve.port().now_us() < until {
+            self.step();
+            self.env.idle(self.serve.port());
+        }
+    }
+}
+
+const START_UP: [u16; 7] = [0x0C03, 0x1001, 0x1009, 0x1005, 0x2002, 0x0C01, 0x2001];
+
+/// Opcodes the controller heard after qca-bt's own HCI_Reset.
+fn heard_after_startup(port: &FakePort) -> Vec<u16> {
+    let commands: Vec<u16> = port.chip.commands().map(|(o, _, _)| o).collect();
+    let from = commands.iter().position(|&o| o == op::RESET).unwrap() + 1;
+    commands[from..].to_vec()
+}
+
+#[test]
+fn a_client_drives_the_served_owner_receive_only_and_counts_only() {
+    let (mut link, begin) = started(room);
+    let mut serve = Serve::new(&mut link, entropy as Entropy, begin);
+    let mut wire = Wire::new(&mut serve);
+    let counts = counts::run(&mut wire).unwrap();
+    assert_eq!(wire.done, None, "the owner waits for the client to leave");
+    let (out, lines) = wire.finish();
+
+    // The client's view: the phone's backend, discovery and power only, radio off at first.
+    assert_eq!(counts.backend, BackendKind::QualcommWcn3990);
+    assert_eq!((counts.operations, counts.transports), (operation::DISCOVER | operation::POWER, 1));
+    assert_eq!(counts.power_before, Power::Off);
+    assert_eq!((counts.le, counts.classic, counts.no_rssi), (3, 0, 1));
+    assert_eq!(counts.refused, Some((Error::Denied, Error::Denied)));
+    assert!((5000..5600).contains(&counts.scan_ms), "{}", counts.scan_ms);
+
+    // The owner's view.
+    assert_eq!(out.failed, None, "{lines:#?}");
+    assert!(out.ready && out.powered_off);
+    assert_eq!(out.denied, 2);
+    let s = out.summary.unwrap();
+    assert_eq!((s.reports, s.devices, s.classic, s.no_rssi), (4, 3, 0, 1));
+    assert_eq!((out.link.refused, out.link.error.as_deref()), (0, None));
+    assert!(out.link.random_address_sent);
+    assert_eq!(lines[0], "HCI 9 rev 0000, LMP 9 sub 02be, manufacturer 001d");
+    assert!(lines[3].starts_with("scan ") && lines[3].contains("passive: 4 advertising reports, 3 devices"));
+    assert_eq!(&lines[4..], ["power off: controller reset, idle", "denied 2 pair and connect requests"]);
+
+    // Nothing private in anything printed, on either side; every client line fits a console row.
+    let client = counts.lines();
+    assert!(client.iter().all(|l| l.len() <= 64), "{client:#?}");
+    assert_private(&lines);
+    assert_private(&client);
+
+    // On the air: start-up with the radio off (no random address), the client's power on with
+    // a random address, one passive scan, its power off, then the pre-shutdown command.
+    let (report, port) = shutdown(link);
+    assert!(report.pre_shutdown_answered && report.pulse_sent);
+    let mut want: Vec<u16> = START_UP.to_vec();
+    want.extend(START_UP);
+    want.extend([0x2005, 0x0C01, 0x200B, 0x200C, 0x200C]);
+    want.extend(START_UP);
+    want.push(0xFC08);
+    assert_eq!(heard_after_startup(&port), want);
+    let scan = port.chip.commands().find(|(o, _, _)| *o == op::LE_SET_SCAN_PARAMETERS).unwrap();
+    assert_eq!(scan.1[0], 0, "LE_Scan_Type passive");
+    assert!(!port.chip.log.iter().any(|r| matches!(r, Record::Acl(_))));
+}
+
+#[test]
+fn pairing_and_connections_are_refused_before_the_host() {
+    let (mut link, begin) = started(room);
+    let mut serve = Serve::new(&mut link, entropy as Entropy, begin);
+    let mut wire = Wire::new(&mut serve);
+    use counts::Session;
+    wire.pause(100);
+    assert!(matches!(wire.call(Request::SetPower(true)), Ok(Reply::Status(_))));
+    wire.pause(100);
+    let device = counts::MADE_UP;
+    for request in [Request::Pair(device), Request::Confirm(true), Request::Connect(device), Request::Disconnect(device)] {
+        assert_eq!(wire.call(request), Err(Error::Denied), "{request:?}");
+    }
+    assert!(matches!(wire.call(Request::SetPower(false)), Ok(Reply::Status(_))));
+    wire.pause(100);
+    let (out, lines) = wire.finish();
+    // No discovery ran, so the session is not complete: the owner ends it at its bound.
+    assert_eq!(out.failed, Some("client"), "{lines:#?}");
+    assert_eq!(out.denied, 4);
+    assert_eq!(out.link.refused, 0);
+    let (_, port) = shutdown(link);
+    let heard = heard_after_startup(&port);
+    assert!(!heard.iter().any(|o| [op::LE_CREATE_CONNECTION, 0x0405, 0x0406].contains(o)), "{heard:x?}");
+    assert!(!port.chip.log.iter().any(|r| matches!(r, Record::Acl(_))));
+}
+
+#[test]
+fn active_scanning_and_inquiry_are_refused_at_the_link() {
+    let active = DiscoveryConfig { active: true, ..passive() };
+    let inquiry = DiscoveryConfig { le_ms: 0, inquiry_length: 4, ..passive() };
+    for (config, opcode) in [(active, op::LE_SET_SCAN_PARAMETERS), (inquiry, op::WRITE_INQUIRY_MODE)] {
+        let (mut link, begin) = started(room);
+        let backend = Phone::with_discovery(PhoneLink::new(&mut link, entropy as Entropy), config);
+        let mut serve = Serve::with_backend(backend, begin);
+        let mut wire = Wire::new(&mut serve);
+        use counts::Session;
+        wire.pause(100);
+        assert!(matches!(wire.call(Request::SetPower(true)), Ok(Reply::Status(_))));
+        wire.pause(100);
+        let _ = wire.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 }));
+        wire.pause(100);
+        let out = wire.done.take().expect("the refused command ends the run");
+        assert_eq!(out.failed, Some("receive-only rule"));
+        assert_eq!((out.link.refused, out.link.first_refused), (1, Some(opcode)));
+        let (report, port) = shutdown(link);
+        assert!(report.pulse_sent);
+        let heard = heard_after_startup(&port);
+        assert!(![op::WRITE_INQUIRY_MODE, op::INQUIRY, op::LE_SET_SCAN_ENABLE].iter().any(|o| heard.contains(o)), "{heard:x?}");
+        assert!(port.chip.commands().all(|(o, p, _)| o != op::LE_SET_SCAN_PARAMETERS || p[0] == 0));
+    }
+}
+
+#[test]
+fn a_client_that_leaves_the_radio_on_is_powered_off_by_the_owner() {
+    let (mut link, begin) = started(room);
+    let mut serve = Serve::new(&mut link, entropy as Entropy, begin);
+    let mut wire = Wire::new(&mut serve);
+    use counts::Session;
+    wire.pause(100);
+    assert!(matches!(wire.call(Request::SetPower(true)), Ok(Reply::Status(_))));
+    wire.pause(100);
+    assert!(matches!(wire.call(Request::Discover(DiscoverRequest { generation: 0, cursor: 0 })), Ok(Reply::Discover(_))));
+    let (out, lines) = wire.finish();
+    assert_eq!(out.failed, Some("client"), "{lines:#?}");
+    assert!(out.powered_off && out.summary.is_some());
+    assert!(lines.iter().any(|l| l.ends_with("radio not powered off")), "{lines:#?}");
+    assert_eq!(lines.last().map(String::as_str), Some("power off: controller reset, idle"));
+    let (report, port) = shutdown(link);
+    assert!(report.pre_shutdown_answered && report.pulse_sent);
+    // The owner's power-off (a reset and start-up) after the scan, then the pre-shutdown command.
+    let heard = heard_after_startup(&port);
+    assert!(heard.ends_with(&[0x200C, 0x0C03, 0x1001, 0x1009, 0x1005, 0x2002, 0x0C01, 0x2001, 0xFC08]), "{heard:x?}");
+    assert!(port.now_us() - begin < (SESSION_MS + POWER_OFF_MS) * 1000 + 500_000);
+}
+
+#[test]
+fn acceptance_lines_fit_a_console_row_and_name_the_failure() {
+    let (mut link, begin) = started(room);
+    let out = run(&mut link, entropy, &mut TestEnv::default(), begin);
+    let accept = Accept { failed: None, ready_ms: out.ready_ms, summary: out.summary, overrun: Some(0), framing: Some(4) };
+    let lines = accept.lines();
+    let ready = out.ready_ms.unwrap();
+    assert_eq!(
+        lines,
+        [
+            std::format!("BT-ACCEPT PASS ready={ready}ms reports=4 devices=3"),
+            "BT-ACCEPT rssi=-70/-50/-40 overrun=0 framing=4".to_string()
+        ]
+    );
+    // The longest a phone run gives, with btcheck's prefix.
+    let summary = Summary { reports: 9999, devices: 256, ..out.summary.unwrap() };
+    let mut rssi = summary.rssi;
+    (rssi.min, rssi.max) = (Some(-127), Some(-100));
+    let wide = Accept { ready_ms: Some(99_999), summary: Some(Summary { rssi, ..summary }), framing: Some(65_535), ..accept };
+    assert!(wide.lines().iter().all(|l| l.len() + "btcheck: ".len() <= 64), "{:?}", wide.lines());
+    assert!(accept.passed() && wide.passed());
+    assert!(!Accept { overrun: Some(1), ..accept }.passed());
+    assert_eq!(Accept { overrun: Some(1), ..accept }.lines(), ["BT-ACCEPT FAIL at overrun"]);
+    assert_eq!(Accept { failed: Some("patch"), ..accept }.lines(), ["BT-ACCEPT FAIL at patch"]);
+    assert_eq!(Accept { ready_ms: None, ..accept }.lines(), ["BT-ACCEPT FAIL at ready"]);
+    assert_eq!(Accept { summary: None, ..accept }.lines(), ["BT-ACCEPT FAIL at scan"]);
+    assert_eq!(Accept { framing: None, ..accept }.lines(), ["BT-ACCEPT FAIL at uart counters"]);
 }

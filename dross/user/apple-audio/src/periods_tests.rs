@@ -330,3 +330,42 @@ fn actual_host_backing_has_exact_nonoverlapping_period_views_and_canaries() {
         }
     }
 }
+#[test]
+fn released_spans_recycle_in_order_for_many_periods() {
+    let mut b = batch();
+    let mut io = Fake::new();
+    for ordinal in 0..4 {
+        assert_eq!(b.publish_one(&mut io), Ok(ordinal));
+    }
+    for ordinal in 0..1000usize {
+        io.report([ordinal as u32, 0, 0, 0]);
+        let receipt = b.read_one(&mut io).unwrap().unwrap();
+        assert_eq!(receipt.ordinal, ordinal);
+        assert_eq!(receipt.span, layout().spans()[ordinal % 4]);
+        // Not yet released: the span cannot carry a new descriptor.
+        assert_eq!(b.publish_one(&mut io), Err(Error::Exhausted));
+        b.release(ordinal).unwrap();
+        let stores = io.stores.len();
+        assert_eq!(b.publish_one(&mut io), Ok(ordinal + 4));
+        assert_eq!(&io.stores[stores..], &layout().descriptor(ordinal % 4).unwrap());
+    }
+    assert_eq!(b.counts(), (1004, 1000));
+}
+#[test]
+fn release_is_in_order_once_and_only_after_the_report() {
+    let mut b = batch();
+    let mut io = Fake::new();
+    for _ in 0..4 {
+        b.publish_one(&mut io).unwrap();
+    }
+    assert_eq!(b.release(0), Err(Error::NoSubmission));
+    for word in 0..2 {
+        io.report([word, 0, 0, 0]);
+        b.read_one(&mut io).unwrap().unwrap();
+    }
+    assert_eq!(b.release(1), Err(Error::NoSubmission));
+    b.release(0).unwrap();
+    assert_eq!(b.release(0), Err(Error::NoSubmission));
+    b.release(1).unwrap();
+    assert_eq!(b.release(2), Err(Error::NoSubmission));
+}

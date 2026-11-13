@@ -19,6 +19,11 @@ impl Client {
     pub fn new(endpoint: OwnedHandle) -> Self {
         Self { endpoint: Some(endpoint), next_id: 1 }
     }
+    /// A failed exchange closed the connection. An error from the service itself, such as Unavailable
+    /// for a scan the radio refused, leaves it open.
+    pub fn retired(&self) -> bool {
+        self.endpoint.is_none()
+    }
     fn call(&mut self, request: Request, deadline: Deadline) -> Result<Reply> {
         let endpoint = self.endpoint.as_ref().ok_or(Error::Unavailable)?;
         let id = self.next_id;
