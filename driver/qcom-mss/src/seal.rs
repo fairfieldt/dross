@@ -85,52 +85,74 @@ impl Ledger {
         self.sealed & bit(pin) != 0
     }
 
-    /// Copy `length` bytes from `source` into `copy`, hash the copy, and accept
-    /// it if it is a pin not sealed before this boot. `Range`: no pin has this
-    /// length. `Format`: the copy is not a pinned file. `State`: that file was
-    /// already sealed. On any error the copy must be discarded.
-    pub fn seal(&mut self, length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
-        self.seal_in(&PINS, length, source, copy)
+    /// Whether `length` could still be sealed: `Range` when no pin has it,
+    /// `State` when every pin of that length is sealed already. Cheap; the
+    /// caller holds its lock only for this and for `claim`.
+    pub fn check(&self, length: u64) -> Result<()> {
+        check_in(&PINS, self, length)
     }
-    fn seal_in(
-        &mut self,
-        pins: &[(Pin, u64, [u8; 32])],
-        length: u64,
-        source: &mut impl Source,
-        copy: &mut impl Copy,
-    ) -> Result<Pin> {
-        let candidates = pins.iter().filter(|(_, n, _)| *n == length);
-        if candidates.clone().next().is_none() {
-            return Err(Error::Range);
-        }
-        if candidates.clone().all(|(pin, _, _)| self.sealed(*pin)) {
-            return Err(Error::State);
-        }
-        let mut buffer = alloc::vec![0u8; CHUNK];
-        let mut at = 0u64;
-        while at < length {
-            let n = (length - at).min(CHUNK as u64) as usize;
-            source.read(at, &mut buffer[..n])?;
-            copy.write(at, &buffer[..n])?;
-            at += n as u64;
-        }
-        // Hash what is kept, read back from the copy: never the caller's memory.
-        let mut hash = Sha256::new();
-        let mut at = 0u64;
-        while at < length {
-            let n = (length - at).min(CHUNK as u64) as usize;
-            copy.read(at, &mut buffer[..n])?;
-            hash.update(&buffer[..n]);
-            at += n as u64;
-        }
-        let digest: [u8; 32] = hash.finalize().into();
-        let (pin, _, _) = *candidates.clone().find(|(_, _, d)| *d == digest).ok_or(Error::Format)?;
+
+    /// Record `pin` as sealed for this boot; `State` if it already is.
+    pub fn claim(&mut self, pin: Pin) -> Result<()> {
         if self.sealed(pin) {
             return Err(Error::State);
         }
         self.sealed |= bit(pin);
+        Ok(())
+    }
+
+    /// `check`, `identify` and `claim` in one call, for a caller with no
+    /// concurrency to care about.
+    pub fn seal(&mut self, length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
+        self.check(length)?;
+        let pin = identify(length, source, copy)?;
+        self.claim(pin)?;
         Ok(pin)
     }
+}
+
+fn check_in(pins: &[(Pin, u64, [u8; 32])], ledger: &Ledger, length: u64) -> Result<()> {
+    let mut candidates = pins.iter().filter(|(_, n, _)| *n == length).peekable();
+    if candidates.peek().is_none() {
+        return Err(Error::Range);
+    }
+    if candidates.all(|(pin, _, _)| ledger.sealed(*pin)) {
+        return Err(Error::State);
+    }
+    Ok(())
+}
+
+/// Copy `length` bytes from `source` into `copy`, then hash the copy - never
+/// the caller's memory - and name the pin it is. `Range`: no pin has this
+/// length. `Format`: the copy is not a pinned file. Takes no ledger: the copy
+/// is the caller's alone, so this runs without any lock, and what it names is
+/// exactly what the copy holds. On any error the copy must be discarded.
+pub fn identify(length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
+    identify_in(&PINS, length, source, copy)
+}
+
+fn identify_in(pins: &[(Pin, u64, [u8; 32])], length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
+    if !pins.iter().any(|(_, n, _)| *n == length) {
+        return Err(Error::Range);
+    }
+    let mut buffer = alloc::vec![0u8; CHUNK];
+    let mut at = 0u64;
+    while at < length {
+        let n = (length - at).min(CHUNK as u64) as usize;
+        source.read(at, &mut buffer[..n])?;
+        copy.write(at, &buffer[..n])?;
+        at += n as u64;
+    }
+    let mut hash = Sha256::new();
+    let mut at = 0u64;
+    while at < length {
+        let n = (length - at).min(CHUNK as u64) as usize;
+        copy.read(at, &mut buffer[..n])?;
+        hash.update(&buffer[..n]);
+        at += n as u64;
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    pins.iter().find(|(_, n, d)| *n == length && *d == digest).map(|(pin, _, _)| *pin).ok_or(Error::Format)
 }
 
 #[cfg(test)]
@@ -188,7 +210,10 @@ mod tests {
         source: &mut impl Source,
         copy: &mut impl Copy,
     ) -> Result<Pin> {
-        ledger.seal_in(pins, length, source, copy)
+        check_in(pins, ledger, length)?;
+        let pin = identify_in(pins, length, source, copy)?;
+        ledger.claim(pin)?;
+        Ok(pin)
     }
 
     fn table() -> [(Pin, u64, [u8; 32]); 1] {
@@ -206,6 +231,22 @@ mod tests {
         assert_eq!(copy.0, file);
         let again = seal_with(&table(), &mut ledger, file.len() as u64, &mut Bytes(file.clone()), &mut Bytes(Vec::new()));
         assert_eq!(again, Err(Error::State), "a double seal is refused");
+    }
+
+    #[test]
+    fn two_seals_of_one_file_racing_outside_the_lock_claim_it_once() {
+        // Both pass the check, both copy and hash without the ledger, and only
+        // the first claim is kept: the second caller discards its copy.
+        let file = test_pins();
+        let n = file.len() as u64;
+        let mut ledger = Ledger::new();
+        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
+        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
+        let first = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
+        let second = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
+        assert_eq!(ledger.claim(first), Ok(()));
+        assert_eq!(ledger.claim(second), Err(Error::State));
+        assert_eq!(check_in(&table(), &ledger, n), Err(Error::State));
     }
 
     #[test]

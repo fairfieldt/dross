@@ -1625,12 +1625,19 @@ impl Memory {
         if !seal::PINS.iter().any(|(_, n, _)| *n == length) {
             return Err(Error::InvalidArgs);
         }
-        let mut copy = Self::anonymous_preemptible(length.next_multiple_of(PAGE), false, false, account)?;
-        let pin = LEDGER.lock().seal(length, &mut From(source), &mut Into(&copy)).map_err(|e| match e {
+        let refused = |e| match e {
             qcom_mss::Error::State => Error::Busy,
             qcom_mss::Error::Format => Error::AccessDenied,
             _ => Error::InvalidArgs,
-        })?;
+        };
+        // The lock covers only the ledger: a cheap check first, the claim last.
+        LEDGER.lock().check(length).map_err(refused)?;
+        let mut copy = Self::anonymous_preemptible(length.next_multiple_of(PAGE), false, false, account)?;
+        // Copy and hash without any lock: the copy is fresh and only this call holds it, and what is hashed is the
+        // copy, so nothing the caller does to `source` meanwhile can make the kept bytes differ from the pinned ones.
+        let pin = seal::identify(length, &mut From(source), &mut Into(&copy)).map_err(refused)?;
+        // A concurrent seal of the same file may have claimed it meanwhile; then this copy is dropped.
+        LEDGER.lock().claim(pin).map_err(refused)?;
         let Kind::Pages(frames) = core::mem::replace(&mut copy.kind, Kind::Sealed(Vec::new())) else {
             unreachable!("anonymous memory is owned pages");
         };
