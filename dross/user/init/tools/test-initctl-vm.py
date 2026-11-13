@@ -49,7 +49,7 @@ reboot
 '''
 
 # init's drain gives the session owner 40 s and 5 s more to exit before it keeps custody for good.
-SCRIPT = b'''say() { echo "initctl-test: $*"; }
+SCRIPT = '''say() { echo "initctl-test: $*"; }
 say waiting for the session end to wedge
 sleep 55
 say uid=$(id -u)
@@ -65,11 +65,32 @@ initctl stop no-such-program; say stop missing exit=$?
 initctl list; say list after exit=$?
 /usr/bin/as-nobody /usr/bin/initctl list; say nobody exit=$?
 initctl frobnicate 2>/dev/null; say usage exit=$?
-say resetting
-initctl reset; say reset exit=$?
+{reset}
 sleep 60
 say still running 60 s after the reset
 '''
+
+# How each case resets, and what it must log from the request to the kernel's reset, in order.
+CASES = {
+    # powerd asks the model SMC, which acknowledges and does nothing: the kernel resets 2 s later.
+    'acknowledged': ('say resetting\ninitctl reset; say reset exit=$?', [
+        'initctl: reset requested by pid', 'initctl: forced restart; not waiting for the session\'s end',
+        'initctl: disks finished', 'initctl-fixture: model SMC acknowledged a restart',
+        'powerd: forced Restart status=CommandAcknowledged', 'initctl: powerd Restart: Ok(CommandAcknowledged)',
+        'initctl: still running 2 s after powerd accepted the restart', 'initctl: kernel restart',
+        'aarch64: shutdown (success)']),
+    # powerd stopped first (init keeps its channel open): no answer within 1.9 s, then the kernel.
+    'no-powerd': ('initctl stop powerd; say stop powerd exit=$?\nsay resetting\ninitctl reset; say reset exit=$?', [
+        'service powerd: stopping for initctl', 'initctl: Stop powerd: done', 'initctl: reset requested by pid',
+        'initctl: disks finished', 'initctl: powerd Restart: Err(TimedOut)', 'initctl: kernel restart',
+        'aarch64: shutdown (success)']),
+    # Power off: powerd's forced power-off, then the kernel's exit (QEMU powers off).
+    'power-off': ('say resetting\ninitctl reset --power-off; say reset exit=$?', [
+        'initctl: power-off requested by pid', 'initctl: forced power-off', 'initctl: disks finished',
+        'initctl-fixture: model SMC acknowledged a power-off', 'powerd: forced PowerOff status=CommandAcknowledged',
+        'initctl: powerd PowerOff: Ok(CommandAcknowledged)', 'initctl: still running 2 s after powerd accepted the power-off',
+        'initctl: kernel power-off', 'system: exit requested by init with code 0', 'aarch64: shutdown (success)']),
+}
 
 AS_NOBODY = r'''#include <stdio.h>
 #include <unistd.h>
@@ -96,18 +117,17 @@ def listed(text, after, name):
     """The `initctl list` row for NAME in the first listing after marker AFTER: (kind, pid, state, starts, last)."""
     at = text.index(after)
     for line in text[at:].splitlines():
-        m = re.match(r'\s*(\d+)\s+(\w+)\s+(\d+)\s+(\w+)\s+(\d+)\s+(\S+)\s+(\S+)', line)
+        # A row as the console shows it: `unixd: busybox:   3  service     123  running        1      -  service-check`.
+        m = re.search(r'busybox:\s+(\d+)\s+(service|native|start)\s+(\d+)\s+(\w+)\s+(\d+)\s+(\S+)\s+(\S+)', line)
         if m and m.group(7) == name:
             return m.group(2), int(m.group(3)), m.group(4), int(m.group(5)), m.group(6)
     return None
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--work', type=Path, required=True, help='new directory for the bundle and the guest log')
-    args = parser.parse_args()
-    work = args.work.resolve()
+def run(case, work):
+    """One guest for CASE in WORK: the failures, empty when it passed."""
     work.mkdir(parents=True, exist_ok=False)
+    reset, sequence = CASES[case]
     rootfs = work / 'rootfs.tar'
     shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
     with tarfile.open(rootfs) as archive:
@@ -116,8 +136,9 @@ def main():
     (work / 'as-nobody.c').write_text(AS_NOBODY)
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(work / 'as-nobody.c'), '-o', str(work / 'as-nobody')],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    script = SCRIPT.replace('{reset}', reset).encode()
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
-        for name, data in [('initctl-test.sh', SCRIPT), ('usr/bin/as-nobody', (work / 'as-nobody').read_bytes())]:
+        for name, data in [('initctl-test.sh', script), ('usr/bin/as-nobody', (work / 'as-nobody').read_bytes())]:
             entry = tarfile.TarInfo(name)
             entry.mode, entry.size = 0o755, len(data)
             archive.addfile(entry, io.BytesIO(data))
@@ -126,6 +147,7 @@ def main():
                ('initctl-fixture', fixture), ('oscar-session', fixture), ('initctl-idle', fixture)]
     machine = Wedged(work, CONF, modules=modules, rootfs=False)
     started = time.monotonic()
+    wedged = None
     try:
         machine.wait_for(b'checks FAILED: native graphics did not drain; custody retained', 120)
         wedged = time.monotonic() - started
@@ -139,12 +161,11 @@ def main():
     log = machine.output.decode(errors='replace')
     failures = []
 
-    def need(marker):
-        if marker not in log:
-            failures.append(f'missing {marker!r}')
-            return -1
-        return log.index(marker)
-
+    def need(marker, after=0):
+        at = log.find(marker, after)
+        if at < 0:
+            failures.append(f'missing {marker!r}' + (' after the previous step' if after else ''))
+        return at
     wedge = need('checks FAILED: native graphics did not drain; custody retained')
     need('graphics shutdown: oscar-session did not prove checked drain and normal exit; custody retained')
     need('initctl-test: uid=0')
@@ -182,25 +203,41 @@ def main():
     need('/dev/initctl: Permission denied')
     need('initctl-test: nobody exit=1')
     need('initctl-test: usage exit=2')
-    order = [need(m) for m in ['initctl: reset requested by pid', 'initctl: forced restart; not waiting for the session\'s end',
-                               'initctl: disks finished', 'initctl-fixture: model SMC acknowledged a restart',
-                               'powerd: forced Restart status=CommandAcknowledged',
-                               'initctl: powerd Restart: Ok(CommandAcknowledged)',
-                               'initctl: still running 2 s after powerd accepted the restart', 'initctl: kernel restart']]
-    if all(at >= 0 for at in order) and order[0] < wedge:
-        failures.append('the reset came before the session end wedged')
-    if all(at >= 0 for at in order) and 'aarch64: shutdown (success)' not in log[order[-1]:]:
-        failures.append('no kernel reset after initctl: kernel restart')
+    # The reset's steps in order, after the session end wedged.
+    at = wedge
+    for marker in sequence:
+        found = need(marker, max(at, 0))
+        at = found if found >= 0 else at
+    if case != 'no-powerd' and 'initctl-fixture: model SMC acknowledged' not in log:
+        failures.append('powerd never asked the model SMC')
+    if case == 'no-powerd' and 'model SMC acknowledged' in log:
+        failures.append('a stopped powerd still asked the model SMC')
     if 'initctl-test: still running 60 s after the reset' in log:
         failures.append('the guest kept running after initctl reset')
     # init's main thread stays in the session end: nothing it would print after the drain.
-    if 0 <= wedge and ('all checks passed' in log[wedge:] or 'system: exit requested by init' in log[wedge:]):
+    if 0 <= wedge and 'all checks passed' in log[wedge:]:
         failures.append('init\'s main thread left the wedged session end')
     if exited is None:
         failures.append('QEMU was still running 150 s after the wedge')
-    print(f'wedged after {wedged:.0f} s; QEMU exit status {exited}; log {machine.log}')
-    if failures:
-        raise SystemExit('initctl: FAIL: ' + '; '.join(failures))
+    print(f'{case}: wedged after {wedged:.0f} s; QEMU exit status {exited}; log {machine.log}', flush=True)
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--work', type=Path, required=True, help='new directory for the bundles and the guest logs')
+    parser.add_argument('--case', choices=CASES, action='append', help='run only these cases (default: all)')
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    failed = []
+    for case in args.case or CASES:
+        failures = run(case, work / case)
+        print(f'{case}: ' + ('pass' if not failures else 'FAIL: ' + '; '.join(failures)), flush=True)
+        if failures:
+            failed.append(case)
+    if failed:
+        raise SystemExit(f'initctl: {len(failed)} case(s) failed: {", ".join(failed)}')
     print('initctl list, stop, restart, native end and forced reset under a wedged session end: pass')
 
 
