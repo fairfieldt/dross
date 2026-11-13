@@ -24,7 +24,7 @@ from firmware import FIRMWARE_SHA256
 
 
 def startup(value):
-    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake', 'browser'}
+    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake', 'browser', 'camera'}
     entries = value.split(',')
     if not entries or len(entries) != len(set(entries)) or not set(entries) <= allowed:
         raise argparse.ArgumentTypeError('Use unique application names separated by commas: ' + ', '.join(sorted(allowed)))
@@ -201,6 +201,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += f' %browser-url={browser_url}'
             if wifi:
                 line += ' @wifiui=wifi'
+            if camera:
+                line += ' @module/oscar-camera-view=module/oscar-camera-view'
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
@@ -331,6 +333,13 @@ def main():
         target = directory / 'camera-check'
         target.write_bytes(compact((native / 'camera-check').read_bytes()))
         modules['camera-check'] = target
+    if args.camera:
+        # The Camera program, started from the launcher: the one entry with camera reach.
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
+                        '-p', 'oscar-camera-view', '--features', 'app', '--bins'], cwd=ROOT, check=True)
+        target = directory / 'oscar-camera-view'
+        target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/oscar-camera-view').read_bytes()))
+        modules['oscar-camera-view'] = target
     if args.camera or args.camera_test is not None:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration

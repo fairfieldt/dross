@@ -43,10 +43,12 @@ pub enum Reach {
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
+    /// It may turn the camera on and see its frames, through a connection passed as `camera`.
+    Camera,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `camera`, any together, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -72,6 +74,7 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
             "datagram" => Reach::Datagram,
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
+            "camera" => Reach::Camera,
             _ => return None,
         };
         if reach.contains(&one) {
