@@ -1,4 +1,4 @@
-//! Bounded dual-stack TCP/UDP engine shared by native and compatibility service adapters.
+//! Bounded dual-stack TCP/UDP engine, with IPv4 ICMP echo sockets, shared by native and compatibility service adapters.
 //! The caller supplies monotonic nanoseconds and bounded Ethernet frames. No RPC,
 //! Linux errno, NIC authority, or polling thread is part of this library.
 #![no_std]
@@ -46,9 +46,11 @@ pub const BUFFER_BYTES: usize = 128 * 1024;
 const ABANDON_NS: u64 = 30_000_000_000;
 const TIMER_BATCH: usize = 64;
 const LOOPBACK_BATCH: usize = 8;
+mod icmp;
 mod ipv6;
 mod second;
 mod udp;
+pub use icmp::ECHO_HEADER;
 #[derive(Clone)]
 enum CoreSocket {
     V4(TcpSocketId<Ipv4, WeakDeviceId<Bindings>, Bindings>),
@@ -273,6 +275,8 @@ pub struct Engine {
     loopback: Option<LoopbackDeviceId<Bindings>>,
     sockets: Vec<Socket>,
     datagrams: Vec<udp::DatagramSocket>,
+    /// ICMP echo sockets.
+    echoes: Vec<icmp::EchoSocket>,
     ipv6: Option<Ipv6Config>,
     link_local: [u8; 16],
     /// From router advertisements. Plain data: the routing table is built from it, for the one device with neighbors.
@@ -453,6 +457,7 @@ impl Engine {
             loopback: Some(loopback),
             sockets,
             datagrams: Vec::new(),
+            echoes: Vec::new(),
             ipv6: None,
             link_local: [0; 16],
             discovered_routes: Vec::new(),
@@ -611,6 +616,7 @@ impl Engine {
             }
         }
         self.udp_lost_address(address);
+        self.echo_lost_address(address);
     }
     fn api(&mut self) -> CoreApi<'_, &mut Bindings> {
         self.core.api(&mut self.bindings)
@@ -626,6 +632,7 @@ impl Engine {
     fn accounted(&self) -> usize {
         self.sockets.len()
             + self.datagrams.len()
+            + self.echoes.len()
             + self
                 .sockets
                 .iter()
@@ -1044,6 +1051,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_shutdown(id, direction);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_shutdown(id, direction);
+        }
         let i = self.index(id)?;
         self.refresh(i);
         if self.sockets[i].mode != Mode::Connected {
@@ -1067,6 +1077,9 @@ impl Engine {
     pub fn readiness(&mut self, id: SocketId) -> Result<Readiness, Error> {
         if self.udp_index(id).is_some() {
             return self.udp_readiness(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_readiness(id);
         }
         let i = self.index(id)?;
         self.refresh(i);
@@ -1114,6 +1127,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_local_addr(id);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_local_addr(id);
+        }
         let i = self.index(id)?;
         let CoreSocket::V4(core) = self.sockets[i].core.clone() else {
             return self.local_addr6(id).map(IpEndpoint::V6);
@@ -1142,6 +1158,9 @@ impl Engine {
         if let Some(i) = self.udp_index(id) {
             return self.datagrams[i].remote.ok_or(Error::NotConnected);
         }
+        if self.echo_index(id).is_some() {
+            return Err(Error::NotConnected);
+        }
         Ok(self.sockets[self.index(id)?]
             .remote
             .ok_or(Error::NotConnected)?)
@@ -1149,6 +1168,9 @@ impl Engine {
     pub fn peek_error(&mut self, id: SocketId) -> Result<Option<Error>, Error> {
         if self.udp_index(id).is_some() {
             return self.udp_error(id, false);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_error(id, false);
         }
         let i = self.index(id)?;
         self.refresh(i);
@@ -1158,6 +1180,9 @@ impl Engine {
         if self.udp_index(id).is_some() {
             return self.udp_error(id, true);
         }
+        if self.echo_index(id).is_some() {
+            return self.echo_error(id, true);
+        }
         let i = self.index(id)?;
         self.refresh(i);
         Ok(self.sockets[i].error.take())
@@ -1165,6 +1190,9 @@ impl Engine {
     pub fn close(&mut self, id: SocketId) -> Result<(), Error> {
         if self.udp_index(id).is_some() {
             return self.udp_close(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_close(id);
         }
         let i = self.index(id)?;
         if self.sockets[i].mode == Mode::Connecting {
@@ -1198,6 +1226,9 @@ impl Engine {
     pub fn abort(&mut self, id: SocketId) -> Result<(), Error> {
         if self.udp_index(id).is_some() {
             return self.udp_close(id);
+        }
+        if self.echo_index(id).is_some() {
+            return self.echo_close(id);
         }
         let i = self.index(id)?;
         self.force(i);
@@ -1392,7 +1423,7 @@ impl Engine {
                 }
             }
             if !used {
-                used = self.udp_uses_alias(alias);
+                used = self.udp_uses_alias(alias) || self.echo_uses_alias(alias);
             }
             if used {
                 n += 1
@@ -1599,6 +1630,9 @@ impl Engine {
         for d in &self.datagrams {
             self.changed.push(d.id);
         }
+        for e in &self.echoes {
+            self.changed.push(e.id);
+        }
     }
     /// Adds the sockets whose readiness may have changed since this was last asked, not counting what the caller did to
     /// them itself. True if that could be any socket.
@@ -1651,7 +1685,7 @@ impl Engine {
             self.closing
                 .retain(|id| sockets.binary_search_by_key(&id.0, |s| s.id.0).is_ok());
         }
-        let sockets = self.sockets.len() + self.datagrams.len();
+        let sockets = self.sockets.len() + self.datagrams.len() + self.echoes.len();
         if !self.aliases.is_empty() && sockets < self.alias_check {
             self.prune_aliases();
         }
@@ -1743,6 +1777,10 @@ impl Drop for Engine {
         while let Some(socket) = self.datagrams.last() {
             let id = socket.id;
             let _ = self.udp_close(id);
+        }
+        while let Some(socket) = self.echoes.last() {
+            let id = socket.id;
+            let _ = self.echo_close(id);
         }
         self.remove_second();
         let table6 = self.api().routes::<Ipv6>().main_table_id();

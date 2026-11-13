@@ -679,8 +679,14 @@ impl<I: netstack3_core::IpExt> UdpReceiveBindingsContext<I, DeviceId<Self>> for 
         meta: UdpPacketMeta<I>,
         body: &[u8],
     ) -> Result<(), ReceiveUdpError> {
-        id.external_data()
+        if id
+            .external_data()
             .push(meta, device.bindings_id().0.get() as u32, body)
+        {
+            Ok(())
+        } else {
+            Err(ReceiveUdpError::QueueFull)
+        }
     }
     fn on_socket_error(
         &mut self,
@@ -691,20 +697,30 @@ impl<I: netstack3_core::IpExt> UdpReceiveBindingsContext<I, DeviceId<Self>> for 
     }
 }
 impl IcmpEchoBindingsTypes for Bindings {
-    type ExternalData<I: Ip> = ();
+    type ExternalData<I: Ip> = datagrams::EchoRx<I>;
     type SendToken = ();
 }
 impl<I: netstack3_core::IpExt> IcmpEchoBindingsContext<I, DeviceId<Self>> for Bindings {
+    /// `data` is the reply's ICMP header and data; core has checked its checksum and matched its identifier to the
+    /// socket.
     fn receive_icmp_echo_reply<B: BufferMut>(
         &mut self,
-        _id: &IcmpSocketId<I, WeakDeviceId<Self>, Self>,
-        _device: &DeviceId<Self>,
-        _src: I::Addr,
-        _dst: I::Addr,
+        id: &IcmpSocketId<I, WeakDeviceId<Self>, Self>,
+        device: &DeviceId<Self>,
+        src: I::Addr,
+        dst: I::Addr,
         _id_number: u16,
-        _data: B,
+        data: B,
     ) -> Result<(), ReceiveIcmpEchoError> {
-        Err(ReceiveIcmpEchoError::QueueFull)
+        if id.external_data().push(
+            datagrams::EchoMeta { src, dst },
+            device.bindings_id().0.get() as u32,
+            data.as_ref(),
+        ) {
+            Ok(())
+        } else {
+            Err(ReceiveIcmpEchoError::QueueFull)
+        }
     }
 }
 impl DeviceSocketTypes for Bindings {

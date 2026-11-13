@@ -8,7 +8,7 @@ from pathlib import Path
 import argparse, os, platform, shutil, subprocess, sys, time
 
 r = Path(__file__).resolve().parents[2]
-CASES = ['ip-link-test', 'engine-test', 'dual-stack-test', 'native-net-test', 'two-link-test']
+CASES = ['ip-link-test', 'engine-test', 'dual-stack-test', 'native-net-test', 'two-link-test', 'icmp-echo-test']
 p = argparse.ArgumentParser()
 p.add_argument('name', choices=CASES)
 p.add_argument('smp', nargs='?', default='1', choices=['1', '4'])
