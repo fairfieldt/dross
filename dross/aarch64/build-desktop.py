@@ -123,11 +123,16 @@ def main():
         programs[name] = {'bytes': path.stat().st_size,
                           'sha256': hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()}
     rootfs = out / 'rootfs.tar'
+    # The catalog's command-line tools (curl, iperf3, ping...), in place of any the base root has at those places.
+    tools = app_catalog.tool_root(args.platform)
+    replaced = set(tools[0]) | set(tools[1])
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
         with tarfile.open(unix / 'rootfs.tar') as base:
             profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
             for member in base:
-                archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+                if member.name.removeprefix('./') not in replaced:
+                    archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+        app_catalog.add_tools(archive, args.platform, tools)
         # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
             archive.add(path, arcname='usr/bin/' + program)

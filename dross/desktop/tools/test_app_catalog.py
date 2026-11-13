@@ -36,9 +36,13 @@ RECEIVES = ['native fsd @disk=block %files-root=/home %programs-root=/oscar',
             'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/hostkey']
 
 
-def root(names):
+def root(names, links=None):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w') as tar:
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            tar.addfile(info)
         for name in names:
             info = tarfile.TarInfo(name)
             if name == 'oscar':
@@ -50,7 +54,9 @@ def root(names):
 def image(name, inputs=(), launcher='service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @launch=windowd @module/apps.conf=apps'):
     shipped = app_catalog.platform(name, inputs)
     modules = {program: b'\x7fELF fixture' for program in shipped.programs}
-    modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
+    places = app_catalog.tool_places(name)
+    modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform', *[p for p, target in places.items() if target is None]],
+                                 {p: target for p, target in places.items() if target})
     modules.update({module: path.read_bytes() for module, path in shipped.grant_files.items()})
     modules.update({'oscar-launcher': b'\x7fELF launcher', 'apps.conf': app_catalog.apps_conf(name, inputs),
                     'init.conf': '\n'.join([*RECEIVES, f'{launcher} %start=terminal']).encode() + b'\n'})
@@ -299,7 +305,9 @@ class Grants(unittest.TestCase):
         modules = image('deck')
         data = modules.pop('lichess-ca')
         root = io.BytesIO()
-        with tarfile.open(fileobj=root, mode='w') as tar:
+        with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
+            for member in base:
+                tar.addfile(member, base.extractfile(member) if member.isfile() else None)
             info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
@@ -351,6 +359,38 @@ class Ship(unittest.TestCase):
         source = (app_catalog.DESKTOP / 'launcher/src/lib.rs').read_text()
         known = set(re.findall(r'"([a-z]+)" => Reach::', source)) | {'folder'}
         self.assertEqual(set(app_catalog.REACH) - known, set())
+
+
+    def test_a_linux_root_carries_the_catalogs_tools(self):
+        self.assertIn('usr/bin/curl', app_catalog.tool_places('deck'))
+        self.assertEqual(app_catalog.tool_places('aarch64')['usr/bin/ping'], 'netbox')
+        self.assertEqual(app_catalog.tool_places('phone'), {})
+        modules = image('aarch64')
+        modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
+        self.assertIn('the root lacks the tool /usr/bin/curl', app_catalog.check('aarch64', modules))
+        self.assertIn('the root lacks the tool /usr/bin/ping (a link to netbox)', app_catalog.check('aarch64', modules))
+
+    def test_tools_are_built_for_the_platforms_architecture_and_added_to_a_root(self):
+        import tempfile
+        ran = []
+        catalog = app_catalog.load()
+        with tempfile.TemporaryDirectory() as out:
+            tool = dict(catalog['tools']['nettools'], out=out)
+            catalog = dict(catalog, tools={'nettools': tool})
+            for built in tool['files']:
+                path = Path(out) / built.format(arch='riscv64')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'\x7fELF tool' if '/bin/' in built else b'roots')
+            files, links = app_catalog.tool_root('five', run=lambda command, **_: ran.append(command), catalog=catalog)
+        self.assertEqual(ran[0][-2:], ['--arch', 'riscv64'])
+        self.assertEqual(files['usr/bin/curl'], (b'\x7fELF tool', 0o755))
+        self.assertEqual(files['etc/ssl/certs/ca-certificates.crt'], (b'roots', 0o644))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as archive:
+            app_catalog.add_tools(archive, 'five', (files, links))
+        with tarfile.open(fileobj=io.BytesIO(data.getvalue())) as archive:
+            self.assertEqual(archive.getmember('usr/bin/ping').linkname, 'netbox')
+            self.assertEqual(archive.getmember('usr/libexec/sftp-server').mode, 0o755)
 
 
 class LogCheck(unittest.TestCase):

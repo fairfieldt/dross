@@ -482,6 +482,27 @@ fn drain_graphics() -> bool {
         // Before a platform reset an owner that can't prove its drain doesn't hold the machine up: the reset
         // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
         let mut undrained = false;
+        // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
+        // it ends its programs, waits for them, and exits 0. It is not started again.
+        if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
+            && let Some((process, stop)) = service::halt("oscar-launcher")
+        {
+            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let status = sys::process_wait(process, sys::after_ms(40_000));
+            let _ = sys::close(stop);
+            let _ = sys::close(process);
+            if status != Ok(0) {
+                if platform_reset {
+                    println!("graphics shutdown: the oscar-launcher service did not exit normally after stop ({status:?}); the platform reset stops it");
+                    undrained = true;
+                } else {
+                    println!("graphics shutdown: the oscar-launcher service did not exit normally after stop ({status:?}); custody retained");
+                    return false;
+                }
+            } else {
+                println!("graphics shutdown: the oscar-launcher service stopped its programs and exited");
+            }
+        }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
@@ -626,6 +647,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
         .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
     let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
         args.values.remove(at);
         service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
@@ -655,7 +677,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
     }
     service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu, unix })
+        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None })
 }
 
 /// `wait CHANNEL [MS]`: false if nothing came.

@@ -1,16 +1,33 @@
 """Explicit native GPU authority and ordinary full-app check closure."""
 import importlib.util
+import ipaddress
 from pathlib import Path
 import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 spec = importlib.util.spec_from_file_location('native_desktop_builder', HERE/'build-desktop.py')
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
+
+def desktop_lines(module, **options):
+    """A desktop image's init.conf lines from desktop_conf, for a Deck unless `profile` says otherwise."""
+    fields = dict(profile='deck', address=ipaddress.IPv4Interface('192.168.0.206/24'), gateway=ipaddress.IPv4Address('192.168.0.1'),
+                  display_core=False, wifi_credentials=None, sd_data=False, source_sha='a' * 40, check=False, bench=False,
+                  s3_cycles=None, webb3=module.WEBB3_SERVER, webb3_at=None, proxy=None, data=True, trashcan=None,
+                  trashcan_in_place=False, full_check=False)
+    fields.update(options)
+    with patch.object(module, 'native_gpu_grants', return_value='@acpi-vfct=vfct'):
+        return module.desktop_conf(types.SimpleNamespace(**fields))
+
+
+def launcher(module, **options):
+    return next(line for line in desktop_lines(module, **options) if line.startswith('service oscar-launcher ')) + ' '
+
 
 class NativeGraphicsBuilder(unittest.TestCase):
     def test_existing_model_server_preserves_check_and_platform_admission(self):
@@ -51,10 +68,12 @@ class NativeGraphicsBuilder(unittest.TestCase):
         self.assertNotIn('GPUD_CHANNEL=bootstrap', line)
         self.assertIn('GPUD_CHANNEL=bootstrap', environment)
         self.assertIn('--host 192.168.0.66 --port 8000', line)
-        args = types.SimpleNamespace(profile='indite', data=True, check=False,
-            full_check=False, trashcan=None, trashcan_in_place=True,
-            address=types.SimpleNamespace(ip='192.168.0.66'))
-        self.assertIn('%server=192.168.0.66:8000', builder.launcher_line(args, ''))
+        lines = desktop_lines(builder, profile='indite', trashcan_in_place=True,
+                              address=ipaddress.IPv4Interface('192.168.0.66/24'))
+        line = next(line for line in lines if line.startswith('service oscar-launcher '))
+        self.assertIn('%server=192.168.0.66:8000', line.split())
+        trashcan = next(line for line in lines if 'trashcan' in line and line.startswith('start busybox'))
+        self.assertIn('/disk/' + builder.TRASHCAN, trashcan)
 
     def test_native_deck_driver_has_exact_memory_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,7 +97,7 @@ class NativeGraphicsBuilder(unittest.TestCase):
         self.assertIn('@gpu-check-launcher=gpu', text)
         self.assertIn('@module/oscar-quake-wgpu=module/oscar-quake-wgpu', text)
         self.assertNotIn('oscar-wgpu-service', text)
-        self.assertIn('%quake=/data/quake', text)
+        self.assertIn('%quake=/disk/quake', text)
         self.assertIn('channel launch', builder.full_check_channels(args))
         self.assertEqual(len(builder.full_check_channels(args)), 4)
         self.assertNotIn('channel launch', builder.full_check_channels(types.SimpleNamespace(full_check=True, profile='indite')))

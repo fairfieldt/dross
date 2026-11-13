@@ -20,7 +20,7 @@ STEAMOS = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTi
 NATIVE = ['ssh', '-F', '/dev/null', '-oIdentityAgent=none', '-oIdentitiesOnly=yes',
           '-oStrictHostKeyChecking=yes', '-oBatchMode=yes', '-oConnectTimeout=3',
           '-oUserKnownHostsFile='+str(Path.home()/'.config/dross/deck-ssh/known_hosts'),
-          '-i', str(Path.home()/'.config/dross/deck-ssh/client'), '-p', '2222', 'root@192.168.0.206']
+          '-i', str(Path.home()/'.config/dross/deck-ssh/client'), '-p', '22', 'root@192.168.0.206']
 
 
 def save(path, value):

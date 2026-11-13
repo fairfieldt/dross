@@ -1164,6 +1164,55 @@ def layout(work, accel):
           'and the boot stops', flush=True)
 
 
+def shipped_age(work, accel):
+    """A shipped build older than the image gives way to the image's own (init's %image-time against the commit time in
+    the shipped file's PATH.source, as tools/ship.py writes it). Four Unix services, each with a program of its own on
+    the disk and a shipped one: with an older record and with none, init retires the shipped one and says so; with a
+    newer record, and with no %image-time (as before), it runs the shipped one."""
+    import tarfile
+    with tarfile.open(UNIX / 'esp/modules/rootfs.tar') as root:
+        busybox = root.extractfile('bin/busybox').read()
+    tree = work / 'disk-root'
+    cases = {'older': '1000', 'newer': '3000', 'unrecorded': None, 'untimed': '1000'}
+    for name, time in cases.items():
+        for folder in ['bin', 'ship']:
+            (tree / folder).mkdir(parents=True, exist_ok=True)
+            (tree / folder / f'svc-{name}').write_bytes(busybox)
+            (tree / folder / f'svc-{name}').chmod(0o755)
+        if time:
+            (tree / 'ship' / f'svc-{name}.source').write_text(f'0123abcd {time}\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(tree)], check=True,
+                   stdout=subprocess.DEVNULL)
+    services = ''.join(f'service /disk/bin/svc-{name} %unix=1 %shipped=/disk/ship/svc-{name}'
+                       + ('' if name == 'untimed' else ' %image-time=2000') + ' sleep 600\n' for name in cases)
+    conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel services\nmount root /disk\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            + VIRTIOD.format(extra='@disk=disk') + 'native fsd @disk=block @root=service %writable=1 @fsadmin=services '
+            '@fsready=ready\nrequire fsready 60000 7265616479\n' + services + 'sleep 20000\nreboot\n')
+    guest = Guest(work, conf, disk=image, accel=accel, modules=[('serviced', NATIVE / 'serviced')])
+    try:
+        guest.finish(120)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+    output = bytes(guest.output)
+    expect = {
+        'older': b'service svc-older: the shipped /disk/ship/svc-older (built from 0123abcd, older than this image) is retired',
+        'unrecorded': b'service svc-unrecorded: the shipped /disk/ship/svc-unrecorded (no record of what it was built from) is retired',
+        'newer': b'service svc-newer: start 1, shipped',
+        'untimed': b'service svc-untimed: start 1, shipped',
+    }
+    for name, line in expect.items():
+        if line not in output:
+            raise RuntimeError(f'{name}: no {line!r}; see {work / "serial.log"}')
+    for name in ['older', 'unrecorded']:
+        if f'service svc-{name}: start 1, shipped'.encode() in output:
+            raise RuntimeError(f'{name}: the retired build ran; see {work / "serial.log"}')
+    print('ok shipped-age: older and unrecorded shipped builds retired, the image\'s ran; newer and untimed ones ran',
+          flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -1178,7 +1227,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

@@ -82,6 +82,14 @@ and fsd serves a root given by such a link from the folder it leads to. Hallow's
 changes, and the kernel log says `fsd: layout: ... files left in place under /dross-m2`. `aarch64/test-virtio.py
 layout` runs it on a copy of hallow's folders, then boots the installed system's fsd on the result.
 
+## Shipped programs and newer images
+
+`tools/ship.py` writes what each shipped program and app list was built from beside it, as `NAME.source`: the commit
+and its time. The image gives the launcher and tray lines `%image-time`, its own source's commit time. A shipped file
+whose record is older than that, or that has none, is retired: init runs the image's launcher or tray, the launcher
+starts the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). Nothing is
+deleted, and shipping a newer build brings it back. `aarch64/test-virtio.py shipped-age` checks init's side.
+
 ## What each platform ships
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro

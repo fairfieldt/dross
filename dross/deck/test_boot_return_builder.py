@@ -74,7 +74,7 @@ class ReturnBuilderTests(unittest.TestCase):
             native=target/'x86_64-unknown-none/release'
             for name in ['init','dross','pcid','usbd','unixd','fsd','serviced']:
                 put(native/name,native_init() if name=='init' else b'fixture')
-            for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-sessioncheck']:
+            for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-sessioncheck','oscar-windowd']:
                 put(root/'desktop/target/x86_64-unknown-none/release'/name)
             for name in ['oscar-scanoutcheck','oscar-windowpowercheck']:
                 put(root/'desktop/target/gpu-musl/bin'/name)
@@ -134,7 +134,7 @@ class ReturnBuilderTests(unittest.TestCase):
             init=native_init()
             for name in ['init','dross','pcid','usbd','deck-watchdog','deck-input','deck-power','acpid','unixd','fsd','serviced']:
                 put(native/name,init if name=='init' else b'fixture-'+name.encode())
-            for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-keyboard']:
+            for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-keyboard','oscar-windowd']:
                 put(root/'desktop/target/x86_64-unknown-none/release'/name)
             for name in ['oscar-windowd-gpu','oscar-scanoutcheck']:
                 put(root/'desktop/target/gpu-musl/bin'/name)

@@ -72,7 +72,7 @@ class PiRuntime:
             if elf[:6] != b'\x7fELF\x02\x01' or elf[18:20] != b'\x3e\x00':
                 raise ValueError('Pi runtime needs x86_64 Linux Node')
             self.record = {'sha256': sha256, 'package': self.build, 'members': len(members),
-                           'unpacked_bytes': sum(m.size for m in members), 'data_path': '/data/opt/pi',
+                           'unpacked_bytes': sum(m.size for m in members), 'data_path': '/disk/opt/pi',
                            'data_archive': 'pi-runtime-data.tar'}
 
     def install(self, tree):
@@ -119,7 +119,7 @@ class PiRuntime:
             parents(str(PurePosixPath(name).parent))
             info = tarfile.TarInfo(name)
             if name == 'opt/pi':
-                info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/data/opt/pi', 0o777
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/disk/opt/pi', 0o777
                 archive.addfile(info)
             else:
                 command = PurePosixPath(name).name
@@ -134,6 +134,6 @@ def entrypoint(command):
         raise ValueError('unknown Pi entrypoint')
     return ('#!/bin/sh\n'
             'if [ "${HOME:-/root}" = /root ]; then\n'
-            '  export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-/data/home/.pi/agent}"\n'
-            '  export WEBB3_STATE_DIR="${WEBB3_STATE_DIR:-${XDG_STATE_HOME:-/data/home/.local/state}/webb3}"\n'
-            'fi\nexec /data/usr/bin/' + command + ' "$@"\n').encode()
+            '  export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-/disk/home/.pi/agent}"\n'
+            '  export WEBB3_STATE_DIR="${WEBB3_STATE_DIR:-${XDG_STATE_HOME:-/disk/home/.local/state}/webb3}"\n'
+            'fi\nexec /disk/usr/bin/' + command + ' "$@"\n').encode()
