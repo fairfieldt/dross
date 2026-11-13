@@ -270,7 +270,8 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
 
 /// The side check named by `ufs-check`, on the domain this process installed. It blocks the console for its length
 /// (bounded by ufsd's own request and whole-operation limits); its lines wait in the kernel log and go out after it.
-fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
+/// The battery check instead comes back as steps for the console loop to run.
+fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<BatteryCheck> {
     let name = boot.value("ufs-check").unwrap_or("");
     println!("usb: UFS check {name} begins t={}ms", milliseconds() - started);
     if let Some(then) = match name {
@@ -280,20 +281,19 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         _ => None,
     } {
         adsp_start(boot, started, then);
-        return;
+        return None;
     }
     if name == "battery" {
-        battery(boot, started);
-        return;
+        return BatteryCheck::start(boot);
     }
-    let Some(ufs) = slot.as_mut() else { return };
+    let Some(ufs) = slot.as_mut() else { return None };
     if name == "wifi-gate" {
         wifi_gate(boot, slot, started);
-        return;
+        return None;
     }
     if name != "nv-inventory" {
         println!("usb: UFS check {name}: unknown; nothing run");
-        return;
+        return None;
     }
     let outcome = match ufsd::native::Registers::sdm845(boot) {
         Ok(registers) => ufsd::inventory::lun5(registers, &mut ufs.space),
@@ -306,6 +306,7 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         RETAIN.store(true, Ordering::Release);
     }
     println!("usb: UFS check {name} ends {outcome:?} t={}ms", milliseconds() - started);
+    None
 }
 
 /// The Wi-Fi gate on a thread of its own, which takes the UFS lease's domain with it and never gives it back.
@@ -390,76 +391,76 @@ impl pmi8998_battery::Reader for Pmic {
 /// Samples the battery check takes, a second apart.
 const BATTERY_SAMPLES: u32 = 3;
 
-/// `%ufs-check=battery`: the read-only battery summary of driver/pmi8998-battery, on a thread of its own so the console
-/// keeps being served. PMIC reads only, through the kernel's read grants; it writes no charger or gauge register.
-fn battery(boot: &Bootstrap, started: u64) {
-    let mut handles = [Handle(0); 3];
-    for (slot, (name, _, _)) in handles.iter_mut().zip(pmi8998_battery::GRANTS) {
-        let mut full = alloc::string::String::from("resource/");
-        full.push_str(name);
-        let Some(handle) = boot.handle(&full) else {
-            println!("usb: UFS check battery: {full} missing; nothing read");
-            return;
-        };
-        *slot = handle;
+/// `%ufs-check=battery`: the read-only battery summary of driver/pmi8998-battery, PMIC reads only through the kernel's
+/// read grants; it writes no charger or gauge register. It runs as steps of the console loop, not on a thread of its
+/// own: the kernel records a program's line in the log ring only if the ring is free (`log_ring::user_line` takes it
+/// with `try_lock`), and the console thread holds the ring while it reads a record, so a line another thread logs at
+/// that moment never reaches the USB console. That is the likely loss of the OnePlus 6's verdict in
+/// results/oneplus-6/battery-20261112/console-1.log. The thread that reads the log cannot collide with its own lines.
+struct BatteryCheck {
+    pmic: Pmic,
+    taken: u32,
+    due_ms: u64,
+}
+impl BatteryCheck {
+    fn start(boot: &Bootstrap) -> Option<Self> {
+        let mut handles = [Handle(0); 3];
+        for (slot, (name, _, _)) in handles.iter_mut().zip(pmi8998_battery::GRANTS) {
+            let mut full = alloc::string::String::from("resource/");
+            full.push_str(name);
+            let Some(handle) = boot.handle(&full) else {
+                println!("usb: UFS check battery: {full} missing; nothing read");
+                return None;
+            };
+            *slot = handle;
+        }
+        Some(Self { pmic: Pmic(handles), taken: 0, due_ms: 0 })
     }
-    let thread = dross_rt::thread::spawn_with(
-        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
-        move || {
-            use pmi8998_battery::decode::{Raw, Summary};
-            let mut pmic = Pmic(handles);
-            let mut last = None;
-            for n in 1..=BATTERY_SAMPLES {
-                if n > 1 {
-                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
-                }
-                let sample = match pmi8998_battery::Sample::take(&mut pmic) {
-                    Ok(sample) => sample,
-                    Err(failure) => {
-                        println!(
-                            "usb: UFS check battery: FAIL read {:04x}x{}: {:?} k{} s{:x} t={}ms",
-                            failure.read.address,
-                            failure.read.bytes,
-                            failure.error.0,
-                            failure.error.1 >> 32,
-                            failure.error.1 as u32,
-                            milliseconds() - started
-                        );
-                        return;
-                    }
-                };
-                let summary = Summary::decode(&sample);
-                println!("battery: sample {n} t={}ms", milliseconds() - started);
-                if n == 1 {
-                    println!("battery: {}", summary.pmic_line());
-                }
-                println!("battery: {}", summary.gauge_line());
-                println!("battery: {}", summary.usb_line());
-                println!("battery: {}", summary.charger_line());
-                // Every register as read, for the record: REVID and gauge, CHGR, USBIN, MISC.
-                for range in [0..12, 12..20, 20..28, 28..pmi8998_battery::READS.len()] {
-                    println!("battery: raw {}", Raw(&sample, range));
-                }
-                if let Some(problem) = summary.problem() {
-                    println!("usb: UFS check battery: FAIL sample {n}: {} t={}ms", problem.name(), milliseconds() - started);
-                    return;
-                }
-                last = Some(summary);
-            }
-            if let Some(summary) = last {
+    /// One sample when one is due (32 PMIC reads, well under a millisecond). True once the check has ended.
+    fn step(&mut self, started: u64) -> bool {
+        use pmi8998_battery::decode::{Raw, Summary};
+        if milliseconds() < self.due_ms {
+            return false;
+        }
+        let sample = match pmi8998_battery::Sample::take(&mut self.pmic) {
+            Ok(sample) => sample,
+            Err(failure) => {
                 println!(
-                    "usb: UFS check battery: PASS {BATTERY_SAMPLES} samples; {} t={}ms",
-                    summary.brief(),
+                    "usb: UFS check battery: FAIL read {:04x}x{}: {:?} k{} s{:x} t={}ms",
+                    failure.read.address,
+                    failure.read.bytes,
+                    failure.error.0,
+                    failure.error.1 >> 32,
+                    failure.error.1 as u32,
                     milliseconds() - started
                 );
+                return true;
             }
-        },
-    );
-    match thread {
-        Ok(handle) => {
-            let _ = handle.detach();
+        };
+        self.taken += 1;
+        let n = self.taken;
+        let summary = Summary::decode(&sample);
+        println!("battery: sample {n} t={}ms", milliseconds() - started);
+        if n == 1 {
+            println!("battery: {}", summary.pmic_line());
         }
-        Err(error) => println!("usb: UFS check battery: no thread {error:?}"),
+        println!("battery: {}", summary.gauge_line());
+        println!("battery: {}", summary.usb_line());
+        println!("battery: {}", summary.charger_line());
+        // Every register as read, for the record: REVID and gauge, CHGR, USBIN, MISC.
+        for range in [0..12, 12..20, 20..28, 28..pmi8998_battery::READS.len()] {
+            println!("battery: raw {}", Raw(&sample, range));
+        }
+        if let Some(problem) = summary.problem() {
+            println!("usb: UFS check battery: FAIL sample {n}: {} t={}ms", problem.name(), milliseconds() - started);
+            return true;
+        }
+        if n == BATTERY_SAMPLES {
+            println!("usb: UFS check battery: PASS {n} samples; {} t={}ms", summary.brief(), milliseconds() - started);
+            return true;
+        }
+        self.due_ms = milliseconds() + 1000;
+        false
     }
 }
 
@@ -568,6 +569,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     // Session steps: None until the first answer, then whether the kernel admits them.
     let (mut session, mut next_step, mut live_steps, mut steps, mut next_report) = (None, 0, 0u64, 0u64, 10_000);
     let mut restarts = 0;
+    // The battery side check while it runs: one step each pass of the loop.
+    let mut battery: Option<BatteryCheck> = None;
     let result = loop {
         if until.is_some_and(|until| milliseconds() >= until) {
             break Ok(());
@@ -628,7 +631,12 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
                     if !opened {
                         println!("usb: no host after {SIDE_CHECK_FALLBACK_MS} ms; the UFS check runs anyway");
                     }
-                    side_check(boot, &mut ufs, started);
+                    battery = side_check(boot, &mut ufs, started);
+                }
+                if let Some(check) = battery.as_mut()
+                    && check.step(started)
+                {
+                    battery = None;
                 }
                 if network.is_some() && linked != driver.link().up {
                     linked = !linked;

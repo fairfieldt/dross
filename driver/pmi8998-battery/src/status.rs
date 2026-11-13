@@ -29,13 +29,16 @@ pub struct Battery {
     pub charging: bool,
 }
 impl Battery {
-    /// From a sample that passed its checks; `None` otherwise. `charging` is the stock driver's state, so a phone that
-    /// is plugged in but full, or held at 0 mA, does not show as charging.
+    /// From a sample that passed its checks; `None` otherwise. `charging` is the stock driver's state, and also needs a
+    /// fast-charge current setting above zero: both phones booted into Dross with the charger in its taper phase
+    /// ("charging" to the stock rule) but `FAST_CHARGE_CURRENT_CFG` at 0 and the battery giving current out
+    /// (results/oneplus-6/battery-20261112/console-1.log, results/oneplus-6t/battery-20261112/console-1.log).
     pub fn from_summary(summary: &Summary) -> Option<Self> {
         if summary.problem().is_some() {
             return None;
         }
-        Some(Self { percent: summary.gauge.percent(), charging: summary.charger.state() == State::Charging })
+        let charging = summary.charger.state() == State::Charging && summary.charger.fcc_ma() > 0;
+        Some(Self { percent: summary.gauge.percent(), charging })
     }
 }
 

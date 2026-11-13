@@ -619,7 +619,7 @@ impl fmt::Display for Line<'_> {
             Kind::Charger => write!(
                 f,
                 "charger state={} phase={} step={} en={} fcc={}mA pre={}mA fv={} jeita=hard:{} soft:{:x} cc-{}mA \
-                 temp={:x} err={:02x} wd={} bark={}s bite={:x} stop={} barked={}",
+                 temp={:x} err={:02x} wd={} bark={}s bite={:x} stop={} wd-sts={}",
                 c.state().name(),
                 c.phase().name(),
                 c.step(),
