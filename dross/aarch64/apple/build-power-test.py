@@ -55,23 +55,52 @@ HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'nat
             'require sessiondone ', 'reboot ')
 
 
-def headless(desktop, out, replace=(), load=0):
+# --log keeps the writable USB data disk for a kernel log file that does not depend on the network.
+DISK = ('mount root ', 'native fsd ', 'require fsready ')
+NETLOG = '''#!/bin/sh
+# Kernel log snapshots on the USB data disk every 3 s, for boots whose network fails.
+d=/disk/dross-m2/home/.netlog
+mkdir -p $d
+while :; do
+  /usr/bin/kmsg $d/boot.tmp && mv $d/boot.tmp $d/boot.log
+  sync
+  sleep 3
+done
+'''
+
+
+def headless(desktop, out, replace=(), load=0, log=False, smc_events=True):
     """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
+    keep = HEADLESS + (DISK if log else ())
     lines = [line for line in (desktop / 'init.conf').read_text().splitlines()
-             if line.replace('/usr/lib/dross/modules/', '').startswith(HEADLESS)]
+             if line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
+    if log:
+        fsd = [l for l in lines if l.startswith('native fsd ')]
+        assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/dross-m2/home' in fsd[0], 'needs a writable hallow desktop'
+        at = next(i for i, l in enumerate(lines) if l.startswith('check /usr/bin/kmsg '))
+        lines.insert(at + 1, 'start /bin/busybox sh /etc/netlog.sh')
+    if not smc_events:
+        # Without the event route apple-smc leaves SMC notifications off (NTAP), as before powerd.
+        lines = [l.replace(' @smcevents=events', '') for l in lines if l != 'channel smcevents']
     if load:
         # Sustained CPU load alongside the session, for thermal and throttling measurements.
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('require sessiondone ')),
                      f'native power-cpuload %chunks={load}')
     conf = '\n'.join(lines) + '\n'
     modules = unpack((desktop / 'desktop.bundle').read_bytes())
+    swaps = dict(replace)
+    # desktop.py moves late services into the root archive; swap them there.
+    rootfs_swaps = {f'usr/lib/dross/modules/{n}': compact(Path(e).read_bytes()) for n, e in swaps.items() if n not in modules}
+    extra = {'etc/netlog.sh': NETLOG.encode()} if log else {}
+    if rootfs_swaps or extra:
+        modules['rootfs.tar'] = rewrite_rootfs(modules['rootfs.tar'], rootfs_swaps, extra)
     (out / 'modules').mkdir(parents=True)
     parts = []
     for name, data in modules.items():
         if name == 'boot-epoch':
             continue
         path = out / 'modules' / name
-        swap = dict(replace).get(name)
+        swap = swaps.get(name)
         path.write_bytes(conf.encode() if name == 'init.conf' else compact(Path(swap).read_bytes()) if swap else data)
         parts.append((name, path))
     if load:
@@ -85,6 +114,30 @@ def headless(desktop, out, replace=(), load=0):
     (out / 'kernel.Image').write_bytes((desktop / 'kernel.Image').read_bytes())
 
 
+def rewrite_rootfs(data, swaps, extra):
+    """The root archive with named members replaced (each must exist) and new files added."""
+    import io
+    import tarfile
+    source = tarfile.open(fileobj=io.BytesIO(data))
+    out = io.BytesIO()
+    seen = set()
+    with tarfile.open(fileobj=out, mode='w', format=source.format) as archive:
+        for member in source:
+            body = source.extractfile(member).read() if member.isfile() else None
+            if member.name in swaps:
+                body = swaps[member.name]
+                member.size = len(body)
+                seen.add(member.name)
+            archive.addfile(member, io.BytesIO(body) if body is not None else None)
+        for name, body in extra.items():
+            entry = tarfile.TarInfo(name)
+            entry.mode, entry.size = 0o755, len(body)
+            archive.addfile(entry, io.BytesIO(body))
+    missing = set(swaps) - seen
+    assert not missing, f'not in the root archive: {sorted(missing)}'
+    return out.getvalue()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--headless', type=Path, metavar='DESKTOP',
@@ -92,7 +145,12 @@ def main():
     parser.add_argument('--soak', type=int, default=0, metavar='CHUNKS',
                         help='with --headless, run power-cpuload with CHUNKS alongside the session')
     parser.add_argument('--replace', action='append', default=[], metavar='NAME=ELF',
-                        help='with --headless, swap one module for an A/B comparison')
+                        help='with --headless, swap one module (in the bundle or the root archive) for an A/B comparison')
+    parser.add_argument('--log', action='store_true',
+                        help='with --headless, keep the writable USB data disk and write kernel log snapshots to '
+                             '/dross-m2/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
+    parser.add_argument('--drop-smc-events', action='store_true',
+                        help='with --headless, leave out the SMC event route, so SMC notifications stay off')
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
                         help='kernel: the existing watchdog path, as a control')
     parser.add_argument('--load', action='store_true',
@@ -104,7 +162,8 @@ def main():
     if not out.is_relative_to(ROOT / 'target') or out.exists():
         parser.error('--out must be a new directory under target/')
     if args.headless:
-        headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace], args.soak)
+        headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace], args.soak,
+                 args.log, not args.drop_smc_events)
         print((out / 'init.conf').read_text())
         return
     if not args.action:
