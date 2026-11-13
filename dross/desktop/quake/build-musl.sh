@@ -12,26 +12,7 @@ mkdir -p "$tools" target/quake-musl/bin
 
 # vkQuake needs newer Vulkan headers than any packaged here.
 headers=target/quake-musl/vulkan-headers
-if [ ! -f "$headers/include/vulkan/vulkan_core.h" ]; then
-    python3 - "$headers" <<'PY'
-import hashlib, io, sys, tarfile, urllib.request
-from pathlib import Path
-url = 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.341.0.tar.gz'
-expected = 'd73bc5036b6556b741f6985ff600ca720308c5f2850e4a43ceb498bd3de069e7'
-with urllib.request.urlopen(url) as response:
-    data = response.read()
-if hashlib.sha256(data).hexdigest() != expected:
-    raise SystemExit('Vulkan-Headers archive checksum mismatch')
-out = Path(sys.argv[1])
-with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
-    for member in tar:
-        name = member.name.split('/', 1)[-1]
-        if member.isfile() and name.startswith(('include/vulkan/', 'include/vk_video/')):
-            path = out / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(tar.extractfile(member).read())
-PY
-fi
+python3 quake/fetch-vulkan-headers.py "$headers" >/dev/null
 export OSCAR_VULKAN_HEADERS="$PWD/$headers/include"
 
 # Rust links through this one: the shared musl, for dlopen, as in gpu/build-musl.sh.

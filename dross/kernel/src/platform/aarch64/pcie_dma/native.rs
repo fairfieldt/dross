@@ -70,6 +70,7 @@ impl View{
     pub fn create(p:&Arc<Process>,device:u64)->Result<Self,Error>{
         match owner::View::create_diagnosed(GROUP.get().ok_or(Error::NotFound)?,p,device){Ok(view)=>Ok(Self(view)),Err((error,trace))=>{report("create",error,trace);Err(error)}}
     }
+    pub fn adopt(&self,p:&Arc<Process>){self.0.adopt(p)}
     pub fn authorize(&self,p:&Process)->Result<(),Error>{self.0.authorize(p)}
     pub fn map(&self,p:&Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match self.0.map_diagnosed(p,m,o,l,i,f){Ok(())=>Ok(()),Err((error,trace))=>{report("map",error,trace);Err(error)}}}
     pub fn close_for(&self,p:&Process){self.0.close_for(p)}

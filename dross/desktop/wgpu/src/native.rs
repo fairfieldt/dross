@@ -12,14 +12,8 @@ pub fn supports_native_import(device: &wgpu::Device) -> bool {
     })
 }
 
-/// Native applications own one gpud capability and execute static RADV directly.
-#[cfg(all(target_os = "dross", target_arch = "x86_64"))]
-pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
-    dross_native_mesa::initialize(boot).map_err(|e| anyhow!(e))
-}
-
-/// Admit the build-selected provider's explicitly delegated GPU owner.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+/// Load the Vulkan driver the platform granted and admit this program's GPU connections through it.
+#[cfg(target_os = "dross")]
 pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
     dross_native_vulkan::initialize(boot).map_err(|e| anyhow!(e))
 }
@@ -36,18 +30,17 @@ impl Drop for Mapping {
     }
 }
 impl Mapping {
-    unsafe fn alias(pointer: *mut u8, bytes: u64) -> Result<Self> {
+    /// A second mapping of the Memory at `pointer`, at a multiple of `align`, the device's import alignment.
+    unsafe fn alias(pointer: *mut u8, bytes: u64, align: u64) -> Result<Self> {
         let (memory, offset, remaining) =
             sys::vm_memory(pointer as u64).map_err(|e| anyhow!("Memory authority: {e:?}"))?;
         let result = (|| {
             ensure!(remaining >= bytes, "short Memory mapping");
-            let at = sys::vm_map(
-                memory,
-                offset,
-                bytes,
-                0,
-                dross_abi::vm::READ | dross_abi::vm::WRITE,
-            )
+            let at = if align <= 4096 {
+                sys::vm_map(memory, offset, bytes, 0, dross_abi::vm::READ | dross_abi::vm::WRITE)
+            } else {
+                oscar_desktop_native::window::map_aligned(memory, offset, bytes, align)
+            }
             .map_err(|e| anyhow!("Memory alias: {e:?}"))?;
             Ok(Self { memory, at, bytes })
         })();
@@ -76,7 +69,6 @@ pub unsafe fn import(
         width > 0 && height > 0 && bytes >= width as u64 * height as u64 * 4 && bytes <= 64 << 20,
         "invalid output size"
     );
-    let mapping = unsafe { Mapping::alias(pointer, bytes)? };
     // SAFETY: live device, read-only properties and Vulkan resources owned here.
     let hal = unsafe { device.as_hal::<Vulkan>() }.context("Vulkan device")?;
     let instance = hal.shared_instance().raw_instance();
@@ -90,6 +82,7 @@ pub unsafe fn import(
         );
     }
     let alignment = props.min_imported_host_pointer_alignment.max(1);
+    let mapping = unsafe { Mapping::alias(pointer, bytes, alignment)? };
     ensure!(
         mapping.at.is_multiple_of(alignment) && bytes.is_multiple_of(alignment),
         "import alignment {alignment}"

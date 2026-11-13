@@ -435,14 +435,9 @@ impl Renderer {
                 None => ash::Entry::load()?,
             }
         };
-        #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
+        #[cfg(target_os = "dross")]
         let entry = {
-            ensure!(library.is_none(), "native compositor uses static RADV");
-            dross_native_mesa::entry()
-        };
-        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-        let entry = {
-            ensure!(library.is_none(), "native compositor requires its build-selected provider");
+            ensure!(library.is_none(), "native Vulkan uses the driver the platform grants");
             dross_native_vulkan::entry().map_err(anyhow::Error::msg)?
         };
         let mut extensions = Vec::new();

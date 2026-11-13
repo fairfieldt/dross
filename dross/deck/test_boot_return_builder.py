@@ -80,6 +80,9 @@ class ReturnBuilderTests(unittest.TestCase):
                 put(root/'desktop/target/gpu-musl/bin'/name)
             for name in ['gpud','oscar-windowd-gpu']:
                 put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
+            for name in ['oscar-vkcheck']:
+                put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
+            put(root/'toolchain/target/modules/x86_64/vulkan-radv')
             for name in desktop.FONTS:put(root/'desktop/fonts'/name)
             put(root/'desktop/oscar/apps.conf')
             put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')
@@ -138,6 +141,9 @@ class ReturnBuilderTests(unittest.TestCase):
                 put(root/'desktop/target/gpu-musl/bin'/name)
             for name in ['gpud','oscar-windowd-gpu']:
                 put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
+            for name in ['oscar-vkcheck']:
+                put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
+            put(root/'toolchain/target/modules/x86_64/vulkan-radv')
             for name in desktop.FONTS:put(root/'desktop/fonts'/name)
             put(root/'desktop/oscar/apps.conf');put(root.parent/'driver/target/gpud-musl/bin/gpud')
             put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')

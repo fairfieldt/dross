@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Check init's service lines in an AArch64 QEMU guest (DRIVER-RESTART.md).
+
+service-check runs as a `service` and exits on its own once: init must start it again. Then a new build is
+shipped to /tmp/services/service-check, as ship.py --restart does: init must ask the running program to stop,
+take its handoff (bytes and a page of memory) and start the shipped program, which must read both. Build first,
+from dross/:
+  sh aarch64/build.sh virtio
+  cargo build --release --target aarch64-unknown-none -p dross-serviced -p service-check
+"""
+import argparse
+import io
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'aarch64'))
+import guest
+
+# Run 1 exits early and init waits five seconds before run 2; ship only once run 2 runs the built-in program.
+# A capsule written by another program stands in for a kernel hardware capsule; each start must read it whole.
+# The wait also ends init's early pass, so the service line runs after the capsule is written.
+CONF = '''channel hardware/check
+channel done
+native service-check %write-capsule=1 @hardware/check=capsule @done=done
+wait done 10000
+service service-check %exit-first=1 @hardware/check=capsule
+sleep 8000
+check /bin/busybox 0 sh /ship-service-check.sh
+sleep 9000
+reboot
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', type=Path, required=True, help='new directory for the bundle and the guest log')
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    program = guest.NATIVE / 'service-check'
+    # The shipped build: the same program, as a file in the Unix root rather than a boot module.
+    rootfs = work / 'rootfs.tar'
+    shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
+    # init splits its lines on spaces, so the shell command lives in a script.
+    script = b'mkdir -p /tmp/services && cp /service-check.shipped /tmp/services/service-check\n'
+    with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in [('service-check.shipped', program.read_bytes()), ('ship-service-check.sh', script)]:
+            entry = tarfile.TarInfo(name)
+            entry.mode, entry.size = 0o755, len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    modules = [('rootfs.tar', rootfs), ('serviced', guest.NATIVE / 'serviced'), ('service-check', program)]
+    machine = guest.Guest(work, CONF, modules=modules, rootfs=False)
+    try:
+        machine.wait_for(b'service-check: start 3', 60)
+        machine.finish(30)
+    finally:
+        machine.close()
+    log = machine.output.decode(errors='replace')
+    needed = [
+        'service-check: capsule written Ok(())',
+        'service-check: start 1, no handoff',
+        'service-check: start 1, capsule "capsule" with 1 handles, page intact',
+        'service-check: start 2, capsule "capsule" with 1 handles, page intact',
+        'service-check: start 3, capsule "capsule" with 1 handles, page intact',
+        'service-check: exiting on my own',
+        'service service-check: exited with 3',
+        'service-check: start 2, no handoff',
+        'service service-check: a new program was shipped; stopping the old one',
+        'service-check: stopped, handing over',
+        'service service-check: stopped with a handoff of 12 bytes and 1 handles',
+        'service service-check: start 3, shipped',
+        'service-check: start 3, handoff "from start 2" with 1 handles, page intact',
+    ]
+    missing = [line for line in needed if line not in log]
+    if missing:
+        raise SystemExit('missing from the guest log: ' + '; '.join(missing) + f' (see {machine.log})')
+    print('service restart and handoff: pass')
+
+
+if __name__ == '__main__':
+    main()
