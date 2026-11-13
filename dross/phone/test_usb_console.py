@@ -58,7 +58,9 @@ class Test(unittest.TestCase):
         self.assertEqual(ports, ['/dev/cu.usbmodem1'])
         self.assertEqual(kept['USB Product Name'], 'dross console')
         self.assertNotIn('IOPowerManagement', kept)
-        self.assertIsNone(usb_console.find(tree('/dev/cu.x', product=0x0001)))
+        self.assertIsNone(usb_console.find(tree('/dev/cu.x', product=0x0001)), 'the network alone has no console')
+        # The console and network device of network-image-1 (network-boot-1: the tool waited for 0002 only).
+        self.assertEqual(usb_console.find(tree('/dev/cu.usbmodem1', product=0x0003))[1], ['/dev/cu.usbmodem1'])
 
     def test_no_device_ends_at_the_wait_with_status_2(self):
         clock = Clock()

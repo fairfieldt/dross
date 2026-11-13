@@ -74,33 +74,33 @@ class Test(unittest.TestCase):
             if command[0] == 'ping6':
                 return 0, '2 packets transmitted, 2 packets received'
             if command[0] == 'ssh':
-                return (0, 'Linux dross aarch64\n0\nssh-ok\n') if ssh_ok else (255, 'Connection refused')
+                return (0, 'Linux dross aarch64\ntick 0 12.3\ntick 1 17.3\nssh-ok\n') if ssh_ok else (255, 'Connection refused')
             raise AssertionError(command)
         return runner, calls
 
-    def test_ssh_runs_once_macos_gives_an_address(self):
-        runner, calls = self.fake_runner(address_after=3)
-        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--for', '20'], lister=lambda: tree('en9'),
-                               runner=runner)
+    def test_the_session_runs_over_ipv6_as_soon_as_ping6_answers(self):
+        runner, calls = self.fake_runner(address_after=10 ** 9)
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '10', '--every', '5'],
+                               lister=lambda: tree('en9'), runner=runner)
         self.assertEqual(status, 0)
         record = json.loads(self.out.read_text())
         self.assertEqual(record['interface'], 'en9')
-        self.assertEqual(record['host_ip'], '169.254.12.34')
+        self.assertIsNone(record['first_inet_s'], 'no IPv4 needed')
         self.assertTrue(record['ether_matches'])
         self.assertIn('ssh-ok', record['ssh'])
         ssh = next(c for c in calls if c[0] == 'ssh')
-        self.assertIn('169.254.12.34', ssh, 'bound to the interface address macOS gave')
-        self.assertIn('root@169.254.64.2', ssh)
-        self.assertTrue(any(c[0] == 'ping6' and c[-1] == 'fe80::64:72ff:fe6f:7373%en9' for c in calls))
+        self.assertIn('-6', ssh)
+        self.assertIn('root@fe80::64:72ff:fe6f:7373%en9', ssh)
+        self.assertIn('while [ $i -lt 2 ]', ssh[-1], 'two rounds of five seconds')
+        self.assertIn('sleep 5', ssh[-1])
         self.assertNotIn('en0', json.dumps(record), 'no other device is recorded')
 
-    def test_frames_without_an_address_are_status_1(self):
-        runner, _ = self.fake_runner(address_after=10 ** 9)
+    def test_a_session_that_breaks_is_status_1(self):
+        runner, _ = self.fake_runner(address_after=10 ** 9, ssh_ok=False)
         clock = Clock()
         status = usb_host.main(['--out', str(self.out), '--key', '/k', '--for', '3'], lister=lambda: tree('en9'),
                                runner=runner, now=clock.now, sleep=clock.sleep)
         self.assertEqual(status, 1)
-        self.assertIsNone(json.loads(self.out.read_text())['first_inet_s'])
 
     def test_no_device_is_status_2(self):
         clock = Clock()

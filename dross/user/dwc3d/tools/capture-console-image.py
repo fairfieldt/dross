@@ -32,10 +32,19 @@ p.add_argument('--until-ms', type=int, default=12000, help='boot-clock time at w
 p.add_argument('--unix', type=Path, help="this checkout's unix/target/aarch64, from unix/build.py --arch aarch64")
 p.add_argument('--network', action='store_true',
                help='with --unix (plan stage 6): the USB device also carries CDC-ECM to unix-netd at 169.254.64.2/16')
+p.add_argument('--session-ms', type=int,
+               help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
+                    'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
+                    'link-local address, and the console runs until 11 s after the span')
 a = p.parse_args()
 if a.network and not a.unix:
     raise SystemExit('--network needs --unix')
-if not 3000 <= a.until_ms <= 13000:
+if a.session_ms is not None:
+    if not a.network or not 10_000 <= a.session_ms <= 600_000:
+        raise SystemExit('--session-ms needs --network and 10000..600000 ms')
+    # dwc3d's SESSION_TAIL_MS: the last pet is up to 2 s before the span ends and the bark 15 s after it.
+    a.until_ms = a.session_ms + 11_000
+elif not 3000 <= a.until_ms <= 13000:
     raise SystemExit('--until-ms must leave the console time to run and stop before the 15 s bark')
 root = Path(__file__).resolve().parents[4]
 out, record = a.out.resolve(), a.record.resolve()
@@ -125,6 +134,8 @@ args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-
         '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
         '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
         '@resource/system=resource/system', f'%usb-until-ms={a.until_ms}']
+if a.session_ms is not None:
+    args.append(f'%usb-session-ms={a.session_ms}')
 # dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
 # screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
 if unix:
@@ -140,10 +151,13 @@ if unix:
     # (plan section 6): no gateway, nothing routed beyond the cable.
     ethernet = ('@ethernet=ethernet ', '@ethernet=ethernet %ip=169.254.64.2 %prefix=16 ') if a.network else ('', '')
     (out / 'input.conf').write_text(
-        'channel usbdone\nchannel netready\n' + ('channel ethernet\n' if a.network else '') + 'netservice netservice\n'
+        'channel usbdone\nchannel netready\n' + ('channel ethernet\n' if a.network else '')
+        + ('channel tcp6\n' if a.session_ms is not None else '') + 'netservice netservice\n'
         'native dwc3d @usbdone=done ' + ethernet[0] + ' '.join(args) + '\n'
-        'native unix-netd ' + ethernet[1] + '@netservice=service @netready=ready\n'
+        'native unix-netd ' + ethernet[1] + '@netservice=service @netready=ready'
+        + (' @tcp6=native/network' if a.session_ms is not None else '') + '\n'
         'wait netready 3000\n'
+        + ('native tcp6-relay @tcp6=network %port=22\n' if a.session_ms is not None else '') +
         'start /bin/busybox sh /etc/phone-sshd.sh\n'
         'check-timeout 7000\ncheck /bin/busybox 0 sh /etc/phone-ssh-check.sh\n'
         f'wait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
@@ -162,9 +176,15 @@ with (out / 'build.log').open('w') as log:
     run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/dwc3d'),
          str(out / 'dwc3d.elf')], root / 'dross')
     extra = []
+    if a.session_ms is not None:
+        run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'tcp6-relay',
+             '--bin', 'tcp6-relay', '--target-dir', str(out / 'cargo-dwc3d')], root / 'dross')
+        run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/tcp6-relay'),
+             str(out / 'tcp6-relay.elf')], root / 'dross')
+        extra += ['--module', 'tcp6-relay=' + str(out / 'tcp6-relay.elf'), '--usb-session-ms', str(a.session_ms)]
     if unix:
-        extra = ['--module', 'unixd=' + str(out / 'unixd'), '--module', 'unix-netd=' + str(out / 'unix-netd'),
-                 '--module', 'rootfs.tar=' + str(out / 'rootfs.tar')]
+        extra += ['--module', 'unixd=' + str(out / 'unixd'), '--module', 'unix-netd=' + str(out / 'unix-netd'),
+                  '--module', 'rootfs.tar=' + str(out / 'rootfs.tar')]
     run(['python3', 'phone/build_enchilada.py', '--stock-dtb', str(out / 'stock-input.dtb'),
          '--mainline-dtb', str(out / 'mainline-input.dtb'), '--out', str(out), '--config', str(out / 'input.conf'),
          '--module', 'dwc3d=' + str(out / 'dwc3d.elf'), '--probe-watchdog', *extra], root / 'dross',
@@ -195,7 +215,8 @@ for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
 names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
-         'native.bundle', 'dross-enchilada.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else [])
+         'native.bundle', 'dross-enchilada.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
+        + (['tcp6-relay.elf'] if a.session_ms is not None else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -212,9 +233,13 @@ x = {
              'controller branches, ahb2phy branch, QUSB2 PHY reset pulse); private Apps SMMU bank for stream 0x740; '
              'non-cacheable DMA memory; dwc3-qcom UTMI select and VBUS override; DWC3 attach; the handed tree\'s '
              'QUSB2 init sequence and PLL check; Run/Stop; CDC-ACM 1209:0002 serving the kernel log once DTR is '
-             'set; off the bus at usb-until-ms; reboot. No ECM, charger, Type-C or VBUS sensing.'
+             'set; off the bus at usb-until-ms; reboot. No charger, Type-C or VBUS sensing.'
              + (' The device is a composite of the console and CDC-ECM (1209:0003); unix-netd has the ECM link at '
                 '169.254.64.2/16 and Dropbear listens on port 22 of every address.' if a.network else '')
+             + (f' USB session of {a.session_ms} ms: dwc3d steps every 500 ms; the kernel pets the probe watchdog only '
+                'while DSTS shows the core running, the link on and the SOF number moving, within the span; tcp6-relay '
+                'joins [::]:22 to 127.0.0.1:22; the console runs until 11 s after the span, then init reboots.'
+                if a.session_ms is not None else '')
              + (' Beside it: unixd and a root archive (static BusyBox 1.37.0, Dropbear 2026.94, keys made for this '
                 'image), unix-netd, Dropbear on port 22, five dbclient tries to 127.0.0.1 '
                 'with uname -m and id -u.' if unix else ''),

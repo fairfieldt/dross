@@ -27,6 +27,12 @@ const RESTARTS: u32 = 3;
 const DRAIN_MS: u64 = 300;
 /// The latest the console may run: the probe watchdog barks 15 s after it is armed, which is after the boot clock starts.
 const UNTIL_MS_MAX: u64 = 13_000;
+/// With a USB session the kernel feeds the watchdog until the span ends, counted from the first step; the last pet can come
+/// up to about 2 s before then, and the bark 15 s after it. Stopping 11 s after the span leaves the rest for the drain,
+/// leaving the bus and init's reboot.
+const SESSION_TAIL_MS: u64 = 11_000;
+/// How often the session step runs: a pet needs 2 s since the last one, and a step must start with 2 s left.
+const STEP_MS: u64 = 500;
 
 struct Region {
     base: u64,
@@ -220,7 +226,10 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         (None, None) => return step("grants", Err(Error::Power("resource/system or ethernet"))),
     };
     // A console stops at usb-until-ms; the network alone runs until netd closes its channel.
-    let until = system.map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX).min(UNTIL_MS_MAX));
+    let requested = system.map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX));
+    let session_ms = boot.value_u64("usb-session-ms");
+    // Until the kernel has taken a first session step, the boot's own 13 s is all there is.
+    let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
     let mut driver = bring_up(boot, identity)?;
     // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
@@ -240,6 +249,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     let started = milliseconds();
     println!("usb: running at {started} ms as {:02x?}, host {:02x?}", macs.device, macs.host);
     let (mut configured, mut opened, mut linked) = (false, false, false);
+    // Session steps: None until the first answer, then whether the kernel admits them.
+    let (mut session, mut next_step, mut live_steps, mut steps, mut next_report) = (None, 0, 0u64, 0u64, 10_000);
     let mut restarts = 0;
     let result = loop {
         if until.is_some_and(|until| milliseconds() >= until) {
@@ -255,6 +266,33 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
             }
             Ok(moved)
         });
+        if session_ms.is_some() && session != Some(false) && milliseconds() >= next_step {
+            next_step = milliseconds() + STEP_MS;
+            match sys::usb_session_step() {
+                Ok((live, _)) => {
+                    steps += 1;
+                    live_steps += live as u64;
+                    if session.is_none() {
+                        session = Some(true);
+                        until = requested.zip(session_ms).map(|(ms, span)| ms.min(span + SESSION_TAIL_MS));
+                        println!("usb: session admitted; until {:?} ms", until);
+                    }
+                }
+                Err(dross_rt::Error::ShouldWait) => {}
+                Err(error) => {
+                    if session.is_none() {
+                        println!("usb: no session ({error:?}); until {:?} ms", until);
+                    } else {
+                        println!("usb: session step refused {error:?} after {steps} steps");
+                    }
+                    session = Some(false);
+                }
+            }
+            if milliseconds() >= next_report && session == Some(true) {
+                next_report += 10_000;
+                println!("usb: session at {} ms: {live_steps} of {steps} steps saw host frames", milliseconds());
+            }
+        }
         match moved {
             Ok(moved) => {
                 if moved {
@@ -312,7 +350,7 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     let unread = driver.send_backlog(Class::Acm) + !console.drained() as usize;
     match (&result, opened) {
         (Ok(()), true) => println!(
-            "usb: PASS console: host read the kernel log, {} bytes sent, {unread} transfers unread",
+            "usb: PASS console: host read the kernel log, {} bytes sent, {unread} transfers unread; session steps {live_steps} live of {steps}",
             console.totals.sent
         ),
         _ => println!(

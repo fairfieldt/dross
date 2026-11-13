@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read the phone's USB console on the Mac: wait for the Dross CDC-ACM device (1209:0002), open its
+"""Read the phone's USB console on the Mac: wait for a Dross device with the console (1209:0002 alone, 1209:0003 with
+the network), open its
 serial port with DTR set, and save everything it sends until the device leaves or the time runs out.
 
 Run it before the boot, from anywhere; it needs no administrator rights and changes no settings:
@@ -27,7 +28,8 @@ import tty
 from pathlib import Path
 
 VENDOR = 0x1209
-PRODUCT = 0x0002
+# descriptors.rs: PRODUCT_CONSOLE and PRODUCT_CONSOLE_AND_NETWORK. Both have the console at interfaces 0-1.
+PRODUCTS = (0x0002, 0x0003)
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
         'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration']
 
@@ -49,10 +51,10 @@ def callouts(entry):
     return found
 
 
-def find(devices, vendor=VENDOR, product=PRODUCT):
+def find(devices, vendor=VENDOR, products=PRODUCTS):
     """(kept properties, callout paths) of the first matching device, or None."""
     for device in devices:
-        if device.get('idVendor') == vendor and device.get('idProduct') == product:
+        if device.get('idVendor') == vendor and device.get('idProduct') in products:
             kept = {k: device[k] for k in KEPT if k in device and isinstance(device[k], (int, str))}
             return kept, callouts(device)
     return None
@@ -85,7 +87,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     out.parent.mkdir(parents=True, exist_ok=True)
     began = now()
     stamp = lambda: round(now() - began, 3)
-    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'started_unix': time.time(), 'events': []}
+    record = {'vendor': f'{VENDOR:04x}', 'products': [f'{p:04x}' for p in PRODUCTS], 'started_unix': time.time(), 'events': []}
     note = lambda what, **more: record['events'].append({'t': stamp(), 'event': what, **more})
 
     def finish(status, reason):
@@ -105,7 +107,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
         sleep(a.poll)
     out.write_bytes(b'')
     if not found:
-        return finish(2, f'no {VENDOR:04x}:{PRODUCT:04x} device within {a.wait:g} s')
+        return finish(2, f'no {VENDOR:04x}:{"/".join(f"{p:04x}" for p in PRODUCTS)} device within {a.wait:g} s')
     record['device'] = found[0]
     if not found[1]:
         note('device', properties=found[0])

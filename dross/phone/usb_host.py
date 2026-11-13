@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""The Mac's side of the phone's USB network (plan stage 6): wait for the Dross composite device (1209:0003), find
-the Ethernet interface macOS makes for its ECM function, and record when it comes up and gets an address. Frames
-both ways are checked with ping6 to the phone's IPv6 link-local address, which needs no IPv4 address on either
-end; once macOS has given the interface an IPv4 address, `ssh` to the phone's 169.254.64.2 runs one command.
+"""The Mac's side of the phone's USB network: wait for the Dross composite device (1209:0003), find the Ethernet
+interface macOS makes for its ECM function, ping6 the phone's IPv6 link-local address (frames both ways with no IPv4
+on either end), then, as soon as it answers, hold one `ssh -6` session to that address for --hold seconds, running
+a command every few seconds. The phone's tcp6-relay joins it to Dropbear. It also records when macOS gives the
+interface an IPv4 address, which nothing waits for.
 
-Needs no administrator rights and changes no settings: macOS adds a DHCP service for a new adapter by itself and,
-with no DHCP server on the link, gives it a self-assigned 169.254.x.y address after a delay this measures. Run it
-before the boot, beside usb_console.py:
+Needs no administrator rights and changes no settings. Run it before the boot, beside usb_console.py:
 
     python3 dross/phone/usb_host.py --key target/IMAGE/phone-client --out results/.../usb/network-N.json
 
-Exit status: 0 if ssh ran, 1 if frames moved but ssh didn't, 2 if the device or its interface never appeared, 3 if
-no frame came back. Only the Dross device and its interface are recorded.
+Exit status: 0 if the session ran to its end, 1 if frames moved but the session didn't, 2 if the device or its
+interface never appeared, 3 if no frame came back. Only the Dross device and its interface are recorded.
 """
 import argparse
 import json
@@ -90,8 +89,12 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     p.add_argument('--out', type=Path, required=True, help='new JSON record')
     p.add_argument('--key', type=Path, required=True, help="the image's phone-client key")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device')
-    p.add_argument('--for', dest='duration', type=float, default=30, help='seconds to keep trying once it appears')
+    p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
+    p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')
+    p.add_argument('--for', dest='duration', type=float, help='seconds to keep trying once it appears (default hold + 60)')
     a = p.parse_args(argv)
+    if a.duration is None:
+        a.duration = a.hold + 60
     out = a.out.resolve()
     if out.exists():
         p.error(f'{out} exists; give a new name')
@@ -138,7 +141,8 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     record['interface'] = name
     note('interface', name=name)
 
-    results = {'ping6': None, 'ssh': None}
+    results = {'ping6': None, 'ssh': None, 'ssh_partial': None}
+    session = []
     first = {'active': None, 'inet': None}
     traffic = {'first': None, 'last': None}
     gone = threading.Event()
@@ -155,27 +159,37 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
             others = set(re.findall(r'bytes from (fe80::[0-9a-f:]+)', text)) - own
             if status == 0 and (target == PHONE_IP6 or others):
                 results['ping6'] = text
-                note('ping6 replied', target=target, phone=sorted(others) or [PHONE_IP6])
+                phone = PHONE_IP6 if target == PHONE_IP6 else sorted(others)[0]
+                note('ping6 replied', target=target, phone=phone)
+                session.append(threading.Thread(target=ssh, args=(phone,), daemon=True))
+                session[-1].start()
                 return
             sleep(0.3)
 
-    def ssh(source):
-        command = ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
-                   '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=2',
-                   '-o', 'LogLevel=ERROR', '-b', source, '-i', str(a.key), f'root@{PHONE_IP}',
-                   'uname -a; id -u; cat /proc/uptime 2>/dev/null; echo ssh-ok']
+    def ssh(target):
+        # One session, held: a command every --every seconds for --hold seconds, then uname and a marker.
+        rounds = max(1, int(a.hold / a.every))
+        script = (f'uname -a; i=0; while [ $i -lt {rounds} ]; do echo "tick $i $(cat /proc/uptime 2>/dev/null || date)"; '
+                  f'i=$((i+1)); sleep {a.every:g}; done; uname -a; echo ssh-ok')
+        command = ['ssh', '-6', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                   '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=3',
+                   '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', '-o', 'LogLevel=ERROR',
+                   '-i', str(a.key), f'root@{target}%{name}', script]
         while not gone.is_set() and now() - seen < a.duration:
-            status, text = runner(command, 8)
+            begun = stamp()
+            status, text = runner(command, a.hold + 30)
             if status == 0 and 'ssh-ok' in text:
                 results['ssh'] = text
-                note('ssh ran', output=text.strip()[:400])
+                note('ssh session ended', began=begun, lines=text.strip().splitlines())
                 return
-            note('ssh try', status=status, output=text.strip()[-200:])
+            note('ssh try', began=begun, status=status, output=text.strip()[-300:])
+            if text.count('tick') > 0:
+                results['ssh_partial'] = text
+                return
             sleep(0.5)
 
     workers = [threading.Thread(target=ping6, daemon=True)]
     workers[0].start()
-    ssh_started = False
     while now() - seen < a.duration:
         status, text = runner(['ifconfig', name], 5)
         if status != 0:
@@ -196,22 +210,19 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         if snapshot:
             traffic['first'] = traffic['first'] or snapshot
             traffic['last'] = snapshot
-        if state['inet'] and not ssh_started:
-            ssh_started = True
-            workers.append(threading.Thread(target=ssh, args=(state['inet'],), daemon=True))
-            workers[-1].start()
-        if results['ssh'] and results['ping6']:
+        if session and not session[0].is_alive():
             break
         sleep(0.1)
     gone.set()
-    for worker in workers:
-        worker.join(timeout=10)
+    for worker in workers + session:
+        worker.join(timeout=a.hold + 40)
     record.update(first_active_s=first['active'], first_inet_s=first['inet'], traffic=traffic,
-                  ping6=results['ping6'], ssh=results['ssh'], ether_matches=record.get('ether') == HOST_MAC)
+                  ping6=results['ping6'], ssh=results['ssh'], ssh_partial=results['ssh_partial'],
+                  ether_matches=record.get('ether') == HOST_MAC)
     if results['ssh']:
-        return finish(0, 'ssh ran on the phone')
+        return finish(0, f'ssh session of {a.hold:g} s ran on the phone')
     if results['ping6']:
-        return finish(1, 'frames both ways (ping6), no ssh' + ('' if first['inet'] else ': macOS gave no IPv4 address in time'))
+        return finish(1, 'frames both ways (ping6), ' + ('the session broke' if results['ssh_partial'] else 'no ssh session'))
     return finish(3, 'no reply from the phone')
 
 
