@@ -6,6 +6,11 @@
 //! machine stopped: init keeps its kernel fallback.
 //! If init hasn't asked within SESSION_END_NS of powerd ending the session (applications or disks that never
 //! finish), powerd asks the platform owner itself, without the unmount: a session end never hangs.
+//!
+//! A second channel, `system/initctl`, carries a root shell's `initctl reset` from init's control thread: the
+//! same one request per boot, on the forced routes, and the action it names runs whatever the session chose.
+//! Each tick takes a forced request first, then the overdue bound, then init's session-end request; whichever
+//! runs first takes the one request, and the others get none (powerd parks), so they never both reach the SMC.
 use crate::restart::{Reply, Request, Route, Status, check_channel, receipt, REQUEST_BYTES, REPLY_BYTES};
 use dross_rt::{Error, Handle, sys};
 
@@ -21,6 +26,13 @@ impl Action {
             Self::PowerOff => Route::SystemOff,
         }
     }
+    /// The route of a forced request (`initctl reset`) for this action.
+    pub const fn forced_route(self) -> Route {
+        match self {
+            Self::Restart => Route::ForcedRestart,
+            Self::PowerOff => Route::ForcedOff,
+        }
+    }
     /// The platform backend's route for the same action.
     pub const fn backend_route(self) -> Route {
         match self {
@@ -34,6 +46,12 @@ pub fn decode(bytes: &[u8], attachments: usize, now: u64) -> Option<(Action, Req
     [Action::Restart, Action::PowerOff]
         .into_iter()
         .find_map(|action| Request::decode(bytes, attachments, action.route(), now).map(|r| (action, r)))
+}
+/// A forced request from init's control thread, with the action its route names.
+pub fn decode_forced(bytes: &[u8], attachments: usize, now: u64) -> Option<(Action, Request)> {
+    [Action::Restart, Action::PowerOff]
+        .into_iter()
+        .find_map(|action| Request::decode(bytes, attachments, action.forced_route(), now).map(|r| (action, r)))
 }
 
 pub trait Backend {
@@ -102,6 +120,8 @@ impl Backend for Native {
 pub const SESSION_END_NS: u64 = 60_000_000_000;
 pub struct Service {
     control: Option<Handle>,
+    /// `system/initctl`: init's control thread, for `initctl reset`.
+    forced: Option<Handle>,
     backend: Native,
     engine: Engine,
     chosen: Option<Action>,
@@ -109,12 +129,18 @@ pub struct Service {
     overdue: Option<u64>,
 }
 impl Service {
-    pub fn new(control: Handle, smc: Handle) -> Result<Self, Error> {
-        check_channel(control)?;
-        Ok(Self { control: Some(control), backend: Native::new(smc)?, engine: Engine::new(), chosen: None, overdue: None })
+    /// At least one of `control` (the session end's) and `forced` (`initctl reset`'s) is given.
+    pub fn new(control: Option<Handle>, forced: Option<Handle>, smc: Handle) -> Result<Self, Error> {
+        if control.is_none() && forced.is_none() {
+            return Err(Error::InvalidArgs);
+        }
+        for channel in control.iter().chain(forced.iter()) {
+            check_channel(*channel)?;
+        }
+        Ok(Self { control, forced, backend: Native::new(smc)?, engine: Engine::new(), chosen: None, overdue: None })
     }
-    /// The user's choice as powerd ends the session; it replaces init's configured action, and starts the
-    /// SESSION_END_NS bound.
+    /// The user's choice as powerd ends the session; it replaces init's configured action (not a forced one), and
+    /// starts the SESSION_END_NS bound.
     pub fn choose(&mut self, action: Action) {
         self.chosen = Some(action);
         self.overdue.get_or_insert(sys::clock().saturating_add(SESSION_END_NS));
@@ -127,6 +153,24 @@ impl Service {
         if self.taken() {
             return;
         }
+        // A forced request first: it is what a root shell asks for when the session end is stuck.
+        if let Some(channel) = self.forced {
+            match read(channel, decode_forced) {
+                Read::Nothing => {}
+                Read::Invalid => {
+                    sys::log("powerd: forced system request invalid or init closed its end");
+                    let _ = sys::close(channel);
+                    self.forced = None;
+                }
+                Read::Request(action, request) => {
+                    let status = self.engine.run(&mut self.backend, action, request);
+                    receipt(format_args!("powerd: forced {action:?} status={status:?}"));
+                    let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.forced_route()), &[]);
+                    return;
+                }
+            }
+        }
+        // Then the session end's bound: init never asked.
         let now = sys::clock();
         if let Some(action) = self.chosen.filter(|_| self.overdue.is_some_and(|at| now >= at)) {
             let request = Request { epoch: now.max(1), deadline: now.saturating_add(1_900_000_000) };
@@ -138,28 +182,41 @@ impl Service {
         let Some(channel) = self.control else {
             return;
         };
-        let mut bytes = [0; REQUEST_BYTES];
-        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-        let request = match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
-            Err(Error::TimedOut | Error::ShouldWait) => return,
-            Ok((n, h)) => {
-                for handle in &handles[..h] {
-                    let _ = sys::close(*handle);
-                }
-                decode(&bytes[..n], h, sys::clock())
+        match read(channel, decode) {
+            Read::Nothing => {}
+            Read::Invalid => {
+                sys::log("powerd: system request invalid or init closed its end");
+                let _ = sys::close(channel);
+                self.control = None;
             }
-            Err(_) => None,
-        };
-        let Some((action, request)) = request else {
-            sys::log("powerd: system request invalid or init closed its end");
-            let _ = sys::close(channel);
-            self.control = None;
-            return;
-        };
-        let run = self.chosen.unwrap_or(action);
-        let status = self.engine.run(&mut self.backend, run, request);
-        receipt(format_args!("powerd: {run:?} status={status:?}"));
-        let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.route()), &[]);
+            Read::Request(action, request) => {
+                let run = self.chosen.unwrap_or(action);
+                let status = self.engine.run(&mut self.backend, run, request);
+                receipt(format_args!("powerd: {run:?} status={status:?}"));
+                let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.route()), &[]);
+            }
+        }
+    }
+}
+
+enum Read {
+    Nothing,
+    Invalid,
+    Request(Action, Request),
+}
+/// One request from init on `channel`, if one is waiting.
+fn read(channel: Handle, decode: fn(&[u8], usize, u64) -> Option<(Action, Request)>) -> Read {
+    let mut bytes = [0; REQUEST_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+        Err(Error::TimedOut | Error::ShouldWait) => Read::Nothing,
+        Ok((n, h)) => {
+            for handle in &handles[..h] {
+                let _ = sys::close(*handle);
+            }
+            decode(&bytes[..n], h, sys::clock()).map_or(Read::Invalid, |(action, request)| Read::Request(action, request))
+        }
+        Err(_) => Read::Invalid,
     }
 }
 
@@ -197,6 +254,16 @@ mod tests {
         assert_eq!(decode(&R.encode(Route::SystemOff), 0, 1_000), None);
         assert_eq!(Action::Restart.backend_route(), Route::Smc);
         assert_eq!(Action::PowerOff.backend_route(), Route::SmcOff);
+    }
+    #[test]
+    fn forced_routes_are_their_own() {
+        assert_eq!(decode_forced(&R.encode(Route::ForcedRestart), 0, 10), Some((Action::Restart, R)));
+        assert_eq!(decode_forced(&R.encode(Route::ForcedOff), 0, 10), Some((Action::PowerOff, R)));
+        for route in [Route::SystemRestart, Route::SystemOff, Route::Smc, Route::Control] {
+            assert_eq!(decode_forced(&R.encode(route), 0, 10), None);
+        }
+        assert_eq!(decode(&R.encode(Route::ForcedRestart), 0, 10), None);
+        assert_eq!(decode_forced(&R.encode(Route::ForcedRestart), 1, 10), None);
     }
     #[test]
     fn one_request_reaches_the_backend_and_its_status_returns() {

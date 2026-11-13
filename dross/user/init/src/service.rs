@@ -24,6 +24,10 @@
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
 //! cannot read `service/stop`: a stop ends it once `%stop-ms` has passed, with no handoff.
+//!
+//! A root shell's `initctl stop NAME` stops a service the same way and keeps it stopped until `initctl start` or
+//! `initctl restart`; `restart` stops it and starts it at once (control.rs). A handoff given at that stop goes to
+//! the next start, as for a shipped build.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
@@ -31,6 +35,8 @@ use dross_rt::{Handle, bootstrap::Builder, println, sys};
 /// How often the shipped file is looked at, and how long a stop request is given unless the line's `%stop-ms`
 /// (not passed on) says otherwise, up to a minute.
 const WATCH_MS: u64 = 3_000;
+/// How often a running service's supervisor looks for an order from initctl.
+const ORDER_MS: u64 = 200;
 pub const STOP_MS: u64 = 5_000;
 pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
@@ -53,6 +59,83 @@ pub fn halt(name: &str) -> Option<(Handle, Handle)> {
 
 fn halted(name: &str) -> bool {
     HALTED.with(|halted| halted.iter().any(|halted| halted == name))
+}
+
+/// Where a service is, for `initctl list`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Between runs: starting, or waiting after a run that ended soon after it started.
+    Waiting,
+    Running,
+    Stopping,
+    /// Stopped by initctl; started again only by `initctl start` or `restart`.
+    Stopped,
+    /// Ended for the session's end; not started again.
+    Halted,
+}
+
+/// What initctl asked of a service, done by its supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    None,
+    Stop,
+    Restart,
+}
+
+/// A service's state as its supervisor last left it, for initctl.
+#[derive(Clone)]
+pub struct Status {
+    pub name: String,
+    pub state: State,
+    pub starts: u64,
+    /// The current run is a shipped build.
+    pub shipped: bool,
+    /// The current run's process id (0: none).
+    pub pid: u64,
+    /// The last run's exit code.
+    pub last: Option<i64>,
+    /// Kept stopped by initctl.
+    pub held: bool,
+    pub stop_ms: u64,
+    order: Order,
+    /// The supervisor waits on this between runs; initctl signals it.
+    pause: Handle,
+}
+
+static TABLE: dross_rt::Lock<Vec<Status>> = dross_rt::Lock::new(Vec::new());
+
+/// Every service's status, by id (the order their lines started).
+pub fn status(id: usize) -> Option<Status> {
+    TABLE.with(|table| table.get(id).cloned())
+}
+
+/// Asks service `id`'s supervisor to stop it and keep it stopped (`Order::Stop`), to stop it and start it again
+/// (`Order::Restart`), or to start it if it is stopped (`Order::None`). Its supervisor carries it out; the caller
+/// watches status(). Err(State::Halted): the session is ending.
+pub fn order(id: usize, order: Order) -> Result<(), State> {
+    TABLE.with(|table| {
+        let entry = table.get_mut(id).ok_or(State::Waiting)?;
+        if halted(&entry.name) {
+            return Err(State::Halted);
+        }
+        entry.held = order == Order::Stop;
+        entry.order = order;
+        let _ = sys::notify_signal(entry.pause, 1);
+        Ok(())
+    })
+}
+
+fn update(id: usize, f: impl FnOnce(&mut Status)) {
+    TABLE.with(|table| if let Some(entry) = table.get_mut(id) { f(entry) });
+}
+
+/// The order waiting for service `id`, taken.
+fn take_order(id: usize) -> Order {
+    TABLE.with(|table| table.get_mut(id).map_or(Order::None, |entry| core::mem::replace(&mut entry.order, Order::None)))
+}
+
+fn held(id: usize) -> bool {
+    TABLE.with(|table| table.get(id).is_some_and(|entry| entry.held))
 }
 
 /// What a stopping run left for the next: the bytes after `stopped`, and its handles.
@@ -323,16 +406,44 @@ impl Service {
         }
     }
 
-    /// Runs the service for as long as there is a machine.
-    pub fn supervise(mut self) -> ! {
-        let pause = sys::notify_create().expect("service pause");
+    /// Asks the running program to stop (`stop` on its `service/stop`), takes its handoff if it gives one, and ends
+    /// it if it has not gone within `%stop-ms`. Its exit code, and the handoff.
+    fn stop_run(&self, process: Handle, stop: Handle) -> (i64, Option<Handoff>) {
+        let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+        let deadline = sys::after_ms(self.stop_ms);
+        // A program with state to keep answers before it exits; one without just exits.
+        let handoff = stopped(stop, deadline);
+        if let Some(state) = &handoff {
+            println!("service {}: stopped with a handoff of {} bytes and {} handles", self.name, state.bytes.len(), state.handles.len());
+        }
+        let code = match sys::process_wait(process, deadline) {
+            Ok(code) => code,
+            Err(_) => {
+                println!("service {}: did not stop when asked; ending it", self.name);
+                let _ = sys::process_terminate(process, -9);
+                sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9)
+            }
+        };
+        (code, handoff)
+    }
+
+    /// Runs the service for as long as there is a machine. `id`: its place in TABLE.
+    pub fn supervise(mut self, id: usize, pause: Handle) -> ! {
         let mut starts = 0u64;
         let mut handoff = None;
         loop {
             if halted(&self.name) {
+                update(id, |s| s.state = State::Halted);
                 let _ = sys::notify_wait(pause, dross_rt::FOREVER);
                 continue;
             }
+            // Stopped by initctl: until it is started again.
+            if held(id) {
+                update(id, |s| s.state = State::Stopped);
+                let _ = sys::notify_wait(pause, dross_rt::FOREVER);
+                continue;
+            }
+            update(id, |s| s.state = State::Waiting);
             let started = sys::clock();
             let Some((process, stop, running)) = self.launch(starts + 1, handoff.take()) else {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
@@ -349,13 +460,32 @@ impl Service {
                     runs.push((self.name.clone(), p, s));
                 });
             }
+            let pid = sys::process_info(process).map_or(0, |info| info.pid);
+            // An order given before this start (a restart of a run that had ended) is done by it.
+            update(id, |s| {
+                if s.order == Order::Restart { s.order = Order::None; }
+                (s.state, s.starts, s.shipped, s.pid) = (State::Running, starts, running.is_some(), pid);
+            });
             if starts > 1 || running.is_some() {
                 println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
             }
+            let mut watch = sys::after_ms(WATCH_MS);
+            let mut ordered = false;
             let code = loop {
-                match sys::process_wait(process, sys::after_ms(WATCH_MS)) {
+                match sys::process_wait(process, sys::after_ms(ORDER_MS)) {
                     Ok(code) => break code,
                     Err(_) => {
+                        let order = take_order(id);
+                        if order != Order::None {
+                            println!("service {}: {} for initctl", self.name, if order == Order::Stop { "stopping" } else { "restarting" });
+                            update(id, |s| s.state = State::Stopping);
+                            ordered = true;
+                            let (code, given) = self.stop_run(process, stop);
+                            handoff = given;
+                            break code;
+                        }
+                        if sys::clock() < watch { continue; }
+                        watch = sys::after_ms(WATCH_MS);
                         // A file that is not a program for this machine leaves the running one alone.
                         let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
                             let _ = sys::close(memory);
@@ -373,21 +503,10 @@ impl Service {
                         }
                         self.retired = None;
                         println!("service {}: a new program was shipped; stopping the old one", self.name);
-                        let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
-                        let deadline = sys::after_ms(self.stop_ms);
-                        // A program with state to keep answers before it exits; one without just exits.
-                        handoff = stopped(stop, deadline);
-                        if let Some(state) = &handoff {
-                            println!("service {}: stopped with a handoff of {} bytes and {} handles", self.name, state.bytes.len(), state.handles.len());
-                        }
-                        break match sys::process_wait(process, deadline) {
-                            Ok(code) => code,
-                            Err(_) => {
-                                println!("service {}: did not stop when asked; ending it", self.name);
-                                let _ = sys::process_terminate(process, -9);
-                                sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9)
-                            }
-                        };
+                        update(id, |s| s.state = State::Stopping);
+                        let (code, given) = self.stop_run(process, stop);
+                        handoff = given;
+                        break code;
                     }
                 }
             };
@@ -399,9 +518,10 @@ impl Service {
                     let _ = sys::close(old_stop);
                 }
             });
+            update(id, |s| (s.pid, s.last) = (0, Some(code)));
             println!("service {}: exited with {code}", self.name);
             // A shipped build that fails as soon as it starts is not used again until another is shipped.
-            if running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+            if !ordered && running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
                 println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
                 self.failed = running;
             }
@@ -409,7 +529,9 @@ impl Service {
             // interrupts and frees their domains first. With one, they stay as the run left them.
             if handoff.is_none() { self.release_pci(process); }
             let _ = sys::close(process);
-            if sys::clock() - started < SETTLE_MS * 1_000_000 {
+            // A run initctl stopped is started again (or kept stopped) at once.
+            if !ordered && sys::clock() - started < SETTLE_MS * 1_000_000 {
+                update(id, |s| s.state = State::Waiting);
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
             }
         }
@@ -458,21 +580,28 @@ impl Service {
     }
 }
 
-/// Starts supervising a service on a thread of its own. False if it cannot.
-pub fn start(service: Service) -> bool {
+/// Starts supervising a service on a thread of its own. Its id for status() and order(); None if it cannot start.
+pub fn start(service: Service) -> Option<usize> {
     if service.built_in.is_none() && service.shipped.is_none() {
         println!("init.conf: service {}: no program", service.name);
-        return false;
+        return None;
     }
     let name = format!("{}", service.name);
-    match dross_rt::thread::spawn(u64::MAX, move || service.supervise()) {
+    let pause = sys::notify_create().expect("service pause");
+    let id = TABLE.with(|table| {
+        table.push(Status { name: name.clone(), state: State::Waiting, starts: 0, shipped: false, pid: 0, last: None, held: false,
+            stop_ms: service.stop_ms, order: Order::None, pause });
+        table.len() - 1
+    });
+    match dross_rt::thread::spawn(u64::MAX, move || service.supervise(id, pause)) {
         Ok(thread) => {
             let _ = sys::close(thread);
-            true
+            Some(id)
         }
         Err(error) => {
             println!("init.conf: service {name}: {error:?}");
-            false
+            update(id, |s| s.state = State::Halted);
+            None
         }
     }
 }

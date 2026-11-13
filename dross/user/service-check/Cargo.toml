@@ -7,6 +7,12 @@ license = "GPL-2.0-or-later"
 name = "service-check"
 test = false
 bench = false
+[[bin]]
+name = "initctl-fixture"
+path = "src/bin/initctl-fixture.rs"
+test = false
+bench = false
 [dependencies]
 dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}
+powerd = {path="../powerd", default-features=false}

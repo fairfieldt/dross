@@ -42,6 +42,10 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/microphone" {
         return fs::granted(p, "microphone", flags);
     }
+    // init's control, for root only: the open file is a connection to init's control thread.
+    if path == "/dev/initctl" {
+        return fs::initctl(p, flags);
+    }
     // The shell's `open NAME`: the user's session starts the app.
     if let Some(app) = path.strip_prefix("/dev/open/") {
         return fs::opened(p, app, flags);

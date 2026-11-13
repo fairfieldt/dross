@@ -183,10 +183,11 @@ def joined(*parts):
 
 
 def unix_tools(arch, out):
-    """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}."""
+    """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}. logd
+    keeps the kernel log on the disk; initctl is init's control from a root shell (/dev/initctl)."""
     root = app_catalog.DESKTOP.parent
     tools = {}
-    for tool in ['logd']:
+    for tool in ['logd', 'initctl']:
         target = Path(out) / tool
         subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
                        env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)

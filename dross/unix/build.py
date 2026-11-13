@@ -33,7 +33,7 @@ def fetch(url,sha):
   temporary=archive.with_suffix('.download');urllib.request.urlretrieve(url,temporary);temporary.replace(archive)
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=sha:raise SystemExit(f'Checksum mismatch: {archive}')
 fetch(*alpine[2:])
-for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-check'),('probe/teardown.c','teardown-check'),('../linux/abi-test.c','linux-abi')]:
+for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-check'),('probe/teardown.c','teardown-check'),('probe/initctl.c','initctl'),('../linux/abi-test.c','linux-abi')]:
  run([here/'cc','-O2','-static',here/source,'-o',out/name])
 run(['zig','cc','-target',f'{arch.name}-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
 run(['zig','build-exe','-target',f'{arch.name}-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])

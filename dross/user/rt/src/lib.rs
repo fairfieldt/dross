@@ -19,6 +19,7 @@ pub mod owned;
 pub mod pci;
 pub mod protocol;
 pub mod service;
+pub mod initctl;
 pub mod shell_grant;
 pub mod sync;
 pub mod sys;

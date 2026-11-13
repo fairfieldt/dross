@@ -28,6 +28,32 @@ fn end_session(reason: &str, power_off: bool) {
         let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER);
     }
 }
+/// init's control channel (`initctl`), served to root as /dev/initctl (dross_rt::initctl).
+static INITCTL: AtomicU32 = AtomicU32::new(0);
+pub fn initialize_initctl(channel: dross_rt::Handle) {
+    assert_eq!(INITCTL.swap(channel.0, Ordering::AcqRel), 0);
+}
+pub fn initctl_available() -> bool {
+    INITCTL.load(Ordering::Acquire) != 0
+}
+/// A new connection to init's control thread for process `pid`: init is sent one end, the caller gets the other.
+pub fn initctl_connect(pid: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::sys;
+    let channel = dross_rt::Handle(INITCTL.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let (ours, theirs) = sys::channel_create().ok()?;
+    let mut message = [0u8; 8];
+    message[..4].copy_from_slice(dross_rt::initctl::CONNECT);
+    message[4..].copy_from_slice(&pid.to_le_bytes());
+    if sys::channel_write(channel, &message, &[theirs]).is_err() {
+        let _ = sys::close(ours);
+        let _ = sys::close(theirs);
+        return None;
+    }
+    Some(ours)
+}
 /// The user's session, for a program that opens a reach's device node (dross_rt::shell_grant).
 static GRANT_REQUEST: AtomicU32 = AtomicU32::new(0);
 static GRANT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
