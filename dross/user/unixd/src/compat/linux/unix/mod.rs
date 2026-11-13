@@ -10,7 +10,7 @@ mod multiplex;
 pub mod net;
 pub mod netlink;
 mod processes;
-mod procfs;
+pub(crate) mod procfs;
 pub mod pty;
 mod ramfs_quota;
 pub mod signals;

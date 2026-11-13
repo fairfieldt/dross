@@ -16,7 +16,7 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, assets, network, datagram, gpu, linux, audio, location,
-#             microphone, folder (its data folder)
+#             microphone, camera, folder (its data folder)
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
@@ -61,6 +61,14 @@ size = "800x600"
 reach = ["files"]
 uses = { files = "edits without saving" }
 grants = { "file/en-words.txt" = { module = "en-words.txt", file = "desktop/scrawl/data/en-words.txt" } }
+
+[apps.recorder]
+name = "Recorder"
+program = "oscar-recorder"
+runs = "native"
+size = "320x132"
+reach = ["files", "microphone"]
+uses = { microphone = "says No microphone.", files = "keeps no recordings" }
 
 [apps.six]
 name = "Six"
@@ -130,6 +138,14 @@ runs = "native"
 size = "340x300"
 reach = ["location"]
 uses = { location = "says there is no receiver" }
+
+[apps.camera]
+name = "Camera"
+program = "oscar-camera-view"
+runs = "native"
+size = "640x400"
+reach = ["camera"]
+uses = { camera = "says there is no camera" }
 
 [apps.doom]
 name = "Doom"
@@ -250,8 +266,7 @@ reason = "No Vulkan here yet: the pinned AArch64 Mesa is built without LLVM, so 
 
 [platforms.hallow.exceptions.quake]
 unless = "agx"
-substitute = "oscar-quakegl"
-reason = "Native Quake renders on the AGX, so an image with its owner (--agx; xtask hallow adds it with its GPU options) ships it. Until task #2056 reports it running on hallow, an image without the AGX owner runs QuakeSpasm on softpipe."
+reason = "Native Quake renders on the AGX: every image with its owner (--agx; cargo xtask image hallow adds it with its GPU options) ships it. Hallow has no other Quake."
 
 # Quake wgpu: a second Quake renderer, through wgpu.
 [platforms.aarch64.exceptions.quake-wgpu]

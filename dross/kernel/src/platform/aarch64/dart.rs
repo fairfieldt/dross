@@ -3,7 +3,7 @@
 // Register/PTE definitions follow Linux apple-dart.c and io-pgtable-dart.c, copyright The Asahi Linux Contributors,
 // at 067c5c24cef23d913b67eaaf71ae67e7169a6620. No identity/bypass fallback is provided.
 use alloc::{sync::Arc, vec::Vec};
-use core::{arch::asm, sync::atomic::{AtomicBool, Ordering}};
+use core::{arch::asm, sync::atomic::Ordering};
 use crate::{account, mem, memory::Memory};
 use dross_abi::{Error, dma, io};
 use spin::Mutex;
@@ -13,8 +13,10 @@ const ENTRIES: usize = 2048;
 const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
+#[path = "dart_fault.rs"]
+mod fault;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_admac, register_asc, register_asc_streams, register_adopted_asc};
+pub use groups::{register, register_admac, register_asc, register_asc_streams, register_adopted_asc, register_isp};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -95,6 +97,7 @@ impl LegacyDomain {
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
         let (adopted, window) = match group.master {
             Master::AdoptedAsc { window, .. } => (true, window),
+            Master::Isp { .. } => (false, (0, 1 << 32)),
             _ => (false, (PAGE, 1 << 32)),
         };
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
@@ -117,7 +120,20 @@ impl LegacyDomain {
                 Master::AdoptedAsc { control, .. } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
                 }
+                Master::Isp { control, power, .. } => {
+                    // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
+                    // owner's release.
+                    let power = mem::map_mmio(power, 4);
+                    let word = io::read32(power);
+                    if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
+                    // The coprocessor's own registers are not read here: they answer only once the driver has
+                    // raised the ISP's inner power domains, and a read before that never returns
+                    // (results/apple-m2/m2-camera/run-3). The driver checks that it is stopped then.
+                    let _ = control;
+                }
             }
+            let isp = matches!(group.master, Master::Isp { .. });
             let mut streams = Vec::new();
             streams.try_reserve(group.streams.len()).map_err(|_| Error::NoMemory)?;
             for &(physical, sid) in &group.streams {
@@ -135,6 +151,8 @@ impl LegacyDomain {
                     }
                 } else {
                     if io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
+                    // The ISP's DARTs serve nothing else: turn every stream off first, as Linux's reset does.
+                    if isp { io::write32(base + 0xc20, u32::MAX); }
                     if io::read32(base + 0xc00) & !own != 0 { return Err(Error::Busy); }
                 }
                 streams.push(Stream { base, sid });
@@ -173,6 +191,16 @@ impl LegacyDomain {
             io::write32(stream.base + 0xc00 + (stream.sid / 32) as u64 * 4, 1 << (stream.sid % 32));
             stream.flush()?;
             assert_eq!(io::read32(stream.base + 0x1000 + stream.sid as u64 * 4), 1, "DART translation/bypass state");
+        }
+        if matches!(domain.group.master, Master::Isp { .. }) {
+            // Freshly powered: clear whatever error state the DARTs came up with before their interrupt is enabled.
+            for stream in &domain.streams {
+                fault::fresh(|at| io::read32(stream.base + at), |at, value| io::write32(stream.base + at, value));
+            }
+        }
+        for &(physical, len, iova) in &domain.group.firmware {
+            domain.map_firmware(physical, len, iova)?;
+            crate::println!("dart: device group {device} maps firmware memory {physical:#x}+{len:#x} at {iova:#x}");
         }
         crate::irq::enable_dart_irq(domain.group.irq);
         crate::println!("dart: device group {device}, {} streams, 16 KiB pages, translated DMA", domain.streams.len());
@@ -230,6 +258,29 @@ impl LegacyDomain {
             let address = iova + position;
             let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
             unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1 | 2); }
+        }
+        state.devices.push((iova, len));
+        for stream in &self.streams { stream.flush()?; }
+        Ok(())
+    }
+
+    /// Map firmware memory the boot loader kept out of RAM, read/write and cached. Only the kernel
+    /// calls this, with ranges from the device tree's reserved memory; drivers cannot unmap it.
+    fn map_firmware(&self, physical: u64, len: u64, iova: u64) -> Result<(), Error> {
+        const DRAM: u64 = 0x8_0000_0000;
+        if len == 0 || (physical | len | iova) % PAGE != 0 || physical < DRAM || physical >> 44 != 0 || mem::overlaps_ram(physical, len)
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
+        state.devices.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Self::second_level(&mut state, iova, len)?;
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1); }
         }
         state.devices.push((iova, len));
         for stream in &self.streams { stream.flush()?; }
@@ -308,6 +359,14 @@ impl LegacyDomain {
                     core::hint::spin_loop();
                 }
                 true
+            }
+            // The ISP's coprocessor cannot run without its inner power domains: the kernel turns them off,
+            // highest first, and each reading off is the proof. Then isp_sys, so the next owner starts from
+            // the state m1n1 left.
+            Master::Isp { power, sets, .. } => {
+                let sets = mem::map_mmio(sets, 0x68);
+                (0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off)
+                    && pmgr_state(mem::map_mmio(power, 4), 0)
             }
             // Its firmware keeps running on these tables: never released.
             Master::AdoptedAsc { .. } => false,
@@ -396,17 +455,18 @@ pub fn handle_fault(source: u32) -> bool {
     if sharing.is_empty() { return false; }
     // Groups may share one fault line (the DCP and display DARTs do). Block the
     // groups whose DART reports the error; if none does, block them all.
-    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| io::read32(mem::map_mmio(base, 0x4000) + 0x100) & (1 << 31) != 0);
+    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| fault::flagged(io::read32(mem::map_mmio(base, 0x4000) + fault::ERROR)));
     let any = sharing.iter().any(|g| flagged(g));
     for group in sharing.into_iter().filter(|g| !any || flagged(g)) {
-        group.failed.store(true, Ordering::Release);
+        let first = !group.failed.swap(true, Ordering::AcqRel);
         for &(base, sid) in &group.streams {
             let base = mem::map_mmio(base, 0x4000);
-            let error = io::read32(base + 0x100);
-            let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
-            Stream { base, sid }.disable();
-            io::write32(base + 0x100, 1 << 31);
-            crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+            // Blocked, acknowledged and masked: see dart_fault.rs. Before the full acknowledgement a faulting
+            // ISP starved the machine (results/apple-m2/m2-camera/run-1).
+            let (error, address) = fault::block(sid, |at| io::read32(base + at), |at, value| io::write32(base + at, value));
+            if first {
+                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+            }
         }
     }
     true

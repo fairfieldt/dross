@@ -391,6 +391,62 @@ Not in this version, deliberately:
 - Thumbnails in the post list. Saved-user galleries and the slideshow of qoi's web page.
 - Reading without a connection.
 
+### 1.13 Small screens
+
+A phone runs the same program. Nothing asks which device it is on. The window is **compact** when the size it is
+given is narrower than 640 units or shorter than 480, and the layout of [1.3](#13-the-window) otherwise; a
+`Configure` that crosses either line changes the layout and nothing else — the same model, the same commands, the
+same requests, the same places. What the window is given is what it has: the shell's navigation strip and the
+keyboard are already taken out of it, and the program subtracts nothing again
+([`desktop/TOUCH.md`](../TOUCH.md)). The phone is 360×732 with the keyboard down and 360×472 with it up, and
+780×312 in landscape; a window that small is compact by the rule above, without being asked. Landscape is the
+same compact layout, not a second arrangement.
+
+**One page at a time**, in this order: Groups, Posts, Thread. Opening a group shows its Posts; a post shows its
+Thread. There is no selecting without opening — a single tap does what the click and `Enter` together do on the
+desktop, and nothing is asked for on the way that a second tap would undo.
+
+**The top bar** is 44 units high and is drawn the way the OS draws its charcoal title bars, in that style and
+never a new one. At its start, **Back** — on every page but Groups. In the middle, the page's own name, cut with
+an ellipsis: *Rag* on Groups, the group's name on Posts, and the group's name again on Thread. At its end, a
+**menu** button that opens one menu holding the lines of [1.9](#19-menus-and-keys) that the page showing can
+actually carry — the table's own order, under the names of the menus they come from, and an unusable line drawn
+as unusable, exactly as the menu bar would draw it. There is no menu bar, no toolbar and no status line here:
+the top bar and the menu are them.
+
+**The bottom bar** is for the thumb, on Posts and on Thread. Posts: **Get new**, **Search**, **Sort**, **Next
+unread**. Thread: **Upvote**, **Downvote**, **Reply**, **Next unread**. Every target is at least 44 by 44 units.
+Each one carries the command its menu line carries, from the same table, and is drawn as unusable exactly when
+that line is. `Sort` opens the sort menu of [1.3](#13-the-window); nothing in the bar is a command of its own.
+
+**Posts** is the same list as the desktop's, row for row: two lines of title, the detail line under it, unread
+bold with the quiet dot of [1.5](#15-the-post-list). A row is at least 56 units tall, so that a thumb lands in
+it. **Load more posts** stays the last row.
+
+**Thread** is the same document as [1.6](#16-the-reading-pane), with 12 units of padding and one level of indent
+at 10 units, at most four levels deep. Deeper comments stay at the fourth and say whom they answer, which is
+what [1.6](#16-the-reading-pane) already does past its sixth. Tapping an author line collapses that comment. A
+picture fits the width of the page. Scrolling is the toolkit's own drag — `Scroll` and `Document` already follow
+a touch contact on the phone profile, and nothing here invents another way.
+
+**What went wrong** is said where the status line would have said it: one line under the top bar, in the same
+words, with **Try again** where that applies, and gone when the next thing works, exactly as [1.11](#111-accounts-the-server-and-what-goes-wrong)
+has it. A pane that failed on its own still says so in its own place.
+
+**Nothing opens as a second window here.** Reply, New post, the picture, Search, Go to Group, Server and Link are
+pages of this one window, with Back like any other page; on Reply and New post the **Send** or **Post** button
+is at the end of the top bar, where a phone puts the thing you press last. Fields say what they are for, with
+`InputOptions`: `EnterAction::Search` on search and Go to Group, the `Url` purpose on a link's address,
+multiline on a reply. The keyboard is the shell's, and the window is resized while it is up: the field being
+typed in stays visible, which the toolkit does by revealing the caret through its scroll ancestors.
+
+**Back**, in order: the page that opened over another closes first; then Thread goes to Posts; then Posts goes to
+Groups. Each page comes back where it was scrolled.
+
+**Everything works by tap.** No command, no place and no piece of information may depend on a key, a hover, a
+right click or a tooltip: a long title has no tooltip here, and it shows in full on the Thread page. The keys of
+[1.9](#19-menus-and-keys) still work when a physical keyboard is attached, and are not needed without one.
+
 ## Part 2. Development
 
 ### 2.1 Ground rules

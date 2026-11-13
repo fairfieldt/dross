@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 dross-native-gl = { path = ".." }
-dross-native-honeykrisp = { path = "../../native-honeykrisp" }
+dross-native-vulkan = { path = "../../native-vulkan" }
 dross-c-runtime = { path = "../../c-runtime" }
 dross-host = { path = "../../host" }
 dross-rt = { path = "../../../user/rt", default-features = false }

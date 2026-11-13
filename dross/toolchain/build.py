@@ -14,6 +14,7 @@ parser.add_argument('--arch', choices=['x86_64', 'aarch64', 'riscv64'], default=
 parser.add_argument('manifest', type=Path, nargs='?', default=prepare.HERE / 'smoke/Cargo.toml')
 parser.add_argument('--bin', action='append', default=[], help='Build only these Cargo binary targets')
 parser.add_argument('--features', help="Cargo features of the manifest's package")
+parser.add_argument('--config', action='append', default=[], help="Cargo configuration, as cargo's --config")
 args = parser.parse_args()
 library = prepare.prepare()
 env = dict(os.environ, RUSTC_BOOTSTRAP='1', __CARGO_TESTS_ONLY_SRC_ROOT=str(library))
@@ -28,6 +29,7 @@ command = ['cargo', 'build', '--release', '--message-format=json', '--manifest-p
 command.extend(arg for name in args.bin for arg in ['--bin', name])
 if args.features:
     command += ['--features', args.features]
+command.extend(arg for value in args.config for arg in ['--config', value])
 with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as process:
     for line in process.stdout:
         message = json.loads(line)

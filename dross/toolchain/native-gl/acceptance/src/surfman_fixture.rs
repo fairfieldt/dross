@@ -108,10 +108,10 @@ pub fn run(hardware: bool) {
     }
     let boot = dross_host::take_bootstrap();
     if hardware {
-        dross_native_honeykrisp::initialize(&boot.expect("explicit native GPU bootstrap"))
+        dross_native_vulkan::initialize(&boot.expect("explicit native GPU bootstrap"))
             .expect("fresh delegated native GPU connection");
     } else {
-        assert!(dross_native_honeykrisp::device().is_none());
+        assert!(dross_native_gl::device().is_none());
     }
     for api in [GLApi::GL, GLApi::GLES] {
         let (device, mut context) = context(api, hardware);
@@ -194,7 +194,7 @@ pub fn run(hardware: bool) {
         device.destroy_context(&mut context).unwrap();
     }
     if !hardware {
-        assert!(dross_native_honeykrisp::device().is_none());
+        assert!(dross_native_gl::device().is_none());
     }
     println!(
         "native-surfman: GL/GLES completed snapshots, row/state preservation and cross-thread transfer PASS ({})",

@@ -42,12 +42,13 @@ class Capacities(unittest.TestCase):
         self.assertIn('handles', ' '.join(checker.check(f'native prog {handles}\n')))
 
     def test_a_capsule_without_duplicate_must_be_moved(self):
-        # #2024: the audio transport boot granted the playback capsule with `@` (6c374d57 moved it with `@!`).
-        line = 'native apple-audio @hardware/apple-audio-playback=playback %cpu=0\n'
+        # #2024's audio transport boot granted its playback capsule with `@` (6c374d57 moved it with `@!`). That capsule
+        # is duplicable now (m2/audio), so this uses one the kernel still issues without DUPLICATE.
+        line = 'native apple-platform @hardware/apple-platform=platform %cpu=0\n'
         errors = checker.check(line)
         self.assertEqual(len(errors), 1)
-        self.assertIn('hardware/apple-audio-playback has no DUPLICATE right', errors[0])
-        self.assertIn('@!hardware/apple-audio-playback=', errors[0])
+        self.assertIn('hardware/apple-platform has no DUPLICATE right', errors[0])
+        self.assertIn('@!hardware/apple-platform=', errors[0])
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware')), [])
 
     def test_the_aop_capsule_from_its_kernel_source(self):
@@ -59,12 +60,13 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware'), move_only=move_only), [])
 
     def test_a_capsule_is_moved_once(self):
-        line = 'native apple-audio @!hardware/apple-audio-playback=playback\n'
+        line = 'native apple-platform @!hardware/apple-platform=platform\n'
         self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))
 
     def test_the_kernel_table_is_read_from_source(self):
         move_only = checker.move_only_grants()
-        self.assertIn('hardware/apple-audio-playback', move_only)
+        self.assertIn('hardware/apple-platform', move_only)
+        self.assertNotIn('hardware/apple-audio-playback', move_only)  # duplicable since m2/audio's restart path
         self.assertNotIn('hardware/apple-pcie-dma', move_only)  # Entry::new: every kind has DUPLICATE
 
     def test_a_service_shipped_on_a_disk_comes_after_the_disk_is_ready(self):

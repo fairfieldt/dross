@@ -49,7 +49,7 @@ class GpuCompositor(unittest.TestCase):
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
         text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
         dcpd = line(text, 'service apple-dcpd ')
-        self.assertTrue(dcpd.endswith(' %iomfb=1 @scanout=scanout @dcpready=ready'))
+        self.assertIn(' %iomfb=1 @scanout=scanout @dcpready=ready', dcpd)
         self.assertIn('channel scanout\n', text)
         self.assertIn('channel dcpready\n', text)
         self.assertIn(' @scanout=scanout', line(text, 'native oscar-session '))

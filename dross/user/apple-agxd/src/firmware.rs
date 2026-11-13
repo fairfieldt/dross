@@ -208,7 +208,7 @@ impl Probe {
             })
         };
         let allocator = Some(Box::new(Allocator(space.clone())) as Box<dyn apple_rtkit::DmaAllocator>);
-        self.kit = Some(apple_rtkit::Rtkit::resume(self.mailbox_address, allocator, (0, 0), from, storage).ok_or(Error::InvalidArgs)?);
+        self.kit = Some(apple_rtkit::Rtkit::resume_owned(self.mailbox_address, allocator, (0, 0), from, storage).ok_or(Error::InvalidArgs)?);
         self.stage = Stage::InitializeConsumed;
         let token = self
             .graph
