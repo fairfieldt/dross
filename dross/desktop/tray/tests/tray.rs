@@ -249,6 +249,14 @@ impl Opened {
         assert!(button.enabled);
         self.ui.invoke(button.id, Action::Activate);
         self.settle();
+        // A join is asked for at the refresh after the press, which the program runs at once.
+        if self.panel.wants_refresh() {
+            assert!(self.says_start("Joining "));
+            self.later(0);
+        }
+    }
+    fn says_start(&mut self, text: &str) -> bool {
+        described(&mut self.ui).into_iter().any(|i| i.role == Role::Label && i.shown && i.name.starts_with(text))
     }
     fn says(&mut self, text: &str) -> bool {
         self.shown(Role::Label, text).is_some()

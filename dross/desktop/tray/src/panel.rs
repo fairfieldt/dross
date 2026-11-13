@@ -54,6 +54,9 @@ struct Joining {
     fresh: bool,
     protected: bool,
     started: u64,
+    /// The service has been asked. It's asked at the next refresh, after the panel has said it's joining, as the
+    /// call can hold a real radio's service for seconds.
+    sent: bool,
 }
 enum Notice {
     Failed { name: String, password: bool },
@@ -214,7 +217,24 @@ impl WifiPanel {
         }
     }
 
+    /// Whether `refresh` should run again at once, rather than at its usual time.
+    pub fn wants_refresh(&self) -> bool {
+        self.joining.as_ref().is_some_and(|joining| !joining.sent)
+    }
+
     fn follow_join(&mut self, wifi: &mut dyn Wifi, now: u64) {
+        if let Some(joining) = self.joining.as_mut().filter(|joining| !joining.sent) {
+            joining.sent = true;
+            joining.started = now;
+            let id = joining.id;
+            match status(wifi, Request::Join(id)) {
+                Ok(current) => self.last = Some(current),
+                Err(_) => {
+                    self.fail(wifi);
+                    return;
+                }
+            }
+        }
         let (Some(joining), Some(current)) = (&self.joining, &self.last) else { return };
         if model::connected(current) && current.ssid == joining.ssid {
             self.joining = None;
@@ -335,7 +355,7 @@ impl WifiPanel {
             Some(id) => Ok((id, false)),
             None => NetworkRequest::new(Security::Open, network.ssid.as_bytes(), b"").and_then(|request| self.save(wifi, request)),
         };
-        self.join_saved(wifi, &network, saved, now);
+        self.join_saved(&network, saved, now);
     }
 
     fn save(&mut self, wifi: &mut dyn Wifi, request: NetworkRequest) -> Result<(ProfileId, bool)> {
@@ -345,7 +365,7 @@ impl WifiPanel {
         }
     }
 
-    fn join_saved(&mut self, wifi: &mut dyn Wifi, network: &Network, saved: Result<(ProfileId, bool)>, now: u64) {
+    fn join_saved(&mut self, network: &Network, saved: Result<(ProfileId, bool)>, now: u64) {
         let Ok((id, fresh)) = saved else {
             self.notice = Some(Notice::Failed { name: network.name.clone(), password: false });
             return;
@@ -361,12 +381,8 @@ impl WifiPanel {
             fresh,
             protected: network.security == Security::Wpa2PersonalCcmp,
             started: now,
+            sent: false,
         });
-        match status(wifi, Request::Join(id)) {
-            Ok(current) => self.last = Some(current),
-            Err(_) => self.fail(wifi),
-        }
-        self.follow_join(wifi, now);
     }
 
     fn submit<B: Backend>(&mut self, ui: &mut Ui<B>, wifi: &mut dyn Wifi, now: u64) {
@@ -380,7 +396,7 @@ impl WifiPanel {
         self.asking = None;
         ui.update(self.password, |field, cx| field.set_text(cx, ""));
         let saved = self.save(wifi, request);
-        self.join_saved(wifi, &network, saved, now);
+        self.join_saved(&network, saved, now);
     }
 
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, wifi: &mut dyn Wifi, event: Event, now: u64) -> Outcome {

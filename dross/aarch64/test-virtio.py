@@ -551,7 +551,9 @@ def tray(work, accel):
         print('ok three icons: wired, Wi-Fi and battery, each from its service', flush=True)
         # Wi-Fi: the list, then Home with its password, all from the keyboard.
         click(qmp_path, *WIFI)
-        listed = settle('the Wi-Fi panel', idle)
+        looking = settle('the Wi-Fi panel', idle)
+        # The panel opens saying it's looking; the networks follow at its next refresh.
+        listed = settle('the networks', looking)
         shot('wifi-networks')
         keys(['down', 'ret'])
         asked = settle('the password form', listed)
@@ -615,7 +617,7 @@ def tray(work, accel):
         click(qmp_path, *WIRED)
         closed = settle('the network panel closing', back)
         click(qmp_path, *WIFI)
-        panel = settle('the Wi-Fi panel again', closed)
+        panel = settle('the networks again', settle('the Wi-Fi panel again', closed))
         # The switch is the first control; Shift-Tab from the list reaches it, and Space turns Wi-Fi off.
         keys(['shift-tab', 'spc'])
         guest.wait_for(b'tray: wifi Some(Off)', 30)

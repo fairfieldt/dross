@@ -54,7 +54,7 @@ struct WifiService {
 impl Wifi for WifiService {
     fn call(&mut self, request: Request) -> oscar_wifi_control::Result<Reply> {
         // Starting a scan takes a real radio three or four seconds; everything else answers at once.
-        let until = soon(if matches!(request, Request::Scan(_)) { 15_000 } else { 5000 });
+        let until = soon(if matches!(request, Request::Scan(_) | Request::Join(_)) { 15_000 } else { 5000 });
         let reply = match request {
             Request::Describe => self.client.describe(until).map(Reply::Describe),
             Request::Status => self.client.status(until).map(Reply::Status),
@@ -348,6 +348,9 @@ impl Tray {
                             (Panel::Network(panel), _) => panel.handle(event),
                         };
                         close = outcome == Outcome::Close;
+                        if matches!(&open.panel, Panel::Wifi(panel) if panel.wants_refresh()) {
+                            next_poll = 0;
+                        }
                     }
                     Err(_) => close = true,
                 },
