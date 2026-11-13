@@ -174,6 +174,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 f'%{name}-size=$apple-mtp-{name}-size']
     mtp += ['@resource/apple-mtp-dma=dma', '@resource/apple-mtp-irq=irq', '%device=$apple-mtp-dma',
             '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
+            # RTKit management messages wake the owner instead of a 1 ms poll.
+            '@resource/apple-mtp-mailbox-irq=mailbox-irq', '%mailbox-irq=$apple-mtp-mailbox-irq',
             '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
             '%width=$display-width', '%height=$display-height']
     after = []
