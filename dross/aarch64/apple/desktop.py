@@ -57,10 +57,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
     result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
-              'channel powersystem', 'channel powermenu', 'channel powerready'] + (['channel agx'] if agx else []) \
+              'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
+        + (['channel agx'] if agx else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
-             '@sessiondone=session @powermenu=power-menu @powerready=ready')
+             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
@@ -102,6 +103,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' %writable=1'
             if wifi:
                 line += f' %wifi-root={WIFI_ROOT}'
+        if line.startswith('broker '):
+            # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
+            # such as the tray's battery icon find it through their view.
+            line = line.replace('%rules/desktop=', '%rules/desktop=power:power,') + ' @poweradmin=admin/power'
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
