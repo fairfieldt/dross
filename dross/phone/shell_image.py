@@ -156,7 +156,7 @@ def main():
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
     p.add_argument('--bluetooth', type=Path, metavar='IMAGE',
-                   help="the OTA's bluetooth partition image (FAT): adds Bluetooth's owner, btd, with the controller's "
+                   help="the OTA's bluetooth partition image (FAT), or a directory with its two files: adds Bluetooth's owner, btd, with the controller's "
                         'patch and configuration from it, checked against their pinned hashes')
     p.add_argument('--board-dir', type=Path, required=True,
                    help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
@@ -188,7 +188,11 @@ def main():
     if a.bluetooth:
         inputs['bluetooth'] = a.bluetooth.resolve()
         for name, (path, length, digest) in BT_FIRMWARE.items():
-            subprocess.run(['mcopy', '-i', str(inputs['bluetooth']), '::' + path, str(out / name)], check=True)
+            if inputs['bluetooth'].is_dir():
+                # The two files already copied out of the image, for a build host without mtools.
+                (out / name).write_bytes((inputs['bluetooth'] / Path(path).name).read_bytes())
+            else:
+                subprocess.run(['mcopy', '-i', str(inputs['bluetooth']), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
     (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
