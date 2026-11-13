@@ -400,6 +400,12 @@ static int write_bgroups(struct ext4_blockdev *bd, struct fs_aux_info *aux_info,
 		ext4_bg_set_free_inodes_count(bg_desc,
 				aux_info->sb, to_le32(aux_info->sb->inodes_per_group));
 
+		/* Dross: with uninit_bg, every inode of a new group is unused;
+		 * the table is zeroed when the group is first used. */
+		if (info->feat_ro_compat & EXT4_FRO_COM_GDT_CSUM)
+			ext4_bg_set_itable_unused(bg_desc, aux_info->sb,
+				to_le32(aux_info->sb->inodes_per_group));
+
 		ext4_bg_set_used_dirs_count(bg_desc, aux_info->sb, 0);
 
 		ext4_bg_set_flag(bg_desc,
@@ -522,16 +528,31 @@ static int mkfs_init(struct ext4_blockdev *bd, struct ext4_mkfs_info *info)
 	return r;
 }
 
+/* Dross: with uninit_bg (GDT_CSUM), only the first and last groups are
+ * initialized here (the root and lost+found go in the first; e2fsck wants the
+ * last one's block bitmap written). The others keep BLOCK_UNINIT and
+ * INODE_UNINIT, without ITABLE_ZEROED, and get only their descriptor checksum:
+ * get_block_group_ref builds their bitmaps and zeroes their inode table the
+ * first time they are used, so mkfs writes megabytes, not gigabytes. */
 static int init_bgs(struct ext4_fs *fs)
 {
 	int r = EOK;
 	struct ext4_block_group_ref ref;
 	uint32_t i;
 	uint32_t bg_count = ext4_block_group_cnt(&fs->sb);
+	bool lazy = ext4_sb_feature_ro_com(&fs->sb, EXT4_FRO_COM_GDT_CSUM);
 	for (i = 0; i < bg_count; ++i) {
-		r = ext4_fs_get_block_group_ref(fs, i, &ref);
-		if (r != EOK)
-			break;
+		if (lazy && i != 0 && i != bg_count - 1) {
+			r = ext4_fs_read_block_group_ref(fs, i, &ref);
+			if (r != EOK)
+				break;
+			ref.dirty = true;
+		} else {
+			r = ext4_fs_get_block_group_ref(fs, i, &ref);
+			if (r != EOK)
+				break;
+			ref.dirty = true;
+		}
 
 		r = ext4_fs_put_block_group_ref(&ref);
 		if (r != EOK)
@@ -770,7 +791,7 @@ int ext4_mkfs(struct ext4_fs *fs, struct ext4_blockdev *bd,
 	info->feat_ro_compat &= ~EXT4_FRO_COM_METADATA_CSUM;
 	/* A stored checksum seed means nothing without metadata checksums. */
 	info->feat_incompat &= ~EXT4_FINCOM_CSUM_SEED;
-	info->feat_ro_compat &= ~EXT4_FRO_COM_GDT_CSUM;
+	/* Dross keeps GDT_CSUM (uninit_bg): see init_bgs. */
 	info->feat_ro_compat &= ~EXT4_FRO_COM_DIR_NLINK;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_EXTRA_ISIZE;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_HUGE_FILE;

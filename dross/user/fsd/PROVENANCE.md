@@ -76,6 +76,12 @@ that revision. Local changes are recorded in `patches/`:
   has. Upstream counted it as a whole group, so any disk that ends inside a group (a phone's userdata, 8.5 groups,
   100 MiB) got "Free blocks count wrong" from e2fsck; lwext4's own lazy bitmap already marked the missing blocks
   used. `tests/run-adapter.sh` formats a disk ending in a partial group and checks it with e2fsck.
+- `0024-mkfs-lazy-group-init.patch` keeps `uninit_bg` (GDT_CSUM) and initializes only the first and last block
+  groups at mkfs; the others keep BLOCK_UNINIT and INODE_UNINIT without ITABLE_ZEROED, with `itable_unused` at the
+  whole group and a valid descriptor checksum, and lwext4's existing `get_block_group_ref` builds their bitmaps and
+  zeroes their inode table when each is first used. Formatting a phone's 229 GiB userdata wrote 3.7 GiB in 243 s on
+  the host before and 150 MiB in 2.7 s after (results/phone-storage/format-sizes-2). `tests/run-adapter.sh` formats
+  over random bytes, fills past one group's inodes and blocks, and checks it with e2fsck.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
