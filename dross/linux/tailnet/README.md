@@ -10,6 +10,34 @@ are made in `target/tailnet/` for this link alone.
 
 Before it: `./build-linux.sh` and `unix/build.sh`. It replaces the staged Unix root with one holding its test keys.
 
+`run.sh direct dross tun` runs the client's tailscaled with a TUN device instead (`--tun=tailscale0`: unixd's `/dev/net/tun`
+and rtnetlink over netd's run-time links, netstack3/netd/LINKS.md), with `--netfilter-mode=off` and no SOCKS5 proxy. The
+client reaches the peer by its MagicDNS name directly: TCP, ping, curl and iperf3 (from linux/nettools, built if missing).
+A native program fetches by name through netd's resolver, which unixd points at 100.100.100.100 when tailscaled rewrites
+`/etc/resolv.conf`. The control server turns MagicDNS on for this, and the client's root gets a resolv.conf to take over.
+
+## TUN results
+
+Branch net/tun-unixd (with net/tun-netd), KVM on `voyage`, guests as below; logs in `results/net-tun-unixd/`. All 17 checks
+passed in 5 of 7 runs. Medians and ranges of those 5 (runs 5 to 7 and the two passing repeats), and one proxy run of the
+same tree:
+
+| | TUN (5) | proxy (1) |
+|---|---|---|
+| ping RTT, avg, ms (min about 3.2) | 6.6 (3.8-19.0) | |
+| iperf3 send, Mbit/s | 55.6 (54.1-58.2) | |
+| iperf3 receive, Mbit/s | 72.2 (65.7-76.0) | |
+| TCP send, Mbit/s | 49.4 (44.1-52.8) | 54.2 |
+| TCP receive, Mbit/s | 70.2 (67.2-74.8) | 39.3 |
+| echo of 64 bytes, p50, ms | 4.1 (4.0-5.4) | 5.7 |
+| SSH upload, Mbit/s | 28.3 (11.4-29.0) | 5.8 |
+| SSH download, Mbit/s | 43.8 (32.9-53.4) | 54.8 |
+| curl of 1 MiB over HTTPS, ms | 232 (216-382) | |
+
+In the other 2 (run 4 and the third repeat) the path stopped about 10 s into a bulk transfer and stayed down until
+tailscaled restarted. tailscaled's goroutine dump then had its UDP socket waiting both to read and to write while netd's NIC
+counted a few packets each 5 s. What stops isn't known yet.
+
 ## Results
 
 Stock tailscaled 1.104.5, tree `b15438ac`, under KVM on `voyage`: `-cpu IvyBridge,+x2apic`, 12 CPUs and 4 GiB for the guest under test, 8 and 3 GiB for
