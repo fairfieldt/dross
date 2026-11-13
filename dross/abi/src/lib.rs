@@ -103,9 +103,10 @@ pub mod sys {
     // 137-140 are held for phone/bluetooth's UART calls; 141-143 for the Wi-Fi
     // path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
-    /// one fixed 0.5 s, -30 dBFS, 1 kHz speaker test tone over the open APR
-    /// channel (OnePlus 6 MAX98927 on QUAT MI2S, lowest gains), then everything
-    /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
+    /// one fixed 5 s, -12 dBFS, 1 kHz speaker test tone over the open APR
+    /// channel (QUAT MI2S to the OnePlus 6's MAX98927 or the 6T's TFA9894 in DSP
+    /// bypass, boost off, conservative gains), then everything closed and the
+    /// amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
     /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
