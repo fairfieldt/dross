@@ -479,6 +479,9 @@ fn drain_graphics() -> bool {
             println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
             return false;
         }
+        // Before a platform reset an owner that can't prove its drain doesn't hold the machine up: the reset
+        // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
+        let mut undrained = false;
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
@@ -503,6 +506,11 @@ fn drain_graphics() -> bool {
                 };
                 let status = sys::process_wait(*process, sys::after_ms(5000));
                 if !acknowledged || status != Ok(0) {
+                    if platform_reset {
+                        println!("graphics shutdown: {name} did not prove checked drain and normal exit; the platform reset stops it");
+                        undrained = true;
+                        continue;
+                    }
                     println!("graphics shutdown: {name} did not prove checked drain and normal exit; custody retained");
                     return false;
                 }
@@ -515,7 +523,9 @@ fn drain_graphics() -> bool {
                 *control = Handle(0);
             }
         }
-        println!("graphics shutdown: native applications, display and GPU drained");
+        if !undrained {
+            println!("graphics shutdown: native applications, display and GPU drained");
+        }
         true
     })
 }
