@@ -47,9 +47,9 @@ On `service/stop`:
    the counters, the retired VMs (their slots and generations, so a slot's next incarnation is new to the
    firmware), the VA pool, the timestamp arena and the orphans' custody. Their table pages are already
    among the blocks.
-5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers, the
-   mailbox mapping's memory). A handoff message carries at most 64 handles. The rest go as further messages on
-   a channel whose reading end is the handoff's first handle.
+5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers).
+   `Service::stopped` carries up to 16384 handles (m2/driver-restart 29bf79db); the next run checks the
+   count with its Reader, since handles that did not arrive are left out.
 6. `stopped`, then exit, all within init's five seconds.
 
 If step 2 or 3 does not finish in time, agxd does not hand over a half-retired epoch. It keeps its custody and
@@ -79,7 +79,9 @@ stop. Clients see PeerClosed:
 
 ## Dependencies
 
-- #2034: init gives the `hardware/apple-agx` capsule to each run (DRIVER-RESTART.md section 3).
+- Init gives the `hardware/apple-agx` capsule to each run (bf415a1b). Every grant in it carries DUPLICATE
+  (kernel/src/platform/aarch64/gpu.rs), so no `capsule ... cannot be given again` line is expected.
+- Handoffs larger than one message (m2/driver-restart 29bf79db).
 - agxd as a `service` line in aarch64/apple/desktop.py.
 
 ## Tests
