@@ -7,6 +7,10 @@ service broker's seed is a v2 bootstrap (MAX_BOOTSTRAP_ENTRIES entries, MAX_NAME
 values; MAX_VIEWS views of at most MAX_VIEW_NAMES rules). Exceeding one shows up only on hardware, as a refused end or
 an unreadable bootstrap. This reads the limits from the sources that define them and fails with the line at fault.
 
+It also checks how the kernel's platform grants are used. A grant issued without DUPLICATE (a hardware capsule
+such as hardware/apple-audio-playback) can only be moved to its owner with `@!NAME=...`, once: a plain `@NAME=...`
+asks init to duplicate it, which fails at boot. The set comes from the kernel source (move_only_grants).
+
 Usage: init_conf_check.py PATH...  (an init.conf, a DROSSRV1 bundle, or a directory searched for both)
 Lines that `include` read from the root at run time are not visible here and are not checked.
 """
@@ -38,15 +42,64 @@ def limits():
     return found
 
 
+def _call_argument(text, start):
+    """The text between the parenthesis at text[start] and its match."""
+    depth = 0
+    for i in range(start, len(text)):
+        depth += {'(': 1, ')': -1}.get(text[i], 0)
+        if depth == 0:
+            return text[start + 1:i]
+    raise ValueError('unbalanced call')
+
+
+def _top_level_split(text):
+    parts, depth, current = [], 0, ''
+    for ch in text:
+        depth += {'(': 1, ')': -1}.get(ch, 0)
+        if ch == ',' and depth == 0:
+            parts.append(current)
+            current = ''
+        else:
+            current += ch
+    return parts + [current] if current.strip() else parts
+
+
+def move_only_grants(kernel=None):
+    """Bootstrap grants the kernel issues without DUPLICATE: each `text.push_str("@NAME\\n")` with the handle pushed
+    beside it. Entry::new gives every object kind DUPLICATE; Entry::with_rights has it only when the rights name it
+    (or rights::ALL) and don't remove it."""
+    kernel = Path(kernel or DROSS / 'kernel/src')
+    found = {}
+    for source in sorted(kernel.rglob('*.rs')):
+        text = source.read_text()
+        for match in re.finditer(r'text\.push_str\("@([^"\\]+)\\n"\);', text):
+            # Its handle is pushed next to it, before or after (the text and handle lists stay in step).
+            pushes = [m.start() for m in re.finditer(r'handles\.push\(', text)]
+            if not pushes:
+                raise ValueError(f'{source}: no handle for grant {match.group(1)}')
+            push = min(pushes, key=lambda at: min(abs(at - match.start()), abs(at - match.end())))
+            entry = _call_argument(text, push + len('handles.push'))
+            if entry.lstrip().startswith('Entry::new('):
+                continue
+            if not entry.lstrip().startswith('Entry::with_rights('):
+                raise ValueError(f'{source}: cannot read the rights of grant {match.group(1)}')
+            rights = _top_level_split(_call_argument(entry, entry.index('(')))[-1]
+            removed = re.search(r'!\s*(\([^)]*DUPLICATE|rights::DUPLICATE)', rights)
+            if removed or not ('DUPLICATE' in rights or 'rights::ALL' in rights):
+                found[match.group(1)] = f'{source.relative_to(kernel.parent.parent) if kernel.parent.parent in source.parents else source}'
+    return found
+
+
 def _pairs(words, prefix):
     for word in words:
         if word.startswith(prefix) and '=' in word:
             yield word[len(prefix):].split('=', 1)
 
 
-def check(text, name='init.conf'):
+def check(text, name='init.conf', move_only=None):
     """Every capacity this init.conf exceeds, as messages naming the line; empty when it fits."""
     lim = limits()
+    move_only = move_only_grants() if move_only is None else move_only
     errors = []
     lines = [(n, line.split()) for n, line in enumerate(text.splitlines(), 1)]
     lines = [(n, w) for n, w in lines if w and not w[0].startswith('#')]
@@ -82,6 +135,20 @@ def check(text, name='init.conf'):
             where = ', '.join(f'line {n}' if n else 'pcid' for n in popped)
             errors.append(f'{name}: channel {channel} has {ends[channel]} ends ({ends[channel] - 1} senders) but '
                           f'{len(popped)} users take one ({where}): raise `channel {channel} N`')
+
+    moved = {}
+    for n, w in lines:
+        if w[0] not in LAUNCH and w[0] != 'broker':
+            continue
+        for source, _ in _pairs(w, '@'):
+            if source.startswith('!'):
+                moved.setdefault(source[1:], []).append(n)
+            elif source.lstrip('+') in move_only and source.lstrip('+') not in ends:
+                errors.append(f'{name}:{n}: {source.lstrip("+")} has no DUPLICATE right ({move_only[source.lstrip("+")]}): '
+                              f'move it to its one owner with @!{source.lstrip("+")}=...')
+    for grant, where in moved.items():
+        if grant in move_only and len(where) > 1:
+            errors.append(f'{name}: {grant} is moved on lines {", ".join(map(str, where))}; it has one owner')
 
     for n, w in lines:
         if w[0] in LAUNCH:

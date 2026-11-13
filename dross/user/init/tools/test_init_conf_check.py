@@ -41,6 +41,32 @@ class Capacities(unittest.TestCase):
         handles = ' '.join(f'@h{i}=x{i}' for i in range(lim['MSG_HANDLES']))
         self.assertIn('handles', ' '.join(checker.check(f'native prog {handles}\n')))
 
+    def test_a_capsule_without_duplicate_must_be_moved(self):
+        # #2024: the audio transport boot granted the playback capsule with `@` (6c374d57 moved it with `@!`).
+        line = 'native apple-audio @hardware/apple-audio-playback=playback %cpu=0\n'
+        errors = checker.check(line)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('hardware/apple-audio-playback has no DUPLICATE right', errors[0])
+        self.assertIn('@!hardware/apple-audio-playback=', errors[0])
+        self.assertEqual(checker.check(line.replace('@hardware', '@!hardware')), [])
+
+    def test_the_aop_capsule_from_its_kernel_source(self):
+        # #2053's first microphone boot: desktop.py granted `@hardware/apple-aop=hardware` (cba59310 moved it).
+        move_only = checker.move_only_grants(Path(__file__).resolve().parent / 'fixtures/kernel-aop')
+        self.assertEqual(list(move_only), ['hardware/apple-aop'])
+        line = 'native apple-aop @hardware/apple-aop=hardware @micadmin=services\n'
+        self.assertIn('move it to its one owner', ' '.join(checker.check(line, move_only=move_only)))
+        self.assertEqual(checker.check(line.replace('@hardware', '@!hardware'), move_only=move_only), [])
+
+    def test_a_capsule_is_moved_once(self):
+        line = 'native apple-audio @!hardware/apple-audio-playback=playback\n'
+        self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))
+
+    def test_the_kernel_table_is_read_from_source(self):
+        move_only = checker.move_only_grants()
+        self.assertIn('hardware/apple-audio-playback', move_only)
+        self.assertNotIn('hardware/apple-pcie-dma', move_only)  # Entry::new: every kind has DUPLICATE
+
     def test_channel_sender_count(self):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))
 
