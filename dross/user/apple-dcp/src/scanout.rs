@@ -89,8 +89,8 @@ pub enum Step {
     Refuse(i64),
     /// Hand over the surface, then report the result with `acquired`.
     Acquire,
-    /// Show the shared surface if `show`, wait for the frame, then `presented`.
-    Present { show: bool },
+    /// Show the shared surface, wait for the frame, then `presented`.
+    Present,
     /// Put the firmware's surface back, then `released`.
     Release,
     /// Not held: nothing to restore.
@@ -102,7 +102,6 @@ pub enum Step {
 #[derive(Debug, Default)]
 pub struct Session {
     held: bool,
-    shown: bool,
     frame: u32,
     failed: bool,
 }
@@ -119,7 +118,7 @@ impl Session {
             Request::Acquire { .. } if self.held || self.failed => Step::Refuse(EBUSY),
             Request::Acquire { .. } => Step::Acquire,
             Request::Present if !self.held || self.failed => Step::Refuse(EINVAL),
-            Request::Present => Step::Present { show: !self.shown },
+            Request::Present => Step::Present,
             Request::Release if !self.held => Step::Released,
             Request::Release => Step::Release,
         }
@@ -127,11 +126,14 @@ impl Session {
     /// Whether a viewer may have the surface: only while a compositor holds
     /// it, and not after a failed command.
     pub fn view(&self) -> Result<(), i64> {
-        if self.held && !self.failed { Ok(()) } else { Err(ENODEV) }
+        if self.held && !self.failed {
+            Ok(())
+        } else {
+            Err(ENODEV)
+        }
     }
     pub fn acquired(&mut self) {
         self.held = true;
-        self.shown = false;
     }
     /// The next frame number, which the client requires to change, or the failure.
     pub fn presented(&mut self, ok: bool) -> Result<u32, i64> {
@@ -139,7 +141,6 @@ impl Session {
             self.failed = true;
             return Err(EIO);
         }
-        self.shown = true;
         self.frame = self.frame.wrapping_add(1);
         Ok(self.frame)
     }
@@ -151,7 +152,6 @@ impl Session {
             return EIO;
         }
         self.held = false;
-        self.shown = false;
         0
     }
 }
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn one_owner_shows_once_and_restores() {
+    fn one_owner_presents_and_restores() {
         let mut s = Session::default();
         assert_eq!(s.step(Request::Present), Step::Refuse(EINVAL));
         assert_eq!(s.step(Request::Release), Step::Released);
@@ -228,16 +228,16 @@ mod tests {
         assert_eq!(s.step(Request::Acquire { index: ANY }), Step::Acquire);
         s.acquired();
         assert_eq!(s.step(Request::Acquire { index: 0 }), Step::Refuse(EBUSY));
-        assert_eq!(s.step(Request::Present), Step::Present { show: true });
+        assert_eq!(s.step(Request::Present), Step::Present);
         assert_eq!(s.presented(true), Ok(1));
-        assert_eq!(s.step(Request::Present), Step::Present { show: false });
+        assert_eq!(s.step(Request::Present), Step::Present);
         assert_eq!(s.presented(true), Ok(2));
         assert_eq!(s.step(Request::Release), Step::Release);
         assert_eq!(s.released(true), 0);
         // A new owner shows the surface again and frame numbers keep increasing.
         assert_eq!(s.step(Request::Acquire { index: 0 }), Step::Acquire);
         s.acquired();
-        assert_eq!(s.step(Request::Present), Step::Present { show: true });
+        assert_eq!(s.step(Request::Present), Step::Present);
         assert_eq!(s.presented(true), Ok(3));
     }
 
