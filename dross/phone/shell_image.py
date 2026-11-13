@@ -183,9 +183,19 @@ def main():
                         'patch and configuration from it, checked against their pinned hashes')
     p.add_argument('--board-dir', type=Path, required=True,
                    help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
+    p.add_argument('--without', action='append', default=[], metavar='PROGRAM',
+                   help="leave a program of the table out of the image, with the files the launcher grants it: ABL takes "
+                        "at most 83.49 MiB of kernel and ramdisk (phone/mkboot.py); ship.py puts it on the running phone")
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
+    global APPS, DESKTOP, GRANTS
+    if unknown := set(a.without) - set(APPS):
+        p.error(f'--without: not in the image: {sorted(unknown)}')
+    APPS = [name for name in APPS if name not in a.without]
+    DESKTOP = [*CORE, *APPS]
+    GRANTS = {name: grant for name, grant in GRANTS.items()
+              if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
         p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
     out, record = a.out.resolve(), a.record.resolve()
@@ -313,6 +323,7 @@ def main():
                     'this image asks yet. ' if a.bluetooth else '')
                  + 'A 128 MiB disk in memory, formatted at boot, for people\'s files and shipped programs. '
                  + 'No GPU, no Wi-Fi association; the phone\'s storage is read only: the modem partition and the NV snapshot.',
+        'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
