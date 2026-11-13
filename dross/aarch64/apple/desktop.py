@@ -227,7 +227,7 @@ def main():
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
                         help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
-                             'e.g. "%%iomfb=1 %%scanout-ms=5000 %%brightness=300"')
+                             'e.g. "%%scanout-ms=5000 %%brightness=300"')
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
