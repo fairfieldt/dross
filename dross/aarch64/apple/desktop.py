@@ -36,7 +36,7 @@ def startup(value):
 WIFI_ROOT = '/dross-m2/wifi'
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
                  'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifinetservice',
-                 'channel wifinetready', 'channel wifistore']
+                 'channel wifinetready', 'channel wifistore', 'channel wifisuspend']
 WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
                'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
@@ -44,7 +44,7 @@ WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @
                'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0']
 WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
-                '@wifiethernet=ethernet @wifistore=store')
+                '@wifiethernet=ethernet @wifistore=store @wifisuspend=power-participant')
 # Until unix-netd drives both links, Wi-Fi gets its own DHCP netd (apps keep using the wired one).
 WIFI_NETD = 'native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1'
 
@@ -60,6 +60,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (WIFI_CHANNELS if wifi else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
+    if wifi:
+        # Wi-Fi is quiesced when the lid closes and resumed when it opens (powerd::suspend).
+        power += ' @wifisuspend=participant/wifi'
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
