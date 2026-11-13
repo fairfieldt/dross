@@ -10,7 +10,7 @@ APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 # Wi-Fi's owners, relocated as well when a desktop includes them.
 WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
 # The always-on processor's owner (internal microphones), when a desktop includes it.
-AOP_SERVICES = ('apple-aop',)
+AOP_SERVICES = ('apple-aop', 'mic-service-check')
 
 
 def relocate(modules, configuration, names=APPLE_SERVICES):

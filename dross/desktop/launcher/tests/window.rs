@@ -203,6 +203,10 @@ fn the_list_of_programs_says_how_to_start_each() {
     let quake = oscar_launcher::app_line("quake-wgpu oscar-quake-session native 640x400 assets,datagram Quake wgpu").unwrap();
     assert!(quake.native);
     assert_eq!(quake.reach, [oscar_launcher::Reach::Assets, oscar_launcher::Reach::Datagram]);
+    // Microphone capture is a reach of its own: network or files never imply it.
+    let recorder = oscar_launcher::app_line("recorder oscar-recorder native 400x300 files,microphone Recorder").unwrap();
+    assert_eq!(recorder.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Microphone]);
+    assert!(!line.reach.contains(&oscar_launcher::Reach::Microphone));
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 source,source Six").is_none());
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 linus Six").is_none());
     for bad in [

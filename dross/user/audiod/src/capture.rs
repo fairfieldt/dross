@@ -6,7 +6,9 @@
 //! queued for this session since its last read, and CAPTURE_STOP or closing
 //! the endpoint ends it; the microphones go off with the last session. A
 //! `monitor` endpoint (the system's microphone indicator) accepts only
-//! CAPTURE_STATE: whether any session is capturing, never audio.
+//! CAPTURE_STATE and CAPTURE_WATCH: how many sessions are capturing, never
+//! audio. CAPTURE_WATCH carries the count the caller last saw in `value` and is
+//! answered when the count differs from it, or at the request's deadline.
 //!
 //! Requests are the 32 bytes `stream` uses (version 2, operation, request ID,
 //! absolute deadline within 2 s, value, zero). `value` is CAPTURE_READ's frame
@@ -33,6 +35,7 @@ pub const CAPTURE_START: u32 = 8;
 pub const CAPTURE_READ: u32 = 9;
 pub const CAPTURE_STOP: u32 = 10;
 pub const CAPTURE_STATE: u32 = 11;
+pub const CAPTURE_WATCH: u32 = 12;
 pub const MESSAGE_BYTES: usize = 32;
 pub const RATE: u32 = crate::RATE;
 /// Per-session queue bound: one second.
@@ -78,10 +81,11 @@ impl Request {
         };
         let allowed = match endpoint {
             Endpoint::Capture => matches!(r.op, CAPTURE_START | CAPTURE_READ | CAPTURE_STOP | CAPTURE_STATE),
-            Endpoint::Monitor => r.op == CAPTURE_STATE,
+            Endpoint::Monitor => matches!(r.op, CAPTURE_STATE | CAPTURE_WATCH),
         };
         let fields = match r.op {
             CAPTURE_READ => (1..=MAX_READ_FRAMES).contains(&r.value),
+            CAPTURE_WATCH => r.value <= MAX_SESSIONS as u32,
             _ => r.value == 0,
         };
         if w(0) != VERSION || w(28) != 0 || !allowed || !fields {
@@ -149,6 +153,8 @@ struct Session {
     capturing: bool,
     queue: VecDeque<i16>,
     dropped: u16,
+    /// An unanswered CAPTURE_WATCH: its request.
+    watch: Option<Request>,
 }
 
 /// Every open endpoint's state. The hardware owner turns the microphones on
@@ -170,12 +176,16 @@ impl Captures {
         if self.sessions.iter().filter(|s| s.endpoint == endpoint).count() >= MAX_SESSIONS {
             return Err(Error::NoResources);
         }
-        self.sessions.push(Session { key, endpoint, capturing: false, queue: VecDeque::new(), dropped: 0 });
+        self.sessions.push(Session { key, endpoint, capturing: false, queue: VecDeque::new(), dropped: 0, watch: None });
         Ok(())
     }
     /// The endpoint closed: its session ends and its queued audio is discarded.
     pub fn close(&mut self, key: u64) {
         self.sessions.retain(|s| s.key != key);
+    }
+    /// The kind of endpoint `key` is; an unknown key gets the monitor's permissions.
+    pub fn kind(&self, key: u64) -> Endpoint {
+        self.sessions.iter().find(|s| s.key == key).map_or(Endpoint::Monitor, |s| s.endpoint)
     }
     pub fn capturing(&self) -> usize {
         self.sessions.iter().filter(|s| s.capturing).count()
@@ -192,14 +202,42 @@ impl Captures {
             }
         }
     }
-    /// One checked request from endpoint `key`: the reply message.
-    pub fn handle(&mut self, key: u64, request: Request) -> Vec<u8> {
+    /// The microphones failed: every session stops, as if each had sent CAPTURE_STOP.
+    pub fn stop_all(&mut self) {
+        for session in &mut self.sessions {
+            session.capturing = false;
+            session.queue.clear();
+        }
+    }
+    /// Replies now due to held CAPTURE_WATCH requests, by endpoint key.
+    pub fn watches(&mut self, now: u64) -> Vec<(u64, Vec<u8>)> {
+        let capturing = self.capturing();
+        let channels = self.channels as u32;
+        let mut due = Vec::new();
+        for session in &mut self.sessions {
+            if let Some(watch) = session.watch.filter(|w| w.value as usize != capturing || now >= w.deadline) {
+                session.watch = None;
+                let reply = Reply { status: 0, id: watch.id, frames: 0, channels, capturing: capturing as u16, dropped: 0, rate: RATE };
+                due.push((session.key, reply.encode().to_vec()));
+            }
+        }
+        due
+    }
+    /// One checked request from endpoint `key`: the reply message, or `None`
+    /// for a CAPTURE_WATCH that `watches` answers later.
+    pub fn handle(&mut self, key: u64, request: Request) -> Option<Vec<u8>> {
         let channels = self.channels;
         let mut reply = Reply { status: 0, id: request.id, frames: 0, channels: channels as u32, capturing: 0, dropped: 0, rate: RATE };
         let mut samples = Vec::new();
         match self.sessions.iter_mut().find(|s| s.key == key) {
             None => reply.status = Error::BadHandle as i32,
             Some(session) => match request.op {
+                // One at a time: a second watch while one is held is refused.
+                CAPTURE_WATCH if session.watch.is_some() => reply.status = Error::Busy as i32,
+                CAPTURE_WATCH => {
+                    session.watch = Some(request);
+                    return None;
+                }
                 CAPTURE_START => session.capturing = true,
                 CAPTURE_STOP => {
                     session.capturing = false;
@@ -222,7 +260,7 @@ impl Captures {
         reply.capturing = self.capturing().min(u16::MAX as usize) as u16;
         let mut message = reply.encode().to_vec();
         message.extend_from_slice(&samples);
-        message
+        Some(message)
     }
     /// A request that failed its check.
     pub fn refuse(&self, id: u64, error: Error) -> Vec<u8> {
@@ -245,6 +283,54 @@ pub fn s16(sample: f32) -> i16 {
     } else {
         // Round half away from zero without `std`.
         (scaled + if scaled < 0.0 { -0.5 } else { 0.5 }) as i16
+    }
+}
+
+/// A program's side of a capture or monitor endpoint. One call at a time per endpoint.
+#[cfg(any(feature = "client", feature = "native"))]
+pub mod client {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use dross_rt::{Handle, sys};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    /// `deadline` is absolute monotonic nanoseconds, at most 2 s away.
+    fn call(endpoint: Handle, op: u32, value: u32, deadline: u64) -> Result<(Reply, Vec<u8>), Error> {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        sys::channel_write(endpoint, &Request { op, id, deadline, value }.encode(), &[])?;
+        let mut bytes = alloc::vec![0u8; MESSAGE_BYTES + MAX_READ_FRAMES as usize * MAX_CHANNELS * 2];
+        let mut handles = [Handle(0); 1];
+        // The service answers a watch at its deadline: allow the reply a little longer.
+        let (length, count) = sys::channel_read(endpoint, &mut bytes, &mut handles, deadline.saturating_add(250_000_000))?;
+        for handle in &handles[..count] {
+            let _ = sys::close(*handle);
+        }
+        let (reply, samples) = Reply::decode(&bytes[..length]).ok_or(Error::InvalidArgs)?;
+        if reply.id != id || count != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        match reply.status {
+            0 => Ok((reply, samples.to_vec())),
+            status => Err(Error::from_status(status as i64).unwrap_or(Error::InvalidArgs)),
+        }
+    }
+    /// How many sessions are capturing now. Nonzero: show the microphone indicator.
+    pub fn state(endpoint: Handle, deadline: u64) -> Result<u16, Error> {
+        Ok(call(endpoint, CAPTURE_STATE, 0, deadline)?.0.capturing)
+    }
+    /// As `state`, returning when the count differs from `seen` or at `deadline`.
+    pub fn watch(endpoint: Handle, seen: u16, deadline: u64) -> Result<u16, Error> {
+        Ok(call(endpoint, CAPTURE_WATCH, (seen as u32).min(MAX_SESSIONS as u32), deadline)?.0.capturing)
+    }
+    pub fn start(endpoint: Handle, deadline: u64) -> Result<Reply, Error> {
+        Ok(call(endpoint, CAPTURE_START, 0, deadline)?.0)
+    }
+    pub fn stop(endpoint: Handle, deadline: u64) -> Result<(), Error> {
+        call(endpoint, CAPTURE_STOP, 0, deadline).map(|_| ())
+    }
+    /// Up to `frames` queued frames: the reply and its S16 LE interleaved samples.
+    pub fn read(endpoint: Handle, frames: u32, deadline: u64) -> Result<(Reply, Vec<u8>), Error> {
+        call(endpoint, CAPTURE_READ, frames, deadline)
     }
 }
 
@@ -284,21 +370,21 @@ mod tests {
         assert_eq!(captures.capturing(), 0);
         // Nothing is queued for anyone before a start.
         captures.push(&[1, 2, 3]);
-        let reply = captures.handle(1, request(CAPTURE_READ, 16));
+        let reply = captures.handle(1, request(CAPTURE_READ, 16)).unwrap();
         assert_eq!(Reply::decode(&reply).unwrap().0.status, Error::ShouldWait as i32);
         captures.handle(1, request(CAPTURE_START, 0));
         assert_eq!(captures.capturing(), 1);
         captures.push(&[1, 2, 3, 4, 5, 6]);
         captures.handle(2, request(CAPTURE_START, 0));
         captures.push(&[7, 8, 9]);
-        let message = captures.handle(1, request(CAPTURE_READ, 2));
+        let message = captures.handle(1, request(CAPTURE_READ, 2)).unwrap();
         let (reply, samples) = Reply::decode(&message).unwrap();
         assert_eq!((reply.frames, reply.channels, reply.capturing, reply.rate), (2, 3, 2, RATE));
         assert_eq!(samples, [1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
-        let message = captures.handle(2, request(CAPTURE_READ, 16));
+        let message = captures.handle(2, request(CAPTURE_READ, 16)).unwrap();
         assert_eq!(Reply::decode(&message).unwrap().1, [7, 0, 8, 0, 9, 0]);
         // The monitor sees the count and never samples.
-        let (state, samples) = { let m = captures.handle(9, request(CAPTURE_STATE, 0)); let (r, s) = Reply::decode(&m).unwrap(); (r, s.to_vec()) };
+        let (state, samples) = { let m = captures.handle(9, request(CAPTURE_STATE, 0)).unwrap(); let (r, s) = Reply::decode(&m).unwrap(); (r, s.to_vec()) };
         assert_eq!((state.capturing, state.frames, samples.len()), (2, 0, 0));
         // Stop discards what was queued; a closed endpoint stops too.
         captures.handle(1, request(CAPTURE_STOP, 0));
@@ -306,9 +392,9 @@ mod tests {
         captures.close(2);
         assert_eq!(captures.capturing(), 0);
         captures.handle(1, request(CAPTURE_START, 0));
-        let message = captures.handle(1, request(CAPTURE_READ, 16));
+        let message = captures.handle(1, request(CAPTURE_READ, 16)).unwrap();
         assert_eq!(Reply::decode(&message).unwrap().0.frames, 0);
-        assert_eq!(Reply::decode(&captures.handle(5, request(CAPTURE_STATE, 0))).unwrap().0.status, Error::BadHandle as i32);
+        assert_eq!(Reply::decode(&captures.handle(5, request(CAPTURE_STATE, 0)).unwrap()).unwrap().0.status, Error::BadHandle as i32);
     }
     #[test]
     fn an_unread_session_keeps_only_its_newest_second() {
@@ -319,7 +405,7 @@ mod tests {
         for _ in 0..50 {
             captures.push(&block);
         }
-        let message = captures.handle(1, request(CAPTURE_READ, 4));
+        let message = captures.handle(1, request(CAPTURE_READ, 4)).unwrap();
         let (reply, samples) = Reply::decode(&message).unwrap();
         assert_eq!((reply.frames, reply.dropped), (4, 2000));
         // 50,000 frames pushed, 48,000 kept: the oldest kept is frame 0 of the third block.
@@ -328,6 +414,32 @@ mod tests {
             captures.open(key, Endpoint::Capture).unwrap();
         }
         assert_eq!(captures.open(99, Endpoint::Capture), Err(Error::NoResources));
+    }
+    #[test]
+    fn a_watch_is_answered_when_the_count_changes_or_its_deadline_passes() {
+        let mut captures = Captures::new(3);
+        captures.open(1, Endpoint::Capture).unwrap();
+        captures.open(9, Endpoint::Monitor).unwrap();
+        assert!(Request::check(&request(CAPTURE_WATCH, 0).encode(), 0, Endpoint::Monitor, NOW).is_ok());
+        assert_eq!(Request::check(&request(CAPTURE_WATCH, 0).encode(), 0, Endpoint::Capture, NOW), Err(Error::InvalidArgs));
+        assert!(captures.handle(9, request(CAPTURE_WATCH, 0)).is_none());
+        assert!(captures.watches(NOW).is_empty());
+        let busy = captures.handle(9, request(CAPTURE_WATCH, 0)).unwrap();
+        assert_eq!(Reply::decode(&busy).unwrap().0.status, Error::Busy as i32);
+        captures.handle(1, request(CAPTURE_START, 0));
+        let due = captures.watches(NOW);
+        assert_eq!(due.len(), 1);
+        let (reply, samples) = Reply::decode(&due[0].1).unwrap();
+        assert_eq!((due[0].0, reply.id, reply.capturing, samples.len()), (9, 7, 1, 0));
+        // Seen 1, still 1: held until the deadline.
+        assert!(captures.handle(9, request(CAPTURE_WATCH, 1)).is_none());
+        assert!(captures.watches(NOW + 999_999).is_empty());
+        assert_eq!(Reply::decode(&captures.watches(NOW + 1_000_000)[0].1).unwrap().0.capturing, 1);
+        // A stale count is answered at once.
+        assert!(captures.handle(9, request(CAPTURE_WATCH, 0)).is_none());
+        assert_eq!(captures.watches(NOW).len(), 1);
+        captures.stop_all();
+        assert_eq!(captures.capturing(), 0);
     }
     #[test]
     fn samples_convert_with_saturation() {

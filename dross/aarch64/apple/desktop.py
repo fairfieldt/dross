@@ -64,7 +64,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, mic_check=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, mic=False, mic_check=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -72,7 +72,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
               'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
-        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
+        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
@@ -120,6 +121,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
             # such as the tray's battery icon find it through their view.
             line = line.replace('%rules/desktop=', '%rules/desktop=power:power,') + ' @poweradmin=admin/power'
+        if mic and line.startswith('broker '):
+            # apple-aop registers `microphone` (capture) and `microphone/state` (whether capture runs, never audio).
+            # The launcher connects `microphone` only for a program whose apps.conf line has microphone reach.
+            line = line.replace('%rules/desktop=', '%rules/desktop=microphone:microphone,microphone/state:microphone,')
+            line += ' @micadmin=admin/microphone'
+            if mic_check is not None:
+                line += (' @miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone'
+                         ' @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network')
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
@@ -136,10 +145,16 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
-            if mic_check is not None:
-                # The AOP owner measures the internal microphones once and turns them off: it logs levels
-                # and a spectrum, keeps no audio, and offers no capture service.
-                result.append(f'native apple-aop @hardware/apple-aop=hardware %mode=check %ms={mic_check} %verbose=1')
+            if mic:
+                # The sole AOP owner. The microphones are powered only while a capture session runs.
+                owner = 'native apple-aop @hardware/apple-aop=hardware @micadmin=services'
+                if mic_check is not None:
+                    # It first measures the microphones itself; then a client does the same through the service,
+                    # with the indicator state checked around it. Both log levels and a spectrum and keep no audio.
+                    owner += f' %mode=check %ms={mic_check} %verbose=1'
+                result.append(owner)
+                if mic_check is not None:
+                    result.append(f'native mic-service-check @miccheck=view @micdenied=denied %ms={mic_check}')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -208,9 +223,12 @@ def main():
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--mic', action='store_true',
+                        help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
+                             'whose apps.conf line has microphone reach')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
-                        help='start the always-on processor and measure the internal microphones for MS ms (default 2000, '
-                             'at most 5000): logs levels and a spectrum, keeps no audio')
+                        help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
+                             '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -275,11 +293,12 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
-    if args.mic_check is not None:
+    mic = args.mic or args.mic_check is not None
+    if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
-                        '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bin', 'apple-aop'],
+                        '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bins'],
                        cwd=ROOT, check=True)
-        services.append('apple-aop')
+        services += ['apple-aop'] + (['mic-service-check'] if args.mic_check is not None else [])
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
@@ -312,7 +331,7 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.mic_check))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), mic, args.mic_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -331,7 +350,7 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

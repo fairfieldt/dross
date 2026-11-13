@@ -3,7 +3,10 @@
 //! Sequence: Asahi Linux drivers/soc/apple/aop.rs and
 //! sound/soc/apple/aop_audio.rs. Copyright The Asahi Linux Contributors.
 //!
-//! `%mode=check` captures `%ms` of audio (default 2000), prints levels and an
+//! With a `services` broker-admin handle it serves `microphone` (capture, for
+//! programs given microphone reach) and `microphone/state` (whether capture
+//! runs, for the indicator); the microphones are powered only while a session
+//! captures. `%mode=check` first captures `%ms` of audio (default 2000), prints levels and an
 //! octave spectrum per microphone, and powers the microphones off again. The
 //! samples are measured in place and overwritten; none are stored or sent.
 #![no_std]
@@ -12,12 +15,17 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use apple_aop::{Shared, admac as ad, afk, audio, bootargs, epic, level};
 use apple_rtkit::Rtkit;
+use audiod::capture::{self, Captures, Endpoint as Kind};
 use dross_abi::{dma, io, vm};
 use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::{self, Channel, OwnedHandle},
     pci::{DmaBuffer, DmaSpace},
-    println, sys,
+    println,
+    protocol::{directory, schema},
+    sys,
 };
 dross_rt::main!(main);
 
@@ -66,6 +74,9 @@ struct Aop {
     cookie: u32,
     admac: u64,
     ring: Option<DmaBuffer>,
+    period: Vec<u8>,
+    done: u64,
+    streaming: bool,
     verbose: bool,
 }
 impl Aop {
@@ -230,32 +241,25 @@ impl Aop {
         self.call("PDM configuration", &audio::pdm_config())?;
         self.call("decimator configuration", &audio::decimator_config())
     }
-    /// Captures `ms` of audio into `meter`. The microphones are on only inside this call.
-    fn capture(&mut self, ms: u64, meter: &mut level::Meter) -> Result<()> {
+    /// Microphones on and streaming. On failure they are back off.
+    fn start(&mut self) -> Result<()> {
         // IDLE powers the AOP's ADMAC; nothing is captured until ON.
         self.power(audio::IDLE, 0)?;
-        let result = self.stream(ms, meter);
-        // Down through IDLE to OFF whatever happened, and leave no audio behind.
-        w(self.admac, ad::RX_STOP, ad::start_bit(ad::CHANNEL));
-        let idle = self.power(audio::IDLE, 1);
-        let off = self.power(audio::OFF, 0);
-        if let Some(ring) = &self.ring {
-            // SAFETY: the ring's own mapping.
-            unsafe { core::ptr::write_bytes(ring.ptr as *mut u8, 0, ring.len) };
+        let result = self.start_stream();
+        if result.is_err() {
+            self.stop();
         }
-        result.and(idle).and(off)
+        result
     }
-    fn stream(&mut self, ms: u64, meter: &mut level::Meter) -> Result<()> {
+    fn start_stream(&mut self) -> Result<()> {
         let admac = self.admac;
         let ch = admac + ad::chan(ad::CHANNEL);
-        let (desc, report) = (admac + ad::desc_write(ad::CHANNEL), admac + ad::report_read(ad::CHANNEL));
         if self.ring.is_none() {
             self.ring = Some(self.rt.allocate((PERIODS * PERIOD_BYTES) as usize, dma::READ | dma::WRITE));
         }
-        let ring = self.ring.as_ref().unwrap().view();
         let sram = r(admac, ad::RX_SRAM_SIZE);
         if self.verbose {
-            println!("aop: ADMAC receive SRAM {sram} bytes, ring at {:#x}", ring.iova);
+            println!("aop: ADMAC receive SRAM {sram} bytes, ring at {:#x}", self.ring.as_ref().unwrap().iova);
         }
         if sram < 2048 {
             fail!("ADMAC is not powered (receive SRAM {sram})")
@@ -267,51 +271,223 @@ impl Aop {
         w(ch, ad::CTL, 1);
         w(ch, ad::CTL, 0);
         w(ch, ad::INTSTATUS, ad::DESC_DONE | ad::ERR);
-        let submit = |period: u64| {
-            let at = ring.iova + (period % PERIODS) * PERIOD_BYTES;
-            for word in [at as u32, (at >> 32) as u32, PERIOD_BYTES as u32, ad::NOTIFY] {
-                w(desc, 0, word);
-            }
-        };
+        self.done = 0;
         for period in 0..PERIODS {
-            submit(period);
+            self.submit(period);
         }
         self.power(audio::ON, 1)?;
         w(admac, ad::RX_START, ad::start_bit(ad::CHANNEL));
-        let frames = ms * audio::RATE as u64 / 1000;
-        let until = sys::after_ms(ms + 1000);
-        let mut done = 0u64;
-        let mut period = alloc::vec![0u8; PERIOD_BYTES as usize];
-        while meter.frames() < frames {
-            self.work()?;
+        self.streaming = true;
+        Ok(())
+    }
+    fn submit(&self, period: u64) {
+        let at = self.ring.as_ref().unwrap().iova + (period % PERIODS) * PERIOD_BYTES;
+        for word in [at as u32, (at >> 32) as u32, PERIOD_BYTES as u32, ad::NOTIFY] {
+            w(self.admac + ad::desc_write(ad::CHANNEL), 0, word);
+        }
+    }
+    /// Microphones off, down through IDLE to OFF, and no audio left in the ring.
+    fn stop(&mut self) {
+        self.streaming = false;
+        w(self.admac, ad::RX_STOP, ad::start_bit(ad::CHANNEL));
+        for (state, flag) in [(audio::IDLE, 1), (audio::OFF, 0)] {
+            if let Err(error) = self.power(state, flag) {
+                println!("aop: {error}");
+            }
+        }
+        if let Some(ring) = &self.ring {
+            // SAFETY: the ring's own mapping.
+            unsafe { core::ptr::write_bytes(ring.ptr as *mut u8, 0, ring.len) };
+        }
+    }
+    /// Hands each finished period to `sink` and recycles it. Returns how many.
+    fn pump(&mut self, sink: &mut dyn FnMut(&[u8])) -> Result<usize> {
+        let ch = self.admac + ad::chan(ad::CHANNEL);
+        let report = self.admac + ad::report_read(ad::CHANNEL);
+        let mut periods = 0;
+        while periods < PERIODS as usize {
             let state = r(ch, ad::REPORT_RING);
             if state & ad::REPORT_ERR != 0 || r(ch, ad::INTSTATUS) & ad::ERR != 0 {
                 fail!("ADMAC error: report ring {state:#x}, status {:#x}", r(ch, ad::INTSTATUS))
             }
             if state & ad::REPORT_EMPTY != 0 {
-                if sys::clock() >= until {
-                    fail!("capture stalled after {} of {frames} frames", meter.frames())
-                }
-                pause();
-                continue;
+                break;
             }
             for _ in 0..4 {
                 r(report, 0);
             }
             w(ch, ad::INTSTATUS, ad::DESC_DONE);
             io::dma_acquire();
-            let at = ((done % PERIODS) * PERIOD_BYTES) as usize;
-            for (i, byte) in period.iter_mut().enumerate() {
+            let ring = self.ring.as_ref().unwrap();
+            let at = ((self.done % PERIODS) * PERIOD_BYTES) as usize;
+            for (i, byte) in self.period.iter_mut().enumerate() {
                 // SAFETY: inside the ring's mapping.
                 *byte = unsafe { ((ring.ptr as usize + at + i) as *const u8).read_volatile() };
             }
-            let wanted = ((frames - meter.frames()) as usize * audio::FRAME_BYTES).min(period.len());
-            meter.add(&period[..wanted]);
-            period.fill(0);
-            submit(done);
-            done += 1;
+            sink(&self.period);
+            self.period.fill(0);
+            self.submit(self.done);
+            self.done += 1;
+            periods += 1;
         }
-        Ok(())
+        Ok(periods)
+    }
+    /// Captures `ms` of audio into `meter`. The microphones are on only inside this call.
+    fn capture(&mut self, ms: u64, meter: &mut level::Meter) -> Result<()> {
+        self.start()?;
+        let frames = ms * audio::RATE as u64 / 1000;
+        let until = sys::after_ms(ms + 1000);
+        let mut result = Ok(());
+        while meter.frames() < frames && result.is_ok() {
+            result = self.work().and_then(|()| {
+                self.pump(&mut |period| {
+                    let wanted = ((frames - meter.frames()) as usize * audio::FRAME_BYTES).min(period.len());
+                    meter.add(&period[..wanted]);
+                })
+            }).map(|_| ());
+            if sys::clock() >= until {
+                result = Err(alloc::format!("capture stalled after {} of {frames} frames", meter.frames()));
+            }
+            pause();
+        }
+        self.stop();
+        result
+    }
+}
+
+/// The `microphone` (capture) and `microphone/state` (monitor) broker services.
+struct Service {
+    providers: Vec<(OwnedHandle, Kind)>,
+    clients: Vec<(u64, OwnedHandle)>,
+    captures: Captures,
+    next: u64,
+}
+impl Service {
+    fn register(admin: Handle) -> Result<Self> {
+        // SAFETY: init moved this channel end to this process alone.
+        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
+        let mut providers = Vec::new();
+        for (name, kind) in [("microphone", Kind::Capture), ("microphone/state", Kind::Monitor)] {
+            let (ours, theirs) = Channel::pair().map_err(|e| alloc::format!("{name}: {e:?}"))?;
+            admin
+                .register(name, schema::PROTOCOL_MICROPHONE, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), Deadline::from_now(Duration::from_secs(10)))
+                .map_err(|e| alloc::format!("register {name}: {e:?}"))?;
+            providers.push((ours.into_untyped(), kind));
+        }
+        // The admin connection stays open for as long as the services exist.
+        core::mem::forget(admin);
+        Ok(Self { providers, clients: Vec::new(), captures: Captures::new(audio::CHANNELS), next: 1 })
+    }
+    /// Accepts offered endpoints and answers every pending request.
+    fn poll(&mut self) {
+        for (provider, kind) in &self.providers {
+            while let Ok(message) = owned::receive(provider.as_handle(), Deadline::IMMEDIATE) {
+                let Ok(offer) = directory::decode_offer(message) else { continue };
+                let key = self.next;
+                let status = match self.captures.open(key, *kind) {
+                    Ok(()) => {
+                        self.next += 1;
+                        self.clients.push((key, offer.endpoint));
+                        0
+                    }
+                    Err(_) => schema::STATUS_LIMIT,
+                };
+                if let Ok(reply) = directory::offer_reply(offer.id, status) {
+                    let _ = owned::try_send(provider.as_handle(), reply);
+                }
+            }
+        }
+        let now = sys::clock();
+        let mut closed = Vec::new();
+        for (key, endpoint) in &self.clients {
+            let raw = endpoint.as_handle().as_raw();
+            let mut bytes = [0u8; 64];
+            let mut handles = [Handle(0); 4];
+            loop {
+                match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
+                    Ok((length, count)) => {
+                        for handle in &handles[..count] {
+                            let _ = sys::close(*handle);
+                        }
+                        let id = if length >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+                        let reply = match capture::Request::check(&bytes[..length], count, self.captures.kind(*key), now) {
+                            Ok(request) => self.captures.handle(*key, request),
+                            Err(error) => Some(self.captures.refuse(id, error)),
+                        };
+                        if reply.is_some_and(|reply| sys::channel_write(raw, &reply, &[]).is_err()) {
+                            closed.push(*key);
+                            break;
+                        }
+                    }
+                    Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
+                    Err(_) => {
+                        closed.push(*key);
+                        break;
+                    }
+                }
+            }
+        }
+        for key in closed {
+            self.close(key);
+        }
+        self.watches();
+    }
+    fn watches(&mut self) {
+        for (key, reply) in self.captures.watches(sys::clock()) {
+            let failed = self.clients.iter().find(|c| c.0 == key).is_some_and(|c| sys::channel_write(c.1.as_handle().as_raw(), &reply, &[]).is_err());
+            if failed {
+                self.close(key);
+            }
+        }
+    }
+    fn close(&mut self, key: u64) {
+        self.captures.close(key);
+        self.clients.retain(|c| c.0 != key);
+    }
+}
+
+/// Serves capture for the machine's life: the microphones are on exactly while a session captures.
+fn serve(aop: &mut Aop, service: &mut Service) -> ! {
+    let mut samples = Vec::new();
+    let mut failed = false;
+    loop {
+        service.poll();
+        let wanted = service.captures.capturing() > 0;
+        if wanted && !aop.streaming {
+            match aop.start() {
+                Ok(()) => println!("mic: on ({} capturing)", service.captures.capturing()),
+                Err(error) => {
+                    println!("mic: not started: {error}");
+                    service.captures.stop_all();
+                }
+            }
+        } else if !wanted && aop.streaming {
+            aop.stop();
+            println!("mic: off");
+        }
+        let result = aop.work().and_then(|()| {
+            if !aop.streaming {
+                return Ok(0);
+            }
+            aop.pump(&mut |period| {
+                samples.clear();
+                samples.extend(period.chunks_exact(4).map(|s| capture::s16(f32::from_le_bytes(s.try_into().unwrap()))));
+                service.captures.push(&samples);
+                samples.fill(0);
+            })
+        });
+        if let Err(error) = result {
+            if !failed {
+                println!("mic: stopped: {error}");
+            }
+            failed = true;
+            if aop.streaming {
+                aop.stop();
+            }
+            service.captures.stop_all();
+        }
+        service.watches();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(if aop.streaming { 5 } else { 20 }));
     }
 }
 
@@ -394,6 +570,9 @@ fn run(boot: &Bootstrap) -> Result<()> {
         cookie: 0,
         admac,
         ring: None,
+        period: alloc::vec![0; PERIOD_BYTES as usize],
+        done: 0,
+        streaming: false,
         verbose,
     };
     let start = sys::clock();
@@ -410,9 +589,16 @@ fn run(boot: &Bootstrap) -> Result<()> {
         result?;
         println!("mic: capture check passed; microphones off");
     }
-    loop {
-        aop.work()?;
-        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+    match boot.handle("services") {
+        Some(admin) => {
+            let mut service = Service::register(admin)?;
+            println!("mic: capture service registered");
+            serve(&mut aop, &mut service)
+        }
+        None => loop {
+            aop.work()?;
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+        },
     }
 }
 

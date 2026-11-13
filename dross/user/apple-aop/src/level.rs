@@ -104,9 +104,16 @@ impl Meter {
     }
     /// Whole interleaved frames of little-endian `f32`.
     pub fn add(&mut self, bytes: &[u8]) {
-        for frame in bytes.chunks_exact(CHANNELS * 4) {
-            for (c, sample) in frame.chunks_exact(4).enumerate() {
-                let raw = f32::from_le_bytes(sample.try_into().unwrap());
+        self.interleaved(bytes, 4, |sample: &[u8]| f32::from_le_bytes(sample.try_into().unwrap()));
+    }
+    /// Whole interleaved frames of little-endian S16, as the capture service delivers them.
+    pub fn add_s16(&mut self, bytes: &[u8]) {
+        self.interleaved(bytes, 2, |sample: &[u8]| i16::from_le_bytes(sample.try_into().unwrap()) as f32 / 32768.0);
+    }
+    fn interleaved(&mut self, bytes: &[u8], width: usize, decode: impl Fn(&[u8]) -> f32) {
+        for frame in bytes.chunks_exact(CHANNELS * width) {
+            for (c, sample) in frame.chunks_exact(width).enumerate() {
+                let raw = decode(sample);
                 let mut x = raw as f64;
                 if !raw.is_finite() || !(-8.0..=8.0).contains(&raw) {
                     self.implausible += 1;

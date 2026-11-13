@@ -39,6 +39,8 @@ pub enum Reach {
     Assets,
     Network,
     Datagram,
+    /// Microphone capture, passed as `microphone`. Nothing has it unless its line says so.
+    Microphone,
     /// A fresh restricted renderer connection, passed as `gpu`.
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
@@ -70,6 +72,7 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
             "assets" => Reach::Assets,
             "network" => Reach::Network,
             "datagram" => Reach::Datagram,
+            "microphone" => Reach::Microphone,
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
             _ => return None,

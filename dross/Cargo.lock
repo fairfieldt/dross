@@ -68,6 +68,7 @@ name = "apple-aop"
 version = "0.1.0"
 dependencies = [
  "apple-rtkit",
+ "audiod",
  "dross-abi",
  "dross-rt",
 ]

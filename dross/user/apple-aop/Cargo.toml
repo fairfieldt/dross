@@ -6,7 +6,7 @@ license = "GPL-2.0-or-later"
 
 [features]
 default = []
-native = ["dep:dross-rt", "dep:dross-abi", "dep:apple-rtkit"]
+native = ["dep:dross-rt", "dep:dross-abi", "dep:apple-rtkit", "dep:audiod", "audiod/client"]
 
 [[bin]]
 name = "apple-aop"
@@ -15,7 +15,15 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "mic-service-check"
+path = "src/bin/mic-service-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt", optional = true }
 dross-abi = { path = "../../abi", optional = true }
 apple-rtkit = { path = "../apple-rtkit", optional = true }
+audiod = { path = "../audiod", default-features = false, optional = true }
