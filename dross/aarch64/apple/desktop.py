@@ -46,6 +46,10 @@ def dcp_service(settings):
 # Wi-Fi: PMGR and pinctrl own power and reset for the PCIe Wi-Fi group, the SMC its radio rail; apple-pcie-link
 # brings up the BCM4387 and joins a network saved in fsd's private `wifi` directory (never in the bundle).
 WIFI_ROOT = '/dross-m2/wifi'
+# Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
+# which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
+PROGRAMS_ROOT = '/dross-m2/oscar'
+PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
                  'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifistore',
                  'channel wifiadmin', 'channel wifiui', 'channel wifisuspend']
@@ -125,6 +129,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result[-len(WIFI_OWNERS) if wifi else -2] += ' @pmgraudio=audio'
                 result += AUDIO_OWNERS
             continue
+        if line.startswith('require fsready ') and writable_root:
+            # Where ship.py's programs land; created before the launcher first looks.
+            result += [line, f'check /bin/busybox 0 mkdir -p /disk{PROGRAMS_ROOT}/bin/{PROTOCOL_VERSION}']
+            continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
             continue
@@ -144,10 +152,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' %writable=1'
             if wifi:
                 line += f' %wifi-root={WIFI_ROOT}'
+            if writable_root:
+                line += f' %programs-root={PROGRAMS_ROOT}'
         if line.startswith('broker '):
             # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
             # such as the tray's battery icon find it through their view.
             line = line.replace('%rules/desktop=', '%rules/desktop=power:power,') + ' @poweradmin=admin/power'
+            if writable_root:
+                line = line.replace('%rules/desktop=', '%rules/desktop=programs:files,')
         if mic and line.startswith('broker '):
             # apple-aop registers `microphone` (capture) and `microphone/state` (whether capture runs, never audio).
             # The launcher connects `microphone` only for a program whose apps.conf line has microphone reach.
@@ -389,6 +401,12 @@ def main():
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
         archive.addfile(entry, io.BytesIO(resolv))
+        if args.writable_files_root:
+            # ship.py writes /oscar/bin/VERSION/NAME and /oscar/apps.conf; the root keeps its own /oscar/bin programs.
+            for name in [f'oscar/bin/{PROTOCOL_VERSION}', 'oscar/apps.conf']:
+                entry = tarfile.TarInfo(name)
+                entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, f'/disk{PROGRAMS_ROOT}/' + name.removeprefix('oscar/'), 0o777
+                archive.addfile(entry)
         if args.wifi:
             entry = tarfile.TarInfo('usr/lib/dross/firmware/wifi-4387.bin')
             entry.mode, entry.size = 0o444, len(wifi_firmware)
