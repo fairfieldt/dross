@@ -76,7 +76,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, vulkan_driver=False):
+                  mic=False, mic_check=None, quake=False, quake_demo=None, vulkan_driver=False):
     # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
     driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
@@ -245,6 +245,12 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @wifiui=wifi'
             if audio:
                 line += ' @audiofactory=audio @audiocontrol=volume'
+            if quake:
+                # The native vkQuake on the GPU instead of QuakeGL on softpipe. Its data is in the user's files
+                # (folder Quake), which the launcher grants it.
+                line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                if quake_demo:
+                    line += f' %demo={quake_demo}'
         result.append(line)
         result += after
         after.clear()
@@ -252,7 +258,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
             or text.count('@powermenu=power-menu') != 2
-            or ((windowd_gpu or vkcheck) and not agx)
+            or ((windowd_gpu or vkcheck or quake) and not agx)
+            or (quake and text.count('@module/oscar-quake=module/oscar-quake') != 1)
             or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
@@ -283,6 +290,10 @@ def main():
                              'GPU programs with their AGX connections; needs --agx')
     parser.add_argument('--vkcheck', type=Path, metavar='FILE',
                         help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
+    parser.add_argument('--quake', type=Path, metavar='FILE',
+                        help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
+                             'with its data in the folder Quake of the user\'s files; needs --agx')
+    parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
@@ -304,10 +315,12 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    if (args.windowd_gpu or args.vkcheck or args.vulkan_driver) and not args.agx:
-        parser.error('--windowd-gpu, --vkcheck and --vulkan-driver need --agx: they render through the AGX owner.')
-    if (args.windowd_gpu or args.vkcheck) and not args.vulkan_driver:
-        parser.error('--windowd-gpu and --vkcheck need --vulkan-driver: they load the driver the platform grants.')
+    if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
+        parser.error('--quake-demo takes a demo name and needs --quake')
+    if (args.windowd_gpu or args.vkcheck or args.quake or args.vulkan_driver) and not args.agx:
+        parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
+    if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
+        parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
     if args.gateway not in args.address.network:
@@ -382,7 +395,9 @@ def main():
         target = directory / 'dross-speaker-model'
         target.write_bytes(compact(args.audio.read_bytes()))
         modules['dross-speaker-model'] = target
-    for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck')]:
+    if args.quake:
+        modules.pop('oscar-quakegl', None)
+    for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
             continue
         payload = option.read_bytes()
@@ -433,7 +448,7 @@ def main():
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
                                   audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
-                                  vulkan_driver=bool(args.vulkan_driver)))
+                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver)))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -454,6 +469,7 @@ def main():
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
+        'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest() if args.quake else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},

@@ -1700,6 +1700,8 @@ dependencies = [
  "audiod",
  "cc",
  "dross-abi",
+ "dross-c-runtime",
+ "dross-native-vulkan",
  "dross-rt",
  "miniz_oxide 0.8.9",
  "oscar-desktop",
