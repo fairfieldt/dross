@@ -446,6 +446,11 @@ pub fn wlan_start(session:Handle)->Result<u64>{
 pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
     syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
 }
+/// Copy `length` bytes of `source` into a never-writable Memory, kept only if it is a
+/// pinned modem firmware file (abi MEM_SEAL_FIRMWARE). Once per file per boot.
+pub fn mem_seal_firmware(source: Handle, length: u64) -> Result<Handle> {
+    syscall(n::MEM_SEAL_FIRMWARE, [source.0 as u64, length, 0, 0, 0, 0]).map(|h| Handle(h as u32))
+}
 /// One bounded modem serve step on a WLFW session: datagrams delivered to ports.
 pub fn modem_serve(session: Handle, bound_ns: u64) -> Result<u64> {
     syscall(n::MODEM_SERVE, [session.0 as u64, bound_ns, 0, 0, 0, 0])

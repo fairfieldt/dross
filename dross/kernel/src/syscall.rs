@@ -2107,6 +2107,21 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
+        sys::MEM_SEAL_FIRMWARE => {
+            if a[2..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let source=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
+                let (sealed,pin)=Memory::seal_firmware(&source,a[1],p.account.clone())
+                    .inspect_err(|e|crate::println!("seal-firmware: refused {} bytes {e:?}",a[1]))?;
+                crate::println!("seal-firmware: {pin:?}");
+                incoming.one(Entry::with_rights(Object::Memory(Arc::new(sealed)),rights::READ|rights::MAP|rights::DUPLICATE|rights::TRANSFER))
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::QRTR_RECV => {
             if a[3..].iter().any(|&n| n != 0) {
                 return Err(Error::InvalidArgs);
