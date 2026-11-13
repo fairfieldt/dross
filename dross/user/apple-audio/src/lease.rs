@@ -3,9 +3,10 @@
 //! start NCO1/MCA1 playback (ADMAC 4) and the MCA2 sense FE. In the kernel's
 //! AP88 window, set up the four amplifiers in mute with V/I sense, start sense
 //! capture (ADMAC 11) and hand each contiguous 4096-frame block, frozen
-//! read-only, to the model process. The lease is renewed only on a model
-//! decision without attenuation, live sense, verified gains and no documented
-//! fault latch. After the first renewal the amplifiers play a low-level tone.
+//! read-only, to the model process. The lease is renewed only when every
+//! volume in effect is within the model's per-speaker limit, sense is live,
+//! gains read back as commanded and no documented fault latch is set. Once the
+//! model admits the test volume, the amplifiers play a low-level tone.
 //! When the finite feedback custody is used up, renewal stops and the kernel
 //! cuts AP88. Sense samples go only to the model; only derived values are logged.
 use super::*;
@@ -76,6 +77,7 @@ fn spin(ns: u64) {
     }
 }
 const AMPS: [(usize, u8); 4] = [(0, 0x38), (0, 0x39), (1, 0x3b), (1, 0x3c)];
+use sp::admits;
 
 struct Ring {
     ch: u64,
@@ -441,7 +443,8 @@ impl Owner {
                 let attenuation = decision.as_ref().map(|d| d.0.attenuation_mb);
                 let sensed = stats.as_ref().is_some_and(live);
                 let faulted = latch_values.iter().any(|l| l.faulted());
-                let quiet = attenuation.is_ok_and(|a| a.iter().all(|&g| g == 0));
+                let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
+                let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
                 dross_rt::println!(
                     "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",
                     modeled - now,
@@ -485,7 +488,9 @@ impl Owner {
                         continue;
                     }
                 }
-                if !unmuted {
+                if !unmuted && !may_unmute {
+                    say("model does not yet admit the test volume; staying muted");
+                } else if !unmuted {
                     // Low-level tone into every TX period, then unmute.
                     let frames = unsafe {
                         core::slice::from_raw_parts_mut(tx.ptr as *mut [i32; 4], tx_bytes / 16)

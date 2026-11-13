@@ -162,6 +162,14 @@ pub fn tone(frames: &mut [[i32; PLAYBACK_CHANNELS as usize]], amplitude: f64) {
         *frame = [v; PLAYBACK_CHANNELS as usize];
     }
 }
+/// The model's decision is a per-speaker volume limit in mB (speakersafetyd's
+/// volume cap, speakers in j413.conf order: Left Woofer, Right Woofer, Left
+/// Tweeter, Right Tweeter). One digital volume `dvc` (0.5 dB steps below 0 dB)
+/// applied to all four amplifiers is admitted when it is at or below every
+/// limit; the muted setting (above 0xc8) always is.
+pub fn admits(dvc: u8, limits: &[i32; 4]) -> bool {
+    dvc > 0xc8 || limits.iter().all(|&limit| -(dvc as i32 * 50) <= limit)
+}
 pub mod admac {
     pub const TX_START: u64 = 0x0;
     pub const TX_STOP: u64 = 0x4;
@@ -253,6 +261,17 @@ mod tests {
         assert_eq!((s.mean[0], s.rms[0], s.peak[0]), (100, 223, 300));
         assert_eq!(s.peak[7], 32768);
         assert_eq!(sense::stats(&samples[..15]), None);
+    }
+    #[test]
+    fn model_limits_admit_only_volumes_at_or_below_them() {
+        // hallow's first decision (warm startup): -12.47 dB woofers, -19.63 dB tweeters.
+        let first = [-1247, -1247, -1963, -1963];
+        assert!(admits(0x28, &first));
+        assert!(!admits(0x27, &first));
+        assert!(!admits(0x00, &first));
+        assert!(admits(0xc9, &[-10_000; 4]));
+        assert!(admits(0xc8, &[-9_999; 4]));
+        assert!(!admits(0xc8, &[-10_001; 4]));
     }
     #[test]
     fn tone_is_a_seamless_low_level_sine() {
