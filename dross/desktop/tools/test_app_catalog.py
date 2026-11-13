@@ -248,6 +248,14 @@ class LogCheck(unittest.TestCase):
         self.assertTrue(app_catalog.check_log('aarch64', 'launcher: lists terminal notepad\n'))
         self.assertTrue(app_catalog.check_log('aarch64', 'no launcher here\n'))
 
+    def test_gpu_apps_hidden_without_a_gpu(self):
+        rows = [row[0] for row in app_catalog.entries(app_catalog.apps_conf('deck'))]
+        shown = ' '.join(r for r in rows if r != 'quake-wgpu')
+        self.assertEqual(app_catalog.check_log('deck', f'launcher: lists {shown}\nlauncher: hides quake-wgpu (no GPU)\n'), [])
+        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {shown}\n'))
+        no_doom = ' '.join(r for r in rows if r != 'doom')
+        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {no_doom}\nlauncher: hides doom (no GPU)\n'))
+
 
 class ImageCheck(unittest.TestCase):
     def test_every_platform_passes_with_exactly_its_apps(self):

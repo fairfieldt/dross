@@ -556,7 +556,15 @@ def check_log(name, text, inputs=()):
         return ['the log has no `launcher: lists` line']
     want = [row[0] for row in entries(apps_conf(name, inputs))]
     have = lists[-1].split()
-    return [] if have == want else [f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}']
+    # A machine without a GPU (a VM of a GPU platform) leaves out what needs one, and logs it.
+    hidden = re.findall(r'launcher: hides ([^\r\n(]*) \(no GPU\)', text)
+    hidden = hidden[-1].split() if hidden else []
+    apps = load()['apps']
+    problems = [f'the launcher hid {app}, which runs without a GPU' for app in hidden if 'gpu' not in apps.get(app, {}).get('needs', [])]
+    shown = [app for app in want if app not in hidden]
+    if have != shown:
+        problems.append(f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}')
+    return problems
 
 
 def table():

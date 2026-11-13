@@ -315,6 +315,8 @@ struct Desktop<'a> {
     checked_exits: CheckedExits,
     /// The commands last logged as listed, so a change in the list shows in the log once.
     listed: String,
+    /// What the list has that this machine can't run, by command.
+    hidden: String,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -531,6 +533,9 @@ impl Desktop<'_> {
         let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
         if listed != self.listed {
             println!("launcher: lists {listed}");
+            if !self.hidden.is_empty() {
+                println!("launcher: hides {} (no GPU)", self.hidden);
+            }
             self.listed = listed;
         }
     }
@@ -556,16 +561,15 @@ impl Desktop<'_> {
             self.read_shipped("apps.conf")
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         }) {
-            self.available = text
+            // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
+            let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
+            let (available, hidden): (Vec<App>, Vec<App>) = text
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
-                .filter(|e| {
-                    e.command != "quake-wgpu"
-                        || self.b.value("gpu-hardware") == Some("1")
-                        || self.b.value("gpu-software") == Some("1")
-                })
-                .collect();
+                .partition(|e| e.command != "quake-wgpu" || gpu);
+            self.available = available;
+            self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -1256,6 +1260,7 @@ fn main(bootstrap: Handle) -> i32 {
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
         listed: String::new(),
+        hidden: String::new(),
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());
