@@ -414,12 +414,18 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
             self.root_saved[i] = io::read32(self.root + offset);
         }
         let deadline = sys::clock() + 1_900_000_000;
-        link::Engine::new(&mut *self.native)
+        let result = link::Engine::new(&mut *self.native)
             .power_off(deadline)
-            .map_err(|f| alloc::format!("{:?} in {:?}", f.fault, f.phase))
+            .map_err(|f| alloc::format!("{:?} in {:?}", f.fault, f.phase));
+        dross_rt::thread::sleep(Duration::from_millis(10));
+        println!("apple-pcie-link: Wi-Fi off: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
+        result
     }
     fn power_on(&mut self) -> Result<pcie::Device<WifiBus<'a>>, alloc::string::String> {
         let started = sys::clock();
+        println!("apple-pcie-link: Wi-Fi on: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
         let link_ns = link::Engine::new(&mut *self.native)
             .relink(started + 1_900_000_000)
             .map_err(|f| alloc::format!("relink {:?} in {:?}", f.fault, f.phase))?;
@@ -445,10 +451,34 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
             io::write32(self.port + apple::RID2SID as u64 + 4 * self.slot, (1 << 31) | 0x100);
             io::device_fence();
         }
-        let id = io::read32(self.config);
-        if id & 0xffff != 0x14e4 {
-            return Err(alloc::format!("Wi-Fi function ID {id:#x} after relink"));
-        }
+        // The port's link bit can still show the old link; the function answering is the proof.
+        let link = io::read32(self.port + 0x208);
+        let mut tries = 0;
+        let ready = loop {
+            let id = io::read32(self.config);
+            if id & 0xffff == 0x14e4 {
+                break Some(id);
+            }
+            tries += 1;
+            if tries == 100 {
+                // One LTSSM restart, then as long again.
+                println!("apple-pcie-link: Wi-Fi function silent 1 s after relink (link {link:#x} -> {:#x}); restarting LTSSM",
+                    io::read32(self.port + 0x208));
+                io::write32(self.port + 0x80, 0);
+                io::device_fence();
+                dross_rt::thread::sleep(Duration::from_millis(10));
+                io::write32(self.port + 0x80, 1);
+                io::device_fence();
+            }
+            if tries == 200 {
+                break None;
+            }
+            dross_rt::thread::sleep(Duration::from_millis(10));
+        };
+        let Some(id) = ready else {
+            return Err(alloc::format!("Wi-Fi function silent after relink (link {:#x})", io::read32(self.port + 0x208)));
+        };
+        println!("apple-pcie-link: Wi-Fi function {id:#x} answered {} ms after relink (link {link:#x})", tries * 10);
         for (offset, value) in WIFI_ENDPOINT {
             io::write32(self.config + offset, value);
             io::device_fence();

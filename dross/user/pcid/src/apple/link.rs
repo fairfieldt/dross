@@ -580,6 +580,8 @@ impl<H: Hardware> Engine<H> {
         self.phase = Phase::Ready;
         self.poll(Register::Status, 1, 0, READY_NS, deadline)?;
         self.phase = Phase::Training;
+        // Before the restart the link bit may still be set from the old link.
+        let _ = self.checked(deadline, |h| h.read(Register::LinkStatus))?;
         self.apply(Action::StartLtssm, deadline)?;
         self.poll(Register::LinkStatus, 1, 4, LINK_NS, deadline)?;
         let after = self.port(deadline)?;
