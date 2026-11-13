@@ -59,6 +59,12 @@ class Camera(unittest.TestCase):
         self.assertEqual(line(text, 'native camera-check '), 'native camera-check @camcheck=view @camdenied=denied %frames=60')
         self.assertLess(text.index('native apple-isp '), text.index('native camera-check '))
 
+    def test_check_reaches_files_only_with_writable_storage(self):
+        text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/dross-m2/home',
+                         filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
+        self.assertIn('%rules/camcheck=camera:camera,camera/status:camera,files:files ', line(text, 'broker '))
+        self.assertNotIn('files:files @camdenied', line(configure(camera=True, camera_check=''), 'broker '))
+
     def test_capture_test_serves_nothing(self):
         text = configure(camera_test='%frames=8 %sessions=2')
         self.assertTrue(line(text, 'native apple-isp ').endswith('=calibration %frames=8 %sessions=2'))

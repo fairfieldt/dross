@@ -2,11 +2,13 @@
 //! Exercises the camera service through broker views. Exit 0 if every step behaves.
 //! Bootstrap: `view`, a broker view with `camera:camera` and `camera/status:camera`; optional `denied`, a
 //! view without `camera`, which must be refused. `%frames=N` (default 8), `%mode=N` (default 0).
+//! `%save=NAME`, with `files:files` in the view, writes the last frame to that file as raw NV12.
 //! Logs frame statistics, never frame content.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println,
+    protocol::{directory, filesystem::{Directory, open_flags}, schema}, sys};
 use oscar_camera::{Error, SERVICE, STATUS_SERVICE, client::Camera};
 dross_rt::main!(main);
 
@@ -22,6 +24,23 @@ fn connect(broker: &mut directory::Client, name: &str, tries: usize) -> Option<C
             None
         }
     })
+}
+
+/// Writes one frame where the files service keeps this program's files, and says what was written.
+fn save(broker: &mut directory::Client, name: &str, pixels: &[u8]) -> Result<(), &'static str> {
+    let files = broker.connect("files", schema::PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, deadline()).map_err(|_| "files connect")?;
+    let mut files = Directory::new(files.endpoint).map_err(|_| "files")?;
+    let mut file = files.open(name, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, deadline()).map_err(|_| "create the file")?;
+    for (index, chunk) in pixels.chunks(1 << 20).enumerate() {
+        file.write_all((index as u64) << 20, chunk, deadline()).map_err(|_| "write the file")?;
+    }
+    file.sync(deadline()).map_err(|_| "sync the file")?;
+    drop(file);
+    files.sync(deadline()).map_err(|_| "sync the directory")?;
+    // FNV-1a, to compare with the copy taken off the machine.
+    let sum = pixels.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &byte| (sum ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    println!("camera-check: saved {} bytes as {name}, FNV-1a {sum:016x}", pixels.len());
+    Ok(())
 }
 
 fn run(b: &Bootstrap) -> Result<(), &'static str> {
@@ -70,6 +89,9 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
                 high = high.max(value);
                 samples += 1;
             }
+        }
+        if number == count && let Some(name) = b.value("save") {
+            save(&mut broker, name, pixels)?;
         }
         if number <= 8 || number == count {
             println!("camera-check: frame {number}: sequence {} buffer {} luma mean {} min {low} max {high}", frame.sequence,

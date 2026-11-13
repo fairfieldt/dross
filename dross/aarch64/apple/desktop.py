@@ -143,7 +143,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if camera and line.startswith('broker '):
             line = line.replace('%rules/desktop=', f'%rules/desktop={CAMERA_RULES},') + ' @camadmin=admin/camera'
             if camera_check is not None:
-                line += f' @camcheck=view/camcheck %rules/camcheck={CAMERA_RULES} @camdenied=view/camdenied %rules/camdenied=camera/status:camera'
+                # With writable storage the check can save a frame (%save=NAME) where programs keep their files.
+                files = ',files:files' if writable_root else ''
+                line += (f' @camcheck=view/camcheck %rules/camcheck={CAMERA_RULES}{files} '
+                         '@camdenied=view/camdenied %rules/camdenied=camera/status:camera')
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
