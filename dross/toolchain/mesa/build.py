@@ -112,7 +112,8 @@ default_library = 'static'
     env['PATH'] = f'{bins}:{venv}/bin:/opt/homebrew/opt/bison/bin:'+env['PATH']
     env.update(PKG_CONFIG_LIBDIR=str(OUT/'stage/usr/lib/pkgconfig'), PKG_CONFIG_SYSROOT_DIR=str(OUT/'stage'))
     run([sys.executable, str(ROOT/'build.py'), str(ROOT/'c-runtime/Cargo.toml')], 'c-staticlib-build', env=env)
-    run([sys.executable, str(HERE/'build-cxx.py')], 'cxx-build', env=env)
+    # RADV goes into a driver module, so its C++ runtime is position-independent.
+    run([sys.executable, str(HERE/'build-cxx.py'), '--pic'], 'cxx-build', env=env)
     drm = OUT/'build-drm'
     mesa = OUT/'build-mesa'
     if args.clean:
