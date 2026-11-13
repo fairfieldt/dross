@@ -1045,8 +1045,37 @@ pub struct Uat {
     execution: Option<Execution>,
     clients: client::Clients,
 }
+/// The owner arenas' first addresses and ends, in Usage order.
+const ARENAS: [(u64, u64); 5] = [
+    (0xffffffa000000000, 0xffffffa600000000),
+    (0xffffffa800000000, 0xffffffaa00000000),
+    (0xffffffaa00000000, 0xffffffac00000000),
+    (0xffffffae00000000, 0xffffffae10000000),
+    (0xffffffa600000000, 0xffffffa800000000),
+];
+fn write_buffer(out: &mut Writer, buffer: &Buffer) {
+    out.u64(buffer.block.physical).u64(buffer.address.raw()).u64(buffer.used).u64(buffer.space.into());
+}
+/// A Buffer the previous run wrote, on the block this run adopted at the same physical base.
+fn read_buffer(memory: &NativeMemory, from: &mut Reader) -> Result<Buffer, Error> {
+    let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+    let (physical, address, used, space) = (field(from.u64())?, field(from.u64())?, field(from.u64())?, field(from.u64())?);
+    let block = memory.block(physical, 0, used)?;
+    let space = u8::try_from(space).map_err(|_| Error::InvalidArgs)?;
+    Ok(Buffer { block, address: GpuVa::new(address).map_err(|_| Error::InvalidArgs)?, used, space })
+}
+/// An arena the previous run wrote: the same end, its cursor between its first address and its end.
+fn read_arena(from: &mut Reader, first: u64, end: u64) -> Result<Arena, Error> {
+    let next = from.u64().ok_or(Error::InvalidArgs)?;
+    if from.u64() != Some(end) || !(first..=end).contains(&next) || next % PAGE != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(Arena { next, end })
+}
 impl Uat {
-    pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
+    /// What both a first start and an adopting one take from the bootstrap: the supported firmware, the
+    /// publication layout, the root and TTB views and the cache line minimum.
+    fn inputs(b: &Bootstrap, preflight: &Preflight) -> Result<(PublicationLayout, Borrowed, Borrowed, u64), Error> {
         if b.value("firmware-io-policy") != Some("t8112-g14g-v1")
             || b.value_u64("chip") != Some(0x8112)
             || b.value_u64("firmware-major") != Some(13)
@@ -1066,39 +1095,19 @@ impl Uat {
             layout.ttbs_base,
             layout.ttbs_size,
         )?;
-        let memory = NativeMemory::new(
-            layout.dma,
-            b.value_u64("cpu-data-cache-line-min")
-                .ok_or(Error::NotFound)?,
-        )?;
+        let minimum = b.value_u64("cpu-data-cache-line-min").ok_or(Error::NotFound)?;
+        Ok((layout, root, ttbs, minimum))
+    }
+    pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
+        let (layout, root, ttbs, minimum) = Self::inputs(b, preflight)?;
+        let memory = NativeMemory::new(layout.dma, minimum)?;
         let tables = Tables::new(memory)?;
         Ok(Self {
             tables,
             layout,
             root,
             ttbs,
-            arenas: [
-                Arena {
-                    next: 0xffffffa000000000,
-                    end: 0xffffffa600000000,
-                },
-                Arena {
-                    next: 0xffffffa800000000,
-                    end: 0xffffffaa00000000,
-                },
-                Arena {
-                    next: 0xffffffaa00000000,
-                    end: 0xffffffac00000000,
-                },
-                Arena {
-                    next: 0xffffffae00000000,
-                    end: 0xffffffae10000000,
-                },
-                Arena {
-                    next: 0xffffffa600000000,
-                    end: 0xffffffa800000000,
-                },
-            ],
+            arenas: ARENAS.map(|(next, end)| Arena { next, end }),
             buffers: Vec::new(),
             io_addresses: None,
             published: false,
@@ -1107,6 +1116,127 @@ impl Uat {
             graph_ready: false,
             execution: None,
             clients: client::Clients::new(),
+        })
+    }
+    /// The epoch's address translation for the next run (RESTART.md): the client ledger, every block, the
+    /// table pages, the arenas' cursors, the firmware buffers and the owner's execution space. Only a
+    /// published, healthy UAT with a settled ledger goes.
+    pub(crate) fn export(&self, out: &mut Writer) -> Result<(), Error> {
+        if !self.published || self.poisoned || !self.graph_ready {
+            return Err(Error::Busy);
+        }
+        self.clients.export(out)?;
+        self.tables.memory.export(out);
+        out.u64(self.tables.pages.len() as u64);
+        for page in &self.tables.pages {
+            out.u64(page.physical).u64(page.level.into());
+        }
+        out.u64(self.tables.lower).u64(self.tables.upper_l2);
+        for arena in &self.arenas {
+            out.u64(arena.next).u64(arena.end);
+        }
+        out.u64(self.buffers.len() as u64);
+        for buffer in &self.buffers {
+            write_buffer(out, buffer);
+        }
+        match &self.io_addresses {
+            Some(addresses) => {
+                out.u64(1);
+                for address in addresses {
+                    out.u64(address.raw());
+                }
+            }
+            None => {
+                out.u64(0);
+            }
+        }
+        out.u64(self.publication_attempted.into());
+        match &self.execution {
+            Some(execution) => {
+                out.u64(1).u64(execution.lower).u64(execution.attempted.into()).u64(execution.published.into());
+                for arena in &execution.arenas {
+                    out.u64(arena.next).u64(arena.end);
+                }
+                out.u64(execution.buffers.len() as u64);
+                for buffer in &execution.buffers {
+                    write_buffer(out, buffer);
+                }
+            }
+            None => {
+                out.u64(0);
+            }
+        }
+        Ok(())
+    }
+    /// The previous run's UAT, as `export` wrote it, on this run's bootstrap. The tables stay where the
+    /// firmware already reads them; nothing is published again.
+    pub fn adopt(b: &Bootstrap, preflight: &Preflight, from: &mut Reader) -> Result<Self, Error> {
+        let (layout, root, ttbs, minimum) = Self::inputs(b, preflight)?;
+        let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+        let count = |value: Option<u64>, limit: usize| {
+            usize::try_from(field(value)?).ok().filter(|n| *n <= limit).ok_or(Error::InvalidArgs)
+        };
+        let clients = client::Clients::adopt(from)?;
+        let memory = NativeMemory::adopt(layout.dma, minimum, from)?;
+        let mut pages = Vec::new();
+        for _ in 0..count(from.u64(), memory.blocks.len())? {
+            let (physical, level) = (field(from.u64())?, field(from.u64())?);
+            memory.block(physical, 0, PAGE)?;
+            pages.push(TablePage { physical, level: u8::try_from(level).map_err(|_| Error::InvalidArgs)? });
+        }
+        let (lower, upper_l2) = (field(from.u64())?, field(from.u64())?);
+        if !pages.iter().any(|page| page.physical == lower) || !pages.iter().any(|page| page.physical == upper_l2) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut arenas = ARENAS.map(|(next, end)| Arena { next, end });
+        for (arena, (first, end)) in arenas.iter_mut().zip(ARENAS) {
+            *arena = read_arena(from, first, end)?;
+        }
+        let mut buffers = Vec::new();
+        for _ in 0..count(from.u64(), memory.blocks.len())? {
+            buffers.push(read_buffer(&memory, from)?);
+        }
+        let io_addresses = match field(from.u64())? {
+            0 => None,
+            1 => {
+                let mut addresses = [GpuVa::new(0).map_err(|_| Error::InvalidArgs)?; 12];
+                for address in &mut addresses {
+                    *address = GpuVa::new(field(from.u64())?).map_err(|_| Error::InvalidArgs)?;
+                }
+                Some(addresses)
+            }
+            _ => return Err(Error::InvalidArgs),
+        };
+        let publication_attempted = field(from.u64())? != 0;
+        let execution = match field(from.u64())? {
+            0 => None,
+            1 => {
+                let lower = field(from.u64())?;
+                let (attempted, published) = (field(from.u64())? != 0, field(from.u64())? != 0);
+                let first = [(EXECUTION_USC_BASE + 0x10000, EXECUTION_USC_BASE + (1 << 32)), (0x1500000000, 0x1600000000)];
+                let arenas = [read_arena(from, first[0].0, first[0].1)?, read_arena(from, first[1].0, first[1].1)?];
+                let mut buffers = Vec::new();
+                for _ in 0..count(from.u64(), memory.blocks.len())? {
+                    buffers.push(read_buffer(&memory, from)?);
+                }
+                Some(Execution { lower, arenas, buffers, attempted, published })
+            }
+            _ => return Err(Error::InvalidArgs),
+        };
+        Ok(Self {
+            tables: Tables { memory, pages, lower, upper_l2 },
+            layout,
+            root,
+            ttbs,
+            arenas,
+            buffers,
+            io_addresses,
+            published: true,
+            publication_attempted,
+            poisoned: false,
+            graph_ready: true,
+            execution,
+            clients,
         })
     }
     pub fn published(&self) -> bool {
