@@ -2,7 +2,9 @@ The shell draws Oscar controls around an engine-owned page. It has no Servo depe
 
 `Chrome::set_tabs` accepts snapshots with stable tab IDs; actions request real navigation, activation or closing from the engine. URL/title callbacks update those snapshots. Address edits remain intact during callbacks, and a submitted address remains visible until the real URL changes. A new tab selects its address after the runtime reports the new active ID.
 
-The window is at least 440×180. Chrome occupies the first 88 pixels; an 800×600 window has an 800×512 page viewport. `compose` accepts only an exact viewport-sized top-down RGBA page frame. Pointer capture preserves a page's release when dragging over chrome; `page_text_state` translates its caret back to window coordinates.
+A window narrower than 440 gets the phone layout, as the touch shell's is: the address above a row of Back, Forward, Reload and Tabs, each at least 44 high, in the first 100 pixels. Tabs opens a sheet over the page with a row for each tab, a button to close it, New tab and Done. The page keeps its viewport under the sheet and hears no input through it. An address that won't load shows its message where the buttons were until the address is edited. Changing width across 440 rebuilds the controls and keeps the tabs, the draft and the focus. `examples/phone.rs` draws this layout in the shell with a stand-in page.
+
+A desk's window is at least 440×180. Chrome occupies the first 88 pixels; an 800×600 window has an 800×512 page viewport. `compose` accepts only an exact viewport-sized top-down RGBA page frame. Pointer capture preserves a page's release when dragging over chrome; `page_text_state` translates its caret back to window coordinates.
 
 The owner pumps `event` and `tick` with its monotonic nanosecond clock, executes `Effects.commands` through the real window, and applies `actions`/`page_events` to the actual engine. It waits until `next_timer` or a native event. `BrowserWindow::present_xrgb` retains the existing FrameDone barrier.
 

@@ -16,6 +16,8 @@ fn frame(points: &[(u8, u16, u16)], time: u64, seed: bool) -> Report {
         }
     }
     Report {
+        max_x: 1079,
+        max_y: 2279,
         epoch: 7,
         time_ns: time,
         status: 0,

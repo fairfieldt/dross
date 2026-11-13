@@ -71,6 +71,14 @@ const PARTITION_FORBIDDEN: &[&str] = &[
 ];
 const PARTITION_FORBIDDEN_PREFIXES: &[&str] = &["fw_"];
 
+/// The one exception to the refusals above, approved for phone-modemd on
+/// 2026-11-12 because a normal OS reads its modem firmware from the active
+/// slot's `modem` partition rather than from its boot image: `probe::ModemFirmware`
+/// may read LUN 4's GPT once and then only `modem_<active slot>`, through a
+/// probe that has no write, unmap, format or other data-changing command at all.
+/// It is not a served view: `choose` and `Disk` still refuse LUN 4 and `modem`.
+pub const MODEM_FIRMWARE_EXCEPTION: (u8, &str) = (4, "modem");
+
 /// Lower case without an A/B slot suffix.
 fn normal(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
@@ -328,6 +336,19 @@ mod tests {
 
     fn select(name: &str, writable: bool) -> Selection {
         Selection { lun: 0, partition: name.into(), range: None, writable }
+    }
+
+    #[test]
+    fn the_modem_firmware_exception_serves_nothing() {
+        // The exception is a read path of its own; as a served view, LUN 4 and
+        // `modem` stay refused exactly as before.
+        let lun4 = [part("abl_a", 6, 9), part("modem_a", 10, 59), part("modem_b", 60, 99)];
+        for name in ["modem_a", "modem_b"] {
+            assert!(forbids_partition(name));
+            assert_eq!(choose(&lun4, &select(name, false)), Err(Refusal::FirmwareOnLun("abl_a".into())));
+            assert_eq!(choose(&[part(name, 10, 59)], &select(name, false)), Err(Refusal::ForbiddenPartition(name.into())));
+        }
+        assert_eq!(MODEM_FIRMWARE_EXCEPTION, (4, "modem"));
     }
 
     #[test]

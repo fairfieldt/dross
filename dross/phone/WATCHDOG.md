@@ -183,3 +183,29 @@ The recorded disassembly and original-word checks are in
 `stock-reset-binary.json`. Stock convention probe queries availability of
 `0x82000601` with 64-bit A0 `0xc2000601`; generic Linux 6.12 instead queries
 `0x02000601`. Keep this firmware distinction explicit during qualification.
+
+## Normal use
+
+Everything above is the probe rule, for finite test images: the hardware watchdog is armed and only the operation in
+flight pets, so a boot that stops making progress ends in the bite. An image someone uses is not a probe.
+`build_enchilada.py --probe-watchdog --normal-use` adds `/chosen dross,deadline-guard`, and then:
+
+- The hardware watchdog is read once, must be off as the bootloader leaves it, and is never written. Nothing in the
+  kernel can reset the phone on a timer.
+- The guard is the same state machine (`qcom_watchdog_runtime::Core`) over a counter of its own on the boot clock
+  (`Count::Deadline`). Every guarded operation keeps its budget, its deadline checks and its once-per-boot rule: power
+  acquisition, the storage snapshot, the modem start, firmware discovery, modem serve steps, touch, the key step, USB.
+- No operation pets and none needs a session: modem serve steps and USB session steps are admitted for as long as the
+  phone is up. The kernel renews the counter from its timer interrupt (`kernel_feed`), no sooner than 2 s after the last
+  renewal, and the scheduler keeps a timer deadline for it, so a budget is always measured against at least 12 s.
+- A guard that faults (an operation past its deadline, an abandoned borrow) refuses guarded operations until a reset, as
+  it does for a probe. It does not reset the phone.
+
+The way out of a hang is the PMIC's own power-key reset, which Dross never configures or touches: the live PON
+registers enable power-alone reset at 10.256 s then 2 s
+(`results/oneplus-6/port-20261111/buttons/resin-sources-1.md`). It has not been tried under Dross.
+
+`phone/shell_image.py` builds its images this way; `--probe MS` builds a test image under the probe rule. Host model,
+both modes: `cargo test --manifest-path driver/adreno630/Cargo.toml --test watchdog-runtime` (the `deadline-guard` case
+runs touch, key, modem and USB steps for five minutes of model time with the hardware words untouched). No phone has
+run normal use yet.

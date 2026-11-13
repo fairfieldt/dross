@@ -19,3 +19,7 @@ oscar-desktop-native = { path = "../../native" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[dev-dependencies]
+oscar-keyboard = { path = "../../keyboard" }
+png = "0.17"
