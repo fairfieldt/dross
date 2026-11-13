@@ -160,6 +160,18 @@ impl Directory {
         }
         Ok(())
     }
+    /// True if `path` is the private Wi-Fi root or inside it, seen from a
+    /// directory that is not itself within that root.
+    fn hidden(&self, path: &str) -> bool {
+        let private = PRIVATE_ROOT.load(core::sync::atomic::Ordering::Acquire);
+        if private.is_null() {
+            return false;
+        }
+        // SAFETY: set once from a leaked String and never freed.
+        let private: &str = unsafe { &*private };
+        let inside = |p: &str| p == private || p.strip_prefix(private).is_some_and(|rest| rest.starts_with('/'));
+        !inside(&self.root) && inside(path)
+    }
     /// The absolute path for `relative`, every part of which so far is no symbolic link. Empty names this directory.
     /// `Ok((path, None))` means the last part doesn't exist, which is for the caller to judge.
     fn resolve(&self, relative: &[u8]) -> Result<(CString, Option<u32>), i32> {
@@ -204,6 +216,9 @@ impl Directory {
             }
             path.push('/');
             path.push_str(part);
+            if self.hidden(&path) {
+                return Err(code::NOT_FOUND);
+            }
             let full = CString::new(path.as_str()).map_err(|_| code::INVALID)?;
             mode = match stat_mode(&full) {
                 Ok(mode) if mode & S_IFMT == S_IFLNK && !(allow_link && parts.peek().is_none()) => {
@@ -229,6 +244,9 @@ impl Directory {
 /// Goes up, before the reply, after anything a native program may have changed. unixd keeps what it has read and looked up
 /// for as long as nothing has changed, and knows of what Linux programs do itself; this is how it learns of the rest,
 /// without asking. A page of memory, op 20 on the filesystem channel.
+/// The private Wi-Fi root, if any: hidden from every other Files service.
+static PRIVATE_ROOT: core::sync::atomic::AtomicPtr<String> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
 pub static NATIVE_CHANGES: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 fn changed() {
@@ -751,6 +769,10 @@ impl Objects {
                 create.extend_from_slice(path.as_bytes());
                 let _ = mount_op(&create, false, &mut []);
             }
+        }
+        if let Some(path) = wifi {
+            let leaked: &'static mut String = alloc::boxed::Box::leak(alloc::boxed::Box::new(String::from(path.trim_end_matches('/'))));
+            PRIVATE_ROOT.store(leaked, core::sync::atomic::Ordering::Release);
         }
         let wifi = wifi
             .filter(|path| CString::new(*path).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR)))
