@@ -589,6 +589,20 @@ impl Port for FakePort {
         Ok(!self.tx_busy())
     }
 
+    /// Bytes still queued are dropped; the one leaving now (if any) finishes. Takes no
+    /// simulated time, so the start-up's timings are those it had without the flush.
+    fn flush_tx(&mut self) -> Result<(), Self::Error> {
+        self.sync();
+        let per_byte_ns = 10_000_000_000 / u64::from(self.line.baud());
+        let now_ns = self.now * 1000;
+        if self.tx_busy() {
+            let leaving_until = now_ns + (self.tx_busy_ns - now_ns) % per_byte_ns;
+            self.wire.retain(|&(at, _, _)| at * 1000 <= leaving_until.div_ceil(1000) * 1000);
+            self.tx_busy_ns = leaving_until;
+        }
+        Ok(())
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.sync();
         self.now / 1000

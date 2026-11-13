@@ -658,6 +658,9 @@ impl Port for TestPort {
     fn tx_empty(&mut self) -> Result<bool, ()> {
         Ok(!self.blocked)
     }
+    fn flush_tx(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
     fn now_ms(&mut self) -> u64 {
         self.now
     }
@@ -692,4 +695,91 @@ fn link_holds_packets_and_keeps_room_for_sleep_bytes() {
     link.port().inbox.extend([0x07, 0x04, 0x0E, 0x00]);
     assert!(link.poll().unwrap().is_some());
     assert_eq!(link.stats().framing_errors, 1);
+}
+
+// ---- A transmit that never finishes (bt-stage3-1) ----
+
+/// The kernel UART as the phone's bt-stage3-1 left it: a transmit command
+/// that never finishes, so every line change is refused (UART_LINE Busy) and
+/// nothing new is taken, until the transmit is flushed.
+#[derive(Default)]
+struct StuckPort {
+    now: u64,
+    stuck: bool,
+    flushes: u32,
+    line: Option<Line>,
+    sent: Vec<(Line, u8)>,
+}
+
+impl Port for StuckPort {
+    type Error = &'static str;
+    fn send(&mut self, bytes: &[u8]) -> Result<usize, &'static str> {
+        if self.stuck {
+            return Ok(0);
+        }
+        let line = self.line.ok_or("no line")?;
+        self.sent.extend(bytes.iter().map(|&b| (line, b)));
+        Ok(bytes.len())
+    }
+    fn recv(&mut self, _: &mut [u8]) -> Result<usize, &'static str> {
+        Ok(0)
+    }
+    fn set_line(&mut self, line: Line) -> Result<(), &'static str> {
+        if self.stuck {
+            return Err("Busy");
+        }
+        self.line = Some(line);
+        Ok(())
+    }
+    fn tx_empty(&mut self) -> Result<bool, &'static str> {
+        Ok(!self.stuck)
+    }
+    fn flush_tx(&mut self) -> Result<(), &'static str> {
+        self.flushes += 1;
+        self.stuck = false;
+        Ok(())
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.now += 1;
+        self.now
+    }
+}
+
+#[test]
+fn a_stuck_transmit_is_flushed_before_each_power_byte() {
+    // Start-up's first step: flush (hci_qca.c qca_send_power_pulse), 2400
+    // baud without flow, then 0xC0.
+    let mut s = Startup::new(StuckPort { stuck: true, ..StuckPort::default() }, Config::default());
+    assert_eq!(s.step(), Ok(Step::Busy));
+    assert_eq!(s.port().flushes, 1);
+    assert_eq!(s.port().sent, [(Line::Boot2400NoFlow, 0xC0)]);
+    // Shutdown after a failed start-up (no pre-shutdown): flush, then the
+    // power-off byte, which is reported sent.
+    let mut sd = Shutdown::new(Link::new(StuckPort { stuck: true, ..StuckPort::default() }), false, 1_000);
+    let report = loop {
+        match sd.step() {
+            Ok(Step::Done) => break sd.report().unwrap(),
+            Ok(_) => {}
+            Err(e) => panic!("shutdown failed {e:?}"),
+        }
+    };
+    assert_eq!(report, ShutdownReport { pre_shutdown_answered: false, pulse_sent: true });
+    let port = sd.into_port();
+    assert_eq!(port.flushes, 1);
+    assert_eq!(port.sent, [(Line::Boot2400NoFlow, 0xC0)]);
+}
+
+#[test]
+fn fake_flush_drops_queued_bytes_and_lets_the_leaving_one_finish() {
+    // Three bytes at 2400 baud take 12.5 ms; flushed 1 ms in, only the first (4.2 ms) finishes.
+    let mut port = FakePort::new(Knobs::default());
+    port.set_line(Line::Boot2400NoFlow).unwrap();
+    port.send(&[1, 2, 3]).unwrap();
+    let t0 = port.now_us();
+    port.advance_to_us(t0 + 1_000);
+    port.flush_tx().unwrap();
+    assert!(!port.tx_empty().unwrap());
+    port.advance_to_us(t0 + 4_300);
+    assert!(port.tx_empty().unwrap());
+    assert_eq!(port.next_event(), port.chip.next_event());
 }

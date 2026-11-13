@@ -18,7 +18,7 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
 | `ibs::Ibs::received` | `device_want_to_wakeup` (with `qca_wq_awake_rx`), `device_want_to_sleep`, `device_woke_up` |
 | `ibs::Ibs::poll` | `hci_ibs_wake_retrans_timeout` (100 ms), `hci_ibs_tx_idle_timeout` (2 s) |
 | `link::Link` | `txq`, `tx_wait_q`, `qca_flush`; `set_ibs` is `QCA_IBS_DISABLED` |
-| `startup` power pulses | `qca_regulator_init`, `qca_send_power_pulse`, `qca_port_reopen` |
+| `startup` power pulses | `qca_regulator_init`, `qca_send_power_pulse` (with its `serdev_device_write_flush`: `Port::flush_tx`), `qca_port_reopen` |
 | `vendor::SocVersion::parse` | `qca_read_soc_version` for SoCs before WCN3991 |
 | `vendor::SocVersion::file_names` | `get_soc_ver` and the WCN3990 names in `qca_uart_setup` |
 | `vendor::baud_frame`, `startup` baud states | `qca_set_baudrate`, `qca_set_speed(QCA_OPER_SPEED)`, `qca_recv_event` with `QCA_DROP_VENDOR_EVENT` |

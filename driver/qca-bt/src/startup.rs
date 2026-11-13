@@ -322,6 +322,13 @@ impl<'a, P: Port> Startup<'a, P> {
         self.link.port().set_line(line).map_err(Error::Port)
     }
 
+    /// `qca_send_power_pulse`: flush the port first (`serdev_device_write_flush`), so a transmit
+    /// left unfinished never holds up the line change.
+    fn pulse_line(&mut self, line: Line) -> Result<(), Error<P::Error>> {
+        self.link.port().flush_tx().map_err(Error::Port)?;
+        self.set_line(line)
+    }
+
     fn elapsed(&self, now: u64) -> u64 {
         now - self.start.unwrap_or(now)
     }
@@ -336,7 +343,7 @@ impl<'a, P: Port> Startup<'a, P> {
         let timeout = self.config.reply_timeout_ms;
         match self.state {
             State::Begin => {
-                self.set_line(Line::Boot2400NoFlow)?;
+                self.pulse_line(Line::Boot2400NoFlow)?;
                 self.link.send_raw(&[POWER_OFF_PULSE]).map_err(link_err(Stage::PowerOff))?;
                 self.state = State::OffDrain { deadline: now + TX_EMPTY_TIMEOUT_MS };
                 Ok(Step::Busy)
@@ -352,7 +359,7 @@ impl<'a, P: Port> Startup<'a, P> {
                 if now < until {
                     return Ok(Step::Wait(until));
                 }
-                self.set_line(Line::Init115200NoFlow)?;
+                self.pulse_line(Line::Init115200NoFlow)?;
                 self.link.send_raw(&[POWER_ON_PULSE]).map_err(link_err(Stage::PowerOn))?;
                 self.state = State::OnDrain { deadline: now + TX_EMPTY_TIMEOUT_MS };
                 Ok(Step::Busy)
@@ -621,6 +628,7 @@ impl<P: Port> Shutdown<P> {
                 // qca_power_shutdown: IBS off and queues flushed before the pulse.
                 self.link.set_ibs(false);
                 self.link.flush();
+                self.link.port().flush_tx().map_err(Error::Port)?;
                 self.link.port().set_line(Line::Boot2400NoFlow).map_err(Error::Port)?;
                 self.link.send_raw(&[POWER_OFF_PULSE]).map_err(link_err(Stage::PowerOff))?;
                 self.state = ShutdownState::OffDrain { deadline: now + TX_EMPTY_TIMEOUT_MS };

@@ -45,6 +45,10 @@ pub trait Port {
     /// True once the last queued bit has left the transmitter.
     fn tx_empty(&mut self) -> Result<bool, Self::Error>;
 
+    /// Drop whatever has not left yet and end an unfinished transmit, as
+    /// `serdev_device_write_flush` does (`qca_send_power_pulse` calls it before each power byte).
+    fn flush_tx(&mut self) -> Result<(), Self::Error>;
+
     /// Monotonic time in milliseconds.
     fn now_ms(&mut self) -> u64;
 }
