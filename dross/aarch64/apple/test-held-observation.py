@@ -29,7 +29,7 @@ def main():
   for name,entry in [('actuator','sole-smc-after-matching-seal'),('cohort','agx-reset-after-seal'),('kernel_features',['apple-restart-qualification']),('known_process_inventory',[]),('global_process_census',True),('cpu_fixture',True),('source_projection_verified',False),('loader_sources',{}),('image_sha256','0'*64),('bundle_sha256','0'*64)]:
    v=copy.deepcopy(value);v[name]=entry;bad('reject '+name,lambda v=v:check(v))
   for name,change in [('extra owner',{'renderer':bytes(elf)}),('restart route',{'init.conf':q.CONF.replace('@ctl=terminal-control','@ctl=terminal-control @state=sealed-smc-restart').encode()}),('other config',{'init.conf':b'other'}),('swapped data',{'rootfs.tar':b'other'}),('bad elf',{'powerd':b'bad'})]:
-   changed={**parts,**change};bundle.write_bytes(pack.encode(changed.items()));v=copy.deepcopy(value);v.update(bundle_sha256=q.sha(bundle),modules={n:hashlib.sha256(b).hexdigest()for n,b in changed.items()});bad(name,lambda v=v:check(v))
+   changed={**parts,**change};bundle.write_bytes(pack.encode(changed.items(),check_capacity=name!='restart route'));v=copy.deepcopy(value);v.update(bundle_sha256=q.sha(bundle),modules={n:hashlib.sha256(b).hexdigest()for n,b in changed.items()});bad(name,lambda v=v:check(v))
   bundle.write_bytes(pack.encode(parts.items()))
   for marker in q.FORBIDDEN:
    image.write_bytes(header+marker);v=copy.deepcopy(value);v['image_sha256']=q.sha(image);bad('qualification Image',lambda v=v:check(v))

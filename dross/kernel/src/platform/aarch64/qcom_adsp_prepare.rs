@@ -112,12 +112,6 @@ fn cells(node: &fdt::node::FdtNode<'_, '_>, name: &str, expected: &[u32]) -> boo
 /// the preloader0/0 is not accepted as this runtime identity.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let root = tree.find_node("/").ok_or(Error::NotSupported)?;
-    // The 6T's ABL writes board-id 8/0/18801/41 (results/oneplus-6t/port-20261112/console-1.log). The ADSP image this
-    // path loads is pinned to the OnePlus 6's 11.1.2.2 (qcom-audio ADSP-FIRMWARE.json), so say so rather than refuse quietly.
-    if cells(&root, "qcom,board-id", &[8, 0, 18801, 41]) {
-        crate::println!("qcom-adsp-prepare: refused: OnePlus 6T board-id 8/0/18801/41; ADSP firmware is pinned to the OnePlus 6");
-        return Err(Error::NotSupported);
-    }
     let node = tree
         .find_node("/soc/qcom,lpass@17300000")
         .ok_or(Error::NotSupported)?;

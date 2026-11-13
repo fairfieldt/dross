@@ -19,6 +19,7 @@ pub mod power;
 pub mod q6core;
 pub mod speaker_bus;
 pub mod speaker_power;
+pub mod tfa9894;
 pub mod tone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

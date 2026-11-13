@@ -133,3 +133,32 @@ fn missing_extra_duplicate_reordered_or_oem_partition_refuses() {
     p[4] = p[3];
     refuse(&p);
 }
+#[test]
+fn the_6t_is_its_own_exact_handset_and_maps_the_same_aliases() {
+    use metadata::{FAJITA_CAPTURED, FAJITA_PARTITIONS, HANDSETS};
+    let p = metadata::validate(&FAJITA_CAPTURED).unwrap();
+    assert_ne!(p, metadata::validate(&CAPTURED).unwrap(), "the 6T is a different handset");
+    for (path, name, first, blocks) in [(Path::Fs1, "modemst1", 32, 512), (Path::Fsc, "fsc", 1568, 32)] {
+        assert_eq!(p.partition(path), name);
+        let s = p.span(path);
+        assert_eq!((s.lun, s.first, s.blocks), (5, first, blocks));
+    }
+    // Same layout as the 6, only the GUIDs and the entry-array CRC differ.
+    for (a, b) in FAJITA_PARTITIONS.iter().zip(PARTITIONS.iter()) {
+        assert_eq!((a.name, a.first, a.last, a.attributes, a.kind), (b.name, b.first, b.last, b.attributes, b.kind));
+        assert_ne!(a.unique, b.unique);
+    }
+    assert_eq!(HANDSETS.len(), 2);
+    // Neither handset's partitions pass under the other's disk, and a GUID bit flip in either is refused.
+    assert!(metadata::validate(&Metadata { partitions: &PARTITIONS, ..FAJITA_CAPTURED }).is_err());
+    assert!(metadata::validate(&Metadata { partitions: &FAJITA_PARTITIONS, ..CAPTURED }).is_err());
+    assert!(metadata::validate(&Metadata { entry_array_crc32: CAPTURED.entry_array_crc32, ..FAJITA_CAPTURED }).is_err());
+    for i in 0..5 {
+        let mut parts = FAJITA_PARTITIONS;
+        parts[i].unique[0] ^= 1;
+        assert_eq!(metadata::validate(&Metadata { partitions: &parts, ..FAJITA_CAPTURED }), Err(Refusal::Partition(i)));
+    }
+    let mut m = FAJITA_CAPTURED;
+    m.disk[15] ^= 1;
+    assert_eq!(metadata::validate(&m), Err(Refusal::Entries), "an unknown disk is checked against the 6's");
+}

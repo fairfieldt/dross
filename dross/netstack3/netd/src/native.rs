@@ -10,6 +10,7 @@ use dross_rt::{
         ProtocolError,
         frame::{Frame, Header},
         network as wire,
+        network::{LINK_BYTES, LinkInfo},
         schema::*,
     },
     sys,
@@ -132,7 +133,7 @@ pub(crate) fn body_error(m: &Message) -> Option<i32> {
 }
 fn known(protocol: u32, op: u32) -> bool {
     match protocol {
-        PROTOCOL_NETWORK => op <= 3,
+        PROTOCOL_NETWORK => op <= 4,
         PROTOCOL_TCP_STREAM => (1..=13).contains(&op),
         PROTOCOL_TCP_LISTENER => [1, 4, 5, 6, 7].contains(&op),
         PROTOCOL_DATAGRAM_SOCKET => (1..=7).contains(&op),
@@ -207,6 +208,31 @@ fn factory(d: &mut Daemon, f: &mut Factory, m: Message) {
             out.bytes_mut()[36..40].copy_from_slice(&f.rights.to_le_bytes());
             out.bytes_mut()[40..44].copy_from_slice(&(MAX_NETWORK_BYTES as u32).to_le_bytes());
             out.bytes_mut()[44..48].copy_from_slice(&3u32.to_le_bytes());
+            return Ok(out);
+        }
+        if h.ordinal == NETWORK_LINKS {
+            // Without a wired driver the engine's first link is only loopback, which is no link to report.
+            let mut links = [[0; LINK_BYTES]; 2];
+            let mut count = 0;
+            for k in (0..d.engine.links()).filter(|&k| k != 0 || d.wired) {
+                let Some(i) = d.engine.interface_on(k) else { continue };
+                let addressed = i.address != [0; 4];
+                links[count] = LinkInfo {
+                    wired: k == 0,
+                    up: i.up,
+                    default_route: i.up && addressed && d.engine.active_link() == Some(k),
+                    preferred: d.engine.preferred_link() == Some(k),
+                    address: addressed.then_some(i.address),
+                    prefix: if addressed { i.prefix } else { 0 },
+                }
+                .encode();
+                count += 1;
+            }
+            let mut out = reply(h, 8 + count * LINK_BYTES, 0).map_err(|_| STATUS_LIMIT)?;
+            out.bytes_mut()[36..40].copy_from_slice(&(count as u32).to_le_bytes());
+            for (k, link) in links[..count].iter().enumerate() {
+                out.bytes_mut()[40 + k * LINK_BYTES..][..LINK_BYTES].copy_from_slice(link);
+            }
             return Ok(out);
         }
         let need = match h.ordinal {

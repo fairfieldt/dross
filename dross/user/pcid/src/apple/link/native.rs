@@ -26,6 +26,8 @@ mod retained_topology;
 mod progress;
 #[path = "native_wifi.rs"]
 mod wifi;
+#[path = "chip_power.rs"]
+pub(super) mod chip_power;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -876,6 +878,14 @@ impl<P: PinCtrl> Hardware for Native<P> {
     }
     fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
         self.pins.deassert_reset(deadline)
+    }
+    fn ensure_radio_off(&mut self, deadline: u64) -> Result<RadioState, Fault> {
+        let value = self.radio.ensure_off(deadline).map_err(|e| {
+            println!("apple-pcie-link: SMC EnsureOff {e:?}");
+            Fault::Transport
+        })?;
+        println!("apple-pcie-link: SMC off mode={:#x} latch={}", value.raw_mode, value.raw_level);
+        Ok(RadioState { output: value.output(), high: value.high() })
     }
 }
 impl<P: PinCtrl> ReadHost for Native<P> {

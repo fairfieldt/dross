@@ -35,9 +35,9 @@ pub enum Refusal {
     Partition(usize),
     Alias,
 }
-/// A pure policy match. This is explicitly NOT an ownership/provenance receipt.
+/// A pure policy match. This is explicitly NOT an ownership/provenance receipt. It names the matched handset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Validated(());
+pub struct Validated(usize);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Span {
     pub lun: u8,
@@ -98,40 +98,81 @@ pub const CAPTURED: Metadata<'static> = Metadata {
     disk: [0x68, 0x6a, 0xa8, 0x2e, 0xc6, 0xa1, 0xf8, 0x4b, 0x9a, 0xcf, 0xf7, 0x9d, 0x8d, 0xb4, 0xd8, 0xc4],
     partitions: &PARTITIONS,
 };
+/// The OnePlus 6T (fajita, handset 26f89353) after its 11.1.2.2 update, read over its USB console by dwc3d's
+/// nv-inventory check (results/oneplus-6t/port-20261112/console-7.log): the 6's layout, types and attributes, with
+/// its own partition and disk GUIDs and so its own entry-array CRC.
+pub const FAJITA_PARTITIONS: [Partition<'static>; 5] = [
+    Partition { unique: [0x14, 0x5e, 0xbd, 0x1c, 0xa7, 0xaf, 0xfa, 0x8a, 0xde, 0x3a, 0x8a, 0xb8, 0x5b, 0x8a, 0x88, 0x4d], ..partition("ALIGN_TO_128K_2") },
+    Partition { unique: [0x13, 0xd2, 0x47, 0xf7, 0xa7, 0x59, 0x00, 0x7e, 0xdc, 0x23, 0x3e, 0xcd, 0x70, 0x3b, 0xc2, 0x52], ..partition("modemst1") },
+    Partition { unique: [0xaa, 0x26, 0x9b, 0x3c, 0xc0, 0x0a, 0xa5, 0xd2, 0x5e, 0x5c, 0x9d, 0xdc, 0xc6, 0x2e, 0x3b, 0x9a], ..partition("modemst2") },
+    Partition { unique: [0xa9, 0x70, 0x3d, 0xb8, 0x5e, 0x4b, 0x31, 0x9d, 0xec, 0xe5, 0x7f, 0x80, 0x55, 0x78, 0x3b, 0x9e], ..partition("fsg") },
+    Partition { unique: [0xc9, 0xfd, 0xef, 0x35, 0xcf, 0x98, 0xe3, 0xd0, 0x69, 0x94, 0x7d, 0x7b, 0xff, 0x77, 0x05, 0x95], ..partition("fsc") },
+];
+pub const FAJITA_CAPTURED: Metadata<'static> = Metadata {
+    entry_array_crc32: 0x25551fbd,
+    disk: [0xf5, 0x94, 0x97, 0x9c, 0x51, 0x7c, 0x75, 0xc2, 0xb0, 0x97, 0xcd, 0xdd, 0x21, 0x7b, 0x41, 0x4c],
+    partitions: &FAJITA_PARTITIONS,
+    ..CAPTURED
+};
+/// Every handset whose NV partitions this policy admits, told apart by disk GUID: the OnePlus 6 (CAPTURED), the 6T.
+pub const HANDSETS: [Metadata<'static>; 2] = [CAPTURED, FAJITA_CAPTURED];
+const fn partition(name: &str) -> Partition<'static> {
+    let mut i = 0;
+    while i < PARTITIONS.len() {
+        if PARTITIONS[i].name.len() == name.len() && const_eq(PARTITIONS[i].name.as_bytes(), name.as_bytes()) {
+            return PARTITIONS[i];
+        }
+        i += 1;
+    }
+    panic!("no such partition")
+}
+const fn const_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 pub fn validate(m: &Metadata<'_>) -> core::result::Result<Validated, Refusal> {
     if m.lun != LUN {
         return Err(Refusal::Lun);
     }
-    if m.block_bytes != CAPTURED.block_bytes || m.blocks != CAPTURED.blocks {
+    // The handset whose disk GUID this is; any other disk is checked against the 6's, and refused at Disk at the latest.
+    let index = HANDSETS.iter().position(|h| h.disk == m.disk).unwrap_or(0);
+    let expected = &HANDSETS[index];
+    if m.block_bytes != expected.block_bytes || m.blocks != expected.blocks {
         return Err(Refusal::Geometry);
     }
-    if m.entry_count != CAPTURED.entry_count || m.entry_array_crc32 != CAPTURED.entry_array_crc32 {
+    if m.entry_count != expected.entry_count || m.entry_array_crc32 != expected.entry_array_crc32 {
         return Err(Refusal::Entries);
     }
-    if m.usable_first != CAPTURED.usable_first || m.usable_last != CAPTURED.usable_last {
+    if m.usable_first != expected.usable_first || m.usable_last != expected.usable_last {
         return Err(Refusal::Usable);
     }
-    if m.disk != CAPTURED.disk {
+    if m.disk != expected.disk {
         return Err(Refusal::Disk);
     }
-    if m.partitions.len() != PARTITIONS.len() {
+    if m.partitions.len() != expected.partitions.len() {
         return Err(Refusal::Partitions);
     }
-    for (i, (a, b)) in m.partitions.iter().zip(PARTITIONS.iter()).enumerate() {
+    for (i, (a, b)) in m.partitions.iter().zip(expected.partitions.iter()).enumerate() {
         if a != b {
             return Err(Refusal::Partition(i));
         }
     }
-    Ok(Validated(()))
+    Ok(Validated(index))
 }
 impl Validated {
     pub fn span(self, path: Path) -> Span {
-        let p = PARTITIONS[path.index() + 1];
+        let p = HANDSETS[self.0].partitions[path.index() + 1];
         let blocks = p.last - p.first + 1;
         Span { lun: LUN, first: p.first, blocks, bytes: blocks * u64::from(BLOCK_BYTES) }
     }
     pub fn partition(self, path: Path) -> &'static str {
-        PARTITIONS[path.index() + 1].name
+        HANDSETS[self.0].partitions[path.index() + 1].name
     }
     /// Exact sourced RMTFS aliases only; OEM backup names never fall through.
     pub fn alias(self, name: &[u8]) -> core::result::Result<Path, Refusal> {

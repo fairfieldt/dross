@@ -381,7 +381,7 @@ fn exact_private_wire_rejects_handles_operands_replays_and_expired_requests() {
     assert_eq!(Request::decode(&bytes, 1, 1), None);
     assert_eq!(Request::decode(&bytes[..31], 0, 1), None);
     assert_eq!(Request::decode(&bytes, 0, 1000), None);
-    for (at, value) in [(0, 0), (4, 2), (6, 1), (8, 0), (24, 13)] {
+    for (at, value) in [(0, 0), (4, 3), (6, 1), (8, 0), (24, 13)] {
         let mut b = bytes;
         b[at] = value;
         assert_eq!(Request::decode(&b, 0, 1), None);
@@ -464,4 +464,40 @@ fn replies_bind_id_operation_time_shape_and_do_not_forge_high_or_quiescence() {
         Reply::decode(&error.encode(request), 0, request, 5),
         Some(error)
     );
+}
+
+#[test]
+fn ensure_off_writes_low_once_then_requires_output_and_low_latch() {
+    let mut script = preflight(1, 1);
+    script.extend([
+        (Action::WriteLow, Ok(Completion::Written), 5),
+        (Action::QueryMode, Ok(Completion::Value(3)), 6),
+        (Action::QueryOutput, Ok(Completion::Value(0)), 7),
+    ]);
+    let mut fake = Fake::new(script);
+    let mut engine = Engine::new();
+    engine.begin(request(Operation::EnsureOff), 1).unwrap();
+    let reply = fake.run(&mut engine);
+    assert_eq!(reply.status, Status::Ok);
+    assert!(reply.observation.unwrap().output());
+    assert!(!reply.observation.unwrap().high());
+    let low = |f: &Fake| f.commands.iter().filter(|c| c.action() == Action::WriteLow).count();
+    assert_eq!(low(&fake), 1);
+    assert_eq!(fake.commands.iter().filter(|c| c.action() == Action::WriteHigh).count(), 0);
+    assert_eq!(Action::WriteLow.command().payload(), Some((1u32 << 24).to_le_bytes()));
+    // Already low: reobserve without writing.
+    engine.begin(Request { id: 2, ..request(Operation::EnsureOff) }, 8).unwrap();
+    fake.script = preflight(1, 0).into();
+    fake.now = 8;
+    for step in &mut fake.script {
+        step.2 += 10;
+    }
+    assert_eq!(fake.run(&mut engine).status, Status::Ok);
+    assert_eq!(low(&fake), 1);
+    // The reply must show the low latch it promised.
+    let off = Request { id: 3, ..request(Operation::EnsureOff) };
+    let high = Reply { status: Status::Ok, observation: Some(Observation { raw_mode: 3, raw_level: 1, started_ns: 1, finished_ns: 2 }), uncertain: false };
+    assert_eq!(Reply::decode(&high.encode(off), 0, off, 5), None);
+    let low_reply = Reply { observation: Some(Observation { raw_level: 0, ..high.observation.unwrap() }), ..high };
+    assert_eq!(Reply::decode(&low_reply.encode(off), 0, off, 5), Some(low_reply));
 }
