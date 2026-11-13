@@ -264,7 +264,7 @@ impl<P: PinCtrl> Native<P> {
                 return Ok(());
             }
         };
-        let result = (|| -> apple_wifi::Result<()> {
+        let result = (|| -> apple_wifi::Result<Option<pcie::Rsn>> {
             device.console();
             device.preinit(&fw)?;
             device.console();
@@ -278,10 +278,13 @@ impl<P: PinCtrl> Native<P> {
                 let configured = wanted.is_some_and(|w| w == &s.ssid[..]);
                 println!("apple-pcie-link: Wi-Fi scan {} configured={configured}", pcie::describe(s));
             }
-            Ok(())
+            // The strongest BSS of the configured network supplies its RSN.
+            let ap = wanted.and_then(|w| seen.iter().filter(|s| s.ssid == w).max_by_key(|s| s.rssi))
+                .and_then(|s| pcie::parse_rsn(&s.ies));
+            Ok(ap)
         })();
-        let joined = match (result.is_ok(), module.part(7)) {
-            (true, Some(credentials)) => join_network(&mut device, credentials),
+        let joined = match (&result, module.part(7)) {
+            (Ok(ap), Some(credentials)) => join_network(&mut device, credentials, ap.as_ref()),
             _ => false,
         };
         device.console();
@@ -304,7 +307,7 @@ impl<P: PinCtrl> Native<P> {
 }
 
 /// Credentials part: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
-fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8]) -> bool {
+fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8], ap: Option<&pcie::Rsn>) -> bool {
     let mut lines = credentials.split(|&b| b == b'\n');
     let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) else {
         println!("apple-pcie-link: Wi-Fi credentials malformed");
@@ -318,13 +321,17 @@ fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8]) -> boo
     let label = core::str::from_utf8(kind).unwrap_or("?");
     println!("apple-pcie-link: Wi-Fi joining ({label}, SSID {} bytes)", ssid.len());
     let mut attempts = alloc::vec![(label, security)];
-    // A WPA2 failure on a transition-mode network: try SAE with the same passphrase.
+    // Further WPA2 variants in the same boot: the passphrase handed to the
+    // firmware, then SAE when the AP offers it.
     if kind == b"wpa2" {
-        attempts.push(("wpa3 fallback", pcie::Security::Wpa3Sae(secret)));
+        attempts.push(("wpa2 passphrase", pcie::Security::Wpa2Passphrase(secret)));
+        if ap.is_none_or(|r| r.akm.contains(&pcie::AKM_SAE)) {
+            attempts.push(("wpa3 sae", pcie::Security::Wpa3Sae(secret)));
+        }
     }
     for (label, security) in attempts {
         println!("apple-pcie-link: Wi-Fi join attempt ({label})");
-        match pcie::join(device, ssid, security, 20_000_000_000) {
+        match pcie::join(device, ssid, security, ap, 20_000_000_000) {
             Ok(pcie::Joined::Authorized) => {
                 println!("apple-pcie-link: Wi-Fi join authorized ({label})");
                 return true;

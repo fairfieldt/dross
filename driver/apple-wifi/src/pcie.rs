@@ -1165,6 +1165,8 @@ pub struct Seen {
     pub chanspec: u16,
     pub capability: u16,
     pub security: Option<String>,
+    /// Information elements from the scan result.
+    pub ies: Vec<u8>,
 }
 
 /// Run one active escan and collect results. Requires the interface up and
@@ -1218,10 +1220,13 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
         let ssid = bss[19..19 + ssid_len].to_vec();
         let chanspec = u16::from_le_bytes(bss[72..74].try_into().unwrap());
         let rssi = i16::from_le_bytes(bss[78..80].try_into().unwrap());
+        let ie_offset = u16::from_le_bytes(bss[116..118].try_into().unwrap()) as usize;
+        let ie_len = u32::from_le_bytes(bss[120..124].try_into().unwrap()) as usize;
+        let ies = bss.get(ie_offset..ie_offset.saturating_add(ie_len)).unwrap_or(&[]).to_vec();
         if let Some(s) = seen.iter_mut().find(|s| s.bssid == bssid) {
             s.rssi = s.rssi.max(rssi);
         } else {
-            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security });
+            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security, ies });
         }
     }
     log!(dev.bus, "wifi: escan finished={done} status={final_status:?} unique BSS {} decode errors {decode_errors}", seen.len());
@@ -1229,12 +1234,59 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
 }
 
 /// Station security for [`join`]; secrets are passed through to firmware.
+#[derive(Clone, Copy)]
 pub enum Security<'a> {
     Open,
-    /// WPA2-Personal CCMP with an 8..63 byte passphrase, firmware supplicant.
+    /// WPA2-Personal, 8..63 byte passphrase; the host derives the PMK and
+    /// passes it raw (brcmf_set_pmk).
     Wpa2Psk(&'a [u8]),
-    /// WPA3-Personal SAE with firmware SAE and supplicant.
+    /// WPA2-Personal with the passphrase itself (BRCMF_WSEC_PASSPHRASE).
+    Wpa2Passphrase(&'a [u8]),
+    /// WPA3-Personal SAE; the WCC vendor path passes the password with
+    /// BRCMF_WSEC_PASSPHRASE (wcc/core.c brcmf_wcc_set_sae_pwd).
     Wpa3Sae(&'a [u8]),
+}
+
+/// The parts of an RSN element that select the join configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rsn {
+    pub group: u32,
+    pub pairwise: Vec<u32>,
+    pub akm: Vec<u32>,
+    pub caps: u16,
+}
+const SUITE_TKIP: u32 = 0x000fac02;
+const SUITE_CCMP: u32 = 0x000fac04;
+const AKM_PSK: u32 = 0x000fac02;
+const AKM_PSK_SHA256: u32 = 0x000fac06;
+pub const AKM_SAE: u32 = 0x000fac08;
+
+/// The first RSN element (ID 48) in `ies`.
+pub fn parse_rsn(ies: &[u8]) -> Option<Rsn> {
+    let mut at = 0;
+    while at + 2 <= ies.len() {
+        let (id, len) = (ies[at], ies[at + 1] as usize);
+        let body = ies.get(at + 2..at + 2 + len)?;
+        if id == 48 {
+            let suite = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+            let mut p = 2; // version
+            let group = suite(body.get(p..p + 4)?);
+            p += 4;
+            let mut list = |p: &mut usize| -> Option<Vec<u32>> {
+                let n = u16::from_le_bytes(body.get(*p..*p + 2)?.try_into().ok()?) as usize;
+                *p += 2;
+                let v = (0..n).map(|i| body.get(*p + 4 * i..*p + 4 * i + 4).map(suite)).collect::<Option<Vec<_>>>()?;
+                *p += 4 * n;
+                Some(v)
+            };
+            let pairwise = list(&mut p)?;
+            let akm = list(&mut p)?;
+            let caps = body.get(p..p + 2).map(|c| u16::from_le_bytes(c.try_into().unwrap())).unwrap_or(0);
+            return Some(Rsn { group, pairwise, akm, caps });
+        }
+        at += 2 + len;
+    }
+    None
 }
 
 /// Outcome of a join attempt, from firmware events.
@@ -1256,29 +1308,55 @@ const E_DISASSOC_IND: u32 = 12;
 const FWSUP_COMPLETED: u32 = 6;
 
 /// brcmf_cfg80211_connect for a single SSID with firmware supplicant offload.
-pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, timeout_ns: u64) -> Result<Joined> {
+pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap: Option<&Rsn>, timeout_ns: u64) -> Result<Joined> {
     if ssid.is_empty() || ssid.len() > 32 {
         return Err(Error::Malformed);
     }
-    let (wpa_auth, auth, wsec, mfp, secured) = match security {
-        Security::Open => (0u32, 0u32, 0u32, None, false),
-        Security::Wpa2Psk(p) => {
-            if !(8..=63).contains(&p.len()) {
-                return Err(Error::Malformed);
-            }
-            (0x80, 0, 4, Some(1u32), true)
-        }
-        Security::Wpa3Sae(p) => {
-            if p.is_empty() || p.len() > 128 {
-                return Err(Error::Malformed);
-            }
-            (0x40000, 3, 4, Some(2u32), true)
-        }
+    let secured = !matches!(security, Security::Open);
+    match security {
+        Security::Wpa2Psk(p) | Security::Wpa2Passphrase(p) if !(8..=63).contains(&p.len()) => return Err(Error::Malformed),
+        Security::Wpa3Sae(p) if p.is_empty() || p.len() > 128 => return Err(Error::Malformed),
+        _ => {}
+    }
+    // Choose AKM, ciphers and management-frame protection from the AP's RSN.
+    let sae = matches!(security, Security::Wpa3Sae(_));
+    let (akm, wpa_auth, auth) = if sae {
+        (AKM_SAE, 0x40000u32, 3u32)
+    } else if ap.is_some_and(|r| !r.akm.contains(&AKM_PSK) && r.akm.contains(&AKM_PSK_SHA256)) {
+        (AKM_PSK_SHA256, 0x8000, 0)
+    } else {
+        (AKM_PSK, 0x80, 0)
     };
+    let group = ap.map(|r| r.group).unwrap_or(SUITE_CCMP);
+    let mut wsec = if secured { 4u32 } else { 0 };
+    if secured && group == SUITE_TKIP {
+        wsec |= 2;
+    }
+    let ap_caps = ap.map(|r| r.caps).unwrap_or(0);
+    let mfp: u32 = if sae || ap_caps & 0x40 != 0 { 2 } else if ap_caps & 0x80 != 0 { 1 } else { 0 };
+    if let Some(r) = ap {
+        log!(dev.bus, "wifi: AP RSN group {:08x} pairwise {:08x?} akm {:08x?} caps {:#06x}", r.group, r.pairwise, r.akm, r.caps);
+    }
+    if secured {
+        // Our RSN element for the association and 4-way message 2 (wpaie).
+        let caps: u16 = match mfp { 2 => 0xc0, 1 => 0x80, _ => 0 };
+        let mut ie = alloc::vec![48u8, 0, 1, 0];
+        ie.extend_from_slice(&group.to_be_bytes());
+        ie.extend_from_slice(&1u16.to_le_bytes());
+        ie.extend_from_slice(&SUITE_CCMP.to_be_bytes());
+        ie.extend_from_slice(&1u16.to_le_bytes());
+        ie.extend_from_slice(&akm.to_be_bytes());
+        ie.extend_from_slice(&caps.to_le_bytes());
+        ie[1] = (ie.len() - 2) as u8;
+        log!(dev.bus, "wifi: join wpa_auth {wpa_auth:#x} auth {auth} wsec {wsec} mfp {mfp} wpaie {:02x?}", ie);
+        if let Err(e) = dev.set_var("wpaie", &ie) {
+            log!(dev.bus, "wifi: wpaie not accepted: {e:?}");
+        }
+    }
     dev.set_var("wpa_auth", &wpa_auth.to_le_bytes())?;
     dev.set_var("auth", &auth.to_le_bytes())?;
     dev.set_var("wsec", &wsec.to_le_bytes())?;
-    if let Some(mfp) = mfp {
+    if secured {
         if let Err(e) = dev.set_var("mfp", &mfp.to_le_bytes()) {
             log!(dev.bus, "wifi: mfp {mfp} not accepted: {e:?}");
             if mfp == 2 {
@@ -1297,13 +1375,14 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ti
             pmk.fill(0);
             dev.ioctl(0, control::SET_WSEC_PMK, command.bytes(), 0)?;
         }
-        Security::Wpa3Sae(p) => {
-            // brcmf_wsec_sae_pwd_le: key_len, then a 256-byte key area.
-            let mut pwd = [0u8; 258];
-            pwd[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
-            pwd[2..2 + p.len()].copy_from_slice(p);
-            let result = dev.set_var("sae_password", &pwd);
-            pwd.fill(0);
+        Security::Wpa2Passphrase(p) | Security::Wpa3Sae(p) => {
+            // brcmf_set_wsec(..., BRCMF_WSEC_PASSPHRASE) in the 262-byte struct.
+            let mut command = alloc::vec![0u8; 262];
+            command[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
+            command[2..4].copy_from_slice(&1u16.to_le_bytes());
+            command[4..4 + p.len()].copy_from_slice(p);
+            let result = dev.ioctl(0, control::SET_WSEC_PMK, &command, 0);
+            command.fill(0);
             result?;
         }
     }

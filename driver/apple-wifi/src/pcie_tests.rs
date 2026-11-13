@@ -171,7 +171,7 @@ impl Fake {
         self.complete(0, &item);
     }
     fn bss(ssid: &[u8], bssid: [u8; 6], rssi: i16) -> Vec<u8> {
-        let mut b = vec![0u8; 128 + 8];
+        let mut b = vec![0u8; 128 + 22];
         b[..4].copy_from_slice(&109u32.to_le_bytes());
         let n = b.len() as u32;
         b[4..8].copy_from_slice(&n.to_le_bytes());
@@ -183,8 +183,8 @@ impl Fake {
         b[78..80].copy_from_slice(&rssi.to_le_bytes());
         b[88] = 6;
         b[116..118].copy_from_slice(&128u16.to_le_bytes());
-        b[120..124].copy_from_slice(&8u32.to_le_bytes());
-        b[128..136].copy_from_slice(&[0x30, 6, 1, 0, 0, 0x0f, 0xac, 4]);
+        b[120..124].copy_from_slice(&22u32.to_le_bytes());
+        b[128..150].copy_from_slice(&[0x30, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x80, 0]);
         b
     }
     fn doorbell(&mut self) {
@@ -432,15 +432,19 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].ssid, b"home");
     assert_eq!(seen[1].rssi, -52);
-    assert_eq!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), 1_000_000_000).unwrap(), Joined::Authorized);
+    assert_eq!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), parse_rsn(&seen[0].ies).as_ref(), 1_000_000_000).unwrap(), Joined::Authorized);
     let pmk = dev.bus.ioctls.iter().find(|(c, _)| *c == control::SET_WSEC_PMK).unwrap();
     assert_eq!(pmk.1.len(), 262);
     assert_eq!(&pmk.1[..4], &[32, 0, 0, 0]);
     assert_eq!(pmk.1[4..36], crate::pmk::wpa2_pmk(b"correct horse", b"home"));
+    let wpaie = dev.bus.ioctls.iter().find(|(_, i)| i.starts_with(b"wpaie\0")).unwrap();
+    // AP is MFP capable: our element asks for MFP capable too.
+    assert_eq!(&wpaie.1[6..], &[48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x80, 0][..]);
+    assert_eq!(parse_rsn(&seen[0].ies).unwrap().caps, 0x80);
     let ssid = dev.bus.ioctls.iter().find(|(c, _)| *c == C_SET_SSID).unwrap();
     assert_eq!(&ssid.1[..8], &[4, 0, 0, 0, b'h', b'o', b'm', b'e']);
     assert_eq!(&ssid.1[36..42], &[0xff; 6]);
-    assert!(matches!(join(&mut dev, b"x", Security::Wpa2Psk(b"short"), 1), Err(Error::Malformed)));
+    assert!(matches!(join(&mut dev, b"x", Security::Wpa2Psk(b"short"), None, 1), Err(Error::Malformed)));
     let mut frame = vec![0u8; 14 + 300];
     frame[..6].copy_from_slice(&[0xff; 6]);
     frame[6..12].copy_from_slice(&[2, 0x11, 0x22, 0x33, 0x44, 0x55]);
