@@ -164,10 +164,12 @@ with (out / 'build.log').open('w') as log:
         CARGO_TARGET_DIR=str(out / 'cargo'))
 shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
 graphs, unknown, changed = {}, [], []
-for label, base in [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
-                    ('build', out / 'cargo/release'), ('dwc3d', out / 'cargo-dwc3d/aarch64-unknown-none')]
-                   + ([('unixd', unix / 'kernel/aarch64-unknown-none'), ('unix-netd', root / 'dross/netstack3/target/service-build/aarch64/aarch64-unknown-none')]
-                      if unix else []):
+bases = [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
+         ('build', out / 'cargo/release'), ('dwc3d', out / 'cargo-dwc3d/aarch64-unknown-none')]
+if unix:
+    bases += [('unixd', unix / 'kernel/aarch64-unknown-none'),
+              ('unix-netd', root / 'dross/netstack3/target/service-build/aarch64/aarch64-unknown-none')]
+for label, base in bases:
     rows = []
     for f in sorted(deps(base)):
         if not source(f):
