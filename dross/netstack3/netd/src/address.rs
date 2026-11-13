@@ -12,6 +12,8 @@ pub struct Manager {
     gateway: Option<[u8; 4]>,
     applied: Option<Ipv4Settings>,
     link: bool,
+    /// Which of the engine's links it keeps an address for.
+    index: usize,
 }
 fn entropy() -> u64 {
     let mut bytes = [0; 8];
@@ -20,8 +22,12 @@ fn entropy() -> u64 {
     u64::from_le_bytes(bytes)
 }
 impl Manager {
-    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>) -> Self {
-        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None, link: false }
+    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>, index: usize) -> Self {
+        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None, link: false, index }
+    }
+    /// The DNS servers the lease names, while there is one.
+    pub fn dns(&self) -> [Option<[u8; 4]>; 2] {
+        self.client.lease().filter(|_| self.applied.is_some()).map_or([None; 2], |l| l.dns)
     }
     pub fn is_bound(&self) -> bool {
         self.client.is_bound()
@@ -37,10 +43,10 @@ impl Manager {
         match event {
             Some(Event::Bound(lease)) => self.bound(lease, engine),
             Some(Event::Lost) => {
-                sys::log("netd: DHCP lost the address");
+                sys::log(&format!("netd: DHCP lost the address{}", self.on()));
                 self.applied = None;
                 // Nothing to give up it can refuse: `None` has no parameters to reject.
-                let _ = engine.set_ipv4(None);
+                let _ = engine.set_ipv4_on(self.index, None);
             }
             None => {}
         }
@@ -55,20 +61,24 @@ impl Manager {
         let s = lease.server;
         if self.applied == Some(settings) {
             sys::log(&format!(
-                "netd: DHCP renewed {}.{}.{}.{} from {}.{}.{}.{} for {} s",
-                a[0], a[1], a[2], a[3], s[0], s[1], s[2], s[3], lease.seconds
+                "netd: DHCP renewed {}.{}.{}.{} from {}.{}.{}.{} for {} s{}",
+                a[0], a[1], a[2], a[3], s[0], s[1], s[2], s[3], lease.seconds, self.on()
             ));
             return;
         }
-        if engine.set_ipv4(Some(settings)).is_err() {
+        if engine.set_ipv4_on(self.index, Some(settings)).is_err() {
             sys::log("netd: DHCP lease has settings the stack refuses");
             return;
         }
         self.applied = Some(settings);
         sys::log(&format!(
-            "netd: DHCP bound {}.{}.{}.{}/{} from {}.{}.{}.{} for {} s",
-            a[0], a[1], a[2], a[3], lease.prefix, s[0], s[1], s[2], s[3], lease.seconds
+            "netd: DHCP bound {}.{}.{}.{}/{} from {}.{}.{}.{} for {} s{}",
+            a[0], a[1], a[2], a[3], lease.prefix, s[0], s[1], s[2], s[3], lease.seconds, self.on()
         ));
+    }
+    /// The first link's messages read as they always have.
+    fn on(&self) -> &'static str {
+        if self.index == 1 { " on link 2" } else { "" }
     }
     /// A frame for the client. May have one to send back.
     pub fn receive(&mut self, frame: &[u8], engine: &mut Engine) -> Option<Vec<u8>> {

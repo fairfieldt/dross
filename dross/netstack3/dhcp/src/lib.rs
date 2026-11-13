@@ -24,6 +24,8 @@ pub struct Lease {
     pub address: [u8; 4],
     pub prefix: u8,
     pub gateway: Option<[u8; 4]>,
+    /// DNS servers, most preferred first.
+    pub dns: [Option<[u8; 4]>; 2],
     pub server: [u8; 4],
     /// Where a renewal goes: whoever sent the acknowledgement, which may be a relay.
     pub server_mac: [u8; 6],
@@ -229,6 +231,7 @@ impl Client {
             address: reply.address,
             prefix,
             gateway: reply.router.or(offer.and_then(|o| o.router)),
+            dns: if reply.dns[0].is_some() { reply.dns } else { offer.map_or([None; 2], |o| o.dns) },
             server: reply.server,
             server_mac: source,
             seconds,

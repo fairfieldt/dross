@@ -389,7 +389,7 @@ pub fn message_with_space(length: usize) -> Result<Message, Error> {
     bytes.resize(length, 0);
     Message::try_from_bytes(&bytes)
 }
-fn ipv4(s: &str) -> Result<[u8; 4], Error> {
+pub(crate) fn ipv4(s: &str) -> Result<[u8; 4], Error> {
     let mut result = [0; 4];
     let mut parts = s.split('.');
     for v in &mut result {
@@ -413,6 +413,17 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let mut seed = Seed::read(boot)?;
     let ethernet = seed.take("ethernet");
     let ip_link = seed.take("ip-link");
+    // An optional second Ethernet link with settings of its own, as Wi-Fi beside wired.
+    let ethernet2 = seed.take("ethernet2");
+    if (ethernet2.is_some() && ip_link.is_some())
+        || (ethernet2.is_none() && crate::second::Settings::named(&seed))
+    {
+        return Err(Error::InvalidArgs);
+    }
+    let mut second = match ethernet2 {
+        Some(channel) => Some(crate::second::Second::new(channel, crate::second::Settings::read(&seed)?)),
+        None => None,
+    };
     let ready = seed.take("ready").ok_or(Error::BadHandle)?;
     let mut legacy = seed.take("service");
     let dhcp = seed.value("dhcp") == Some("1");
@@ -457,7 +468,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 .transpose()?;
             let manager = dhcp.then(|| {
                 let renew = seed.value("dhcp-renew-s").and_then(|s| s.parse::<u32>().ok());
-                crate::address::Manager::new(nic.info.mac, gateway, renew)
+                crate::address::Manager::new(nic.info.mac, gateway, renew, 0)
             });
             let mut engine = if dhcp {
                 Engine::without_address(nic.info.mac, nic.info.mtu as u32, sys::clock())
@@ -595,34 +606,20 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         }
     }
     let resolver_endpoint = seed.take("native/resolver");
+    let mut dns = Dns {
+        configured: [dns_server(&seed, "dns-server")?, dns_server(&seed, "dns-server2")?],
+        current: None,
+    };
+    dns.current = dns.configured[0];
     let resolver = if resolver_endpoint.is_some() {
-        let literal = seed.value("dns-server").ok_or(Error::InvalidArgs)?;
-        let port = seed
-            .value("dns-port")
-            .unwrap_or("53")
-            .parse::<u16>()
-            .map_err(|_| Error::InvalidArgs)?;
-        let scope = seed
-            .value("dns-scope")
-            .unwrap_or("0")
-            .parse::<u32>()
-            .map_err(|_| Error::InvalidArgs)?;
-        let server = if literal.contains(':') {
-            IpEndpoint::V6(oscar_netstack3_engine::Endpoint6 {
-                address: ipv6(literal)?,
-                port,
-                scope_id: scope,
-            })
-        } else {
-            if scope != 0 {
-                return Err(Error::InvalidArgs);
+        Some(match dns.configured[0] {
+            Some(server) => oscar_resolver::Resolver::new(server).map_err(|_| Error::InvalidArgs)?,
+            // Lookups wait for a link with a server, from its configuration or its lease.
+            None if dhcp || seed.value("dhcp2") == Some("1") || dns.configured[1].is_some() => {
+                oscar_resolver::Resolver::without_server().map_err(|_| Error::NoMemory)?
             }
-            IpEndpoint::V4(oscar_netstack3_engine::Endpoint {
-                address: ipv4(literal)?,
-                port,
-            })
-        };
-        Some(oscar_resolver::Resolver::new(server).map_err(|_| Error::InvalidArgs)?)
+            None => return Err(Error::InvalidArgs),
+        })
     } else {
         None
     };
@@ -744,6 +741,16 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let (Some(manager), Transport::Ethernet(ethernet)) = (manager.as_mut(), &mut nic) {
                 manager.poll(&mut daemon.engine, ethernet)?;
             }
+            if let Some(second) = &mut second {
+                more |= second.service(&mut daemon.engine);
+            }
+            if let Some(resolver) = &mut daemon.resolver {
+                dns.update(
+                    resolver,
+                    &daemon.engine,
+                    [manager.as_ref(), second.as_ref().and_then(|s| s.manager.as_ref())],
+                );
+            }
             let progress = daemon.engine.pump(sys::clock());
             if progress.failed {
                 return Err(Error::NoResources);
@@ -844,6 +851,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= resolver.pump(sys::clock(), &mut daemon.engine);
             }
             more |= nic.service(&mut daemon.engine, manager.as_mut())?;
+            if let Some(second) = &mut second {
+                more |= second.service(&mut daemon.engine);
+            }
             daemon.look_at_changes(&mut sockets);
             // What changed, and what was just made; those that die here are dealt with on their next turn.
             core::mem::swap(&mut batch, &mut daemon.connections.active);
@@ -867,6 +877,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
             if let Some(manager) = &manager {
                 deadline = deadline.min(manager.deadline());
+            }
+            if let Some(second) = &second {
+                deadline = deadline.min(second.deadline());
             }
             if let Some(resolver) = &daemon.resolver {
                 if let Some(d) = resolver.next_deadline() {
@@ -916,6 +929,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             legacy_wait.take();
         }
         nic.wait(&mut nic_wait, queue, &delivered, &mut rearm)?;
+        if let Some(second) = &mut second {
+            if let Err(e) = second.wait(queue, &delivered, &mut rearm) {
+                second.stop(&mut daemon.engine, &alloc::format!("waiting on its driver: {e:?}"));
+            }
+        }
         let mut failed_endpoint = false;
         for p in &mut daemon.providers {
             if crate::wait::Registration::update(
@@ -1011,6 +1029,82 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     }
 }
 
+/// A DNS server from the configuration: an IPv4 or IPv6 literal, with `dns-port` and `dns-scope`.
+fn dns_server(seed: &Seed, name: &str) -> Result<Option<IpEndpoint>, Error> {
+    let Some(literal) = seed.value(name) else {
+        return Ok(None);
+    };
+    let port = seed
+        .value("dns-port")
+        .unwrap_or("53")
+        .parse::<u16>()
+        .map_err(|_| Error::InvalidArgs)?;
+    let scope = seed
+        .value("dns-scope")
+        .unwrap_or("0")
+        .parse::<u32>()
+        .map_err(|_| Error::InvalidArgs)?;
+    Ok(Some(if literal.contains(':') {
+        IpEndpoint::V6(oscar_netstack3_engine::Endpoint6 {
+            address: ipv6(literal)?,
+            port,
+            scope_id: scope,
+        })
+    } else {
+        if scope != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        IpEndpoint::V4(oscar_netstack3_engine::Endpoint {
+            address: ipv4(literal)?,
+            port,
+        })
+    }))
+}
+/// Where lookups go: the server of the link the stack prefers now, from its configuration or else its lease, and
+/// failing that the other link's.
+struct Dns {
+    configured: [Option<IpEndpoint>; 2],
+    current: Option<IpEndpoint>,
+}
+impl Dns {
+    fn update(
+        &mut self,
+        resolver: &mut oscar_resolver::Resolver,
+        engine: &Engine,
+        managers: [Option<&crate::address::Manager>; 2],
+    ) {
+        let first = engine.preferred_link().unwrap_or(0);
+        let leased = |k: usize| {
+            managers[k].and_then(|m| m.dns()[0]).map(|address| {
+                IpEndpoint::V4(oscar_netstack3_engine::Endpoint { address, port: 53 })
+            })
+        };
+        let choice = [first, 1 - first]
+            .into_iter()
+            .filter(|&k| k < engine.links())
+            .find_map(|k| self.configured[k].or_else(|| leased(k)));
+        // With none at all, the last one stays: a link that is down may come back.
+        let Some(choice) = choice else {
+            return;
+        };
+        if Some(choice) == self.current {
+            return;
+        }
+        if resolver.set_server(choice).is_ok() {
+            match choice {
+                IpEndpoint::V4(e) => sys::log(&alloc::format!(
+                    "netd: DNS server {}.{}.{}.{}",
+                    e.address[0], e.address[1], e.address[2], e.address[3]
+                )),
+                IpEndpoint::V6(e) => sys::log(&alloc::format!(
+                    "netd: DNS server {}",
+                    core::net::Ipv6Addr::from(e.address)
+                )),
+            }
+            self.current = Some(choice);
+        }
+    }
+}
 fn log_ipv6_addresses(engine: &mut Engine) {
     if engine.take_ipv6_addresses_changed() {
         for address in engine.discovered_ipv6_addresses() {

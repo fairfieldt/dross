@@ -47,6 +47,7 @@ const ABANDON_NS: u64 = 30_000_000_000;
 const TIMER_BATCH: usize = 64;
 const LOOPBACK_BATCH: usize = 8;
 mod ipv6;
+mod second;
 mod udp;
 #[derive(Clone)]
 enum CoreSocket {
@@ -267,6 +268,8 @@ pub struct Engine {
     core: StackState<Bindings>,
     bindings: Bindings,
     external: Option<External>,
+    /// A second Ethernet link, IPv4 only.
+    second: Option<second::Second>,
     loopback: Option<LoopbackDeviceId<Bindings>>,
     sockets: Vec<Socket>,
     datagrams: Vec<udp::DatagramSocket>,
@@ -446,6 +449,7 @@ impl Engine {
             core,
             bindings,
             external: Some(external),
+            second: None,
             loopback: Some(loopback),
             sockets,
             datagrams: Vec::new(),
@@ -489,19 +493,32 @@ impl Engine {
         }
     }
     pub fn set_ipv4(&mut self, settings: Option<Ipv4Settings>) -> Result<(), Error> {
+        self.set_ipv4_on(0, settings)
+    }
+    /// `set_ipv4` for one link: 0 for the first, 1 for the one `add_ethernet` added. No two links share an address.
+    pub fn set_ipv4_on(&mut self, link: usize, settings: Option<Ipv4Settings>) -> Result<(), Error> {
         let next = settings.unwrap_or(Ipv4Settings { address: [0; 4], prefix: 0, gateway: None });
-        if next.prefix > 32 || (self.raw_ip() && settings.is_some_and(|s| s.address == [0; 4] || s.prefix != 32 || s.gateway.is_some())) {
+        if link >= self.links()
+            || next.prefix > 32
+            || (self.raw_ip() && settings.is_some_and(|s| s.address == [0; 4] || s.prefix != 32 || s.gateway.is_some()))
+        {
             return Err(Error::Invalid);
         }
+        let current = self.link_state(link).config;
         let old = Ipv4Settings {
-            address: self.config.address,
-            prefix: self.config.prefix,
-            gateway: self.config.gateway,
+            address: current.address,
+            prefix: current.prefix,
+            gateway: current.gateway,
         };
         if old == next {
             return Ok(());
         }
-        let ethernet: DeviceId<Bindings> = self.external_id();
+        if next.address != [0; 4]
+            && (0..self.links()).any(|k| k != link && self.link_state(k).config.address == next.address)
+        {
+            return Err(Error::Invalid);
+        }
+        let ethernet: DeviceId<Bindings> = self.link_device(link);
         let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
         if old.address != next.address || old.prefix != next.prefix {
             if old.address != [0; 4] {
@@ -533,9 +550,10 @@ impl Engine {
         }
         drop(ethernet);
         drop(loopback);
-        self.config.address = next.address;
-        self.config.prefix = next.prefix;
-        self.config.gateway = next.gateway;
+        let config = self.link_config_mut(link);
+        config.address = next.address;
+        config.prefix = next.prefix;
+        config.gateway = next.gateway;
         self.set_routes4();
         if old.address != next.address && old.address != [0; 4] {
             self.sockets_lost_address4(old.address);
@@ -544,7 +562,6 @@ impl Engine {
         Ok(())
     }
     fn set_routes4(&mut self) {
-        let ethernet: DeviceId<Bindings> = self.external_id();
         let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
         let mut routes = vec![route(
             Subnet::new(Ipv4Addr::new([127, 0, 0, 0]), 8).unwrap(),
@@ -552,29 +569,22 @@ impl Engine {
             None,
             0,
         )];
-        if self.config.address != [0; 4] {
-            let address = Ipv4Addr::new(self.config.address);
-            routes.push(route(
-                if self.raw_ip() {
-                    Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap()
-                } else {
-                    Subnet::new(address.mask(self.config.prefix), self.config.prefix).unwrap()
-                },
-                ethernet.clone(),
-                None,
-                100,
-            ));
-            routes.push(route(Subnet::new(address, 32).unwrap(), loopback.clone(), None, 0));
-            if let Some(gateway) = self.config.gateway.and_then(|g| SpecifiedAddr::new(Ipv4Addr::new(g))) {
-                routes.push(route(
-                    Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap(),
-                    ethernet.clone(),
-                    Some(gateway),
-                    100,
-                ));
+        // A link that is down keeps its routes only while no link is up, as a single link always did.
+        let any_up = (0..self.links()).any(|k| {
+            let l = self.link_state(k);
+            l.up && l.config.address != [0; 4]
+        });
+        let default = self.active_link();
+        for link in 0..self.links() {
+            let l = self.link_state(link);
+            if l.config.address == [0; 4] {
+                continue;
             }
+            if l.up || !any_up {
+                routes.extend(self.link_routes(link, default == Some(link), 100 * (link as u32 + 1)));
+            }
+            routes.push(route(Subnet::new(Ipv4Addr::new(l.config.address), 32).unwrap(), loopback.clone(), None, 0));
         }
-        drop(ethernet);
         drop(loopback);
         let table = self.api().routes::<Ipv4>().main_table_id();
         self.api().routes::<Ipv4>().set_routes(
@@ -585,6 +595,7 @@ impl Engine {
                 .collect(),
         );
         drop(table);
+        self.set_link_tables();
     }
     fn sockets_lost_address4(&mut self, address: [u8; 4]) {
         for i in 0..self.sockets.len() {
@@ -802,7 +813,7 @@ impl Engine {
         if remote.port == 0 || remote.address == [0; 4] {
             return Err(Error::Invalid);
         }
-        if !self.link && !self.is_local(remote.address) {
+        if !self.reaches(Family::Ipv4) && !self.is_local(remote.address) {
             return Err(Error::NoRoute);
         }
         if matches!(self.sockets[i].mode, Mode::Listening(_)) {
@@ -900,7 +911,7 @@ impl Engine {
                     })?;
             if self.api().tcp::<Ipv4>().get_tcp_info(&child).state == TcpSocketState::Close {
                 self.api().tcp::<Ipv4>().close(child);
-                if !self.link && !self.is_local(peer.ip.addr().ipv4_bytes()) {
+                if !self.reaches(Family::Ipv4) && !self.is_local(peer.ip.addr().ipv4_bytes()) {
                     return Err(Error::NoRoute);
                 }
                 continue;
@@ -913,7 +924,7 @@ impl Engine {
             address: peer.ip.addr().ipv4_bytes(),
             port: peer.port.get(),
         };
-        if !self.link && !self.is_local(remote.address) {
+        if !self.reaches(Family::Ipv4) && !self.is_local(remote.address) {
             let cookie = child.socket_cookie().export_value();
             self.api()
                 .tcp::<Ipv4>()
@@ -1251,6 +1262,25 @@ impl Engine {
         };
     }
     pub fn set_link(&mut self, up: bool) {
+        self.set_link_on(0, up)
+    }
+    /// Whether one link is up: 0 for the first, 1 for the one `add_ethernet` added.
+    pub fn set_link_on(&mut self, link: usize, up: bool) {
+        if link == 1 {
+            self.set_second_link(up);
+            return;
+        }
+        if self.second.is_some() {
+            let was = self.link;
+            self.set_first_link(up);
+            if was != up {
+                self.set_routes4();
+            }
+            return;
+        }
+        self.set_first_link(up);
+    }
+    fn set_first_link(&mut self, up: bool) {
         self.all_changed = true;
         if self.link != up && self.ipv6.is_some() {
             let device = self.external_id();
@@ -1270,7 +1300,24 @@ impl Engine {
                 self.bindings.mark_failed();
             }
         }
-        if self.link && !up {
+        if self.link && !up && self.second.is_some() {
+            // IPv6 is only on this link. For IPv4, the other link carries what doesn't use this link's address.
+            self.discard_output();
+            let external = ExternalFlows {
+                address: self.config.address,
+                address6: self.ipv6.and_then(|c| c.address),
+                link_local: self.link_local,
+            };
+            self.api().tcp::<Ipv6>().disconnect_bound(&external);
+            for i in 0..self.sockets.len() {
+                if matches!(self.sockets[i].remote, Some(r @ IpEndpoint::V6(_)) if !self.is_local_ip(r)) {
+                    self.force(i);
+                    self.sockets[i].error = Some(Error::NoRoute);
+                }
+            }
+            self.udp_link_down(Family::Ipv6);
+            self.link_lost(self.config.address);
+        } else if self.link && !up {
             self.discard_output();
             let external = ExternalFlows {
                 address: self.config.address,
@@ -1285,9 +1332,8 @@ impl Engine {
                     self.sockets[i].error = Some(Error::NoRoute);
                 }
             }
-        }
-        if self.link && !up {
-            self.udp_link_down();
+            self.udp_link_down(Family::Ipv4);
+            self.udp_link_down(Family::Ipv6);
         }
         self.link = up;
         if !up {
@@ -1295,7 +1341,10 @@ impl Engine {
         }
     }
     pub fn is_local(&self, address: [u8; 4]) -> bool {
-        address[0] == 127 || (address == self.config.address && address != [0; 4])
+        address[0] == 127
+            || (address != [0; 4]
+                && (address == self.config.address
+                    || self.second.as_ref().is_some_and(|s| s.config.address == address)))
     }
     fn ensure_local_alias(&mut self, address: [u8; 4]) -> Result<(), Error> {
         if address[0] != 127 || address == [127, 0, 0, 1] || self.aliases.contains(&address) {
@@ -1396,9 +1445,17 @@ impl Engine {
         Ok(())
     }
     pub fn receive_ethernet(&mut self, frame: &[u8]) -> Result<(), Error> {
-        if !self.link
+        self.receive_ethernet_on(0, frame)
+    }
+    /// A frame from one link: 0 for the first, 1 for the one `add_ethernet` added, which takes no IPv6.
+    pub fn receive_ethernet_on(&mut self, link: usize, frame: &[u8]) -> Result<(), Error> {
+        if link >= self.links() {
+            return Err(Error::Invalid);
+        }
+        let l = self.link_state(link);
+        if !l.up
             || frame.len() < 14
-            || frame.len() > self.config.mtu as usize + 18
+            || frame.len() > l.config.mtu as usize + 18
             || frame.len() > 2048
         {
             return Err(Error::Invalid);
@@ -1413,7 +1470,7 @@ impl Engine {
                 return Err(Error::Invalid);
             }
         } else if frame[12..14] == [0x86, 0xdd] {
-            if self.ipv6.is_none() || ip.len() < 40 {
+            if link != 0 || self.ipv6.is_none() || ip.len() < 40 {
                 return Err(Error::Invalid);
             }
             let len = 40 + u16::from_be_bytes([ip[4], ip[5]]) as usize;
@@ -1428,10 +1485,11 @@ impl Engine {
             .try_reserve_exact(frame.len())
             .map_err(|_| Error::NoResources)?;
         bytes.extend_from_slice(frame);
-        let Some(External::Ethernet(device)) = self.external.as_ref() else {
-            return Err(Error::Invalid);
+        let device = match (link, self.external.as_ref(), self.second.as_ref()) {
+            (0, Some(External::Ethernet(device)), _) => device.clone(),
+            (1, _, Some(second)) => second.device.clone(),
+            _ => return Err(Error::Invalid),
         };
-        let device = device.clone();
         self.api().device::<EthernetLinkDevice>().receive_frame(
             RecvEthernetFrameMeta {
                 device_id: device,
@@ -1456,6 +1514,13 @@ impl Engine {
     }
     pub fn take_ethernet(&mut self) -> Option<Vec<u8>> {
         self.bindings.pop_frame().map(|f| f.0)
+    }
+    /// The next frame for one link to send.
+    pub fn take_ethernet_on(&mut self, link: usize) -> Option<Vec<u8>> {
+        if link >= self.links() {
+            return None;
+        }
+        self.bindings.pop_frame_on(link).map(|f| f.0)
     }
     pub fn next_deadline(&self) -> Option<u64> {
         self.bindings
@@ -1679,6 +1744,7 @@ impl Drop for Engine {
             let id = socket.id;
             let _ = self.udp_close(id);
         }
+        self.remove_second();
         let table6 = self.api().routes::<Ipv6>().main_table_id();
         self.api().routes::<Ipv6>().set_routes(&table6, Vec::new());
         drop(table6);
