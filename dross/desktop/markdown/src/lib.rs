@@ -373,10 +373,8 @@ fn next_address(text: &str) -> Option<(&str, &str, &str)> {
     loop {
         let found = text[from..].find("http")? + from;
         let tail = &text[found..];
-        let boundary = text[..found]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
+        // What's before it has to end a word: an address inside `4http://` isn't one.
+        let boundary = !text[..found].ends_with(|c: char| c.is_alphanumeric());
         if boundary && (tail.starts_with("http://") || tail.starts_with("https://")) {
             let end = tail
                 .find(|c: char| c.is_whitespace() || c == '<' || c == '>')
