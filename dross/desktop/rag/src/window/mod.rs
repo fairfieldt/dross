@@ -60,6 +60,12 @@ const GROUPS_MOST: u32 = 320;
 /// spends before the list and the reading pane divide the rest (1.3). The bar is where a
 /// person corrects the estimate.
 const CHROME: u32 = 90;
+/// How long a chosen row waits before its thread is asked for. Choosing is enough now —
+/// the arrows load what they land on — but a person holding a key down walks over ten
+/// rows in that time, and only the last one is the post they meant to read.
+/// The window's own loop wakes about every 50 ms, so this is counted in those waking
+/// rather than in a clock the window doesn't have: about a quarter of a second.
+const READING_AFTER: u8 = 5;
 /// The reading pane is at most 68 em wide (1.6), one em being the size text is set in.
 const EM_WIDTH: u32 = 68;
 /// The least the reading pane's bar leaves itself.
@@ -223,6 +229,10 @@ pub struct App {
     /// The toolbar's buttons, so that a press is known to be one of the window's own
     /// commands and so that the same state can say which of them may be used (1.3).
     tools: Vec<Tool>,
+    /// What's chosen in the list and not yet open, and how many quiet frames it has
+    /// been chosen for (1.5). Nothing else holds this: it is the step between a row
+    /// being landed on and its thread being asked for.
+    preview: Option<(String, u8)>,
     ids: Ids,
     pub closed: bool,
 }
@@ -455,6 +465,7 @@ impl App {
             menu_labels: menus::Labels::default(),
             menu_accounts: (Vec::new(), None),
             tools: toolbar,
+            preview: None,
             ids: Ids {
                 menu,
                 panes,
@@ -929,16 +940,18 @@ impl App {
                     self.open_target(ui, Some(target));
                 }
             }
-            // The arrows move the selection without loading (1.5).
-            Event::RowChosen(id, row)
-                if id == self.ids.posts && !self.by_key(ui, self.ids.posts) =>
-            {
+            // The arrows move the selection, and what's selected is what gets read
+            // (1.5): the same whether the key moved it or the pointer did.
+            Event::RowChosen(id, row) if id == self.ids.posts => {
                 let key = self.key_of(ui, self.ids.posts, row);
                 self.select(ui, key.as_deref());
             }
             // Enter, a click: the post is opened (1.5).
             Event::RowActivated(id, row) if id == self.ids.posts => {
                 let key = self.key_of(ui, self.ids.posts, row);
+                // Whatever was about to be opened by landing on it is being opened now,
+                // or was a row that isn't a post at all.
+                self.preview = None;
                 match key.as_deref() {
                     Some("load-more") => {
                         let asking = self.model.list.as_mut().and_then(model::List::more);
@@ -997,6 +1010,9 @@ impl App {
                 }
             }
             Event::Command(command) => self.command(ui, command),
+            // The window's loop wakes when nothing else has happened: that is the moment
+            // a chosen row has been sat on long enough to be the one meant (1.5).
+            Event::Timeout => self.read_chosen(ui),
             // A toolbar button is the command its menu line is, and nothing else (1.3).
             Event::Activated(id) => {
                 if let Some(number) = self
@@ -1178,6 +1194,11 @@ impl App {
         }
         if changed.list {
             self.show_sorts(ui);
+            // A group's list arrives with its first post landed on, and what's landed on
+            // is what gets read (1.5). The same quiet applies, because a person walking
+            // through their groups with the arrow keys would otherwise ask for a thread
+            // at every one of them.
+            self.read_landing();
         }
         if changed.thread || changed.list || changed.groups {
             self.refresh(ui);
@@ -2266,6 +2287,44 @@ impl App {
             .is_some_and(|list| list.select(row, &self.model.read, here.as_deref()));
         if changed {
             self.show_posts(ui);
+            // What's landed on is what's going to be read (1.5). A row that is already
+            // the one open isn't a new thing to read, and asking again would throw away
+            // what's on the screen.
+            if self.open_id() != Some(id) {
+                self.preview = Some((id.to_string(), 0));
+            }
+        }
+    }
+
+    /// The quiet of a moment after a row is chosen has gone by: that post is opened
+    /// (1.5). A row that has left the list, or that is open already, asks for nothing.
+    fn read_chosen<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some((id, waited)) = self.preview.take() else {
+            return;
+        };
+        if self.open_id() == Some(id.as_str()) {
+            return;
+        }
+        if waited + 1 < READING_AFTER {
+            self.preview = Some((id, waited + 1));
+            return;
+        }
+        self.open_post(ui, &id);
+    }
+
+    /// The row a list is sitting on, landed on in the same way a key or a pointer lands
+    /// on one (1.5). What's open already isn't a new thing to read.
+    fn read_landing(&mut self) {
+        let here = self.open_id().map(str::to_string);
+        let wanted = self.model.list.as_ref().and_then(|list| {
+            let at = list.selected?;
+            let shown = list.visible(&self.model.read, here.as_deref());
+            let post = *shown.get(at)?;
+            Some(list.posts[post].id.clone())
+        });
+        let Some(id) = wanted else { return };
+        if self.open_id() != Some(id.as_str()) {
+            self.preview = Some((id, 0));
         }
     }
 

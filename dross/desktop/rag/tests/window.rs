@@ -2697,3 +2697,114 @@ fn a_toolbar_button_is_usable_exactly_when_its_menu_line_is() {
         "a group is open, so what asks it is"
     );
 }
+
+// --- what's chosen is what's read (1.5) ---
+
+/// The window's loop waking with nothing else happening, `times` over: what a held key
+/// and a single press are told apart by. The program's own loop does this every few
+/// tens of milliseconds; `settle` stops at the first one, which is the point of it.
+fn quiet(ui: &mut Ui<Headless>, app: &mut App, times: usize) {
+    for _ in 0..times {
+        let now = ui.backend().clock;
+        loop {
+            match ui.wait(now).unwrap() {
+                Event::Timeout => {
+                    app.handle(ui, Event::Timeout);
+                    break;
+                }
+                event => app.handle(ui, event),
+            }
+        }
+    }
+    settle(ui, app);
+}
+
+#[test]
+fn what_the_arrows_land_on_is_what_gets_read() {
+    let (mut ui, mut app) = with_posts();
+    // Landing on a row is not yet reading it: someone holding the key is still moving.
+    choose(&mut ui, &mut app, "Posts", "A parser in 400 lines");
+    assert!(app.take_jobs().is_empty(), "a moment hasn't gone by yet");
+    // The moment goes by, and that post is read: its comments are asked for, which is
+    // what showing a thread means (1.6).
+    quiet(&mut ui, &mut app, 6);
+    let asked = app.take_jobs();
+    assert!(
+        asked
+            .iter()
+            .any(|job| matches!(&job.request, Request::Comments { link, .. } if link == "z2")),
+        "{:?}",
+        asked.iter().map(|job| &job.request).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn holding_the_key_down_asks_for_the_last_row_and_no_other() {
+    let (mut ui, mut app) = with_posts();
+    // Walked over three rows without pausing on any of them.
+    for title in [
+        "How to borrow without copying",
+        "A parser in 400 lines",
+        "Two days with the D700",
+    ] {
+        choose(&mut ui, &mut app, "Posts", title);
+    }
+    assert!(app.take_jobs().is_empty(), "nothing was asked on the way");
+    quiet(&mut ui, &mut app, 6);
+    let asked = app.take_jobs();
+    // One thread, and it's the row the key stopped on (1.5).
+    let comments: Vec<&str> = asked
+        .iter()
+        .filter_map(|job| match &job.request {
+            Request::Comments { link, .. } => Some(link.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(comments, ["z3"]);
+}
+
+#[test]
+fn a_click_reads_at_once_and_a_row_already_open_is_not_asked_again() {
+    let (mut ui, mut app) = with_posts();
+    // A click is a decision, not a step on the way: no waiting (1.5).
+    use_row(&mut ui, &mut app, "Posts", "A parser in 400 lines");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        asked.iter().any(|request| matches!(
+            request,
+            Request::Comments { link, .. } if link == "z2"
+        )),
+        "{asked:?}"
+    );
+    // Landing on it again — with the keys, or because the list came back and put the
+    // selection where it was — asks for the same thread over again in no way.
+    choose(&mut ui, &mut app, "Posts", "A parser in 400 lines");
+    quiet(&mut ui, &mut app, 8);
+    assert!(app.take_jobs().is_empty(), "it is already what's open");
+}
+
+#[test]
+fn a_group_comes_up_reading_what_it_landed_on() {
+    let (mut ui, mut app) = opened();
+    // Opening a group selects its first post (1.5); it used to only look like it did,
+    // and the reading pane stayed empty until a second click.
+    choose(&mut ui, &mut app, "Groups", "All");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        asked
+            .iter()
+            .any(|request| matches!(request, Request::Listing { .. })),
+        "{asked:?}"
+    );
+    assert!(app.take_jobs().is_empty(), "the moment hasn't gone by yet");
+    // The moment goes by: the post it is sitting on is read, with its comments (1.6).
+    quiet(&mut ui, &mut app, 6);
+    let asked = app.take_jobs();
+    assert!(
+        asked
+            .iter()
+            .any(|job| matches!(&job.request, Request::Comments { link, .. } if link == "z1")),
+        "{:?}",
+        asked.iter().map(|job| &job.request).collect::<Vec<_>>()
+    );
+}
