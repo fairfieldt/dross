@@ -44,8 +44,9 @@ fn main() {
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
     platform::install(window);
+    // No audio stream here yet, so the engine runs without sound, as it did before the argument existed.
     let argv: Vec<String> = std::env::args().collect();
-    let (arguments, directory) = data::engine_arguments(&argv, width, height);
+    let (arguments, directory) = data::engine_arguments(&argv, width, height, false);
     if let Some(message) = data::missing(&directory) {
         println!("oscar-quakegl: {message}");
         platform::show(&message);
