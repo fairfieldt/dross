@@ -6,9 +6,9 @@
 use super::*;
 use apple_bluetooth::transport::{self, Bus, Kind};
 use bt_host::{
-    Address, Host, HostEvent, ScanConfig,
+    Address, Host, HostEvent, ScanConfig, Transport,
     hci::PacketType,
-    host::{Config, State},
+    host::{Config, DiscoveryConfig, State},
 };
 
 /// Rings, buffers and the firmware image, mapped for the device here.
@@ -364,11 +364,35 @@ fn run(bus: BluetoothBus, va: usize, loader: Loader) {
                         println!("apple-pcie-link: Bluetooth scan not started {error:?}");
                     }
                 }
-                HostEvent::ScanComplete(summary) => println!(
-                    "apple-pcie-link: Bluetooth LE passive scan: reports={} advertisers={} rssi={:?} rejected={} in {} ms",
-                    summary.reports, summary.distinct, summary.rssi.map(|r| (r.min, r.median, r.max)),
-                    summary.rejected_events, summary.elapsed_ms
-                ),
+                HostEvent::ScanComplete(summary) => {
+                    println!(
+                        "apple-pcie-link: Bluetooth LE passive scan: reports={} advertisers={} rssi={:?} rejected={} in {} ms",
+                        summary.reports, summary.distinct, summary.rssi.map(|r| (r.min, r.median, r.max)),
+                        summary.rejected_events, summary.elapsed_ms
+                    );
+                    // Then the device list: an active LE scan and a BR/EDR inquiry. Nothing is connected.
+                    if let Err(error) = host.start_discovery(now(), DiscoveryConfig::new()) {
+                        println!("apple-pcie-link: Bluetooth discovery not started {error:?}");
+                    }
+                }
+                HostEvent::DiscoveryComplete { devices, dropped } => {
+                    let count = |t: Transport| devices.iter().filter(|d| d.transport == t).count();
+                    println!(
+                        "apple-pcie-link: Bluetooth discovery: {} LE and {} BR/EDR devices, {} named, {} input, {dropped} dropped",
+                        count(Transport::Le), count(Transport::Classic),
+                        devices.iter().filter(|d| d.name.is_some()).count(),
+                        devices.iter().filter(|d| d.is_input()).count()
+                    );
+                    for d in &devices {
+                        let a = d.address.0;
+                        println!(
+                            "apple-pcie-link: Bluetooth device {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} type={} rssi={:?} connectable={} input={} appearance={:x?} class={:x?} name={:?}",
+                            if d.transport == Transport::Le { "LE" } else { "BR/EDR" },
+                            a[5], a[4], a[3], a[2], a[1], a[0], d.address_type, d.rssi, d.connectable, d.is_input(),
+                            d.appearance, d.class_of_device, d.name
+                        );
+                    }
+                }
                 HostEvent::Failed(failure) => println!("apple-pcie-link: Bluetooth host failure {failure:?}"),
                 _ => {}
             }

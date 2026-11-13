@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod addr;
 pub mod att;
+pub mod discovery;
 pub mod hci;
 pub mod host;
 pub mod l2cap;
@@ -27,7 +28,8 @@ mod scan;
 mod siphash;
 
 pub use addr::{Address, AddressKind, Peer};
-pub use host::{Config, ConnectConfig, Failure, FailureKind, Host, HostEvent, ScanConfig, ScanSummary, Step};
+pub use discovery::{Device, Transport};
+pub use host::{Config, DiscoveryConfig, ConnectConfig, Failure, FailureKind, Host, HostEvent, ScanConfig, ScanSummary, Step};
 
 /// Errors of the codec and of calls into the host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

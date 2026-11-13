@@ -26,7 +26,10 @@ pub const fn opcode(ogf: u8, ocf: u16) -> u16 {
 /// Command opcodes (§7.1 link control, §7.3 controller and baseband, §7.4 informational, §7.8 LE).
 pub mod op {
     use super::opcode;
+    pub const INQUIRY: u16 = opcode(0x01, 0x0001);
+    pub const INQUIRY_CANCEL: u16 = opcode(0x01, 0x0002);
     pub const DISCONNECT: u16 = opcode(0x01, 0x0006);
+    pub const WRITE_INQUIRY_MODE: u16 = opcode(0x03, 0x0045);
     pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
     pub const RESET: u16 = opcode(0x03, 0x0003);
     pub const READ_LOCAL_VERSION_INFORMATION: u16 = opcode(0x04, 0x0001);
@@ -43,7 +46,11 @@ pub mod op {
 
 /// Event codes (§7.7).
 pub mod event_code {
+    pub const INQUIRY_COMPLETE: u8 = 0x01;
+    pub const INQUIRY_RESULT: u8 = 0x02;
     pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
+    pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const COMMAND_COMPLETE: u8 = 0x0E;
     pub const COMMAND_STATUS: u8 = 0x0F;
     pub const HARDWARE_ERROR: u8 = 0x10;
@@ -74,6 +81,11 @@ pub mod status {
 /// Set_Event_Mask bits (§7.3.1): Disconnection Complete (bit 4), Hardware Error (bit 15) and LE
 /// Meta (bit 61). Command Complete, Command Status and Number Of Completed Packets are not maskable.
 pub const EVENT_MASK: u64 = (1 << 4) | (1 << 15) | (1 << 61);
+/// [`EVENT_MASK`] plus what device discovery needs: Inquiry Complete (bit 0), Inquiry Result (bit 1),
+/// Inquiry Result with RSSI (bit 33) and Extended Inquiry Result (bit 46).
+pub const DISCOVERY_EVENT_MASK: u64 = EVENT_MASK | (1 << 0) | (1 << 1) | (1 << 33) | (1 << 46);
+/// The general inquiry access code (Assigned Numbers, baseband), least significant byte first.
+pub const GIAC: [u8; 3] = [0x33, 0x8B, 0x9E];
 /// LE_Set_Event_Mask bits (§7.8.1): LE Connection Complete (bit 0) and LE Advertising Report (bit 1).
 pub const LE_EVENT_MASK: u64 = (1 << 0) | (1 << 1);
 
@@ -148,6 +160,15 @@ pub enum Command {
     LeSetRandomAddress(Address),
     /// §7.8.10
     LeSetScanParameters(ScanParameters),
+    /// §7.8.10 with LE_Scan_Type active (0x01): scan requests are sent, so scan responses (which
+    /// often carry the name) arrive. Used by device discovery only.
+    LeSetActiveScanParameters(ScanParameters),
+    /// §7.1.1: general inquiry for `length` x 1.28 s (1 to 0x30), any number of responses.
+    Inquiry { length: u8 },
+    /// §7.1.2
+    InquiryCancel,
+    /// §7.3.50: 0 standard, 1 with RSSI, 2 with RSSI or extended.
+    WriteInquiryMode(u8),
     /// §7.8.11. Filter_Duplicates is always 0x00 (off): the scan counts every report.
     LeSetScanEnable(bool),
     /// §7.8.12
@@ -173,7 +194,10 @@ impl Command {
             Command::LeSetEventMask(_) => op::LE_SET_EVENT_MASK,
             Command::LeReadBufferSize => op::LE_READ_BUFFER_SIZE,
             Command::LeSetRandomAddress(_) => op::LE_SET_RANDOM_ADDRESS,
-            Command::LeSetScanParameters(_) => op::LE_SET_SCAN_PARAMETERS,
+            Command::LeSetScanParameters(_) | Command::LeSetActiveScanParameters(_) => op::LE_SET_SCAN_PARAMETERS,
+            Command::Inquiry { .. } => op::INQUIRY,
+            Command::InquiryCancel => op::INQUIRY_CANCEL,
+            Command::WriteInquiryMode(_) => op::WRITE_INQUIRY_MODE,
             Command::LeSetScanEnable(_) => op::LE_SET_SCAN_ENABLE,
             Command::LeCreateConnection { .. } => op::LE_CREATE_CONNECTION,
             Command::LeCreateConnectionCancel => op::LE_CREATE_CONNECTION_CANCEL,
@@ -183,13 +207,17 @@ impl Command {
 
     /// Commands answered by Command_Status rather than Command_Complete.
     pub fn answered_by_status(&self) -> bool {
-        matches!(self, Command::LeCreateConnection { .. } | Command::Disconnect { .. })
+        matches!(self, Command::LeCreateConnection { .. } | Command::Disconnect { .. } | Command::Inquiry { .. })
     }
 
     /// Checks parameter ranges against the command's section.
     pub fn validate(&self) -> Result<(), Error> {
         let ok = match *self {
-            Command::LeSetScanParameters(p) => scan_range(p.interval) && scan_range(p.window) && p.window <= p.interval,
+            Command::LeSetScanParameters(p) | Command::LeSetActiveScanParameters(p) => {
+                scan_range(p.interval) && scan_range(p.window) && p.window <= p.interval
+            }
+            Command::Inquiry { length } => (0x01..=0x30).contains(&length),
+            Command::WriteInquiryMode(mode) => mode <= 2,
             Command::LeCreateConnection { params: p, .. } => {
                 let interval = 0x0006..=0x0C80;
                 scan_range(p.scan_interval)
@@ -222,7 +250,21 @@ impl Command {
             | Command::ReadBufferSize
             | Command::ReadBdAddr
             | Command::LeReadBufferSize
+            | Command::InquiryCancel
             | Command::LeCreateConnectionCancel => {}
+            Command::Inquiry { length } => {
+                p.extend_from_slice(&GIAC);
+                p.push(length);
+                p.push(0x00); // Num_Responses: unlimited
+            }
+            Command::WriteInquiryMode(mode) => p.push(mode),
+            Command::LeSetActiveScanParameters(s) => {
+                p.push(0x01); // LE_Scan_Type: active
+                p.extend_from_slice(&s.interval.to_le_bytes());
+                p.extend_from_slice(&s.window.to_le_bytes());
+                p.push(s.own_address as u8);
+                p.push(0x00); // Scanning_Filter_Policy: accept all
+            }
             Command::SetEventMask(mask) | Command::LeSetEventMask(mask) => p.extend_from_slice(&mask.to_le_bytes()),
             Command::LeSetRandomAddress(a) => p.extend_from_slice(&a.0),
             Command::LeSetScanParameters(s) => {
@@ -365,7 +407,10 @@ impl fmt::Debug for AdvertisingReports<'_> {
 }
 
 /// One advertising report. Crate-private: never returned through the public API.
-pub(crate) struct AdvertisingReport {
+pub(crate) struct AdvertisingReport<'a> {
+    /// 0 ADV_IND, 1 ADV_DIRECT_IND, 2 ADV_SCAN_IND, 3 ADV_NONCONN_IND, 4 SCAN_RSP.
+    pub(crate) event_type: u8,
+    pub(crate) data: &'a [u8],
     pub(crate) address_type: u8,
     pub(crate) address: [u8; 6],
     pub(crate) rssi: i8,
@@ -407,12 +452,14 @@ impl<'a> AdvertisingReports<'a> {
         self.count as usize
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = AdvertisingReport> + 'a {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = AdvertisingReport<'a>> + 'a {
         let body = self.body;
         let mut at = 0;
         (0..self.count).map(move |_| {
             let len = body[at + 8] as usize;
             let r = AdvertisingReport {
+                event_type: body[at],
+                data: &body[at + 9..at + 9 + len],
                 address_type: body[at + 1],
                 address: body[at + 2..at + 8].try_into().unwrap_or([0; 6]),
                 rssi: body[at + 9 + len] as i8,
