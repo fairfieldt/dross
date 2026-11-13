@@ -16,7 +16,13 @@ fn main(boot: Handle) -> i32 {
     if let Some(done) = boot.handle("done")
         && (result.is_ok() || !dwc3d::native::stays(&boot))
     {
-        let _ = sys::channel_write(done, if result.is_ok() { b"done" } else { b"fail" }, &[]);
+        // `bootloader` asks init to restart into the bootloader rather than as usual.
+        let said: &[u8] = match result {
+            Ok(Some(dwc3d::console::Restart::Bootloader)) => b"bootloader",
+            Ok(_) => b"done",
+            Err(_) => b"fail",
+        };
+        let _ = sys::channel_write(done, said, &[]);
     }
     if dwc3d::native::retain_until_reset() {
         println!("dwc3d: retaining the UFS check's DMA ownership until reset");

@@ -25,7 +25,7 @@
 //! the Apps/UFS domain this process installs.
 //! `%ufs-check=battery` (with the three `resource/qcom-pmic-*-read` battery grants) prints the PMI8998 fuel gauge and
 //! charger state three times, a second apart, from PMIC reads only (driver/pmi8998-battery); it uses no UFS either.
-use crate::console::{Console, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
+use crate::console::{Console, Restart, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
 use crate::gadget::Driver;
@@ -657,7 +657,8 @@ fn adsp_start(boot: &Bootstrap, started: u64, then: After) {
 
 /// The console when given `resource/system`, the network when given an `ethernet` channel, both in one composite device
 /// when given both.
-pub fn run(boot: &Bootstrap) -> Result<(), Error> {
+/// Ok with the restart the host asked for, if it asked for one.
+pub fn run(boot: &Bootstrap) -> Result<Option<Restart>, Error> {
     let system = boot.handle("resource/system");
     let ethernet = boot.handle("ethernet");
     let macs = Macs::from_device(DEVICE_MAC).unwrap();
@@ -707,8 +708,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         }
         // A phone in normal use restarts when the host on the cable asks: the console closes as at a deadline, and
         // init, which waits on `done`, restarts the machine.
-        if stay && console.restart {
-            println!("usb: the host asked for a restart");
+        if stay && let Some(restart) = console.restart {
+            println!("usb: the host asked for a restart ({restart:?})");
             break Ok(());
         }
         let moved = driver.poll().and_then(|events| {
@@ -804,8 +805,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         let halted = driver.stop();
         println!("usb: off the bus, halted={}", halted as u8);
         return match result {
-            Err(Error::ChannelClosed) => Ok(()),
-            other => other,
+            Ok(()) | Err(Error::ChannelClosed) => Ok(None),
+            Err(error) => Err(error),
         };
     };
     // The verdict goes out over USB too: the host has read everything up to the closing line once the queue is empty,
@@ -841,7 +842,7 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     println!("usb: off the bus, {} bytes sent, {unread} transfers unread, dsts={dsts:08x} halted={}", console.totals.sent, halted as u8);
     sys::log_written();
     match result {
-        Ok(()) if opened => Ok(()),
+        Ok(()) if opened => Ok(console.restart.filter(|_| stay)),
         Ok(()) => Err(Error::Run),
         Err(error) => Err(error),
     }

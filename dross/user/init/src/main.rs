@@ -40,6 +40,9 @@ fn broker_registrations_ok() -> bool {
     ok
 }
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
+/// The restart reason (`dross_abi::restart`) for the run's end: a program `wait` heard from answered `bootloader`
+/// (dwc3d, when the host on the console asked for the phone's fastboot screen).
+static RESTART_REASON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(dross_rt::abi::restart::NORMAL);
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
 
@@ -500,11 +503,27 @@ fn ensure_graphics_drained() {
 fn checked_exit(system: Handle, status: u64) -> ! {
     if terminal::enabled() {terminal::retain();}
     ensure_graphics_drained();
+    let reason = RESTART_REASON.load(core::sync::atomic::Ordering::Relaxed);
+    if reason != dross_rt::abi::restart::NORMAL {
+        restart_for(system, reason);
+    }
     let platform = PLATFORM_POWER.with(|p| p.take());
     if let Some((action, channel)) = platform {
         platform_power(system, action, channel);
     }
     sys::system_exit(system, status)
+}
+/// Finish the disks, then restart with `reason`. Returns only if that failed; the usual end follows, as Linux
+/// restarts as usual when the reboot mode can't be set.
+fn restart_for(system: Handle, reason: u64) {
+    if let Err(e) = sys::system_prepare_exit(system) {
+        println!("restart: disks did not finish ({e:?}); no restart with reason {reason}");
+        return;
+    }
+    println!("restart: reason {reason}");
+    if let Err(e) = sys::system_reset(system, reason) {
+        println!("restart: reason {reason} refused ({e:?}); ending as usual");
+    }
 }
 /// Finish the disks, then ask powerd to restart or power off. If the machine is
 /// still running afterwards, the kernel's own exit path follows.
@@ -581,6 +600,9 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
     let mut buf = [0u8; 64];
     let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
     println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+    if got.is_ok_and(|(n, _)| &buf[..n] == b"bootloader") {
+        RESTART_REASON.store(dross_rt::abi::restart::BOOTLOADER, core::sync::atomic::Ordering::Relaxed);
+    }
     got.is_ok()
 }
 

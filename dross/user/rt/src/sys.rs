@@ -586,6 +586,12 @@ pub fn system_prepare_exit(system: Handle) -> Result<()> {
     syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
 }
 
+/// Restarts the machine; `reason` (`dross_abi::restart`) says what the firmware does next. Returns only if the
+/// kernel refused, as for a reason this machine can't carry.
+pub fn system_reset(system: Handle, reason: u64) -> Result<()> {
+    syscall(n::SYSTEM_RESET, [system.0 as u64, reason, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_exit(system: Handle, code: u64) -> ! {
     let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 0, 0, 0]);
     exit(code as i64)

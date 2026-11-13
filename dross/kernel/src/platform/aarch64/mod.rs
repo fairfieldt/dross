@@ -477,6 +477,17 @@ fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 pub mod power {
     use super::*;
+    /// The reason the firmware gets with the next `reset` (`dross_abi::restart`), set as Linux's reboot-mode
+    /// driver sets it, before the reset. A phone's PMIC carries the bootloader request; nothing else here can.
+    pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
+        match reason {
+            dross_abi::restart::NORMAL => Ok(()),
+            dross_abi::restart::BOOTLOADER if super::qcom_pmic::control_admitted() => {
+                super::qcom_pmic::restart_reason(qcom_spmi::controls::REASON_BOOTLOADER)
+            }
+            _ => Err(dross_abi::Error::NotSupported),
+        }
+    }
     #[cfg(not(feature = "apple-restart-qualification"))]
     const SYSTEM_OFF: u64 = 0x8400_0008;
     #[cfg(not(feature = "apple-restart-qualification"))]

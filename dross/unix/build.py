@@ -56,6 +56,19 @@ for name,version,url,sha in packages:
  if not source.exists():
   with tarfile.open(archive) as tar:tar.extractall(sources,filter='data')
 source=sources/'busybox-1.37.0'
+# `reboot MODE` restarts with MODE as Linux's RESTART2 argument, as systemd's reboot does (`reboot bootloader`);
+# BusyBox's own reboot takes no argument and would restart as usual.
+halt=source/'init/halt.c';text=halt.read_text()
+if 'LINUX_REBOOT_CMD_RESTART2' not in text:
+ for old,new in [('//usage:#define reboot_trivial_usage\n//usage:       "[-d DELAY] [-nf]"','//usage:#define reboot_trivial_usage\n//usage:       "[-d DELAY] [-nf] [MODE]"'),
+  ('#include "reboot.h"\n','#include "reboot.h"\n#include <sys/syscall.h>\n#define LINUX_REBOOT_CMD_RESTART2 0xa1b2c3d4\n'),
+  ('\tflags = getopt32(argv, "d:+nfwi", &delay);\n','\tflags = getopt32(argv, "d:+nfwi", &delay);\n'
+   '\tif (which == 2 && argv[optind]) {\n\t\tsleep(delay);\n\t\tif (!(flags & 2))\n\t\t\tsync();\n'
+   '\t\tsyscall(SYS_reboot, 0xfee1dead, 672274793, LINUX_REBOOT_CMD_RESTART2, argv[optind]);\n'
+   '\t\tbb_perror_nomsg_and_die();\n\t}\n')]:
+  if text.count(old)!=1:raise SystemExit(f'BusyBox halt.c changed: {old!r}')
+  text=text.replace(old,new)
+ halt.write_text(text)
 (source/'allno.config').unlink(missing_ok=True)
 run(['make','allnoconfig','HOSTCC=cc'],source,log='busybox-config-base.log')
 config=(source/'.config').read_text()

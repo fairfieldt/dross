@@ -200,6 +200,8 @@ pub mod sys {
     pub const PROCESS_STOP_OTHERS: u64 = 95;
     pub const MEM_READ: u64 = 96;
     pub const MEM_WRITE: u64 = 97;
+    /// (System WRITE, reason from `restart`): restarts the machine. A reason this machine can't give the firmware is
+    /// refused (NotSupported) and nothing restarts.
     pub const SYSTEM_RESET: u64 = 94;
     pub const OBJECT_INFO: u64 = 77;
     pub const ACCOUNT_RESERVE: u64 = 78;
@@ -435,6 +437,14 @@ impl Error {
             _ => return None,
         })
     }
+}
+
+/// `SYSTEM_RESET` reasons: what the firmware does after the restart.
+pub mod restart {
+    /// Boot as usual.
+    pub const NORMAL: u64 = 0;
+    /// Stop in the bootloader (on a phone, its fastboot screen), as Linux's `reboot bootloader`.
+    pub const BOOTLOADER: u64 = 1;
 }
 
 /// `LOG` flags.
