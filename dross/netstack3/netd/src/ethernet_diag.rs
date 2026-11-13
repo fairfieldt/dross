@@ -31,8 +31,36 @@ pub fn arp(frame: &[u8]) -> Option<Arp> {
 pub struct Witness {
     pub rx: u64,
     pub tx: u64,
+    /// Recent ARP requests by sender address, with their arrival time (ns).
+    requests: [Option<([u8; 4], u64)>; 8],
+    next: usize,
+    pub replies: u64,
+}
+/// One ARP reply this host sent and how long after the request it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub to: [u8; 4],
+    pub latency_ns: u64,
+    pub first: bool,
 }
 impl Witness {
+    /// Note a received ARP request, at `now` (ns).
+    pub fn request(&mut self, frame: &[u8], now: u64) {
+        if let Some(arp) = arp(frame).filter(|a| a.operation == 1) {
+            self.requests[self.next] = Some((arp.sender_ip, now));
+            self.next = (self.next + 1) % self.requests.len();
+        }
+    }
+    /// For a reply this host sends, the time since the request it answers, if seen.
+    pub fn reply(&mut self, frame: &[u8], now: u64) -> Option<Reply> {
+        let arp = arp(frame).filter(|a| a.operation == 2)?;
+        let at = self.requests.iter_mut().filter_map(|r| r.as_mut()).filter(|(ip, _)| *ip == arp.target_ip)
+            .map(|(_, at)| *at).max()?;
+        self.requests.iter_mut().for_each(|r| if r.is_some_and(|(ip, _)| ip == arp.target_ip) { *r = None });
+        let first = self.replies == 0;
+        self.replies += 1;
+        Some(Reply { to: arp.target_ip, latency_ns: now.saturating_sub(at), first })
+    }
     fn record(count: &mut u64, frame: &[u8]) -> Option<Arp> {
         let arp = arp(frame)?;
         let first = *count == 0;
@@ -49,6 +77,26 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reply_latency_pairs_with_the_latest_request_from_that_host() {
+        let mut w = Witness::default();
+        // A reply nobody asked for has no latency.
+        let mut reply = REQUEST;
+        reply[21] = 2;
+        reply[38..42].copy_from_slice(&[192, 0, 2, 1]);
+        assert_eq!(w.reply(&reply, 5), None);
+        w.request(&REQUEST, 1_000);
+        w.request(&REQUEST, 3_000);
+        assert_eq!(w.reply(&reply, 3_500), Some(Reply { to: [192, 0, 2, 1], latency_ns: 500, first: true }));
+        // Each request is answered once.
+        assert_eq!(w.reply(&reply, 9_000), None);
+        w.request(&REQUEST, 10_000);
+        assert_eq!(w.reply(&reply, 10_200).map(|r| (r.latency_ns, r.first)), Some((200, false)));
+        // Other ARP and non-ARP frames are not requests.
+        w.request(&reply, 20_000);
+        w.request(&[0u8; 60], 20_000);
+        assert_eq!(w.reply(&reply, 20_001), None);
+    }
     // RFC826 wire order: Ethernet broadcast, Ethernet/IPv4 sizes6/4,
     // request192.0.2.1 ->192.0.2.2. Fixed bytes are independent of the parser.
     const REQUEST: [u8; 42] = [

@@ -444,6 +444,7 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
+ "ufsd",
 ]
 
 [[package]]

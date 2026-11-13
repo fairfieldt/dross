@@ -317,6 +317,8 @@ pub struct Provider {
 }
 pub struct Daemon {
     pub engine: Engine,
+    /// The first link has a wired driver behind it, rather than being loopback alone.
+    pub wired: bool,
     pub connections: Connections,
     /// Slots of those with a connection deadline.
     pub connecting: Vec<u32>,
@@ -660,6 +662,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     }
     drop(seed);
     let mut daemon = Daemon {
+        wired: matches!(&nic, Transport::Ethernet(_)),
         engine,
         connections,
         connecting,
@@ -878,7 +881,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             }
             batch.clear();
             crate::query::refresh_all(&mut daemon);
-            deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
+            deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX).min(nic.deadline());
             if let Some(manager) = &manager {
                 deadline = deadline.min(manager.deadline());
             }

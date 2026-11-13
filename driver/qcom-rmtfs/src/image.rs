@@ -45,13 +45,23 @@ impl Images {
             return Err(Error::Bounds);
         }
         let image = &self.images[path.index()];
-        for (i, b) in out.iter_mut().enumerate() {
-            let at = offset + i;
-            *b = if image.valid[at / SECTOR] != 0 {
-                image.overlay[at]
+        // A sector at a time: the overlay where it was written, else the baseline (zero past its end). A 2 MiB read
+        // took one lookup and branch per byte before.
+        let mut done = 0;
+        while done < out.len() {
+            let at = offset + done;
+            let n = (SECTOR - at % SECTOR).min(out.len() - done);
+            let dst = &mut out[done..done + n];
+            if image.valid[at / SECTOR] != 0 {
+                dst.copy_from_slice(&image.overlay[at..at + n]);
             } else {
-                image.baseline.get(at).copied().unwrap_or(0)
-            };
+                let have = image.baseline.len().saturating_sub(at).min(n);
+                if have > 0 {
+                    dst[..have].copy_from_slice(&image.baseline[at..at + have]);
+                }
+                dst[have..].fill(0);
+            }
+            done += n;
         }
         Ok(())
     }
@@ -61,5 +71,65 @@ impl Images {
         let image = &mut self.images[path.index()];
         image.overlay[offset..offset + bytes.len()].copy_from_slice(bytes);
         image.valid[offset / SECTOR..(offset + bytes.len()) / SECTOR].fill(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use alloc::vec;
+
+    /// The per-byte rule the sector copy replaced: overlay if the sector was written, else baseline, else zero.
+    fn reference(images: &Images, path: Path, offset: usize, len: usize) -> Vec<u8> {
+        let image = &images.images[path.index()];
+        (offset..offset + len)
+            .map(|at| if image.valid[at / SECTOR] != 0 { image.overlay[at] } else { image.baseline.get(at).copied().unwrap_or(0) })
+            .collect()
+    }
+
+    #[test]
+    fn sector_copies_read_what_the_per_byte_rule_read() {
+        // modemst1-sized baselines, one ending short of a sector boundary.
+        let mut images = Images::new([
+            (0..2 << 20).map(|b| (b % 251) as u8).collect(),
+            (0..(2 << 20) - 300).map(|b| (b % 241) as u8).collect(),
+            vec![7; 4096],
+            vec![9; 512],
+        ])
+        .unwrap();
+        images.sector(Path::Fs1, 1024, &[0xaa; 1536]);
+        images.sector(Path::Fs2, (2 << 20) - 512, &[0xbb; 512]);
+        let mut seed = 12345u64;
+        let mut next = |m: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % m
+        };
+        for path in [Path::Fs1, Path::Fs2, Path::Fsg, Path::Fsc] {
+            for _ in 0..200 {
+                let offset = next(3 << 20);
+                let len = next(70_000).min(IMAGE_LIMIT - offset);
+                let mut out = vec![0x55; len];
+                images.read(path, offset, &mut out).unwrap();
+                assert_eq!(out, reference(&images, path, offset, len), "{path:?} {offset:#x}+{len:#x}");
+            }
+        }
+        let mut out = vec![0; 1];
+        assert_eq!(images.read(Path::Fs1, IMAGE_LIMIT, &mut out), Err(Error::Bounds));
+    }
+
+    /// The 6T modem's first request, 0xffe sectors from sector 2, as a timed copy (printed, not asserted: host speed
+    /// is not the phone's). On the phone the kernel reports the same step as `prepare` in its file request line.
+    #[test]
+    fn a_2_mib_read_costs_this_much_on_the_host() {
+        let images = Images::new(core::array::from_fn(|_| vec![1; 2 << 20])).unwrap();
+        let mut out = vec![0; 0xffe * 512];
+        let started = std::time::Instant::now();
+        images.read(Path::Fs1, 0x400, &mut out).unwrap();
+        let sector = started.elapsed();
+        let started = std::time::Instant::now();
+        let old = reference(&images, Path::Fs1, 0x400, out.len());
+        let byte = started.elapsed();
+        assert_eq!(old, out);
+        std::println!("2 MiB image read: sector copies {sector:?}, per-byte rule {byte:?}");
     }
 }

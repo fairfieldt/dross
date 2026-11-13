@@ -16,12 +16,14 @@ pub struct Reply {
 }
 /// The actual scoped kernel owner checks current process/MSS epoch, power,
 /// watchdog and finite guard. All offsets are private buffer-relative ranges.
-/// begin/end bound one operation; implementations cap chunks to64KiB/250ms.
+/// begin/end bound one operation; implementations cap chunks to 64 KiB and the operation to a fixed window (1 s).
 pub trait Memory {
     fn begin(&mut self) -> Result<()>;
     fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<()>;
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()>;
     fn end(&mut self) -> Result<()>;
+    /// The service passed a step of the current request (its name), for an owner that times them. No effect by default.
+    fn mark(&mut self, _step: &'static str) {}
 }
 /// Cached protocol metadata only, never file contents or IOVEC payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

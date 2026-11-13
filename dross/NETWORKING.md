@@ -35,6 +35,13 @@ channel describe message access; they do not authorize every networking operatio
 An accepted connection grants access to that connection, not the listener or its
 network factory.
 
+Any factory connection may also ask which links the service drives (`NETWORK_LINKS`, ordinal 4, empty
+request). The reply is a `u32` count (0 to 2), then 16 bytes for each link: kind `u8` (0 wired, 1 the
+second link, Wi-Fi), flags `u8` (bit 0 up, bit 1 has an IPv4 address, bit 2 carries the default route,
+bit 3 is the link name lookups follow), `u16` zero, the IPv4 address, its prefix length `u8`, and 7
+zero bytes. A wired link is listed only when a wired driver is attached. It is read-only and grants
+nothing. `Network::links` in `user/rt` is the client call; the desktop's wired-network icon uses it.
+
 A network realm contains its interfaces, local addresses and routes. Loopback is
 local to that realm. A wildcard listen address means the addresses in that realm.
 Production delegation should also constrain destinations, listen addresses and

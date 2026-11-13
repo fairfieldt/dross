@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The kernel's GENI4 register fence for the speaker amplifier bus: the
 //! controller set-up the qcom-geni engine performs (inventory, Linux FIFO-mode
-//! selection, attach), 2-byte MAX98927 register pointers the tone path reads
-//! and 3-byte writes from `max98927::tone_write_allowed`, nothing else. Pure;
-//! the kernel's register adapter asks it before every access. `tests/
-//! speaker_bus.rs` runs the real qcom-geni engine and the tone set-up through it.
-use crate::max98927;
+//! selection, attach), then per amplifier: for the OnePlus 6's MAX98927 at
+//! 0x3a, 2-byte register pointers the tone path reads and 3-byte writes from
+//! `max98927::tone_write_allowed`; for the 6T's TFA9894 at 0x34, the 1-byte
+//! pointer of REVISIONNUMBER and a 2-byte read, nothing else. Pure; the
+//! kernel's register adapter asks it before every access. `tests/
+//! speaker_bus.rs` runs the real qcom-geni engine through it.
+use crate::{max98927, tfa9894};
 
 pub const STATUS: u32 = 0x40;
 pub const DMA_MODE: u32 = 0x258;
@@ -17,12 +19,24 @@ pub fn read_allowed(offset: u32) -> bool {
     [0x28, 0x40, 0x48, 0x64, 0x68, 0x7c, 0x258, 0x610, 0x780, 0x800, 0x804, 0xe18, 0xe24, 0xe28, 0xe30]
         .contains(&offset)
 }
-fn fifo_word(value: u32, tx: u32) -> bool {
+/// The amplifier on the bus, from the board's admitted tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Amp {
+    #[default]
+    Max98927,
+    Tfa9894,
+}
+/// GENI M_CMD words: write (opcode 1) with the stop held, and read (opcode 2).
+const fn command(opcode: u32, address: u8, hold: bool) -> u32 {
+    opcode << 27 | (address as u32) << 9 | if hold { 1 << 2 } else { 0 }
+}
+fn fifo_word(amp: Amp, value: u32, tx: u32) -> bool {
     let [hi, lo, data, top] = value.to_le_bytes();
     let register = u16::from_be_bytes([hi, lo]);
-    match tx {
-        2 => data == 0 && top == 0 && max98927::tone_read_allowed(register),
-        3 => top == 0 && max98927::tone_write_allowed(register, data),
+    match (amp, tx) {
+        (Amp::Max98927, 2) => data == 0 && top == 0 && max98927::tone_read_allowed(register),
+        (Amp::Max98927, 3) => top == 0 && max98927::tone_write_allowed(register, data),
+        (Amp::Tfa9894, 1) => lo == 0 && data == 0 && top == 0 && tfa9894::probe_read_allowed(hi),
         _ => false,
     }
 }
@@ -30,6 +44,7 @@ fn fifo_word(value: u32, tx: u32) -> bool {
 /// the values read back before read-modify-writes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fence {
+    amp: Amp,
     tx: u32,
     rx: u32,
     cgc: Option<u32>,
@@ -37,6 +52,9 @@ pub struct Fence {
     dma_mode: Option<u32>,
 }
 impl Fence {
+    pub fn new(amp: Amp) -> Self {
+        Self { amp, ..Self::default() }
+    }
     /// Record a completed read.
     pub fn read(&mut self, offset: u32, value: u32) {
         match offset {
@@ -63,8 +81,11 @@ impl Fence {
             0x7c => value == 0,
             0x48 => value == 0x21,
             0x278 => value == 5 << 20 | 12 << 10 | 24,
-            0x26c => value == 2 || value == 3,
-            0x270 => value == 1,
+            0x26c => match self.amp {
+                Amp::Max98927 => value == 2 || value == 3,
+                Amp::Tfa9894 => value == 1,
+            },
+            0x270 => value == if self.amp == Amp::Tfa9894 { 2 } else { 1 },
             0x80c => value <= 1,
             0x810 => value == 1,
             0x814 => value == 16,
@@ -72,9 +93,20 @@ impl Fence {
             0x618 => true,
             0xe1c => value == 4,
             0x604 => value == 2,
-            // write with hold (register pointer), plain write, read; slave 0x3a only
-            0x600 => value == 0x08007404 && tx == 2 || value == 0x08007400 && tx == 3 || value == 0x10007400 && rx == 1,
-            0x700 => fifo_word(value, tx),
+            // MAX98927 (0x3a only): write with hold (register pointer), plain write, read.
+            // TFA9894 (0x34 only): write with hold (register pointer), 2-byte read.
+            0x600 => match self.amp {
+                Amp::Max98927 => {
+                    value == command(1, max98927::ADDRESS, true) && tx == 2
+                        || value == command(1, max98927::ADDRESS, false) && tx == 3
+                        || value == command(2, max98927::ADDRESS, false) && rx == 1
+                }
+                Amp::Tfa9894 => {
+                    value == command(1, tfa9894::ADDRESS, true) && tx == 1
+                        || value == command(2, tfa9894::ADDRESS, false) && rx == 2
+                }
+            },
+            0x700 => fifo_word(self.amp, value, tx),
             _ => false,
         };
         if allowed {
