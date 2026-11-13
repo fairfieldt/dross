@@ -10,9 +10,10 @@ use crate::{
     api, external, m,
     model::{self, Model, Target, View},
     net::Job,
+    read,
     reddit::{self, Link},
     request::{Answer, CommentSort, Failure, Reply, Request, SearchSort, Sort, Top, Vote},
-    rows, thread_doc,
+    rows, store, thread_doc,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -49,12 +50,10 @@ pub const HEIGHT: u32 = 680;
 pub const MIN_WIDTH: u32 = 640;
 pub const MIN_HEIGHT: u32 = 420;
 
-/// The groups pane's width to start, and what its bar leaves it (1.3).
-const GROUPS_WIDTH: u32 = 170;
+/// How far the groups pane's bar can be dragged either way (1.3). What it starts at is
+/// the settings' business (2.6).
 const GROUPS_LEAST: u32 = 120;
 const GROUPS_MOST: u32 = 320;
-/// The post list starts 220 px tall, over the reading pane (1.3).
-const LIST_HEIGHT: u32 = 220;
 /// The row above the list, the status line, and the room between them: what the window
 /// spends before the list and the reading pane divide the rest (1.3). The bar is where a
 /// person corrects the estimate.
@@ -178,6 +177,12 @@ pub struct App {
     go_to: Option<go_to::GoTo>,
     /// The Server dialog, while it's open (1.11).
     server: Option<server::Server>,
+    /// Whether read posts are hidden. It is the window's rather than a list's, because
+    /// every list a person opens while it's on is hidden the same way (1.9, 2.6).
+    hide_read: bool,
+    /// How each group was being read when it was last left (2.6). What's opened again is
+    /// read that way rather than the way it starts by itself.
+    remembered: BTreeMap<String, (Sort, Top)>,
     /// The Keys window, while it's open (1.9). The program is told to open it and the
     /// driver opens it, because it's a window of its own.
     want_keys: bool,
@@ -208,6 +213,8 @@ pub struct App {
 
 struct Ids {
     menu: Id<MenuBar>,
+    panes: Id<Split>,
+    parts: Id<Split>,
     groups: Id<Pane>,
     groups_frame: Id<Frame>,
     list_frame: Id<Frame>,
@@ -240,7 +247,7 @@ impl App {
         ui.set_flex(body, 1);
         let panes = ui.add(
             body,
-            Split::side_by_side(GROUPS_WIDTH)
+            Split::side_by_side(store::GROUPS_WIDTH)
                 .limits(GROUPS_LEAST, GROUPS_MOST)
                 .label(m::list_groups()),
         );
@@ -287,7 +294,8 @@ impl App {
         // is the height 1.3 starts it at.
         let parts = ui.add(
             side,
-            Split::new(height.saturating_sub(LIST_HEIGHT + CHROME)).limits(READING_LEAST, u32::MAX),
+            Split::new(height.saturating_sub(store::LIST_HEIGHT + CHROME))
+                .limits(READING_LEAST, u32::MAX),
         );
         ui.set_flex(parts, 1);
 
@@ -356,6 +364,8 @@ impl App {
             found_words: String::new(),
             go_to: None,
             server: None,
+            hide_read: false,
+            remembered: BTreeMap::new(),
             want_keys: false,
             keys_window: None,
             address: None,
@@ -367,6 +377,8 @@ impl App {
             menu_labels: menus::Labels::default(),
             ids: Ids {
                 menu,
+                panes,
+                parts,
                 groups,
                 groups_frame,
                 list_frame,
@@ -417,6 +429,30 @@ impl App {
     /// program or a test that needs to say where the walking has got to.
     pub fn found(&self) -> (usize, Option<usize>) {
         (self.hits.len(), self.hit)
+    }
+
+    /// What has been read, as the last run left it (2.6). This is the model's own record,
+    /// and the window is told about it once, before anything is asked.
+    pub fn load_read(&mut self, said: &str) {
+        self.model.read = read::Read::load(said);
+    }
+
+    /// What to write down of what has been read (2.6). Says nothing when nothing has
+    /// changed since it was last written.
+    pub fn save_read(&self) -> Option<String> {
+        self.model.read.changed().then(|| self.model.read.save())
+    }
+
+    /// That what has been read was written down (2.6). The window doesn't know when that
+    /// happens — the program does — and this is what stops it asking again.
+    pub fn read_saved(&mut self) {
+        self.model.read.saved();
+    }
+
+    /// The sort row's two choices: how a group is being read, and over what period. For
+    /// a program or a test that needs to use them (1.5).
+    pub fn sort_row(&self) -> (Id<Select>, Id<Select>) {
+        (self.ids.sort, self.ids.top)
     }
 
     /// Whether the Keys window has been asked for. Taken, so it's opened once (1.9).
@@ -1026,6 +1062,7 @@ impl App {
     /// Hide read posts (1.5). The list is built again from what's already here: the
     /// posts aren't missing, they're read, so nothing is asked for.
     fn set_hide_read<B: Backend>(&mut self, ui: &mut Ui<B>, hiding: bool) {
+        self.hide_read = hiding;
         if let Some(list) = self.model.list.as_mut() {
             list.hide_read = hiding;
         }
@@ -1241,7 +1278,6 @@ impl App {
         let Some(request) = view.request(None) else {
             return;
         };
-        let hide = self.model.list.as_ref().is_some_and(|list| list.hide_read);
         if !self.searching {
             // `/` was never pressed; the row comes up with the results.
             self.searching = true;
@@ -1251,9 +1287,6 @@ impl App {
         }
         self.held = self.model.list.take();
         self.model.search(view);
-        if let Some(list) = self.model.list.as_mut() {
-            list.hide_read = hide;
-        }
         self.error = None;
         self.ask(request);
         self.refresh(ui);
@@ -1385,6 +1418,73 @@ impl App {
             return;
         }
         self.server = server::open(ui, self.address.as_deref());
+    }
+
+    /// What the last run left (2.6): where to ask, how the panes were set, what was
+    /// hidden, and where the window was. The read state is the model's own and is given
+    /// to it directly, from `read::Read::load`.
+    ///
+    /// This is called before anything is asked: the address decides what an address means,
+    /// and the group is opened as soon as there is one. With no address at all the person
+    /// is asked for one, and nothing goes out until they say (1.11).
+    pub fn restore<B: Backend>(&mut self, ui: &mut Ui<B>, said: &store::Settings) {
+        self.address = said.server.clone();
+        self.hide_read = said.hide_read;
+        if let Some(list) = self.model.list.as_mut() {
+            list.hide_read = said.hide_read;
+        }
+        self.remembered = said.sorts.clone();
+        // The panes keep what they can of what was asked for: a window that has been
+        // made smaller since takes less of it, and the split says so itself.
+        let groups = said.groups_width;
+        ui.update(self.ids.panes, |panes, _| panes.set_position(groups));
+        let list = said.list_height;
+        let room = self
+            .pane_size(ui, self.ids.parts.into())
+            .map_or(0, |(_, height)| height);
+        ui.update(self.ids.parts, |panes, _| {
+            panes.set_position(room.saturating_sub(list))
+        });
+        if let Some(name) = &said.group {
+            // The group is where the window was, and it is opened rather than waited for:
+            // nothing else is opened on its account of where it is (1.4).
+            self.opened = true;
+            self.open_target(ui, Some(Target::Group(name.clone())));
+        } else if self.address.is_none() {
+            self.open_server(ui);
+        }
+    }
+
+    /// What to write down for the next run (2.6). Whoever writes it writes these bytes
+    /// whole to a temporary name and renames them (2.6); the window only says what they
+    /// would say now.
+    pub fn settings<B: Backend>(&self, ui: &mut Ui<B>) -> store::Settings {
+        let mut sorts = self.remembered.clone();
+        // The group being read is read the way it is being read now.
+        if let Some(View::Group { name, sort, t }) = self.view() {
+            sorts.insert(name.clone(), (*sort, *t));
+        }
+        // A person's posts aren't a group, and aren't written as one.
+        let group = match self.view() {
+            Some(View::Group { name, .. }) => Some(name.clone()),
+            _ => None,
+        };
+        let list =
+            self.pane_size(ui, self.ids.parts.into())
+                .map_or(store::LIST_HEIGHT, |(_, height)| {
+                    height
+                        .saturating_sub(ui.get(self.ids.parts).map_or(0, |panes| panes.position()))
+                });
+        store::Settings {
+            server: self.address.clone(),
+            group,
+            sorts,
+            hide_read: self.hide_read,
+            groups_width: ui
+                .get(self.ids.panes)
+                .map_or(store::GROUPS_WIDTH, |panes| panes.position()),
+            list_height: list,
+        }
     }
 
     /// Where to ask, as the program said it at start — from its own files, or from the
@@ -1890,21 +1990,30 @@ impl App {
         if self.view().and_then(View::target).as_ref() == Some(&target) {
             return;
         }
+        let mut view = target.view();
+        // A group is read the way it was when it was last left (2.6).
+        if let View::Group { name, sort, t } = &mut view
+            && let Some((was, was_t)) = self.remembered.get(name.as_str()).copied()
+        {
+            *sort = was;
+            *t = was_t;
+        }
         // A place the person chose is one the window has been (1.9); going back to a
         // place isn't, or back would never get anywhere.
         if !self.revisiting {
-            self.history.visit(Place::List(target.view()));
+            self.history.visit(Place::List(view.clone()));
         }
-        self.show_view(ui, target.view());
+        self.show_view(ui, view);
     }
 
     /// Opens a list: a group, a person's posts, or what a search found (1.4, 1.10).
     /// What a search is isn't a place a row points at, so it's opened by its view.
     fn show_view<B: Backend>(&mut self, ui: &mut Ui<B>, view: View) {
-        let asking = match view.target() {
-            Some(target) => self.model.open(&target),
-            None => self.model.search(view),
-        };
+        let asking = self.model.open_view(view);
+        // A list that comes up is hidden the way the window is set (1.9).
+        if let Some(list) = self.model.list.as_mut() {
+            list.hide_read = self.hide_read;
+        }
         self.asking_for(asking);
         self.refresh(ui);
     }
@@ -2332,6 +2441,13 @@ impl App {
 
     /// How wide a control is, as the last frame laid it out. Before the first there is
     /// nothing to measure against, and no title is known to be cut.
+    fn pane_size<B: Backend>(&self, ui: &mut Ui<B>, pane: AnyId) -> Option<(u32, u32)> {
+        ui.describe()
+            .iter()
+            .find(|info| info.id == pane)
+            .map(|info| (info.rect.w, info.rect.h))
+    }
+
     fn pane_width<B: Backend>(&self, ui: &mut Ui<B>, pane: AnyId) -> Option<u32> {
         ui.describe()
             .iter()

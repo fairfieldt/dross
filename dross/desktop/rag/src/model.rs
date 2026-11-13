@@ -1315,9 +1315,17 @@ impl Model {
     /// goes into `Other` if it belongs there (1.4). The thread is left as it is —
     /// 1.5 says nothing about closing it when the list moves on.
     pub fn open(&mut self, target: &Target) -> Option<request::Request> {
-        let view = target.view();
+        self.open_view(target.view())
+    }
+
+    /// That the user went somewhere, said as the view rather than the place: a group is
+    /// read the way it was last left (2.6), which is only in the view. A search is a
+    /// list like any other, and comes here the same way (1.10).
+    pub fn open_view(&mut self, view: View) -> Option<request::Request> {
         let asking = view.request(None)?;
-        self.groups.opened(target);
+        if let Some(target) = view.target() {
+            self.groups.opened(&target);
+        }
         self.generation += 1;
         self.list = Some(List::new(view, self.generation));
         Some(asking)

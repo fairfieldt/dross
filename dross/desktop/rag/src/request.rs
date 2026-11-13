@@ -137,6 +137,7 @@ pub enum Sort {
     Best,
 }
 impl Sort {
+    /// The word the server is asked with, and the one the settings file keeps (1.5, 2.6).
     pub fn param(self) -> &'static str {
         match self {
             Sort::Hot => "hot",
@@ -145,6 +146,18 @@ impl Sort {
             Sort::Rising => "rising",
             Sort::Best => "best",
         }
+    }
+
+    /// The sort a word asks for, from the settings file (2.6). Anything else is no sort.
+    pub fn from_param(words: &str) -> Option<Self> {
+        Some(match words {
+            "hot" => Sort::Hot,
+            "new" => Sort::New,
+            "top" => Sort::Top,
+            "rising" => Sort::Rising,
+            "best" => Sort::Best,
+            _ => return None,
+        })
     }
 }
 
@@ -168,6 +181,19 @@ impl Top {
             Top::Year => "year",
             Top::All => "all",
         }
+    }
+
+    /// The period a word asks for, from the settings file (2.6).
+    pub fn from_param(words: &str) -> Option<Self> {
+        Some(match words {
+            "hour" => Top::Hour,
+            "day" => Top::Day,
+            "week" => Top::Week,
+            "month" => Top::Month,
+            "year" => Top::Year,
+            "all" => Top::All,
+            _ => return None,
+        })
     }
 }
 

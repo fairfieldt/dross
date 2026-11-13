@@ -17,18 +17,95 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sync::channel, sys};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{self as files},
+    sync::channel,
+    sys,
+};
 use oscar_http::{native::NativeNetwork, socks::Socks5};
 use oscar_intl::Intl;
 use oscar_rag::{
     App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH,
     net::{Client, Net},
+    store,
 };
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_ui::{AnyWindow, Event, Ui, UiOptions};
 use oscar_ui_native::{Waker, WindowBackend, preferences};
+
+/// The program's own files (2.6). What it remembers goes in them; with no `files` grant
+/// there is nowhere to put it, and it lasts for the session (1.11).
+struct Keeping {
+    at: Option<files::Directory>,
+}
+
+impl Keeping {
+    /// The files directory, if the launcher gave one. One that can't be talked to is the
+    /// same as none: there is nowhere to keep anything.
+    fn open(b: &Bootstrap) -> Self {
+        Self {
+            at: b.handle("files").and_then(|handle| {
+                // SAFETY: the bootstrap gave this one handle to this program.
+                files::Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok()
+            }),
+        }
+    }
+
+    /// What's in one of its files, if it can be read. A file that isn't there, or that
+    /// can't be opened, says the same thing as a first run (2.6).
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        let mut file = self
+            .at
+            .as_mut()?
+            .open(&at(name), files::open_flags::READ, soon())
+            .ok()?;
+        // What a settings file can be, at most. The read state is bounded by the posts it
+        // keeps (2.6); this is room for every one of them said at its longest.
+        file.read_to_end(1 << 20, soon()).ok()
+    }
+
+    /// Writes one whole, to a name beside the real one, and renames it (2.6). A file
+    /// that was only half-written is a file the next run reads as broken, and a broken
+    /// file is one that gets ignored: nothing must ever be half-there.
+    fn write(&mut self, name: &str, bytes: &[u8]) {
+        let Some(dir) = self.at.as_mut() else {
+            return;
+        };
+        // The folder is made the first time anything is kept, and already being there is
+        // not a reason to stop.
+        let _ = dir.create_directory(store::DIR, soon());
+        let temp = format!("{}/{}.tmp", store::DIR, name);
+        let flags =
+            files::open_flags::CREATE | files::open_flags::TRUNCATE | files::open_flags::WRITE;
+        let Ok(mut file) = dir.open(&temp, flags, soon()) else {
+            return;
+        };
+        if file.write_all(0, bytes, soon()).is_err() {
+            return;
+        }
+        // Saying the bytes are there is what the rename is for.
+        let _ = file.sync(soon());
+        let _ = dir.rename(&temp, &at(name), soon());
+    }
+}
+
+/// Where one of the program's files is, under its own folder (2.6).
+fn at(name: &str) -> String {
+    format!("{}/{}", store::DIR, name)
+}
+
+/// A moment to wait for the file service. It is a disk; nothing else in the program
+/// depends on how long it takes (2.6).
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(10))
+}
 
 /// Unix time at boot, from `epoch`. Nothing is said about age without it (2.5).
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +204,16 @@ fn main(bootstrap: Handle) -> i32 {
 
     let mut app = App::build(&mut ui, height);
     app.set_clock(now());
+    // What the last run left, if there is somewhere to have left it (2.6).
+    let mut keep = Keeping::open(&b);
+    let said = keep.read(store::SETTINGS).unwrap_or_default();
+    let settings = store::Settings::parse(&said);
+    let read = keep.read(store::READ).unwrap_or_default();
+    app.restore(&mut ui, &settings);
+    // The read state is the model's own; it is given to it once, before anything asks (2.6).
+    if let Ok(text) = core::str::from_utf8(&read) {
+        app.load_read(text);
+    }
     // Where qoi is, if the launcher knows. Without it every ask says what it couldn't
     // reach, and File > Server is where a person puts it (1.11).
     let tls = b.handle("ca").is_some();
@@ -147,6 +234,8 @@ fn main(bootstrap: Handle) -> i32 {
     send(&mut app, &net);
     let _ = ui.frame();
     println!("rag: ready");
+    // What the person is reading, and when it was last written down (2.6).
+    let mut next_save = 0;
     // A picture a person clicked is a window of its own, and stays open beside this one (1.7).
     let mut picture: Option<Ui<WindowBackend>> = None;
     // So is the list of keys (1.9).
@@ -213,14 +302,38 @@ fn main(bootstrap: Handle) -> i32 {
             keys = None;
         }
         send(&mut app, &net);
+        // Where to ask from now on, if the person named another server (1.11). What is
+        // already on its way keeps the address it was asked at.
+        if let Some(Some(where_)) = app.take_address() {
+            net.set_address(where_);
+        }
+        // What has been read is written at most every 10 seconds while it keeps changing,
+        // and again on the way out (2.6).
+        if app.closed || next_save <= sys::clock() {
+            save(&mut app, &mut keep, &mut next_save);
+        }
         if app.closed {
             break;
         }
     }
     println!("rag: closed");
+    // Where the window was, and how it was set, is what the next run starts from (2.6).
+    let settings = app.settings(&mut ui);
+    keep.write(store::SETTINGS, &settings.bytes());
     // The thread stops when this goes, and nothing is left waiting for an answer.
     drop(net);
     0
+}
+
+/// What has been read, written down if there's anything new to say (2.6). The next
+/// chance to is 10 seconds away from this one, whether or not this one had anything.
+fn save(app: &mut App, keep: &mut Keeping, next: &mut u64) {
+    let Some(text) = app.save_read() else {
+        return;
+    };
+    keep.write(store::READ, text.as_bytes());
+    app.read_saved();
+    *next = sys::clock() + 10_000_000_000;
 }
 
 /// What the window has decided to ask, to the thread that asks it.

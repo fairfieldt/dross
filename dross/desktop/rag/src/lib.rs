@@ -19,6 +19,7 @@ pub mod read;
 pub mod reddit;
 pub mod request;
 pub mod rows;
+pub mod store;
 pub mod thread_doc;
 pub mod window;
 

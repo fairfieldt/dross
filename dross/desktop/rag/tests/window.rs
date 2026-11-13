@@ -17,6 +17,7 @@ use oscar_rag::{
 use oscar_rag::{
     model::View,
     request::{SearchSort, Sort, Top, UserSort},
+    store::Settings,
 };
 use oscar_text::TextSystem;
 use oscar_ui::{
@@ -2086,4 +2087,88 @@ fn escape_leaves_the_find_field_and_the_thread_alone() {
     assert!(!row_shown(&mut ui), "the field is put away");
     assert!(says(&mut ui, "Or move it."));
     assert!(app.found().0 == 0, "the matches go with the field");
+}
+
+// --- What the program keeps between runs (2.6) ---
+
+#[test]
+fn the_window_starts_again_from_what_it_wrote() {
+    // One run: a group opened, read ones hidden, a post read, and the group being read
+    // by Top (1.5, 1.9). A clock is what says a post was read at a time (2.5).
+    let (mut ui, mut app) = with_posts();
+    app.set_clock(Some(AFTER));
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    let (sort, _) = app.sort_row();
+    app.handle(&mut ui, Event::RowChosen(sort.into(), 2));
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        asked.contains(&Request::Listing {
+            group: "rust".into(),
+            sort: Sort::Top,
+            t: Top::All,
+            after: None,
+        }),
+        "{asked:?}"
+    );
+    hold(&mut ui, &mut app, Key::Character('h'), Mods::default());
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    server(&mut ui, &mut app);
+    // What the files would hold. These bytes are all the next run is given (2.6).
+    let settings = Settings::parse(&app.settings(&mut ui).bytes());
+    let read = app.save_read().expect("a post was read");
+    assert!(settings.hide_read, "read ones are hidden");
+    assert_eq!(settings.group.as_deref(), Some("rust"));
+    assert_eq!(settings.sort_of("rust"), Some((Sort::Top, Top::All)));
+
+    // The next run, from those bytes and nothing else.
+    let (mut ui, mut app) = opened();
+    app.restore(&mut ui, &settings);
+    app.load_read(&read);
+    let asked = server(&mut ui, &mut app);
+    // The same group, read the same way (2.6).
+    assert!(
+        asked.contains(&Request::Listing {
+            group: "rust".into(),
+            sort: Sort::Top,
+            t: Top::All,
+            after: None,
+        }),
+        "{asked:?}"
+    );
+    let said = status(&mut ui);
+    assert!(said.contains("rust"), "{said}");
+    // And the post that was read is still known to have been read, so it is still
+    // hidden from a list that hides read ones.
+    assert_eq!(posts(&mut ui), 2, "{:?}", rows(&mut ui, "Posts"));
+}
+
+#[test]
+fn a_window_with_nothing_to_read_starts_where_it_was_not_told() {
+    // With no files, the person is asked where qoi is before anything else is (1.11).
+    let (mut ui, mut app) = opened();
+    app.restore(&mut ui, &Settings::default());
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_some(), "the Server dialog is what asks");
+    assert!(
+        pending(&mut app).is_empty(),
+        "nothing goes out without an address"
+    );
+    // And with an address but no group, the window waits for the account as it always
+    // has, and opens the front page or r/all when it knows (1.4).
+    let (mut ui, mut app) = opened();
+    app.restore(
+        &mut ui,
+        &Settings {
+            server: Some("rd.tdf.sh".into()),
+            ..Default::default()
+        },
+    );
+    // The program asks what it asks at start, whatever the files said (2.6).
+    app.start();
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_none(), "it was told where to ask");
+    assert_eq!(app.address(), Some("rd.tdf.sh"));
+    let asked = server(&mut ui, &mut app);
+    assert!(asked.contains(&Request::Me), "{asked:?}");
 }
