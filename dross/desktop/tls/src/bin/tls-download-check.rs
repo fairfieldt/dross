@@ -90,7 +90,7 @@ fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).unwrap();
     let _ = sys::close(bootstrap);
     EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
-    let bytes = b.value_u64("bytes").unwrap_or(16 << 20);
+    let bytes = b.value_u64("bytes").unwrap_or(10_000_000);
     let rounds = b.value_u64("rounds").unwrap_or(3);
     let result = (|| -> Result<(), String> {
         let config = oscar_tls::config(&roots(b.handle("ca").ok_or("no ca")?).ok_or("ca memory")?, now)?;

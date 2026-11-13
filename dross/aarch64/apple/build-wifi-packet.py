@@ -33,9 +33,9 @@ WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wi
 WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
 CHECKS = {
     'http': 'native wifi-http-check @wifiview=view @wifiresolver=resolver',
-    # 1 KiB to time the handshake, then three 16 MiB downloads.
+    # 1 KiB to time the handshake, then three 10 MB downloads (speed.cloudflare.com refuses over 10 MiB).
     'tls': ('native tls-download-check @wifiview=view @wifiresolver=resolver @module/tls-roots.pem=ca '
-            '%epoch=$boot-epoch %bytes=16777216 %rounds=3'),
+            '%epoch=$boot-epoch %bytes=10000000 %rounds=3'),
 }
 TLS_ROOTS = ROOT / 'dross/desktop/lichess/ca/roots.pem'  # GTS Root R4, speed.cloudflare.com's root
 
