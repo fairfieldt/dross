@@ -205,7 +205,8 @@ impl Captures {
                     session.capturing = false;
                     session.queue.clear();
                 }
-                CAPTURE_READ if !session.capturing => reply.status = Error::BadState as i32,
+                // Not started.
+                CAPTURE_READ if !session.capturing => reply.status = Error::ShouldWait as i32,
                 CAPTURE_READ => {
                     let frames = (session.queue.len() / channels).min(request.value as usize);
                     samples.reserve(frames * channels * 2);
@@ -284,7 +285,7 @@ mod tests {
         // Nothing is queued for anyone before a start.
         captures.push(&[1, 2, 3]);
         let reply = captures.handle(1, request(CAPTURE_READ, 16));
-        assert_eq!(Reply::decode(&reply).unwrap().0.status, Error::BadState as i32);
+        assert_eq!(Reply::decode(&reply).unwrap().0.status, Error::ShouldWait as i32);
         captures.handle(1, request(CAPTURE_START, 0));
         assert_eq!(captures.capturing(), 1);
         captures.push(&[1, 2, 3, 4, 5, 6]);

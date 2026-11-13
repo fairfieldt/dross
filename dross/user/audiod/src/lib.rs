@@ -6,6 +6,7 @@ pub mod corb;
 pub mod hdmi;
 pub mod pcm;
 pub mod protection;
+pub mod capture;
 pub mod stream;
 
 pub const RATE: u32 = 48_000;
