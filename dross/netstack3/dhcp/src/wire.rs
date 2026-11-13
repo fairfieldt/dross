@@ -21,6 +21,8 @@ pub struct Reply {
     pub server: [u8; 4],
     pub mask: Option<[u8; 4]>,
     pub router: Option<[u8; 4]>,
+    /// The first two DNS servers named, in the server's order of preference.
+    pub dns: [Option<[u8; 4]>; 2],
     pub lease_seconds: Option<u32>,
     pub renew_seconds: Option<u32>,
     pub rebind_seconds: Option<u32>,
@@ -109,7 +111,7 @@ pub fn build(mac: [u8; 6], r: &Request) -> Vec<u8> {
         option(&mut b, 54, &server);
     }
     if r.message != Message::Decline {
-        option(&mut b, 55, &[1, 3, 51, 58, 59]);
+        option(&mut b, 55, &[1, 3, 6, 51, 58, 59]);
         option(&mut b, 57, &576u16.to_be_bytes());
     }
     b.push(255);
@@ -205,6 +207,19 @@ fn options(region: &[u8], found: &mut Options) -> Result<bool, Error> {
                 }
                 found.router = Some(ip);
             }
+            6 => {
+                if n == 0 || n % 4 != 0 {
+                    return Err(Error::Malformed);
+                }
+                // RFC 3396: a long option may come in parts, each continuing the last.
+                for server in value.chunks_exact(4) {
+                    let ip: [u8; 4] = server.try_into().unwrap();
+                    // A bad entry is skipped rather than refusing the lease: the address is what matters most.
+                    if let Some(slot) = found.dns.iter_mut().find(|s| s.is_none()).filter(|_| ip_valid(ip)) {
+                        *slot = Some(ip);
+                    }
+                }
+            }
             51 => {
                 if found.lease.is_some() {
                     return Err(Error::Malformed);
@@ -234,6 +249,7 @@ struct Options {
     server: Option<[u8; 4]>,
     mask: Option<[u8; 4]>,
     router: Option<[u8; 4]>,
+    dns: [Option<[u8; 4]>; 2],
     lease: Option<u32>,
     renew: Option<u32>,
     rebind: Option<u32>,
@@ -295,6 +311,7 @@ pub fn parse(b: &[u8], mac: [u8; 6], xid: u32) -> Result<Option<Reply>, Error> {
         server,
         mask: found.mask,
         router: found.router,
+        dns: found.dns,
         lease_seconds: found.lease,
         renew_seconds: found.renew,
         rebind_seconds: found.rebind,

@@ -1511,7 +1511,7 @@ fn main(boot: Handle) -> i32 {
     if sys::channel_bind(block, ready, 1).is_err() {
         return 1;
     }
-    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), b.value("assets-root"), b.value("assets-only") == Some("1"), !readonly, ready) {
+    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), b.value("assets-root"), b.value("assets-only") == Some("1"), !readonly, b.value("wifi-root"), ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

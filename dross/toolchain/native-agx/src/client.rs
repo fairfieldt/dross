@@ -15,6 +15,16 @@ pub(crate) struct Received<M> {
 pub(crate) trait Transport: Send + Sync {
     type Memory: Send + Sync;
     fn exchange(&self, packet: &Encoded, deadline_ns: u64) -> Result<Received<Self::Memory>>;
+    /// As `exchange`, transferring a duplicate of the raw Memory handle `import`
+    /// after the reply channel (a BoImport).
+    fn exchange_import(
+        &self,
+        _packet: &Encoded,
+        _import: u32,
+        _deadline_ns: u64,
+    ) -> Result<Received<Self::Memory>> {
+        Err(Error::UNSUPPORTED)
+    }
     fn memory_size(&self, memory: &Self::Memory) -> Result<u64>;
     fn clock(&self) -> u64;
 }
@@ -38,6 +48,7 @@ fn exchange<T: Transport>(
     next: &AtomicU64,
     request: Request,
     deadline_limit: Option<u64>,
+    import: Option<u32>,
 ) -> Result<(Reply, Option<T::Memory>)> {
     let request_id = next
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -61,7 +72,10 @@ fn exchange<T: Transport>(
         request,
     })
     .map_err(crate::input_error)?;
-    let received = transport.exchange(&packet, deadline)?;
+    let received = match import {
+        Some(memory) => transport.exchange_import(&packet, memory, deadline)?,
+        None => transport.exchange(&packet, deadline)?,
+    };
     let header = wire::Header::decode(&received.bytes).map_err(codec)?;
     if header.attachment_count() != usize::from(received.memory.is_some()) {
         return Err(Error::PROTOCOL);
@@ -83,7 +97,7 @@ fn exchange<T: Transport>(
 impl<T: Transport> Connection<T> {
     pub fn admit(transport: T) -> Result<Self> {
         let next_request = AtomicU64::new(1);
-        let (reply, memory) = exchange(&transport, &next_request, Request::Hello, None)?;
+        let (reply, memory) = exchange(&transport, &next_request, Request::Hello, None, None)?;
         let Reply::Hello(identity) = reply else {
             return Err(Error::PROTOCOL);
         };
@@ -279,7 +293,36 @@ impl<T: Transport> Connection<T> {
             &self.next_request,
             request,
             deadline,
+            None,
         ))
+    }
+
+    /// A BO over `size` bytes of the caller's Memory `memory` from `offset`,
+    /// which the owner pins. The caller keeps its own handle and mapping.
+    pub fn import(&self, memory: u32, offset: u64, size: u64, flags: u32, vm: u32) -> Result<u32> {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(Error::NO_DEVICE);
+        }
+        let (reply, attachment) = self.observe(exchange(
+            &self.transport,
+            &self.next_request,
+            Request::BoImport {
+                offset,
+                size,
+                flags,
+                vm,
+            },
+            None,
+            Some(memory),
+        ))?;
+        let Reply::BoCreated { bo, size: created } = reply else {
+            return Err(Error::PROTOCOL);
+        };
+        if attachment.is_some() || created != size {
+            return Err(Error::PROTOCOL);
+        }
+        self.buffers.lock().unwrap().publish(bo, size)?;
+        Ok(bo)
     }
 
     fn observe<U>(&self, result: Result<U>) -> Result<U> {

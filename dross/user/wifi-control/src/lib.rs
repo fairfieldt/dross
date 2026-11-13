@@ -6,6 +6,10 @@ extern crate alloc;
 pub mod profile;
 pub mod service;
 pub mod wire;
+pub mod store;
+pub mod client;
+pub mod server;
+pub mod fake;
 
 use alloc::vec::Vec;
 
@@ -46,6 +50,12 @@ impl Ssid {
     }
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 

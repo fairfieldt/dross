@@ -172,6 +172,124 @@ def network(work, accel):
         guest.close()
 
 
+NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
+
+
+def echo_server():
+    """A TCP echo server on this host's tailnet address, which the guest reaches through QEMU's NAT."""
+    import socketserver
+    import threading
+    address = '127.0.0.1'
+    if shutil.which('tailscale'):
+        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
+                                         env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            while data := self.request.recv(65536):
+                self.request.sendall(data)
+
+    socketserver.ThreadingTCPServer.daemon_threads = True
+    server = socketserver.ThreadingTCPServer((address, 0), Echo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def stepper(guest):
+    """Waits for one of two-link-check's markers, failing at once if it does."""
+    def step(marker):
+        deadline = time.monotonic() + 120
+        while marker not in guest.output:
+            if b'two-link-check: FAILED' in guest.output:
+                raise RuntimeError(f'two-link-check failed; see {guest.log}')
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'no {marker!r} in 120 s; see {guest.log}')
+            guest.wait_for(b'', 1)
+            time.sleep(.1)
+    return step
+
+
+def two_links(work, accel):
+    """One netd with two virtio-net links, wired (10.0.2.0/24) and a second as Wi-Fi (10.0.3.0/24), both by DHCP.
+    The harness takes links down and up between the guest's steps (two-link-check): wired down moves new connections
+    and DNS to the second link and stops wired connections; wired back is preferred again while a second-link
+    connection goes on; second link down stops only its own. Needs netstack3's unix-netd and two-link-check for
+    aarch64-unknown-none."""
+    server = echo_server()
+    address, port = server.server_address
+    monitor = work / 'monitor.sock'
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp=1 %dhcp2=1\n'
+              'wait netready 60000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} '
+              '%wired=10.0.2.15 %wifi=10.0.3.15\n'
+              'sleep 3000000\nreboot\n')
+    # virtiod gives @ethernet the first network device it finds, at the lowest transport: the last on this line.
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-netdev', 'user,id=wired',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    step = stepper(guest)
+    try:
+        step(b'two-link-check: STEP wired')
+        if b'link 2 NIC [52, 54, 00, 00, 00, 02]' not in guest.output:
+            raise RuntimeError(f'the second link is not the second device; see {guest.log}')
+        monitor_command(monitor, 'set_link wired off')
+        step(b'two-link-check: STEP wifi')
+        if b'netd: DNS server 10.0.3.3' not in guest.output:
+            raise RuntimeError(f'DNS did not move to the second link\'s lease; see {guest.log}')
+        print('ok wired down: new connections and DNS by the second link, wired connection stopped', flush=True)
+        monitor_command(monitor, 'set_link wired on')
+        step(b'two-link-check: STEP wired-again')
+        if b'netd: DNS server 10.0.2.3' not in guest.output.split(b'STEP wifi')[1]:
+            raise RuntimeError(f'DNS did not return to wired; see {guest.log}')
+        print('ok wired back: preferred again, second-link connection kept', flush=True)
+        monitor_command(monitor, 'set_link wifi off')
+        step(b'two-link-check: PASS')
+        print('ok second link down: its connection stopped, wired went on', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
+
+
+def wifi_only(work, accel):
+    """No wired NIC: virtiod closes the wired channel, as usbd does with no USB Ethernet, and the second link alone
+    carries connections and DNS from its lease, through its link going down and coming back."""
+    server = echo_server()
+    address, port = server.server_address
+    monitor = work / 'monitor.sock'
+    # virtiod's own @ethernet is netd's second link; its @ethernet2, netd's wired one, has no device and closes.
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet2=ethernet @ethernet=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp2=1\n'
+              'wait netready 60000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} %wifi=10.0.3.15\n'
+              'sleep 3000000\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02'])
+    step = stepper(guest)
+    try:
+        step(b'two-link-check: STEP wifi-only')
+        if b'netd: no Ethernet driver; local sockets until link 2 comes' not in guest.output or b'netd: DNS server 10.0.3.3' not in guest.output:
+            raise RuntimeError(f'netd did not start without wired and take DNS from the lease; see {guest.log}')
+        print('ok no wired link: the second link carries connections and DNS', flush=True)
+        monitor_command(monitor, 'set_link wifi off')
+        step(b'two-link-check: STEP wifi-down')
+        monitor_command(monitor, 'set_link wifi on')
+        step(b'two-link-check: PASS')
+        print('ok second link down and back', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
+
+
 def monitor_command(path, line):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(10)
@@ -331,7 +449,8 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop}[name](work, args.accel)
+            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
+             'two-links': two_links, 'wifi-only': wifi_only}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

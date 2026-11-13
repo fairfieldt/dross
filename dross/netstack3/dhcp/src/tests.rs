@@ -552,3 +552,52 @@ fn requests_are_well_formed() {
     assert!(is_client_frame(&answer(Answer { kind: 2, xid: 1, address: ADDRESS, server: SERVER, options: &[] })));
     assert!(!is_client_frame(&b), "a client's own request, sent to the server's port");
 }
+#[test]
+fn dns_servers_come_with_the_lease() {
+    let reply = |options: &[(u8, &[u8])]| {
+        let b = answer(Answer { kind: 5, xid: 7, address: ADDRESS, server: SERVER, options });
+        parse(&b, MAC, 7).unwrap().unwrap()
+    };
+    assert_eq!(reply(&[]).dns, [None, None]);
+    // A bad entry is passed over; past two, the rest are not kept.
+    let r = reply(&[(6, &[0, 0, 0, 0, 10, 0, 2, 3, 127, 0, 0, 1, 1, 1, 1, 1, 9, 9, 9, 9])]);
+    assert_eq!(r.dns, [Some([10, 0, 2, 3]), Some([1, 1, 1, 1])]);
+    // RFC 3396: a second part continues the first.
+    let r = reply(&[(6, &[10, 0, 2, 3]), (6, &[8, 8, 8, 8])]);
+    assert_eq!(r.dns, [Some([10, 0, 2, 3]), Some([8, 8, 8, 8])]);
+    assert!(parse(&answer(Answer { kind: 5, xid: 7, address: ADDRESS, server: SERVER, options: &[(6, &[1, 2, 3])] }), MAC, 7).is_err());
+    // The client asks for them.
+    let b = build(MAC, &Request {
+        xid: 1,
+        message: Message::Discover,
+        seconds: 0,
+        ciaddr: [0; 4],
+        requested: None,
+        server: None,
+        destination: None,
+    });
+    assert!(b.windows(8).any(|w| w == [55, 6, 1, 3, 6, 51, 58, 59]));
+    // And the lease keeps the acknowledgement's.
+    let mut f = Fixture::new(None);
+    let mut xid = 0;
+    f.run(f.now, &mut |frame, _| {
+        if is_arp(frame) {
+            return None;
+        }
+        let s = seen(frame);
+        xid = s.xid;
+        let kind = if s.kind == 1 { 2 } else { 5 };
+        Some(answer(Answer {
+            kind,
+            xid: s.xid,
+            address: ADDRESS,
+            server: SERVER,
+            options: &[(1, &[255, 255, 255, 0]), (3, &ROUTER), (6, &[10, 0, 2, 3]), (51, &3600u32.to_be_bytes())],
+        }))
+    });
+    let until = f.now + 3 * S;
+    f.run(until, &mut |_, _| None);
+    let _ = xid;
+    let lease = f.client.lease().expect("bound");
+    assert_eq!(lease.dns, [Some([10, 0, 2, 3]), None]);
+}
