@@ -64,11 +64,30 @@ unsafe impl Send for Ufs {}
 
 pub type Owner = Arc<Mutex<Ufs>>;
 
+/// How long the UFS lease is asked for again while the power coordinator is at another holder's turn.
+const ACQUIRE_MS: u64 = 3000;
+
+/// A power lease, asked for again while another program's acquisition is in flight (Busy, ShouldWait), as dwc3d,
+/// qcom-touchd and btd ask for theirs: the coordinator takes one at a time, and the console's own is often in flight
+/// as this starts. Giving up at the first Busy left the phone without its disk on 4 of 6 boots of the shell with
+/// Bluetooth (results/oneplus-6t/bt-console-20261113).
+fn acquire(power: Handle) -> Result<Handle, dross_rt::Error> {
+    let give_up = sys::after_ms(ACQUIRE_MS);
+    loop {
+        match sys::platform_power_acquire(power) {
+            Err(dross_rt::Error::Busy | dross_rt::Error::ShouldWait) if sys::clock() < give_up => {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The UFS lease, kept for the life of the process, and the owner of the domain and controller.
 pub fn take(boot: &Bootstrap) -> Option<(Handle, Owner)> {
     let power = boot.handle("resource/qcom-ufs-power")?;
     let regs = boot.handle("resource/qcom-ufs-regs")?;
-    let lease = sys::platform_power_acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
+    let lease = acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
     let space = ufsd::native::sdm845_dma(boot).inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}")).ok()?;
     let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false, checked: false, fresh: boot.value("disk-fresh") == Some("1") };
     Some((lease, Arc::new(Mutex::new(ufs))))
