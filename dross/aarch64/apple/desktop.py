@@ -96,7 +96,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel wifinetservice', 'channel wifinetready'] if separate else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
-        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
+        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else []) \
+        + (['channel dcpsuspend'] if dcp is not None else [])
     power = ('service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
@@ -104,6 +105,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if wifi:
         # Wi-Fi is quiesced when the lid closes and resumed when it opens (powerd::suspend).
         power += ' @wifisuspend=participant/wifi'
+    if dcp is not None:
+        # The display goes black with its backlight off, after Wi-Fi; it comes back first.
+        power += ' @dcpsuspend=participant/display'
     if not lid_suspend:
         power += ' %lid-suspend=0'
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
@@ -236,9 +240,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if dcp is not None:
                 if windowd_gpu:
                     # The GPU compositor draws into dcpd's surface; the session waits until dcpd serves it.
-                    result += [dcp_service(dcp) + ' @scanout=scanout @dcpready=ready', 'require dcpready 30000 7265616479']
+                    result += [dcp_service(dcp) + ' @scanout=scanout @dcpready=ready @dcpsuspend=power-participant', 'require dcpready 30000 7265616479']
                 else:
-                    result.append(dcp_service(dcp))
+                    result.append(dcp_service(dcp) + ' @dcpsuspend=power-participant')
             line += ' %offset=$display-offset %scale=2'
             if windowd_gpu:
                 # oscar-windowd-gpu composes on the AGX through its own renderer connection.
