@@ -360,7 +360,12 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if quake:
                 # The native vkQuake on the GPU instead of QuakeGL on softpipe. Its data is in the user's files
                 # (folder Quake), which the launcher grants it.
-                line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                # The catalog's hallow base grants no Quake module (QuakeGL is no longer listed for it); an older base
+                # grants QuakeGL's, which this replaces.
+                if '@module/oscar-quakegl=module/oscar-quakegl' in line:
+                    line = line.replace('@module/oscar-quakegl=module/oscar-quakegl', '@module/oscar-quake=module/oscar-quake')
+                elif '@module/oscar-quake=module/oscar-quake' not in line:
+                    line += ' @module/oscar-quake=module/oscar-quake'
                 if quake_demo:
                     line += f' %demo={quake_demo}'
         if line.startswith('service oscar-tray '):
