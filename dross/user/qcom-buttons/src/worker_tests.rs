@@ -177,3 +177,32 @@ fn key_event_edges_match_the_polled_library() {
     assert_eq!(r.w.keys().presses[Key::Power.index()], 1);
     let _ = Edge::Press;
 }
+
+#[test]
+fn a_quick_pass_through_the_top_position_is_reported_as_top_not_unknown() {
+    // buttonsd-selftest-7 saw middle, unknown, middle where the person went to the top and back.
+    let mut r = Rig::new(IDLE, VIBRATE);
+    r.hold(IDLE, VIBRATE, 100);
+    r.hold(IDLE, NONE_LOW, 20);
+    r.hold(IDLE, SILENT, 20);
+    r.hold(IDLE, NONE_LOW, 20);
+    r.hold(IDLE, VIBRATE, 100);
+    let states: std::vec::Vec<_> = r.seat.iter().filter_map(|o| if let Output::Slider(s) = o { Some(*s) } else { None }).collect();
+    assert_eq!(states, [
+        SliderState::Position(Position::Vibrate),
+        SliderState::Position(Position::Silent),
+        SliderState::Position(Position::Vibrate),
+    ]);
+}
+
+#[test]
+fn unknown_needs_a_long_hold_and_a_position_a_short_one() {
+    assert!(SLIDER_POSITION_MS < SLIDER_UNKNOWN_MS);
+    let mut r = Rig::new(IDLE, RING);
+    r.hold(IDLE, NONE_LOW, SLIDER_UNKNOWN_MS - 10);
+    assert_eq!(r.rx.slider(), Some(SliderState::Position(Position::Ring)));
+    r.hold(IDLE, NONE_LOW, 30);
+    assert_eq!(r.rx.slider(), Some(SliderState::Unknown));
+    r.hold(IDLE, SILENT, SLIDER_POSITION_MS + 10);
+    assert_eq!(r.rx.slider(), Some(SliderState::Position(Position::Silent)));
+}

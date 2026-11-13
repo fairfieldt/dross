@@ -256,11 +256,12 @@ fn run(handle: Handle) -> i32 {
         let mut records = [None; MAX_PER_POLL];
         let n = worker.poll(hw.raw(), hw.pins(), now_ms(now), now.max(1), &mut records);
         for r in records.into_iter().take(n).flatten() {
-            if matches!(r.payload, Payload::Slider(SliderState::Unknown)) {
-                // Top read as unknown in results/oneplus-6/port-20261111/buttons/buttonsd-selftest-7-boot: say what the
-                // pins held for the settling time were.
+            let unknown = matches!(r.payload, Payload::Slider(SliderState::Unknown));
+            if matches!(r.payload, Payload::Slider(_)) && (selftest || unknown) {
+                // The raw pins behind a slider report, so an unexpected state can be read off the screen. A worker
+                // says them only for a state it can't name.
                 let (p126, p52, p24) = hw.pins();
-                out!("buttonsd: slider unknown, pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
+                out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
             }
             if send(sink, &mut rx, &mut seen, r).is_err() {
                 failed = true;
