@@ -71,6 +71,9 @@ def main():
     ap.add_argument('--private', type=Path, required=True, help='loader capture with mac-address-wifi0.bin')
     ap.add_argument('--firmware', type=Path, default=FIRMWARE)
     ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
+    ap.add_argument('--bluetooth', action='store_true',
+                    help='also bring up Bluetooth, with the Hokkaido firmware from --bluetooth-firmware')
+    ap.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'))
     ap.add_argument('--check', choices=CHECKS, default='http',
                     help='with --credentials: DNS and HTTP to example.com, or measured HTTPS downloads')
     a = ap.parse_args()
@@ -146,6 +149,11 @@ def main():
     base = '\n'.join(l for l in base.splitlines()
                      if not l.startswith(('native fsd ', 'require fsready ', 'mount root '))) + '\n'
     owner = WIFI + (' @wifiethernet=ethernet' if a.credentials else '')
+    bluetooth = None
+    if a.bluetooth:
+        blob, bluetooth = load('bluetooth_firmware_module', HERE / 'bluetooth_firmware.py').module(a.bluetooth_firmware)
+        (modules / 'bluetooth-4387.bin').write_bytes(blob)
+        owner += ' @module/bluetooth-4387.bin=btfirmware'
     lines = [owner if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
     if lines.count(owner) != 1:
         raise SystemExit('recipe has no apple-pcie-link line')
@@ -172,12 +180,14 @@ def main():
     selected['wifi-4387.bin'] = modules / 'wifi-4387.bin'
     if tls:
         selected['tls-roots.pem'] = TLS_ROOTS
+    if a.bluetooth:
+        selected['bluetooth-4387.bin'] = modules / 'bluetooth-4387.bin'
     selected['init.conf'] = out / 'init.conf'
     packer = load('wifi_pack', ROOT / 'dross/rv64/pack.py')
     packer.pack(out / 'desktop.bundle', sorted(selected.items()), include_entropy=False)
     head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     dirty = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
-    manifest = {'source': head, 'dirty': dirty, 'firmware_source': str(a.firmware), 'firmware': firmware,
+    manifest = {'source': head, 'dirty': dirty, 'firmware_source': str(a.firmware), 'firmware': firmware, 'bluetooth_firmware': bluetooth,
                 'Image': {'sha256': sha(out / 'kernel.Image')}, 'bundle': {'sha256': sha(out / 'desktop.bundle')},
                 'init.conf': conf}
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

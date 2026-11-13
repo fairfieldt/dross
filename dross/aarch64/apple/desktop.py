@@ -57,6 +57,8 @@ WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @
 WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
                 '@wifiethernet=ethernet @wifistore=store @wifiadmin=services')
+# Bluetooth is the same chip's second PCIe function, so the Wi-Fi owner runs it when given its firmware.
+BLUETOOTH_FIRMWARE = ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware'
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
 # The private store, the Wi-Fi control service, and the launcher's own view of that service.
@@ -64,7 +66,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, bluetooth=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -132,7 +134,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += WIFI_NETD_LINK
         if line.startswith('native oscar-session '):
             if wifi:
-                result.append(WIFI_SERVICE)
+                result.append(WIFI_SERVICE + (BLUETOOTH_FIRMWARE if bluetooth else ''))
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
@@ -204,6 +206,9 @@ def main():
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--bluetooth', action='store_true', help='with --wifi: bring up Bluetooth on the same chip')
+    parser.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'),
+                        help='directory with the BCM4387 Hokkaido Bluetooth firmware files (macOS keeps them here)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -211,6 +216,8 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
+    if args.bluetooth and not args.wifi:
+        parser.error('--bluetooth needs --wifi: the Wi-Fi owner runs both functions of the chip.')
     if args.windowd_gpu and not args.agx:
         parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
     if args.gateway not in args.address.network:
@@ -281,6 +288,10 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
+    bluetooth_record = None
+    if args.bluetooth:
+        from bluetooth_firmware import module as bluetooth_module
+        bluetooth_firmware, bluetooth_record = bluetooth_module(args.bluetooth_firmware)
     # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
     helper = out / 'kmsg'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
@@ -295,10 +306,14 @@ def main():
             entry = tarfile.TarInfo('usr/lib/dross/firmware/wifi-4387.bin')
             entry.mode, entry.size = 0o444, len(wifi_firmware)
             archive.addfile(entry, io.BytesIO(wifi_firmware))
+        if args.bluetooth:
+            entry = tarfile.TarInfo('usr/lib/dross/firmware/bluetooth-4387.bin')
+            entry.mode, entry.size = 0o444, len(bluetooth_firmware)
+            archive.addfile(entry, io.BytesIO(bluetooth_firmware))
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu)))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.bluetooth))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -318,6 +333,7 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'bluetooth_firmware': bluetooth_record,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

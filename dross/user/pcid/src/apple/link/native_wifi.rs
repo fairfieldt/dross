@@ -249,6 +249,8 @@ impl<P: PinCtrl> Native<P> {
         let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
         self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
         println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
+        // Bluetooth's DMA region too: no map is admitted once either function has changed.
+        let bluetooth = self.bluetooth_map();
         // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
         // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
         let port = self.pages[0].view.address();
@@ -287,6 +289,10 @@ impl<P: PinCtrl> Native<P> {
                 return Ok(());
             }
         };
+        // Bluetooth comes up on its own thread while Wi-Fi goes on here.
+        if let Some(region) = bluetooth {
+            self.bluetooth_start(region);
+        }
         let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
             device.console();
             device.preinit(&fw)?;

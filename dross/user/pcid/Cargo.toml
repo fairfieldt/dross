@@ -46,6 +46,8 @@ apple-pmgr = { path = "../apple-pmgr", default-features = false }
 apple-pinctrl = { path = "../apple-pinctrl", default-features = false }
 apple-smc = { path = "../apple-smc", default-features = false }
 apple-wifi = { path = "../../../driver/apple-wifi" }
+apple-bluetooth = { path = "../../../driver/apple-bluetooth" }
+bt-host = { path = "../../../driver/bt-host" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 oscar-wifi-control = { path = "../wifi-control" }
 

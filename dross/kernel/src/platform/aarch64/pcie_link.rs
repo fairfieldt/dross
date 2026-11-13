@@ -83,10 +83,45 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: 793, size: 1 })),
         rights::READ | rights::WRITE | rights::TRANSFER,
     ));
+    // Bluetooth (01:00.1): its ECAM page writable for the Bluetooth driver (the cold-link sequence keeps its
+    // own read-only view), and room for its BARs above the Wi-Fi ones (bus c2000000 and c3000000).
+    for (name, base, size, posted) in [
+        ("btcfg", 0x690101000u64, 0x1000u64, false),
+        ("btbar2", 0x6c2000000, 0x1000000, true),
+        ("btbar0", 0x6c3000000, 0x100000, true),
+    ] {
+        if posted {
+            super::devices::delegate_posted_window(base, size);
+        } else {
+            super::devices::delegate_mmio_window(base, size);
+        }
+        description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
+        grants.push(Entry::with_rights(
+            Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size })),
+            rights::READ | rights::WRITE | rights::TRANSFER,
+        ));
+    }
     // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
     // calibration for the firmware, hex-encoded.
     if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/wifi@0,0") {
         for (property, name) in [("local-mac-address", "wifi-mac"), ("brcm,cal-blob", "wifi-cal")] {
+            if let Some(value) = node.property(property).map(|p| p.value).filter(|v| !v.is_empty() && v.len() <= 8192) {
+                description.push_str(name);
+                description.push(' ');
+                for b in value {
+                    description.push_str(&format!("{b:02x}"));
+                }
+                description.push('\n');
+            }
+        }
+    }
+    // The loader's Bluetooth data (m1n1 dt_set_bluetooth): address and calibration.
+    if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/bluetooth@0,1") {
+        for (property, name) in [
+            ("local-bd-address", "bt-addr"),
+            ("brcm,taurus-cal-blob", "bt-cal"),
+            ("brcm,taurus-bf-cal-blob", "bt-bf-cal"),
+        ] {
             if let Some(value) = node.property(property).map(|p| p.value).filter(|v| !v.is_empty() && v.len() <= 8192) {
                 description.push_str(name);
                 description.push(' ');
