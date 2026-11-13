@@ -234,6 +234,7 @@ fn request_message(
 #[derive(Debug, PartialEq, Eq)]
 pub enum Operation<'a> {
     Describe,
+    Links,
     Connect {
         remote: Endpoint,
         rights: u32,
@@ -303,6 +304,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<WireRequest<'_>, P
     let mut expected_handles = 0;
     let operation = match (h.protocol, h.ordinal) {
         (PROTOCOL_NETWORK, NETWORK_DESCRIBE) if b.is_empty() => Operation::Describe,
+        (PROTOCOL_NETWORK, NETWORK_LINKS) if b.is_empty() => Operation::Links,
         (PROTOCOL_NETWORK, NETWORK_CONNECT) if b.len() == 32 && get32(b, 28) == 0 => {
             let remote = Endpoint::decode(&b[..24])?;
             if remote.port == 0 {
@@ -1038,6 +1040,78 @@ impl Rpc {
     }
 }
 
+/// One link the network service drives, as `Network::links` reports it. Read-only: it names no peer and no route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// The wired link, rather than the second one (Wi-Fi).
+    pub wired: bool,
+    pub up: bool,
+    /// The default route leaves by this link.
+    pub default_route: bool,
+    /// The link name lookups follow.
+    pub preferred: bool,
+    /// None while it has no IPv4 address.
+    pub address: Option<[u8; 4]>,
+    pub prefix: u8,
+}
+pub const MAX_LINKS: usize = 2;
+pub const LINK_BYTES: usize = 16;
+impl LinkInfo {
+    pub fn encode(&self) -> [u8; LINK_BYTES] {
+        let mut out = [0; LINK_BYTES];
+        out[0] = u8::from(!self.wired);
+        out[1] = u8::from(self.up)
+            | u8::from(self.address.is_some()) << 1
+            | u8::from(self.default_route) << 2
+            | u8::from(self.preferred) << 3;
+        out[4..8].copy_from_slice(&self.address.unwrap_or([0; 4]));
+        out[8] = self.prefix;
+        out
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, ProtocolError> {
+        let addressed = b.len() == LINK_BYTES && b[1] & 2 != 0;
+        if b.len() != LINK_BYTES
+            || b[0] > 1
+            || b[1] & !15 != 0
+            || b[2..4] != [0; 2]
+            || b[9..] != [0; 7]
+            || b[8] > 32
+            || (!addressed && (b[4..8] != [0; 4] || b[8] != 0))
+        {
+            return Err(ProtocolError::Malformed);
+        }
+        Ok(Self {
+            wired: b[0] == 0,
+            up: b[1] & 1 != 0,
+            default_route: b[1] & 4 != 0,
+            preferred: b[1] & 8 != 0,
+            address: addressed.then(|| [b[4], b[5], b[6], b[7]]),
+            prefix: b[8],
+        })
+    }
+}
+/// The links a service drives: the wired one, then the second one (Wi-Fi). None where it has no such link.
+pub type Links = [Option<LinkInfo>; MAX_LINKS];
+/// The body of a links reply after its status: a count, then that many links.
+pub fn decode_links(b: &[u8]) -> Result<Links, ProtocolError> {
+    if b.len() < 4 {
+        return Err(ProtocolError::Malformed);
+    }
+    let count = get32(b, 0) as usize;
+    if count > MAX_LINKS || b.len() != 4 + count * LINK_BYTES {
+        return Err(ProtocolError::Malformed);
+    }
+    let mut links = [None; MAX_LINKS];
+    for bytes in b[4..].chunks(LINK_BYTES) {
+        let link = LinkInfo::decode(bytes)?;
+        let slot = &mut links[usize::from(!link.wired)];
+        if slot.is_some() {
+            return Err(ProtocolError::Malformed);
+        }
+        *slot = Some(link);
+    }
+    Ok(links)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkInfo {
     pub rights: u32,
@@ -1101,6 +1175,17 @@ impl Network {
             return self.rpc.invalid(ProtocolError::Malformed);
         }
         Ok(info)
+    }
+    /// The links this service drives now: none on a machine with no network hardware. Any factory connection may ask.
+    pub fn links(&mut self, deadline: Deadline) -> Result<Links, NetworkError> {
+        let m = self.rpc.call(NETWORK_LINKS, &[], None, deadline)?;
+        if m.bytes().len() < 36 || m.handle_count() != 0 {
+            return self.rpc.invalid(ProtocolError::Malformed);
+        }
+        match decode_links(&m.bytes()[36..]) {
+            Ok(links) => Ok(links),
+            Err(error) => self.rpc.invalid(error),
+        }
     }
     /// Admission returns a connecting object. Its absolute handshake deadline
     /// is retained by the service even after this immediate reply completes.
@@ -1625,6 +1710,36 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn links_round_trip_and_refuse_what_no_service_sends() {
+        let wired = LinkInfo { wired: true, up: true, default_route: true, preferred: true, address: Some([10, 0, 0, 7]), prefix: 24 };
+        let second = LinkInfo { wired: false, up: false, default_route: false, preferred: false, address: None, prefix: 0 };
+        for link in [wired, second] {
+            assert_eq!(LinkInfo::decode(&link.encode()), Ok(link));
+        }
+        let mut body = alloc::vec::Vec::from(2u32.to_le_bytes());
+        body.extend_from_slice(&wired.encode());
+        body.extend_from_slice(&second.encode());
+        assert_eq!(decode_links(&body), Ok([Some(wired), Some(second)]));
+        // Wi-Fi alone, as on a laptop with no wired adapter.
+        let mut alone = alloc::vec::Vec::from(1u32.to_le_bytes());
+        alone.extend_from_slice(&second.encode());
+        assert_eq!(decode_links(&alone), Ok([None, Some(second)]));
+        assert_eq!(decode_links(&0u32.to_le_bytes()), Ok([None, None]));
+        // A count that doesn't match, two of one kind, an address without its flag, reserved bytes.
+        assert!(decode_links(&body[..20]).is_err());
+        let mut twice = alloc::vec::Vec::from(2u32.to_le_bytes());
+        twice.extend_from_slice(&wired.encode());
+        twice.extend_from_slice(&wired.encode());
+        assert!(decode_links(&twice).is_err());
+        let mut bad = second.encode();
+        bad[4] = 10;
+        assert!(LinkInfo::decode(&bad).is_err());
+        let mut bad = wired.encode();
+        bad[15] = 1;
+        assert!(LinkInfo::decode(&bad).is_err());
+        assert!(decode_links(&3u32.to_le_bytes()).is_err());
+    }
     #[test]
     fn endpoints_and_reserved_bytes() {
         let address = Endpoint::v4([127, 0, 0, 1], 443);

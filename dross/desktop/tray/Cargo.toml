@@ -1,0 +1,38 @@
+[package]
+name = "oscar-tray"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "The taskbar's status icons: Wi-Fi, battery and wired network, and their panels"
+
+[features]
+# The native program. The launcher starts it and hands the window server its private channel.
+native = ["dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-wifi-control = { path = "../../user/wifi-control" }
+powerd = { path = "../../user/powerd", default-features = false }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-tray"
+path = "src/bin/oscar-tray.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "tray-power-fake"
+path = "src/bin/tray-power-fake.rs"
+required-features = ["native"]
+test = false
+bench = false

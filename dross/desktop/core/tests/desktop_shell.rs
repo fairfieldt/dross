@@ -356,3 +356,76 @@ fn every_switcher_entry_shows_its_name() {
         assert!(names.0.iter().any(|n| n == name));
     }
 }
+fn tray_icon(color: u32) -> Canvas {
+    let mut icon = Canvas::new(16, 16).unwrap();
+    icon.pixels_mut().fill(color);
+    icon
+}
+fn at(s: &mut Server, x: usize, y: usize) -> u32 {
+    // The pointer is drawn into the scene, so it moves out of the way first.
+    s.input(Input::Pointer { x: 320, y: 8, down: false });
+    s.render().pixels()[y * 640 + x]
+}
+fn press(s: &mut Server, x: i32, y: i32) {
+    s.input(Input::Pointer { x, y, down: true });
+    s.input(Input::Pointer { x, y, down: false });
+}
+#[test]
+fn tray_icons_sit_in_order_report_presses_and_leave_without_stale_pixels() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    s.render();
+    // No icon, no press: the empty tray is inert.
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), None);
+    s.set_tray_icon(7, Some(tray_icon(0x00ff00))).unwrap();
+    s.set_tray_icon(2, Some(tray_icon(0xff0000))).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0xff0000, "lower numbers come first");
+    assert_eq!(at(&mut s, 36, 464), 0x00ff00);
+    press(&mut s, 36, 464);
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), Some(7));
+    assert_eq!(s.take_tray_press(), Some(2));
+    assert_eq!(s.take_tray_press(), None);
+    // Replacing an icon keeps its place; removing one closes the gap.
+    s.set_tray_icon(2, Some(tray_icon(0x0000ff))).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0x0000ff);
+    s.set_tray_icon(2, None).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0x00ff00);
+    assert!(s.set_tray_icon(3, Some(Canvas::new(8, 8).unwrap())).is_err());
+    for id in 10..17 {
+        s.set_tray_icon(id, Some(tray_icon(0))).unwrap();
+    }
+    assert!(s.set_tray_icon(99, Some(tray_icon(0))).is_err(), "bounded");
+    consistent(&mut s);
+    s.clear_tray();
+    consistent(&mut s);
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), None);
+}
+#[test]
+fn tray_panels_open_above_the_tray_without_a_taskbar_button() {
+    let mut s = Server::new(640, 480).unwrap();
+    let app = create(&mut s, 1, "One");
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    s.set_tray_client(2);
+    let panel = create(&mut s, 2, "Panel");
+    let (x, y, _, h) = s.window_rect(panel).unwrap();
+    assert_eq!((x, y + h as i32), (4, 480 - 32 - 4));
+    consistent(&mut s);
+    // The first taskbar button is still the app's: a press there leaves the panel.
+    press(&mut s, 60, 464);
+    assert_eq!(s.focused(), Some(app));
+    // The app switcher offers only the app.
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(app));
+    s.disconnect(2);
+    consistent(&mut s);
+    // The number means nothing once that program is gone.
+    let later = create(&mut s, 2, "Later");
+    assert_ne!(s.window_rect(later).unwrap().0, 4);
+}

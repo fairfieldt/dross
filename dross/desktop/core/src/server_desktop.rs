@@ -3,6 +3,9 @@ use super::*;
 pub(super) const TASKBAR_H: u32 = 32;
 const TRAY_W: u32 = 36;
 const CLOCK_W: u32 = 64;
+/// Tray icons are 16 pixels square, this far apart.
+const TRAY_STEP: u32 = 22;
+pub const MAX_TRAY_ICONS: usize = 8;
 
 /// Artwork can be supplied here later without changing either shell surface.
 #[derive(Clone, Default)]
@@ -29,13 +32,24 @@ pub(super) struct Desktop {
     pub modifier: u8,
     pub minute: Option<u64>,
     pub icons: Vec<(Client, AppIcon)>,
+    /// Status icons by number, in that order from the left. Only what a machine has is here.
+    pub tray: Vec<(u32, alloc::sync::Arc<Canvas>)>,
+    pub tray_pressed: Vec<u32>,
+    /// Clients whose windows are the tray's panels: above the tray, with no taskbar button.
+    pub tray_clients: Vec<Client>,
 }
-fn apps(windows: &[Window]) -> Vec<&Window> {
+fn tray_width(icons: usize) -> u32 {
+    TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
+}
+fn tray_rect(bounds: Rect, index: usize) -> Rect {
+    Rect::new((6 + TRAY_STEP * index as u32) as i32, bounds.h as i32 - TASKBAR_H as i32 + 8, 16, 16)
+}
+fn apps<'a>(windows: &'a [Window], tray: &[Client]) -> Vec<&'a Window> {
     // A dialog belongs to its top-level application. Popups never get a button.
     let mut result: Vec<&Window> = Vec::new();
     let mut roots: Vec<_> = windows
         .iter()
-        .filter(|w| !w.popup && w.parent.is_none())
+        .filter(|w| !w.popup && w.parent.is_none() && !tray.contains(&w.owner))
         .collect();
     roots.sort_by_key(|w| w.id);
     for w in roots {
@@ -83,11 +97,11 @@ fn switch_layout(bounds: Rect, count: usize) -> SwitchLayout {
         cell_width: (width - 16) / columns as u32,
     }
 }
-fn task_rect(bounds: Rect, index: usize, count: usize) -> Rect {
-    let available = bounds.w.saturating_sub(TRAY_W + CLOCK_W + 12);
+fn task_rect(bounds: Rect, tray: u32, index: usize, count: usize) -> Rect {
+    let available = bounds.w.saturating_sub(tray + CLOCK_W + 12);
     let width = (available / count.max(1) as u32).min(168);
     Rect::new(
-        (TRAY_W + 6 + width * index as u32) as i32,
+        (tray + 6 + width * index as u32) as i32,
         bounds.h as i32 - 27,
         width.saturating_sub(3),
         24,
@@ -131,6 +145,42 @@ impl Server {
         self.desktop.icons.push((client, icon));
         self.damage_desktop();
         Ok(())
+    }
+
+    /// Trusted status artwork: 16 pixels square, or None to take the icon away. Icons sit in order of `id`.
+    pub fn set_tray_icon(&mut self, id: u32, icon: Option<Canvas>) -> Result<(), Fault> {
+        if icon.as_ref().is_some_and(|image| (image.width(), image.height()) != (16, 16)) {
+            return Err(Fault::Geometry);
+        }
+        self.desktop.tray.retain(|(other, _)| *other != id);
+        if let Some(icon) = icon {
+            if self.desktop.tray.len() >= MAX_TRAY_ICONS {
+                return Err(Fault::Limit);
+            }
+            let at = self.desktop.tray.partition_point(|(other, _)| *other < id);
+            self.desktop.tray.insert(at, (id, alloc::sync::Arc::new(icon)));
+        }
+        self.damage_desktop();
+        Ok(())
+    }
+    /// Takes every status icon away, as when the program that draws them ends.
+    pub fn clear_tray(&mut self) {
+        self.desktop.tray.clear();
+        self.desktop.tray_pressed.clear();
+        self.damage_desktop();
+    }
+    /// A status icon pressed since last asked, oldest first.
+    pub fn take_tray_press(&mut self) -> Option<u32> {
+        (!self.desktop.tray_pressed.is_empty()).then(|| self.desktop.tray_pressed.remove(0))
+    }
+    /// This client's windows are the tray's panels: they open above the tray and have no taskbar button.
+    pub fn set_tray_client(&mut self, client: Client) {
+        if self.desktop.tray_clients.len() < MAX_WINDOWS {
+            self.desktop.tray_clients.push(client);
+        }
+    }
+    pub(super) fn tray_client(&self, client: Client) -> bool {
+        self.desktop.tray_clients.contains(&client)
     }
 
     pub(super) fn desktop_bottom(&self) -> u32 {
@@ -186,7 +236,7 @@ impl Server {
         let starting = self.desktop.switcher.is_empty();
         if starting {
             let mut order: Vec<u32> = Vec::new();
-            for w in self.windows.iter().rev().filter(|w| !w.popup) {
+            for w in self.windows.iter().rev().filter(|w| !w.popup && !self.tray_client(w.owner)) {
                 let root = self.root_of(w.id);
                 let owner = self.windows.iter().find(|w| w.id == root).map(|w| w.owner);
                 if !order.iter().any(|id| {
@@ -251,11 +301,24 @@ impl Server {
         if down && !self.down {
             self.finish_switch(false, out);
             self.dismiss_popup(out);
-            let entries = apps(&self.windows);
+            let bounds = self.screen.bounds();
+            if let Some(index) = (0..self.desktop.tray.len()).find(|i| {
+                let r = tray_rect(bounds, *i);
+                Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6).contains(x, y)
+            }) {
+                // A program that's behind misses presses rather than acting on a pile of old ones.
+                if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
+                    self.desktop.tray_pressed.push(self.desktop.tray[index].0);
+                }
+                self.down = down;
+                return true;
+            }
+            let tray = tray_width(self.desktop.tray.len());
+            let entries = apps(&self.windows, &self.desktop.tray_clients);
             let id = entries
                 .iter()
                 .enumerate()
-                .find(|(i, _)| task_rect(self.screen.bounds(), *i, entries.len()).contains(x, y))
+                .find(|(i, _)| task_rect(bounds, tray, *i, entries.len()).contains(x, y))
                 .map(|(_, w)| w.id);
             if let Some(id) = id {
                 self.activate_window(id, out);
@@ -276,17 +339,22 @@ pub(super) fn paint(
     if !seat.mobile {
         let bar = Rect::new(0, bounds.h as i32 - TASKBAR_H as i32, bounds.w, TASKBAR_H);
         bevel(c, bar, Theme::FACE, false);
-        // Empty tray reservation: no pretend services or inert controls.
-        c.fill(Rect::new(TRAY_W as i32, bar.y + 5, 1, 22), Theme::SHADOW);
-        c.fill(Rect::new(TRAY_W as i32 + 1, bar.y + 5, 1, 22), Theme::LIGHT);
-        let entries = apps(windows);
+        // Only icons a status program supplied: no pretend services or inert controls.
+        let tray = tray_width(desktop.tray.len());
+        for (i, (_, icon)) in desktop.tray.iter().enumerate() {
+            let r = tray_rect(bounds, i);
+            c.blit(icon, r.x, r.y);
+        }
+        c.fill(Rect::new(tray as i32, bar.y + 5, 1, 22), Theme::SHADOW);
+        c.fill(Rect::new(tray as i32 + 1, bar.y + 5, 1, 22), Theme::LIGHT);
+        let entries = apps(windows, &desktop.tray_clients);
         let mut active = windows.iter().find(|w| Some(w.id) == focus);
         while let Some(parent) = active.and_then(|w| w.parent) {
             active = windows.iter().find(|w| w.id == parent);
         }
         let active_owner = active.map(|w| w.owner);
         for (i, w) in entries.iter().enumerate() {
-            let r = task_rect(bounds, i, entries.len());
+            let r = task_rect(bounds, tray, i, entries.len());
             let active = Some(w.owner) == active_owner;
             bevel(
                 c,

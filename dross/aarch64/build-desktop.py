@@ -73,7 +73,7 @@ def main():
              '--target', 'aarch64-unknown-none', '-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'])
     for package, feature in [('oscar-launcher', 'native'), ('oscar-notepad', 'app'),
                              ('oscar-scrawl', 'app'), ('oscar-six', 'app'), ('oscar-ui-native', 'native'),
-                             ('oscar-trash', 'app')]:
+                             ('oscar-trash', 'app'), ('oscar-tray', 'native')]:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', package, '--features', feature, '--bins'])
     if display:
@@ -112,7 +112,7 @@ def main():
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
     app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
-                 'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal']
+                 'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal', 'oscar-tray']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     # The browser gets copies of exactly these read-only assets, checked against their lengths and hashes.
     browser_assets = [('tls-roots.pem', args.browser_roots, 'asset/tls-roots', 'tls-roots'),
@@ -165,7 +165,7 @@ reboot
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
                                           'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
-                                          'oscar-chat-gui', 'oscar-terminal']]
+                                          'oscar-chat-gui', 'oscar-terminal', 'oscar-tray']]
     if display:
         modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]
     modules += [('oscar-python', ROOT / 'target/micropython/cargo/aarch64-unknown-none/release/oscar-python')]

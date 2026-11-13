@@ -222,6 +222,11 @@ impl Client {
     pub fn is_retired(&self) -> bool {
         self.endpoint.is_none()
     }
+    /// The view itself, to hand to another program, which then is its one reader. Only for a view that has made
+    /// no request, as one fresh from `delegate`: the next reader's request IDs start again. None once retired.
+    pub fn into_endpoint(self) -> Option<OwnedHandle> {
+        self.endpoint
+    }
     /// One in-flight request, one reader. A reply timeout or malformed reply
     /// retires this local endpoint; reconnect requires a separately supplied view.
     /// Attachment arguments are consumed on every path, including pre-send
