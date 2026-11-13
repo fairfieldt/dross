@@ -54,6 +54,8 @@ def tables(arch):
         'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
         # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
         'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
+        # Servo, built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here.
+        'oscar-browser-window': (None, desktop / 'browser/target/m2'),
     }
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
@@ -70,6 +72,8 @@ def tables(arch):
         'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
     }
     unbuilt = {}
+    if arch != 'aarch64':
+        unbuilt['oscar-browser-window'] = 'Servo is built only for AArch64 so far (browser/tools/build-m2.py)'
     if arch != 'x86_64':
         # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
         # image (aarch64/build-desktop.py) builds Doom, Quake and Python for itself on a Linux host; nothing here does.

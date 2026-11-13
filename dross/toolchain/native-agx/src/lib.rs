@@ -13,6 +13,8 @@ mod ffi;
 mod native;
 #[cfg(target_os = "dross")]
 pub use ffi::initialize_channel;
+#[cfg(target_os = "dross")]
+pub mod timing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(pub i32);

@@ -880,7 +880,12 @@ impl Desktop<'_> {
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
-        let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
+        // A shipped browser takes the place of the built-in one, as for the other programs.
+        let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let image = match &shipped {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?,
+        };
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
