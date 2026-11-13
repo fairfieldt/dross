@@ -64,8 +64,12 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     kernel says so: no driver ever gets a group whose master might still write.
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
-    and the next run maps into it. It must also hand over which device addresses are in use (its `DmaSpace`
-    cursor and live buffers), because the next run cannot read them back.
+    and the next run maps into it. It must also hand over which device addresses are in use, because the next
+    run cannot read them back: `DmaSpace::next()` and `DmaSpace::adopt(domain, granule, next)` for the space,
+    `DmaBuffer::adopt(memory, domain, iova, len)` for each live buffer (user/rt/src/pci.rs).
+  - *M2 PCIe DMA view.* Its owner's death detaches the lease instead of closing it; the first live process
+    that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
+    last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
   - *x86 PCI.* pcid owns domains and MSI. A `service` with a pcid connection keeps it in init; after the run
     exits, init asks pcid to release that process's functions (bus mastering and MSI off with read-back, domain
     closed), as gpud-dev and sdhcid's owner do today, then starts the next run.
