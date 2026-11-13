@@ -10,7 +10,20 @@ fn main(handle: Handle) -> i32 {
         Ok(mut owner) => {
             match (boot.handle("playback"), boot.handle("cutoff")) {
                 (Some(playback), Some(cutoff)) => match boot.handle("model") {
-                    Some(model) => owner.speaker_lease(cutoff, playback, model),
+                    Some(model) => {
+                        use audiod::stream::Endpoint;
+                        let services = boot
+                            .handles
+                            .iter()
+                            .filter_map(|(name, h)| match name.as_str() {
+                                n if n.starts_with("stream") => Some((*h, Endpoint::Stream)),
+                                "control" => Some((*h, Endpoint::Control)),
+                                _ => None,
+                            })
+                            .collect();
+                        let service = apple_audio::native::Service::new(services);
+                        owner.speaker_lease(cutoff, playback, model, service)
+                    }
                     None => dross_rt::println!("audio: speaker lease needs the model channel"),
                 },
                 (Some(descriptor), None) => owner.silent_transport(descriptor),

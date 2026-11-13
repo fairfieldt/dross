@@ -140,8 +140,136 @@ impl Ring {
     }
 }
 
+/// Application endpoints from the boot graph, mixed into the speaker ring.
+/// Stream data is copied out of each received Memory and the handle closed
+/// before the reply; clients never see the DMA ring.
+pub struct Service {
+    endpoints: alloc::vec::Vec<(dross_rt::owned::Channel, audiod::stream::Endpoint, u64)>,
+    pub mixer: audiod::stream::Mixer,
+    pub writes: u64,
+}
+impl Service {
+    pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>) -> Self {
+        let mut mixer = audiod::stream::Mixer::new();
+        let endpoints = handles
+            .into_iter()
+            .enumerate()
+            .map(|(key, (h, kind))| {
+                if kind == audiod::stream::Endpoint::Stream {
+                    let _ = mixer.open(key as u64);
+                }
+                // SAFETY: init moved each endpoint to this process alone.
+                (unsafe { dross_rt::owned::Channel::from_raw(h) }, kind, key as u64)
+            })
+            .collect();
+        Self { endpoints, mixer, writes: 0 }
+    }
+    pub fn active(&self) -> bool {
+        !self.endpoints.is_empty()
+    }
+    /// Answer every waiting request without blocking.
+    pub fn poll(&mut self) {
+        use audiod::stream::{self as st, Endpoint, Request};
+        let mut closed = alloc::vec::Vec::new();
+        for (i, (channel, kind, key)) in self.endpoints.iter().enumerate() {
+            loop {
+                let now = sys::clock();
+                let mut message = match channel.receive(dross_rt::deadline::Deadline::at_monotonic_ns(now)) {
+                    Ok(m) => m,
+                    Err(Error::PeerClosed) => {
+                        closed.push(i);
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                let request = Request::check(message.bytes(), message.handle_count(), *kind, now);
+                let (status, id) = match request {
+                    Err(e) => (e as i32, 0),
+                    Ok(r) => {
+                        let status = match r.op {
+                            st::STREAM_WRITE => {
+                                let bytes = r.value as u64 * audiod::FRAME_BYTES as u64;
+                                let memory = message.take_handle(0).map(|h| h.into_raw());
+                                let result = memory.ok_or(Error::InvalidArgs).and_then(|h| {
+                                    let copied = copy_in(h, bytes).and_then(|pcm| self.mixer.write(*key, &pcm));
+                                    let _ = sys::close(h);
+                                    copied
+                                });
+                                self.writes += result.is_ok() as u64;
+                                result.err().map_or(0, |e| e as i32)
+                            }
+                            st::VOLUME_SET => {
+                                self.mixer.volume = st::Volume { level: r.value as u8, muted: r.flag == 1 };
+                                dross_rt::println!("audio-service: volume {} muted={}", r.value, r.flag == 1);
+                                0
+                            }
+                            st::CLOSE => {
+                                closed.push(i);
+                                0
+                            }
+                            _ => 0,
+                        };
+                        (status, r.id)
+                    }
+                };
+                let queued = if *kind == Endpoint::Stream { self.mixer.queued(*key).unwrap_or(0) as u32 } else { 0 };
+                let reply = st::reply(id, status, queued, self.mixer.volume);
+                if let Ok(m) = dross_rt::owned::Message::try_from_bytes(&reply) {
+                    let _ = channel.try_send(m);
+                }
+            }
+        }
+        for i in closed.into_iter().rev() {
+            let (_, _, key) = self.endpoints.remove(i);
+            self.mixer.close(key);
+        }
+    }
+}
+/// Copy one client Memory read-only, with volatile reads, then unmap it.
+fn copy_in(memory: Handle, bytes: u64) -> Result<alloc::vec::Vec<u8>, Error> {
+    let map_bytes = bytes.div_ceil(4096) * 4096;
+    let at = sys::vm_map(memory, 0, map_bytes, 0, vm::READ)?;
+    let mut out = alloc::vec::Vec::new();
+    out.try_reserve_exact(bytes as usize).map_err(|_| Error::NoMemory)?;
+    for i in 0..bytes {
+        out.push(unsafe { core::ptr::read_volatile((at + i) as *const u8) });
+    }
+    let _ = sys::vm_unmap(at, map_bytes);
+    Ok(out)
+}
+/// Recycle every finished TX span. With `mix`, each span is refilled from the
+/// mixer just before its descriptor goes back on the ring.
+fn feed(out: &mut Ring, mut mix: Option<&mut Service>, tx_ptr: u64) -> bool {
+    loop {
+        match out.take() {
+            Ok(Some(_)) => {
+                if let Some(svc) = mix.as_deref_mut() {
+                    let span = tx_ptr + (out.submitted % 4) * sp::PERIOD_BYTES;
+                    let frames = unsafe {
+                        core::slice::from_raw_parts_mut(span as *mut [i32; 4], (sp::PERIOD_BYTES / 16) as usize)
+                    };
+                    svc.mixer.mix(frames);
+                    civac(span, sp::PERIOD_BYTES);
+                }
+                out.submit(1);
+            }
+            Ok(None) => return true,
+            Err(e) => {
+                dross_rt::println!("audio-lease: TX ring error {e:#x}");
+                return false;
+            }
+        }
+    }
+}
+
 impl Owner {
-    pub fn speaker_lease(&mut self, cutoff_descriptor: Handle, playback_descriptor: Handle, model: Handle) {
+    pub fn speaker_lease(
+        &mut self,
+        cutoff_descriptor: Handle,
+        playback_descriptor: Handle,
+        model: Handle,
+        mut service: Service,
+    ) {
         use crate::feedback::{self as fb, client::Client};
         // SAFETY: init moved this channel end to this process alone.
         let model = unsafe { dross_rt::owned::Channel::from_raw(model) };
@@ -279,18 +407,8 @@ impl Owner {
             r(tx_unit, sp::TX_SERDES_CONF),
             r(rx_unit, sense::RX_SERDES_CONF)
         );
-        let feed = |out: &mut Ring| -> bool {
-            loop {
-                match out.take() {
-                    Ok(Some(_)) => out.submit(1),
-                    Ok(None) => return true,
-                    Err(e) => {
-                        dross_rt::println!("audio-lease: TX ring error {e:#x}");
-                        return false;
-                    }
-                }
-            }
-        };
+        let serving = service.active();
+        let mut mixing = false;
         // The kernel window.
         let deadline = match sys::audio_cutoff_begin(cutoff, epoch) {
             Ok(d) => d,
@@ -326,7 +444,7 @@ impl Owner {
                 sys::clock() - high
             );
             ready &= id.is_ok() && init.is_ok() && tdm.is_ok() && muted.is_ok();
-            ready &= feed(&mut out);
+            ready &= feed(&mut out, None, tx.ptr);
         }
         if !ready {
             say("amplifier setup failed; no renewal, kernel cut follows");
@@ -381,7 +499,7 @@ impl Owner {
                 cleared.map(|l| l.raw)
             );
             ready &= before.is_ok_and(|l| !l.faulted()) && cleared.is_ok() && settings.is_ok() && volume.is_ok();
-            ready &= feed(&mut out);
+            ready &= feed(&mut out, None, tx.ptr);
         }
         if !ready {
             say("speaker settings failed; no renewal, kernel cut follows");
@@ -406,7 +524,10 @@ impl Owner {
                 let _ = sys::audio_cutoff_revoke(cutoff, epoch);
                 break;
             }
-            if !feed(&mut out) {
+            if serving {
+                service.poll();
+            }
+            if !feed(&mut out, if mixing { Some(&mut service) } else { None }, tx.ptr) {
                 renewing = false;
             }
             let ring = r(fifo.ch, ad::REPORT_RING);
@@ -457,7 +578,15 @@ impl Owner {
                 let faulted = latch_values.iter().any(|l| l.faulted());
                 let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
                 let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
-                let verbose = k <= 4 || k % LOG_EVERY == 0 || k == TONE_PERIODS + 1;
+                let verbose = k <= 4 || k % LOG_EVERY == 0 || (!serving && k == TONE_PERIODS + 1) || (serving && k % 12 == 0);
+                if serving && k % 12 == 0 {
+                    dross_rt::println!(
+                        "audio-service: period {k} streams={} writes={} volume={:?}",
+                        service.mixer.streams(),
+                        service.writes,
+                        service.mixer.volume
+                    );
+                }
                 if verbose { dross_rt::println!(
                     "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",
                     modeled - now,
@@ -506,12 +635,17 @@ impl Owner {
                 if !unmuted && !may_unmute {
                     say("model does not yet admit the test volume; staying muted");
                 } else if !unmuted {
-                    // Low-level tone into every TX period, then unmute.
-                    let frames = unsafe {
-                        core::slice::from_raw_parts_mut(tx.ptr as *mut [i32; 4], tx_bytes / 16)
-                    };
-                    sp::tone(frames, TONE_AMPLITUDE);
-                    civac(tx.ptr, tx_bytes as u64);
+                    // Test boots: a low-level tone in every TX period. Service
+                    // boots: the mixer fills each span from here on.
+                    if serving {
+                        mixing = true;
+                    } else {
+                        let frames = unsafe {
+                            core::slice::from_raw_parts_mut(tx.ptr as *mut [i32; 4], tx_bytes / 16)
+                        };
+                        sp::tone(frames, TONE_AMPLITUDE);
+                        civac(tx.ptr, tx_bytes as u64);
+                    }
                     for &(bus, address) in &AMPS {
                         let mut delay = |ms: u64| sleep(ms);
                         let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
@@ -525,13 +659,13 @@ impl Owner {
                     dvc = UNMUTE_DVC;
                     unmuted = true;
                 }
-                if unmuted && k == TONE_PERIODS {
+                if unmuted && !serving && k == TONE_PERIODS {
                     // Silence from here on; the amplifiers stay active.
                     unsafe { core::ptr::write_bytes(tx.ptr as *mut u8, 0, tx_bytes) };
                     civac(tx.ptr, tx_bytes as u64);
                     say("tone ends; amplifiers stay active on silence");
                 }
-                if observed >= anchor + LEASE_NS {
+                if !serving && observed >= anchor + LEASE_NS {
                     dross_rt::println!("audio-lease: planned stop after {k} model-gated periods; kernel cut follows");
                     renewing = false;
                 }
