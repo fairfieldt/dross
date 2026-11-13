@@ -108,6 +108,13 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
+# apple-pmgr's build script embeds the commit, and pcid links it: the checkout's HEAD and branch ref files are inputs.
+branch = subprocess.run(['git', '-C', str(root), 'symbolic-ref', '-q', 'HEAD'], capture_output=True, text=True).stdout.strip()
+for name in ['HEAD'] + ([branch] if branch else []):
+    f = Path(subprocess.run(['git', '-C', str(root), 'rev-parse', '--path-format=absolute', '--git-path', name],
+                            capture_output=True, text=True, check=True).stdout.strip())
+    if f.is_file():
+        metadata.add(f.resolve())
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
