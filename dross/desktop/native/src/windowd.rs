@@ -859,6 +859,40 @@ impl Display {
         }
     }
 }
+/// Measurement: frames and mean time per stage, printed every 5 s.
+pub struct FrameStats {
+    names: [&'static str; 4],
+    frames: u64,
+    total: [u64; 4],
+    since: u64,
+}
+impl FrameStats {
+    pub const fn new(names: [&'static str; 4]) -> Self {
+        Self { names, frames: 0, total: [0; 4], since: 0 }
+    }
+    /// One finished frame's stage times in ns.
+    pub fn frame(&mut self, stages: [u64; 4]) {
+        let now = sys::clock();
+        if self.since == 0 {
+            self.since = now;
+        }
+        self.frames += 1;
+        for (t, s) in self.total.iter_mut().zip(stages) {
+            *t += s;
+        }
+        if now.saturating_sub(self.since) >= 5_000_000_000 {
+            let mean = |t: u64| t / self.frames / 1000;
+            dross_rt::println!(
+                "windowd frames: {} in {} ms; mean us {}={} {}={} {}={} {}={}",
+                self.frames, now.saturating_sub(self.since) / 1_000_000,
+                self.names[0], mean(self.total[0]), self.names[1], mean(self.total[1]),
+                self.names[2], mean(self.total[2]), self.names[3], mean(self.total[3])
+            );
+            *self = Self::new(self.names);
+            self.since = now;
+        }
+    }
+}
 pub fn run(
     b: Bootstrap,
     render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,

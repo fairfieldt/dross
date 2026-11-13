@@ -1349,6 +1349,9 @@ impl Renderer {
 #[derive(Default)]
 pub struct Turns {
     late_since: Option<Instant>,
+    /// Measurement: paint and submit ns of the frame in flight, and when it was submitted.
+    started: Option<(u64, u64, Instant)>,
+    stats: Option<oscar_desktop_native::windowd::FrameStats>,
 }
 impl Turns {
     /// Finishes the frame in flight, or starts one if the scene has changed, and passes on what's finished.
@@ -1367,9 +1370,13 @@ impl Turns {
             if !server.is_dirty() {
                 return Ok(());
             }
+            let start = Instant::now();
             frame.reset();
             server.paint(frame).map_err(|_| dross_rt::Error::InvalidArgs)?;
+            let painted = Instant::now();
             renderer.submit(frame).map_err(failed)?;
+            let submitted = Instant::now();
+            self.started = Some(((painted - start).as_nanos() as u64, (submitted - painted).as_nanos() as u64, submitted));
         }
         match renderer.wait(TURN_WAIT_NS).map_err(failed)? {
             Progress::Late => {
@@ -1383,7 +1390,15 @@ impl Turns {
                 if let Some(since) = self.late_since.take() {
                     eprintln!("windowd graphics: frame done after {} ms", since.elapsed().as_millis());
                 }
-                present(renderer.output())
+                let done = Instant::now();
+                let result = present(renderer.output());
+                if let Some((paint, submit, submitted)) = self.started.take() {
+                    let stats = self.stats.get_or_insert_with(|| {
+                        oscar_desktop_native::windowd::FrameStats::new(["paint", "submit", "gpu", "present"])
+                    });
+                    stats.frame([paint, submit, (done - submitted).as_nanos() as u64, done.elapsed().as_nanos() as u64]);
+                }
+                result
             }
         }
     }
