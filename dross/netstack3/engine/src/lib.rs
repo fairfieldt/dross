@@ -38,9 +38,9 @@ use packet::Buf;
 
 pub const MAX_SOCKETS: usize = 1024;
 pub const MAX_BACKLOG: usize = 128;
-/// 32 KiB held a one-way transfer on the Unmatched to 147 Mb/s up and 124 down, against 172 and 139 with this:
-/// results/rv64-net-20261106/logs/s3-up.log, s3-down.log, cpu-up.log and cpu-down.log.
-pub const BUFFER_BYTES: usize = 128 * 1024;
+/// The window each direction of a connection can offer. Storage grows to it only while that much is waiting (see
+/// oscar_netstack3_native::buffers). 128 KiB, fixed, held one connection to 5.8 Mb/s on a 180 ms path.
+pub const BUFFER_BYTES: usize = oscar_netstack3_native::buffers::MAX_TCP_BYTES;
 /// How long a closed socket waits for its peer to take more of its data, or to finish. Giving up sends a reset, which
 /// loses what is undelivered, and shows a reader that hasn't reached the end yet an error instead.
 const ABANDON_NS: u64 = 30_000_000_000;
@@ -1509,6 +1509,7 @@ impl Engine {
             conntrack: false,
         });
         resources.queued_frames = self.bindings.frame_count();
+        resources.dropped_frames = self.bindings.frames_dropped();
         resources.scheduled_timers = self.bindings.timer_count();
         resources
     }
@@ -1777,6 +1778,8 @@ pub struct Resources {
     pub connection_alignment: usize,
     pub tuple_bytes: usize,
     pub queued_frames: usize,
+    /// Output frames lost to a full link queue since the engine started.
+    pub dropped_frames: u64,
     pub scheduled_timers: usize,
     pub ipv6_conntrack_entries: usize,
     pub ipv6_conntrack_capacity: usize,
