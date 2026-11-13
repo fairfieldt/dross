@@ -671,22 +671,25 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   Installed recovery is verified; the cause remains unknown. The next paired
   control changes only the mode to topology, with the same Image and actors.
   Core mutation, reset and RAM discovery still need their own native gates.
-- [ ] Measure installed RAM after a qualified same-session passive sequence.
-  EROM apertures are address windows, not capacity. The reference chip reset
-  sequence must be reconciled with retained DMA ownership before core stores;
-  [passive discovery requirements](../../../driver/apple-wifi/PASSIVE.md)
-  records the current native-owner and authority gaps.
-- [ ] Fault delivery, containment, data interrupts and device DMA isolation.
-  All reserved IRQs remain masked in the accepted run 50 cohort. The scoped
-  IRQ782/error-mask and shared-controller ownership successors have source/CPU
-  evidence; their physical qualification remains separate. No BME, MSI, RID,
-  firmware, data or RF activation occurred. Run 49 refused before any DART
-  control store; run 48's earlier publication state remains unknown.
-- [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
-  acknowledgements.
-- [ ] Scan, join, authentication, credentials and radio control; verify supported
-  security modes rather than infer them from another machine's driver.
-- [ ] Existing OETH/Netstack3 data path, DNS/TCP/TLS and exact transfers.
+- [x] Running driver: `apple-pcie-link %mode=wifi` with `driver/apple-wifi`
+  (see its README). Run 8 on hallow, from m2/wifi 66532c5: CR4 halt and D11
+  disable, the PCIe2 watchdog reset and CR4 RAM sizing (16 banks, 0x1f9000);
+  firmware/NVRAM/seed download in 0.55 s; firmware 20.10.1214.0.8.7.210 up
+  620 ms after CR4 start; DMA-index rings, polled MSGbuf; CLM, txcap and
+  calibration accepted. Evidence `results/apple-m2/wifi-pcie/run-1` .. `run-8`.
+  The earlier whole-machine stalls were non-posted (nGnRnE) stores to a PCIe
+  BAR; the kernel now maps the Wi-Fi BAR windows posted (nGnRE), as Linux does.
+  The Wi-Fi requester is routed to DART stream 0 (RID2SID) before bus mastering.
+- [x] Scan and WPA2-Personal join: escan (scan_ver 3) finds 43-45 BSS on 2.4
+  and 5 GHz; the firmware supplicant joins a WPA2/WPA3 transition network on
+  5 GHz with a host-derived PMK (PBKDF2, 262-byte `brcmf_wsec_pmk_le`), wpaie
+  and MFP chosen from the AP's RSN element.
+- [x] OETH/Netstack3 data path: a second `unix-netd` on the Wi-Fi link gets a
+  DHCP lease, resolves example.com and fetches it over HTTP (200, page title
+  checked) through its own broker view (`wifi-http-check`).
+- [ ] Interrupts instead of polling, fault containment, and the common Wi-Fi
+  control API (scan/join/disconnect/radio through `wifi-control`); WPA3-SAE
+  join on an SAE-only network; TLS and measured transfers.
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
 
 The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.
