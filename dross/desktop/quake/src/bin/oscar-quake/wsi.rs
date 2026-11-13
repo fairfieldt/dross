@@ -2,14 +2,19 @@
 //!
 //! The engine finds these through the `vkGetInstanceProcAddr` `SDL_Vulkan_GetVkGetInstanceProcAddr` gives it, and gets
 //! Mesa for everything else. Its swapchain images are ordinary images on the GPU. Presenting one copies it into the
-//! window's native Memory, imported as a Vulkan buffer, as `oscar-vkdraw` does; once the copy's fence is seen and the
-//! window server is done with the last frame, the window server gets this one. A frame that comes while the last is
-//! still on its way is dropped, and waits are bounded, so a stuck window server can't hold the GPU.
+//! window's native Memory, imported as a Vulkan buffer, as `oscar-vkdraw` does. A thread of its own waits for the copy's
+//! fence, gives the window server the frame and waits for it to be done with it; the engine waits for neither, so its
+//! next frame overlaps both. A frame that comes while the last is still on its way is dropped, and waits are bounded,
+//! so a stuck window server can't hold the GPU.
 use crate::platform;
 use ash::vk::{self, Handle as _};
 use std::{
     ffi::{CStr, c_char, c_int, c_uint, c_void},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -70,8 +75,7 @@ struct Chain {
     /// Where `buffer` is: the window's own Memory, imported, or memory of the GPU's that each frame is copied from.
     target: Target,
     fence: vk::Fence,
-    /// A copy was submitted and the window server hasn't got it.
-    copying: bool,
+    presenter: Option<Presenter>,
     next: u32,
 }
 // SAFETY: Vulkan handles and function pointers, used under CHAIN's lock.
@@ -94,11 +98,14 @@ impl Chain {
             buffer_memory: vk::DeviceMemory::null(),
             target: Target::Window(None),
             fence: vk::Fence::null(),
-            copying: false,
+            presenter: None,
             next: 0,
         };
         match chain.build(info) {
-            Ok(()) => Ok(chain),
+            Ok(()) => {
+                chain.presenter = Some(Presenter::start(&chain));
+                Ok(chain)
+            }
             Err(error) => {
                 chain.destroy();
                 Err(error)
@@ -374,6 +381,9 @@ impl Chain {
     }
 
     fn destroy(&mut self) {
+        if let Some(presenter) = self.presenter.take() {
+            presenter.stop();
+        }
         let device = self.device;
         // SAFETY: the device is idle or these were never used, and each is only destroyed here.
         unsafe {
@@ -398,8 +408,8 @@ impl Chain {
 }
 
 /// What a frame's presentation costs, logged every `Timing::EVERY` as `oscar-quake: timing ...`: the interval between
-/// acquires (the engine's whole frame), the wait for the last frame's copy fence and for the window server, and how
-/// many frames reached the window.
+/// acquires (the engine's whole frame), from submitting a frame's copy to its fence (the GPU finishing the frame and
+/// the copy), from Present to the window server being done with it, and how many frames reached the window.
 struct Timing {
     since: Option<Instant>,
     last: Option<Instant>,
@@ -408,8 +418,8 @@ struct Timing {
     shown: u32,
     dropped: u32,
     interval: (Duration, Duration),
-    fence: (Duration, Duration),
-    server: (Duration, Duration),
+    fence: (Duration, Duration, u32),
+    server: (Duration, Duration, u32),
 }
 static TIMING: Mutex<Timing> = Mutex::new(Timing::new());
 
@@ -417,21 +427,24 @@ impl Timing {
     const EVERY: Duration = Duration::from_secs(10);
     const fn new() -> Self {
         Self { since: None, last: None, frames: 0, intervals: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
-               fence: (Duration::ZERO, Duration::ZERO), server: (Duration::ZERO, Duration::ZERO) }
+               fence: (Duration::ZERO, Duration::ZERO, 0), server: (Duration::ZERO, Duration::ZERO, 0) }
     }
     fn add(sum: &mut (Duration, Duration), value: Duration) {
         sum.0 += value;
         sum.1 = sum.1.max(value);
     }
-    fn frame(&mut self, at: Instant, fence: Duration, server: Duration) {
+    fn wait(sum: &mut (Duration, Duration, u32), value: Duration) {
+        sum.0 += value;
+        sum.1 = sum.1.max(value);
+        sum.2 += 1;
+    }
+    fn frame(&mut self, at: Instant) {
         let since = *self.since.get_or_insert(at);
         if let Some(last) = self.last.replace(at) {
             Self::add(&mut self.interval, at - last);
             self.intervals += 1;
         }
         self.frames += 1;
-        Self::add(&mut self.fence, fence);
-        Self::add(&mut self.server, server);
         if at - since >= Self::EVERY {
             let ms = |(sum, max): (Duration, Duration), n: u32| {
                 format!("{:.3}/{:.3}", sum.as_secs_f64() * 1e3 / n.max(1) as f64, max.as_secs_f64() * 1e3)
@@ -443,14 +456,91 @@ impl Timing {
                 self.shown,
                 self.dropped,
                 ms(self.interval, self.intervals),
-                ms(self.fence, self.frames),
-                ms(self.server, self.frames)
+                ms((self.fence.0, self.fence.1), self.fence.2),
+                ms((self.server.0, self.server.1), self.server.2)
             );
             *self = Self { since: Some(at), last: Some(at), ..Self::new() };
         }
     }
+    fn fence_seen(&mut self, value: Duration) {
+        Self::wait(&mut self.fence, value);
+    }
+    fn server_seen(&mut self, value: Duration) {
+        Self::wait(&mut self.server, value);
+    }
     fn presented(&mut self, shown: bool) {
         if shown { self.shown += 1 } else { self.dropped += 1 }
+    }
+}
+
+/// The thread that takes copied frames to the window server.
+struct Presenter {
+    /// A copy is on its way, or the window server has the surface: a frame that comes now is dropped.
+    busy: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    go: mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Presenter {
+    fn start(chain: &Chain) -> Self {
+        let busy = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (go, frames) = mpsc::channel::<()>();
+        let (device, f, fence) = (chain.device.as_raw(), chain.f.clone(), chain.fence.as_raw());
+        let copy = match chain.target {
+            Target::Copy(from) => Some(from as usize),
+            Target::Window(_) => None,
+        };
+        let (thread_busy, thread_stopping) = (busy.clone(), stopping.clone());
+        let thread = std::thread::spawn(move || {
+            let (device, fence) = (vk::Device::from_raw(device), vk::Fence::from_raw(fence));
+            while frames.recv().is_ok() {
+                let submitted = Instant::now();
+                // The GPU's work is bounded by its own job limits; this only stops waiting when the swapchain goes.
+                loop {
+                    // SAFETY: this chain's device and fence, which `stop` keeps alive until this thread ends.
+                    let waited = unsafe { (f.wait_for_fences)(device, 1, &fence, vk::TRUE, COPY_LIMIT_NS) };
+                    if waited == vk::Result::SUCCESS {
+                        break;
+                    }
+                    if waited != vk::Result::TIMEOUT || thread_stopping.load(Ordering::Acquire) {
+                        println!("oscar-quake: frame copy: {waited:?}");
+                        return;
+                    }
+                }
+                TIMING.lock().unwrap().fence_seen(submitted.elapsed());
+                // SAFETY: as above; the fence is signalled and nothing else uses it until `busy` clears.
+                unsafe {
+                    let _ = (f.reset_fences)(device, 1, &fence);
+                }
+                if let Some(from) = copy {
+                    let (to, bytes) = platform::surface();
+                    let (width, height) = platform::window_size();
+                    let frame = (width as usize * height as usize * 4).min(bytes as usize);
+                    // SAFETY: the copy's fence has signalled, the mapping is coherent and holds a whole frame, and
+                    // the window server is done with the surface (`busy` was clear when the copy was submitted).
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to, frame) };
+                }
+                let presented = Instant::now();
+                platform::present_ready();
+                while !platform::wait_for_frame(SERVER_LIMIT) {
+                    if thread_stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                TIMING.lock().unwrap().server_seen(presented.elapsed());
+                thread_busy.store(false, Ordering::Release);
+            }
+        });
+        Self { busy, stopping, go, thread }
+    }
+
+    /// Ends the thread, after which the fence and target can go.
+    fn stop(self) {
+        self.stopping.store(true, Ordering::Release);
+        drop(self.go);
+        let _ = self.thread.join();
     }
 }
 
@@ -686,8 +776,8 @@ unsafe extern "system" fn swapchain_images(_device: vk::Device, _swapchain: u64,
     unsafe { list(&images, count, out) }
 }
 
-/// Hands the last frame to the window server if its copy is done, and lets it finish. The new image's semaphore is
-/// signalled at once, since nothing is using the image: the engine waits for a frame's own fences before reusing one.
+/// The new image's semaphore is signalled at once, since nothing is using the image: the engine waits for a frame's own
+/// fences before reusing one, and a copy from it was submitted before this, in queue order.
 unsafe extern "system" fn acquire(
     _device: vk::Device,
     _swapchain: u64,
@@ -699,32 +789,7 @@ unsafe extern "system" fn acquire(
     let (submit, nothing) = {
         let mut guard = CHAIN.lock().unwrap();
         let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
-        let start = Instant::now();
-        let mut fenced = Duration::ZERO;
-        if chain.copying {
-            // SAFETY: this chain's device and fence.
-            let waited = unsafe { (chain.f.wait_for_fences)(chain.device, 1, &chain.fence, vk::TRUE, COPY_LIMIT_NS) };
-            fenced = start.elapsed();
-            if waited == vk::Result::SUCCESS {
-                // SAFETY: as above, and the fence is no longer in use.
-                unsafe {
-                    let _ = (chain.f.reset_fences)(chain.device, 1, &chain.fence);
-                }
-                chain.copying = false;
-                if let Target::Copy(from) = chain.target {
-                    let (to, bytes) = platform::surface();
-                    let (width, height) = platform::window_size();
-                    let frame = (width as usize * height as usize * 4).min(bytes as usize);
-                    // SAFETY: the copy's fence has signalled, the mapping is coherent and holds a whole frame, and the
-                    // window server is done with the surface (`copying` was only set when it was).
-                    unsafe { std::ptr::copy_nonoverlapping(from, to, frame) };
-                }
-                platform::present_ready();
-            }
-        }
-        let served = Instant::now();
-        platform::wait_for_frame(SERVER_LIMIT);
-        TIMING.lock().unwrap().frame(start, fenced, served.elapsed());
+        TIMING.lock().unwrap().frame(Instant::now());
         // SAFETY: the caller's.
         unsafe { *index = chain.next };
         chain.next = (chain.next + 1) % IMAGES;
@@ -756,16 +821,20 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     };
     let mut guard = CHAIN.lock().unwrap();
     let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
-    let free = !chain.copying && platform::can_present();
+    let Some(presenter) = chain.presenter.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+    let free = !presenter.busy.load(Ordering::Acquire);
     let buffers = [if free { chain.copies[index] } else { chain.nothing }];
     let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&buffers);
     let fence = if free { chain.fence } else { vk::Fence::null() };
-    // SAFETY: the engine holds the queue, and the buffers and fence are idle: `copying` was false, and `nothing` is
+    // SAFETY: the engine holds the queue, and the buffers and fence are idle: `busy` was clear, and `nothing` is
     // recorded for simultaneous use.
     let result = unsafe { (chain.f.queue_submit)(queue, 1, &submit, fence) };
     if result == vk::Result::SUCCESS {
-        chain.copying = free;
+        if free {
+            presenter.busy.store(true, Ordering::Release);
+            let _ = presenter.go.send(());
+        }
         TIMING.lock().unwrap().presented(free);
     }
     if !results.is_null() {
