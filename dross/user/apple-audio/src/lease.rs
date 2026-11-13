@@ -34,6 +34,9 @@ const RECOVERIES: u64 = 20;
 const TONE_PERIODS: u64 = 24;
 /// Log every period at first, then one summary line per this many periods.
 const LOG_EVERY: u64 = 50;
+/// A serving owner (the desktop) logs its routine lines about once a minute, so
+/// the shared kernel log keeps other programs' lines; changes and failures always.
+const QUIET_EVERY: u64 = 700;
 /// RX fill: distinguishes "DMA never wrote" from "the line carried zeros".
 const FILL: i16 = 0x7f7f;
 /// Clean and invalidate the CPU cache over a DMA range (EL0 DC CIVAC, UCI set).
@@ -710,8 +713,9 @@ impl Owner {
                 let faulted = latch_values.iter().any(|l| l.faulted());
                 let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
                 let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
-                let verbose = k <= 4 || k % LOG_EVERY == 0 || (!serving && k == TONE_PERIODS + 1) || (serving && k % 12 == 0);
-                if serving && k % 12 == 0 {
+                let routine = if serving { k % QUIET_EVERY == 0 } else { k % LOG_EVERY == 0 || k == TONE_PERIODS + 1 };
+                let verbose = k <= 4 || routine;
+                if serving && routine {
                     dross_rt::println!(
                         "audio-service: period {k} streams={} writes={} volume={:?}",
                         service.mixer.streams(),
@@ -720,9 +724,11 @@ impl Owner {
                     );
                 }
                 if k % LOG_EVERY == 0 {
-                    dross_rt::println!(
-                        "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
-                    );
+                    if routine {
+                        dross_rt::println!(
+                            "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
+                        );
+                    }
                     // Rate-match the sample clock to the system clock: each stamp is
                     // nominal, so a lag that only grew (slow clock) would reach the
                     // model's decision budget (then 20 ms) after about two hours, and a lead
