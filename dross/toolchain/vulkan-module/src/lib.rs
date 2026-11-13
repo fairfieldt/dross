@@ -30,6 +30,7 @@ pub static dross_driver_module_v1: ModuleV1 = ModuleV1 {
     family: family::NAME.as_ptr(),
     initialize,
     get_instance_proc_addr: family::get_instance_proc_addr,
+    get_device_proc_addr: family::get_device_proc_addr,
     shutdown: family::SHUTDOWN,
 };
 

@@ -90,6 +90,32 @@ pub unsafe extern "system" fn dross_native_vkGetInstanceProcAddr(
     }
 }
 
+/// `vkGetDeviceProcAddr` of the admitted driver, which callers such as Zink take before they have an instance;
+/// null for everything before that.
+///
+/// # Safety
+/// Vulkan's `vkGetDeviceProcAddr` pointer and device validity rules apply.
+#[cfg(target_os = "dross")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn dross_native_vkGetDeviceProcAddr(
+    device: ash::vk::Device,
+    name: *const core::ffi::c_char,
+) -> ash::vk::PFN_vkVoidFunction {
+    #[cfg(not(feature = "turnip"))]
+    {
+        unsafe { provider::get_device_proc_addr(device, name) }
+    }
+    #[cfg(feature = "turnip")]
+    {
+        unsafe extern "system" {
+            fn vk_common_GetDeviceProcAddr(device: ash::vk::Device, name: *const core::ffi::c_char)
+                -> ash::vk::PFN_vkVoidFunction;
+        }
+        if entry().is_err() { return None }
+        unsafe { vk_common_GetDeviceProcAddr(device, name) }
+    }
+}
+
 /// For a program that ends its use of the GPU before exiting, after every Vulkan object is destroyed.
 #[cfg(target_os = "dross")]
 pub fn shutdown_finite() {

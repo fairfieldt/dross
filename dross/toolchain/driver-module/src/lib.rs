@@ -18,7 +18,7 @@ use core::ffi::{c_char, c_void};
 /// The symbol a module exports: a [`ModuleV1`].
 pub const ENTRY: &str = "dross_driver_module_v1";
 /// [`ModuleV1::abi`].
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 /// [`ModuleV1::host_abi`]: the version of the `dross_host_*` interface ([`host_import`]) the module was built
 /// against. Change it with any incompatible change to those functions.
 pub const HOST_ABI: u32 = 1;
@@ -45,6 +45,9 @@ pub struct ModuleV1 {
     pub initialize: unsafe extern "C" fn(gpus: *const u32, count: usize) -> i32,
     /// `vkGetInstanceProcAddr`. Returns null for everything until `initialize` succeeded.
     pub get_instance_proc_addr: unsafe extern "C" fn(instance: *mut c_void, name: *const c_char) -> *const c_void,
+    /// `vkGetDeviceProcAddr`, for callers that take it before they have an instance (Zink does), as a Vulkan loader
+    /// exports it. Returns null for everything until `initialize` succeeded.
+    pub get_device_proc_addr: unsafe extern "C" fn(device: *mut c_void, name: *const c_char) -> *const c_void,
     /// Optional: for programs that end their use of the GPU before exiting, after every Vulkan object is
     /// destroyed. Null when the driver has nothing to do.
     pub shutdown: Option<unsafe extern "C" fn()>,

@@ -8,6 +8,8 @@ pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
+    // Mesa's common implementation, which the driver installs in its device dispatch table.
+    fn vk_common_GetDeviceProcAddr(device: *mut c_void, name: *const c_char) -> *const c_void;
     fn radv_GetInstanceProcAddr(instance: *mut c_void, name: *const c_char) -> *const c_void;
 }
 
@@ -33,4 +35,11 @@ pub unsafe extern "C" fn get_instance_proc_addr(instance: *mut c_void, name: *co
         return std::ptr::null();
     }
     unsafe { radv_GetInstanceProcAddr(instance, name) }
+}
+
+pub unsafe extern "C" fn get_device_proc_addr(device: *mut c_void, name: *const c_char) -> *const c_void {
+    if !ADMITTED.load(Ordering::Acquire) {
+        return std::ptr::null();
+    }
+    unsafe { vk_common_GetDeviceProcAddr(device, name) }
 }

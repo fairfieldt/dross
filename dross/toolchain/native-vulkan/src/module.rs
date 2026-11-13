@@ -88,6 +88,16 @@ pub unsafe fn get_instance_proc_addr(
     unsafe { std::mem::transmute::<*const core::ffi::c_void, ash::vk::PFN_vkVoidFunction>(f) }
 }
 
+pub unsafe fn get_device_proc_addr(
+    device: ash::vk::Device,
+    name: *const core::ffi::c_char,
+) -> ash::vk::PFN_vkVoidFunction {
+    let Ok(driver) = driver() else { return None };
+    let f = unsafe { (driver.module.get_device_proc_addr)(ash::vk::Handle::as_raw(device) as *mut _, name) };
+    // SAFETY: a null or a Vulkan procedure address, as the driver's vkGetDeviceProcAddr returns.
+    unsafe { std::mem::transmute::<*const core::ffi::c_void, ash::vk::PFN_vkVoidFunction>(f) }
+}
+
 pub fn shutdown() {
     if let Ok(driver) = driver() {
         if let Some(shutdown) = driver.module.shutdown {

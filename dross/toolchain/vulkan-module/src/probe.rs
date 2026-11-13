@@ -85,3 +85,7 @@ extern "C" fn run() -> u32 {
     check(*shared.lock().unwrap() == 4000, "mutex across threads");
     failed
 }
+
+pub unsafe extern "C" fn get_device_proc_addr(_: *mut c_void, _: *const c_char) -> *const c_void {
+    std::ptr::null()
+}

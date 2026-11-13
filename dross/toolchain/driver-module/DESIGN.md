@@ -18,7 +18,8 @@ One ELF shared object (`ET_DYN`, position-independent) per GPU family and archit
 - its own copy of the native C runtime and Rust std code those need.
 
 It exports one symbol, `dross_driver_module_v1`, a `ModuleV1` table (`src/lib.rs`): ABI versions, the family's
-name, `initialize(gpus, count)`, `vkGetInstanceProcAddr` and an optional `shutdown`.
+name, `initialize(gpus, count)`, `vkGetInstanceProcAddr`, `vkGetDeviceProcAddr` (Zink takes it before it has an
+instance, as from a Vulkan loader) and an optional `shutdown`.
 
 It imports only the `dross_host_*` functions: the C interface under the native std's platform layer and the C
 runtime (heap, thread-local keys, threads, parking, clocks, standard streams, files). Those resolve to the
@@ -56,7 +57,7 @@ The image builder puts the platform's module in the image and grants it with `@m
 where it grants the GPU connection. A program that starts GPU programs passes both on:
 `dross_rt::protocol::gpu::connections` gives each child its own `gpu` connections and a duplicate of its
 `vulkan-driver` without `WRITE`. `dross_native_vulkan::initialize(&bootstrap)` loads the module, hands it the
-program's `gpu` handles, and from then on `entry()` and the C symbol `dross_native_vkGetInstanceProcAddr` reach
+program's `gpu` handles, and from then on `entry()` and the C symbol `dross_native_vkGetInstanceProcAddr` and `dross_native_vkGetDeviceProcAddr` reach
 the driver. Programs keep the calls they make today.
 
 ## Authority

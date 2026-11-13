@@ -39,7 +39,9 @@ fn main() {
 /// A GPU driver given a channel whose other end is closed: admission fails, and Vulkan stays unavailable.
 fn driver(m: &dross_driver_module::ModuleV1) {
     let instance = c"vkCreateInstance".as_ptr();
-    if !unsafe { (m.get_instance_proc_addr)(std::ptr::null_mut(), instance) }.is_null() {
+    if !unsafe { (m.get_instance_proc_addr)(std::ptr::null_mut(), instance) }.is_null()
+        || !unsafe { (m.get_device_proc_addr)(std::ptr::null_mut(), c"vkQueueSubmit".as_ptr()) }.is_null()
+    {
         fail("a Vulkan procedure before initialize");
     }
     let (ours, theirs) = sys::channel_create().expect("channel");
