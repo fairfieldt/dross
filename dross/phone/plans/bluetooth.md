@@ -120,7 +120,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | UART | Engine 6, wrapper 0: `0x00898000+0x4000`; wrapper `0x008c0000+0x6000` | Stock overlaid tree `qcom,qup_uart@0x898000`, `status = "ok"`; v6.12 `sdm845.dtsi:1659-1673` | verified |
 | Interrupt | GIC SPI 607 (INTID 639); stock also names TLMM GPIO48 as a wake interrupt | same nodes | verified |
 | Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX (SoC output), GPIO48 RX (SoC input), function `qup6` = function 1 on all four; the role comes with the pin, not with the function value | v6.12 `sdm845.dtsi:3085-3095` (`qup_uart6_tx` gpio47, `qup_uart6_rx` gpio48), `:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` (`qupv3_se6_tx` gpio47); R11 `pinctrl-sdm845-v2.c:1492-1495`, v6.12 `pinctrl-sdm845.c:1161-1164` | verified |
-| GENI IO set-up | Dross's attach makes every `geni_se_init` write that is not DMA: IRQ clears, `GENI_CGC_CTRL` `|= 0x7f`, `SE_DMA_GENERAL_CFG` `|= 0xf`, `GENI_OUTPUT_CTRL` = `0x7f` (output enables), `GENI_FORCE_DEFAULT`, watermarks, IRQ enables (v6.12 `qcom-geni-se.c:203-275`; R11 `qcom-geni-se.c:251-318` makes the same writes without the IRQ clears). Not done: the DMA IRQ clears and DMA routes in `SE_IRQ_EN`. `SE_UART_IO_MACRO_CTRL` (`0x240`, pin swap) is written by Linux only for swapped boards (`qcom_geni_serial.c:1161-1172`); Dross reads it from bt-stage3-5. Two differences remain in the read command: v6.12's path for this port (SE DMA) and R11 start the read with `UART_PARAM_RFR_OPEN` (`qcom_geni_serial.c:843`; R11 `msm_geni_serial.c:1103-1110`, "keep RFR in always ready state"), while the FIFO path, Dross's, passes 0 (`:793`; v6.1 `:648`, the driver Bluetooth used before SE DMA); and v6.1 and R11 stop the read before each line change and start it again after (v6.1 `:1026`, `:1122`; R11 `msm_geni_serial.c:1969`, `:2067-2068`), while Dross starts it once at attach, when the S clock is still off (stage 2: `sclk=0`) | sources above, `bt-stage3-5-sources.log` | verified in source; RTS level measured from bt-stage3-5 |
+| GENI IO set-up | Dross's attach makes every `geni_se_init` write that is not DMA: IRQ clears, `GENI_CGC_CTRL` `|= 0x7f`, `SE_DMA_GENERAL_CFG` `|= 0xf`, `GENI_OUTPUT_CTRL` = `0x7f` (output enables), `GENI_FORCE_DEFAULT`, watermarks, IRQ enables (v6.12 `qcom-geni-se.c:203-275`; R11 `qcom-geni-se.c:251-318` makes the same writes without the IRQ clears). Not done: the DMA IRQ clears and DMA routes in `SE_IRQ_EN`. `SE_UART_IO_MACRO_CTRL` (`0x240`, pin swap) is written by Linux only for swapped boards (`qcom_geni_serial.c:1161-1172`); Dross reads it from bt-stage3-5. Two differences remain in the read command: v6.12's path for this port (SE DMA) and R11 start the read with `UART_PARAM_RFR_OPEN` (`qcom_geni_serial.c:843`; R11 `msm_geni_serial.c:1103-1110`, "keep RFR in always ready state"), while the FIFO path, Dross's, passes 0 (`:793`; v6.1 `:648`, the driver Bluetooth used before SE DMA); and v6.1 and R11 stop the read before each line change and start it again after (v6.1 `:1026`, `:1122`; R11 `msm_geni_serial.c:1969`, `:2067-2068`), while Dross started it once at attach, when the S clock is still off (stage 2: `sclk=0`). Both changed in bt-stage3-6 (stage 3 notes) | sources above, `bt-stage3-5-sources.log` | verified in source; RTS not ready under flow measured in bt-stage3-5 |
 | Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified |
 | Pin state at hand-off (stage 2) | Not routed to `qup6`. GPIO45, 46 and 48: CTL `0x1` (function 0, pull-down, 2 mA); GPIO47: CTL `0x3` (function 0, pull-up, 2 mA). The kernel must write all four | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
 | Pin register pages | GPIO45-48 are in the EAST tile: `0x0352d000`, `0x0352e000`, `0x0352f000`, `0x03530000` | R11 `pinctrl-sdm845-v2.c:28-31`, `:1492-1495`; same rule as the tested GPIO88 page | derived |
@@ -372,6 +372,27 @@ The bt-stage3-1 loopback transmit at 115200 with flow never finished: in loopbac
 the engine's own RTS, so RTS may not have been asserted in the flow line state. The RTS pin level
 under flow is the first thing to read in bt-stage3-5.
 
+Result, bt-stage3-5 (`bt-stage3-boot-5`): FAIL at version. TX moved during both power bytes (low in
+544 of 913 samples during 0xC0, 5 of 19 during 0xFC); pins cts/rts/tx/rx `0110` before 0xFC and
+`0111` after; `SE_UART_IO_MACRO_CTRL` `0x31c` (no swap); during the version wait the RTS pin read
+high (not ready) in all 207383 samples, RX high, CTS ready; no byte in, no UART error. So our RTS
+never asserted, even with flow on and manual RFR 0, and the chip, probably up, had nothing to send
+into.
+
+Image bt-stage3-6 (`bt-stage3-image-6.json`, write list `bt-stage3-6-write-list.md`, host checks
+`bt-stage3-6-*.log`): the two read-command differences of section 4 are gone. The read starts with
+`UART_PARAM_RFR_OPEN` (`S_CMD0` `0x08000080`; R11 `msm_geni_serial.c:1103-1110`, v6.12
+`qcom_geni_serial.c:843`), at attach and after each line change, and UART_LINE stops the read
+(cancel, else abort, as `stop_rx_fifo`) before the line words and starts it after them and manual
+RFR (R11 `msm_geni_serial.c:1969`, `:2067-2068`). Without flow, manual RFR not-ready still holds RTS
+off while the read runs, the state Linux leaves. btcheck is unchanged (same binary), so the stage 3-5
+diagnostics stay. On the host, the fake engine drives RTS only for an `RFR_OPEN` read, the fake chip
+sends only while our RTS is ready, and qca-bt's start-up over the fake engine fails at the version
+without `RFR_OPEN` and reaches HCI ready with it (`bt-stage3-6-qcom-geni*.log`). Expected on the
+console: attach says "read running (RFR open)"; RTS (the second pin digit) reads 0 at "after 0xC0",
+"0xFC left" and "after 0xFC" (it stays 1 at "before 0xC0", a no-flow line); the version wait reads
+"rts pin high 0".
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -475,7 +496,7 @@ data, and the frame is checked for that before it is kept.
 | Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time. Stage 2: DFS off, so the kernel programs the 102.4 MHz row itself (path c); the rate is read back after the write |
 | Engine 6 has no UART firmware at hand-off | Stage 2 protocol field is not 2 | Direct read | Stop and replan (engine firmware loading from `qupfw`) |
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
-| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5). Then by what bt-stage3-5 shows: RTS pin high under flow: start the read with `UART_PARAM_RFR_OPEN` and restart it after each line change, as R11; TX pin never low during 0xC0: the pin path (function, IO macro); RX moved but no byte: the receive path; otherwise S5A 2040 mV (stock's value), then the 2400-baud byte timing |
+| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5; RTS pin still high), the read started with `UART_PARAM_RFR_OPEN` and restarted after each line change (bt-stage3-6). Then by what bt-stage3-6 shows: RTS pin still high under flow: one boot with manual RFR ready (`0x80000001`, `UART_MANUAL_RFR_EN | UART_RFR_READY`, v6.12 `qcom_geni_serial.c:64-66`) in the version wait, which separates the engine's automatic RFR from the pin path (GPIO46 function and pull, IO macro); RTS low but no byte (RX never low): S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
 | Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
