@@ -110,6 +110,27 @@ fn copy_damage(surface: *mut u32, width: u32, height: u32, pixels: &[u32], damag
     }
     named
 }
+/// Maps `bytes` of `memory` from `offset`, read-write, at an address that is a multiple of `align` (a power of two).
+/// GPU import of host memory needs more than an ordinary mapping's page alignment: Honeykrisp takes whole 16 KiB
+/// granules at a 16 KiB address, as the window server sizes surfaces. A free range is found by reserving one with room
+/// to align in and giving it back; should another mapping take that range in between, this fails rather than map
+/// elsewhere.
+pub fn map_aligned(memory: Handle, offset: u64, bytes: u64, align: u64) -> Result<u64, Error> {
+    if !align.is_power_of_two() || bytes == 0 || bytes % 4096 != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let span = bytes.checked_add(align).ok_or(Error::InvalidArgs)?;
+    let free = sys::vm_control(dross_abi::task::RESERVE, 0, span, 0)?;
+    sys::vm_control(dross_abi::task::UNMAP, free, span, 0)?;
+    let wanted = free.next_multiple_of(align);
+    let at = sys::vm_map(memory, offset, bytes, wanted, dross_abi::vm::READ | dross_abi::vm::WRITE)?;
+    if at != wanted {
+        let _ = sys::vm_unmap(at, bytes);
+        return Err(Error::InvalidArgs);
+    }
+    Ok(at)
+}
+
 /// Maps a surface from the window server, which sizes it for the window.
 fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Error> {
     // Pixels rounded to whole pages, or to whole 16 KiB granules for GPU import.

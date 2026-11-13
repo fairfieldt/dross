@@ -96,11 +96,21 @@ fn main() {
         platform::show(&message);
         return;
     }
-    let arguments: Vec<CString> = arguments.into_iter().map(|a| CString::new(a).expect("argument contains NUL")).collect();
-    let mut pointers: Vec<*mut c_char> = arguments.iter().map(|a| a.as_ptr() as *mut c_char).collect();
-    pointers.push(std::ptr::null_mut());
-    // SAFETY: the arguments outlive the engine, which ends the process itself.
-    unsafe {
-        quake_main(arguments.len() as c_int, pointers.as_mut_ptr());
+    let run = move || {
+        let arguments: Vec<CString> = arguments.into_iter().map(|a| CString::new(a).expect("argument contains NUL")).collect();
+        let mut pointers: Vec<*mut c_char> = arguments.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+        pointers.push(std::ptr::null_mut());
+        // SAFETY: the arguments outlive the engine, which ends the process itself.
+        unsafe {
+            quake_main(arguments.len() as c_int, pointers.as_mut_ptr());
+        }
+    };
+    if cfg!(target_os = "dross") {
+        // The engine keeps large arrays on its stack, sized for a Linux main thread's 8 MiB; a native main thread's
+        // is the runtime's choice, so it runs on a thread whose size is given here.
+        let engine = std::thread::Builder::new().name("quake".into()).stack_size(16 << 20).spawn(run).expect("engine thread");
+        let _ = engine.join();
+    } else {
+        run();
     }
 }

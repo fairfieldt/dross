@@ -1,4 +1,5 @@
-/* The Vulkan functions vkQuake calls directly, for native.c: all but vkCreateInstance and vkEnumerateInstanceExtensionProperties, which it defines, and vkCreateDevice, which is wsi.rs's. */
+/* The Vulkan functions vkQuake calls directly, for native.c: all but vkCreateInstance, vkEnumerateInstanceExtensionProperties
+ * and vkEnumerateDeviceExtensionProperties, which it defines, and vkCreateDevice, which is wsi.rs's. */
 T(vkAllocateCommandBuffers)
 T(vkAllocateDescriptorSets)
 T(vkAllocateMemory)
@@ -54,7 +55,6 @@ T(vkDestroySemaphore)
 T(vkDestroyShaderModule)
 T(vkDeviceWaitIdle)
 T(vkEndCommandBuffer)
-T(vkEnumerateDeviceExtensionProperties)
 T(vkEnumeratePhysicalDevices)
 T(vkFlushMappedMemoryRanges)
 T(vkFreeDescriptorSets)

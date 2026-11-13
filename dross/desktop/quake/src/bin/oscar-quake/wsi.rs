@@ -471,43 +471,17 @@ struct Alias {
 }
 
 impl Alias {
-    #[cfg(target_os = "dross")]
     fn new(pointer: *mut u8, bytes: u64) -> Result<Self, vk::Result> {
         use dross_rt::sys;
-        unsafe extern "C" {
-            fn dross_vm_reserve(hint: *mut c_void, length: usize) -> *mut c_void;
-            fn dross_vm_release(at: *mut c_void, length: usize) -> c_int;
-        }
         let failed = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
         let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|_| failed)?;
-        let mapped = (|| {
-            if remaining < bytes {
-                return Err(failed);
-            }
-            // A free range with room for an aligned start, given back, then the alias put at that start.
-            let span = (bytes + GRANULE) as usize;
-            // SAFETY: a reservation of this process's own address space, released at once.
-            let free = unsafe { dross_vm_reserve(std::ptr::null_mut(), span) };
-            if free.is_null() {
-                return Err(failed);
-            }
-            // SAFETY: as above.
-            unsafe { dross_vm_release(free, span) };
-            let wanted = (free as u64).next_multiple_of(GRANULE);
-            let at = sys::vm_map(memory, offset, bytes, wanted, dross_abi::vm::READ | dross_abi::vm::WRITE).map_err(|_| failed)?;
-            if at % GRANULE != 0 {
-                let _ = sys::vm_unmap(at, bytes);
-                return Err(failed);
-            }
-            Ok(Self { at, bytes })
-        })();
+        let mapped = if remaining < bytes {
+            Err(failed)
+        } else {
+            oscar_desktop_native::window::map_aligned(memory, offset, bytes, GRANULE).map_err(|_| failed)
+        };
         let _ = sys::close(memory);
-        mapped
-    }
-
-    #[cfg(not(target_os = "dross"))]
-    fn new(_: *mut u8, _: u64) -> Result<Self, vk::Result> {
-        Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE)
+        Ok(Self { at: mapped?, bytes })
     }
 }
 
@@ -544,6 +518,10 @@ pub unsafe extern "system" fn oscar_quake_create_device(
             if !names.iter().any(|&name| CStr::from_ptr(name) == wanted) {
                 names.push(wanted.as_ptr());
             }
+        }
+        // The native Honeykrisp has no window system; the swapchain the engine asks for is this file's.
+        if cfg!(target_os = "dross") {
+            names.retain(|&name| !CStr::from_ptr(name).to_bytes().starts_with(b"VK_KHR_swapchain"));
         }
         info.enabled_extension_count = names.len() as u32;
         info.pp_enabled_extension_names = names.as_ptr();

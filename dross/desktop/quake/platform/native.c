@@ -816,15 +816,18 @@ extern PFN_vkVoidFunction dross_native_vkGetInstanceProcAddr (VkInstance instanc
 
 #define T(name) void *oscar_vk_##name;
 #include "vulkan-functions.h"
+T (vkEnumerateDeviceExtensionProperties)
 #undef T
 static const char *const VK_NAMES[] = {
 #define T(name) #name,
 #include "vulkan-functions.h"
+	T (vkEnumerateDeviceExtensionProperties)
 #undef T
 };
 static void **const VK_POINTERS[] = {
 #define T(name) &oscar_vk_##name,
 #include "vulkan-functions.h"
+	T (vkEnumerateDeviceExtensionProperties)
 #undef T
 };
 #define T(name)                                                                                                           \
@@ -849,6 +852,49 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties (const cha
 	PFN_vkEnumerateInstanceExtensionProperties f =
 		(PFN_vkEnumerateInstanceExtensionProperties)dross_native_vkGetInstanceProcAddr (VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
 	return f ? f (layer, count, out) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+/* The device's extensions and VK_KHR_swapchain, which the engine requires: wsi.rs implements it, and takes it out of
+ * the list again before Honeykrisp creates the device (oscar_quake_create_device). */
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties (VkPhysicalDevice physical, const char *layer, uint32_t *count,
+																   VkExtensionProperties *out)
+{
+	PFN_vkEnumerateDeviceExtensionProperties f = (PFN_vkEnumerateDeviceExtensionProperties)oscar_vk_vkEnumerateDeviceExtensionProperties;
+	if (!f)
+		return VK_ERROR_INITIALIZATION_FAILED;
+	uint32_t real = 0;
+	VkResult result = f (physical, layer, &real, NULL);
+	if (result != VK_SUCCESS || layer)
+		return result == VK_SUCCESS ? f (physical, layer, count, out) : result;
+	VkExtensionProperties *all = calloc (real + 1, sizeof *all);
+	if (!all)
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	result = f (physical, NULL, &real, all);
+	if (result != VK_SUCCESS)
+	{
+		free (all);
+		return result;
+	}
+	uint32_t total = real;
+	int present = 0;
+	for (uint32_t i = 0; i < real; ++i)
+		present |= !strcmp (all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+	if (!present)
+	{
+		strcpy (all[total].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+		all[total++].specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION;
+	}
+	if (!out)
+		*count = total;
+	else
+	{
+		uint32_t n = *count < total ? *count : total;
+		memcpy (out, all, n * sizeof *out);
+		*count = n;
+		result = n < total ? VK_INCOMPLETE : VK_SUCCESS;
+	}
+	free (all);
+	return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance (const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *instance)
