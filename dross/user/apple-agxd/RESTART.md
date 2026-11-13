@@ -43,10 +43,10 @@ On `service/stop`:
 4. Close the mailbox interrupt binding. The kernel masks the source.
 4a. Check the client ledger (uat/client.rs `Clients`) is settled: every VM retired, no retirement in progress,
    no bindings or owner uses, every backing released, the timestamp and kernel unmaps not pending or
-   quarantined, identity certain. Only a settled ledger is handed over. What it still holds goes with it:
-   the counters, the retired VMs (their slots and generations, so a slot's next incarnation is new to the
-   firmware), the VA pool, the timestamp arena and the orphans' custody. Their table pages are already
-   among the blocks.
+   quarantined, identity certain. Only a settled ledger is handed over, and then only what the next run
+   must not repeat: the id counter (VM generations, receipts) and the timestamp arena's cursor. Retired rows,
+   released backings and free VA ranges stay behind; their ranges are not reused, and their table pages and
+   orphans stay pinned (the table pages are among the blocks).
 5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers).
    `Service::stopped` carries up to 16384 handles (m2/driver-restart 29bf79db); the next run checks the
    count with its Reader, since handles that did not arrive are left out.
