@@ -537,6 +537,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
     let Some(admission) = admit(fdt)? else {
         return Ok(false);
     };
+    let modem_session = modem_session_ms(fdt)?;
     {
         let mut slot = BOOT.lock();
         if !matches!(*slot, Slot::Empty) {
@@ -632,7 +633,24 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
     })
     .map_err(|_| "finite guard activation")?;
     crate::println!("qcom-probe-guard: armed fixed15/18; only completed touch polls pet, for 60 s");
+    if let Some(ms) = modem_session {
+        with_core(|core| core.allow_modem_service(ms * 1_000_000)).map_err(|_| "modem session admission")?;
+        crate::println!("qcom-probe-guard: modem serve steps may pet for {} s", ms / 1000);
+    }
     Ok(true)
+}
+/// `dross,modem-session-ms` in /chosen (one u32): how long completed modem serve
+/// steps may pet, from the first step. Absent means MODEM_SERVE is refused.
+fn modem_session_ms(fdt: &fdt::Fdt<'_>) -> Result<Option<u64>, &'static str> {
+    let Some(property) = fdt.find_node("/chosen").and_then(|c| c.property("dross,modem-session-ms")) else {
+        return Ok(None);
+    };
+    let value: [u8; 4] = property.value.try_into().map_err(|_| "malformed modem session length")?;
+    let ms = u64::from(u32::from_be_bytes(value));
+    if ms == 0 || ms * 1_000_000 > MODEM_SESSION_MAX_NS {
+        return Err("modem session length out of range");
+    }
+    Ok(Some(ms))
 }
 fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T, Error> {
     let mut slot = BOOT.lock();

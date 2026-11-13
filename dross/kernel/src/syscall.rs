@@ -1852,6 +1852,57 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
+        // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
+        sys::MODEM_SERVE | sys::QRTR_OPEN => {
+            if a[2..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                if n==sys::MODEM_SERVE {
+                    crate::board::qcom_wlfw::modem_serve(&session,&p,a[1])
+                } else {
+                    crate::board::qcom_wlfw::qrtr_open(&session,&p,a[1])
+                }
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_SEND => {
+            if a[4..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,request)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let request=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
+                    (session,request)
+                };
+                crate::board::qcom_wlfw::qrtr_send(&session,&p,a[1],&request,a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_RECV => {
+            if a[3..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,out)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let out=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::WRITE)?;
+                    (session,out)
+                };
+                crate::board::qcom_wlfw::qrtr_receive(&session,&p,a[1],&out)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::WLFW_DISCOVER => {
             let mut inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]
