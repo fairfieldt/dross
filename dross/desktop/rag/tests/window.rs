@@ -9,8 +9,10 @@ use oscar_rag::{
     api::{ApiError, Code},
     net::interpret,
     request::CommentSort,
+    request::Vote,
     request::{Answer, Failure, Reply, Request},
     window,
+    window::keys::Command,
 };
 use oscar_text::TextSystem;
 use oscar_ui::{Action, AnyId, Event, Headless, Info, Input, Item, Key, Mods, Role, Ui, UiOptions};
@@ -1319,4 +1321,327 @@ fn clicking_a_picture_opens_a_window_that_steps_one_at_a_time() {
     );
     assert!(app.take_close_picture(), "Escape didn't close it");
     assert!(!app.take_close_picture(), "and it's said once");
+}
+
+// --- the menus, the single keys, and what they do (1.9) ---
+
+/// Whether a pane is on the window at all. Zoom takes them away (1.9), and a pane that
+/// isn't there says so by not being in what the window says it contains.
+fn pane_shown(ui: &mut Ui<Headless>, name: &str) -> bool {
+    ui.describe()
+        .into_iter()
+        .any(|info| info.role == Role::List && info.name == name && info.shown)
+}
+
+/// A key with something held, as the window is given it: the key, then what it types.
+fn hold(ui: &mut Ui<Headless>, app: &mut App, at: Key, mods: Mods) {
+    ui.input(Input::press(at, mods));
+    if let Key::Character(letter) = at {
+        ui.text(
+            &if mods.has(Mods::SHIFT) {
+                letter.to_uppercase().to_string()
+            } else {
+                letter.to_string()
+            }[..1],
+        );
+    }
+    settle(ui, app);
+}
+
+/// Using a menu line, by the command it carries (1.9).
+fn command(ui: &mut Ui<Headless>, app: &mut App, what: Command) {
+    app.handle(ui, Event::Command(what.command()));
+    settle(ui, app);
+}
+
+/// The keyboard, in the post list (1.9).
+fn in_posts(ui: &mut Ui<Headless>, app: &mut App) {
+    let posts = pane_id(ui, "Posts");
+    ui.focus(posts);
+    settle(ui, app);
+}
+
+/// The first post's title, as its row says it.
+const ONE: &str = "How to borrow without copying";
+
+#[test]
+fn a_line_of_the_menu_and_its_key_do_the_same_thing() {
+    let (mut ui, mut app) = with_posts();
+    in_posts(&mut ui, &mut app);
+    let before = posts(&mut ui);
+    assert_eq!(before, 3);
+    // Marking one read (1.9) — the line and the key are the same command, so either
+    // way leaves the same state.
+    choose(&mut ui, &mut app, "Posts", ONE);
+    press(&mut ui, &mut app, 'm');
+    assert!(!status(&mut ui).contains("3 unread"), "{}", status(&mut ui));
+    // Then Hide Read Posts from the menu: the read one is out of the list (1.5).
+    command(&mut ui, &mut app, Command::HideRead);
+    assert_eq!(posts(&mut ui), 2, "the read post is hidden");
+    // And its key again brings it back — the same command, the other way (1.9).
+    press(&mut ui, &mut app, 'h');
+    assert_eq!(posts(&mut ui), 3);
+}
+
+#[test]
+fn the_open_post_stays_in_the_list_when_read_ones_are_hidden() {
+    let (mut ui, mut app) = with_thread();
+    in_posts(&mut ui, &mut app);
+    // Every post the list has is read now, one of them by being opened (1.6).
+    hold(&mut ui, &mut app, Key::Character('m'), Mods(Mods::SHIFT));
+    assert_eq!(posts(&mut ui), 3, "nothing is hidden yet");
+    // Hide read posts (1.5) takes every one of them away but the one being read.
+    press(&mut ui, &mut app, 'h');
+    let shown = rows(&mut ui, "Posts");
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|row| !row.starts_with("Load more"))
+            .count(),
+        1,
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|row| row.contains(ONE)), "{shown:?}");
+}
+
+#[test]
+fn mark_all_read_leaves_nothing_unread() {
+    let (mut ui, mut app) = with_posts();
+    in_posts(&mut ui, &mut app);
+    hold(&mut ui, &mut app, Key::Character('m'), Mods(Mods::SHIFT));
+    let said = status(&mut ui);
+    assert!(said.contains("3 posts"), "{said}");
+    assert!(said.contains("0 unread"), "{said}");
+    // Nothing was asked of the server: this is the window's own record (2.6).
+    assert!(pending(&mut app).is_empty());
+}
+
+#[test]
+fn zoom_gives_the_window_to_the_reading_pane_and_escape_gives_it_back() {
+    let (mut ui, mut app) = with_thread();
+    assert!(pane_shown(&mut ui, "Groups") && pane_shown(&mut ui, "Posts"));
+    press(&mut ui, &mut app, 'z');
+    assert!(!pane_shown(&mut ui, "Groups"), "the groups pane is hidden");
+    assert!(!pane_shown(&mut ui, "Posts"), "the post list is hidden");
+    // The thread is still there to read (1.9).
+    assert!(says(&mut ui, "How to borrow without copying"));
+    // Escape leaves zoom, and the panes are where they were (1.9).
+    hold(&mut ui, &mut app, Key::Escape, Mods::default());
+    assert!(pane_shown(&mut ui, "Groups"));
+    assert!(pane_shown(&mut ui, "Posts"));
+    // The sort row is part of what isn't shown while the reading pane has the window.
+    press(&mut ui, &mut app, 'z');
+    assert!(
+        ui.describe()
+            .into_iter()
+            .filter(|info| info.role == Role::Select && info.name == "Sort")
+            .all(|info| !info.shown),
+        "the sort row is still on the window"
+    );
+}
+
+#[test]
+fn back_and_forward_walk_the_places_of_the_session() {
+    let (mut ui, mut app) = with_posts();
+    // The front page is where the window started, so it is the first place (1.9).
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    assert!(status(&mut ui).contains("rust"), "{}", status(&mut ui));
+    use_row(&mut ui, &mut app, "Groups", "unix");
+    server(&mut ui, &mut app);
+    assert!(status(&mut ui).contains("unix"), "{}", status(&mut ui));
+    // Alt-Left is the place before this one (1.9).
+    hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
+    server(&mut ui, &mut app);
+    assert!(status(&mut ui).contains("rust"), "{}", status(&mut ui));
+    // And again, to where the window opened.
+    hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
+    server(&mut ui, &mut app);
+    assert!(status(&mut ui).contains("front"), "{}", status(&mut ui));
+    // There's nothing before the first place: back asks for nothing (1.9).
+    hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
+    assert!(pending(&mut app).is_empty(), "back from the first place");
+    // Forward walks the same way (1.9).
+    for name in ["rust", "unix"] {
+        hold(&mut ui, &mut app, Key::Right, Mods(Mods::ALT));
+        server(&mut ui, &mut app);
+        assert!(status(&mut ui).contains(name), "{}", status(&mut ui));
+    }
+    assert!(
+        !pane_shown(&mut ui, "Posts") || posts(&mut ui) > 0,
+        "the list is still a list"
+    );
+}
+
+#[test]
+fn a_thread_is_a_place_too() {
+    let (mut ui, mut app) = with_posts();
+    use_row(&mut ui, &mut app, "Posts", ONE);
+    server(&mut ui, &mut app);
+    assert!(says(&mut ui, "Comments, sorted by Best"));
+    // Back to the list (1.9). The thread isn't closed by going back; it's a place to
+    // come forward to.
+    hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
+    server(&mut ui, &mut app);
+    // Forward is the thread again, from what's already here (1.6): nothing is asked.
+    hold(&mut ui, &mut app, Key::Right, Mods(Mods::ALT));
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        asked.is_empty() || matches!(asked.as_slice(), [Request::Comments { .. }]),
+        "{asked:?}"
+    );
+    assert!(says(&mut ui, "How to borrow without copying"));
+}
+
+#[test]
+fn choosing_a_place_after_going_back_drops_what_was_ahead() {
+    let (mut ui, mut app) = with_posts();
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    use_row(&mut ui, &mut app, "Groups", "unix");
+    server(&mut ui, &mut app);
+    hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
+    server(&mut ui, &mut app);
+    assert!(status(&mut ui).contains("rust"));
+    // Somewhere else now, and the branch that was left is gone — forward has nothing
+    // to go to (1.9).
+    use_row(&mut ui, &mut app, "Groups", "programming");
+    server(&mut ui, &mut app);
+    hold(&mut ui, &mut app, Key::Right, Mods(Mods::ALT));
+    assert!(
+        pending(&mut app).is_empty(),
+        "forward went somewhere it shouldn't"
+    );
+    assert!(status(&mut ui).contains("programming"));
+}
+
+#[test]
+fn get_new_posts_asks_for_the_same_list_again_two_ways() {
+    let (mut ui, mut app) = with_posts();
+    in_posts(&mut ui, &mut app);
+    // F5 (1.9).
+    hold(&mut ui, &mut app, Key::Function(5), Mods::default());
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(asked.as_slice(), [Request::Listing { group, .. }] if group == "front"),
+        "{asked:?}"
+    );
+    // And the same with the other way the table gives it.
+    hold(&mut ui, &mut app, Key::Character('r'), Mods(Mods::SUPER));
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(asked.as_slice(), [Request::Listing { group, .. }] if group == "front"),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_vote_the_same_way_again_takes_it_back() {
+    let (mut ui, mut app) = with_thread();
+    let before = reading(&mut ui).join("\n");
+    // The post the window has open is one the account has already upvoted (1.8), so
+    // the first U takes the vote back rather than adding one.
+    read_with_keyboard(&mut ui, &mut app);
+    let asked = vote(&mut ui, &mut app, 'u');
+    assert!(
+        matches!(
+            asked,
+            Request::Vote {
+                dir: Vote::None,
+                ..
+            }
+        ),
+        "{asked:?}"
+    );
+    // With no vote there, the same key is an upvote again (1.8).
+    let asked = vote(&mut ui, &mut app, 'u');
+    assert!(
+        matches!(asked, Request::Vote { dir: Vote::Up, .. }),
+        "{asked:?}"
+    );
+    // And down from up is a downvote, not a vote taken back.
+    let asked = vote(&mut ui, &mut app, 'd');
+    assert!(
+        matches!(
+            asked,
+            Request::Vote {
+                dir: Vote::Down,
+                ..
+            }
+        ),
+        "{asked:?}"
+    );
+    assert_ne!(
+        reading(&mut ui).join("\n"),
+        before,
+        "the points said it first"
+    );
+}
+
+/// A vote asked for with a key, and what the window decided to send.
+fn vote(ui: &mut Ui<Headless>, app: &mut App, letter: char) -> Request {
+    press(ui, app, letter);
+    let asked = server(ui, app);
+    match asked.as_slice() {
+        [one] => one.clone(),
+        other => panic!("one vote, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_command_with_nothing_to_act_on_asks_for_nothing() {
+    let (mut ui, mut app) = with_posts();
+    in_posts(&mut ui, &mut app);
+    // There's no thread, so the commands that act on one do nothing at all (1.9).
+    for what in [
+        Command::Upvote,
+        Command::Downvote,
+        Command::GetComments,
+        Command::Reply,
+        Command::Collapse,
+        Command::CollapseAll,
+    ] {
+        command(&mut ui, &mut app, what);
+        assert!(pending(&mut app).is_empty(), "{what:?} asked for something");
+    }
+}
+
+#[test]
+fn copy_link_puts_the_post_s_address_on_the_clipboard() {
+    let (mut ui, mut app) = with_thread();
+    command(&mut ui, &mut app, Command::CopyLink);
+    // The address Reddit gives the post, which is what someone else would open (1.9).
+    let wanted = fixture("listing.json")["posts"][0]["permalink"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(ui.clipboard(), wanted, "the clipboard says something else");
+}
+
+#[test]
+fn collapse_all_hides_every_reply_and_shows_it_again() {
+    let (mut ui, mut app) = with_thread();
+    let before = reading(&mut ui);
+    assert!(
+        before.iter().any(|line| line.contains("seaofbroccoli")),
+        "{before:?}"
+    );
+    // Shift-C (1.9).
+    hold(&mut ui, &mut app, Key::Character('c'), Mods(Mods::SHIFT));
+    let hidden = reading(&mut ui);
+    let replies = hidden
+        .iter()
+        .filter(|line| line.contains("seaofbroccoli"))
+        .count();
+    assert!(
+        replies
+            < before
+                .iter()
+                .filter(|l| l.contains("seaofbroccoli"))
+                .count(),
+        "the replies are still shown: {hidden:?}"
+    );
+    // The same key again, since a hidden comment's line is the only way to it.
+    hold(&mut ui, &mut app, Key::Character('c'), Mods(Mods::SHIFT));
+    assert_eq!(reading(&mut ui), before, "back as they were");
 }

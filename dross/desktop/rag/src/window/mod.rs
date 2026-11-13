@@ -11,7 +11,7 @@ use crate::{
     model::{self, Model, Target, View},
     net::Job,
     reddit::{self, Link},
-    request::{Answer, CommentSort, Failure, Reply, Request, Sort, Top},
+    request::{Answer, CommentSort, Failure, Reply, Request, Sort, Top, Vote},
     rows, thread_doc,
 };
 use alloc::{
@@ -27,12 +27,16 @@ use oscar_text::{Align, Family, Style, TextSystem, Truncate, clean};
 use oscar_ui::{
     AnyId, Backend, Event, Id, Key, Mods, Relation, Theme, Ui,
     widgets::{
-        Activated, Block, Column, Document, DocumentPlace, Frame, Label, List as Pane, MenuEntry,
-        MenuItem, Row, Scroll, Section, Select, Split, open_context_menu,
+        Activated, Block, Column, Document, DocumentPlace, Frame, Label, List as Pane, MenuBar,
+        MenuEntry, MenuItem, Row, Scroll, Section, Select, Split, open_context_menu,
     },
 };
 
+pub mod keys;
+pub mod menus;
 pub mod picture;
+
+use keys::Menu;
 
 /// As 1.3 draws it.
 pub const WIDTH: u32 = 960;
@@ -129,12 +133,30 @@ pub struct App {
     want_picture: Option<usize>,
     /// The dialog showing an address Rag can't show (1.7).
     link: Option<external::Link>,
+    /// The search row above the list, while it's open (1.10). Escape closes it first of
+    /// all, before zoom and before anything else (1.9).
+    searching: bool,
+    /// The reading pane has the whole window (1.9). `Z` puts it there and Escape takes
+    /// it back; nothing else about the window changes.
+    zoom: bool,
+    /// Where the window has been, for Alt-Left and Alt-Right to go back through (1.9).
+    history: History,
+    /// Applying a place from the history rather than a person choosing a new one, so that
+    /// going back isn't itself a place (1.9).
+    revisiting: bool,
+    /// What the menus were built with, which is the only thing that changes what a line
+    /// is called (1.4, 1.9). Said only when it changes, so that a menu a person is
+    /// looking at isn't rebuilt and closed under them.
+    menu_labels: menus::Labels,
     ids: Ids,
     pub closed: bool,
 }
 
 struct Ids {
+    menu: Id<MenuBar>,
     groups: Id<Pane>,
+    groups_frame: Id<Frame>,
+    list_frame: Id<Frame>,
     posts: Id<Pane>,
     reading: Id<Document>,
     reading_scroll: Id<Scroll>,
@@ -149,7 +171,11 @@ impl App {
     /// on the right, and a line at the bottom saying what state they're in (1.3).
     /// `height` is what the window opens at, which is where the list's 220 px come from.
     pub fn build<B: Backend>(ui: &mut Ui<B>, height: u32) -> Self {
-        let body = ui.add(ui.root(), Column::new().padding(6).gap(6));
+        // The menu bar is above the window and takes no room of the window's own (1.3).
+        let shell = ui.add(ui.root(), Column::new());
+        ui.set_flex(shell, 1);
+        let menu = ui.add(shell, menus::bar());
+        let body = ui.add(shell, Column::new().padding(6).gap(6));
         ui.set_flex(body, 1);
         let panes = ui.add(
             body,
@@ -226,8 +252,16 @@ impl App {
             shown: None,
             want_picture: None,
             link: None,
+            searching: false,
+            zoom: false,
+            history: History::default(),
+            revisiting: false,
+            menu_labels: menus::Labels::default(),
             ids: Ids {
+                menu,
                 groups,
+                groups_frame,
+                list_frame,
                 posts,
                 reading,
                 reading_scroll,
@@ -362,7 +396,7 @@ impl App {
                     None => {}
                 }
             }
-            Event::Command(command) => self.sort_menu(ui, command),
+            Event::Command(command) => self.command(ui, command),
             Event::UnhandledKey { key, mods } => self.key(ui, key, mods),
             // Nothing else is a person doing something to this window yet.
             _ => {}
@@ -429,11 +463,27 @@ impl App {
             self.refresh(ui);
             return;
         }
+        // A vote that didn't work is taken back: the numbers were shown as if it had
+        // (1.8). Any other write has nothing to take back.
+        if let (Request::Vote { id, .. }, true) = (&asked, failed) {
+            self.model.failed_write(id);
+        }
+        // A subscribe is the window's to apply: it's the one write that changes what the
+        // groups pane says about a group, and only Reddit taking it says that (1.8).
+        let subscribed = match (&asked, &reply.answer) {
+            (Request::Subscribe { group, subscribe }, Answer::Wrote(wrote))
+                if matches!(wrote.as_ref(), api::Write::Done { .. }) =>
+            {
+                self.model.groups.set_subscribed_to(group, *subscribe)
+            }
+            _ => false,
+        };
         // Everything else is the model's to route: which pane it is for, and whether the
         // generation says the user has moved on (2.4).
         // `closed` says the answer was for a thread the user has left; the model took
         // nothing from it, so there is nothing here to undo (2.4).
-        let changed = self.model.got(&reply);
+        let mut changed = self.model.got(&reply);
+        changed.groups |= subscribed;
         if !failed {
             self.error = None;
             self.failed_at = None;
@@ -453,30 +503,74 @@ impl App {
     }
 
     /// The single keys (1.9). They work when a list or the reading pane has focus, which
-    /// is what `Event::UnhandledKey` says: no control wanted the key.
+    /// is what `Event::UnhandledKey` says: no control wanted the key. What a key does is
+    /// the table's, so that the menu, this and the Keys window can't say three things.
     fn key<B: Backend>(&mut self, ui: &mut Ui<B>, key: Key, mods: Mods) {
-        let shift = mods.has(Mods::SHIFT);
+        let (shift, alt) = (mods.has(Mods::SHIFT), mods.has(Mods::ALT));
         match key {
-            // Reading on (1.6): a page less two lines, and at the bottom the next
-            // unread post.
-            Key::Character(' ') if !shift => self.read_on(ui),
-            // Shift-Space and `B` go back up a page (1.6). Plain Space was the arm
-            // above, so what reaches here is Shift-Space or the letter.
-            Key::Character(' ' | 'b') => {
+            Key::Escape => self.escape(ui),
+            // Back and forward through the places the window has been (1.9). The mouse's
+            // side buttons are the same two.
+            Key::Left if alt => self.back(ui),
+            Key::Right if alt => self.forward(ui),
+            Key::Back => self.back(ui),
+            Key::Forward => self.forward(ui),
+            // Up a page, which is not a command with a line of its own: Space is Read On,
+            // and holding Shift turns it round (1.6). `B` is the same on its own.
+            Key::Character(' ') if shift && !mods.shortcut() && !alt => {
                 ui.update(self.ids.reading_scroll, |scroll, cx| scroll.page(cx, -1));
             }
-            Key::Character('n') if shift => self.next_unread(ui),
-            Key::Character('n') => self.step_post(ui, 1),
-            Key::Character('p') => self.step_post(ui, -1),
-            Key::Character('j') => self.step_comment(ui, 1),
-            Key::Character('k') => self.step_comment(ui, -1),
-            Key::Character('c') if !shift => {
-                if let Some(id) = self.current().map(str::to_string) {
-                    self.collapse(ui, &id);
+            Key::Character('b') if !mods.shortcut() && !alt => {
+                ui.update(self.ids.reading_scroll, |scroll, cx| scroll.page(cx, -1));
+            }
+            _ => {
+                if let Some(what) = keys::find(key, mods) {
+                    self.do_command(ui, what);
                 }
             }
-            _ => {}
         }
+    }
+
+    /// Escape (1.9), in its order: it closes the search row, leaves zoom, or goes back a
+    /// pane in a window narrow enough to show one at a time. Nothing else is undone by it
+    /// — a dialog is the toolkit's to close, and this is never reached under one.
+    fn escape<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.searching {
+            self.close_search(ui);
+            return;
+        }
+        if self.zoom {
+            self.set_zoom(ui, false);
+        }
+        // What's left is the narrow window's, which is later than this: a window that
+        // shows both panes has no pane to go back from.
+    }
+
+    /// Alt-Left, or the browser's back button: the place before this one (1.9). Nothing
+    /// is closed by going back; the places are still there to come forward to.
+    fn back<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(place) = self.history.back() {
+            self.revisit(ui, place);
+        }
+    }
+
+    /// Alt-Right, or the forward button (1.9).
+    fn forward<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(place) = self.history.forward() {
+            self.revisit(ui, place);
+        }
+    }
+
+    /// Going to a place the history names, which is not itself a new place (1.9).
+    fn revisit<B: Backend>(&mut self, ui: &mut Ui<B>, place: Place) {
+        self.revisiting = true;
+        match place {
+            Place::List(view) => self.show_view(ui, view),
+            // A thread that isn't in the list anymore can't be opened again: the list is
+            // where a post comes from. The pointer stays where it moved to.
+            Place::Thread(id) => self.open_post(ui, &id),
+        }
+        self.revisiting = false;
     }
 
     /// What the reading pane's `J` and `K` move between: the comments in the order
@@ -509,6 +603,233 @@ impl App {
             thread.collapse(id);
         }
         self.show_reading(ui);
+    }
+
+    /// What a menu line, a key, or the toolbar asked for (1.9). The numbers come from the
+    /// table, from the comment sort's own menu, or from the accounts; this is where the
+    /// three of them meet, which is what keeps them from disagreeing.
+    fn command<B: Backend>(&mut self, ui: &mut Ui<B>, number: u32) {
+        if let Some(what) = keys::ALL.into_iter().find(|what| what.command() == number) {
+            self.do_command(ui, what);
+            return;
+        }
+        // The comment sort's menu is under its own numbers. The accounts are above every
+        // command there is, and the only line there is now is the one that says there
+        // aren't any, which can't be used.
+        self.sort_menu(ui, number);
+    }
+
+    /// Carrying out a command (1.9). What it acts on is what the window is looking at:
+    /// the list, the thread, or the comment that's current.
+    fn do_command<B: Backend>(&mut self, ui: &mut Ui<B>, what: keys::Command) {
+        use keys::Command::*;
+        match what {
+            // The reading pane's own keys (1.6).
+            ReadOn => self.read_on(ui),
+            NextPost => self.step_post(ui, 1),
+            PreviousPost => self.step_post(ui, -1),
+            NextUnread => self.next_unread(ui),
+            NextComment => self.step_comment(ui, 1),
+            PreviousComment => self.step_comment(ui, -1),
+            Collapse => {
+                if let Some(id) = self.current().map(str::to_string) {
+                    self.collapse(ui, &id);
+                }
+            }
+            CollapseAll => {
+                if let Some(thread) = self.model.thread.as_mut() {
+                    thread.collapse_all();
+                }
+                self.show_reading(ui);
+            }
+            Zoom => self.set_zoom(ui, !self.zoom),
+            HideRead => {
+                let hiding = !self.model.list.as_ref().is_some_and(|list| list.hide_read);
+                self.set_hide_read(ui, hiding);
+            }
+            // One line, one key: `M` marks the post read, or unread again when it is
+            // (1.9). Mark All Read's own undo is this same line (1.9).
+            MarkRead => {
+                let read = !self.marked().is_some_and(|id| self.model.read.is_read(id));
+                self.mark(ui, read);
+            }
+            MarkAllRead => self.mark_all(ui),
+            GetNew => self.get_new(ui),
+            GetComments => {
+                let asking = self.model.refresh_thread();
+                self.asking_for(asking);
+                self.status_line(ui);
+            }
+            Upvote | Downvote => self.vote(
+                ui,
+                match what {
+                    Upvote => Vote::Up,
+                    _ => Vote::Down,
+                },
+            ),
+            Copy => self.copy(ui),
+            CopyLink => self.copy_link(ui),
+            // Select All is the reading pane's and a field's own; a list has one thing
+            // chosen at a time, so there's nothing more for it to take (1.9).
+            SelectAll => {}
+            Subscribe => self.subscribe(ui),
+            // The window is the program's to close; this is what says to close it.
+            Close => self.closed = true,
+            // What these open is in its own file, and comes with the milestone that
+            // asks for it: the composer (8), and Go to Group, Server, Search, Find and
+            // the Keys window (7, next).
+            NewPost | Reply | GoTo | Server | Search | Find | Keys => {}
+        }
+    }
+
+    /// The reading pane with the whole window, or the window as it was (1.9). Everything
+    /// that isn't the reading pane is hidden and nothing about it is changed, so the
+    /// panes come back exactly where they were.
+    fn set_zoom<B: Backend>(&mut self, ui: &mut Ui<B>, zoom: bool) {
+        self.zoom = zoom;
+        ui.set_visible(self.ids.groups_frame, !zoom);
+        ui.set_visible(self.ids.list_frame, !zoom);
+        self.show_sorts(ui);
+        self.status_line(ui);
+    }
+
+    /// Hide read posts (1.5). The list is built again from what's already here: the
+    /// posts aren't missing, they're read, so nothing is asked for.
+    fn set_hide_read<B: Backend>(&mut self, ui: &mut Ui<B>, hiding: bool) {
+        if let Some(list) = self.model.list.as_mut() {
+            list.hide_read = hiding;
+        }
+        self.refresh(ui);
+    }
+
+    /// `M`: the post being read, or the one chosen when nothing is (1.9). This is the
+    /// window's own record; nothing is asked of the server (2.6).
+    fn mark<B: Backend>(&mut self, ui: &mut Ui<B>, read: bool) {
+        let Some(id) = self.marked().map(str::to_string) else {
+            return;
+        };
+        let at = self.now.unwrap_or(i64::MAX);
+        let changed = self.model.mark_read(&id, read, at);
+        if changed.list {
+            self.refresh(ui);
+        }
+    }
+
+    /// Mark All Read (1.5): every post the list has, which is all any of them can mean.
+    fn mark_all<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let at = self.now.unwrap_or(i64::MAX);
+        if self.model.mark_all_read(at) > 0 {
+            self.refresh(ui);
+        }
+    }
+
+    /// The post Mark read and Mark unread act on: what's being read, or what's chosen.
+    fn marked(&self) -> Option<&str> {
+        self.open_id().or_else(|| {
+            self.model
+                .list
+                .as_ref()
+                .and_then(model::List::selected)
+                .map(|post| post.id.as_str())
+        })
+    }
+
+    /// Get New Posts (1.5): the same list again, from the top, keeping what's open.
+    fn get_new<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.waiting() {
+            return;
+        }
+        let asking = self.model.list.as_mut().and_then(model::List::get_new);
+        self.asking_for(asking);
+        self.status_line(ui);
+    }
+
+    /// `U` and `D`: the current comment, or the post when none is (1.8). The same key
+    /// again takes the vote back, which is what `Vote::aimed` is for.
+    fn vote<B: Backend>(&mut self, ui: &mut Ui<B>, dir: Vote) {
+        // The comment that's current first, then the post being read (1.8).
+        let Some(id) = self
+            .current()
+            .map(str::to_string)
+            .or_else(|| self.open_id().map(str::to_string))
+        else {
+            return;
+        };
+        let Some(likes) = self.model.likes(&id) else {
+            return;
+        };
+        // The model knows where the thing being voted on is said — the thread, the list,
+        // or both — and asks once (1.8).
+        let asked = self.model.vote(&id, dir.aimed(likes));
+        self.asking_for(asked);
+        // The numbers change at once, whether or not the server agrees yet.
+        self.refresh(ui);
+    }
+
+    /// Copy, from whichever pane has the keyboard (1.9). What can copy itself — the
+    /// reading pane's selection, words being edited — has already done so and this was
+    /// never reached; what's left is a list, whose selection is a row: its own words go
+    /// on the clipboard.
+    fn copy<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let text = if ui.focus_within(AnyId::from(self.ids.posts)) {
+            self.model
+                .list
+                .as_ref()
+                .and_then(model::List::selected)
+                .map(|post| post.title.clone())
+        } else if ui.focus_within(AnyId::from(self.ids.groups)) {
+            let row = ui.get(self.ids.groups).and_then(Pane::selected);
+            row.and_then(|row| self.target_at(row))
+                .map(|target| target.name().to_string())
+        } else {
+            None
+        };
+        let Some(text) = text else { return };
+        // The menu bar is only a way to the clipboard, which belongs to the window.
+        let words = text;
+        ui.update(self.ids.menu, |_, cx| cx.set_clipboard(&words));
+    }
+
+    /// Copy Link: the address of the post, as Reddit gives it (1.9). The permalink is
+    /// what the API says it is, so this is what someone else would open.
+    fn copy_link<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(post) = self.opened_post() else {
+            return;
+        };
+        let address = post.permalink.clone();
+        ui.update(self.ids.menu, |_, cx| cx.set_clipboard(&address));
+    }
+
+    /// The post in the reading pane.
+    fn opened_post(&self) -> Option<&api::Post> {
+        let id = self.open_id()?;
+        self.model
+            .list
+            .as_ref()
+            .and_then(|list| list.posts.iter().find(|post| post.id == id))
+    }
+
+    /// Subscribe or Unsubscribe (1.8), for the group being looked at. The line says which
+    /// of the two it is before it's used, so this only has to ask.
+    fn subscribe<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(target) = self.view().and_then(View::target) else {
+            return;
+        };
+        let name = target.name().to_string();
+        if !target.subscribable() {
+            return;
+        }
+        let on = !self.model.groups.subscribed(&name);
+        self.ask(Request::Subscribe {
+            group: name,
+            subscribe: on,
+        });
+        self.status_line(ui);
+    }
+
+    /// What the window has been asked to show: the search row is closed (1.10).
+    fn close_search<B: Backend>(&mut self, _ui: &mut Ui<B>) {
+        self.searching = false;
     }
 
     /// The picture window a person asked for, opened on the picture at `at` of the post
@@ -839,6 +1160,10 @@ impl App {
         if self.open_id() == Some(id) || self.model.list.as_ref().is_none_or(|list| !list.has(id)) {
             return;
         }
+        // A thread is a place too (1.9).
+        if !self.revisiting {
+            self.history.visit(Place::Thread(id.to_string()));
+        }
         // The list comes to it as a click would have: what's open is what's selected (1.5).
         self.select_id(ui, id);
         self.leave_reading(ui);
@@ -958,7 +1283,21 @@ impl App {
         if self.view().and_then(View::target).as_ref() == Some(&target) {
             return;
         }
-        let asking = self.model.open(&target);
+        // A place the person chose is one the window has been (1.9); going back to a
+        // place isn't, or back would never get anywhere.
+        if !self.revisiting {
+            self.history.visit(Place::List(target.view()));
+        }
+        self.show_view(ui, target.view());
+    }
+
+    /// Opens a list: a group, a person's posts, or what a search found (1.4, 1.10).
+    /// What a search is isn't a place a row points at, so it's opened by its view.
+    fn show_view<B: Backend>(&mut self, ui: &mut Ui<B>, view: View) {
+        let asking = match view.target() {
+            Some(target) => self.model.open(&target),
+            None => self.model.search(view),
+        };
         self.asking_for(asking);
         self.refresh(ui);
     }
@@ -975,9 +1314,10 @@ impl App {
         } else {
             Target::All
         };
-        let asking = self.model.open(&target);
-        self.asking_for(asking);
-        self.status_line(ui);
+        // Where the window opened is the first place of the session: back from
+        // somewhere else comes here (1.9).
+        self.history.visit(Place::List(target.view()));
+        self.show_view(ui, target.view());
     }
 
     /// Trying again (1.11). It is always the user's choice; Rag retried nothing to get
@@ -987,15 +1327,9 @@ impl App {
             return;
         }
         let view = self.view().cloned();
-        let asking = match view {
-            Some(view) => match view.target() {
-                Some(target) => self.model.open(&target),
-                None => self.model.search(view),
-            },
-            None => None,
-        };
-        self.asking_for(asking);
-        self.refresh(ui);
+        if let Some(view) = view {
+            self.show_view(ui, view);
+        }
     }
 
     /// The same for the groups pane, which is asked for by two requests at once.
@@ -1091,7 +1425,7 @@ impl App {
                 choose.set_chosen(Some(t as usize))
             });
         }
-        let has_sort = matches!(self.view(), Some(View::Group { .. }));
+        let has_sort = matches!(self.view(), Some(View::Group { .. })) && !self.zoom;
         ui.set_visible(self.ids.sorts, has_sort);
         ui.set_visible(self.ids.top, has_sort && sort == Sort::Top);
     }
@@ -1106,8 +1440,47 @@ impl App {
         self.show_sorts(ui);
         self.show_reading(ui);
         self.status_line(ui);
+        self.sync_menus(ui);
         let title = self.title(ui);
         let _ = ui.set_title(&title);
+    }
+
+    /// Says to the menu bar what is and isn't to be used now (1.9). A line that has
+    /// nothing to act on is drawn so rather than doing nothing when used. The Group menu
+    /// is rebuilt only when the word for it changes, because rebuilding it would close a
+    /// menu a person has open.
+    fn sync_menus<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let target = self.view().and_then(View::target);
+        let wanted = menus::Labels {
+            subscribed: target
+                .as_ref()
+                .is_some_and(|target| self.model.groups.subscribed(target.name())),
+            read: self.marked().is_some_and(|id| self.model.read.is_read(id)),
+        };
+        if wanted != self.menu_labels {
+            // Only the menus with a line whose name depends on the state are rebuilt.
+            for menu in [Menu::Group, Menu::Post] {
+                let at = keys::MENUS
+                    .iter()
+                    .position(|at| *at == menu)
+                    .unwrap_or_default();
+                ui.update(self.ids.menu, |bar, cx| {
+                    bar.set_entries(cx, at, menus::entries(menu, wanted))
+                });
+            }
+            self.menu_labels = wanted;
+        }
+        menus::sync(
+            ui,
+            self.ids.menu,
+            &menus::Open {
+                thread: self.model.thread.is_some(),
+                group: self.model.list.is_some(),
+                hide_read: self.model.list.as_ref().is_some_and(|list| list.hide_read),
+                zoom: self.zoom,
+                signed_in: self.model.groups.signed_in,
+            },
+        );
     }
 
     fn show_groups<B: Backend>(
@@ -1562,4 +1935,53 @@ fn ranges(intl: &Intl) -> Vec<(Top, String)> {
     .into_iter()
     .map(|(t, words)| (t, intl.format(&words)))
     .collect()
+}
+
+/// Where the window has been (1.9). A place is one of the two things a person can be at
+/// here: a list — a group, a person, what a search found — or a thread in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Place {
+    List(View),
+    Thread(String),
+}
+
+/// The places the window has been, with a pointer at the one it's at (1.9). Alt-Left and
+/// Alt-Right move the pointer; choosing something new is what adds to the end, and it
+/// drops what was ahead — going back and then somewhere else doesn't keep the branch
+/// that was left.
+#[derive(Default)]
+struct History {
+    visits: Vec<Place>,
+    /// Which of them is where the window is now.
+    at: usize,
+}
+
+impl History {
+    /// That the person went somewhere new (1.9). The same place twice in a row is one
+    /// visit: reading the same post twice isn't two places.
+    fn visit(&mut self, place: Place) {
+        if self.visits.last() == Some(&place) {
+            return;
+        }
+        self.visits.truncate(self.at + 1);
+        self.visits.push(place);
+        self.at = self.visits.len() - 1;
+    }
+
+    /// The place before this one, and the pointer moves there. Nothing is the first's
+    /// before: back from where you started stays where you started (1.9).
+    fn back(&mut self) -> Option<Place> {
+        if self.at == 0 {
+            return None;
+        }
+        self.at -= 1;
+        self.visits.get(self.at).cloned()
+    }
+
+    /// The place after this one, if there was one ahead.
+    fn forward(&mut self) -> Option<Place> {
+        let next = self.visits.get(self.at + 1).cloned()?;
+        self.at += 1;
+        Some(next)
+    }
 }

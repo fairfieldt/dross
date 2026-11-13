@@ -897,6 +897,22 @@ impl Thread {
         self.collapsed.iter().any(|at| at == id)
     }
 
+    /// Every comment with replies is hidden, so that the shape of a long thread can be seen
+    /// at a glance (1.9). Once they all are, the same key opens them again: nothing else
+    /// would, since a hidden comment's own line is the only way to its words. Says whether
+    /// the thread is collapsed when this is done.
+    pub fn collapse_all(&mut self) -> bool {
+        let every = with_replies(&self.comments);
+        let hiding = every
+            .iter()
+            .any(|id| !self.collapsed.iter().any(|at| at == id));
+        self.collapsed.clear();
+        if hiding {
+            self.collapsed = every;
+        }
+        hiding
+    }
+
     /// That a comment became the current one (1.6). An id that isn't in the thread isn't
     /// a comment, and leaves what was current alone.
     pub fn set_current(&mut self, id: Option<&str>) -> bool {
@@ -924,9 +940,23 @@ impl Thread {
         })
     }
 
-    /// That a vote on a comment was asked for (1.8), shown at once and taken back if the
-    /// answer says it didn't happen.
+    /// That a vote on a comment, or on the post of this thread, was asked for (1.8),
+    /// shown at once and taken back if the answer says it didn't happen. The post is in
+    /// here because it's what `U` means when nothing is current (1.8), and the reading
+    /// pane says its points too.
     pub fn vote(&mut self, id: &str, dir: Vote) -> Option<request::Request> {
+        if id == self.post.id {
+            let was = (self.post.score, self.post.likes);
+            self.votes.push(Pending {
+                id: id.to_string(),
+                was,
+            });
+            (self.post.score, self.post.likes) = voted(self.post.score, self.post.likes, dir);
+            return Some(request::Request::Vote {
+                id: id.to_string(),
+                dir,
+            });
+        }
         let (score, likes) = {
             let node = self.node(id)?;
             (node.score, node.likes)
@@ -952,6 +982,10 @@ impl Thread {
         };
         let pending = self.votes.remove(at);
         if ok {
+            return;
+        }
+        if pending.id == self.post.id {
+            (self.post.score, self.post.likes) = pending.was;
             return;
         }
         if let Some(node) = self.node(&pending.id) {
@@ -986,6 +1020,21 @@ fn deeper(node: &Node, at: &mut Vec<usize>, found: &mut Vec<Path>) {
         }
         at.pop();
     }
+}
+
+/// Every comment that has something under it, at any depth. Those are the ones collapsing
+/// hides: a leaf comment's own line is all there is of it.
+fn with_replies(things: &[Thing]) -> Vec<String> {
+    let mut found = Vec::new();
+    for thing in things {
+        if let Thing::Comment(node) = thing {
+            if !node.children.is_empty() {
+                found.push(node.id.clone());
+            }
+            found.extend(with_replies(&node.children));
+        }
+    }
+    found
 }
 
 /// The node at a path of children.
@@ -1296,6 +1345,49 @@ impl Model {
         self.thread
             .as_mut()
             .is_some_and(|thread| thread.filled(path, things))
+    }
+
+    /// That a vote was asked for (1.8). A comment is only in the thread; a post is in the
+    /// list, and the one being read is in the reading pane as well. Both say its points,
+    /// so both change at once — and one thing is asked of the server for both.
+    pub fn vote(&mut self, id: &str, dir: Vote) -> Option<request::Request> {
+        let in_thread = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.has(id) || thread.post.id == id);
+        let asking = if in_thread {
+            self.thread.as_mut().and_then(|thread| thread.vote(id, dir))
+        } else {
+            None
+        };
+        let in_list = self.list.as_ref().is_some_and(|list| list.has(id));
+        let asked = if in_list {
+            self.list.as_mut().and_then(|list| list.vote(id, dir))
+        } else {
+            None
+        };
+        asking.or(asked)
+    }
+
+    /// What a thing says it was voted as (1.8), which is what says whether the next vote
+    /// adds one or takes it back. Nothing here is `None` twice over by accident: the
+    /// outer `None` is a thing this window doesn't have, and the inner one is a thing
+    /// nobody has voted on.
+    pub fn likes(&self, id: &str) -> Option<Option<bool>> {
+        if let Some(thread) = self.thread.as_ref() {
+            if thread.post.id == id {
+                return Some(thread.post.likes);
+            }
+            if let Some(node) = thread.comment(id) {
+                return Some(node.likes);
+            }
+        }
+        self.list.as_ref().and_then(|list| {
+            list.posts
+                .iter()
+                .find(|post| post.id == id)
+                .map(|post| post.likes)
+        })
     }
 
     /// That a vote didn't work, which is where a vote is taken back (1.8). The window

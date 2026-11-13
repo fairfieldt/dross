@@ -700,3 +700,18 @@ fn every_page_asks_for_the_same_size() {
         assert!(page.contains(&format!("limit={}", request::PAGE)), "{page}");
     }
 }
+
+// --- what a vote means when the thing already says it (1.8) ---
+
+#[test]
+fn the_same_vote_again_is_no_vote_at_all() {
+    // Up on what's upvoted is the vote taken back; anything else is the vote asked for.
+    assert_eq!(Vote::Up.aimed(Some(true)), Vote::None);
+    assert_eq!(Vote::Down.aimed(Some(false)), Vote::None);
+    assert_eq!(Vote::Up.aimed(Some(false)), Vote::Up);
+    assert_eq!(Vote::Down.aimed(Some(true)), Vote::Down);
+    assert_eq!(Vote::Up.aimed(None), Vote::Up);
+    assert_eq!(Vote::Down.aimed(None), Vote::Down);
+    // Taking a vote back is always asked for as no vote, whatever it was.
+    assert_eq!(Vote::None.aimed(Some(true)), Vote::None);
+}

@@ -772,3 +772,74 @@ fn a_name_that_isnt_one_asks_for_nothing() {
 }
 
 use oscar_rag::model::View;
+
+// --- voting and collapsing what the window's keys ask for (1.8, 1.9) ---
+
+/// A model with a list and one of its posts open.
+fn reading() -> Model {
+    let mut model = Model::default();
+    model.list = Some(list(&["t3_z1"]));
+    model.thread = Some(thread());
+    model
+}
+
+#[test]
+fn a_vote_on_the_post_being_read_changes_both_copies_and_asks_once() {
+    let mut model = reading();
+    let asking = model.vote("t3_z1", Vote::Up).expect("that post is here");
+    assert_eq!(
+        asking,
+        request::Request::Vote {
+            id: "t3_z1".into(),
+            dir: Vote::Up
+        },
+        "one thing is asked for the same post said twice"
+    );
+    // The list's row and the reading pane's header are the same post, and both say its
+    // new points at once (1.8).
+    assert_eq!(model.list.as_ref().unwrap().posts[0].score, 11);
+    assert_eq!(model.thread.as_ref().unwrap().post.score, 11);
+    // A vote that didn't work is taken back in both.
+    model.failed_write("t3_z1");
+    assert_eq!(model.list.as_ref().unwrap().posts[0].score, 10);
+    assert_eq!(model.thread.as_ref().unwrap().post.score, 10);
+    assert_eq!(model.list.as_ref().unwrap().posts[0].likes, None);
+}
+
+#[test]
+fn what_a_thing_says_it_was_voted_as_is_what_the_next_key_is_judged_by() {
+    let model = reading();
+    // Neither the post nor the comment has been voted on (1.8).
+    assert_eq!(model.likes("t3_z1"), Some(None));
+    assert_eq!(model.likes("t1_c1"), Some(None));
+    // Something the window doesn't have isn't a thing to vote on at all.
+    assert_eq!(model.likes("t1_nowhere"), None);
+    let mut model = model;
+    model.vote("t1_c1", Vote::Down);
+    assert_eq!(model.likes("t1_c1"), Some(Some(false)));
+}
+
+#[test]
+fn collapsing_all_hides_every_comment_with_replies_and_the_same_thing_shows_them() {
+    let mut thread = thread();
+    // The test's thread has one comment with something under it, and one with nothing.
+    assert!(thread.collapse_all(), "they were open, so this hides them");
+    assert!(thread.collapsed("t1_c1"), "the one with replies is hidden");
+    // Again: everything is hidden, so the same key opens it, since a hidden
+    // comment's own line is the only way back to its words (1.9).
+    assert!(
+        !thread.collapse_all(),
+        "they were hidden, so this opens them"
+    );
+    assert!(thread.collapsed.is_empty());
+    // A comment the person hid on their own is part of "everything": once it's the only
+    // one left hidden, the key that hides everything is what opens it again. Nothing is
+    // left behind hidden when the rest come back (1.9).
+    thread.collapse("t1_c1");
+    assert!(thread.collapsed("t1_c1"));
+    assert!(
+        !thread.collapse_all(),
+        "everything was hidden, so this opens"
+    );
+    assert!(!thread.collapsed("t1_c1"));
+}

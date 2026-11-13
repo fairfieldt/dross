@@ -195,3 +195,79 @@ close = {{Close}}
 picture_title = {{{$post}}}
 previous = {{Previous}}
 next = {{Next}}
+
+# The menus (1.9). The titles are what the menu bar says; the items are the commands, which
+# the Keys window and the toolbar's tooltips say from the same table.
+menu_file = {{File}}
+menu_edit = {{Edit}}
+menu_view = {{View}}
+menu_group = {{Group}}
+menu_post = {{Post}}
+menu_help = {{Help}}
+menu_close = {{Close}}
+cmd_server = {{Server…}}
+cmd_copy = {{Copy}}
+cmd_select_all = {{Select All}}
+cmd_find = {{Find in Thread…}}
+cmd_zoom = {{Zoom Reading Pane}}
+cmd_hide_read = {{Hide Read Posts}}
+cmd_collapse = {{Collapse or Expand Comment}}
+cmd_collapse_all = {{Collapse All Replies}}
+cmd_next_comment = {{Next Comment}}
+cmd_prev_comment = {{Previous Comment}}
+cmd_next_post = {{Next Post}}
+cmd_prev_post = {{Previous Post}}
+cmd_next_unread = {{Next Unread Post}}
+cmd_read_on = {{Read On}}
+cmd_go_to = {{Go to Group…}}
+cmd_get_new = {{Get New Posts}}
+cmd_search = {{Search…}}
+cmd_mark_all_read = {{Mark All Read}}
+cmd_subscribe = {{Subscribe}}
+cmd_unsubscribe = {{Unsubscribe}}
+cmd_new_post = {{New Post…}}
+cmd_reply = {{Reply…}}
+cmd_upvote = {{Upvote}}
+cmd_downvote = {{Downvote}}
+cmd_mark_read = {{Mark Read}}
+cmd_mark_unread = {{Mark Unread}}
+cmd_get_comments = {{Get New Comments}}
+cmd_copy_link = {{Copy Link}}
+cmd_keys = {{Keys}}
+
+# The account submenu, and the one thing it can say when there's nothing to choose (1.11).
+account = {{Account}}
+not_signed_in = {{Not signed in}}
+sign_in_hint = {{To sign in, open qoi in a browser.}}
+
+# The Keys window (1.9): the same table, said in words.
+keys_key = {{Key}}
+
+# Go to Group (1.9). One field, and the words for a name Reddit doesn't have.
+go_to_title = {{Go to Group}}
+go_to_prompt = {{A group, a user, or a Reddit address:}}
+go_to_go = {{Go}}
+no_such_group = {{No such group.}}
+
+# Server (1.11). Where qoi is, and the button that only closes when something answers.
+server_title = {{Server}}
+server_address = {{Address}}
+server_prompt = {{For example rd.tdf.sh}}
+server_connect = {{Connect}}
+
+# Search (1.10). The row above the list, what its two choices are, and what the status
+# line says while a search is what's showing.
+search_prompt = {{Search}}
+search_scope = {{Scope}}
+search_this_group = {{This group}}
+search_all_groups = {{All groups}}
+search_sort = {{Sort}}
+search_relevance = {{Relevance}}
+search_most_comments = {{Most comments}}
+search_status = .input {$words :string} .input {$count :number}
+  .match $count
+  one {{Search "{$words}": 1 post}}
+  * {{Search "{$words}": {$count} posts}}
+
+# Find in Thread (1.9). The field above the reading pane; the matches are asked for with Enter.
+find_prompt = {{Find in thread}}

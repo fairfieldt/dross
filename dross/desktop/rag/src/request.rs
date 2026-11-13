@@ -101,6 +101,15 @@ pub enum Vote {
     None,
 }
 impl Vote {
+    /// What to send when this is asked of something that already says it (1.8). The same
+    /// key again takes a vote back, so an upvote on what's upvoted is no vote at all.
+    pub fn aimed(self, likes: Option<bool>) -> Vote {
+        match (self, likes) {
+            (Vote::Up, Some(true)) | (Vote::Down, Some(false)) => Vote::None,
+            _ => self,
+        }
+    }
+
     fn number(self) -> i8 {
         match self {
             Vote::Up => 1,
@@ -376,7 +385,10 @@ impl Request {
                 }
                 post(
                     "/api/comment",
-                    &body([("parent", Field::Words(parent)), ("text", Field::Words(text))]),
+                    &body([
+                        ("parent", Field::Words(parent)),
+                        ("text", Field::Words(text)),
+                    ]),
                 )
             }
             Request::Submit { group, title, kind } => {
@@ -413,7 +425,10 @@ impl Request {
                 api::single_ok(group)?;
                 post(
                     "/api/subscribe",
-                    &body([("sub", Field::Words(group)), ("subscribe", Field::Answer(*subscribe))]),
+                    &body([
+                        ("sub", Field::Words(group)),
+                        ("subscribe", Field::Answer(*subscribe)),
+                    ]),
                 )
             }
             Request::Picture { url } => {
