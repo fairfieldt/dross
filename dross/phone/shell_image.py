@@ -123,7 +123,8 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False):
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
         'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
-        'channel diskadmin', 'channel diskview', 'channel fsadmin', 'channel fsready', 'mount root /disk',
+        'channel diskadmin', 'channel diskview', 'channel fsadmin', 'channel fsready', 'channel bootgood',
+        'mount root /disk',
         # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
         # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
         # registers on its own admin end.
@@ -133,7 +134,9 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False):
         + '%rules/desktop=location/control:location,files:files,programs:files'
         + (',bluetooth/control:bluetooth' if bluetooth else ''),
         # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
-        'native phone-modemd @locadmin=services ' + ' '.join(MODEM) + ' ' + DISK + (' %disk-fresh=1' if fresh_disk else ''),
+        # It also marks the bootloader's slot successful once init says the boot is good (below).
+        'native phone-modemd @locadmin=services ' + ' '.join(MODEM) + ' ' + DISK + ' @bootgood=bootgood %boot-slot=$qcom-slot'
+        + (' %disk-fresh=1' if fresh_disk else ''),
         'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
         # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
         # nothing until something asks for power.
@@ -171,6 +174,10 @@ def configuration(board, probe_ms, bluetooth=False, fresh_disk=False):
         'start /bin/busybox sh /etc/phone-sshd.sh',
         'wait fsready 20000',
         'check /bin/busybox 0 sh /etc/phone-disk.sh',
+        # The boot is good: the shell and SSH are up and the disk is mounted and checked. Sent only if every line
+        # before passed; phone-modemd then marks the slot successful, so the bootloader stops counting its retries
+        # down (Qualcomm ABL falls back to the other slot when they run out).
+        'send bootgood good',
         *end])
 
 
