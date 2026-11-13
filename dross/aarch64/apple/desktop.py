@@ -35,8 +35,8 @@ def startup(value):
 # brings up the BCM4387 and joins a network saved in fsd's private `wifi` directory (never in the bundle).
 WIFI_ROOT = '/dross-m2/wifi'
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
-                 'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifinetservice',
-                 'channel wifinetready', 'channel wifistore']
+                 'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifistore',
+                 'channel wifiadmin', 'channel wifiui']
 WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
                'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
@@ -44,19 +44,21 @@ WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @
                'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0']
 WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
-                '@wifiethernet=ethernet @wifistore=store')
-# Until unix-netd drives both links, Wi-Fi gets its own DHCP netd (apps keep using the wired one).
-WIFI_NETD = 'native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1'
+                '@wifiethernet=ethernet @wifistore=store @wifiadmin=services')
+# unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
+WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
+# The private store, the Wi-Fi control service, and the launcher's own view of that service.
+WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi'
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False):
+                  wifi=False, wifi_check=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
     result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
               'channel powersystem', 'channel powermenu', 'channel powerready'] + (['channel agx'] if agx else []) \
-        + (WIFI_CHANNELS if wifi else [])
+        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
@@ -101,14 +103,21 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if wifi:
                 line += f' %wifi-root={WIFI_ROOT}'
         if wifi and line.startswith('broker '):
-            line += ' @wifistore=view/wifi %rules/wifi=wifi:files'
+            line += WIFI_BROKER
+            if wifi_check:
+                line += ' @wificheck=view/wificheck %rules/wificheck=wifi/control:wifi'
         if line.startswith('native unix-netd '):
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+            if wifi:
+                line += WIFI_NETD_LINK
         if line.startswith('native oscar-session '):
             if wifi:
-                result += [WIFI_SERVICE, WIFI_NETD]
+                result.append(WIFI_SERVICE)
+            if wifi_check:
+                # Waits for the service, then reads it once: describe, scan, status, saved networks.
+                result.append('native wifi-control-check @wificheck=view %mode=read')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -130,6 +139,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @+agx=gpu'
             if browser_url:
                 line += f' %browser-url={browser_url}'
+            if wifi:
+                line += ' @wifiui=wifi'
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
@@ -153,6 +164,7 @@ def main():
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
+    parser.add_argument('--wifi-check', action='store_true', help='with --wifi: log one read of the Wi-Fi control service')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
@@ -211,6 +223,10 @@ def main():
         subprocess.run(separate + ['--manifest-path', 'user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',
                                    '--bin', 'apple-audio-cutoff-low-check'], cwd=ROOT, check=True)
         services += ['apple-pcie-link', 'apple-pinctrl', 'apple-audio-cutoff-low-check']
+        if args.wifi_check:
+            subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
+                           cwd=ROOT, check=True)
+            services.append('wifi-control-check')
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
@@ -236,12 +252,12 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi))
+                                  args.wifi, args.wifi_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),
-                               APPLE_SERVICES + (WIFI_SERVICES if args.wifi else ()))
+                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES if n in modules))
     conf.write_text(text)
     for name in list(modules):
         if name not in relocated:

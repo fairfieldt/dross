@@ -8,7 +8,7 @@ PREFIX = 'usr/lib/dross/modules/'
 # These have no init-side special-name dispatch. init and unixd must remain boot modules.
 APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 # Wi-Fi's owners, relocated as well when a desktop includes them.
-WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check')
+WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
 
 
 def relocate(modules, configuration, names=APPLE_SERVICES):
