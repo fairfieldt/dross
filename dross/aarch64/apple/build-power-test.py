@@ -49,7 +49,7 @@ def configuration(action, button=False, load=False):
 
 
 # Kept from the hallow desktop for a headless graph: power, USB networking, SSH and the log.
-HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'native apple-usbd ', 'native apple-smc ',
+HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'native apple-usbd ', 'service apple-usbd ', 'native apple-smc ',
             'require smcready ', 'native powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
             'check /usr/sbin/dropbearconvert ', 'start /usr/sbin/dropbear ', 'check /usr/bin/kmsg ',
             'require sessiondone ', 'reboot ', 'native apple-dcpd ')

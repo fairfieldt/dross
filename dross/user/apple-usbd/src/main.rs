@@ -7,9 +7,10 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use apple_usbd::{cable::Cable, phy::{Mode, Phy, Regs}, typec};
+use alloc::vec::Vec;
+use apple_usbd::{cable::Cable, handoff, phy::{Mode, Phy, Regs}, typec};
 use dross_abi::vm;
-use dross_rt::{Handle, bootstrap::Bootstrap, pci::{DmaSpace, IrqEvent, Mmio}, println, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, pci::{DmaSpace, IrqEvent, Mmio}, println, service::Service, sys};
 dross_rt::main!(main);
 
 fn sleep(ms: u64) { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms)); }
@@ -47,7 +48,16 @@ fn halt(dwc: &Regs) {
 }
 
 /// One USB-C port: its controller, its PHY and the watcher's reports of its cable.
-struct Port { index: u64, dwc: Regs, phy: Phy, reports: Option<Handle>, cable: Cable }
+struct Port {
+    index: u64,
+    dwc: Regs,
+    phy: Phy,
+    reports: Option<Handle>,
+    cable: Cable,
+    service: Service,
+    /// The kernel's description of the PHY as it arrived, for the next run.
+    description: (Vec<u8>, Vec<Handle>),
+}
 
 impl Port {
     /// The newest report, if any arrived.
@@ -81,6 +91,21 @@ impl Port {
     }
 }
 
+impl Port {
+    /// Ends this run for a restart: PHY off and controller in reset, as the next run starts from.
+    fn hand_over(&mut self, domain: Option<(Handle, u64)>) {
+        self.dwc.set(GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY);
+        self.dwc.set(GUSB3PIPECTL, GUSB3PIPECTL_SUSPHY);
+        self.phy.shutdown();
+        let bytes = handoff::port(self.cable, domain.map(|(_, next)| next), &self.description.0);
+        let handles: Vec<Handle> = domain.map(|(domain, _)| domain).into_iter().chain(self.description.1.iter().copied()).collect();
+        match self.service.stopped(&bytes, &handles) {
+            Ok(()) => println!("apple-usbd: port {}: stopped for a restart", self.index),
+            Err(e) => println!("apple-usbd: port {}: handoff refused: {e:?}", self.index),
+        }
+    }
+}
+
 impl usbd::driver::Cable for Port {
     fn changed(&mut self) -> bool {
         match self.latest(0) {
@@ -94,27 +119,80 @@ impl usbd::driver::Cable for Port {
         self.phy.shutdown();
         self.up();
     }
+    fn stop_requested(&mut self) -> bool { self.service.stop_requested() }
+    fn stopped(&mut self, domain: Handle, next: u64) { self.hand_over(Some((domain, next))); }
+}
+
+/// A hardware description channel's one message, kept whole so it can be passed on.
+fn description(channel: Handle, deadline: u64) -> Option<(Vec<u8>, Vec<Handle>)> {
+    let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, deadline).ok()?;
+    bytes.truncate(n);
+    Some((bytes, handles[..nh].to_vec()))
+}
+
+/// A run that found nothing to take over: an earlier run ended without a handoff, so its DMA group and the
+/// descriptions it read are gone until the next boot. Waits for a stop rather than starting again and again.
+fn stranded(service: &Service, what: &str) -> i32 {
+    println!("apple-usbd: start {} has no handoff, and {what} was taken by an earlier run; reboot to use this port", service.start());
+    while !service.stop_requested() { sleep(1000); }
+    0
 }
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("Apple USB bootstrap");
-    if let Some(hardware) = b.handle("pd") { return typec::serve(&b, hardware); }
+    let mut service = Service::from(&b);
+    let left = service.handoff();
+    // The first run reads the kernel's description; a later one only gets it from the run before.
+    let first = service.start() == 1;
+    let wait = if first { dross_rt::FOREVER } else { sys::after_ms(100) };
+    if let Some(hardware) = b.handle("pd") {
+        let description = match left.as_ref().and_then(|h| handoff::parse_watcher(&h.bytes).map(|d| (d.to_vec(), h.handles.clone()))) {
+            Some(d) => Some(d),
+            None => description(hardware, wait),
+        };
+        let Some(description) = description else { return stranded(&service, "the port controllers' description"); };
+        return typec::serve(&b, &service, description);
+    }
     let base = b.value_u64("base").expect("USB registers");
     let resource = b.handle("resource/mmio").expect("USB MMIO authority");
     let memory = sys::mem_physical(resource, base, 0x10000).expect("USB register memory");
     let mapping = sys::vm_map(memory, 0, 0x10000, 0, vm::READ | vm::WRITE).expect("USB register mapping");
     let dwc = Regs::at(mapping, 0x10000);
-    let phy = b.handle("phy").and_then(|h| Bootstrap::read(h).ok()).and_then(|d| Phy::new(&d));
-    let mut port = phy.map(|phy| Port { index: b.value_u64("port").unwrap_or(0), dwc: Regs::at(mapping, 0x10000), phy, reports: b.handle("typec"), cable: Cable::default() });
+    // What the run before left: its cable, its DMA domain (first handle) and the PHY description.
+    let mut adopted = None;
+    let mut handed_cable = None;
+    let phy_description = match left.as_ref().and_then(|h| handoff::parse_port(&h.bytes).map(|p| (p, h))) {
+        Some((p, h)) => {
+            handed_cable = Some(p.cable);
+            let skip = p.domain.is_some() as usize;
+            if let (Some(next), Some(&domain)) = (p.domain, h.handles.first()) { adopted = Some((domain, next)); }
+            Some((p.description.to_vec(), h.handles[skip..].to_vec()))
+        }
+        None => b.handle("phy").and_then(|h| description(h, wait)),
+    };
+    if b.handle("phy").is_some() && phy_description.is_none() { return stranded(&service, "the PHY description"); }
+    if !first && adopted.is_none() && left.is_none() { return stranded(&service, "the DMA group"); }
+    let phy = phy_description.as_ref().and_then(|(bytes, handles)| Phy::new(&Bootstrap::parse(bytes, handles)));
+    let mut port = match (phy, phy_description) {
+        (Some(phy), Some(description)) => Some(Port { index: b.value_u64("port").unwrap_or(0), dwc: Regs::at(mapping, 0x10000), phy,
+            reports: b.handle("typec"), cable: Cable::default(), service, description }),
+        _ => None,
+    };
     if let Some(port) = &mut port {
-        // The watcher reports at once when it starts. Without it the port runs at USB 2.
-        if let Some(cable) = port.latest(sys::after_ms(2000)) { port.cable = cable; }
+        // The watcher reports at once when it starts, and only on a change after that. Without it the port runs at USB 2.
+        match handed_cable {
+            Some(cable) => port.cable = port.latest(0).unwrap_or(cable),
+            None => if let Some(cable) = port.latest(sys::after_ms(2000)) { port.cable = cable; },
+        }
         // A port with no clients for a disk or network leaves the loader's state alone until we host something.
         while b.value("idle") == Some("wait") && !port.cable.host {
-            match port.latest(dross_rt::FOREVER) {
-                Some(cable) => port.cable = cable,
-                None => sleep(100),
+            if port.service.stop_requested() {
+                port.hand_over(adopted);
+                return 0;
             }
+            if let Some(cable) = port.latest(sys::after_ms(500)) { port.cable = cable; }
         }
         println!("apple-usbd: DWC3 at {base:#x}, Type-C PHY{}", if port.phy.calibrated() { "" } else { " without calibration" });
         port.phy.reset();
@@ -128,9 +206,12 @@ fn main(boot: Handle) -> i32 {
         dwc.clear(GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY);
         halt(&dwc);
     }
-    let space = DmaSpace::platform(b.handle("resource/dma").expect("USB stream-group authority"),
-        b.value_u64("device").expect("USB stream group"), b.value_u64("granule").expect("USB DMA granule"))
-        .expect("isolated USB DMA domain");
+    let granule = b.value_u64("granule").expect("USB DMA granule");
+    let space = match adopted {
+        Some((domain, next)) => DmaSpace::adopted(domain, granule, next).expect("handed-over USB DMA domain"),
+        None => DmaSpace::platform(b.handle("resource/dma").expect("USB stream-group authority"),
+            b.value_u64("device").expect("USB stream group"), granule).expect("isolated USB DMA domain"),
+    };
     let notification = sys::notify_create().expect("USB notification");
     let irq = IrqEvent::wired(b.handle("resource/irq").expect("USB IRQ authority"),
         b.value_u64("irq").expect("USB interrupt") as u32, notification, 1, 0).expect("USB IRQ binding");
@@ -139,6 +220,7 @@ fn main(boot: Handle) -> i32 {
     match &mut port {
         Some(port) => {
             if let Some(reports) = port.reports { sys::channel_bind(reports, notification, usbd::driver::CABLE_EVENT).expect("cable reports"); }
+            if let Some(stop) = port.service.stop_channel() { sys::channel_bind(stop, notification, usbd::driver::CABLE_EVENT).expect("stop channel"); }
             // SAFETY: as above; the port's PHY and reset belong to this controller alone.
             unsafe { usbd::driver::run_mmio_cable(b, mmio, space, irq, port) }
         }

@@ -100,11 +100,12 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     # disk and wired network. Port 0, the loader's link to the development host, is left alone until something
     # to host is plugged into it, and then serves keyboards and mice.
     def usb_port(index, clients, extra=''):
-        return (f'native apple-usbd @resource/apple-usb-{index}-mmio=resource/mmio @resource/apple-usb-{index}-irq=resource/irq '
+        return (f'service apple-usbd @resource/apple-usb-{index}-mmio=resource/mmio @resource/apple-usb-{index}-irq=resource/irq '
                 f'@resource/apple-usb-{index}-dma=resource/dma @hardware/apple-usb-{index}-phy=phy @typec{index}=typec {clients} '
                 f'%port={index}{extra} %base=$apple-usb-{index}-base %irq=$apple-usb-{index}-irq %device=$apple-usb-{index}-dma '
                 f'%granule=$apple-usb-{index}-granule %width=$display-width %height=$display-height')
-    usb = ['native apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1',
+    # Each runs from an init `service` line, so a new build replaces it on a running system (DRIVER-RESTART.md).
+    usb = ['service apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1',
            usb_port(1, '@disk=block @ethernet=ethernet @seat=seat'), usb_port(0, '@seat=seat', ' %idle=wait')]
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
@@ -253,7 +254,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         result += after
         after.clear()
     text = '\n'.join(result) + '\n'
-    if (text.count('native apple-usbd ') != 3 or text.count('native apple-mtp ') != 1
+    if (text.count('service apple-usbd ') != 3 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
             or text.count('@powermenu=power-menu') != 2
             or ((windowd_gpu or vkcheck) and not agx)

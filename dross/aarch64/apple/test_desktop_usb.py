@@ -31,11 +31,12 @@ class UsbPorts(unittest.TestCase):
     def setUp(self):
         self.text = desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
                                           ipaddress.IPv4Address('192.168.0.1'), 'terminal')
-        self.usb = [l for l in self.text.splitlines() if l.startswith('native apple-usbd ')]
+        self.usb = [l for l in self.text.splitlines() if l.startswith('service apple-usbd ')]
 
     def test_watcher_then_port_1_then_port_0(self):
         watcher, one, zero = self.usb
-        self.assertEqual(watcher, 'native apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1')
+        self.assertEqual(watcher, 'service apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1')
+        self.assertNotIn('native apple-usbd ', self.text)
         for index, owner in ((1, one), (0, zero)):
             for grant in (f'@resource/apple-usb-{index}-mmio=resource/mmio', f'@resource/apple-usb-{index}-irq=resource/irq',
                           f'@resource/apple-usb-{index}-dma=resource/dma', f'@hardware/apple-usb-{index}-phy=phy',

@@ -399,6 +399,19 @@ impl DmaSpace {
         space.next = first;
         Ok(space)
     }
+    /// A domain a previous run of this driver handed over (`handover`), allocating device addresses upward
+    /// from `next`. Whatever that run left mapped stays mapped and its addresses are never reused.
+    #[cfg(target_arch="aarch64")]
+    pub fn adopted(domain: Handle, granule: u64, next: u64) -> sys::Result<Self> {
+        if !granule.is_power_of_two() || !(4096..=2 << 20).contains(&granule) || next % granule != 0 { return Err(Error::InvalidArgs); }
+        Ok(Self { domain, next, granule, group: 0, grouped: Vec::new(), live: (0, 0) })
+    }
+    /// The domain and the next free device address, for the next run of a restartable driver (`adopted`).
+    /// The device must no longer reach any of the space's buffers.
+    #[cfg(target_arch="aarch64")]
+    pub fn handover(self) -> (Handle, u64) {
+        (self.domain, self.next)
+    }
     /// Explicit coherent physical DMA, with no device address isolation.
     /// # Safety
     /// Caller controls the bus master exclusively and retains this space until

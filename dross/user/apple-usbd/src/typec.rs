@@ -2,8 +2,9 @@
 //! The two CD3217 USB-C port controllers on J413's I2C bus. They negotiate power and roles on their own;
 //! this reads what is plugged in, and which way up, for the owners of the two USB controllers.
 //! Bus access follows m1n1's src/i2c.c and tps6598x.c, the registers Linux drivers/usb/typec/tipd.
-use crate::{cable::Cable, phy::{Regs, udelay}};
-use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, sys, thread};
+use crate::{cable::Cable, handoff, phy::{Regs, udelay}};
+use alloc::vec::Vec;
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::Duration, println, service::Service, sys, thread};
 
 const FIFO_TX: u32 = 0x00;
 const TX_READ: u32 = 1 << 10;
@@ -52,8 +53,9 @@ struct Port { index: usize, address: u8, out: Handle, raw: Option<(u32, u32)>, s
 const SETTLE_NS: u64 = 500_000_000;
 
 /// Reports each port's cable on its channel, first at once and then whenever it changes.
-pub fn serve(b: &Bootstrap, hardware: Handle) -> i32 {
-    let description = Bootstrap::read(hardware).expect("port controller description");
+/// `description` is the kernel's message as it arrived, passed on to the next run when init restarts this one.
+pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> i32 {
+    let description = Bootstrap::parse(&kept.0, &kept.1);
     let regs = (|| Regs::map(description.handle("mmio")?, description.value_u64("base")?, description.value_u64("size")?))()
         .expect("port controller bus");
     let bus = Bus(regs);
@@ -86,6 +88,11 @@ pub fn serve(b: &Bootstrap, hardware: Handle) -> i32 {
                 println!("apple-usbd: port {} {cable:?}", port.index);
                 if sys::channel_write(port.out, &cable.encode(), &[]).is_ok() { port.told = Some(cable); }
             }
+        }
+        if service.stop_requested() {
+            // Nothing to quiesce: the bus is idle between reads. The next run reports every port again at once.
+            if let Err(e) = service.stopped(&handoff::watcher(&kept.0), &kept.1) { println!("apple-usbd: handoff refused: {e:?}"); }
+            return 0;
         }
         thread::sleep(Duration::from_millis(100));
     }

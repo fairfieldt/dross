@@ -536,7 +536,8 @@ impl Xhci {
     /// The cable on a port whose PHY follows the cable changed (`Cable`). Everything on the bus leaves as
     /// if unplugged, the platform rebuilds the PHY and controller for the new cable, and the bus starts
     /// again on the same rings, DMA domain, interrupt and client channels.
-    fn cable_changed(&mut self, cable: &mut dyn Cable) -> Result<(), Error> {
+    /// Every device leaves as if unplugged, then the controller halts with its interrupter off.
+    fn empty_and_halt(&mut self) {
         let roots: Vec<u8> = (1..self.devices.len()).filter(|&slot| self.devices[slot].is_some_and(|d| d.parent.is_none()))
             .map(|slot| slot as u8).collect();
         for slot in roots { self.remove_device(slot); }
@@ -544,6 +545,23 @@ impl Xhci {
         let end = sys::after_ms(100);
         while self.opr(USBSTS) & STS_HALTED == 0 && sys::clock() < end { core::hint::spin_loop(); }
         self.m.write32(self.rt + 0x20, 0);
+    }
+
+    /// For a restart: no device left, and a reset controller that holds no pointer into this run's memory.
+    #[cfg(target_arch = "aarch64")]
+    fn quiesce(&mut self) -> Result<(), Error> {
+        self.empty_and_halt();
+        self.opw(USBCMD, CMD_RESET);
+        let end = sys::after_ms(1_000);
+        while self.opr(USBCMD) & CMD_RESET != 0 {
+            if sys::clock() >= end { return Err(Error::TimedOut); }
+            sys::yield_now();
+        }
+        Ok(())
+    }
+
+    fn cable_changed(&mut self, cable: &mut dyn Cable) -> Result<(), Error> {
+        self.empty_and_halt();
         cable.rebuild();
         // A slot that would not disable may still own memory: start over without reusing any of it.
         if self.wedged || self.devices.iter().any(|d| d.is_some()) { return self.reinitialize(); }
@@ -1354,6 +1372,12 @@ pub trait Cable {
     /// The controller is halted and no device is left. Rebuild the PHY and the controller for the cable
     /// there now and leave the controller halted, as `run_mmio_cable` first found it.
     fn rebuild(&mut self);
+    /// Whether this run is asked to end, so a new build of the driver can take the port (init's `service`
+    /// lines). The owner signals `CABLE_EVENT` when it may be.
+    fn stop_requested(&mut self) -> bool { false }
+    /// No device is left and the controller is reset. Leave the domain and its next free address for the next
+    /// run (`DmaSpace::adopted`) and put the port's hardware where the next run starts from; the run then ends.
+    fn stopped(&mut self, _domain: Handle, _next: u64) {}
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
 
@@ -1418,6 +1442,14 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
             p.poll(&mut x);
             x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
+            println!("USB: stopping for a restart");
+            if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
+            let (domain, next) = x.space.handover();
+            cable.stopped(domain, next);
+            return 0;
         }
         if let Some(cable) = cable.as_deref_mut() && cable.changed() {
             println!("USB cable changed");

@@ -2,6 +2,7 @@
 #![no_std]
 extern crate alloc;
 pub mod cable;
+pub mod handoff;
 #[cfg(not(test))]
 pub mod phy;
 #[cfg(not(test))]
