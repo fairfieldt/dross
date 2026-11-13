@@ -212,18 +212,9 @@ pub(super) fn publish(h: &mut Hardware<'_>, realm: RealmId, s: &mut Submission) 
     // One stable normal-WB CPU view per backing; no NC alias. All reachable VM
     // BOs are retained by the lifetime Job, including unlisted shader pointers.
     let clean_started = crate::broker::diagnostics::clock();
-    for backing in &state.sources {
-        let result = (|| {
-            let mut memory = h.space.borrow_mut();
-            let bytes = memory.backing_size(*backing)?;
-            memory.publish_backing(*backing, 0, bytes)
-        })();
-        if let Err(error) = result {
-            state.error = Some(error);
-            h.failed = Some(error);
-            return Decision::Unknown(errno(error));
-        }
-    }
+    // Experiment: no per-submit clean of every reachable backing; only order
+    // the CPU's earlier stores before the GPU is told about the job.
+    h.space.borrow_mut().barrier();
     crate::broker::diagnostics::phase(6, clean_started);
     let Some(job) = state.job.as_mut() else {
         return Decision::Unknown(-5);

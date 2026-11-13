@@ -1633,6 +1633,12 @@ impl Uat {
         }
         Ok(cpu)
     }
+    /// Experiment: order earlier CPU stores before the GPU sees a job, with no
+    /// cache maintenance.
+    pub(crate) fn barrier(&mut self) {
+        self.tables.memory.barrier();
+    }
+
     pub(crate) fn publish_backing(
         &mut self,
         id: BackingId,
