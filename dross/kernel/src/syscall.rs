@@ -1998,10 +1998,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::UART_LINE=>{
-            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
-                crate::board::qcom_bt_uart::line(&p,&lease,a[1],a[2])
+                crate::board::qcom_bt_uart::line(&p,&lease,a[1])
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

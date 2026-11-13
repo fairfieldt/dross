@@ -3,13 +3,12 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     rc::Rc,
-    vec,
     vec::Vec,
 };
 
 /// A GENI UART modelled from geni-se.h and qcom_geni_serial.c: FIFOs of
 /// 32-bit words, main TX and secondary RX commands, latched IRQ status, a
-/// level TX watermark, stale flush of a partial RX word, CTS/RTS and loopback.
+/// level TX watermark, stale flush of a partial RX word, CTS/RTS.
 /// One `pause` is one time step: up to `step_words` words move each way.
 ///
 /// RTS (the engine's RFR output): manual when SE_UART_MANUAL_RFR bit 31 is
@@ -40,9 +39,6 @@ struct Fake {
     step_words: usize,
     cancel_ack: bool,
     abort_ack: bool,
-    /// Under internal loopback CTS never reads ready: the phone's bt-stage3-1
-    /// transmitter that never finished (its cause is not known).
-    loop_cts_stuck: bool,
     /// The far end of the wire, called after each step.
     peer: Option<Box<dyn FnMut(&mut Fake)>>,
 }
@@ -72,7 +68,6 @@ impl Fake {
             step_words: 1,
             cancel_ack: true,
             abort_ack: true,
-            loop_cts_stuck: false,
             peer: None,
         }
     }
@@ -83,9 +78,6 @@ impl Fake {
         let v = self.get(o) | bits;
         self.registers.insert(o, v);
     }
-    fn loopback(&self) -> bool {
-        self.get(reg::LOOPBACK) == LOOPBACK_ALL
-    }
     /// The engine's RTS output: manual, or automatic while an RFR_OPEN read
     /// runs and the RX FIFO is below the RFR watermark.
     fn rts_ready(&self) -> bool {
@@ -95,9 +87,6 @@ impl Fake {
         } else {
             self.rx_active && self.rx_rfr_open && self.rx_fifo.len() < self.get(reg::RX_RFR) as usize
         }
-    }
-    fn cts_ready(&self) -> bool {
-        if self.loopback() { !self.loop_cts_stuck && self.rts_ready() } else { self.cts_ready }
     }
     /// The TX watermark is level-triggered and latched.
     fn update(&mut self) {
@@ -112,16 +101,12 @@ impl Fake {
     fn step(&mut self) {
         let honour_cts = self.get(reg::TX_TRANS_CFG) & 2 == 0;
         for _ in 0..self.step_words {
-            if !self.tx_active || self.tx_fifo.is_empty() || (honour_cts && !self.cts_ready()) {
+            if !self.tx_active || self.tx_fifo.is_empty() || (honour_cts && !self.cts_ready) {
                 break;
             }
             let word = self.tx_fifo.pop_front().unwrap().to_le_bytes();
             let n = self.tx_left.min(4);
-            if self.loopback() {
-                self.incoming.extend(&word[..n]);
-            } else {
-                self.wire.extend(&word[..n]);
-            }
+            self.wire.extend(&word[..n]);
             self.tx_left -= n;
             if self.tx_left == 0 {
                 self.tx_active = false;
@@ -674,28 +659,6 @@ fn parity_and_gp1_drop_the_poll_break_keeps_data_and_all_are_counted() {
 }
 
 #[test]
-fn internal_loopback_echoes_and_with_flow_stalls_tx_when_the_reader_pauses() {
-    let (mut p, f) = port(16, LineState::Run3200000Flow);
-    p.set_loopback(true).unwrap();
-    assert_eq!(f.borrow().get(reg::LOOPBACK), 3);
-    p.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32, 10).unwrap();
-    assert_eq!(writes_to(&f, reg::LOOPBACK), [3, 3]);
-    let data: Vec<u8> = (0..60).map(|i| i as u8 ^ 0x5a).collect();
-    p.send(&data, 10).unwrap();
-    assert_eq!(receive_all(&mut p, 60, 10), data);
-    assert!(f.borrow().wire.is_empty(), "nothing on the pins");
-    // Reader paused: RTS drops at depth - 2, CTS follows it, TX stalls.
-    p.send(&[0x33; 64], 10).unwrap();
-    assert_eq!(p.wait_tx_idle(100), Err(Error::Timeout));
-    assert_eq!(f.borrow().rx_fifo.len(), 14);
-    assert_eq!(p.counters().overrun, 0);
-    assert_eq!(receive_all(&mut p, 64, 10), vec![0x33; 64]);
-    p.wait_tx_idle(10).unwrap();
-    p.set_loopback(false).unwrap();
-    assert_eq!(f.borrow().get(reg::LOOPBACK), 0);
-}
-
-#[test]
 fn moving_port_state_repeats_no_setup() {
     let (p, f) = port(16, LineState::Init115200NoFlow);
     let (_, state) = p.into_parts();
@@ -706,13 +669,11 @@ fn moving_port_state_repeats_no_setup() {
 }
 
 #[test]
-fn a_loopback_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
-    // bt-stage3-1: loopback at 115200 with flow, the 8 pattern bytes, and a
-    // transmitter that never finishes (here: CTS never ready in loopback).
+fn a_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
+    // 115200 with flow, 8 bytes, and a transmitter that never finishes (CTS
+    // never ready).
     let (mut p, f) = port(32, LineState::Init115200Flow);
-    f.borrow_mut().loop_cts_stuck = true;
-    p.set_loopback(true).unwrap();
-    p.set_line(LineState::Init115200Flow, SLOW, Oversampling::X32, 10).unwrap();
+    f.borrow_mut().cts_ready = false;
     p.send(&[0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96], 10).unwrap();
     assert_eq!(p.receive(&mut [0; 8], 20), Ok(0));
     assert_eq!(p.wait_tx_idle(20), Err(Error::Timeout));
@@ -726,8 +687,7 @@ fn a_loopback_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
     let n = f.borrow().writes.len();
     assert_eq!(p.flush_tx(10), Ok(false));
     assert_eq!(f.borrow().writes.len(), n);
-    // Loopback off, start-up's 2400 line, and the power-off byte goes alone.
-    p.set_loopback(false).unwrap();
+    // Start-up's 2400 line (CTS ignored), and the power-off byte goes alone.
     p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32, 10).unwrap();
     p.send(&[0xc0], 10).unwrap();
     p.wait_tx_idle(20).unwrap();

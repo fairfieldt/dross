@@ -16,10 +16,9 @@ engine divider, with the read stopped (S cancel) before the line words and
 started again after them with UART_PARAM_RFR_OPEN (S_CMD0 only ever
 0x08000080, R11 msm_geni_serial.c:1103-1110, :1969, :2067-2068), and that a
 read ignoring cancel and abort poisons the port (bt-rx-stuck); that
-UART_SEND/RECV stay inside one FIFO per call; and,
-for the phone's bt-stage3-1 sequence, that a transmit that never finishes
-is cancelled when loopback goes off or on UART_SEND's flush, after which the
-2400 line and the power-off byte still go. The native AOP mapping boundary is
+UART_SEND/RECV stay inside one FIFO per call; and
+that a transmit that never finishes is cancelled by UART_SEND's flush, after
+which the 2400 line and the power-off byte still go. The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -324,7 +323,7 @@ fn adsp_database()->Vec<u8> {
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert_eq!(lease.verify_mss_owner(&process),Err(Error::WrongType));
   // Not attached yet: no step reaches the engine.
-  assert_eq!(bt::line(&process,&lease,2,0),Err(Error::NotSupported));
+  assert_eq!(bt::line(&process,&lease,2),Err(Error::NotSupported));
   assert_eq!(bt::send(&process,&lease,b"x",false),Err(Error::NotSupported));
   // The phone's stage 2 hand-off (bt-stage2-boot-1): UART firmware, 32-word
   // FIFOs, wrapper 0x10010000, DFS off with the RCG at XO, pins function 0.
@@ -343,8 +342,7 @@ fn adsp_database()->Vec<u8> {
   assert_eq!(word&!0xff,bt::PINS_DIFFER|bt::HANDOFF_OK|bt::PASS|bt::ATTACHED_PORT);
   {let m=model().lock().unwrap();assert!(engine_read(&m));
    assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read at attach");
-   assert!(m.reads.contains(&0x898240),"SE_UART_IO_MACRO_CTRL read at attach");
-   assert!(m.writes.iter().all(|w|w.0!=0x898240),"SE_UART_IO_MACRO_CTRL never written");
+   assert!(m.reads.iter().chain(m.writes.iter().map(|w|&w.0)).all(|&a|a!=0x898240),"SE_UART_IO_MACRO_CTRL neither read nor written");
    let pins:Vec<(u64,u32)>=m.writes[writes..].iter().copied().filter(|w|(0x3400000..0x4000000).contains(&w.0)).collect();
    assert_eq!(pins,[(0x352d000,4),(0x352e000,5),(0x352f000,7),(0x3530000,4)]);
    assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");
@@ -353,12 +351,11 @@ fn adsp_database()->Vec<u8> {
   assert!(read_running());
   bt_writes_allowed(writes);
   assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));
-  assert_eq!(bt::line(&other,&lease,2,0),Err(Error::AccessDenied));
-  assert_eq!(bt::line(&process,&lease,4,0),Err(Error::InvalidArgs));
-  assert_eq!(bt::line(&process,&lease,0,2),Err(Error::InvalidArgs));
+  assert_eq!(bt::line(&other,&lease,2),Err(Error::AccessDenied));
+  assert_eq!(bt::line(&process,&lease,4),Err(Error::InvalidArgs));
   // 115200 with flow control: the 7.3728 MHz row, then divider 2.
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,2,0),Ok(2));
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
   let rcg=|from:usize|->Vec<(u64,u32)>{model().lock().unwrap().writes[from..].iter().copied().filter(|w|(0x100000..0x200000).contains(&w.0)).collect()};
   assert_eq!(rcg(at),[(0x117754,2),(0x11775c,384),(0x117760,0xc476),(0x117764,0xc2f6),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
   assert_eq!(engine_word(0x48),Some(2<<4|1));assert_eq!(engine_word(0x4c),Some(2<<4|1));
@@ -366,19 +363,19 @@ fn adsp_database()->Vec<u8> {
   line_restarts_read(at);
   // 2400 without flow control: same rate, no GCC write, divider 96.
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,0,0),Ok(96));assert!(rcg(at).is_empty());
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));assert!(rcg(at).is_empty());
   assert_eq!(engine_word(0x48),Some(96<<4|1));assert_eq!(engine_word(0x25c).map(|v|v&2),Some(2));assert_eq!(engine_word(0x2ac),Some(1<<31|1<<1));
   line_restarts_read(at);
   // 3.2 Mbaud: the 102.4 MHz row over the 7.3728 MHz one, divider 1.
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,3,0),Ok(1));
+  assert_eq!(bt::line(&process,&lease,3),Ok(1));
   assert_eq!(rcg(at),[(0x117754,2),(0x11775c,128),(0x117760,0xff08),(0x117764,0xfe88),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
   assert_eq!(engine_word(0x48),Some(1<<4|1));
   line_restarts_read(at);
   // A transmit still running refuses a line change and a send.
   tx_running(true);
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,1,0),Err(Error::Busy));
+  assert_eq!(bt::line(&process,&lease,1),Err(Error::Busy));
   let word=bt::send(&process,&lease,b"abc",false).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&1,0);
   assert_eq!(model().lock().unwrap().writes.len(),at);
   tx_running(false);
@@ -407,41 +404,34 @@ fn adsp_database()->Vec<u8> {
   {let mut m=model().lock().unwrap();m.words.insert(0x898804,0);m.words.insert(0x898640,0);}
   assert_eq!(bt::recv(&process,&lease,&mut out),Ok(0));
   assert_eq!(bt::recv(&process,&lease,&mut []),Ok(1));
-  // Loopback on, then off, at 115200.
-  assert_eq!(bt::line(&process,&lease,2,1),Ok(2));assert_eq!(engine_word(0x22c),Some(3));
-  assert_eq!(bt::line(&process,&lease,2,0),Ok(2));assert_eq!(engine_word(0x22c),Some(0));
-  // The phone's bt-stage3-1 sequence: loopback on at 115200 with flow, the 8
-  // pattern bytes, a transmit that never finishes (command active, 2 words
-  // left), an empty receive, loopback off, then start-up's 2400 line and 0xC0.
-  // Loopback off ends the unfinished loopback transmit (cancel), so those
-  // bytes can never reach the pins, and the line changes.
-  assert_eq!(bt::line(&process,&lease,2,1),Ok(2));assert_eq!(engine_word(0x22c),Some(3));
+  // A transmit that never finishes (command active, 2 words left), an empty
+  // receive, then the flush (UART_SEND flush 1, as start-up and shutdown do
+  // before each power byte) cancels it; start-up's 2400 line goes over the 2
+  // words the cancel left (no command runs, so nothing is cut), then the
+  // power-off byte as a new command.
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
   let word=bt::send(&process,&lease,&[0x55,0xaa,0x33,0xcc,0x0f,0xf0,0x69,0x96],false).unwrap();assert_eq!(word&0xffff_ffff,8);
   tx_running(true);model().lock().unwrap().words.insert(0x898800,2);
   let mut scratch=[0u8;64];assert_eq!(bt::recv(&process,&lease,&mut scratch),Ok(0));
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,2,0),Ok(2),"loopback off after an unfinished loopback transmit");
+  bt::send(&process,&lease,&[],true).unwrap();
   {let m=model().lock().unwrap();let w=&m.writes[at..];
-   let cancel=w.iter().position(|x|*x==(0x898604,4)).expect("transmit cancelled");
-   let off=w.iter().position(|x|*x==(0x89822c,0)).expect("loopback off written");
-   assert!(cancel<off,"cancel before loopback off");assert!(!w.contains(&(0x898604,2)),"cancel acknowledged, no abort");}
-  // Start-up: 2400 without flow over the 2 words the cancel left (no command
-  // runs, so nothing is cut), then the power-off byte as a new command.
-  assert_eq!(bt::line(&process,&lease,0,0),Ok(96));
+   assert!(w.contains(&(0x898604,4)),"transmit cancelled");assert!(!w.contains(&(0x898604,2)),"cancel acknowledged, no abort");}
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));
   let word=bt::send(&process,&lease,&[0xc0],false).unwrap();assert_eq!(word&0xffff_ffff,1);
   let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,0,"not poisoned");assert_eq!(c>>56&0x7f,1,"one cancelled transmit");
   model().lock().unwrap().words.insert(0x898800,0);
-  // A transmit that never finishes outside loopback (say CTS held during the
-  // version query): a line change still refuses, so no byte is ever cut; the
+  // A transmit that never finishes (say CTS held during the version query):
+  // a line change still refuses, so no byte is ever cut; the
   // flush (UART_SEND flush 1, as start-up and shutdown do before each power
   // byte) ends it, and the 2400 line and 0xC0 follow.
-  assert_eq!(bt::line(&process,&lease,2,0),Ok(2));
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
   tx_running(true);
   let at=model().lock().unwrap().writes.len();
-  assert_eq!(bt::line(&process,&lease,0,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at,"a refused line writes nothing");
+  assert_eq!(bt::line(&process,&lease,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at,"a refused line writes nothing");
   let word=bt::send(&process,&lease,&[],true).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&3,3,"idle, FIFO empty after the flush");
   assert!(model().lock().unwrap().writes[at..].contains(&(0x898604,4)));
-  assert_eq!(bt::line(&process,&lease,0,0),Ok(96));
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));
   let word=bt::send(&process,&lease,&[0xc0],false).unwrap();assert_eq!(word&0xffff_ffff,1);
   // A flush with nothing running writes nothing; flush operand 2 is refused by the syscall, not here.
   let at=model().lock().unwrap().writes.len();
@@ -450,9 +440,9 @@ fn adsp_database()->Vec<u8> {
   bt_writes_allowed(writes);
   assert_eq!(bt_gcc_writes().iter().filter(|w|(0x100000..0x200000).contains(&w.0)&&!(0x117754..=0x117764).contains(&w.0)).count(),2,"no other GCC write");
   // S_CMD0 only ever UART_START_READ with RFR_OPEN: at attach and after each
-  // of the ten line changes that reached the engine.
+  // of the seven line changes that reached the engine.
   {let m=model().lock().unwrap();let starts:Vec<u32>=m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect();
-   assert_eq!(starts,[0x0800_0080;11]);}
+   assert_eq!(starts,[0x0800_0080;8]);}
   assert!(read_running());
   if case=="bt-rx-stuck"{
    // A read that ignores the cancel and the abort: UART_LINE gives up after
@@ -460,13 +450,13 @@ fn adsp_database()->Vec<u8> {
    // port is poisoned.
    model().lock().unwrap().rx_stuck=true;
    let at=model().lock().unwrap().writes.len();
-   assert_eq!(bt::line(&process,&lease,2,0),Err(Error::Busy));
+   assert_eq!(bt::line(&process,&lease,2),Err(Error::Busy));
    {let m=model().lock().unwrap();let w=&m.writes[at..];
     assert_eq!(w.iter().filter(|x|x.0==0x898634).map(|x|x.1).collect::<Vec<_>>(),[4,2]);
     assert!(w.iter().all(|x|x.0!=0x898630&&x.0!=0x89825c&&x.0!=0x8982ac),"{w:x?}");}
    let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,1,"poisoned");
    let at=model().lock().unwrap().writes.len();
-   assert_eq!(bt::line(&process,&lease,2,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at);
+   assert_eq!(bt::line(&process,&lease,2),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at);
    bt_writes_allowed(writes);
   }
  }

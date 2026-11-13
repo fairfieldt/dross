@@ -44,10 +44,10 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
   Linux). Shutdown's power-off pulse is still followed by no line change. For the baud switch
   Linux sets the new rate and then turns flow control on; Dross does both in one line change.
 - Linux's waits of 1-10 ms are fixed here at the upper end: 10 ms after the power-off pulse and
-  after the pre-shutdown command. The wait after the baud command has left is
-  `Config::baud_settle_us`, 1000-10000 us, default 2000: on the phone 2 ms brought the reply and
-  10 ms lost it (`results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000`,
-  `bt-stage3-boot-9`). An idle Linux waits close to 10 ms (`usleep_range` is an hrtimer
+  after the pre-shutdown command. The wait after the baud command has left is fixed at 2 ms
+  (`BAUD_SETTLE_US`): on the phone 2 ms brought the reply and 10 ms lost it
+  (`results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000`, `bt-stage3-boot-9`), and
+  with 2 ms the start-up reached HCI ready (`bt-stage3-boot-10`). An idle Linux waits close to 10 ms (`usleep_range` is an hrtimer
   programmed for its upper end, `kernel/time/timer.c:2802-2814`, `hrtimer.c:527`, `:1752`). The
   start-up reads the port during that wait, as Linux's receive path runs then with
   `QCA_DROP_VENDOR_EVENT` already set: a vendor event arriving before the line change completes

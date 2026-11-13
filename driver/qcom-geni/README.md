@@ -78,7 +78,8 @@ transmit. `set_line` takes one of four fixed line states and the engine rate
 the owner set; a baud the rate cannot make exactly is refused (Linux accepts
 2 %, then 5 %). Every send, receive, cancel and wait is bounded by a poll
 count. Nothing writes a GCC clock, the rate generator, the DFS bank select
-`0x7c` or a pin. No code here has run on the phone.
+`0x7c` or a pin. On the OnePlus 6 it carries the WCN3990 start-up to HCI
+ready at 3.2 Mbaud (`results/oneplus-6/bluetooth-20261112/bt-stage3-boot-10`).
 
 ## Checks
 

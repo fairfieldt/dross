@@ -499,9 +499,9 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
 pub fn uart_attach(lease: Handle) -> Result<u64> {
     syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
-/// One fixed line state (0-3) and internal loopback; returns the divider.
-pub fn uart_line(lease: Handle, state: u64, loopback: bool) -> Result<u64> {
-    syscall(n::UART_LINE, [lease.0 as u64, state, loopback as u64, 0, 0, 0])
+/// One fixed line state (0-3); returns the divider.
+pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
+    syscall(n::UART_LINE, [lease.0 as u64, state, 0, 0, 0, 0])
 }
 /// Queue up to one TX FIFO of bytes; returns the state word (bits 31:0 taken,
 /// 32 transmitter idle, 33 FIFO empty, 34 RX level, 35 CTS level, 39:36 pad

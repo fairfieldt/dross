@@ -447,7 +447,7 @@ fn startup_whole_sequence() {
     let on = port.lines[4].0 - port.lines[2].0;
     assert!(on >= 100_000, "{on}");
     // The baud command left at 115200 with flow off (RTS not ready); 3.2 Mbaud with flow came
-    // BAUD_SETTLE_US (Linux's upper bound, 10 ms) after it had left, on the microsecond clock.
+    // BAUD_SETTLE_US (2 ms, inside Linux's 1-10 ms) after it had left, on the microsecond clock.
     let frame = vendor::baud_frame(17);
     let baud: Vec<_> = port.sent.iter().filter(|&&(_, l, _)| l == Line::Init115200NoFlow).skip(1).collect();
     assert_eq!(baud.iter().map(|&&(_, _, b)| b).collect::<Vec<_>>(), frame);
@@ -689,32 +689,6 @@ fn the_baud_answer_leaves_at_the_new_rate_once_switched_and_rts_is_ready() {
     }
 }
 
-/// The settle is a start-up setting in microseconds, within Linux's 1-10 ms. Both ends reach
-/// HCI ready against the fake, each with its own gap from the command's last bit to 3.2 Mbaud.
-#[test]
-fn the_baud_settle_is_configurable_within_linux_range() {
-    for settle_us in [2_000, 10_000] {
-        let mut nvm = fake::nvm_set();
-        let f = patch(500, 3);
-        let config = Config { baud_settle_us: settle_us, ..Config::default() };
-        let (r, mut link) = start(Knobs::default(), config, &f, &mut nvm);
-        r.unwrap();
-        let port = link.port();
-        let baud = port.sent.iter().find(|&&(_, l, b)| l == Line::Init115200NoFlow && b == 0x01).unwrap().0;
-        let switch = port.lines.iter().find(|&&(_, l)| l == Line::Run3200000Flow).unwrap().0;
-        let gap = switch - (baud + 5 * 87);
-        assert!((settle_us..=settle_us + 50).contains(&gap), "{settle_us}: {gap}");
-    }
-    for settle_us in [999, 10_001] {
-        let mut nvm = fake::nvm_set();
-        let f = patch(500, 3);
-        let config = Config { baud_settle_us: settle_us, ..Config::default() };
-        let (r, mut link) = start(Knobs::default(), config, &f, &mut nvm);
-        assert_eq!(r.unwrap_err(), Error::Config);
-        assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48), "refused before the command");
-    }
-}
-
 /// A controller that answers the baud command at once and at the old rate, ignoring the host's
 /// RTS: the answer arrives during the settle. Linux's receive path runs then with
 /// QCA_DROP_VENDOR_EVENT already set, so that vendor event completes the wait
@@ -782,8 +756,7 @@ fn between_version_and_patch(port: &FakePort) -> Vec<u8> {
 fn the_phones_baud_switch_stream_reaches_hci_ready() {
     let f = patch(SMALL_BODY, 3);
     let mut nvm = fake::nvm_set();
-    let config = Config { baud_settle_us: 2_000, ..Config::default() };
-    let mut s = Startup::new(FakePort::new(phone_knobs()), config);
+    let mut s = Startup::new(FakePort::new(phone_knobs()), Config::default());
     let r = fake::run(&mut s, &f, &mut nvm);
     let port = s.port();
     assert_eq!(
@@ -825,20 +798,20 @@ fn the_versions_command_complete_is_read_before_the_baud_command() {
 }
 
 /// bt-stage3-boot-9 (10 ms): no reply at 3.2 Mbaud, and the probes after it unanswered at both
-/// rates. The fake drops its reply when RTS is still not ready 5 ms after the command (the real
-/// limit is not known; 2.8 ms worked and 10.8 ms did not). The start-up then stops at the baud
-/// switch with nothing downloaded; 2 ms, the default, gets through.
+/// rates. The fake drops its reply when RTS is still not ready some time after the command (the
+/// real limit is not known; 2.8 ms worked and 10.8 ms did not). With a limit below the 2 ms wait
+/// the start-up stops at the baud switch with nothing downloaded; with 5 ms it gets through.
 #[test]
 fn a_baud_reply_lost_to_a_long_wait_fails_the_baud_switch_cleanly() {
-    let knobs = Knobs { baud_reply_hold_limit_us: Some(5_000), ..phone_knobs() };
+    let knobs = Knobs { baud_reply_hold_limit_us: Some(1_000), ..phone_knobs() };
     let f = patch(SMALL_BODY, 3);
     let mut nvm = fake::nvm_set();
-    let config = Config { baud_settle_us: 10_000, ..Config::default() };
-    let (r, mut link) = start(knobs.clone(), config, &f, &mut nvm);
+    let (r, mut link) = start(knobs, Config::default(), &f, &mut nvm);
     assert_eq!(r.unwrap_err(), Error::Timeout(Stage::Baud));
     let chip = &link.port().chip;
     assert!(chip.baud_reply_dropped && chip.patch.is_empty());
 
+    let knobs = Knobs { baud_reply_hold_limit_us: Some(5_000), ..phone_knobs() };
     let mut nvm = fake::nvm_set();
     let (r, _) = start(knobs, Config::default(), &f, &mut nvm);
     r.unwrap();

@@ -120,7 +120,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | UART | Engine 6, wrapper 0: `0x00898000+0x4000`; wrapper `0x008c0000+0x6000` | Stock overlaid tree `qcom,qup_uart@0x898000`, `status = "ok"`; v6.12 `sdm845.dtsi:1659-1673` | verified |
 | Interrupt | GIC SPI 607 (INTID 639); stock also names TLMM GPIO48 as a wake interrupt | same nodes | verified |
 | Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX (SoC output), GPIO48 RX (SoC input), function `qup6` = function 1 on all four; the role comes with the pin, not with the function value | v6.12 `sdm845.dtsi:3085-3095` (`qup_uart6_tx` gpio47, `qup_uart6_rx` gpio48), `:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` (`qupv3_se6_tx` gpio47); R11 `pinctrl-sdm845-v2.c:1492-1495`, v6.12 `pinctrl-sdm845.c:1161-1164` | verified |
-| GENI IO set-up | Dross's attach makes every `geni_se_init` write that is not DMA: IRQ clears, `GENI_CGC_CTRL` `|= 0x7f`, `SE_DMA_GENERAL_CFG` `|= 0xf`, `GENI_OUTPUT_CTRL` = `0x7f` (output enables), `GENI_FORCE_DEFAULT`, watermarks, IRQ enables (v6.12 `qcom-geni-se.c:203-275`; R11 `qcom-geni-se.c:251-318` makes the same writes without the IRQ clears). Not done: the DMA IRQ clears and DMA routes in `SE_IRQ_EN`. `SE_UART_IO_MACRO_CTRL` (`0x240`, pin swap) is written by Linux only for swapped boards (`qcom_geni_serial.c:1161-1172`); Dross reads it from bt-stage3-5. Two differences remain in the read command: v6.12's path for this port (SE DMA) and R11 start the read with `UART_PARAM_RFR_OPEN` (`qcom_geni_serial.c:843`; R11 `msm_geni_serial.c:1103-1110`, "keep RFR in always ready state"), while the FIFO path, Dross's, passes 0 (`:793`; v6.1 `:648`, the driver Bluetooth used before SE DMA); and v6.1 and R11 stop the read before each line change and start it again after (v6.1 `:1026`, `:1122`; R11 `msm_geni_serial.c:1969`, `:2067-2068`), while Dross started it once at attach, when the S clock is still off (stage 2: `sclk=0`). Both changed in bt-stage3-6 (stage 3 notes) | sources above, `bt-stage3-5-sources.log` | verified in source; RTS not ready under flow measured in bt-stage3-5 |
+| GENI IO set-up | Dross's attach makes every `geni_se_init` write that is not DMA: IRQ clears, `GENI_CGC_CTRL` `|= 0x7f`, `SE_DMA_GENERAL_CFG` `|= 0xf`, `GENI_OUTPUT_CTRL` = `0x7f` (output enables), `GENI_FORCE_DEFAULT`, watermarks, IRQ enables (v6.12 `qcom-geni-se.c:203-275`; R11 `qcom-geni-se.c:251-318` makes the same writes without the IRQ clears). Not done: the DMA IRQ clears and DMA routes in `SE_IRQ_EN`. `SE_UART_IO_MACRO_CTRL` (`0x240`, pin swap) is written by Linux only for swapped boards (`qcom_geni_serial.c:1161-1172`); bt-stage3-5 read `0x31c` (no swap); Dross no longer reads it. Two differences remain in the read command: v6.12's path for this port (SE DMA) and R11 start the read with `UART_PARAM_RFR_OPEN` (`qcom_geni_serial.c:843`; R11 `msm_geni_serial.c:1103-1110`, "keep RFR in always ready state"), while the FIFO path, Dross's, passes 0 (`:793`; v6.1 `:648`, the driver Bluetooth used before SE DMA); and v6.1 and R11 stop the read before each line change and start it again after (v6.1 `:1026`, `:1122`; R11 `msm_geni_serial.c:1969`, `:2067-2068`), while Dross started it once at attach, when the S clock is still off (stage 2: `sclk=0`). Both changed in bt-stage3-6 (stage 3 notes) | sources above, `bt-stage3-5-sources.log` | verified in source; RTS not ready under flow measured in bt-stage3-5 |
 | Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified |
 | Pin state at hand-off (stage 2) | Not routed to `qup6`. GPIO45, 46 and 48: CTL `0x1` (function 0, pull-down, 2 mA); GPIO47: CTL `0x3` (function 0, pull-up, 2 mA). The kernel must write all four | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
 | Pin register pages | GPIO45-48 are in the EAST tile: `0x0352d000`, `0x0352e000`, `0x0352f000`, `0x03530000` | R11 `pinctrl-sdm845-v2.c:28-31`, `:1492-1495`; same rule as the tested GPIO88 page | derived |
@@ -158,7 +158,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
    holding product, patch version, ROM version and SoC id.
 5. Baud switch: flow control off (RTS not ready); send `01 48 FC 01 11` (index 17 = 3.2 Mbaud,
    `btqca.h` `enum qca_baudrate`); wait until the last bit has left; wait 1-10 ms
-   (`usleep_range(1000, 10000)`; Dross 2, bt-stage3-9); change the host baud; flow control on. The chip's
+   (`usleep_range(1000, 10000)`; Dross a fixed 2 ms, bt-stage3-9 and -10); change the host baud; flow control on. The chip's
    reply, held by our RTS until then, arrives at the new speed within 100 ms and is dropped, not
    matched to a command (`hci_qca.c:1464-1550`, `:1192-1215`).
 6. Patch: the whole file in segments of at most 243 bytes, each as command `0xFC00` with bytes
@@ -212,7 +212,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | Provenance | `driver/qcom-geni/PROVENANCE.md` | changed | Pin `qcom_geni_serial.c` (v6.12 and `4dd10fbbeb9c` for the clock-select write), R11 `msm_geni_serial.c`, `gcc-sdm845.c` |
 | Engine 6 power and clock owner | `dross/kernel/src/platform/aarch64/qcom_bt_uart.rs`, `dross/user/qcom-platform/src/bt.rs` | new | Fixed profile: wrapper and engine clock votes; L7A/L17A/L25A with the same words as `wlan.rs`; pin checks or fixed pin writes for GPIO45-48; the rate change in whichever form stage 2 selects |
 | Profile registration | `qcom_power.rs` (policy freeze near `:343`, profile tables near `:390`) | changed, shared with #2020 | Register the Bluetooth votes independently of the modem profile |
-| UART link syscalls | `dross/abi/src/lib.rs`, `dross/kernel/src/syscall/uart.rs` | new | `UART_ATTACH` (power lease to link), `UART_LINE` (one of a fixed list of line states), `UART_SEND`, `UART_RECV`, each a bounded step. Numbers are assigned by #2020; 137-143 are held for Wi-Fi (`lib.rs:99`) |
+| UART link syscalls | `dross/abi/src/lib.rs`, `dross/kernel/src/syscall/uart.rs` | new | `UART_ATTACH` (power lease to link), `UART_LINE` (one of a fixed list of line states), `UART_SEND`, `UART_RECV`, each a bounded step. Numbers 137-140 (141-143 held for Wi-Fi) |
 | Controller start-up | `driver/qca-bt/` (`no_std`, own `PROVENANCE.md`) | new crate | H4 packet framing, IBS, power bytes, version query, baud switch, TLV checks and segmenting, configuration download, reset. Runs over a `Port` trait; a fake controller for host tests |
 | LE host | `driver/bt-host/` (`no_std`) | new crate | HCI command/event/ACL codec with flow control, passive scan, connect as central, L2CAP fixed channel 4, ATT client: MTU exchange, read |
 | Phone checker | `dross/phone/btcheck/` | new | Finite stage binary; prints the result lines |
@@ -283,6 +283,26 @@ licence.
 Stages 0 and 1 can start at once and run in parallel. Stages 2-7 need the phone, in order.
 Total phone boots: about 32, in six batches.
 
+### How the bring-up works now (stages 2-5 done, bt-stage3-boot-10)
+
+1. btcheck takes power profile 8 (`resource/qcom-bt-power`, `PLATFORM_POWER_ACQUIRE`): the QUP
+   wrapper 0 and SE6 clock votes, L7A 1800, L17A 1304 and L25A 3104 mV in HPM, then `rfclka2`.
+2. `UART_ATTACH` (137): the kernel reads the engine, wrapper, RCG and pins twice, requires the
+   stage 2 hand-off (UART firmware, idle, FIFO mode, DFS off), routes GPIO45-48 to `qup6` with
+   stock's pulls and attaches engine 6 in polled FIFO mode with the read started `RFR_OPEN`.
+3. qca-bt runs Linux's WCN3990 start-up over `UART_LINE` (138, four fixed line states; the kernel
+   sets the SE6 RCG to 7.3728 or 102.4 MHz), `UART_SEND` (139) and `UART_RECV` (140): `0xC0` at
+   2400, `0xFC` at 115200, 100 ms, the version query, the controller's Command Complete behind it,
+   leftovers dropped, the baud command with RTS held, 2 ms, 3.2 Mbaud with flow, the vendor event
+   that ends the baud window, the patch (896 segments, last answered), 10 ms, the NVM file (20
+   segments, each answered), `HCI_Reset`. In-band sleep is on from then.
+4. bt-host's start-up runs over the qca-bt link (reset, local version, address flag, buffer sizes,
+   event masks), with no radio command.
+5. Pre-shutdown command and the power-off byte, so Android finds the chip idle.
+
+On the phone this reaches HCI ready 1.2 s after the first UART byte. A failure prints one report
+(btcheck, stage 3 notes); the success console is listed there.
+
 ### Stage 0: reference under stock Android (0 boots; needs the `oneplus6` lease)
 
 Purpose: record what the controller reports under stock, and how long stock takes to start it.
@@ -321,7 +341,10 @@ duration, and a statement that it holds no addresses or names.
 Exit: all host tests pass; `cargo build --target aarch64-unknown-none` passes; source comparison
 log saved.
 
-### Stage 2: read-only inventory of engine 6 (2 boots)
+### Stage 2: read-only inventory of engine 6 (2 boots). Done
+
+Result: `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1` (section 4: UART firmware, DFS off,
+pins not routed; clock path (c)).
 
 Purpose: answer the clock question and confirm the hand-off state. Writes: only the clock votes
 (wrapper bits 6 and 7, engine bit 16) and their RPMh prerequisites, as touch profile 4 did.
@@ -336,7 +359,11 @@ rates; pin function and pulls. This selects clock path (a), (b) or (c) and wheth
 writing. If the protocol field is not 2, stop: loading engine firmware is a different job, and
 the plan needs revising.
 
-### Stage 3: UART loopback (3 boots)
+### Stage 3: UART loopback (3 boots). Done, replaced
+
+The loopback check never worked on the phone (bt-stage3-1) and was dropped; the chip itself proved
+the driver and both rates (bt-stage3-7 at 115200, bt-stage3-9 and bt-stage3-10 at 3.2 Mbaud). The
+images named bt-stage3-N ran stages 3-5 in one boot; their history follows.
 
 Purpose: prove the driver and the three rates without the chip. Internal loopback
 (`SE_UART_LOOPBACK_CFG`), rails not voted. The pattern never contains `0xFC` or `0xC0`, in case
@@ -536,6 +563,38 @@ the timings line (patch 896 segments, nvm 20), the HCI and LE buffer lines, "HCI
 the first UART byte", the ibs/skip counters, "shutdown: pre-shutdown answered, power-off byte sent",
 the UART counters and "stage 3 PASS".
 
+Result, bt-stage3-10 (`bt-stage3-boot-10`, lease oneplus6 #49): STAGE 3 PASS. Baud switch 15 ms (3.2
+Mbaud 2028 us after the baud command left, no stale or junk byte, no error at the switch); patch 896
+segments in 947 ms; NVM 20 segments in 29 ms; reset 112 ms; `HCI 9 rev 0000, LMP 9 sub 02be,
+manufacturer 001d`; LE ACL 251 bytes x 16; HCI ready 1227 ms after the first UART byte; IBS sent
+wake 1, got ack 1; 383 bytes in, none skipped; pre-shutdown answered, power-off byte sent; UART
+framing 4 (all at the power bytes and the switch), no overrun, break or parity error; clean
+shutdown, ADB back after 41 s.
+
+Clean-up after the pass (image bt-final-1, `bt-final-image-1.json`, host checks
+`bt-final-1-*.log`), as AGENTS.md asks for options without a continuing use:
+- The baud wait is fixed at 2000 us (qca-bt `BAUD_SETTLE_US`); `%bt-baud-wait-us` is gone. 2 ms
+  works and 10 ms did not; Linux allows 1-10 ms.
+- `%bt-baud=115200` (diagnostic only) and `%bt-loopback` are gone, with UART_LINE's loopback
+  operand and `qcom_geni::uart::Port::set_loopback`. The loopback register is still written 0 at
+  each line change, as Linux's `set_termios` does.
+- btcheck keeps one failure report: the step and error, the receiver's dropped bytes, the last
+  refused call, the line where start-up stopped (CTS/RX, the four pad levels, transmitter state,
+  bytes in, error counters) and the bytes received (up to 128; from the baud command on once it
+  was sent) with the baud command's and the switch's times and the errors since. Gone: the four
+  looks around the power bytes, the TX pin samples, the version-wait and RTS run traces, the 100
+  ms linger and the rate probes after a baud timeout.
+- The kernel prints one attach line on success; the inventory, pin words and RCG values only on
+  a refusal. The profile 8 vote line is gone (qcom_power prints the held profile).
+  `SE_UART_IO_MACRO_CTRL` is no longer read. UART_SEND still returns the pad levels, which the
+  failure report uses.
+- btcheck no longer prefixes its lines (the kernel adds `btcheck: `).
+
+Expected console on success: `bt-uart: engine 6 attached: fw 202, wrapper 10010000, FIFO 32
+words, DFS off; pins to qup6 1->4 1->5 3->7 1->4`, then from btcheck the version, the 3.2 Mbaud
+line, the timings, the HCI and LE ACL lines, HCI ready, the ibs/rx line, shutdown, the UART
+counters and `stage 3 PASS`.
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -554,7 +613,10 @@ Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
   `hci_ldisc.c:316-319`); Dross keeps RTS deasserted until the reopen. And v6.12 waits up to 10 s
   for the version reply (`btqca.c:40-41`, `HCI_INIT_TIMEOUT`); btcheck waits 1 s.
 
-### Stage 4: first contact (3 boots)
+### Stage 4: first contact (3 boots). Done
+
+Result: `results/oneplus-6/bluetooth-20261112/bt-stage3-boot-7`: version reply 104 ms after 0xFC,
+product `0x0000000a`, ROM `0x0201`, the patch header's values.
 
 Purpose: rails, power bytes, version. Still 115200 only.
 
@@ -564,7 +626,10 @@ patch header's `0x000a` and `0x0201`; time from `0xFC` to the reply printed. On 
 checker prints CTS and RX levels before and after the pulse, which separates "chip not started"
 from "UART not hearing".
 
-### Stage 5: firmware (4 working boots, then 10 acceptance boots)
+### Stage 5: firmware (4 working boots, then 10 acceptance boots). Done
+
+Result: `results/oneplus-6/bluetooth-20261112/bt-stage3-boot-10` (stage 3 notes). The 10 boots in a
+row of done item 1 are still to run, with image bt-final-1.
 
 Purpose: baud switch, patch, configuration, reset, standard HCI.
 
@@ -641,7 +706,7 @@ data, and the frame is checked for that before it is kept.
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
 | Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5; RTS pin still high), the read started with `UART_PARAM_RFR_OPEN` and restarted after each line change (bt-stage3-6). Then by what bt-stage3-6 shows: RTS pin still high under flow: one boot with manual RFR ready (`0x80000001`, `UART_MANUAL_RFR_EN | UART_RFR_READY`, v6.12 `qcom_geni_serial.c:64-66`) in the version wait, which separates the engine's automatic RFR from the pin path (GPIO46 function and pull, IO macro); RTS low but no byte (RX never low): S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
-| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 (11.9 ms): no byte, no answer at either rate after; bt-stage3-9 reads during the wait, keeps bytes across the line change, traces RTS, and the wait is `%bt-baud-wait-us`. bt-stage3-9: 2 ms brings the reply at 3.2 Mbaud, 10 ms loses it; the reply was then lost to a leftover partial event. bt-stage3-10: 2 ms default, the start-up waits for the version's Command Complete, drops leftovers before the command and skips junk |
+| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 (11.9 ms): no byte, no answer at either rate after; bt-stage3-9 reads during the wait, keeps bytes across the line change, traces RTS, and the wait is `%bt-baud-wait-us`. bt-stage3-9: 2 ms brings the reply at 3.2 Mbaud, 10 ms loses it; the reply was then lost to a leftover partial event. bt-stage3-10: 2 ms default, the start-up waits for the version's Command Complete, drops leftovers before the command and skips junk: PASS. The wait is now fixed at 2 ms |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
 | Rail word conflict with Wi-Fi | Ledger refuses the profile at boot | Kernel prints which word | One agreed L25A value (decision below) |
 | Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |

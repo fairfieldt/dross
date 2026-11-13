@@ -13,7 +13,7 @@
 //!    [`VERSION_CC_WAIT_MS`] for it before the baud switch drops RTS (Linux moves on at once).
 //! 3. The caller supplies the files named after the ROM version (`qca_uart_setup` names).
 //! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off (RTS not ready), `01 48 FC 01 11`, wait until
-//!    sent, 1-10 ms ([`Config::baud_settle_us`], default 2 ms), 3.2 Mbaud, flow on, then up to
+//!    sent, [`BAUD_SETTLE_US`] (Linux 1-10 ms), 3.2 Mbaud, flow on, then up to
 //!    100 ms for the controller's vendor event at the new speed. Linux sets
 //!    `QCA_DROP_VENDOR_EVENT` before the command goes and its receive path runs throughout, so
 //!    every event from the command on is dropped and the first vendor event ends the wait, even
@@ -53,13 +53,15 @@ pub const TX_EMPTY_TIMEOUT_MS: u64 = 100;
 pub const POWER_ON_SETTLE_MS: u64 = 100;
 /// After the power-off pulse: Linux `usleep_range(1000, 10000)`; Dross takes the upper end.
 pub const POWER_OFF_SETTLE_MS: u64 = 10;
-/// Default wait, in microseconds, after the baud command has left, with RTS held not ready:
-/// Linux `usleep_range(1000, 10000)` (`qca_set_baudrate`, hci_qca.c:1351-1365), then two
+/// Wait, in microseconds, after the baud command has left, with RTS held not ready: Linux
+/// `usleep_range(1000, 10000)` (`qca_set_baudrate`, hci_qca.c:1351-1365), then two
 /// `set_termios` before RTS is ready again (`host_set_baudrate`, then flow on: :1515, :1526).
 /// On the phone 2 ms brought the reply at 3.2 Mbaud as soon as RTS was ready (2.8 ms from the
 /// send, results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000), and 10 ms brought
-/// nothing at either rate (10.8 ms, bt-stage3-boot-9; also bt-stage3-boot-8), so the wait is
-/// 2 ms, inside Linux's range. (An idle Linux waits close to 10 ms: an hrtimer range sleep is
+/// nothing at either rate (10.8 ms, bt-stage3-boot-9; also bt-stage3-boot-8). With 2 ms the
+/// start-up reached HCI ready, 3.2 Mbaud 2028 us after the command left
+/// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-10). So the wait is fixed at 2 ms,
+/// inside Linux's range. (An idle Linux waits close to 10 ms: an hrtimer range sleep is
 /// programmed for its upper end, kernel/time/timer.c:2802-2814, hrtimer.c:527, :1752.)
 pub const BAUD_SETTLE_US: u64 = 2_000;
 /// After the version reply, how long to wait for the Command Complete the controller sends
@@ -67,8 +69,6 @@ pub const BAUD_SETTLE_US: u64 = 2_000;
 /// start-up dropped RTS while that event was arriving and kept its first bytes as an unfinished
 /// event (bt-stage3-boot-9-wait2000). Not in Linux.
 pub const VERSION_CC_WAIT_MS: u64 = 10;
-/// The range Linux's `usleep_range(1000, 10000)` allows.
-pub const BAUD_SETTLE_RANGE_US: core::ops::RangeInclusive<u64> = 1_000..=10_000;
 /// `wait_for_completion_timeout(&qca->drop_ev_comp, msecs_to_jiffies(100))`.
 pub const BAUD_REPLY_TIMEOUT_MS: u64 = 100;
 /// `msleep(10)` between patch and NVM.
@@ -86,19 +86,11 @@ pub struct Config {
     pub patch_product: u16,
     /// Patch version the patch header must carry, if any.
     pub patch_version: Option<u16>,
-    /// Wait after the baud command has left, in microseconds, within
-    /// [`BAUD_SETTLE_RANGE_US`]. Default [`BAUD_SETTLE_US`].
-    pub baud_settle_us: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            reply_timeout_ms: HCI_INIT_TIMEOUT_MS,
-            patch_product: 0x000a,
-            patch_version: None,
-            baud_settle_us: BAUD_SETTLE_US,
-        }
+        Self { reply_timeout_ms: HCI_INIT_TIMEOUT_MS, patch_product: 0x000a, patch_version: None }
     }
 }
 
@@ -139,8 +131,6 @@ pub enum Error<E> {
     ResetStatus(u8),
     /// Files supplied when the start-up was not asking for them.
     Unexpected,
-    /// [`Config::baud_settle_us`] outside [`BAUD_SETTLE_RANGE_US`].
-    Config,
     /// A queue or frame error from the link; does not happen with the sizes used here.
     Link(Stage),
 }
@@ -362,10 +352,6 @@ impl<'a, P: Port> Startup<'a, P> {
             rom_build: v.rom_ver,
             patch_version: self.config.patch_version,
         };
-        if !BAUD_SETTLE_RANGE_US.contains(&self.config.baud_settle_us) {
-            self.state = State::Failed;
-            return Err(Error::Config);
-        }
         let header = tlv::check_patch(patch, &expect).map_err(|e| {
             self.state = State::Failed;
             Error::Patch(e)
@@ -535,7 +521,7 @@ impl<'a, P: Port> Startup<'a, P> {
                 if !done {
                     return Ok(Step::Wait(now + 1));
                 }
-                let until_us = self.link.port().now_us() + self.config.baud_settle_us;
+                let until_us = self.link.port().now_us() + BAUD_SETTLE_US;
                 self.state = State::BaudSettle { until_us };
                 Ok(Step::Busy)
             }

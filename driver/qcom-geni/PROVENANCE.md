@@ -33,7 +33,8 @@ Downloaded reference hashes are in
 
 From them: UART register offsets and fields, port setup, termios (8N1,
 CTS mask, divider from `get_clk_div_rate`), manual RFR, FIFO TX/RX service,
-stale count, watermarks, cancel/abort, error counting, loopback; and
+stale count, watermarks, cancel/abort, error counting (the loopback
+register is written 0, as `set_termios` without `TIOCM_LOOP`); and
 `geni_se_init`, `geni_se_config_packing` and the common register layout.
 
 The platform owner, rather than this library, must reconcile stock firmware's

@@ -182,22 +182,20 @@ fn writes_to_all(f: &Fake, o: u32) -> Vec<u32> {
     f.writes.iter().filter(|w| w.0 == o).map(|w| w.1).collect()
 }
 
-/// Both ends of Linux's 1-10 ms wait after the baud command reach HCI ready
-/// over the engine: the controller answers at the new rate once it has
-/// switched and RTS is ready (the read restarted with RFR_OPEN at 3.2 Mbaud).
+/// The baud switch reaches HCI ready over the engine: the controller answers
+/// at the new rate once it has switched and RTS is ready (the read restarted
+/// with RFR_OPEN at 3.2 Mbaud).
 #[test]
-fn the_baud_switch_works_over_the_engine_at_both_ends_of_the_wait() {
-    for settle_us in [2_000, 10_000] {
-        let patch = fake::patch_file(300, 3, 0x000a, 0x0201, 0x0002);
-        let mut nvm = fake::nvm_set();
-        let config = Config { reply_timeout_ms: 1_000, baud_settle_us: settle_us, ..Config::default() };
-        let (uart, chip, f) = wired(|io| io);
-        let mut s = Startup::new(uart, config);
-        run(&mut s, &patch, &mut nvm).unwrap();
-        assert!(!s.baud_answered_early());
-        assert_eq!(chip.borrow().lost, 0);
-        assert!(f.borrow().rts_ready());
-    }
+fn the_baud_switch_works_over_the_engine() {
+    let patch = fake::patch_file(300, 3, 0x000a, 0x0201, 0x0002);
+    let mut nvm = fake::nvm_set();
+    let config = Config { reply_timeout_ms: 1_000, ..Config::default() };
+    let (uart, chip, f) = wired(|io| io);
+    let mut s = Startup::new(uart, config);
+    run(&mut s, &patch, &mut nvm).unwrap();
+    assert!(!s.baud_answered_early());
+    assert_eq!(chip.borrow().lost, 0);
+    assert!(f.borrow().rts_ready());
 }
 
 /// A controller that answers the baud command at once, at 115200 and

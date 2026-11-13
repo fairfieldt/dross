@@ -110,12 +110,10 @@ pub mod sys {
     /// bit 10 inventory passed, bit 11 attached. No register, divider, rate
     /// or pin operand.
     pub const UART_ATTACH: u64 = 137;
-    /// (lease, state, loopback,0,0,0) -> divider. One fixed line state: 0 2400
-    /// baud and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200
-    /// and 3 3,200,000 baud with hardware flow control; loopback 1 joins RX to
-    /// TX and CTS to RTS inside the engine. The kernel sets the engine clock
-    /// (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished,
-    /// except that turning loopback off first ends an unfinished transmit.
+    /// (lease, state,0,0,0,0) -> divider. One fixed line state: 0 2400 baud
+    /// and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200 and
+    /// 3 3,200,000 baud with hardware flow control. The kernel sets the engine
+    /// clock (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished.
     pub const UART_LINE: u64 = 138;
     /// (lease, bytes, len, flush,0,0) -> word. With flush 1, first ends an
     /// unfinished transmit (cancel, else abort; Linux's write flush). When no

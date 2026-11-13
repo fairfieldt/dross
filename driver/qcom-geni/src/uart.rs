@@ -44,8 +44,6 @@ pub const RX_STALE_BIT_TIMES: u32 = 10 * 16;
 /// qcom_geni_serial.c DEF_TX_WM and UART_RX_WM, in FIFO words.
 pub const TX_WATERMARK_WORDS: u32 = 2;
 pub const RX_WATERMARK_WORDS: u32 = 2;
-/// SE_UART_LOOPBACK_CFG RX_TX_CTS_RTS_SORTED.
-pub const LOOPBACK_ALL: u32 = 3;
 /// Longest single transmit command; Linux queues at most UART_XMIT_SIZE.
 pub const MAX_SEND: usize = 4096;
 /// geni-se.h CLK_DIV_MSK (bits 15:4).
@@ -342,7 +340,6 @@ pub struct PortState {
     tx_depth: u32,
     rx_depth: u32,
     line: Option<LineState>,
-    loopback: bool,
     /// Bytes received and not yet handed out: the rest of a word a receive
     /// could not take, and what a line change took out of the FIFO.
     carry: [u8; HOLD],
@@ -372,7 +369,6 @@ impl<R: Registers> Port<R> {
             tx_depth: found.tx_depth() as u32,
             rx_depth: found.rx_depth() as u32,
             line: None,
-            loopback: false,
             carry: [0; HOLD],
             carry_at: 0,
             carry_len: 0,
@@ -471,14 +467,6 @@ impl<R: Registers> Port<R> {
         }
         Ok(())
     }
-    /// SE_UART_LOOPBACK_CFG: RX from TX and CTS from RTS inside the engine.
-    /// Linux applies TIOCM_LOOP at the next set_termios; set_line rewrites it.
-    pub fn set_loopback(&mut self, enabled: bool) -> Result<()> {
-        self.engine().ready()?;
-        self.io.write32(reg::LOOPBACK, if enabled { LOOPBACK_ALL } else { 0 })?;
-        self.state.loopback = enabled;
-        Ok(())
-    }
     pub fn tx_state(&self) -> Result<TxState> {
         tx_state(&self.io)
     }
@@ -567,7 +555,8 @@ impl<R: Registers> Engine<'_, R> {
         let rx_parity = self.io.read32(reg::RX_PARITY_CFG)?;
         let tx_trans = tx_trans & !TX_PAR_EN & !CTS_MASK | if config.ignore_cts { CTS_MASK } else { 0 };
         for (offset, value) in [
-            (reg::LOOPBACK, if self.state.loopback { LOOPBACK_ALL } else { 0 }),
+            // set_termios writes port->loopback, 0 without TIOCM_LOOP.
+            (reg::LOOPBACK, 0),
             (reg::TX_TRANS_CFG, tx_trans),
             (reg::TX_PARITY_CFG, tx_parity & !PAR_CALC_EN),
             (reg::RX_TRANS_CFG, rx_trans & !RX_PAR_EN),
