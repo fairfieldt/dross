@@ -119,6 +119,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-host"
+version = "0.1.0"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1459,6 +1463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-bluetooth-control"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-browser-shell"
 version = "0.1.0"
 dependencies = [
@@ -1733,6 +1745,20 @@ dependencies = [
  "oscar-ui-native",
  "png",
  "pulldown-cmark",
+]
+
+[[package]]
+name = "oscar-settings"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-bluetooth-control",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]

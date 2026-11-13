@@ -44,6 +44,7 @@ def tables(arch):
         'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
         'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
         'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
+        'oscar-settings': (('-p', 'oscar-settings', '--features', 'app', '--bins', *NONE), native),
         'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
         'oscar-doom': (None, musl),
         'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
@@ -121,6 +122,9 @@ TOOLS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
 TOOLS_LIST = '/oscar/tools-added.txt'
 # More ways to reach a machine, for a test.
 ssh_options = []
+# Where the machines' host keys are kept. A phone image has its own host key at the same link-local address as every
+# other image, so with that image's --key they are kept beside the key instead: one image's key can't refuse the next.
+known_hosts = [Path.home() / '.ssh/known_hosts.oscar']
 
 
 def protocol_version():
@@ -128,7 +132,7 @@ def protocol_version():
 
 
 def ssh_command(host, command):
-    known = Path.home() / '.ssh/known_hosts.oscar'
+    known = known_hosts[0]
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
             '-o', f'UserKnownHostsFile={known}', *ssh_options, f'root@{host}', command]
 
@@ -328,6 +332,7 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
+        known_hosts[0] = args.key.resolve().with_name(args.key.name + '.known_hosts')
     if not (args.program or args.apps or args.system or args.tools):
         parser.error('name a program, or use --apps, --system or --tools')
     # The same address may be the machine's Linux.

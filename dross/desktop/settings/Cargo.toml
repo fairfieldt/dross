@@ -1,0 +1,29 @@
+[package]
+name = "oscar-settings"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Settings for the machine's shared services, one panel each; Bluetooth first"
+
+[features]
+# The program itself: native on dross, with the services it is given.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "oscar-bluetooth-control/native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-settings"
+path = "src/bin/oscar-settings.rs"
+required-features = ["app"]
+test = false
+bench = false

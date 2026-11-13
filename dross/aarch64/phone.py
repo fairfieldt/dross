@@ -34,6 +34,12 @@ DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
 APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
+# The check leaves this program out of the boot image and ships it to the running machine's disk instead, the way
+# tools/ship.py does over SSH: the launcher must find it there and Home must show it.
+SHIPPED = 'oscar-controls'
+UNIX = ROOT / 'unix/target/aarch64'
+# A disk in memory for this machine, formatted at each boot. A phone's own disk answers the same block protocol.
+DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 
 
 def build():
@@ -42,6 +48,14 @@ def build():
                     '--features', 'virtiod/native', '--bins'], cwd=ROOT, check=True)
     # The service broker, and the location service with its scripted receiver: this machine has no modem.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'ramdiskd', '--features', 'native'],
+                   cwd=ROOT, check=True)
+    # Bluetooth with fixed nearby devices: this machine has no radio.
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'oscar-bluetooth-control',
+                    '--features', 'native', '--bin', 'bluetooth-fake'], cwd=ROOT, check=True)
+    # The Unix server and the filesystem server, as aarch64/build.sh builds them for the desktop.
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-unixd', '-p', 'fsd',
+                    '--bin', 'unixd', '--bin', 'fsd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'phone-modemd',
                     '--features', 'native', '--bin', 'phone-modemd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
@@ -59,7 +73,7 @@ def configuration(width, height, scale, check=False, cutout=None):
     # Initial launcher hints; windowd configures the actual mobile content bounds.
     cw, ch = width // scale - 12, height // scale - 28
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
-    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
+    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS if not (check and name == SHIPPED)],
                      *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     # The radio and battery are fixed values here: this machine has neither.
     status = '%wifi=3 %battery=80' + (f' %cutout={cutout[0]}x{cutout[1]}' if cutout else '')
@@ -69,15 +83,54 @@ channel launch
 channel keyboard
 channel locadmin
 channel services
-broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location
+channel disk
+channel fsadmin
+channel fsready
+channel btadmin
+mount root /disk
+broker @locadmin=admin/location @fsadmin=admin/files @btadmin=admin/bluetooth @services=view/desktop %rules/desktop=location/control:location,files:files,programs:files,bluetooth/control:bluetooth
 native phone-modemd @locadmin=services %backend=fake
+native bluetooth-fake @btadmin=services
+native ramdiskd @disk=disk %megabytes=96
+native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @keyboard=client/keyboard {"@inputcheck=client/inputcheck" if check else ""} %app=none %mobile=1 {status} %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale}
 native oscar-keyboard @keyboard=window %width={width // scale} %screen-height={height // scale}
 native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={cw} %max-height={ch} %touch=1
-{probe}sleep 86400000
+{probe}wait fsready 20000
+check /bin/busybox 0 sh /etc/phone-disk.sh
+{"start /bin/busybox sh /etc/ship-later.sh" if check else ""}
+sleep 86400000
 reboot
 '''
+
+
+def root_archive(work, check):
+    """The Unix root: BusyBox and the disk's script from phone/stage_unix.py, as a phone image has them. For the
+    check, also the program to ship and a script that installs it once the machine is up, as tools/ship.py's `put`
+    does: written beside its name, synced, then moved into place."""
+    sys.path.insert(0, str(ROOT / 'phone'))
+    import stage_unix
+    import tarfile, io
+    archive_path = stage_unix.stage(UNIX, work)
+    if check:
+        version = ship.protocol_version()
+        program = ship.built(SHIPPED, None, DESKTOP)
+        folder = f'/oscar/bin/{version}'
+        # ship.py's own commands, in its order: what it asks the machine, then `put` with the version before kept.
+        path, new = f'{folder}/{SHIPPED}', f'{folder}/.{SHIPPED}.new'
+        script = (f'sleep 12\necho "ship: machine $(uname -r) $(uname -m)"\n'
+                  f'sha256sum {path} 2>/dev/null || true\n'
+                  f'mkdir -p {folder} && cat /ship/{SHIPPED} > {new}\n'
+                  f'echo "ship: arrived $(sha256sum {new})"\n'
+                  f'sync && {{ ! test -e {path} || ln -f {path} {path}.prev; }} && mv {new} {path} && sync && '
+                  f'echo "ship: installed {SHIPPED}"\n')
+        with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
+            for name, content, mode in [(f'ship/{SHIPPED}', program, 0o644), ('etc/ship-later.sh', script.encode(), 0o644)]:
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(content), mode
+                archive.addfile(info, io.BytesIO(content))
+    return archive_path
 
 
 class Qmp:
@@ -280,6 +333,19 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
         for _ in range(page):
             qmp.tap(*middle(home['forward']),width,height);time.sleep(.2)
         qmp.tap(*middle(home['cells'][slot]),width,height)
+    # The program left out of the image is on the disk by now, shipped while the machine ran, and Home has heard.
+    wait_for(child,out/'qemu.log',f'ship: installed {SHIPPED}',40)
+    log=(out/'qemu.log').read_text(errors='replace')
+    machine=re.search(r'ship: machine (\S+) (\S+)',log)
+    arrived=re.search(r'ship: arrived ([0-9a-f]{64})',log)
+    # What ship.py checks before it sends anything, and that the bytes on the disk are the bytes sent.
+    if not machine or 'dross' not in machine[1] or ship.ARCHITECTURES.get(machine[2])!='aarch64':
+        raise RuntimeError(f'ship.py would not take this machine: {machine and machine.groups()}')
+    if not arrived or arrived[1]!=hashlib.sha256(ship.built(SHIPPED,None,DESKTOP)).hexdigest():
+        raise RuntimeError('the shipped program on the disk is not the one sent')
+    time.sleep(5)
+    qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+    qmp.screen(out,'home-shipped',dimensions,panel)
     # A tap on an icon starts its program; a second tap brings the same one forward.
     for said in ['started','activated']:
         open_from_home('oscar-controls')
@@ -298,8 +364,100 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     time.sleep(8.5)
     qmp.screen(out,'gps',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=3:
+    # Settings, against Bluetooth's fake: on, a search that lists its devices in the window, then off. Its buttons are
+    # under the Bluetooth row, each a finger high.
+    open_from_home('oscar-settings')
+    wait_for(child,out/'qemu.log','settings: window open, bluetooth ready',15)
+    time.sleep(.5)
+    qmp.screen(out,'settings',dimensions,panel)
+    power_y,search_y=[(home['status']+24+12+44+4+22+48*i)*scale for i in (0,1)]
+    qmp.tap(width//2,search_y,width,height)
+    wait_for(child,out/'qemu.log','settings: bluetooth search ended',10)
+    time.sleep(.5)
+    qmp.screen(out,'settings-found',dimensions,panel)
+    qmp.tap(width//2,power_y,width,height)
+    wait_for(child,out/'qemu.log','settings: bluetooth off',10)
+    time.sleep(1)
+    qmp.screen(out,'settings-off',dimensions,panel)
+    log=(out/'qemu.log').read_text(errors='replace')
+    if 'Fake Keyboard' in log:
+        raise RuntimeError('a device found by the search reached the log')
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=4:
         raise RuntimeError('Home started the wrong program, or one twice')
+
+
+def restart_keeps_the_disk(out, accel):
+    """Three boots on one disk that outlasts them (a file behind virtio-blk, where a phone has its own storage), each
+    ended by one of the phone's two restarts. The first formats the disk, stores a file where ship.py puts programs
+    without a sync and ends with init's `reboot` (usb_console.py --restart: dwc3d says `done`, init reboots); the
+    second reads it back, stores another and runs `reboot` as an SSH session does (the Unix server resets). The third
+    reads that. Both restarts have the Unix server finish its disks first: after each, the disk must be a filesystem
+    that fsd unmounted, with nothing in its journal to replay, and no later boot may format it again."""
+    sys.path.insert(0, str(ROOT / 'phone'))
+    import stage_unix
+    import tarfile, io
+    folder = f'/oscar/bin/{ship.protocol_version()}'
+    first, second = 'stored before init restarted', 'stored before reboot'
+    scripts = {1: f'sh /etc/phone-disk.sh && mkdir -p {folder} && echo "{first}" > {folder}/first && echo "restart: stored"\n',
+               2: f'test "$(cat {folder}/first)" = "{first}" && echo "{second}" > {folder}/second && echo "restart: kept, stored" '
+                  f'&& reboot\n',
+               3: f'test "$(cat {folder}/first)" = "{first}" && test "$(cat {folder}/second)" = "{second}" '
+                  f'&& echo "restart: kept"\n'}
+    expected = {1: 'restart: stored', 2: 'restart: kept, stored', 3: 'restart: kept'}
+    target = ROOT / 'target/phone'
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='restart-', dir=target) as directory:
+        work = Path(directory)
+        disk = work / 'disk.img'
+        disk.write_bytes(b'')
+        os.truncate(disk, 64 << 20)
+        archive_path = stage_unix.stage(UNIX, work)
+        with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
+            for boot, content in scripts.items():
+                info = tarfile.TarInfo(f'etc/restart-{boot}.sh')
+                info.size, info.mode = len(content), 0o644
+                archive.addfile(info, io.BytesIO(content.encode()))
+        for boot in scripts:
+            conf = f'''channel disk
+channel fsready
+mount root /disk
+native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk %base=$virtio-base %count=$virtio-count %irq=$virtio-irq
+native fsd @disk=block @root=service @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
+wait fsready 20000
+check /bin/busybox 0 sh /etc/restart-{boot}.sh
+reboot
+'''
+            (work / 'init.conf').write_text(conf)
+            (out / f'restart-{boot}.conf').write_text(conf)
+            bundle = work / f'modules-{boot}'
+            pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('unixd', NATIVE / 'unixd'),
+                          ('fsd', NATIVE / 'fsd'), ('rootfs.tar', archive_path), ('init.conf', work / 'init.conf')])
+            log = out / f'restart-{boot}.log'
+            command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3',
+                       '-accel', accel + (',thread=multi' if accel == 'tcg' else ''), '-cpu', 'max' if accel == 'tcg' else 'host',
+                       '-smp', '4', '-m', '1G', '-global', 'virtio-mmio.force-legacy=false',
+                       '-kernel', str(ROOT / 'target/dross-aarch64.Image'), '-initrd', str(bundle),
+                       '-drive', f'if=none,id=disk,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=disk',
+                       '-display', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-nic', 'none', '-no-reboot']
+            try:
+                subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'the machine did not restart; see {log}')
+            text = log.read_text(errors='replace')
+            # Boot 2 never reaches init's verdict: its script restarts the machine from inside the check.
+            if expected[boot] not in text or (boot != 2 and 'all checks passed' not in text):
+                raise RuntimeError(f'boot {boot} on the kept disk failed; see {log}')
+            if 'vfs: /disk unmounted' not in text:
+                raise RuntimeError(f'boot {boot}: the Unix server did not finish the disk before the restart; see {log}')
+            if boot > 1 and 'format: new ext4 filesystem' in text:
+                raise RuntimeError(f'boot {boot} formatted a disk that had a filesystem; see {log}')
+            # ext4's superblock, 1024 bytes in: state 1 is unmounted cleanly, and incompat bit 4 says the journal
+            # still needs replaying.
+            superblock = disk.read_bytes()[1024:2048]
+            state = int.from_bytes(superblock[58:60], 'little')
+            needs_recovery = int.from_bytes(superblock[96:100], 'little') & 4
+            if superblock[56:58] != b'\x53\xef' or state != 1 or needs_recovery:
+                raise RuntimeError(f'after boot {boot} the disk was not left clean: state {state}, needs recovery {needs_recovery}')
 
 
 def main():
@@ -346,9 +504,13 @@ def main():
         (work / 'init.conf').write_text(conf)
         (out / 'init.conf').write_text(conf)
         bundle = work / 'modules'
+        if not (UNIX / 'src/busybox-1.37.0/busybox_unstripped').is_file():
+            parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
-                      ('phone-modemd', NATIVE / 'phone-modemd'),
-                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]],
+                      ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
+                      *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard',
+                                                            *[a for a in APPS if not (args.check and a == SHIPPED)]]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],
                       *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')])
@@ -389,11 +551,14 @@ def main():
             try:
                 wait_for(child, out / 'qemu.log', f'virtiod: display {width}x{height}', 60)
                 wait_for(child, out / 'qemu.log', f'windowd: {width // scale}x{height // scale} scale {scale}', 60)
-                wait_for(child, out / 'qemu.log', f'launcher: {len(APPS)} programs', 60)
+                wait_for(child, out / 'qemu.log', f'launcher: {len(APPS) - (1 if args.check else 0)} programs', 60)
                 qmp = Qmp(qmp_path)
                 if args.check:
                     check(qmp, out, dimensions, child,scale,cutout,panel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation\n')
+                    qmp.close(); qmp = None
+                    child.terminate(); child.wait(timeout=10)
+                    restart_keeps_the_disk(out, args.accel)
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, Settings over Bluetooth, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)
