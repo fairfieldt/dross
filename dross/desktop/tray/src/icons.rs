@@ -158,6 +158,25 @@ pub fn volume(volume: Volume) -> Pixels {
     pixels
 }
 
+/// A microphone, with a mark that it's live. Only drawn while one is in use.
+pub fn microphone() -> Pixels {
+    let mut pixels = [FACE; 256];
+    let mut body = [0; 16];
+    rect(&mut body, 6, 2, 4, 7);
+    rect(&mut body, 7, 1, 2, 9);
+    // The cradle and the stand.
+    rect(&mut body, 4, 7, 1, 3);
+    rect(&mut body, 11, 7, 1, 3);
+    rect(&mut body, 5, 10, 6, 1);
+    rect(&mut body, 7, 11, 2, 2);
+    rect(&mut body, 5, 13, 6, 1);
+    layer(&mut pixels, &body, INK);
+    let mut live = [0; 16];
+    rect(&mut live, 12, 1, 3, 3);
+    layer(&mut pixels, &live, LOW);
+    pixels
+}
+
 /// The bars alone, for a row of the network list.
 pub fn bars(count: u8) -> [u16; 16] {
     let mut rows = [0; 16];

@@ -819,9 +819,11 @@ def stage_mac(args, mesa, target):
     conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
+            'channel tray', 'channel trayview',
             *channels0, *channels1, *full_check_channels(args),
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network' + full_check_views(args),
+                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network '
+                '@trayview=view/tray %rules/tray=files:files,net/connect:network' + full_check_views(args),
             'netservice network',
             'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
             'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
@@ -861,10 +863,12 @@ def stage_mac(args, mesa, target):
                  'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
                  'channel terminal',
                  'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
-                     '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
+                     '@tray=tray @module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                      f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                      f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
-                 launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
+                 launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6"),
+                 # The taskbar's status icons, run as a service so a new build replaces them on the running desktop.
+                 f'service oscar-tray @tray=tray @trayview=services {package_apps.font_grants()}']
     conf = grant_vulkan_driver(conf)
     files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     if args.check and not bench:

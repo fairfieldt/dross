@@ -33,6 +33,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "tray-mic-fake"
+path = "src/bin/tray-mic-fake.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
 name = "tray-volume-fake"
 path = "src/bin/tray-volume-fake.rs"
 required-features = ["native"]
