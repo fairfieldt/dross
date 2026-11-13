@@ -2011,6 +2011,45 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        // Bluetooth UART (phone/plans/bluetooth.md, stage 3), each a bounded
+        // step under the caller's held profile 8 lease (qcom_bt_uart.rs).
+        sys::UART_ATTACH=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_bt_uart::attach(&p,&lease)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_LINE=>{
+            if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_bt_uart::line(&p,&lease,a[1])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_SEND=>{
+            if a[3]>1||a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let bytes=copy_in(&p,a[1],a[2].min(crate::board::qcom_bt_uart::SEND_MAX as u64))?;
+                crate::board::qcom_bt_uart::send(&p,&lease,&bytes,a[3]==1)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_RECV=>{
+            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let mut buffer=[0u8;crate::board::qcom_bt_uart::RECV_MAX];
+                let want=a[2].min(buffer.len() as u64) as usize;
+                let value=crate::board::qcom_bt_uart::recv(&p,&lease,&mut buffer[..want])?;
+                if want>0{copy_out(&p,a[1],&buffer[..value as usize])?;}
+                Ok(value)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
         sys::WLAN_START => {
             // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
             if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {
