@@ -109,6 +109,13 @@ fn main(boot: Handle) -> i32 {
     if let Some(ready) = b.handle("ready").filter(|_| service.start() <= 1) {
         sys::channel_write(ready, b"ready", &[]).expect("PMGR ready");
     }
+    // Sleep until a client writes (or init asks to stop) instead of polling: each bound channel
+    // signals on every message. The 1 s wake covers a muted request that arrived while another
+    // was being answered.
+    let wake = sys::notify_create().expect("PMGR wake");
+    for channel in channels.iter().chain(muted.iter()).chain(service.stop_channel().iter()) {
+        sys::channel_bind(*channel, wake, 1).expect("PMGR wake binding");
+    }
     loop {
         if service.stop_requested() {
             println!("apple-pmgr: stopping for a restart; domains stay on");
@@ -117,10 +124,9 @@ fn main(boot: Handle) -> i32 {
         if let Some(session) = muted_session.as_mut() {
             session.poll(&mut engine);
         }
-        for session in &mut sessions {
-            session.poll(&mut engine);
-        }
+        // Every queued request, so none waits for the next signal.
+        while sessions.iter_mut().fold(false, |any, session| session.poll(&mut engine) | any) {}
         // Even after every peer disconnects, keep the page and hardware state.
-        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
+        let _ = sys::notify_wait(wake, sys::after_ms(1000));
     }
 }
