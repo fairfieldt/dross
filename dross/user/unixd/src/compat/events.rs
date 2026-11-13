@@ -25,13 +25,28 @@ pub struct Signals {
     watched: AtomicBool,
 }
 struct NativeWatch {
+    /// Sources not yet taken by the monitor.
     sources: Vec<Weak<Signals>>,
     running: bool,
+    /// The running monitor's event queue: a post wakes it to look at its sources again.
+    queue: Option<dross_rt::Handle>,
 }
 static NATIVE_WATCH: Mutex<NativeWatch> = Mutex::new(NativeWatch {
     sources: Vec::new(),
     running: false,
+    queue: None,
 });
+/// The key of a post that only wakes the monitor.
+const POKE: u64 = 0;
+/// What a channel can signal; a notification signals PENDING.
+const CHANNEL_BITS: u64 =
+    dross_abi::event::READABLE | dross_abi::event::WRITABLE | dross_abi::event::PEER_CLOSED | dross_abi::event::USER;
+fn poke(watch: &NativeWatch) {
+    if let Some(queue) = watch.queue {
+        // A full queue already holds a wake for the monitor.
+        let _ = sys::event_post(queue, POKE, 0);
+    }
+}
 
 impl Signals {
     fn make(bits: u64, native: Option<Weak<Cap>>) -> Arc<Self> {
@@ -116,6 +131,8 @@ impl Signals {
     }
     fn watch(&self) -> bool {
         if self.watched.swap(true, Ordering::AcqRel) {
+            // A new waiter may want a signal the monitor's subscription leaves out: it looks again.
+            poke(&NATIVE_WATCH.lock());
             return true;
         }
         let start = {
@@ -127,6 +144,9 @@ impl Signals {
             watch.sources.push(self.myself.clone());
             let start = !watch.running;
             watch.running = true;
+            if !start {
+                poke(&watch);
+            }
             start
         };
         if start {
@@ -170,44 +190,119 @@ fn abandon_native_watch() {
         }
     }
 }
+/// One native source the monitor subscribes to, by the signals it does not have yet.
+struct Watched {
+    source: Weak<Signals>,
+    key: u64,
+    subscription: Option<u64>,
+    mask: u64,
+    /// The subscription delivered its event and needs arming again.
+    fired: bool,
+    /// What the object can signal, once a subscription has succeeded.
+    supported: u64,
+}
+impl Watched {
+    fn cancel(&mut self, queue: dross_rt::Handle) {
+        if let Some(subscription) = self.subscription.take() {
+            let _ = sys::subscription_cancel(queue, subscription);
+        }
+    }
+    /// Subscribes to the signals `bits` lacks; a level subscription fires at once if one has
+    /// meanwhile arrived. False if it can't, and the monitor must poll this source.
+    fn arm(&mut self, queue: dross_rt::Handle, source: &Signals, bits: u64) -> bool {
+        let wanted = |supported: u64| supported & !bits;
+        if let Some(subscription) = self.subscription {
+            if wanted(self.supported) == self.mask {
+                if !self.fired {
+                    return true;
+                }
+                match sys::subscription_rearm(queue, subscription) {
+                    Ok(()) => {
+                        self.fired = false;
+                        return true;
+                    }
+                    // Still queued: the next wait returns it.
+                    Err(Error::Busy) => return true,
+                    Err(_) => {}
+                }
+            }
+            self.cancel(queue);
+        }
+        // The temporary capability reference is dropped before the monitor sleeps.
+        let Some(handle) = source.native.as_ref().and_then(Weak::upgrade).and_then(|cap| cap.handle().ok()) else {
+            return false;
+        };
+        let kinds: &[u64] = if self.supported != 0 { &[self.supported] } else { &[CHANNEL_BITS, dross_abi::event::PENDING] };
+        for &supported in kinds {
+            let mask = wanted(supported);
+            if mask == 0 {
+                continue;
+            }
+            if let Ok(subscription) = sys::object_subscribe(queue, handle, mask, self.key) {
+                (self.subscription, self.mask, self.fired, self.supported) = (Some(subscription), mask, false, supported);
+                return true;
+            }
+        }
+        false
+    }
+}
+/// Waits on every watched native source at once through kernel subscriptions, and refreshes a
+/// source when one fires, so an idle unixd sleeps instead of polling. A source it cannot
+/// subscribe to is polled every millisecond, as all were before.
 fn native_monitor() {
-    let Ok(pause) = sys::notify_create() else {
+    let Ok(queue) = sys::event_queue_create(EVENT_QUEUE_LIMIT) else {
         abandon_native_watch();
         return;
     };
+    NATIVE_WATCH.lock().queue = Some(queue);
+    let mut watched: Vec<Watched> = Vec::new();
+    let mut next_key = POKE + 1;
+    let mut events = [Event::default(); 16];
     loop {
-        let sources = {
+        let mut poll = false;
+        {
             let mut watch = NATIVE_WATCH.lock();
-            core::mem::take(&mut watch.sources)
-        };
-        let mut keep = Vec::new();
-        for weak in sources {
-            let Some(source) = weak.upgrade() else {
-                continue;
+            if watched.try_reserve(watch.sources.len()).is_ok() {
+                for source in watch.sources.drain(..) {
+                    watched.push(Watched { source, key: next_key, subscription: None, mask: 0, fired: false, supported: 0 });
+                    next_key += 1;
+                }
+            } else {
+                poll = true;
+            }
+        }
+        watched.retain_mut(|w| {
+            let Some(source) = w.source.upgrade() else {
+                w.cancel(queue);
+                return false;
             };
             source.refresh();
-            if source.retain_watch() {
-                keep.push(weak);
+            if !source.retain_watch() {
+                w.cancel(queue);
+                return false;
             }
-        }
-        let done = {
+            let bits = source.inner.lock().bits;
+            poll |= !w.arm(queue, &source, bits);
+            true
+        });
+        {
             let mut watch = NATIVE_WATCH.lock();
-            watch.sources.append(&mut keep);
-            if watch.sources.is_empty() {
+            if watched.is_empty() && watch.sources.is_empty() {
                 watch.running = false;
-                true
-            } else {
-                false
+                watch.queue = None;
+                break;
             }
-        };
-        if done {
-            break;
         }
-        // All sources and capabilities above are weak or dropped here. A single
-        // monitor serves every active native source without one thread per fd.
-        let _ = sys::notify_wait(pause, sys::after_ms(1));
+        let deadline = if poll { sys::after_ms(1) } else { dross_rt::FOREVER };
+        if let Ok(count) = sys::event_wait(queue, &[], &mut events, deadline) {
+            for event in &events[..count] {
+                if let Some(w) = watched.iter_mut().find(|w| w.subscription == Some(event.subscription)) {
+                    w.fired = true;
+                }
+            }
+        }
     }
-    let _ = sys::close(pause);
+    let _ = sys::close(queue);
 }
 
 const SLOT_BITS: u32 = EVENT_QUEUE_LIMIT.trailing_zeros();
