@@ -203,16 +203,18 @@ def main():
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
                  ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
-                 'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
-                 'them. '
+                 'dwc3d as the USB console with USB power profile 7; phone-modemd with the UFS, RMTFS, MSS and WLFW '
+                 'grants and the board data, serving location/control, which reads the modem firmware from the active '
+                 "slot's modem partition and starts the modem the first time a client starts GPS. "
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
                     'kernel renews. Nothing ends the boot but a reset (hold power about 12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
-                 + 'No GPU, Wi-Fi or storage.',
+                 + 'No GPU, no Wi-Fi association; storage is the read-only modem partition and the NV snapshot.',
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
-            'dwc3d across an unplug and a replug'] if a.probe is None else []),
+            'dwc3d across an unplug and a replug',
+            'phone-modemd and GPS in the normal-use shell'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')
