@@ -21,6 +21,11 @@ to write a test or example app and run it: ship it to an already running Dross w
 add it to the image. Interactive sessions run like a normal OS; strict boot-time guards such as the phones'
 progress-gated probe watchdog belong only in automated test images.
 
+Dross is one cross-platform OS with one set of applications. Don't give a machine, port or image its own app
+list or its own way to deploy: apps come from the shared program table and launcher registry, built for each
+architecture, and reach running machines through the shared tools (`dross/desktop/tools/ship.py`). Extend those
+for a new target rather than adding a parallel one; per-device code belongs in drivers and services, not apps.
+
 # GPU job length
 
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so
