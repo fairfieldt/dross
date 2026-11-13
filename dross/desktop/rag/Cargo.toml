@@ -29,3 +29,10 @@ pulldown-cmark = { path = "../vendor/pulldown-cmark" }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-rag"
+path = "src/bin/oscar-rag.rs"
+required-features = ["app"]
+test = false
+bench = false

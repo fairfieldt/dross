@@ -110,6 +110,16 @@ impl Groups {
         self.subscribed = subs;
     }
 
+    /// What the Subscribed heading is over. An account's subscriptions, and nothing at
+    /// all when there's no account to be subscribed (1.4).
+    pub fn following(&self) -> &[String] {
+        if self.signed_in {
+            &self.subscribed
+        } else {
+            &[]
+        }
+    }
+
     /// The rows, top to bottom: Front page, All, Subscribed, Other. Whether the first
     /// two are there is decided here, so that nothing else has to know why.
     pub fn targets(&self) -> Vec<Target> {
@@ -119,7 +129,7 @@ impl Groups {
         }
         all.push(Target::All);
         all.extend(
-            self.subscribed
+            self.following()
                 .iter()
                 .map(|name| Target::Group(name.clone())),
         );

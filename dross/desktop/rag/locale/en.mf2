@@ -71,3 +71,58 @@ group_front = {{Front page}}
 group_all = {{All}}
 heading_subscribed = {{Subscribed}}
 heading_other = {{Other}}
+
+# The window (1.3). The title is the group's name, then the program's.
+window_title = {{{$group} - Rag}}
+
+# The sort row (1.5). The words are the option a person chooses; the `param` of the same
+# name is what is sent. `best` is the front page's own start (1.5).
+sort = {{Sort}}
+sort_hot = {{Hot}}
+sort_new = {{New}}
+sort_top = {{Top}}
+sort_rising = {{Rising}}
+sort_best = {{Best}}
+
+# Over what period Top counts.
+top_hour = {{Past hour}}
+top_day = {{Today}}
+top_week = {{This week}}
+top_month = {{This month}}
+top_year = {{This year}}
+top_all = {{All time}}
+
+# What the two panes are, for the keyboard and the screen reader.
+list_groups = {{Groups}}
+list_posts = {{Posts}}
+
+# The status line (1.3): what's in the list, or what is loading. The three parts are
+# joined here rather than in the program, so another language can say it in its own order.
+status_count = {{{$group}: {$posts}, {$unread}}}
+status_posts = .input {$count :number}
+  .match $count
+  one {{{$count} post}}
+  * {{{$count} posts}}
+status_unread = .input {$count :number}
+  .match $count
+  one {{{$count} unread}}
+  * {{{$count} unread}}
+status_loading = {{{$group}: loading…}}
+
+# What goes wrong, and what to do about it (1.11). The status line holds the last of
+# these until the next action succeeds; a pane that failed shows the same words in place
+# of its content, with Try again.
+error_unreachable = {{Can't reach the server. Try again.}}
+error_certificate = {{The server's certificate couldn't be checked.}}
+error_rate = .input {$seconds :number}
+  .match $seconds
+  one {{Reddit is busy. Try again in {$seconds} second.}}
+  * {{Reddit is busy. Try again in {$seconds} seconds.}}
+error_rate_minute = {{Reddit is busy. Try again in a minute.}}
+error_blocked = {{Reddit refused this request from the server.}}
+error_forbidden = {{This account can't view this group.}}
+error_not_found = {{Not found on Reddit.}}
+error_reauth = {{Sign in again: open qoi in a browser.}}
+error_upstream = {{Reddit had a problem. Try again.}}
+error_unreadable = {{The server sent something unreadable.}}
+try_again = {{Try again}}

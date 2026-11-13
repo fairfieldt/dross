@@ -11,9 +11,15 @@ extern crate alloc;
 pub mod age;
 pub mod api;
 pub mod model;
+// Threads and sockets: the host's for tests, dross's for the program.
+#[cfg(any(feature = "std", feature = "app"))]
+pub mod net;
 pub mod read;
 pub mod reddit;
 pub mod request;
 pub mod rows;
+pub mod window;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
+
+pub use window::{App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH};

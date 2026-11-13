@@ -268,7 +268,8 @@ fn what_is_held_back_is_asked_two_ways() {
             ids: vec!["c9".into()],
             sort: CommentSort::Best,
         }),
-        "/api/more?link=z1&parent=t1_c1&sort=best"
+        // Both, as Webb asks: the parent is what qoi reads at, the ids are what it keeps.
+        "/api/more?link=z1&parent=t1_c1&ids=c9&sort=best"
     );
     // A top-level marker: by its ids.
     assert_eq!(
@@ -394,14 +395,15 @@ fn joining_or_leaving_a_group_is_sent_by_name() {
             group: "rust".into(),
             subscribe: true
         }),
-        "POST /api/subscribe application/json\n{\"sub\":\"rust\",\"subscribe\":\"true\"}"
+        "POST /api/subscribe application/json\n{\"sub\":\"rust\",\"subscribe\":true}"
     );
     assert_eq!(
         sent(&Request::Subscribe {
             group: "rust".into(),
             subscribe: false
         }),
-        "POST /api/subscribe application/json\n{\"sub\":\"rust\",\"subscribe\":\"false\"}"
+        // A real false. qoi checks that this is one and answers 400 to a string.
+        "POST /api/subscribe application/json\n{\"sub\":\"rust\",\"subscribe\":false}"
     );
     // qoi refuses a compound here, so one is never asked for (2.2).
     assert_eq!(

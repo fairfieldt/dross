@@ -6,10 +6,10 @@
 
 use crate::{
     age,
-    api::Post,
+    api::{Code, Post},
     model::{Groups, List, Target, Thread},
     read::Read,
-    request::Answer,
+    request::{Answer, Failure},
 };
 use alloc::{
     format,
@@ -166,8 +166,11 @@ fn more(list: &List, ctx: &Ctx) -> ListRow {
     row
 }
 
-/// A list with nothing in it (1.5).
+/// A list with nothing in it (1.5), or the words of what went wrong (1.11).
 fn empty(list: &List, ctx: &Ctx) -> Vec<ListRow> {
+    if let crate::model::State::Failed(why) = &list.state {
+        return failed(why, ctx.intl);
+    }
     let words = match &list.state {
         crate::model::State::Loading | crate::model::State::More => crate::m::loading_posts(),
         // Hide read posts says why there's nothing to see (1.5).
@@ -175,6 +178,46 @@ fn empty(list: &List, ctx: &Ctx) -> Vec<ListRow> {
         _ => crate::m::no_posts(),
     };
     vec![ListRow::message("empty", ctx.intl.format(&words))]
+}
+
+/// A pane that failed, in place of its content (1.11). The same words the status line
+/// says, and a **Try again** the user has to mean: nothing is retried by itself.
+///
+/// The row is there even while a `retry_after` hasn't passed. Waiting that out is the
+/// window's doing, not a reason to hide the row and leave the pane with nothing in it.
+pub fn failed(why: &Failure, intl: &Intl) -> Vec<ListRow> {
+    vec![
+        ListRow::message("error", words(why, intl)),
+        ListRow::action("try-again", intl.format(&crate::m::try_again())),
+    ]
+}
+
+/// What one failure is said as (1.11). The words come from the reason qoi gave and the
+/// status, never from the text it sent with them.
+pub fn words(why: &Failure, intl: &Intl) -> String {
+    let said = match why {
+        // Nothing came back, in any of the ways that means.
+        Failure::Unreachable | Failure::TimedOut | Failure::NoServer => {
+            crate::m::error_unreachable()
+        }
+        Failure::Certificate => crate::m::error_certificate(),
+        // Too big to be real, or not JSON: the same answer from the reader's side.
+        Failure::Unreadable | Failure::TooBig => crate::m::error_unreadable(),
+        Failure::Api(why) => match why.code {
+            Some(Code::RateLimited) => match why.retry_after {
+                Some(seconds) => return intl.format(&crate::m::error_rate(seconds as i64)),
+                // Without a number, say roughly how long (1.11).
+                None => crate::m::error_rate_minute(),
+            },
+            Some(Code::Blocked | Code::Challenge) => crate::m::error_blocked(),
+            Some(Code::Forbidden) => crate::m::error_forbidden(),
+            Some(Code::NotFound) => crate::m::error_not_found(),
+            Some(Code::Reauth) => crate::m::error_reauth(),
+            // Reddit itself failed, or nothing here was recognised.
+            Some(Code::Upstream) | None => crate::m::error_upstream(),
+        },
+    };
+    intl.format(&said)
 }
 
 /// The groups pane (1.4): Front page, All, Subscribed, Other.
@@ -191,9 +234,10 @@ pub fn groups(groups: &Groups, unread: &dyn Fn(&Target) -> Option<u64>, ctx: &Ct
         rows.push(group(&Target::Front, ctx, unread));
     }
     rows.push(group(&Target::All, ctx, unread));
-    if !groups.subscribed.is_empty() {
+    let followed = groups.following();
+    if !followed.is_empty() {
         heading(&mut rows, "subscribed", crate::m::heading_subscribed());
-        for name in &groups.subscribed {
+        for name in followed {
             rows.push(group(&Target::Group(name.clone()), ctx, unread));
         }
     }

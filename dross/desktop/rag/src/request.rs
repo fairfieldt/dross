@@ -258,7 +258,7 @@ impl Request {
             Request::SelectAccount { name } => {
                 // qoi only accepts a name it already holds, which is always a user's.
                 api::user_ok(name)?;
-                post("/api/account", &body([("name", name.as_str())]))
+                post("/api/account", &body([("name", Field::Words(name))]))
             }
             Request::Listing {
                 group,
@@ -350,11 +350,10 @@ impl Request {
                 query.pair("link", link);
                 if let Some(parent) = parent {
                     query.pair("parent", parent);
-                } else {
-                    // A list of names joined by `,`, which is what qoi splits on. Each
-                    // is checked on its own, so the join needs no encoding of its own.
-                    query.raw("ids", &ids.join(","));
                 }
+                // A list of names joined by `,`, which is what qoi splits on. Each is
+                // checked on its own, so the join needs no encoding of its own.
+                query.raw("ids", &ids.join(","));
                 query.pair("sort", sort.param());
                 Some(get(&format!("/api/more{query}")))
             }
@@ -367,7 +366,7 @@ impl Request {
                 let way = dir.number().to_string();
                 post(
                     "/api/vote",
-                    &body([("id", id.as_str()), ("dir", way.as_str())]),
+                    &body([("id", Field::Words(id)), ("dir", Field::Words(&way))]),
                 )
             }
             Request::Comment { parent, text } => {
@@ -377,7 +376,7 @@ impl Request {
                 }
                 post(
                     "/api/comment",
-                    &body([("parent", parent.as_str()), ("text", text.as_str())]),
+                    &body([("parent", Field::Words(parent)), ("text", Field::Words(text))]),
                 )
             }
             Request::Submit { group, title, kind } => {
@@ -400,22 +399,21 @@ impl Request {
                 post(
                     "/api/submit",
                     &body([
-                        ("sr", group.as_str()),
-                        ("title", title.as_str()),
-                        ("kind", kind),
-                        ("text", words),
-                        ("url", url),
-                        ("nsfw", if nsfw { "true" } else { "" }),
+                        ("sr", Field::Words(group)),
+                        ("title", Field::Words(title)),
+                        ("kind", Field::Words(kind)),
+                        ("text", Field::Words(words)),
+                        ("url", Field::Words(url)),
+                        ("nsfw", Field::Words(if nsfw { "true" } else { "" })),
                     ]),
                 )
             }
             Request::Subscribe { group, subscribe } => {
                 // qoi refuses a compound here, so only a single name is asked about.
                 api::single_ok(group)?;
-                let answer = subscribe.to_string();
                 post(
                     "/api/subscribe",
-                    &body([("sub", group.as_str()), ("subscribe", answer.as_str())]),
+                    &body([("sub", Field::Words(group)), ("subscribe", Field::Answer(*subscribe))]),
                 )
             }
             Request::Picture { url } => {
@@ -450,21 +448,38 @@ fn post(path: &str, body: &str) -> Option<Exchange> {
     })
 }
 
+/// One field of a body. Almost all of them are words; `subscribe` is a real JSON
+/// true/false, because qoi checks that it is one and answers 400 to anything else
+/// (`/api/subscribe` in server.py).
+enum Field<'a> {
+    /// Words, as JSON writes them. Nothing is sent for none.
+    Words(&'a str),
+    /// A real true or false.
+    Answer(bool),
+}
+
 /// A JSON body from fields in order. An empty value is left out, which is how qoi
 /// reads "not given": it takes `url` or `text`, never both.
-fn body<'a>(fields: impl IntoIterator<Item = (&'static str, &'a str)>) -> String {
+fn body<'a>(fields: impl IntoIterator<Item = (&'static str, Field<'a>)>) -> String {
     let mut out = String::from("{");
     let mut first = true;
     for (name, value) in fields {
-        if value.is_empty() {
-            continue;
-        }
+        let said = match value {
+            // Nothing is sent for a field with nothing in it.
+            Field::Words("") => continue,
+            Field::Words(text) => {
+                let mut written = String::new();
+                escape(&mut written, text);
+                written
+            }
+            Field::Answer(yes) => (if yes { "true" } else { "false" }).to_string(),
+        };
         if !core::mem::take(&mut first) {
             out.push(',');
         }
         escape(&mut out, name);
         out.push(':');
-        escape(&mut out, value);
+        out.push_str(&said);
     }
     out.push('}');
     out
