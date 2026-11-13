@@ -83,10 +83,18 @@ impl Module {
 
 struct WifiBus<'a> {
     config: u64,
+    /// The root port's registers, for its MSI doorbell; None leaves MSI off.
+    msi_port: Option<u64>,
     regs: &'a Window,
     tcm: &'a Window,
 }
 impl Bus for WifiBus<'_> {
+    fn enable_msi(&mut self) {
+        if let Some(port) = self.msi_port {
+            // SAFETY: the owned port page and Wi-Fi ECAM page.
+            unsafe { enable_msi(port, self.config) };
+        }
+    }
     fn cfg_read32(&mut self, offset: u16) -> u32 {
         io::device_fence();
         let v = io::read32(self.config + offset as u64);
@@ -266,7 +274,8 @@ impl<P: PinCtrl> Native<P> {
             io::read32(root + 4) & 0xffff,
             io::read32(wifi + 4) & 0xffff
         );
-        let bus = WifiBus { config: wifi, regs: &regs, tcm: &tcm };
+        let msi_port = self.wifi_irq.is_some().then_some(port);
+        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -329,11 +338,6 @@ impl<P: PinCtrl> Native<P> {
         };
         let ethernet = self.ethernet.take();
         let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref());
-        if wake.bound() {
-            // SAFETY: the owned port page and Wi-Fi ECAM page.
-            unsafe { enable_msi(self.pages[0].view.address(), self.pages[3].view.address()) };
-            controller.backend_mut().device.enable_interrupts();
-        }
         // Never returns, so the device, its DMA region and windows stay mapped.
         let _keep = (&view, &memory, &module);
         service::run(controller, store, server, ethernet, wake)

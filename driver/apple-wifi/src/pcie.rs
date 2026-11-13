@@ -32,6 +32,10 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// Route the function's MSI, as brcmf_pcie_request_irq does after the
+    /// rings are set up and before host-ready; the firmware traps if MSI is
+    /// switched on once it is running. Without an interrupt, the owner polls.
+    fn enable_msi(&mut self) {}
     /// Announce the next step before touching the chip. A native owner may
     /// pause here so an external log reader records the step first.
     fn step(&mut self, what: &str) {
@@ -545,7 +549,8 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     device.console();
     device.init_rings()?;
     device.post_buffers()?;
-    // brcmf_pcie_preinit: interrupt mask and host ready.
+    // brcmf_pcie_request_irq, then brcmf_pcie_preinit: interrupt mask and host ready.
+    device.bus.enable_msi();
     device.pcie_write(MAILBOXMASK, INT_D2H_DB_64);
     if device.flags & SHARED_HOSTRDY_DB1 != 0 {
         let reg = if device.dar { H2D_MAILBOX_1_64 } else { H2D_MAILBOX_1 };
@@ -774,11 +779,6 @@ impl<B: Bus> Device<B> {
         Ok(())
     }
 
-    /// brcmf_pcie_intr_enable: the firmware's D2H doorbells raise the
-    /// function's interrupt (core rev 64+ bits; no FN0 bits there).
-    pub fn enable_interrupts(&mut self) {
-        self.pcie_write(MAILBOXMASK, 0xffff);
-    }
     /// Clear doorbell status before draining the rings, so that a doorbell
     /// rung while they drain interrupts again. Returns the bits seen.
     pub fn acknowledge_interrupt(&mut self) -> u32 {

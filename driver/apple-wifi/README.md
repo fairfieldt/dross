@@ -8,9 +8,11 @@ the PCIe2 watchdog reset, CR4 RAM sizing, firmware/NVRAM/random-seed download,
 CR4 start, the shared area, the five common rings with DMA indices, polled
 MSGbuf ioctls and events, CLM/txcap/calibration upload, escan, a
 firmware-supplicant join (open, WPA2-PSK, WPA3-SAE) and a TX flow ring.
-Bring-up polls. Once running, the owner unmasks the D2H doorbells
-(`enable_interrupts`) and sleeps on the function's MSI, clearing doorbell
-status (`acknowledge_interrupt`) before each drain of the completion rings.
+Bring-up polls. Before host-ready, `start` lets the bus owner route the
+function's MSI (`Bus::enable_msi`) and unmasks the D2H doorbells, as brcmfmac
+does; the firmware traps if MSI is switched on later. Once running, the owner
+sleeps on the MSI, clearing doorbell status (`acknowledge_interrupt`) before
+each drain of the completion rings.
 `src/pcie_tests.rs` runs the whole sequence against a CPU model of the chip
 and firmware.
 

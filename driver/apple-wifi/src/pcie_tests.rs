@@ -40,6 +40,9 @@ struct Fake {
     fail_first_join: bool,
     ioctls: Vec<(u32, Vec<u8>)>,
     seed_seen: bool,
+    msi: bool,
+    /// Whether MSI was on when the host signalled ready.
+    ready_with_msi: Option<bool>,
 }
 impl Fake {
     fn new(dma: *mut u8) -> Self {
@@ -68,6 +71,8 @@ impl Fake {
             flow: None,
             flow_read: 0,
             sent: Vec::new(),
+            msi: false,
+            ready_with_msi: None,
             joins: 0,
             fail_first_join: false,
             ioctls: Vec::new(),
@@ -320,6 +325,10 @@ impl Fake {
     }
 }
 impl Bus for Fake {
+    fn enable_msi(&mut self) {
+        assert!(self.running, "MSI before firmware start");
+        self.msi = true;
+    }
     fn cfg_read32(&mut self, offset: u16) -> u32 {
         *self.cfg.get(&offset).unwrap_or(&0)
     }
@@ -343,6 +352,9 @@ impl Bus for Fake {
             // MAILBOXINT is write-one-to-clear.
             let value = if reg == MAILBOXINT { self.pcie.get(&reg).copied().unwrap_or(0) & !value } else { value };
             self.pcie.insert(reg, value);
+            if reg == H2D_MAILBOX_1_64 {
+                self.ready_with_msi.get_or_insert(self.msi);
+            }
             if reg == H2D_MAILBOX_0_64 {
                 self.doorbell();
                 self.flow_doorbell();
@@ -438,7 +450,8 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(flag(&clm[0].1), 0x1002);
     assert_eq!(flag(&clm[1].1), 0x1000);
     assert_eq!(flag(&clm[2].1), 0x1004);
-    dev.enable_interrupts();
+    // start() routed MSI and unmasked the D2H doorbells before host-ready.
+    assert_eq!(dev.bus.ready_with_msi, Some(true));
     assert_eq!(dev.bus.pcie[&MAILBOXMASK], 0xffff);
     dev.acknowledge_interrupt();
     dev.enable_events(&[69]).unwrap();
