@@ -125,6 +125,7 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
+    'apple-audio': (dross / 'Cargo.toml', ('--features', 'native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
