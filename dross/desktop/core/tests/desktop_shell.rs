@@ -356,3 +356,140 @@ fn every_switcher_entry_shows_its_name() {
         assert!(names.0.iter().any(|n| n == name));
     }
 }
+fn tray_icon(color: u32) -> Canvas {
+    let mut icon = Canvas::new(16, 16).unwrap();
+    icon.pixels_mut().fill(color);
+    icon
+}
+fn at(s: &mut Server, x: usize, y: usize) -> u32 {
+    // The pointer is drawn into the scene, so it moves out of the way first.
+    s.input(Input::Pointer { x: 320, y: 8, down: false });
+    s.render().pixels()[y * 640 + x]
+}
+fn press(s: &mut Server, x: i32, y: i32) {
+    s.input(Input::Pointer { x, y, down: true });
+    s.input(Input::Pointer { x, y, down: false });
+}
+#[test]
+fn tray_icons_sit_in_order_report_presses_and_leave_without_stale_pixels() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    s.render();
+    // No icon, no press: the empty tray is inert.
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), None);
+    s.set_tray_icon(7, Some(tray_icon(0x00ff00))).unwrap();
+    s.set_tray_icon(2, Some(tray_icon(0xff0000))).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0xff0000, "lower numbers come first");
+    assert_eq!(at(&mut s, 36, 464), 0x00ff00);
+    press(&mut s, 36, 464);
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), Some(7));
+    assert_eq!(s.take_tray_press(), Some(2));
+    assert_eq!(s.take_tray_press(), None);
+    // Replacing an icon keeps its place; removing one closes the gap.
+    s.set_tray_icon(2, Some(tray_icon(0x0000ff))).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0x0000ff);
+    s.set_tray_icon(2, None).unwrap();
+    consistent(&mut s);
+    assert_eq!(at(&mut s, 14, 464), 0x00ff00);
+    assert!(s.set_tray_icon(3, Some(Canvas::new(8, 8).unwrap())).is_err());
+    for id in 10..17 {
+        s.set_tray_icon(id, Some(tray_icon(0))).unwrap();
+    }
+    assert!(s.set_tray_icon(99, Some(tray_icon(0))).is_err(), "bounded");
+    consistent(&mut s);
+    s.clear_tray();
+    consistent(&mut s);
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), None);
+}
+#[test]
+fn tray_panels_open_above_the_tray_without_a_taskbar_button() {
+    let mut s = Server::new(640, 480).unwrap();
+    let app = create(&mut s, 1, "One");
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    s.set_tray_client(2);
+    let panel = create(&mut s, 2, "Panel");
+    let (x, y, _, h) = s.window_rect(panel).unwrap();
+    assert_eq!((x, y + h as i32), (4, 480 - 32 - 4));
+    consistent(&mut s);
+    // The first taskbar button is still the app's: a press there leaves the panel.
+    press(&mut s, 60, 464);
+    assert_eq!(s.focused(), Some(app));
+    // The app switcher offers only the app.
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(app));
+    s.disconnect(2);
+    consistent(&mut s);
+    // The number means nothing once that program is gone.
+    let later = create(&mut s, 2, "Later");
+    assert_ne!(s.window_rect(later).unwrap().0, 4);
+}
+
+#[test]
+fn the_clock_shows_local_time_with_summer_time() {
+    let mut s = Server::new(640, 480).unwrap();
+    let clock = |s: &mut Server| {
+        let mut canvas = Canvas::new(640, 480).unwrap();
+        s.paint_reference(&mut canvas);
+        canvas.pixels()[(480 - 27) * 640 + 572..(480 - 3) * 640].to_vec()
+    };
+    // 2026-11-13 01:59 UTC, the moment a run on hallow showed 01:59 at 17:59 in California.
+    let moment = 1_794_535_140;
+    s.set_wall_time(Some(moment));
+    let utc = clock(&mut s);
+    assert!(s.set_time_zone("America/Los_Angeles"));
+    let pacific = clock(&mut s);
+    assert_ne!(utc, pacific);
+    consistent(&mut s);
+    // 17:59 Pacific standard time is the same reading as 17:59 UTC.
+    let mut other = Server::new(640, 480).unwrap();
+    other.set_wall_time(Some(moment - 8 * 3600));
+    assert_eq!(clock(&mut other), pacific);
+    // In July the same zone is seven hours behind.
+    let july = 1_782_907_140; // 2026-07-01 11:59 UTC
+    s.set_wall_time(Some(july));
+    other.set_wall_time(Some(july - 7 * 3600));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    // A name that isn't a zone changes nothing; a new zone applies at once, without waiting for the next minute.
+    assert!(!s.set_time_zone("Mars/Olympus"));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    assert!(s.set_time_zone("Asia/Kolkata"));
+    other.set_wall_time(Some(july + 5 * 3600 + 1800));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    consistent(&mut s);
+    // No wall clock, no time, whatever the zone.
+    s.set_wall_time(None);
+    other.set_wall_time(None);
+    assert_eq!(clock(&mut s), clock(&mut other));
+}
+
+#[test]
+fn a_press_on_the_clock_is_reported_only_when_asked_and_its_panel_opens_under_it() {
+    use oscar_desktop::server::CLOCK_PRESS;
+    let mut s = Server::new(640, 480).unwrap();
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), None, "nothing listens");
+    s.set_clock_pressable(true);
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), Some(CLOCK_PRESS));
+    s.set_tray_client(2);
+    let panel = create(&mut s, 2, "Panel");
+    let (x, y, w, h) = s.window_rect(panel).unwrap();
+    assert_eq!((x + w as i32, y + h as i32), (640 - 4, 480 - 32 - 4), "against the right edge, above the taskbar");
+    // A press on an icon at the left moves the next panel back there.
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), Some(1));
+    s.set_tray_client(3);
+    let panel = create(&mut s, 3, "Panel");
+    assert_eq!(s.window_rect(panel).unwrap().0, 4);
+    s.set_clock_pressable(false);
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), None);
+    consistent(&mut s);
+}

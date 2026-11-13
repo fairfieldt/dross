@@ -1,0 +1,9 @@
+[package]
+name = "qcom-loc"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pure bounded Qualcomm QMI LOC (service 16) client: messages, session flow, NMEA and orbit-data parts"
+[workspace]
+[dependencies]
+wcn3990 = { path = "../wcn3990" }

@@ -1,13 +1,10 @@
-//! Transfer request blocks, and rings of them that the CPU and a device can share without coherent caches.
+//! Transfer request blocks, and rings of them shared with the device.
 //!
-//! A TRB is 16 bytes, so four fit a cache line. If two TRBs in a line had different owners, the CPU writing one could put back
-//! a stale copy of the other over what the device had just written, and `DmaMemory` forbids sharing for that reason. So a ring
-//! here has one TRB to a line, followed by a link TRB to the next line, and a whole line changes hands at once. Linux uses
-//! the same link TRB once per 256 entries; using it on every line is our inference that the controller doesn't mind, and only a
-//! phone can confirm it.
-use dma_memory::{CACHE_LINE, DmaMemory};
-
-pub const LINE: usize = CACHE_LINE;
+//! The memory is Normal non-cacheable (`native::NcDma`), so the CPU keeps no cached copy and a TRB has no cache line to share:
+//! `flush` and `invalidate` are ordering barriers. A ring is laid out as Linux's `dwc3` lays out an endpoint's (`gadget.c`
+//! `dwc3_alloc_trb_pool`, `__dwc3_prepare_one_trb`): TRBs back to back, 16 bytes each, with one link TRB in the last slot pointing
+//! back to the first. Linux uses 256; these are shorter.
+use dma_memory::DmaMemory;
 
 pub const HWO: u32 = 1 << 0;
 pub const LST: u32 = 1 << 1;
@@ -70,9 +67,9 @@ pub fn publish<D: DmaMemory>(dma: &D, at: usize, trb: Trb) {
     dma.flush(at + 12, 4);
 }
 
-/// What the device last wrote, for a line the CPU holds nothing unflushed in.
+/// What the device last wrote.
 pub fn fetch<D: DmaMemory>(dma: &D, at: usize) -> Trb {
-    dma.invalidate(at & !(LINE - 1), LINE);
+    dma.invalidate(at, 16);
     let mut bytes = [0; 16];
     dma.read(at, &mut bytes);
     Trb::from_bytes(bytes)
@@ -80,46 +77,51 @@ pub fn fetch<D: DmaMemory>(dma: &D, at: usize) -> Trb {
 
 pub struct Ring {
     base: usize,
-    lines: usize,
+    /// TRBs that carry data: the ring's slots less the link TRB.
+    slots: usize,
     enqueue: usize,
     dequeue: usize,
     busy: usize,
 }
 
+/// Bytes a ring of `slots` data TRBs and its link TRB take.
+pub const fn ring_bytes(slots: usize) -> usize {
+    (slots + 1) * 16
+}
+
 impl Ring {
-    pub const fn new(base: usize, lines: usize) -> Ring {
-        Ring { base, lines, enqueue: 0, dequeue: 0, busy: 0 }
+    pub const fn new(base: usize, slots: usize) -> Ring {
+        Ring { base, slots, enqueue: 0, dequeue: 0, busy: 0 }
     }
-    /// Rewrites the ring for a stopped endpoint. A forced End Transfer leaves HWO set on whatever it interrupted.
+    /// Rewrites the ring for a stopped endpoint. A forced End Transfer leaves HWO set on whatever it interrupted, so every slot is
+    /// cleared, and the link TRB goes in last, with HWO set as Linux sets it.
     pub fn reset<D: DmaMemory>(&mut self, dma: &D) {
         (self.enqueue, self.dequeue, self.busy) = (0, 0, 0);
-        dma.invalidate(self.base, self.lines * LINE);
-        let mut line = [0; LINE];
-        for index in 0..self.lines {
-            let next = self.base + (index + 1) % self.lines * LINE;
-            let link = Trb { pointer: dma.device_address() + next as u64, size: 0, control: LINK | HWO };
-            line[16..32].copy_from_slice(&link.to_bytes());
-            dma.write(self.line(index), &line);
+        let empty = [0; 16];
+        for index in 0..self.slots {
+            dma.write(self.slot(index), &empty);
         }
-        dma.flush(self.base, self.lines * LINE);
+        let link = Trb { pointer: dma.device_address() + self.base as u64, size: 0, control: LINK | HWO };
+        dma.write(self.slot(self.slots), &link.to_bytes());
+        dma.flush(self.base, ring_bytes(self.slots));
     }
-    fn line(&self, index: usize) -> usize {
-        self.base + index * LINE
+    fn slot(&self, index: usize) -> usize {
+        self.base + index * 16
     }
-    /// Where the device starts: the first line, parked on a TRB it doesn't own yet.
+    /// Where the device starts: the first slot, holding a TRB it doesn't own yet.
     pub fn start_address<D: DmaMemory>(&self, dma: &D) -> u64 {
         dma.device_address() + self.base as u64
     }
     pub fn free(&self) -> usize {
-        self.lines - self.busy
+        self.slots - self.busy
     }
     pub fn busy(&self) -> usize {
         self.busy
     }
-    pub fn lines(&self) -> usize {
-        self.lines
+    pub fn slots(&self) -> usize {
+        self.slots
     }
-    /// The line the next `push` fills, which also names that line's buffer.
+    /// The slot the next `push` fills, which also names that slot's buffer.
     pub fn next_index(&self) -> usize {
         self.enqueue
     }
@@ -128,23 +130,23 @@ impl Ring {
     }
     pub fn push<D: DmaMemory>(&mut self, dma: &D, pointer: u64, size: u32, control: u32) {
         debug_assert!(self.free() > 0);
-        publish(dma, self.line(self.enqueue), Trb { pointer, size, control });
-        self.enqueue = (self.enqueue + 1) % self.lines;
+        publish(dma, self.slot(self.enqueue), Trb { pointer, size, control });
+        self.enqueue = (self.enqueue + 1) % self.slots;
         self.busy += 1;
     }
     /// The oldest busy TRB as the device left it. It stays busy until `pop`.
     pub fn oldest<D: DmaMemory>(&self, dma: &D) -> Option<Trb> {
-        (self.busy > 0).then(|| fetch(dma, self.line(self.dequeue)))
+        (self.busy > 0).then(|| fetch(dma, self.slot(self.dequeue)))
     }
     pub fn pop(&mut self) {
         debug_assert!(self.busy > 0);
-        self.dequeue = (self.dequeue + 1) % self.lines;
+        self.dequeue = (self.dequeue + 1) % self.slots;
         self.busy -= 1;
     }
     /// Clears HWO on the oldest TRB, for a controller that finished with it but couldn't write it back. Left set, the controller
     /// would treat it as new when the ring came round again. Linux does the same.
     pub fn disown_oldest<D: DmaMemory>(&self, dma: &D, trb: Trb) {
-        let at = self.line(self.dequeue) + 12;
+        let at = self.slot(self.dequeue) + 12;
         dma.write(at, &(trb.control & !HWO).to_le_bytes());
         dma.flush(at, 4);
     }
@@ -200,27 +202,54 @@ mod tests {
         assert_eq!((trb.pointer, trb.size, trb.control), (0x1234_5678_9abc, 512, NORMAL | IOC | HWO));
     }
 
+    /// One copy for CPU and device, as the phone's non-cacheable memory.
+    struct Flat(RefCell<Vec<u8>>);
+    impl Flat {
+        fn device_read(&self, offset: usize, bytes: &mut [u8]) {
+            bytes.copy_from_slice(&self.0.borrow()[offset..offset + bytes.len()]);
+        }
+        fn device_write(&self, offset: usize, bytes: &[u8]) {
+            self.0.borrow_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    impl DmaMemory for Flat {
+        fn device_address(&self) -> u64 {
+            0x8000
+        }
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+        fn read(&self, offset: usize, bytes: &mut [u8]) {
+            self.device_read(offset, bytes)
+        }
+        fn write(&self, offset: usize, bytes: &[u8]) {
+            self.device_write(offset, bytes)
+        }
+        fn flush(&self, _offset: usize, _length: usize) {}
+        fn invalidate(&self, _offset: usize, _length: usize) {}
+    }
+
     #[test]
-    fn a_ring_is_one_trb_and_a_link_to_a_line_and_wraps() {
-        let dma = SplitView::new(0x8000, 256);
+    fn a_ring_is_trbs_back_to_back_ending_in_one_link_and_wraps() {
+        let dma = Flat(RefCell::new(vec![0; 256]));
         let mut ring = Ring::new(64, 3);
         ring.reset(&dma);
         let mut seen = [0; 16];
-        for (index, next) in [(0, 128), (1, 192), (2, 64)] {
-            dma.device_read(64 + index * LINE + 16, &mut seen);
-            let link = Trb::from_bytes(seen);
-            assert_eq!(link.pointer, 0x8000 + next);
-            assert_eq!(link.control, LINK | HWO);
-            dma.device_read(64 + index * LINE, &mut seen);
+        for index in 0..3 {
+            dma.device_read(64 + index * 16, &mut seen);
             assert_eq!(Trb::from_bytes(seen), Trb::default());
         }
+        dma.device_read(64 + 3 * 16, &mut seen);
+        assert_eq!(Trb::from_bytes(seen), Trb { pointer: 0x8000 + 64, size: 0, control: LINK | HWO });
+        assert_eq!(ring_bytes(3), 64);
         for round in 0..7u64 {
             let index = ring.next_index();
+            assert_eq!(index, round as usize % 3);
             ring.push(&dma, round, 64, NORMAL);
             assert_eq!(ring.free(), 2);
-            dma.device_read(64 + index * LINE, &mut seen);
+            dma.device_read(64 + index * 16, &mut seen);
             assert_eq!(Trb::from_bytes(seen).pointer, round);
-            dma.device_write(64 + index * LINE + 12, &NORMAL.to_le_bytes());
+            dma.device_write(64 + index * 16 + 12, &NORMAL.to_le_bytes());
             assert!(!ring.oldest(&dma).unwrap().owned_by_device());
             ring.pop();
         }

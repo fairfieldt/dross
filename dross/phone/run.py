@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run fastboot against the phone under the rules OnePlus's 11.1.2.2 ABL sets. Nothing here has met a real phone.
+"""Run fastboot against the phone under the rules OnePlus's 11.1.2.2 ABL sets. Enchilada RAM boots are recorded in results/oneplus-6/boot-20261111/.
 
 One `fastboot boot` is treated as the whole session. A second `LoadImageAndAuth` is the likely failure point after any attempt
 (results/oneplus-6t/firmware/abl-findings.md, section 5), so a failure asks for `reboot bootloader` while USB answers. CmdBoot
-stops USB after OKAY and before BootLinux, so past that point only the keys get the phone back if nothing runs.
+stops USB after OKAY and before BootLinux. Verify native execution from a display capture and require an observed return;
+the qualified finite Enchilada images retain an independent watchdog reset path.
 
 No fastboot command reads memory or logs, gated or not, so this offers none. Those routes are `qdl ramdump` and EUD.
 """
@@ -15,7 +16,6 @@ import time
 import abl_sim
 
 DENIED = (('oem', 'lock'), ('flashing', 'lock'), ('oem', 'select-display-panel'))
-RESET_KEYS = 'Vol Up + Vol Down + Power, read from the binary and still to confirm on a phone'
 COMMAND_SECONDS = 300
 USB_DROP_SECONDS = 10
 BOOTLOADER_SECONDS = 60
@@ -54,11 +54,11 @@ def _wait(serial, seconds, want):
 def end_session(serial):
     """After a failed boot. Returns a line saying what to do next."""
     if not answering(serial):
-        return f'USB has dropped, so this session is over. Reset with the keys: {RESET_KEYS}.'
+        return 'USB has dropped. Inspect the display capture and USB state before another attempt.'
     fastboot(serial, ['reboot', 'bootloader'])
     if _wait(serial, BOOTLOADER_SECONDS, True):
         return 'Back in the bootloader, in a new session.'
-    return f'It did not come back from `reboot bootloader`. Reset with the keys: {RESET_KEYS}.'
+    return 'The bootloader did not return. Inspect the display and USB state before another attempt.'
 
 
 def boot(image, serial):
@@ -74,8 +74,7 @@ def boot(image, serial):
         return 2
     if fastboot(serial, ['boot', str(image)]) == 0:
         if _wait(serial, USB_DROP_SECONDS, False):
-            print('OKAY, and USB dropped. Either the image is running or BootLinux refused it, so look at the screen. '
-                  f'If nothing runs, reset with the keys: {RESET_KEYS}.')
+            print('OKAY, and USB dropped. Verify execution in the display capture and require authorized ADB to return.')
             return 0
         print('OKAY, but USB still answers, which CmdBoot should not allow.')
     print(end_session(serial))

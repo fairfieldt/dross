@@ -90,6 +90,7 @@ pub const MAJOR_RESOLVER: u16 = 1;
 pub const PROTOCOL_RESOLVE_QUERY: u32 = 0x5152444f;
 pub const MAJOR_RESOLVE_QUERY: u16 = 1;
 pub const NETWORK_OPEN_DATAGRAM: u32 = 3;
+pub const NETWORK_LINKS: u32 = 4;
 pub const DATAGRAM_SOCKET_SEND_TO: u32 = 1;
 pub const DATAGRAM_SOCKET_RECEIVE: u32 = 2;
 pub const DATAGRAM_SOCKET_PEEK: u32 = 3;

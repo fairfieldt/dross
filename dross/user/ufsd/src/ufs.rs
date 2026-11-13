@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use dma_memory::{CACHE_LINE, DmaMemory};
 
 // The control memory. Lists are 1 KiB aligned and the command descriptor 128 bytes, given a page-aligned start. Whatever
-// the device writes has cache lines to itself.
+// the device writes has cache lines to itself. Native DMA synchronization
+// rounds to 128 bytes: the sole active UTRD's neighboring slots are idle, and
+// command, response, PRDT and small-data storage each have separate 128B units.
 const UTRL: usize = 0;
 const UTMRL: usize = 1024;
 const LISTS_BYTES: usize = 2048;
@@ -28,6 +30,24 @@ const SMALL_BYTES: usize = 512;
 pub const CONTROL_BYTES: usize = 8192;
 /// The window of the block protocol: the most one request moves.
 pub const WINDOW_BYTES: usize = 1 << 20;
+
+#[cfg(test)]
+#[test]
+fn native_sync_rounding_keeps_each_live_structure_in_its_own_ownership_unit() {
+    let regions = [(UTRL, CACHE_LINE), (UTMRL, 1024), (COMMAND_UPIU, upiu::UPIU_BYTES),
+                   (RESPONSE, RESPONSE_BYTES),
+                   (PRDT, WINDOW_BYTES.div_ceil(upiu::PRD_MAX) * upiu::PRD_BYTES),
+                   (SMALL, SMALL_BYTES)];
+    let spans: Vec<_> = regions.iter().map(|&(offset, bytes)|
+        crate::cache::range(offset, bytes, CONTROL_BYTES, false).unwrap()).collect();
+    for (index, span) in spans.iter().enumerate() {
+        for other in &spans[index+1..] {
+            assert!(span.end <= other.start || other.end <= span.start,
+                    "native cache synchronization overlaps another live UFS structure");
+        }
+    }
+    assert_eq!(crate::cache::range(0, WINDOW_BYTES, WINDOW_BYTES, true), Some(0..WINDOW_BYTES));
+}
 
 /// The slot in use, and so a UPIU's task tag.
 const SLOT_BIT: u32 = 1;

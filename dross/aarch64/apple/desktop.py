@@ -2,6 +2,7 @@
 """Compose the full AArch64 application build with J413 drivers and external USB app storage."""
 import argparse
 import hashlib
+import importlib.util
 import ipaddress
 import io
 import json
@@ -82,8 +83,8 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, camera=False, camera_test=None,
-                  camera_check=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, camera=False,
+                  camera_test=None, camera_check=None, disk_log=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -92,6 +93,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (['channel camadmin'] if camera else []) + (['channel camcheck', 'channel camdenied'] if camera_check is not None else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
@@ -112,6 +114,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
             '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
             '%width=$display-width', '%height=$display-height']
+    after = []
     for line in lines:
         if 'tailscale' in line or 'DROSS_SOURCE_SHA=' in line:
             continue
@@ -155,6 +158,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+            if screenshot_port:
+                line += ' @shotnet=native/listen'
             if wifi:
                 line += WIFI_NETD_LINK
         if line.startswith('native oscar-session '):
@@ -166,7 +171,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
-                       'check /usr/bin/kmsg 0 /tmp/boot.log']
+                       'check /usr/bin/kmsg 0 /tmp/boot.log'] + (['start /bin/busybox sh /etc/netlog.sh'] if disk_log else [])
             if dcp is not None:
                 if windowd_gpu:
                     # The GPU compositor draws into dcpd's surface; the session waits until dcpd serves it.
@@ -186,6 +191,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @module/oscar-windowd-gpu=module/oscar-windowd-gpu @+agx=gpu %windowd=native'
                 if dcp is not None:
                     line += ' @scanout=scanout'
+            if screenshot_port:
+                # A test's pictures of the screen, and its clicks: `nc ADDRESS PORT < /dev/null > screen.ppm` from the wired network.
+                line += ' @shot=screenshot'
+                after.append(f'native oscar-screenshot @shot=windowd @shotnet=network %port={screenshot_port}')
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
@@ -207,6 +216,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if camera:
                 line += ' @module/oscar-camera-view=module/oscar-camera-view'
         result.append(line)
+        result += after
+        after.clear()
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
@@ -235,6 +246,9 @@ def main():
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--disk-log', action='store_true',
+                        help='with writable storage: kernel log snapshots to /dross-m2/home/.netlog/boot.log every 3 s, '
+                             'for boots that reset before the log can be read over SSH (build-power-test.py --log)')
     parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
     parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
                         help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
@@ -245,10 +259,11 @@ def main():
     parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
                         help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', choices=['read', 'cycle'],
+    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" line')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -260,6 +275,8 @@ def main():
         parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
     if args.camera and args.camera_test is not None or args.camera_check is not None and not args.camera:
         parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
+    if args.disk_log and args.writable_files_root != '/dross-m2/home':
+        parser.error('--disk-log needs --writable-files-root /dross-m2/home.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -325,6 +342,12 @@ def main():
         target = directory / 'oscar-windowd-gpu'
         target.write_bytes(compact(payload))
         modules['oscar-windowd-gpu'] = target
+    if args.screenshot_port:
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
+                        '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
+        target = directory / 'oscar-screenshot'
+        target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/oscar-screenshot').read_bytes()))
+        modules['oscar-screenshot'] = target
     if args.wifi:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
@@ -357,6 +380,13 @@ def main():
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
         archive.addfile(entry, io.BytesIO(resolv))
+        if args.disk_log:
+            spec = importlib.util.spec_from_file_location('power_test', ROOT / 'aarch64/apple/build-power-test.py')
+            power_test = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(power_test)
+            entry = tarfile.TarInfo('etc/netlog.sh')
+            entry.mode, entry.size = 0o755, len(power_test.NETLOG.encode())
+            archive.addfile(entry, io.BytesIO(power_test.NETLOG.encode()))
         if camera_record:
             entry = tarfile.TarInfo(CAMERA_CALIBRATION[1:])
             entry.mode, entry.size = 0o444, len(camera_calibration)
@@ -368,8 +398,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.camera, args.camera_test,
-                                  args.camera_check))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
+                                  args.camera, args.camera_test, args.camera_check, args.disk_log))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
