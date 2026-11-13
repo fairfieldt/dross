@@ -3,7 +3,9 @@
 
 The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_aop, qcom_mss_io,
-RSC, ledger and QMP state execute. The native AOP mapping boundary is
+qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth cases (--dtb
+must then be a tree with stock DTBO entry 5 applied) check that profile 7
+writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh. The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -14,7 +16,7 @@ shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
 (out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power']:
+for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_bt_uart']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
  if name=='qcom_aop':
@@ -34,7 +36,7 @@ pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn si
 pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}}
-pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}}
+pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
 #[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,time:u64,fail_arc:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
@@ -83,6 +85,8 @@ pub mod platform{
   pub fn borrow_touch_discover()->Result<Guard,Error>{Err(Error::NotSupported)}
   pub fn borrow_touch_session(_:u64)->Result<Guard,Error>{Err(Error::NotSupported)}
  }
+ pub mod qcom_wlfw{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
+ pub mod qcom_speaker_amp{pub fn kernel_mmio_owned(_:u64,_:u64)->bool{false}}
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
   pub struct GpuHeld;pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database)->Result<GpuHeld,Error>{Err(Error::NotSupported)}
@@ -93,7 +97,7 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_bt_uart']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -110,7 +114,7 @@ source+=r'''
   fn verify_deadline(&self,now:u64,deadline:u64)->Result<(),Error>{let actual=crate::time::now_ns();if now>actual||deadline>self.deadline{return Err(Error::InvalidArgs)}if actual>=self.deadline{return Err(Error::TimedOut)}Ok(())}
   fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail")||std::env::var("MSS_CASE").unwrap_or_default().ends_with("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
  }
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::BT{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
 fn adsp_database()->Vec<u8> {
     let cx:&[u8]=&[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let xo:&[u8]=&[0,0,32,0,80,0,128,0];
@@ -153,8 +157,54 @@ fn adsp_database()->Vec<u8> {
    if case=="adsp-coexist-link-fail"{model().lock().unwrap().words.insert(0xc300014,0xffff0000);assert!(p::acquire(&process,&authority).is_err());assert!(modem.verify_mss_owner(&process).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);}
   }
  }
+ fn bt_database()->Vec<u8>{
+  let arc:&[u8]=&[0,0,48,0,128,0,0,1];let bcm=|vcd:u8|->[u8;8]{[1,0,0,0,1,0,vcd,0]};
+  let (cn,qup,sn)=(bcm(2),bcm(4),bcm(2));
+  let groups:[(u16,&[(&str,&[u8])]);2]=[(3,&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)]),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
+  let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
+  for (group,(kind,entries)) in groups.into_iter().enumerate(){
+   let h=8+group*16;let auxiliary=at+entries.len()*24;
+   bytes[h..h+2].copy_from_slice(&kind.to_le_bytes());bytes[h+2..h+4].copy_from_slice(&((at-144)as u16).to_le_bytes());
+   bytes[h+4..h+6].copy_from_slice(&((auxiliary-144)as u16).to_le_bytes());bytes[h+6..h+8].copy_from_slice(&(entries.len()as u16).to_le_bytes());let mut next=auxiliary;
+   for (i,(name,data)) in entries.iter().enumerate(){
+    let p=at+i*24;bytes[p..p+name.len()].copy_from_slice(name.as_bytes());
+    let address=(u32::from(kind)<<16)+(i as u32+1)*16;bytes[p+16..p+20].copy_from_slice(&address.to_le_bytes());
+    bytes[p+20..p+22].copy_from_slice(&(data.len()as u16).to_le_bytes());bytes[p+22..p+24].copy_from_slice(&((next-auxiliary)as u16).to_le_bytes());
+    bytes[next..next+data.len()].copy_from_slice(data);next+=data.len();
+   }at=next;
+  }bytes
+ }
+ /// Writes outside the RSC: only GPLL0 (GCC 0x52000 bit 0) and GCC 0x5200c bits 6, 7, 16.
+ fn bt_gcc_writes()->Vec<(u64,u32)>{model().lock().unwrap().writes.iter().copied().filter(|&(a,_)|!(0x179e0000..0x179e4000).contains(&a)).collect()}
+ fn bt_case(){
+  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
+  let bytes=bt_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  assert!(!p::kernel_mmio_owned(0x898000,4));
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_bt(&tree).unwrap();
+  assert!(matches!(p::register_optional_bt(&tree),Err(Error::Busy)));
+  for(base,bytes)in[(0x898000,0x4000),(0x8c0004,4),(0x352d000,4),(0x3530004,4),(0x117754,4)]{assert!(p::kernel_mmio_owned(base,bytes));}
+  for(base,bytes)in[(0x89c000,0x4000),(0x3531000,4),(0x3d59000,4)]{assert!(!p::kernel_mmio_owned(base,bytes));}
+  assert!(model().lock().unwrap().writes.is_empty());hardware();
+  let case=std::env::var("MSS_CASE").unwrap();
+  if case=="bt-clock-off"{model().lock().unwrap().words.insert(0x117750,1<<31);}
+  unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  if case=="bt-clock-off"{
+   assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();
+   assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);return;
+  }
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
+  let writes=model().lock().unwrap().writes.len();
+  let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert_eq!(lease.verify_mss_owner(&process),Err(Error::WrongType));
+ }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
@@ -191,7 +241,7 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail']:
+for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','bt','bt-clock-off']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
-print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_bt_uart','QMP','RSC','ledger','publication']),indent=2))

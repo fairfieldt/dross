@@ -79,6 +79,7 @@ mod qcom_power {
     pub const TOUCH: u64 = 4;
     pub const TOUCH_COLD: u64 = 5;
     pub const ADSP: u64 = 6;
+    pub const BT: u64 = 7;
     pub unsafe trait OperationGuard: Send {
         fn deadline(&self) -> u64;
         fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), dross_abi::Error>;
@@ -299,7 +300,10 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_wlfw_discovery().is_err());
     ufs.complete_after_healthy_operation().unwrap();
     drop(ufs);
-    assert!(provider(7).is_err());
+    assert!(provider(8).is_err());
+    let mut bt_power = provider(qcom_power::BT).unwrap();
+    bt_power.complete_after_healthy_publication().unwrap();
+    drop(bt_power);
     let mut touch_power = provider(qcom_power::TOUCH).unwrap();
     assert!(provider(qcom_power::GPU).is_err());
     assert!(runtime::borrow_wlfw_discovery().is_err());
