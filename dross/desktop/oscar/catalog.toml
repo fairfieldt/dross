@@ -225,13 +225,11 @@ files = { "{arch}/bin/curl" = "/usr/bin/curl", "{arch}/bin/iperf3" = "/usr/bin/i
 links = { "/usr/bin/nslookup" = "netbox", "/usr/bin/ping" = "netbox", "/usr/bin/ping6" = "netbox", "/usr/bin/traceroute" = "netbox" }
 
 [platforms.deck]
-ship-exception = "Its graph is deck/build-desktop.py's own, without the programs folder or the launcher as a service; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "x86_64"
 builder = "deck/build-desktop.py"
-provides = ["gpu", "vulkan", "network", "files", "linux"]
+provides = ["gpu", "vulkan", "network", "files", "linux", "touch"]
 
 [platforms.indite]
-ship-exception = "Its graph is deck/build-desktop.py's own, without the programs folder or the launcher as a service; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "x86_64"
 builder = "desktop/tools/build-mac-desktop.py"
 provides = ["gpu", "vulkan", "network", "files", "linux"]

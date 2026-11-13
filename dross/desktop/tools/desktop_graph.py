@@ -38,7 +38,8 @@ KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
 #   gpu: the platform's GPU driver, and a connection to it for the launcher;
 #   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
 #   vulkan-driver: the platform's Vulkan driver module goes to the GPU's clients.
-GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver'}
+#   touch: an on-screen keyboard, for a platform whose catalog entry provides `touch` (the platform's [touch] words).
+GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
 # A platform's [gpu]: `driver` lines (in `driver-slot`, drivers by default; {serve} is every client's `serve` words),
 # `channels`, a client's words (`client`, `channel`, `serve`; {client} is session or launcher), the Vulkan driver
 # module's name, and words for a GPU `session` and `launcher`.
@@ -75,7 +76,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey'}
     unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
@@ -84,11 +85,19 @@ def platform_data(name):
     return data
 
 
+def touch_group(data):
+    """The graph's touch feature: the session's on-screen keyboard and its client size (the platform's [touch])."""
+    touch = data.get('touch', {})
+    return {'channels': ['channel keyboard'],
+            'session': joined('@keyboard=client/keyboard %mobile=1', touch.get('session', '')),
+            'after-session': [joined('native oscar-keyboard @keyboard=window', touch.get('keyboard', ''))]}
+
+
 def gpu_group(data, features, values):
     """The graph's GPU feature as a group: the platform's driver and a connection to it for each client."""
     gpu = data.get('gpu')
     if not gpu or 'gpu' not in features:
-        if features & GRAPH_FEATURES:
+        if features & (GRAPH_FEATURES - {'touch'}):
             raise ValueError(f'{sorted(features & GRAPH_FEATURES)} need the platform\'s [gpu]')
         return {}
     clients = ['launcher', *(['session'] if 'gpu-session' in features else [])]
@@ -112,6 +121,7 @@ def groups(data, features, values=None):
     the file lists them."""
     features = set(features)
     gpu = gpu_group(data, features & GRAPH_FEATURES, values or {})
+    touch = touch_group(data) if 'touch' in features else None
     features -= GRAPH_FEATURES
     available = data.get('features', {})
     enabled, pending = set(), list(features)
@@ -122,7 +132,8 @@ def groups(data, features, values=None):
         if name not in enabled:
             enabled.add(name)
             pending += available[name].get('requires', [])
-    return [data.get('base', {}), *([gpu] if gpu else [])] + [group for name, group in available.items() if name in enabled]
+    return ([data.get('base', {}), *([gpu] if gpu else []), *([touch] if touch else [])]
+            + [group for name, group in available.items() if name in enabled])
 
 
 def program(line):
@@ -149,7 +160,22 @@ def words(selected, key, values):
 
 
 def lines(selected, key, values):
-    return [line.format(**values).rstrip() for group in selected for line in group.get(key, [])]
+    """A group's lines for `key`; a line that is only `{NAME}` takes NAME's lines from `values` (a list)."""
+    out = []
+    for group in selected:
+        for line in group.get(key, []):
+            name = line[1:-1] if line.startswith('{') and line.endswith('}') and line.count('{') == 1 else None
+            out += [part.rstrip() for part in values[name]] if name and isinstance(values.get(name), list) else [line.format(**values).rstrip()]
+    return out
+
+
+def overriding(line):
+    """A line whose later `%KEY=` words replace earlier ones with the same key: a platform's own value wins."""
+    words, keys = line.split(), {}
+    for i, word in enumerate(words):
+        if word.startswith('%') and '=' in word:
+            keys[word.split('=', 1)[0]] = i
+    return ' '.join(w for i, w in enumerate(words) if not (w.startswith('%') and '=' in w and keys[w.split('=', 1)[0]] != i))
 
 
 def joined(*parts):
@@ -184,12 +210,14 @@ def record(name, inputs=(), features=(), data=None):
 
 
 def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None):
+              launcher_extra='', catalog=None, grant_prefix='@module/'):
     """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
     values = dict(values or {})
+    # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
+    features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
     selected = groups(data, features, values)
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
@@ -202,15 +230,16 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     writable = ' %writable=1' if data.get('writable', True) else ''
+    key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
             'mount root /disk', 'netservice netservice',
             joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
                    f'@trayview=view/tray %rules/tray={tray_rules}', words(selected, 'broker', values)),
             *lines(selected, 'drivers', values),
-            joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
-                   f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
-                   words(selected, 'fsd', values)) + writable,
+            overriding(joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
+                              f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
+                              words(selected, 'fsd', values)) + writable),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
             READY,
@@ -220,9 +249,10 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
             'require netready 30000 7265616479',
-            # SSH on every address, for tools/ship.py and a shell: the root's host key, converted for Dropbear.
-            'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/hostkey',
-            'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/hostkey']
+            # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
+            # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
+            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
+            f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}']
     if tailscale:
         conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
                  'start /bin/busybox sh /etc/tailscale.sh']
@@ -232,13 +262,13 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
-        joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
+        overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
-               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(), shipped.launcher_values(),
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
                f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
-               launcher_extra),
+               launcher_extra)),
         joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values)),
         *lines(selected, 'after-session', values),
