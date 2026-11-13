@@ -10,7 +10,7 @@ pub struct Cable {
     pub flipped: bool,
     /// We are the USB host of what is plugged in.
     pub host: bool,
-    /// The lanes carry USB 3, not DisplayPort, Thunderbolt or USB4.
+    /// A lane pair carries USB 3: the lanes are not all DisplayPort, Thunderbolt or USB4.
     pub superspeed: bool,
 }
 
@@ -24,7 +24,9 @@ impl Cable {
             present,
             flipped: present && status & 1 << 4 != 0,
             host,
-            superspeed: host && data & 1 != 0 && data & (1 << 8 | 1 << 16 | 1 << 23) == 0,
+            // DisplayPort pin assignment D leaves one lane pair to USB 3, as a dock with a display output asks.
+            superspeed: host && data & 1 != 0 && data & (1 << 16 | 1 << 23) == 0
+                && (data & 1 << 8 == 0 || (data >> 10 & 3, data >> 5 & 1) == (1, 1)),
         }
     }
     pub fn encode(self) -> [u8; 1] {
@@ -75,6 +77,12 @@ mod tests {
         // Power only.
         assert_eq!(Cable::decode(1, 0), Cable { present: true, ..none });
         // DisplayPort, Thunderbolt or USB4 on the lanes: USB 2 remains.
+        // hallow's Anker hub, as read on 2026-11-12: DisplayPort on two lanes (pin assignment D), USB 3 on two.
+        assert_eq!(Cable::decode(0x108282ef, 0x80000571), hub);
+        // The development host's cable on the other port: we are the device.
+        assert_eq!(Cable::decode(0x1000b61d, 0x90000093), Cable { present: true, flipped: true, ..none });
+        // DisplayPort on all four lanes (pin assignment C).
+        assert_eq!(Cable::decode(1, 0x511), Cable { superspeed: false, ..hub });
         for bit in [8, 16, 23] {
             assert_eq!(Cable::decode(1, 0x31 | 1 << bit), Cable { superspeed: false, ..hub });
         }

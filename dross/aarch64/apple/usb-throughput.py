@@ -57,6 +57,7 @@ def main():
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--megabytes', type=int, default=128)
+    parser.add_argument('--download-megabytes', type=int, help='default: --megabytes')
     parser.add_argument('--disk-file', help='a file on the USB disk, at least --megabytes long, as the guest names it')
     parser.add_argument('--command')
     args = parser.parse_args()
@@ -70,22 +71,25 @@ def main():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect((GUEST, 9))
         host = probe.getsockname()[0]
-    size = args.megabytes << 20
+    download = args.download_megabytes or args.megabytes
+    size = download << 20
     server = http.server.ThreadingHTTPServer((host, 0), functools.partial(Zeros, size))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://{host}:{server.server_address[1]}/zeros'
     script = f'''b=/bin/busybox
 stamp() {{ IFS=' ' read -r up idle < /proc/uptime; printf 'USBT %s %s\\n' "$1" "$up"; }}
-stamp net0
-$b wget -q -O /dev/null {url}
-printf 'USBT net-status %s\\n' $?
-stamp net1
 '''
     if args.disk_file:
         script += f'''stamp disk0
 $b dd if='{args.disk_file}' of=/dev/null bs=1048576 count={args.megabytes} 2>&1
 printf 'USBT disk-status %s\\n' $?
 stamp disk1
+'''
+    # Last, so a download that stops the network cannot take the disk's result with it.
+    script += f'''stamp net0
+$b wget -q -O /dev/null {url}
+printf 'USBT net-status %s\\n' $?
+stamp net1
 '''
     started = time.time()
     result = ssh(args.ticket, script, 300)
@@ -99,9 +103,10 @@ stamp disk1
         if name == 'disk':
             copied = re.search(r'^(\d+)\+0 records in$', text, re.M)
             ok = ok and copied is not None and int(copied[1]) == args.megabytes
+        megabytes = download if name == 'net' else args.megabytes
         if seconds and ok:
-            record[name] = {'seconds': seconds, 'megabytes_per_second': args.megabytes / seconds,
-                            'megabits_per_second': args.megabytes * 8 * 1.048576 / seconds}
+            record[name] = {'megabytes': megabytes, 'seconds': seconds, 'megabytes_per_second': megabytes / seconds,
+                            'megabits_per_second': megabytes * 8 * 1.048576 / seconds}
     record['passed'] = 'net' in record and ('disk' in record or not args.disk_file)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(record, indent=2) + '\n')
