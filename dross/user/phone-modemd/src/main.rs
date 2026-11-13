@@ -27,8 +27,15 @@ fn main(handle: Handle) -> i32 {
     // that domain, and dwc3d waits for it only a few seconds. Should the service not come up, the process stays,
     // and the domain with it.
     let ufs = if fake { None } else { storage::take(&boot) };
-    if let (Some((_, owner)), Some(disk)) = (&ufs, boot.handle("disk")) {
-        storage::serve(owner.clone(), disk);
+    // The disk: through the broker as block/userdata (`disk-services`, an admin connection), so a restarted fsd
+    // connects again; or on a fixed init channel (`disk`), which serves only the first fsd.
+    if let Some((_, owner)) = &ufs {
+        if let Some(admin) = boot.handle("disk-services") {
+            // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+            storage::provide(owner.clone(), unsafe { OwnedHandle::from_raw(admin) });
+        } else if let Some(disk) = boot.handle("disk") {
+            storage::serve(owner.clone(), disk);
+        }
     }
     let modem = (!fake).then(|| Modem::new(boot, ufs));
     let keep = || -> ! {

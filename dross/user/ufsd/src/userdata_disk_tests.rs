@@ -76,23 +76,24 @@ fn probe(r: &Rig) -> Probe<fake::Bus, fake::Shared> {
     p.identify_lun0().unwrap();
     p
 }
-fn open(r: &Rig) -> UserdataDisk<fake::Bus, fake::Shared, Cpu> {
-    UserdataDisk::open(probe(r), window()).ok().unwrap()
+/// The disk, with the rig's second DMA region (WINDOW_ADDRESS) as its data buffer.
+fn open(r: &Rig) -> UserdataDisk<fake::Bus, fake::Shared, Cpu, fake::Shared> {
+    UserdataDisk::open(probe(r), window(), r.window.clone()).ok().unwrap()
 }
 fn refused(r: &Rig) -> Error {
-    let Err((mut p, e)) = UserdataDisk::open(probe(r), window()) else { panic!("opened") };
+    let Err((mut p, e)) = UserdataDisk::open(probe(r), window(), r.window.clone()) else { panic!("opened") };
     p.finish().unwrap();
     e
 }
-/// Commands that change or flush the medium, in order: (LUN, opcode, LBA).
-fn writes(r: &Rig) -> Vec<(u8, u8, u64)> {
+/// Commands that change or flush the medium, in order: (LUN, opcode, LBA, blocks).
+fn writes(r: &Rig) -> Vec<(u8, u8, u64, u32)> {
     r.fake
         .borrow()
         .log
         .iter()
         .filter_map(|e| match *e {
-            Event::Scsi { lun, opcode, lba, .. } if opcode == scsi::WRITE_10 || opcode == scsi::SYNCHRONIZE_CACHE_10 => {
-                Some((lun, opcode, lba))
+            Event::Scsi { lun, opcode, lba, count } if opcode == scsi::WRITE_10 || opcode == scsi::SYNCHRONIZE_CACHE_10 => {
+                Some((lun, opcode, lba, count))
             }
             _ => None,
         })
@@ -156,10 +157,11 @@ fn blocks_written_land_inside_userdata_read_back_and_flush_syncs_before_answerin
     d.window().read(0, &mut got);
     assert_eq!(got, [3; 4096]);
     d.stop().unwrap();
+    // One command per request, whatever its length.
     let w = scsi::WRITE_10;
     assert_eq!(
         writes(&r),
-        [(0, w, FIRST), (0, w, FIRST + 1), (0, w, LAST_USABLE), (0, w, FIRST + 10), (0, w, FIRST + 11), (0, scsi::SYNCHRONIZE_CACHE_10, 0)]
+        [(0, w, FIRST, 1), (0, w, FIRST + 1, 1), (0, w, LAST_USABLE, 1), (0, w, FIRST + 10, 2), (0, scsi::SYNCHRONIZE_CACHE_10, 0, 0)]
     );
     assert!(r.fake.borrow().violations.is_empty());
 }
@@ -173,19 +175,31 @@ fn nothing_outside_userdata_is_reachable() {
         assert_eq!(d.write(lba, count), Err(Error::OutOfRange), "{lba} {count}");
         assert_eq!(d.read(lba, count), Err(Error::OutOfRange), "{lba} {count}");
     }
-    let block = [9u8; 4096];
-    for lba in [FIRST - 1, LAST_USABLE + 1, 0, 1, 2, 8, 8199, BLOCKS - 1, BLOCKS - 2] {
-        let cdb = scsi::read_write_10(scsi::WRITE_10, lba, 1).unwrap();
-        assert_eq!(d.write_request(&cdb, &block), Err(Error::Refused(Refusal::Gate)), "{lba}");
+    for opcode in [scsi::WRITE_10, scsi::READ_10] {
+        // The blocks either side, the GPT, persist, and runs that start inside but end outside.
+        for (lba, count) in [(FIRST - 1, 1), (LAST_USABLE + 1, 1), (0, 1), (1, 1), (2, 1), (8, 1), (8199, 1), (BLOCKS - 1, 1),
+            (BLOCKS - 2, 1), (FIRST - 1, 2), (LAST_USABLE, 2), (LAST_USABLE - 14, 16)]
+        {
+            let cdb = scsi::read_write_10(opcode, lba, count).unwrap();
+            assert_eq!(d.transfer(&cdb), Err(Error::Refused(Refusal::Gate)), "{opcode:#x} {lba} {count}");
+        }
+        // More than the window, none at all, and the last whole window inside.
+        for count in [MAX_BLOCKS + 1, 0] {
+            let cdb = scsi::read_write_10(opcode, FIRST, count).unwrap();
+            assert_eq!(d.transfer(&cdb), Err(Error::Refused(Refusal::Gate)), "{opcode:#x} {count}");
+        }
+        assert!(d.transfer(&scsi::read_write_10(opcode, LAST_USABLE + 1 - MAX_BLOCKS as u64, MAX_BLOCKS).unwrap()).is_ok());
+    }
+    for lba in [FIRST - 1, LAST_USABLE + 1, 0, 1, 8, BLOCKS - 1] {
         assert_eq!(d.probe.read_one(lba), Err(Error::OutOfRange), "{lba}");
     }
-    let two = scsi::read_write_10(scsi::WRITE_10, FIRST, 2).unwrap();
-    assert_eq!(d.write_request(&two, &block), Err(Error::Refused(Refusal::Gate)));
-    let mut other = scsi::read_write_10(scsi::WRITE_10, FIRST, 1).unwrap();
-    other[0] = 0x8a; // WRITE(16)
-    assert_eq!(d.write_request(&other, &block), Err(Error::Refused(Refusal::Gate)));
-    assert_eq!(d.probe.write_one(&other, &block), Err(Error::Refused(Refusal::Gate)));
-    assert_eq!(writes(&r), []);
+    // Any other command: WRITE(16), WRITE SAME, a WRITE(10) with other bytes set.
+    for change in [|c: &mut Cdb| c[0] = 0x8a, |c: &mut Cdb| c[0] = 0x41, |c: &mut Cdb| c[1] = 0x08, |c: &mut Cdb| c[9] = 1] {
+        let mut cdb = scsi::read_write_10(scsi::WRITE_10, FIRST, 1).unwrap();
+        change(&mut cdb);
+        assert_eq!(d.transfer(&cdb), Err(Error::Refused(Refusal::Gate)), "{cdb:x?}");
+    }
+    assert_eq!(writes(&r), [(0, scsi::WRITE_10, LAST_USABLE + 1 - MAX_BLOCKS as u64, MAX_BLOCKS)]);
     d.stop().unwrap();
 }
 
@@ -211,7 +225,7 @@ fn the_block_protocol_serves_it() {
     assert_eq!(status(server.serve(&mut d, &request(3, 0, 0), 1)), 0);
     assert_eq!(status(server.serve(&mut d, &request(4, 5, 1), 13)), -22);
     d.stop().unwrap();
-    assert_eq!(writes(&r), [(0, scsi::WRITE_10, FIRST + 5), (0, scsi::SYNCHRONIZE_CACHE_10, 0)]);
+    assert_eq!(writes(&r), [(0, scsi::WRITE_10, FIRST + 5, 1), (0, scsi::SYNCHRONIZE_CACHE_10, 0, 0)]);
 }
 
 fn ext4(incompat: u32, last_mounted: &[u8]) -> Vec<u8> {

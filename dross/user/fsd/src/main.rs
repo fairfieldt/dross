@@ -1409,10 +1409,37 @@ fn close_client(client: Client, mapped: &mut [Mapped]) -> i64 {
     let _ = sys::close(client.ch);
     result
 }
+/// The block device through the broker: `disk-view` is a view whose rules name `%block-service`. The provider gives
+/// every connection a fresh channel, so an fsd started again finds the disk again. It may still be registering when
+/// this starts, so the connection is tried for a few seconds.
+fn connect_block(b: &Bootstrap) -> Option<Handle> {
+    use dross_rt::deadline::{Deadline, Duration};
+    use dross_rt::owned::OwnedHandle;
+    use dross_rt::protocol::{directory, schema};
+    let (view, name) = (b.handle("disk-view")?, b.value("block-service")?);
+    // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
+    let mut directory = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let give_up = sys::after_ms(10_000);
+    loop {
+        match directory.connect(name, schema::PROTOCOL_BLOCK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(3))) {
+            Ok(connection) => {
+                println!("disk: connected to {name}");
+                // The view stays open: this process may want to connect again.
+                core::mem::forget(directory);
+                return Some(connection.endpoint.into_raw());
+            }
+            Err(e) if sys::clock() >= give_up => {
+                println!("disk: {name}: {e:?}");
+                return None;
+            }
+            Err(_) => dross_rt::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
-    let (Some(block), service, files) = (b.handle("block"), b.handle("service"), b.handle("files")) else {
+    let (Some(block), service, files) = (b.handle("block").or_else(|| connect_block(&b)), b.handle("service"), b.handle("files")) else {
         return 1;
     };
     if service.is_none() && files.is_none() && b.handle("services").is_none() {

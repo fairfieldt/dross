@@ -494,63 +494,6 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             status => Err(Error::Status(status)),
         }
     }
-    /// One WRITE(10) of `bytes` (one block, at most SMALL_BYTES) to this probe's LUN. No gate: every caller checks
-    /// the command against its own fence first (userdata_disk's extent).
-    fn write_one(&mut self, cdb: &Cdb, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > SMALL_BYTES || cdb[0] != scsi::WRITE_10 {
-            return Err(Error::Refused(Refusal::Gate));
-        }
-        let p = self;
-        p.healthy()?;
-        if p.hci.read(reg::UTRLDBR) != 0 {
-            return p.fail(Error::NotRunning);
-        }
-        let request = upiu::command(0, p.lun.number(), Direction::ToDevice, bytes.len() as u32, cdb);
-        p.control.write(UCD, &request);
-        p.control.flush(UCD, 32);
-        p.control.write(RESPONSE, &[0; RESPONSE_BYTES]);
-        p.control.flush(RESPONSE, RESPONSE_BYTES);
-        // A CPU-owned source: cleaned once, never invalidated as a FromDevice destination would be.
-        p.control.write(SMALL, bytes);
-        p.control.flush(SMALL, SMALL_BYTES);
-        p.control.write(PRDT, &upiu::prd(p.control.device_address() + SMALL as u64, bytes.len() as u32));
-        p.control.flush(PRDT, upiu::PRD_BYTES);
-        p.control.write(
-            0,
-            &upiu::utrd(Direction::ToDevice, p.control.device_address() + UCD as u64, 512, RESPONSE_BYTES, 1024, 1),
-        );
-        p.control.flush(0, 128);
-        p.hci.write(reg::UTRLDBR, 1);
-        let end = p.hci.deadline(REQUEST_MS);
-        let mut complete = false;
-        for _ in 0..1_000_000 {
-            p.healthy()?;
-            if p.hci.read(reg::UTRLDBR) == 0 {
-                complete = true;
-                break;
-            }
-            if p.hci.expired(end) {
-                return p.fail(Error::Timeout);
-            }
-            p.hci.pause()
-        }
-        if !complete {
-            return p.fail(Error::Timeout);
-        }
-        p.control.invalidate(0, 128);
-        p.control.invalidate(RESPONSE, RESPONSE_BYTES);
-        let mut descriptor = [0; 32];
-        p.control.read(0, &mut descriptor);
-        if descriptor[8] & 15 != 0 {
-            return p.fail(Error::Ocs(descriptor[8] & 15));
-        }
-        let mut response = [0; RESPONSE_BYTES];
-        p.control.read(RESPONSE, &mut response);
-        if let Err(e) = scratch::completion(&response) {
-            return p.fail(e);
-        }
-        Ok(())
-    }
     /// SYNCHRONIZE CACHE(10) of this probe's whole LUN (LBA 0, count 0). No gate: callers check they wrote first.
     fn sync_unit(&mut self) -> Result<()> {
         let cdb = scsi::synchronize_cache();

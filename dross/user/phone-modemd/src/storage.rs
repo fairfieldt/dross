@@ -12,11 +12,12 @@
 //! Only one probe is ever attached, under `Ufs`'s lock.
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
-use dross_rt::{Handle, bootstrap::Bootstrap, pci::DmaSpace, println, sync::Mutex, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::DmaSpace, println, sync::Mutex, sys};
 use ufsd::{
     block::{BlockDevice, Channel, REQUEST_BYTES, Server},
     hci::Hci,
     native::{BlockChannel, Buffer, CpuWindow, Registers},
+    phone_block::WINDOW_BYTES,
     probe::{CONTROL_BYTES, Probe, scratch::ScratchWindow, userdata_disk::UserdataDisk},
 };
 
@@ -42,7 +43,7 @@ impl ScratchWindow for Window {
     }
 }
 
-type Disk = UserdataDisk<Registers, Buffer, Window>;
+type Disk = UserdataDisk<Registers, Buffer, Window, Buffer>;
 
 pub struct Ufs {
     /// Never dropped: a dropped Apps/UFS domain stays failed until restart, and the USB console's bank is beside it.
@@ -106,6 +107,10 @@ impl Ufs {
             let control = Buffer::new(&mut self.space, CONTROL_BYTES)
                 .inspect_err(|e| println!("modemd: disk: control memory {e:?}"))
                 .ok()?;
+            // A request's blocks, moved by one command; the client's window is copied to and from it.
+            let data = Buffer::new(&mut self.space, WINDOW_BYTES)
+                .inspect_err(|e| println!("modemd: disk: data memory {e:?}"))
+                .ok()?;
             let mut probe = match Probe::attach(Hci::new(registers), control) {
                 Ok(p) => p,
                 Err(e) => {
@@ -115,7 +120,7 @@ impl Ufs {
                 }
             };
             let opened = match probe.identify_lun0() {
-                Ok(_) => UserdataDisk::open(probe, window.clone()),
+                Ok(_) => UserdataDisk::open(probe, window.clone(), data),
                 Err(e) => Err((probe, e)),
             };
             match opened {
@@ -158,47 +163,110 @@ impl Ufs {
     }
 }
 
-/// Serves `channel` (fsd's `block`) from LUN 0's `userdata` partition on a thread of its own, until fsd goes away.
-pub fn serve(owner: Owner, channel: Handle) -> bool {
-    let window = match CpuWindow::new() {
-        Ok(w) => Window(Arc::new(w)),
-        Err(e) => {
-            println!("modemd: disk: no window {e:?}");
-            return false;
-        }
-    };
-    let thread = dross_rt::thread::spawn_with(
-        dross_rt::thread::Options { stack_bytes: 1 << 20, ..Default::default() },
-        move || {
-            let mut link = BlockChannel::new(channel, window.0.handle());
-            let mut server = Server::new();
-            let mut request = [0u8; REQUEST_BYTES];
-            while let Some(length) = link.receive(&mut request) {
-                let mut ufs = owner.lock();
-                let sent = match ufs.disk(&window) {
-                    Some(disk) => {
-                        let reply = server.serve(disk, &request, length);
-                        link.send(reply.as_bytes(), reply.window())
-                    }
-                    // EIO: nothing reached the disk.
-                    None => link.send(&(-5i64).to_le_bytes(), false),
-                };
-                drop(ufs);
-                if !sent {
-                    break;
-                }
+/// The disk's name on the service broker, and the protocol a client asks for.
+pub const SERVICE: &str = "block/userdata";
+
+/// Serves one client (fsd) on `channel` until it goes away, then flushes what it wrote, so that a client that died
+/// without FLUSH leaves nothing in the device's cache. A new client gets the window again.
+fn serve_client(owner: &Owner, window: &Window, channel: Handle) {
+    let mut link = BlockChannel::new(channel, window.0.handle());
+    let mut server = Server::new();
+    let mut request = [0u8; REQUEST_BYTES];
+    while let Some(length) = link.receive(&mut request) {
+        let mut ufs = owner.lock();
+        let sent = match ufs.disk(window) {
+            Some(disk) => {
+                let reply = server.serve(disk, &request, length);
+                link.send(reply.as_bytes(), reply.window())
             }
-            println!("modemd: disk: fsd has gone; the disk stays open until restart");
-        },
-    );
-    match thread {
+            // EIO: nothing reached the disk.
+            None => link.send(&(-5i64).to_le_bytes(), false),
+        };
+        drop(ufs);
+        if !sent {
+            break;
+        }
+    }
+    let mut ufs = owner.lock();
+    if let Some(disk) = ufs.disk.as_mut().filter(|d| d.dirty()) {
+        let flushed = disk.flush();
+        println!("modemd: disk: client gone; what it wrote flushed: {flushed:?}");
+    }
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> bool {
+    match dross_rt::thread::spawn_with(dross_rt::thread::Options { stack_bytes: 1 << 20, ..Default::default() }, run) {
         Ok(handle) => {
             let _ = handle.detach();
             true
         }
         Err(e) => {
-            println!("modemd: disk: no thread {e:?}");
+            println!("modemd: disk: no {name} thread {e:?}");
             false
         }
     }
+}
+
+fn window() -> Option<Window> {
+    CpuWindow::new().map(|w| Window(Arc::new(w))).inspect_err(|e| println!("modemd: disk: no window {e:?}")).ok()
+}
+
+/// Serves `channel` (fsd's `block`, an init channel) from LUN 0's `userdata` partition on a thread of its own, until
+/// fsd goes away. A restarted fsd can't reach it again: use `provide` for that.
+pub fn serve(owner: Owner, channel: Handle) -> bool {
+    let Some(window) = window() else { return false };
+    spawn("disk", move || {
+        serve_client(&owner, &window, channel);
+        println!("modemd: disk: fsd has gone; this channel serves no one else");
+    })
+}
+
+/// Registers the disk as `block/userdata` on the broker admin connection `admin` and serves each client the broker
+/// hands over, one at a time, on a thread of its own: a restarted fsd connects again and finds the disk as the last
+/// one left it. While a client is served, a new one waits (the broker gives it two seconds), so only a client whose
+/// predecessor has gone is taken.
+pub fn provide(owner: Owner, admin: OwnedHandle) -> bool {
+    use dross_rt::{
+        deadline::{Deadline, Duration},
+        owned::{self, Channel},
+        protocol::{directory, schema},
+    };
+    let Some(window) = window() else { return false };
+    let mut directory = directory::Client::new(admin);
+    let Ok((ours, theirs)) = Channel::pair() else { return false };
+    let registered = directory.register(
+        SERVICE,
+        schema::PROTOCOL_BLOCK,
+        directory::ENDPOINT_RIGHTS,
+        theirs.into_untyped(),
+        Deadline::from_now(Duration::from_secs(10)),
+    );
+    if let Err(e) = registered {
+        println!("modemd: disk: {SERVICE} not registered: {e:?}");
+        return false;
+    }
+    // The admin connection stays open for as long as the service exists.
+    core::mem::forget(directory);
+    // Raw across the spawn (owned handles stay on their thread), owned again inside it.
+    let provider = ours.into_untyped().into_raw();
+    spawn("disk", move || {
+        // SAFETY: this thread is the provider end's only holder from here on.
+        let provider = unsafe { OwnedHandle::from_raw(provider) };
+        let mut clients = 0u32;
+        loop {
+            let Ok(message) = owned::receive(provider.as_handle(), Deadline::FOREVER) else {
+                println!("modemd: disk: the broker has gone; {SERVICE} serves no one else");
+                return;
+            };
+            let Ok(offer) = directory::decode_offer(message) else { continue };
+            let Ok(reply) = directory::offer_reply(offer.id, 0) else { continue };
+            if owned::try_send(provider.as_handle(), reply).is_err() {
+                continue;
+            }
+            clients += 1;
+            println!("modemd: disk: client {clients} connected to {SERVICE}");
+            serve_client(&owner, &window, offer.endpoint.as_handle().as_raw());
+            drop(offer.endpoint);
+        }
+    })
 }
