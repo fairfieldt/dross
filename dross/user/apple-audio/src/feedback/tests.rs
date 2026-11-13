@@ -75,10 +75,10 @@ impl Client {
     }
 }
 #[test]
-fn finite_ledger_and_chunked_roundtrip() {
+fn recycling_ledger_and_chunked_roundtrip() {
     let (mut client, mut io, epoch) = fixture();
     let mut service = Service::modeled(epoch, Fake);
-    for ordinal in 0..4 {
+    for ordinal in 0..20 {
         let r = request(&mut client, &mut io, ordinal);
         let reply = service
             .process(&r.encode(), 1, client.samples(), || {
@@ -90,9 +90,8 @@ fn finite_ledger_and_chunked_roundtrip() {
             .unwrap();
         assert_eq!(decision.0.stamp, r.stamp);
     }
-    assert_eq!(client.custody().counts(), (4, 4));
-    assert!(client.publish_one(&mut io, 400_000_000).is_err());
-    assert!(client.custody().retained().is_some());
+    assert_eq!(client.custody().counts(), (20, 20));
+    assert!(client.custody().retained().is_none());
 }
 #[test]
 fn all_envelope_bytes_are_bound_and_partial_or_extra_messages_close() {

@@ -1,6 +1,7 @@
 //! The driver on dross. The kernel's USB power profile (7) puts the block in power, clocked and out of reset; this process then
 //! holds the controller, wrapper and PHY pages and a private Apps SMMU bank for stream 0x740, with its DMA memory Normal
-//! non-cacheable. The bank sits beside the Apps/UFS domain, which this process installs too when it is given the UFS grants.
+//! non-cacheable. The bank sits beside the Apps/UFS domain, which this process installs too when it is given the UFS grants,
+//! or with `%ufs-domain=OWNER` only if OWNER has not installed it within 5 s (`usb_bank`).
 //!
 //! With no `ethernet` channel it is the console: an ACM serial port carrying the kernel log, until the boot clock reaches
 //! `usb-until-ms`, then it takes itself off the bus and exits. Every step names itself on the screen before it runs, and a
@@ -13,12 +14,17 @@
 //! and WLAN scan the same way, on its own thread so the console keeps being served. USB session steps pause while it
 //! runs: the probe guard has one operation in flight at a time, and the flow's own windows (and WLFW's pets) are what
 //! the 6 ran under. They resume when it ends cleanly; after a failure that keeps DMA ownership, the bite ends the boot.
+//! `%ufs-check=modem-partition` (the Wi-Fi gate's grants and board data, but no firmware modules) reads the MBA, modem
+//! and wlanmdsp from the active slot's modem partition on LUN 4, has the kernel seal them, and runs the start-up from
+//! those copies through WLFW discovery, with no WLAN start.
 //! `%ufs-check=adsp-start` (with the ADSP grants and the `mdt` and `loads` modules) starts the ADSP as
 //! phone-adsp-startcheck does - power, PAS1 init, load, auth, ready, one APR GET_STATE - on its own thread, for a phone
 //! whose console is USB. It uses no UFS; the name is the side check's. `%ufs-check=amp-probe` does the same, then reads
 //! the 6T's TFA9894 revision register (the kernel's ADSP_SPEAKER_PROBE) and leaves the amplifier in reset.
 //! `%ufs-check=tone` does the ADSP start, then the kernel's fixed speaker test tone (ADSP_SPEAKER_TONE), which needs
 //! the Apps/UFS domain this process installs.
+//! `%ufs-check=battery` (with the three `resource/qcom-pmic-*-read` battery grants) prints the PMI8998 fuel gauge and
+//! charger state three times, a second apart, from PMIC reads only (driver/pmi8998-battery); it uses no UFS either.
 use crate::console::{Console, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
@@ -48,6 +54,20 @@ const UNTIL_MS_MAX: u64 = 13_000;
 const SESSION_TAIL_MS: u64 = 11_000;
 /// How often the session step runs: a pet needs 2 s since the last one, and a step must start with 2 s left.
 const STEP_MS: u64 = 500;
+
+/// A power lease, asked for again for up to 3 s while the coordinator or the boot guard is at another holder's turn
+/// (Busy, ShouldWait): a session has several programs acquiring as it starts.
+fn acquire(power: Handle) -> Result<Handle, dross_rt::Error> {
+    let give_up = sys::after_ms(3000);
+    loop {
+        match sys::platform_power_acquire(power) {
+            Err(dross_rt::Error::Busy | dross_rt::Error::ShouldWait) if sys::clock() < give_up => {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
 
 struct Region {
     base: u64,
@@ -211,6 +231,56 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
     boot.handle(name).ok_or(Error::Power(name))
 }
 
+/// How long the USB bank waits for the Apps/UFS domain another process installs (`%ufs-domain=OWNER`).
+const UFS_DOMAIN_WAIT_MS: u64 = 5_000;
+
+/// Takes the UFS lease and installs the Apps/UFS domain, dropping the lease after as the console always has; the
+/// domain stays for this process's life.
+fn install_ufs_domain(power: Handle, dma: Handle, group: u64) -> Result<(), Error> {
+    let _lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
+    step(
+        "Apps SMMU domain",
+        sys::raw(dross_rt::abi::sys::DMA_DOMAIN_CREATE, [dma.0 as u64, group, 0, 0, 0, 0])
+            .map_err(|_| Error::Power("Apps SMMU domain")),
+    )?;
+    Ok(())
+}
+
+/// The USB bank, which the kernel refuses (Busy) until the Apps/UFS domain it sits beside is installed. With
+/// `%ufs-domain=OWNER` another process (phone-modemd in the shell) installs that domain: wait for it, at most
+/// UFS_DOMAIN_WAIT_MS, then install it here with this process's own UFS grants, so the console never depends on
+/// the owner starting. The owner then finds the UFS lease or domain taken and goes without storage.
+fn usb_bank(boot: &Bootstrap, dma: Handle, group: u64) -> Result<DmaSpace, Error> {
+    let bank = || DmaSpace::platform(dma, group, 4096);
+    let first = bank();
+    let (Some(owner), Err(dross_rt::Error::Busy)) = (boot.value("ufs-domain"), &first) else {
+        return first.map_err(|_| Error::Power("USB SMMU bank"));
+    };
+    println!("usb: SMMU bank waits ({} s at most) for the Apps/UFS domain {owner} installs", UFS_DOMAIN_WAIT_MS / 1000);
+    let started = milliseconds();
+    loop {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+        let waited = milliseconds() - started;
+        match bank() {
+            Ok(space) => {
+                println!("usb: Apps/UFS domain from {owner} after {waited} ms");
+                return Ok(space);
+            }
+            Err(dross_rt::Error::Busy) if waited < UFS_DOMAIN_WAIT_MS => {}
+            Err(dross_rt::Error::Busy) => break,
+            Err(_) => return Err(Error::Power("USB SMMU bank")),
+        }
+    }
+    println!("usb: no Apps/UFS domain from {owner} in {} s; installing it here, without location", UFS_DOMAIN_WAIT_MS / 1000);
+    let (Some(power), Some(ufs_dma), Some(ufs_group)) =
+        (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
+    else {
+        return Err(Error::Power("UFS grants for the fallback"));
+    };
+    install_ufs_domain(power, ufs_dma, ufs_group)?;
+    bank().map_err(|_| Error::Power("USB SMMU bank"))
+}
+
 /// Everything up to Run/Stop: leases, SMMU bank, memory, wrapper, attach and PHY.
 fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDma>, Option<Ufs>), Error> {
     let table = step(
@@ -224,7 +294,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
         && boot.value("ufs-check").is_some()
     {
         // Kept, with its domain, for the side check after Run/Stop.
-        let lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
+        let lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
         let space = step(
             "Apps SMMU domain",
             DmaSpace::platform(dma, group, 4096).map_err(|_| Error::Power("Apps SMMU domain")),
@@ -232,19 +302,15 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
         ufs = Some(Ufs { _lease: lease, space });
     } else if let (Some(power), Some(dma), Some(group)) =
         (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
+        && boot.value("ufs-domain").is_none()
     {
-        let _lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
-        step(
-            "Apps SMMU domain",
-            sys::raw(dross_rt::abi::sys::DMA_DOMAIN_CREATE, [dma.0 as u64, group, 0, 0, 0, 0])
-                .map_err(|_| Error::Power("Apps SMMU domain")),
-        )?;
+        install_ufs_domain(power, dma, group)?;
     }
     let power = step("USB grants", required(boot, "resource/qcom-usb-power"))?;
     let usb_dma = step("USB grants", required(boot, "resource/qcom-usb-dma"))?;
     let group = step("USB grants", boot.value_u64("qcom-usb-dma-group").ok_or(Error::Power("qcom-usb-dma-group")))?;
     println!("usb: power");
-    let _lease = step("USB power", sys::platform_power_acquire(power).map_err(|_| Error::Power("USB power")))?;
+    let _lease = step("USB power", acquire(power).map_err(|_| Error::Power("USB power")))?;
     println!("usb: map");
     let mut qscratch = step("map", Region::map(boot, "resource/qcom-usb-qscratch", qcom::QSCRATCH_BASE, qcom::QSCRATCH_BYTES))?;
     let mut phy = step("map", Region::map(boot, "resource/qcom-usb-phy", qcom::QUSB2_BASE, qcom::QUSB2_BYTES))?;
@@ -252,7 +318,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", DmaSpace::platform(usb_dma, group, 4096).map_err(|_| Error::Power("USB SMMU bank")))?;
+    let mut space = step("USB SMMU bank", usb_bank(boot, usb_dma, group))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);
@@ -268,7 +334,8 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
 
 /// The side check named by `ufs-check`, on the domain this process installed. It blocks the console for its length
 /// (bounded by ufsd's own request and whole-operation limits); its lines wait in the kernel log and go out after it.
-fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
+/// The battery check instead comes back as steps for the console loop to run.
+fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<BatteryCheck> {
     let name = boot.value("ufs-check").unwrap_or("");
     println!("usb: UFS check {name} begins t={}ms", milliseconds() - started);
     if let Some(then) = match name {
@@ -278,16 +345,23 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         _ => None,
     } {
         adsp_start(boot, started, then);
-        return;
+        return None;
     }
-    let Some(ufs) = slot.as_mut() else { return };
+    if name == "battery" {
+        return BatteryCheck::start(boot);
+    }
+    let Some(ufs) = slot.as_mut() else { return None };
     if name == "wifi-gate" {
         wifi_gate(boot, slot, started);
-        return;
+        return None;
+    }
+    if name == "modem-partition" {
+        modem_partition(boot, slot, started);
+        return None;
     }
     if name != "nv-inventory" {
         println!("usb: UFS check {name}: unknown; nothing run");
-        return;
+        return None;
     }
     let outcome = match ufsd::native::Registers::sdm845(boot) {
         Ok(registers) => ufsd::inventory::lun5(registers, &mut ufs.space),
@@ -300,6 +374,68 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         RETAIN.store(true, Ordering::Release);
     }
     println!("usb: UFS check {name} ends {outcome:?} t={}ms", milliseconds() - started);
+    None
+}
+
+/// `%ufs-check=modem-partition`: the modem's firmware read from the active slot's modem partition on LUN 4 and
+/// sealed by the kernel (ufsd::modem_load), then the RMTFS/MSS/WLFW start-up from those copies to FW_READY and
+/// mission mode, with no WLAN start. On a thread of its own like the Wi-Fi gate. USB session steps keep running
+/// through the partition read, which takes no probe guard window, and pause only for the start-up, so its windows
+/// are the ones the Wi-Fi gate ran under.
+fn modem_partition(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
+    use ufsd::{modem_load, native::Registers, probe::NvStaging, rfsa::{self, Firmware, Inputs}};
+    let placeholder = Firmware { mba: Handle(0), bundle: Handle(0), wlan: Handle(0) };
+    let Some(inputs) = Inputs::with_firmware(boot, placeholder) else {
+        println!("usb: UFS check modem-partition: RMTFS, MSS, WLFW grants or board data missing; nothing run");
+        return;
+    };
+    if Firmware::from_boot(boot).is_some() {
+        println!("usb: UFS check modem-partition: the image carries firmware modules; nothing run");
+        return;
+    }
+    let staging = match NvStaging::allocate_native() {
+        Ok(v) => v,
+        Err(error) => {
+            println!("usb: UFS check modem-partition: staging {error:?}; nothing run");
+            return;
+        }
+    };
+    let Some(authority) = boot.handle("resource/qcom-mss-start") else { return };
+    let (Ok(reader), Ok(registers)) = (Registers::sdm845(boot), Registers::sdm845(boot)) else {
+        println!("usb: UFS check modem-partition: power/MMIO refused; nothing run");
+        return;
+    };
+    let Some(Ufs { _lease: lease, space }) = slot.take() else { return };
+    let thread = dross_rt::thread::spawn_with(
+        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
+        move || {
+            let mut space = space;
+            let read_at = milliseconds();
+            match modem_load::load(authority, reader, &mut space) {
+                Ok(firmware) => {
+                    println!("usb: modem-partition: firmware read and sealed in {} ms", milliseconds() - read_at);
+                    CHECKING.store(true, Ordering::Release);
+                    match rfsa::start(&inputs.firmware(firmware), staging, lease, registers, &mut space, retain_thread) {
+                        Some(running) => {
+                            println!("usb: modem-partition: PASS WLFW discovery from the partition's firmware");
+                            core::mem::forget(running);
+                        }
+                        None => println!("usb: modem-partition: no control buffer; nothing sent to UFS"),
+                    }
+                }
+                Err(e) => println!("usb: modem-partition: FAIL firmware {e}"),
+            }
+            core::mem::forget(space);
+            println!("usb: UFS check modem-partition ends t={}ms; session steps resume", milliseconds() - started);
+            CHECKING.store(false, Ordering::Release);
+        },
+    );
+    match thread {
+        Ok(handle) => {
+            let _ = handle.detach();
+        }
+        Err(error) => println!("usb: UFS check modem-partition: no thread {error:?}"),
+    }
 }
 
 /// The Wi-Fi gate on a thread of its own, which takes the UFS lease's domain with it and never gives it back.
@@ -361,6 +497,102 @@ enum After {
     /// The kernel's fixed speaker test tone.
     Tone,
 }
+/// PMIC reads through the kernel's three battery grants (`resource/qcom-pmic-{revid,charger,fg}-read`), in the order
+/// of `pmi8998_battery::GRANTS`.
+struct Pmic([Handle; 3]);
+impl pmi8998_battery::Reader for Pmic {
+    /// The call's error and the kernel's `LAST_FAILURE` word (kind << 32 | arbiter status).
+    type Error = (dross_rt::Error, u64);
+    fn read(&mut self, address: u16, out: &mut [u8]) -> Result<(), Self::Error> {
+        let read = pmi8998_battery::Read { address, bytes: out.len() as u8 };
+        let grant = pmi8998_battery::grant_for(read).ok_or((dross_rt::Error::InvalidArgs, 0))?;
+        let flat = (pmi8998_battery::SLAVE as u64) << 16 | address as u64;
+        match sys::pmic(self.0[grant], dross_rt::abi::pmic::READ, flat, out.len() as u64) {
+            Ok(value) => {
+                out.copy_from_slice(&value.to_le_bytes()[..out.len()]);
+                Ok(())
+            }
+            Err(error) => Err((error, sys::pmic(self.0[grant], dross_rt::abi::pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0))),
+        }
+    }
+}
+
+/// Samples the battery check takes, a second apart.
+const BATTERY_SAMPLES: u32 = 3;
+
+/// `%ufs-check=battery`: the read-only battery summary of driver/pmi8998-battery, PMIC reads only through the kernel's
+/// read grants; it writes no charger or gauge register. It runs as steps of the console loop, not on a thread of its
+/// own: the kernel records a program's line in the log ring only if the ring is free (`log_ring::user_line` takes it
+/// with `try_lock`), and the console thread holds the ring while it reads a record, so a line another thread logs at
+/// that moment never reaches the USB console. That is the likely loss of the OnePlus 6's verdict in
+/// results/oneplus-6/battery-20261112/console-1.log. The thread that reads the log cannot collide with its own lines.
+struct BatteryCheck {
+    pmic: Pmic,
+    taken: u32,
+    due_ms: u64,
+}
+impl BatteryCheck {
+    fn start(boot: &Bootstrap) -> Option<Self> {
+        let mut handles = [Handle(0); 3];
+        for (slot, (name, _, _)) in handles.iter_mut().zip(pmi8998_battery::GRANTS) {
+            let mut full = alloc::string::String::from("resource/");
+            full.push_str(name);
+            let Some(handle) = boot.handle(&full) else {
+                println!("usb: UFS check battery: {full} missing; nothing read");
+                return None;
+            };
+            *slot = handle;
+        }
+        Some(Self { pmic: Pmic(handles), taken: 0, due_ms: 0 })
+    }
+    /// One sample when one is due (32 PMIC reads, well under a millisecond). True once the check has ended.
+    fn step(&mut self, started: u64) -> bool {
+        use pmi8998_battery::decode::{Raw, Summary};
+        if milliseconds() < self.due_ms {
+            return false;
+        }
+        let sample = match pmi8998_battery::Sample::take(&mut self.pmic) {
+            Ok(sample) => sample,
+            Err(failure) => {
+                println!(
+                    "usb: UFS check battery: FAIL read {:04x}x{}: {:?} k{} s{:x} t={}ms",
+                    failure.read.address,
+                    failure.read.bytes,
+                    failure.error.0,
+                    failure.error.1 >> 32,
+                    failure.error.1 as u32,
+                    milliseconds() - started
+                );
+                return true;
+            }
+        };
+        self.taken += 1;
+        let n = self.taken;
+        let summary = Summary::decode(&sample);
+        println!("battery: sample {n} t={}ms", milliseconds() - started);
+        if n == 1 {
+            println!("battery: {}", summary.pmic_line());
+        }
+        println!("battery: {}", summary.gauge_line());
+        println!("battery: {}", summary.usb_line());
+        println!("battery: {}", summary.charger_line());
+        // Every register as read, for the record: REVID and gauge, CHGR, USBIN, MISC.
+        for range in [0..12, 12..20, 20..28, 28..pmi8998_battery::READS.len()] {
+            println!("battery: raw {}", Raw(&sample, range));
+        }
+        if let Some(problem) = summary.problem() {
+            println!("usb: UFS check battery: FAIL sample {n}: {} t={}ms", problem.name(), milliseconds() - started);
+            return true;
+        }
+        if n == BATTERY_SAMPLES {
+            println!("usb: UFS check battery: PASS {n} samples; {} t={}ms", summary.brief(), milliseconds() - started);
+            return true;
+        }
+        self.due_ms = milliseconds() + 1000;
+        false
+    }
+}
+
 /// The ADSP start on a thread of its own, then `then`. A failure may leave the DSP mid-start, so the thread then keeps
 /// its handles until reset, as phone-adsp-startcheck parks; on success the DSP keeps running until the reboot.
 fn adsp_start(boot: &Bootstrap, started: u64, then: After) {
@@ -434,10 +666,14 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         (Some(_), None) => Identity::console(macs),
         (None, Some(_)) => Identity::new(macs),
         (None, None) => return step("grants", Err(Error::Power("resource/system or ethernet"))),
-    };
+    }
+    .with_serial(boot.value("usb-serial"));
     // A console stops at usb-until-ms; the network alone runs until netd closes its channel.
-    let requested = system.map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX));
-    let session_ms = boot.value_u64("usb-session-ms");
+    // `usb-stay` 1 is a phone in normal use (the kernel feeds its own watchdog): the device stays on the bus for
+    // as long as the phone is up, whether or not a host is there, and comes back when one is plugged in again.
+    let stay = boot.value_u64("usb-stay") == Some(1);
+    let requested = system.filter(|_| !stay).map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX));
+    let session_ms = boot.value_u64("usb-session-ms").filter(|_| !stay);
     // Until the kernel has taken a first session step, the boot's own 13 s is all there is.
     let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
@@ -463,8 +699,16 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     // Session steps: None until the first answer, then whether the kernel admits them.
     let (mut session, mut next_step, mut live_steps, mut steps, mut next_report) = (None, 0, 0u64, 0u64, 10_000);
     let mut restarts = 0;
+    // The battery side check while it runs: one step each pass of the loop.
+    let mut battery: Option<BatteryCheck> = None;
     let result = loop {
         if until.is_some_and(|until| milliseconds() >= until) {
+            break Ok(());
+        }
+        // A phone in normal use restarts when the host on the cable asks: the console closes as at a deadline, and
+        // init, which waits on `done`, restarts the machine.
+        if stay && console.restart {
+            println!("usb: the host asked for a restart");
             break Ok(());
         }
         let moved = driver.poll().and_then(|events| {
@@ -523,7 +767,12 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
                     if !opened {
                         println!("usb: no host after {SIDE_CHECK_FALLBACK_MS} ms; the UFS check runs anyway");
                     }
-                    side_check(boot, &mut ufs, started);
+                    battery = side_check(boot, &mut ufs, started);
+                }
+                if let Some(check) = battery.as_mut()
+                    && check.step(started)
+                {
+                    battery = None;
                 }
                 if network.is_some() && linked != driver.link().up {
                     linked = !linked;
@@ -533,7 +782,7 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
                     let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
                 }
             }
-            Err(error) if error.is_recoverable() && restarts < RESTARTS => {
+            Err(error) if error.is_recoverable() && (restarts < RESTARTS || stay) => {
                 println!("usb: restarting after {error:?}");
                 restarts += 1;
                 if let Err(error) = driver.restart() {
@@ -596,6 +845,11 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         Ok(()) => Err(Error::Run),
         Err(error) => Err(error),
     }
+}
+
+/// `usb-stay`: the console has no deadline, so its end is the host's restart request and nothing else.
+pub fn stays(boot: &Bootstrap) -> bool {
+    boot.value_u64("usb-stay") == Some(1)
 }
 
 /// Gives the host up to DRAIN_MS to read what is queued, the source's newest lines included.

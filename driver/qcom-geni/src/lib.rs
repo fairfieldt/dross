@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Powered, exclusive GENI FIFO I2C and Synaptics RMI4 input foundations.
+//! Powered, exclusive GENI FIFO I2C and UART, and Synaptics RMI4 input foundations.
 //! No function obtains a physical mapping, enables a rail, or loads firmware.
 #![cfg_attr(not(test), no_std)]
 pub mod i2c;
 pub mod rmi4;
+pub mod uart;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

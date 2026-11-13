@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build the M2 GPU compositor, oscar-windowd-gpu, against static Honeykrisp.
+"""Build the M2 GPU compositor, oscar-windowd-gpu, and its check, oscar-vkcheck, against static Honeykrisp.
 
 Builds the native C runtime, Honeykrisp (toolchain/mesa/build-asahi.py) and its native Zink tree
 (toolchain/mesa/zink/build.py) under this checkout's target/apple-m2/, then the compositor with
 toolchain/build.py. The Mesa builds reuse their trees; their records go to --evidence, a new directory
-outside target/ (default results/hallow-gpu/<UTC time>). Prints the compositor's path last.
+outside target/ (default results/hallow-gpu/<UTC time>). Prints the check's and the compositor's paths last.
 """
 import argparse
 from datetime import datetime, timezone
@@ -45,8 +45,9 @@ def main():
          '--jobs', str(args.jobs)])
     env = dict(os.environ, DROSS_AGX_MESA_ROOT=str(mesa), DROSS_HONEYKRISP_ROOT=str(zink),
                DROSS_HONEYKRISP_RECORD=str(evidence / 'zink/build.json'))
-    run(['python3', build, '--arch', 'aarch64', HERE / 'Cargo.toml', '--bin', 'oscar-windowd-gpu'], env)
-    print(sdk / 'build/aarch64-unknown-dross/release/oscar-windowd-gpu')
+    run(['python3', build, '--arch', 'aarch64', HERE / 'Cargo.toml', '--bin', 'oscar-windowd-gpu', '--bin', 'oscar-vkcheck'], env)
+    for name in ['oscar-vkcheck', 'oscar-windowd-gpu']:
+        print(sdk / 'build/aarch64-unknown-dross/release' / name)
 
 
 if __name__ == '__main__':
