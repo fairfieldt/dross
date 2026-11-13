@@ -5,13 +5,18 @@
 //! - Keys are debounced (`Keys`); a key already held when the worker starts produces no press, and its first release is
 //!   swallowed, because the receiver refuses a release of a key it never saw go down.
 //! - The slider is a state: the first reading is sent at once as the seed (sequence 1); after that a change is sent only
-//!   once the pins have held the new reading for `SLIDER_STABLE_MS`, so the moments between positions (no pin low, or two)
-//!   do not appear. A reading that stays unreadable is reported as `Unknown`.
+//!   once the pins have held the new reading long enough: `SLIDER_POSITION_MS` for a position, `SLIDER_UNKNOWN_MS` for no
+//!   pin or several low. The moments between positions are therefore not reported, and a quick pass through an end
+//!   position is (buttonsd-selftest-7: the top position was only ever reported as unknown, where the pins at rest read it
+//!   cleanly, so it was probably crossed faster than the old 30 ms hold).
 use crate::ipc::{Payload, Record, SliderState};
 use crate::{Keys, Raw, decode_slider};
 
-/// How long the slider pins must hold a reading before it is reported (the switch moves in a few milliseconds).
-pub const SLIDER_STABLE_MS: u32 = 30;
+/// How long the slider pins must hold a position before it is reported: two polls, enough to ride out contact bounce.
+pub const SLIDER_POSITION_MS: u32 = 10;
+/// How long a reading with no pin low, or several, must hold before it is reported as unknown: the switch passes through
+/// it between positions, so it must outlast any ordinary move.
+pub const SLIDER_UNKNOWN_MS: u32 = 100;
 /// At most one record per key and one for the slider from a single poll.
 pub const MAX_PER_POLL: usize = 4;
 
@@ -35,7 +40,8 @@ impl SliderTracker {
             self.candidate = state;
             self.since = now_ms;
         }
-        if self.candidate != self.reported && now_ms.wrapping_sub(self.since) >= SLIDER_STABLE_MS {
+        let hold = if self.candidate == SliderState::Unknown { SLIDER_UNKNOWN_MS } else { SLIDER_POSITION_MS };
+        if self.candidate != self.reported && now_ms.wrapping_sub(self.since) >= hold {
             self.reported = self.candidate;
             return Some(self.reported);
         }
