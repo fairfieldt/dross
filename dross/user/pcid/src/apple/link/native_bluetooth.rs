@@ -160,6 +160,65 @@ fn place_bar(config: u64, offset: u64, bus: u32, limit: u64) -> Result<u64, Erro
     Ok(size)
 }
 
+/// Function set-up after link training: reset, BARs, the root port's memory
+/// window, the requester's DART route and COMMAND. It holds no state, so the
+/// same call re-applies everything after the chip has been power cycled;
+/// firmware start is separate (`run`).
+pub(super) fn configure(config: u64, port: u64, root: u64) -> Result<(), Error> {
+    if io::read32(config) != IDENTITY {
+        println!("apple-pcie-link: Bluetooth identity {:#x}", io::read32(config));
+        return Err(Error::NotFound);
+    }
+    // pci_reset_function: a function-level reset where the device offers one.
+    let mut at = io::read32(config + 0x34) & 0xfc;
+    let mut hops = 0;
+    while at != 0 && hops < 48 && io::read32(config + at as u64) & 0xff != 0x10 {
+        at = (io::read32(config + at as u64) >> 8) & 0xfc;
+        hops += 1;
+    }
+    let flr = at != 0 && hops < 48 && io::read32(config + at as u64 + 4) & (1 << 28) != 0;
+    if flr {
+        let control = io::read32(config + at as u64 + 8) as u16;
+        // SAFETY: Device Control in the owned Bluetooth ECAM page.
+        unsafe { store16(config + at as u64 + 8, control | 1 << 15) };
+    }
+    println!("apple-pcie-link: Bluetooth express capability at {at:#x}, function reset={flr}");
+    // The device crashes if its BARs are touched within about 50 ms of the reset.
+    dross_rt::thread::sleep(Duration::from_millis(100));
+    if io::read32(config) != IDENTITY {
+        return Err(Error::NotFound);
+    }
+    let bar0_size = place_bar(config, 0x10, BAR0_BUS, BT_WINDOWS[2].2)?;
+    let bar2_size = place_bar(config, 0x18, BAR2_BUS, BT_WINDOWS[1].2)?;
+    if bar0_size < 0x8000 || bar2_size < 0x400000 {
+        return Err(Error::NotSupported);
+    }
+    io::write32(root + 0x20, ROOT_MEMORY);
+    io::device_fence();
+    // apple_pcie_add_device: the Bluetooth requester (bus 1, 00.1) shares DART stream 0.
+    // Its own entry again after a power cycle, else the first free one.
+    let entry = |i: &u64| io::read32(port + apple::RID2SID as u64 + 4 * i);
+    let slot = (0..apple::RID2SID_ENTRIES as u64)
+        .find(|i| entry(i) == (1 << 31) | 0x101)
+        .or_else(|| (0..apple::RID2SID_ENTRIES as u64).find(|i| entry(i) & (1 << 31) == 0))
+        .ok_or(Error::NoResources)?;
+    io::write32(port + apple::RID2SID as u64 + 4 * slot, (1 << 31) | 0x101);
+    io::device_fence();
+    let route = io::read32(port + apple::RID2SID as u64 + 4 * slot);
+    // Memory decoding and bus mastering, INTx off: completions are polled.
+    // SAFETY: COMMAND in the owned Bluetooth ECAM page.
+    unsafe { store16(config + 4, 6 | 1 << 10) };
+    println!(
+        "apple-pcie-link: Bluetooth BAR0 {bar0_size:#x} at {BAR0_BUS:#x}, BAR2 {bar2_size:#x} at {BAR2_BUS:#x}; root memory={:#x} RID2SID[{slot}]={route:#x} command={:#x}",
+        io::read32(root + 0x20),
+        io::read32(config + 4) & 0xffff
+    );
+    if route != (1 << 31) | 0x101 || io::read32(root + 0x20) != ROOT_MEMORY {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
 impl<P: PinCtrl> Native<P> {
     /// Maps the Bluetooth DMA region. The kernel's map check needs both
     /// functions' inherited configuration, so this precedes every BAR, route
@@ -213,54 +272,7 @@ impl<P: PinCtrl> Native<P> {
         let bar2_window = windows.pop().unwrap();
         let config = Mapped::map(windows.pop().unwrap(), BT_WINDOWS[0].1, BT_WINDOWS[0].2)?.address;
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
-        if io::read32(config) != IDENTITY {
-            println!("apple-pcie-link: Bluetooth identity {:#x}", io::read32(config));
-            return Err(Error::NotFound);
-        }
-        // pci_reset_function: a function-level reset where the device offers one.
-        let mut at = io::read32(config + 0x34) & 0xfc;
-        let mut hops = 0;
-        while at != 0 && hops < 48 && io::read32(config + at as u64) & 0xff != 0x10 {
-            at = (io::read32(config + at as u64) >> 8) & 0xfc;
-            hops += 1;
-        }
-        let flr = at != 0 && hops < 48 && io::read32(config + at as u64 + 4) & (1 << 28) != 0;
-        if flr {
-            let control = io::read32(config + at as u64 + 8) as u16;
-            // SAFETY: Device Control in the owned Bluetooth ECAM page.
-            unsafe { store16(config + at as u64 + 8, control | 1 << 15) };
-        }
-        println!("apple-pcie-link: Bluetooth express capability at {at:#x}, function reset={flr}");
-        // The device crashes if its BARs are touched within about 50 ms of the reset.
-        dross_rt::thread::sleep(Duration::from_millis(100));
-        if io::read32(config) != IDENTITY {
-            return Err(Error::NotFound);
-        }
-        let bar0_size = place_bar(config, 0x10, BAR0_BUS, BT_WINDOWS[2].2)?;
-        let bar2_size = place_bar(config, 0x18, BAR2_BUS, BT_WINDOWS[1].2)?;
-        if bar0_size < 0x8000 || bar2_size < 0x400000 {
-            return Err(Error::NotSupported);
-        }
-        io::write32(root + 0x20, ROOT_MEMORY);
-        io::device_fence();
-        // apple_pcie_add_device: the Bluetooth requester (bus 1, 00.1) shares DART stream 0.
-        let slot = (0..apple::RID2SID_ENTRIES as u64)
-            .find(|i| io::read32(port + apple::RID2SID as u64 + 4 * i) & (1 << 31) == 0)
-            .ok_or(Error::NoResources)?;
-        io::write32(port + apple::RID2SID as u64 + 4 * slot, (1 << 31) | 0x101);
-        io::device_fence();
-        let route = io::read32(port + apple::RID2SID as u64 + 4 * slot);
-        // Memory decoding and bus mastering, INTx off: completions are polled.
-        // SAFETY: COMMAND in the owned Bluetooth ECAM page.
-        unsafe { store16(config + 4, 6 | 1 << 10) };
-        println!(
-            "apple-pcie-link: Bluetooth BAR0 {bar0_size:#x} at {BAR0_BUS:#x}, BAR2 {bar2_size:#x} at {BAR2_BUS:#x}; root memory={:#x} RID2SID[{slot}]={route:#x} command={:#x}",
-            io::read32(root + 0x20),
-            io::read32(config + 4) & 0xffff
-        );
-        if route != (1 << 31) | 0x101 || io::read32(root + 0x20) != ROOT_MEMORY {
-            return Err(Error::Busy);
-        }
+        configure(config, port, root)?;
         let bus = BluetoothBus {
             config,
             bar2: Mapped::map(bar2_window, BT_WINDOWS[1].1, BT_WINDOWS[1].2)?,
