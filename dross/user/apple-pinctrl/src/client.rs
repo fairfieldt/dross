@@ -30,6 +30,13 @@ impl Client {
             lost: false,
         })
     }
+    /// For a restarted service on the same init-held endpoint: the server
+    /// answers only request IDs above the last it saw, so start from the clock.
+    pub fn resumed(channel: Handle) -> Result<Self, Error> {
+        let mut client = Self::new(channel)?;
+        client.sequence = dross_rt::sys::clock();
+        Ok(client)
+    }
     pub fn lost(&self) -> bool {
         self.lost
     }

@@ -157,7 +157,7 @@ def main():
             # Someone has to press the power button; allow 20 minutes for it.
             while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS + 1200:
                 ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
-                if any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
+                if any(name == args.port and installed_proxy(desc) for name, desc in ports):
                     metadata.update(recovered=True, power_on_seconds=time.monotonic() - started, recovered_ports=ports)
                     print(f'Installed m1n1 returned after the power button, {metadata["power_on_seconds"]:.0f}s', flush=True)
                     break

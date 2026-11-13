@@ -1,0 +1,6 @@
+# TOOLKIT.md's text rules: a scalar isn't a character, and case depends on the language.
+disallowed-methods = [
+    { path = "str::chars", reason = "use grapheme clusters from oscar_text::clean, or say why scalars are right" },
+    { path = "str::to_uppercase", reason = "case changes go through oscar-intl" },
+    { path = "str::to_lowercase", reason = "case changes go through oscar-intl" },
+]

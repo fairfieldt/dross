@@ -46,7 +46,8 @@ def tables(arch):
         'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
         'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
         'oscar-doom': (None, musl),
-        'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
+        # Native, on the Vulkan driver module the machine grants: one binary per architecture.
+        'oscar-quake': ((desktop / 'quake/build-native.py', '--arch', arch), dross / f'toolchain/target/build/{arch}-unknown-dross/release'),
         'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
         'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
         'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
@@ -54,6 +55,8 @@ def tables(arch):
         'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
         # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
         'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
+        # Servo, built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here.
+        'oscar-browser-window': (None, desktop / 'browser/target/m2'),
     }
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
@@ -70,11 +73,12 @@ def tables(arch):
         'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
     }
     unbuilt = {}
+    if arch != 'aarch64':
+        unbuilt['oscar-browser-window'] = 'Servo is built only for AArch64 so far (browser/tools/build-m2.py)'
     if arch != 'x86_64':
         # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
         # image (aarch64/build-desktop.py) builds Doom, Quake and Python for itself on a Linux host; nothing here does.
         for name, why in [('oscar-doom', 'built outside this tool, for x86_64'),
-                          ('oscar-quake', 'quake/build-musl.sh builds for x86_64'),
                           ('oscar-quake-wgpu', 'quake-wgpu/build-native.py builds for x86_64'),
                           ('oscar-quake-session', 'built with oscar-quake-wgpu, for x86_64'),
                           ('oscar-quakeserver', 'quake-wgpu/server/build-musl.sh builds for x86_64'),
@@ -162,6 +166,9 @@ def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if isinstance(build, Path):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
+    elif build and isinstance(build[0], Path):
+        # A build script and its arguments.
+        subprocess.run([sys.executable, *map(str, build)], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
@@ -177,6 +184,11 @@ def built(name, build, directory, *, env=None):
 def put(host, path, content, keep=False, mode=None):
     """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
     digest = hashlib.sha256(content).hexdigest()
+    # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
+    # the launcher reads the file it names.
+    # BusyBox readlink -f fails when the link's file doesn't exist yet, as on a first shipping: the links here are
+    # absolute and one level deep, so plain readlink names the file.
+    path = remote(host, f'if [ -L {path} ]; then readlink {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
     folder, name = path.rsplit('/', 1)
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
@@ -191,6 +203,35 @@ def put(host, path, content, keep=False, mode=None):
     chmod = f'chmod {mode} {new} && ' if mode else ''
     remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
     return True
+
+
+def user_files(host):
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
+    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
+    for path in ['/disk/dross-m2/home', '/disk/home']:
+        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+            return path
+    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+
+
+def ship_data(host, app, directory):
+    """An app's data into its folder of the user's files, as the catalog says (`data = {folder, from, into}`) and as
+    app_catalog.install_data() puts it when an image builds the user's files: `--data quake DIR` copies DIR to
+    Quake/id1. Files already there and the same are left alone; nothing there is removed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import app_catalog
+    data = app_catalog.load()['apps'].get(app, {}).get('data')
+    if not data:
+        sys.exit(f'{app}: the catalog gives it no data')
+    source = Path(directory).expanduser().resolve()
+    files = sorted(p for p in source.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(source).parts))
+    if not files:
+        sys.exit(f'{source}: no files')
+    root = f'{user_files(host)}/{data["folder"]}/{data["into"]}'
+    changed = 0
+    for path in files:
+        changed += put(host, f'{root}/{path.relative_to(source).as_posix()}', path.read_bytes())
+    print(f'{app}: {changed} of {len(files)} files shipped to {root}.')
 
 
 def built_service(name, machine):
@@ -401,13 +442,16 @@ def main():
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
+                      help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
+                           "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools or args.restart):
-        parser.error('name a program, or use --apps, --system, --tools or --restart')
+    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -429,6 +473,9 @@ def main():
         return
     if args.restart:
         restart_service(args.host, args.restart, args.file)
+        return
+    if args.data:
+        ship_data(args.host, *args.data)
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

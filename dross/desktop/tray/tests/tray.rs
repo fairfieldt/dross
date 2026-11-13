@@ -543,3 +543,40 @@ fn volume_icon_and_panel() {
     assert_eq!(find(&mut ui, Role::Slider, "Volume").value, "20");
     assert_eq!(panel.handle(&mut ui, Event::WindowFocus(false)), Outcome::Close);
 }
+
+#[test]
+fn microphone_monitor_asks_once_then_watches_and_shows_only_while_in_use() {
+    use audiod::capture::{CAPTURE_STATE, CAPTURE_WATCH, Endpoint, Reply, Request};
+    use oscar_tray::microphone::Monitor;
+    let said = |id, status, capturing| Reply { status, id, frames: 0, channels: 3, capturing, dropped: 0, rate: 48_000 }.encode();
+    let mut monitor = Monitor::default();
+    assert!(monitor.idle(0) && !monitor.in_use());
+    let first = Request::check(&monitor.request(1000), 0, Endpoint::Monitor, 1000).expect("a request the service accepts");
+    assert_eq!(first.op, CAPTURE_STATE);
+    assert!(!monitor.idle(1001));
+    assert!(monitor.answer(&said(first.id, 0, 0)));
+    assert_eq!((monitor.capturing(), monitor.in_use()), (Some(0), false));
+    // From then on it asks to be told of a change from what it saw.
+    let watch = Request::check(&monitor.request(2000), 0, Endpoint::Monitor, 2000).unwrap();
+    assert_eq!((watch.op, watch.value), (CAPTURE_WATCH, 0));
+    assert!(!monitor.answer(&said(watch.id + 5, 0, 1)), "not the awaited answer");
+    assert!(monitor.answer(&said(watch.id, 0, 1)));
+    assert!(monitor.in_use());
+    let watch = Request::check(&monitor.request(3000), 0, Endpoint::Monitor, 3000).unwrap();
+    assert_eq!(watch.value, 1);
+    // An answer with samples isn't one this endpoint gives.
+    let mut long = said(watch.id, 0, 0).to_vec();
+    long.extend_from_slice(&[0; 4]);
+    assert!(!monitor.answer(&long));
+    assert!(monitor.answer(&said(watch.id, 0, 0)));
+    assert!(!monitor.in_use());
+    // An unanswered watch is asked again only after its time and some more; a refusal hides the indicator.
+    let lost = Request::check(&monitor.request(10_000), 0, Endpoint::Monitor, 10_000).unwrap();
+    assert!(!monitor.idle(10_000 + 2_000_000_000) && monitor.idle(10_000 + 3_000_000_000));
+    let next = Request::check(&monitor.request(4_000_000_000), 0, Endpoint::Monitor, 4_000_000_000).unwrap();
+    assert!(!monitor.answer(&said(lost.id, 0, 2)));
+    assert!(monitor.answer(&said(next.id, -1, 2)));
+    assert_eq!((monitor.capturing(), monitor.in_use()), (None, false));
+    let icon = icons::microphone();
+    assert!(icon.contains(&0xa02020) && dark(&icon) > 20 && icon[0] == icons::FACE);
+}
