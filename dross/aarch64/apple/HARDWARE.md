@@ -303,9 +303,11 @@ Remaining baseline acceptance:
   `results/apple-m2/m2-dcp/probe-3g/run-1`, `mode-state-1/run-1`.
   The window server's `scanout` channel presents through those swaps, so a
   GPU-rendered frame is scanned out with no CPU copy: oscar-windowd-gpu on
-  Honeykrisp imports the DCP surface and presented through IOMFB for a 60 s
-  desktop session without faults (`gpu-iomfb-1/run-1`), and the standard
-  desktop still boots with apple-dcpd in it (`merge-aa4ba34c/desktop-1`).
+  Honeykrisp imports the DCP surface and presents through IOMFB for a 60 s
+  desktop session at scale 2 without faults, with IOMFB as apple-dcpd's only
+  path (`m2/dcp` b18bcba3, `confirm-b18bcba3/gpu-1`; headless start, swaps and
+  restore in `confirm-b18bcba3/headless-1`), and the standard desktop still
+  boots with apple-dcpd in it (`merge-aa4ba34c/desktop-1`).
   iBoot's display service also drove scanout (`probe-2c/run-1`) and was removed
   once IOMFB covered it.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
