@@ -335,6 +335,15 @@ bytes x 10 / baud (355.6 ms at 115200, 12.8 ms at 3.2 Mbaud), which measures the
 clock; with the reader paused, no overrun and the transmitter stalls (automatic RTS in loopback),
 or a note that loopback cannot show it.
 
+Result, bt-stage3-1 (stages 3-5 in one boot, `results/oneplus-6/bluetooth-20261112/
+bt-stage3-boot-1`): votes, rails, inventory, pins, attach and the 7.3728 MHz RCG write were as
+expected. The 8-byte loopback transmit at 115200 with flow never finished (cause not known; no
+state was printed), loopback off was refused Busy by UART_LINE's transmit check (not by the
+register list), and nothing could end the command, so start-up and shutdown were refused too and
+no power byte was sent. Since then, loopback off and a flush (UART_SEND flush 1, which qca-bt
+sends before each power byte, as `qca_send_power_pulse`) cancel an unfinished transmit, every
+refusal prints its call and reason, and the loopback check is off unless `%bt-loopback=1`.
+
 ### Stage 4: first contact (3 boots)
 
 Purpose: rails, power bytes, version. Still 115200 only.
