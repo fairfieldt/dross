@@ -718,7 +718,7 @@ impl Owner {
                     );
                     // Rate-match the sample clock to the system clock: each stamp is
                     // nominal, so a lag that only grew (slow clock) would reach the
-                    // model's 20 ms decision budget after about two hours, and a lead
+                    // model's decision budget (then 20 ms) after about two hours, and a lead
                     // (fast clock) the 30 ms bound after about six. The rate words
                     // change in place; the divider and enable stay as they are.
                     let switch = if nco_slow { min_late > LATE_HIGH_NS } else { min_late < LATE_LOW_NS };
