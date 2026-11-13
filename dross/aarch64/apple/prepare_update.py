@@ -62,6 +62,28 @@ def sha(path):
     return digest.hexdigest()
 
 
+def same_graph(tools, desktop, boot_bin):
+    """The packaged bundle is the builder's, module for module, except the packaging-time boot-epoch it drops: the
+    installed boot adds the gate marker and nothing to the graph."""
+    sys.path.insert(0, str(HERE))
+    import standalone
+    from m1n1_installed import MARKER
+    m1n1 = (tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
+    dtb = (tools / 't8112-j413.dtb').read_bytes()
+    data = boot_bin.read_bytes()
+    at = len(m1n1) + len(MARKER) + len(dtb)
+    if data[:len(m1n1)] != m1n1 or data[at:at + len(standalone.INITRAMFS)] != standalone.INITRAMFS:
+        raise SystemExit('unexpected boot.bin layout')
+    at += len(standalone.INITRAMFS)
+    size = int.from_bytes(data[at:at + 4], 'little')
+    packaged = dict(standalone.unpack(data[at + 4:at + 4 + size]))
+    built = dict(standalone.unpack((desktop / 'desktop.bundle').read_bytes()))
+    built.pop('boot-epoch', None)
+    if packaged != built:
+        changed = sorted(name for name in packaged.keys() | built.keys() if packaged.get(name) != built.get(name))
+        raise SystemExit('packaged bundle differs from the builder\'s: ' + ', '.join(changed))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--tools', type=Path, required=True, help='host-setup.py output for stage 2')
@@ -76,6 +98,7 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
                     '--out', work, '--installed'], check=True)
+    same_graph(a.tools, a.desktop, work / 'boot.bin')
     shutil.copyfile(work / 'boot.bin', out / 'boot.bin')
     shutil.rmtree(work)
     for name, text in (('update-boot.sh', UPDATE), ('rollback-boot.sh', ROLLBACK)):
