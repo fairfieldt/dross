@@ -10,9 +10,7 @@
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
-//! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
-//! status services of its `services` view, an optional `wifi` view holding `wifi/control`, and an optional `volume`, the
-//! audio service's control endpoint.
+//! See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -29,13 +27,13 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY, LAUNCHER_TRAY,
+    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -287,13 +285,6 @@ impl App {
         }
     }
 }
-/// The taskbar's status icons: what `oscar-tray` may ask for, of what this desktop's view of the broker holds. The
-/// user's files are for the desktop's settings, such as the clock's time zone.
-const TRAY: &str = "oscar-tray";
-const TRAY_SERVICES: &[(&str, u32)] =
-    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES),
-      // Whether a microphone is in use: the count of programs capturing, never audio.
-      ("microphone/state", PROTOCOL_MICROPHONE)];
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
@@ -304,10 +295,6 @@ struct Desktop<'a> {
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
-    /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
-    grants_wifi: Option<Handle>,
-    /// The system volume's control endpoint, where the session gives one, until the tray has it.
-    grants_volume: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -1037,67 +1024,6 @@ impl Desktop<'_> {
         Ok(())
     }
 
-    /// Starts the status tray, where there is one and something for it to show. It gets a view of the broker
-    /// holding only the status services this desktop has, and a private channel to the window server.
-    fn start_tray(&mut self) -> Result<(), Error> {
-        let shipped = self.shipped(TRAY);
-        let Some(image) = shipped.or(self.b.handle("module/oscar-tray")) else { return Ok(()) };
-        let result = self.run_tray(image);
-        if let Some(memory) = shipped {
-            let _ = sys::close(memory);
-        }
-        result
-    }
-    fn run_tray(&mut self, image: Handle) -> Result<(), Error> {
-        let until = || Deadline::from_now(Duration::from_secs(10));
-        let mut view = None;
-        if let Some(broker) = self.services.as_mut() {
-            let rules: Vec<_> = broker
-                .list(until())
-                .map_err(|_| Error::NoResources)?
-                .into_iter()
-                .filter(|rule| TRAY_SERVICES.iter().any(|(name, protocol)| rule.name == *name && rule.protocol == *protocol))
-                .collect();
-            if !rules.is_empty() {
-                view = broker.delegate(&rules, until()).map_err(|_| Error::NoResources)?.into_endpoint();
-            }
-        }
-        // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
-        let wifi = self.grants_wifi.take();
-        // The audio service's control endpoint, which sets the system volume and nothing else.
-        let volume = self.grants_volume.take();
-        if view.is_none() && wifi.is_none() && volume.is_none() {
-            return Ok(());
-        }
-        let (ours, theirs) = sys::channel_create()?;
-        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_TRAY, &[theirs]) {
-            let _ = sys::close(ours);
-            let _ = sys::close(theirs);
-            return Err(error);
-        }
-        let mut boot = Builder::default().handle("tray", ours);
-        if let Some(view) = view {
-            boot = boot.handle("services", view.into_raw());
-        }
-        if let Some(wifi) = wifi {
-            boot = boot.handle("wifi", wifi);
-        }
-        if let Some(volume) = volume {
-            boot = boot.handle("volume", volume);
-        }
-        if let Some(locale) = self.b.value("locale") {
-            boot = boot.value("locale", locale);
-        }
-        for (name, handle) in &self.b.handles {
-            if name.starts_with("file/") {
-                boot = boot.handle(name, sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?);
-            }
-        }
-        self.running.push(bootstrap::spawn(image, TRAY, boot, u64::MAX)?);
-        println!("launcher: started {TRAY}");
-        Ok(())
-    }
-
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
@@ -1233,8 +1159,6 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
-        grants_wifi: b.handle("wifi"),
-        grants_volume: b.handle("volume"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")
@@ -1250,9 +1174,6 @@ fn main(bootstrap: Handle) -> i32 {
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());
-    if let Err(error) = desktop.start_tray() {
-        println!("launcher: {TRAY} didn't start: {error:?}");
-    }
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
     for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
         let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();

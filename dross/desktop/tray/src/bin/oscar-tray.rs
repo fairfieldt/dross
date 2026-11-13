@@ -1,5 +1,8 @@
-//! oscar-tray: the taskbar's status icons. The launcher starts it. Bootstrap: `tray`, its private channel to the
-//! window server (`ICON`, `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
+//! oscar-tray: the taskbar's status icons. Init runs it as a service (`service oscar-tray ...` in init.conf,
+//! user/init/src/service.rs), so a new build shipped to a running machine replaces it: it leaves when asked on
+//! `service/stop`, keeping nothing that isn't already on the disk, and init starts the new one on the same channels.
+//! Bootstrap: `tray`, its channel to the window server, which stays open across its runs (`CLER`, `ICON`, `ZONE`,
+//! `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
 //! `wifi/control`, `power`, `net/connect`, `files` and `microphone/state`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
 //! endpoint;
 //! fonts as `file/NAME`; value `locale`.
@@ -53,6 +56,8 @@ const TRAY_BIT: u64 = 63;
 const VOLUME_BIT: u64 = 62;
 /// And the microphone monitor's through this one.
 const MICROPHONE_BIT: u64 = 61;
+/// And init's stop request through this one.
+const STOP_BIT: u64 = 60;
 /// How often the services are asked, with no panel open and with one.
 const IDLE_POLL_MS: u64 = 3000;
 const OPEN_POLL_MS: u64 = 1000;
@@ -337,6 +342,7 @@ struct Tray {
     microphone: bool,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
     settings: Settings,
+    service: dross_rt::service::Service,
 }
 impl Tray {
     /// Tells the window server the clock's zone.
@@ -528,6 +534,10 @@ impl Tray {
     fn run(&mut self) {
         let mut next_poll = 0;
         loop {
+            if self.service.stop_requested() {
+                println!("tray: stopping, as asked");
+                return;
+            }
             if sys::clock() >= next_poll {
                 self.poll();
                 next_poll = sys::after_ms(if self.open.is_some() { OPEN_POLL_MS } else { IDLE_POLL_MS });
@@ -618,9 +628,10 @@ fn main(bootstrap: Handle) -> i32 {
         tags: preferences(&b),
         services: Services {
             // SAFETY: the bootstrap's handle, which only this uses.
-            directory: b.handle("services").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
+            // An earlier run may have asked on this same connection: the broker answers only later requests.
+            directory: b.handle("services").map(|h| directory::Client::resumed(unsafe { OwnedHandle::from_raw(h) })),
             // SAFETY: as above.
-            wifi_directory: b.handle("wifi").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
+            wifi_directory: b.handle("wifi").map(|h| directory::Client::resumed(unsafe { OwnedHandle::from_raw(h) })),
             wifi: None,
             power: None,
             network: None,
@@ -643,8 +654,14 @@ fn main(bootstrap: Handle) -> i32 {
         microphone: false,
         said: (None, None, None),
         settings: Settings::default(),
+        service: dross_rt::service::Service::from(&b),
     };
-    println!("tray: started");
+    // Whatever an earlier run drew is no longer kept up to date.
+    let _ = sys::channel_write(tray.tray, b"CLER", &[]);
+    if let Some(stop) = tray.service.stop_channel() {
+        let _ = sys::channel_bind(stop, notify, 1 << STOP_BIT);
+    }
+    println!("tray: started{}", if tray.service.start() > 1 { alloc::format!(", run {}", tray.service.start()) } else { String::new() });
     tray.run();
     0
 }
