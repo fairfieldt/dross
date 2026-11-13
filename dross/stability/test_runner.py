@@ -185,6 +185,18 @@ class RunnerTests(unittest.TestCase):
         samples[-1]['physical_free'] += 4096
         self.assertEqual(runner.check_memory(samples), 'Stack table frames did not return to baseline')
 
+    def test_heap_segment_moving_to_free_memory_is_exact_not_a_leak(self):
+        # The flake seen on voyage: a 4 MiB segment and its three table frames returned between epochs.
+        samples = [dict(epoch=i, physical_free=1725063168, stack_tables=20480,
+                        heap_committed=8388608 + 12288, heap_used=1376768) for i in range(13)]
+        for sample in samples[5:]:
+            sample['physical_free'] += 4194304 + 12288
+            sample['heap_committed'] -= 4194304 + 12288
+        self.assertIsNone(runner.check_memory(samples))
+        # A frame leaked elsewhere at the same time is still caught.
+        samples[-1]['physical_free'] -= 4096
+        self.assertEqual(runner.check_memory(samples), 'Physical memory did not return to baseline')
+
     def test_heap_growth_and_missing_samples_fail(self):
         samples = [dict(epoch=i, physical_free=1 << 30, stack_tables=4096,
                         heap_committed=4096, heap_used=2048) for i in range(13)]
