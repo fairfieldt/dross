@@ -86,6 +86,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
+| Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
 | Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | oscar-quakegl (linux) | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |

@@ -51,10 +51,12 @@ pub enum Reach {
     Audio,
     /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
     Location,
+    /// It may turn the camera on and see its frames, through a connection passed as `camera`.
+    Camera,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `folder:NAME`, any
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `folder:NAME`, any
 /// together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing, passed alone as
 /// `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]

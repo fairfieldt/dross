@@ -29,7 +29,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
@@ -72,6 +72,8 @@ const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
 const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
 const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
+/// Only a program whose entry names this can turn the camera on.
+const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -265,6 +267,18 @@ const ENTRIES: &[Entry] = &[
         audio: false,
         folder: None,
     },
+    Entry {
+        command: "camera",
+        module: "module/oscar-camera-view",
+        name: m::camera,
+        size: (640, 400),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[CAMERA],
+        helper: None,
+        audio: false,
+        folder: None,
+    },
 ];
 /// A program that can be started, from either list.
 #[derive(Clone)]
@@ -318,6 +332,7 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
+                    Reach::Camera => Some(CAMERA),
                     Reach::Microphone => Some(MICROPHONE),
                     Reach::Location => Some(LOCATION),
                     Reach::Linux | Reach::Gpu | Reach::Audio => None,
@@ -513,6 +528,11 @@ impl Desktop<'_> {
                         || *service == NETWORK.1
                         || *service == LOCATION.1 =>
                 {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
+                // No camera on this machine: the program says so itself.
+                Err(error) if *protocol == PROTOCOL_CAMERA => {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }

@@ -122,6 +122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-isp"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-camera",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [
@@ -590,6 +599,14 @@ name = "oscar-bluetooth-control"
 version = "0.1.0"
 dependencies = [
  "bt-host",
+ "dross-rt",
+]
+
+[[package]]
+name = "oscar-camera"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
  "dross-rt",
 ]
 
