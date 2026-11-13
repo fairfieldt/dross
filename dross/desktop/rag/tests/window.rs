@@ -21,8 +21,8 @@ use oscar_rag::{
 };
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, AnyId, Event, Headless, Id, Info, Input, Item, Key, Mods, Role, Ui, UiOptions,
-    widgets::TextArea,
+    Action, AnyId, Event, Headless, Id, Info, Input, Item, Key, KeyState, Mods, Role, Ui,
+    UiOptions, widgets::TextArea,
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
@@ -851,6 +851,45 @@ fn opening_a_post_shows_it_and_marks_it_read() {
     assert!(
         item(&mut ui, "Posts", "How to borrow without copying")
             .is_some_and(|row| row.state.selected)
+    );
+}
+
+/// One key on a layout that isn't Latin: the press of the physical key, what the layout
+/// types with it, and the release. `usage` is the USB HID usage, the same everywhere.
+fn typed_on(ui: &mut Ui<Headless>, app: &mut App, usage: u8, letter: char) {
+    ui.input(Input::Key {
+        usage,
+        logical: Key::Character(letter),
+        state: KeyState::Press,
+        mods: Mods::default(),
+    });
+    ui.text(&letter.to_string());
+    ui.input(Input::Key {
+        usage,
+        logical: Key::Character(letter),
+        state: KeyState::Release,
+        mods: Mods::default(),
+    });
+    settle(ui, app);
+}
+
+#[test]
+fn a_key_is_the_key_and_not_the_letter_on_a_layout_that_isnt_latin() {
+    let (mut ui, mut app) = with_thread();
+    read_with_keyboard(&mut ui, &mut app);
+    // The key that types `j` on a Latin layout, with a Cyrillic layout on it: `й`. It
+    // moves the current comment the same way (1.9).
+    typed_on(&mut ui, &mut app, 0x0d, 'й');
+    // C is the proof: it acts on whatever is current, so what it hides says what the
+    // key above did.
+    press(&mut ui, &mut app, 'c');
+    let lines = reading(&mut ui);
+    assert!(!lines.iter().any(|l| l == "Or move it."), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("u/seaofbroccoli") && l.ends_with("· 4 replies")),
+        "{lines:?}"
     );
 }
 
