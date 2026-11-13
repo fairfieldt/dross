@@ -97,8 +97,8 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).
 - **Hardware capsules** (`@hardware/apple-*`): a capsule is a one-message channel that its first reader
   consumes. On a `service` line init reads it once and gives every start a new channel with the same bytes and
-  duplicates of its handles (handles without DUPLICATE go to one start only, logged). A move-only capsule is
-  granted with `@!hardware/...=NAME` on a service line too; init owns it and replays it the same way.
+  duplicates of its handles (handles without DUPLICATE go to one start only, logged). The capsule channel
+  itself must carry DUPLICATE, set where the kernel issues it, as apple-audio's and apple-aop's are.
 - **Authority bound to a process.** Several kernel owners bind to the first process by identity and keep it
   until reset: the M2 PMGR page, the Qualcomm power leases and their `*_used` once-per-boot flags, the
   PCIe DMA view, the Adreno ZAP slot, the slider "armed" flags. Under this contract such authority belongs to

@@ -593,17 +593,10 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
 /// `pci`: its pcid connection, which init keeps so the runs share it, and releases between them (service.rs).
 fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let mut args = take_ends(b, channels, &words[1..]);
-    // A moved hardware capsule (`@!hardware/...=NAME`) is fine: init reads it once and gives each start a copy.
-    // Any other move-only grant could go to one run only.
-    let moved_capsules: alloc::vec::Vec<&str> = words[1..].iter()
-        .filter_map(|w| w.strip_prefix("@!hardware/").and_then(|r| r.split_once('=')).map(|(_, name)| name)).collect();
-    let moved_raw: alloc::vec::Vec<u32> = args.moves.get_mut().iter().map(|owner| owner.as_handle().as_raw().0).collect();
-    if args.handles.iter().any(|(given, h)| moved_raw.contains(&h.0) && !moved_capsules.contains(&given.as_str())) {
+    if !args.moves.get_mut().is_empty() {
         println!("init.conf: service {}: a move-only grant cannot be given to a program that restarts", words.get(1).unwrap_or(&""));
         return false;
     }
-    // The capsules below now own these handles; Capsule::read closes each once.
-    for owner in args.moves.get_mut().drain(..) { core::mem::forget(owner); }
     let Some(name) = args.argv.first().cloned() else {
         println!("init.conf: service: no program");
         return false;
@@ -620,8 +613,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
     // Hardware capsules are read once here and given to each start afresh (service.rs).
     let capsule_names: alloc::vec::Vec<&str> = words[1..].iter()
-        .filter_map(|w| w.strip_prefix("@hardware/").or_else(|| w.strip_prefix("@!hardware/")).and_then(|r| r.split_once('=')).map(|(_, name)| name))
-        .collect();
+        .filter_map(|w| w.strip_prefix("@hardware/").and_then(|r| r.split_once('=')).map(|(_, name)| name)).collect();
     let mut capsules = alloc::vec::Vec::new();
     let mut handles = alloc::vec::Vec::new();
     for (given, handle) in core::mem::take(&mut args.handles) {
