@@ -3,6 +3,9 @@
 //! Bootstrap: `window`, and values `width` and `height`. The argument `-basedir` says where the player's data is.
 #[path = "../../quake/src/bin/oscar-quake/platform.rs"]
 mod platform;
+// The same SDL audio as oscar-quake: the engine's platform/sdl.c calls it, and an `audio` stream from the launcher gives sound.
+#[path = "../../quake/src/bin/oscar-quake/audio.rs"]
+mod audio;
 
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::Window;
@@ -44,8 +47,11 @@ fn main() {
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
     platform::install(window);
+    if let Some(stream) = b.handle("audio") {
+        audio::install(stream);
+    }
     let argv: Vec<String> = std::env::args().collect();
-    let (arguments, directory) = data::engine_arguments(&argv, width, height);
+    let (arguments, directory) = data::engine_arguments(&argv, width, height, audio::available());
     if let Some(message) = data::missing(&directory) {
         println!("oscar-quakegl: {message}");
         platform::show(&message);
