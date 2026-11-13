@@ -4,6 +4,8 @@
 //! certificate checks on, and log the time to the response head and the body
 //! rate. Retries until the network is up (DHCP) or two minutes pass.
 //! `%rounds=0` downloads until stopped and logs one summary a minute: the soak.
+//! `%host` and `%path` fetch `%bytes` from another server instead (the soak
+//! uses one that does not rate-limit long runs).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -22,7 +24,7 @@ use dross_rt::{
 use oscar_http::{Request, Timeouts, native::NativeNetwork};
 use oscar_tls::TlsConnector;
 
-const HOST: &str = "speed.cloudflare.com:443";
+const HOST: &str = "speed.cloudflare.com";
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 fn now() -> Option<u64> {
@@ -50,16 +52,22 @@ fn ms(from: u64, to: u64) -> u64 {
     (to - from) / 1_000_000
 }
 
-/// One fetch on a new connection. Returns the body length.
-fn fetch(c: &mut TlsConnector<NativeNetwork>, bytes: u64) -> Result<u64, String> {
-    fetch_quiet(c, bytes, false)
+/// Where to fetch from: `host:443` and a path, or speed.cloudflare.com's sized download.
+struct Source {
+    address: String,
+    path: Option<String>,
 }
-fn fetch_quiet(c: &mut TlsConnector<NativeNetwork>, bytes: u64, quiet: bool) -> Result<u64, String> {
-    let path = format!("/__down?bytes={bytes}");
+
+/// One fetch on a new connection. Returns the body length.
+fn fetch(c: &mut TlsConnector<NativeNetwork>, source: &Source, bytes: u64) -> Result<u64, String> {
+    fetch_quiet(c, source, bytes, false)
+}
+fn fetch_quiet(c: &mut TlsConnector<NativeNetwork>, source: &Source, bytes: u64, quiet: bool) -> Result<u64, String> {
+    let path = source.path.clone().unwrap_or_else(|| format!("/__down?bytes={bytes}"));
     let start = sys::clock();
     let mut r = oscar_http::send(
         c,
-        HOST,
+        &source.address,
         &Request { method: "GET", path: &path, headers: &[("User-Agent", "dross-tls-check")], body: None },
         Timeouts { connect: Duration::from_secs(15), read: Duration::from_secs(10), write: Duration::from_secs(10) },
     )
@@ -92,13 +100,13 @@ fn fetch_quiet(c: &mut TlsConnector<NativeNetwork>, bytes: u64, quiet: bool) -> 
 }
 
 /// Download forever; once a minute log downloads, failures, bytes and the rate.
-fn soak(c: &mut TlsConnector<NativeNetwork>, bytes: u64) -> ! {
+fn soak(c: &mut TlsConnector<NativeNetwork>, source: &Source, bytes: u64) -> ! {
     let (mut minute, mut started) = (0u64, sys::clock());
     let (mut ok, mut failed, mut moved, mut busy_ns) = (0u64, 0u64, 0u64, 0u64);
     let mut last_error = String::new();
     loop {
         let t = sys::clock();
-        match fetch_quiet(c, bytes, true) {
+        match fetch_quiet(c, source, bytes, true) {
             Ok(n) => {
                 ok += 1;
                 moved += n;
@@ -131,6 +139,10 @@ fn main(bootstrap: Handle) -> i32 {
     EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
     let bytes = b.value_u64("bytes").unwrap_or(10_000_000);
     let rounds = b.value_u64("rounds").unwrap_or(3);
+    let source = Source {
+        address: format!("{}:443", b.value("host").unwrap_or(HOST)),
+        path: b.value("path").map(String::from),
+    };
     let result = (|| -> Result<(), String> {
         let config = oscar_tls::config(&roots(b.handle("ca").ok_or("no ca")?).ok_or("ca memory")?, now)?;
         let network = match b.handle("network") {
@@ -164,7 +176,9 @@ fn main(bootstrap: Handle) -> i32 {
         let mut tries = 0;
         loop {
             tries += 1;
-            match fetch(&mut c, 1024) {
+            // A small fetch where the server sizes it; else the first full one.
+            let first = if source.path.is_none() { 1024 } else { bytes };
+            match fetch(&mut c, &source, first) {
                 Ok(_) => break,
                 Err(e) if sys::clock() < until => {
                     if tries % 5 == 1 {
@@ -176,10 +190,10 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if rounds == 0 {
-            soak(&mut c, bytes);
+            soak(&mut c, &source, bytes);
         }
         for _ in 0..rounds {
-            fetch(&mut c, bytes)?;
+            fetch(&mut c, &source, bytes)?;
         }
         Ok(())
     })();

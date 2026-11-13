@@ -147,9 +147,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}'
                               + (' %minutes=30' if wifi_check == 'soak' else ''))
             if wifi_check == 'soak':
-                # Back-to-back 10 MB HTTPS downloads over Wi-Fi, one summary a minute.
+                # Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute. Not Cloudflare's
+                # speed test: it answers 429 after ~300 MB (run 26).
                 result.append('native tls-download-check @soaknet=network @soakresolver=resolver '
-                              '@module/tls-roots.pem=ca %epoch=$boot-epoch %bytes=10000000 %rounds=0')
+                              '@module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net '
+                              '%path=/files/100Mb.dat %bytes=104857600 %rounds=0')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -296,9 +298,9 @@ def main():
             target = directory / 'tls-download-check'
             target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
             modules['tls-download-check'] = target
-            # speed.cloudflare.com's root (GTS Root R4).
+            # proof.ovh.net's roots (ISRG Root X1/X2).
             target = directory / 'tls-roots.pem'
-            target.write_bytes((ROOT / 'desktop/lichess/ca/roots.pem').read_bytes())
+            target.write_bytes((ROOT / 'desktop/webb3/ca/roots.pem').read_bytes())
             modules['tls-roots.pem'] = target
     for name in services:
         target = directory / name
