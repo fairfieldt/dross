@@ -93,9 +93,11 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
          '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
          '@resource/qcom-mss-start=resource/qcom-mss-start',
          '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
-# The disk's block device, on channel `disk`: phone-modemd serves the `userdata` partition (user/phone-modemd/src/
-# storage.rs) and fsd asks it as `@disk=block`.
-DISK = '@disk=disk'
+# The disk's block device: phone-modemd serves the `userdata` partition (user/phone-modemd/src/storage.rs) as the
+# broker service block/userdata, and fsd connects to it through a view of its own, so a restarted fsd (or one shipped
+# anew) connects again.
+DISK = '@diskadmin=disk-services'
+DISK_SERVICE = 'block/userdata'
 DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
@@ -121,11 +123,12 @@ def configuration(board, probe_ms, bluetooth=False):
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
         'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
-        'channel disk', 'channel fsadmin', 'channel fsready', 'mount root /disk',
+        'channel diskadmin', 'channel diskview', 'channel fsadmin', 'channel fsready', 'mount root /disk',
         # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
         # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
         # registers on its own admin end.
-        'broker @locadmin=admin/location @fsadmin=admin/files @services=view/desktop '
+        'broker @locadmin=admin/location @fsadmin=admin/files @diskadmin=admin/storage @services=view/desktop '
+        f'@diskview=view/storage %rules/storage={DISK_SERVICE}:block '
         + ('@btadmin=admin/bluetooth ' if bluetooth else '')
         + '%rules/desktop=location/control:location,files:files,programs:files'
         + (',bluetooth/control:bluetooth' if bluetooth else ''),
@@ -141,7 +144,8 @@ def configuration(board, probe_ms, bluetooth=False):
         # The disk: formatted the first time it is found without a filesystem, then people's files under /home and
         # shipped programs under /oscar, which the launcher reads as `programs`. A restart unmounts it cleanly: the
         # kernel's exit asks unixd, which asks fsd (operation 19) through the `root` mount, before the reset.
-        'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %format=1 '
+        f'native fsd @diskview=disk-view %block-service={DISK_SERVICE} @root=service @fsadmin=services @fsready=ready '
+        '%writable=1 %format=1 '
         f'%uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch',
         # The phone's fixed link-local address on the cable; nothing is routed beyond it.
         'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
