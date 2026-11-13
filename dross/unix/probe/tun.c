@@ -62,8 +62,8 @@ static void tun_checks(void){
  pid_t child=fork();if(!child){setgid(1000);setuid(1000);_exit(open("/dev/net/tun",O_RDWR)==-1&&errno==EPERM?0:1);}
  int status=0;waitpid(child,&status,0);check("tun is root's",WIFEXITED(status)&&WEXITSTATUS(status)==0);
  /* tailscaled marks its own sockets so its policy rules route them past the TUN; without rules the mark is only kept. */
- int marked=socket(AF_INET,SOCK_DGRAM,0),mark=0x80000,got=0;socklen_t size=sizeof got;
- check("SO_MARK is kept",setsockopt(marked,SOL_SOCKET,SO_MARK,&mark,sizeof mark)==0&&getsockopt(marked,SOL_SOCKET,SO_MARK,&got,&size)==0&&got==mark);
+ int marked=socket(AF_INET,SOCK_DGRAM,0),mark=0x80000,mark_read=0;socklen_t mark_size=sizeof mark_read;
+ check("SO_MARK is kept",setsockopt(marked,SOL_SOCKET,SO_MARK,&mark,sizeof mark)==0&&getsockopt(marked,SOL_SOCKET,SO_MARK,&mark_read,&mark_size)==0&&mark_read==mark);
  child=fork();if(!child){setgid(1000);setuid(1000);_exit(setsockopt(marked,SOL_SOCKET,SO_MARK,&mark,sizeof mark)==-1&&errno==EPERM?0:1);}
  waitpid(child,&status,0);check("SO_MARK is root's",WIFEXITED(status)&&WEXITSTATUS(status)==0);close(marked);
  int fd=open("/dev/net/tun",O_RDWR|O_CLOEXEC);check("tun opens",fd>=0);if(fd<0)return;
