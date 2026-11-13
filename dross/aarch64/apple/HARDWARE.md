@@ -589,13 +589,15 @@ under the run's primary results.
   way the lag of each capture behind its nominal stamp drifts without bound:
   fast, the 30 ms lead bound stops renewal after about 6 hours; slow, the
   model's 20 ms decision budget does after about 2. The owner therefore switches
-  between the two rates to keep the lag between 1 and 4 ms (hardware check
-  pending). Evidence:
-  `audio/quake-daily-b869dfc6/acceptance.json`
-  (run `daily-driver/hallow-b869dfc6-test-1/`).
+  between the two rates to keep the lag between 1 and 4 ms. A live switch while
+  playing at volume 100 kept every renewal and raised no amplifier fault.
+  Evidence: `audio/quake-daily-b869dfc6/acceptance.json` (run
+  `daily-driver/hallow-b869dfc6-test-1/`), `audio/ratematch-native-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
-- [ ] Headphone output, jack detection/routing and volume.
+- [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3
+  0x4b does not answer: it is held in reset (nub GPIO 12, high to run), and no
+  capsule grants that pin yet. Evidence: `audio/jack-native-2/`.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
 - [x] Internal microphone capture through the AOP. `apple-aop` holds the on-request `apple-aop` capsule (the AOP's
