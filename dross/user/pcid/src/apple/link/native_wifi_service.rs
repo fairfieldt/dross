@@ -74,6 +74,11 @@ impl<B: Bus> AppleBackend<B> {
         match pcie::join(self.dev()?, ssid.as_bytes(), security, ap.as_ref(), 20_000_000_000) {
             Ok(pcie::Joined::Authorized) => {
                 println!("apple-pcie-link: Wi-Fi join authorized");
+                // The join read these, including the previous association's disassociation;
+                // left queued, follow_events took them for a loss of this one (run 27).
+                if let Some(d) = self.device.as_mut() {
+                    d.events.clear();
+                }
                 self.joined = Some(Joined { id, bssid, ssid, frequency, signal });
                 Ok(())
             }
@@ -84,15 +89,21 @@ impl<B: Bus> AppleBackend<B> {
             }
         }
     }
-    /// Notice a lost association from firmware events.
+    /// Notice a lost association from firmware events: the last link event
+    /// decides, so a loss followed by a link-up in the same batch is no loss.
     fn follow_events(&mut self) {
         let Some(device) = self.device.as_mut() else { return };
+        let mut lost = None;
         for e in core::mem::take(&mut device.events) {
-            let lost = matches!(e.kind, 5 | 6 | 11 | 12) || (e.kind == 16 && e.flags & 1 == 0);
-            if lost && self.joined.is_some() {
-                println!("apple-pcie-link: Wi-Fi link lost (event {} reason {})", e.kind, e.reason);
-                self.joined = None;
+            if matches!(e.kind, 5 | 6 | 11 | 12) || (e.kind == 16 && e.flags & 1 == 0) {
+                lost = Some(e);
+            } else if e.kind == 16 && e.flags & 1 != 0 {
+                lost = None;
             }
+        }
+        if let (Some(e), true) = (lost, self.joined.is_some()) {
+            println!("apple-pcie-link: Wi-Fi link lost (event {} reason {})", e.kind, e.reason);
+            self.joined = None;
         }
     }
 }
