@@ -84,7 +84,7 @@ fn connect(b: &Bootstrap, tries: u32) -> Result<Client, &'static str> {
 
 /// `%mode=counts`: counts and signal strength only.
 fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
-    // A phone's owner registers once its controller has started: up to 10 s.
+    // The owner may register after this program starts: wait up to 10 s.
     let mut session = Live(connect(b, 50)?);
     let counts = counts::run(&mut session)?;
     for line in counts.lines() {

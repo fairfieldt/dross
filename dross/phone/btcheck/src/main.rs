@@ -44,10 +44,33 @@
 //! It prints the counts only (advertising reports, distinct devices, RSSI
 //! min/median/max over the reports with the median to 5 dB, reports without
 //! RSSI), as discovery counts them, never an address, name or advertising
-//! data, and ends with `stage 4 PASS` or `stage 4 FAIL at STEP`. With a
-//! `services` handle (a broker admin connection) it also serves
-//! `bluetooth/control` while it runs. init.conf as stage 3's with
+//! data, and ends with the two acceptance lines `BT-ACCEPT PASS ready=NNNNms
+//! reports=R devices=D` and `BT-ACCEPT rssi=A/B/C overrun=0 framing=F`, or
+//! `BT-ACCEPT FAIL at STEP` (bt_owner::Accept). init.conf as stage 3's with
 //! `%btcheck-stage=4`.
+//!
+//! Stage 5 is the same owner serving `bluetooth/control` through the broker
+//! (bt_owner::Serve) to a client in another process: it registers on the
+//! broker admin connection `services` before touching the chip, starts the
+//! host with the radio off and answers the client's requests (Describe,
+//! Status, SetPower, a passive LE-only Discover; Pair, Confirm, Connect and
+//! Disconnect are refused with Denied). It ends when the client has
+//! discovered, powered off and gone, or 8.5 s after the first UART byte,
+//! powering off itself, then shuts the chip down as stage 3. It requires the
+//! client's pair and connect to have been refused, and ends `stage 5 PASS`.
+//!
+//! ```text
+//! check-timeout 12000
+//! channel btadmin
+//! channel btview
+//! broker @btadmin=admin/bluetooth @btview=view/check %rules/check=bluetooth/control:bluetooth
+//! native btclient @btview=view %mode=counts
+//! native-check btcheck 0 @btadmin=services @resource/qcom-bt-power=resource/qcom-bt-power ... %btcheck-stage=5 ...
+//! sleep 1000
+//! reboot
+//! ```
+//!
+//! (`btclient` is `bluetooth-control-check` packed under a shorter name.)
 //!
 //! Build from `dross/`:
 //! `cargo build --locked --offline --release --manifest-path phone/btcheck/Cargo.toml
@@ -100,7 +123,7 @@ fn now_ms() -> u64 {
 fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => match boot.value_u64("btcheck-stage") {
-            Some(n @ (3 | 4)) => stage(&boot, n),
+            Some(n @ 3..=5) => stage(&boot, n),
             Some(n) => {
                 println!("stage {n} is not built");
                 1
@@ -430,6 +453,24 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
         return 1;
     }
     let mut nvm: Vec<u8> = nvm.to_vec();
+    // Stage 5 serves bluetooth/control on the broker admin connection init.conf grants as
+    // `services`; registered before the chip is touched, so a client can connect while it starts.
+    let server = if n == 5 {
+        let Some(services) = boot.handle("services") else {
+            println!("stage {n} FAIL at services: no broker admin connection");
+            return 1;
+        };
+        // SAFETY: the bootstrap's handle, used only here.
+        match Server::register(unsafe { OwnedHandle::from_raw(services) }) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                println!("stage {n} FAIL at services: bluetooth/control not registered: {e:?}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let lease = match sys::platform_power_acquire(authority) {
         Ok(lease) => lease,
         Err(e) => {
@@ -453,10 +494,9 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
             return 1;
         }
     }
-    // A broker admin connection, if init.conf grants one: stage 4 then serves bluetooth/control.
-    let services = if n == 4 { boot.handle("services") } else { None };
-    let ok = controller(lease, patch, &mut nvm, &mut v, n, services);
-    match sys::uart_counters(lease) {
+    let (ok, owner) = controller(lease, patch, &mut nvm, &mut v, n, server);
+    let uart = sys::uart_counters(lease);
+    match uart {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
             println!(
@@ -467,13 +507,32 @@ fn stage(boot: &Bootstrap, n: u64) -> i32 {
         }
         Err(e) => println!("uart counters refused {e:?}"),
     }
-    match (ok, v.first) {
-        (true, None) => {
+    let failed = match (ok, v.first) {
+        (true, None) => None,
+        (_, first) => Some(first.unwrap_or("controller")),
+    };
+    if n == 4 {
+        // The acceptance batch reads these off the last frame (plan section 7, acceptance runs).
+        let counts = uart.ok().map(counters);
+        let accept = bt_owner::Accept {
+            failed,
+            ready_ms: owner.as_ref().and_then(|o| o.ready_ms),
+            summary: owner.as_ref().and_then(|o| o.summary),
+            overrun: counts.map(|c| c[0]),
+            framing: counts.map(|c| c[1]),
+        };
+        for line in accept.lines() {
+            println!("{line}");
+        }
+        return if accept.passed() { 0 } else { 1 };
+    }
+    match failed {
+        None => {
             println!("stage {n} PASS");
             0
         }
-        (_, first) => {
-            println!("stage {n} FAIL at {}", first.unwrap_or("controller"));
+        Some(step) => {
+            println!("stage {n} FAIL at {step}");
             1
         }
     }
@@ -493,16 +552,16 @@ fn stage_name(stage: Stage) -> &'static str {
     }
 }
 
-/// Start-up, then host start-up (stage 3) or the owner (stage 4), shutdown.
-/// False on any failure (recorded in `v`).
+/// Start-up, then host start-up (stage 3) or the owner (stage 4 drives it, stage 5 serves
+/// `server`'s clients), shutdown. False on any failure (recorded in `v`); the owner's outcome.
 fn controller(
     lease: Handle,
     patch: &'static [u8],
     nvm: &mut [u8],
     v: &mut Verdict,
     stage: u64,
-    services: Option<Handle>,
-) -> bool {
+    server: Option<Server>,
+) -> (bool, Option<bt_owner::Outcome>) {
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(Uart::new(lease), config);
     let begin = now_ms();
@@ -602,16 +661,26 @@ fn controller(
     }
     let mut link = s.into_link();
     let mut ready = false;
-    if started && stage == 4 {
-        let mut env = Owner::new(services);
-        let out = bt_owner::run(&mut link, entropy, &mut env, begin * 1000);
+    let mut owner = None;
+    if started && stage >= 4 {
+        let out = if stage == 4 {
+            bt_owner::run(&mut link, entropy, &mut Owner { server: None }, begin * 1000)
+        } else {
+            bt_owner::Serve::new(&mut link, entropy, begin * 1000).run(&mut Owner { server })
+        };
         if out.link.error.is_some() {
             link.port().print_refusal();
         }
         match out.failed {
+            // Stage 5's client asks to pair and to connect; both must have been refused.
+            None if stage == 5 && out.denied < 2 => {
+                println!("client asked {} refused requests, not pair and connect", out.denied);
+                v.fail("refusals");
+            }
             None => ready = true,
             Some(step) => v.fail(step),
         }
+        owner = Some(out);
     } else if started {
         match host(&mut link, deadline) {
             Ok(()) => {
@@ -669,7 +738,7 @@ fn controller(
             v.fail("shutdown");
         }
     }
-    started && ready && v.first.is_none()
+    (started && ready && v.first.is_none(), owner)
 }
 
 /// Kernel entropy, waiting up to 100 ms for the boot seed.
@@ -684,23 +753,10 @@ fn entropy(out: &mut [u8]) -> bool {
     }
 }
 
-/// Stage 4's side of the owner loop: yield while idle, print, serve
-/// bluetooth/control when a broker connection was granted.
+/// The owner loop's side here: yield while idle, print, and in stage 5
+/// answer bluetooth/control's clients.
 struct Owner {
     server: Option<Server>,
-}
-impl Owner {
-    fn new(services: Option<Handle>) -> Self {
-        // SAFETY: the bootstrap's handle, used only here.
-        let server = services.and_then(|h| match Server::register(unsafe { OwnedHandle::from_raw(h) }) {
-            Ok(server) => Some(server),
-            Err(e) => {
-                println!("bluetooth/control not registered: {e:?}");
-                None
-            }
-        });
-        Self { server }
-    }
 }
 impl Env<Uart> for Owner {
     fn idle(&mut self, _: &mut Uart) {
@@ -709,9 +765,13 @@ impl Env<Uart> for Owner {
     fn line(&mut self, text: &str) {
         println!("{text}");
     }
-    fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) {
-        if let Some(server) = &mut self.server {
-            server.poll(controller);
+    fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) -> usize {
+        match &mut self.server {
+            Some(server) => {
+                server.poll(controller);
+                server.clients()
+            }
+            None => 0,
         }
     }
 }

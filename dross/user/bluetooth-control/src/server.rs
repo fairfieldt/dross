@@ -6,6 +6,15 @@ use crate::{
     service::{Authority, Backend, Controller},
     wire::{ReplyPacket, decode_request, encode_reply},
 };
+use alloc::vec::Vec;
+use dross_rt::{
+    deadline::{Deadline, Duration},
+    owned::{self, Channel, OwnedHandle},
+    protocol::{directory, schema},
+    sys,
+};
+
+const MAX_CLIENTS: usize = 8;
 
 /// The reply `poll` sends to one request of `bytes` (with `handles` handles attached, which make it
 /// Malformed): decoded, answered with management authority, encoded. None if the reply cannot be encoded.
@@ -28,15 +37,6 @@ pub fn answer<B: Backend>(controller: &mut Controller<B>, bytes: &[u8], handles:
     };
     encode_reply(&reply).ok()
 }
-use alloc::vec::Vec;
-use dross_rt::{
-    deadline::{Deadline, Duration},
-    owned::{self, Channel, OwnedHandle},
-    protocol::{directory, schema},
-    sys,
-};
-
-const MAX_CLIENTS: usize = 8;
 
 pub struct Server {
     provider: Option<OwnedHandle>,

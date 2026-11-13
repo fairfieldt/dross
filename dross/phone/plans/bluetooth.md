@@ -662,6 +662,99 @@ below and one above, exact minimum and maximum, the median as its bin's lower ed
 the minimum). bt-discover-1 and -2 counted reports at the link and took RSSI per device. The
 known-peer check is not built: the image holds no peer address.
 
+Result, bt-discover-3 (`bt-discover-3-boot`, lease oneplus6 #55): STAGE 4 PASS. Patch 896 segments
+in 950 ms; HCI ready 1231 ms; scan 5002 ms, passive: 154 advertising reports, 25 devices, RSSI per
+report -97/-90/-41 dBm; power off idle; UART framing 4, no overrun; ADB back after 41 s.
+
+**Serving through the broker (btcheck stage 5, image bt-broker-1).** The owner stays inside
+btcheck, the process that holds power profile 8 and the UART lease: a separate `btd` would need
+the link handed across processes, and a finite boot gains nothing from it. Stage 5 registers
+`bluetooth/control` on its `services` grant (a broker admin connection) before it touches the
+chip, runs the stage 3 start-up, then `bt_owner::Serve`: the service of
+`dross/user/bluetooth-control` over bt-host on the receive-only link, answered with `Server::poll`
+from the owner's loop as wifi-control's server is. The host starts with the radio off (reset and
+start-up, no random address). Another process, `bluetooth-control-check %mode=counts` (packed as
+`btclient`, with a view whose rule is `bluetooth/control:bluetooth`), drives it with
+`counts::run`: Describe until ready, Status, SetPower(true) (start-up again and a random static
+address), one Discover read to its end, Pair and Connect with a made-up address, SetPower(false).
+It prints counts and RSSI per device only, then `PASS` or `FAIL at STEP`.
+
+Refusals on the phone, at two levels: the backend (`bt_owner::Phone`) answers Pair, Confirm,
+Connect and Disconnect with Denied before bt-host sees them, and describes only discover and
+power; no request selects an active scan, as the discovery configuration is the owner's
+(passive, LE only). Under it the link passes only start-up, event masks, the random address and
+passive scan parameters; any other command (active scan parameters, inquiry, a connection,
+advertising) or ACL data is refused and ends the run at "receive-only rule".
+
+The session ends when the client has discovered, powered off and gone; or 8.5 s after the first
+UART byte (`SESSION_MS`), when the owner powers off itself (up to 1 s) and the run fails at
+"client". Then the stage 3 shutdown (pre-shutdown command, power-off byte). Stage 5 passes only
+if the client's pair and connect were both refused. init.conf:
+
+```text
+check-timeout 12000
+channel btadmin
+channel btview
+broker @btadmin=admin/bluetooth @btview=view/check %rules/check=bluetooth/control:bluetooth
+native btclient @btview=view %mode=counts
+native-check btcheck 0 @btadmin=services @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=5 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
+sleep 1000
+reboot
+```
+
+init waits for btcheck (the owner), not for the client, so the chip is shut down before
+`reboot`. Worst case: about 0.3 s before the first UART byte, 8.5 s of session, 1 s forced
+power-off, 2 s shutdown bound, 1 s sleep: under 13 s, inside the 15 s probe watchdog. The
+expected run is about 7 s. Host tests (`dross/phone/bt-owner`): the client's session through
+the protocol codec and the server's dispatch (`server::answer`, what `Server::poll` sends) against
+qca-bt's fake chip and scripted controller; the refusals of pairing and connections; active
+scanning and inquiry refused at the link; a client that leaves the radio on; and that neither
+side's output holds an address or a name.
+
+### Acceptance runs (done items 1 and 2; image bt-accept-1)
+
+One image, booted again and again unattended: btcheck stage 4 (start-up, the owner's own passive
+scan of 5 s, power off, shutdown), whose last two btcheck lines are the result, each short
+enough for one console row with the prefix:
+
+```text
+btcheck: BT-ACCEPT PASS ready=NNNNms reports=R devices=D
+btcheck: BT-ACCEPT rssi=A/B/C overrun=0 framing=F
+```
+
+or `btcheck: BT-ACCEPT FAIL at STEP` (a start-up step, `no advertising report`, `random address`,
+`scan`, `scan time`, `host`, `link`, `receive-only rule`, `power off`, `time`, `uart errors`,
+`shutdown`, `ready`, `overrun`, `uart counters`); before the UART is attached a failure prints
+`btcheck: stage 4 FAIL at firmware|power|attach` instead. `ready` is the time from the first UART byte to
+HCI ready; `rssi` is per report, minimum/median (to 5 dB)/maximum, or `none`; `framing` counts the
+framing errors since attach, which come at the power bytes and the baud switch (4 in
+bt-discover-3); an error after the baud reply fails the run as `uart errors`.
+
+How to run (coordinator, under the `oneplus6` lease): boot `bt-accept-1/dross-enchilada.img` as
+bt-discover-3 was, keep the last console frame and `return.json`, wait for authorized ADB, repeat.
+Record each boot as `bt-accept-1-boot-N` with the two lines read off the frame. Stop at the first
+FAIL and keep that frame. A boot takes about 9 s on the phone and ADB returns about 41 s after
+the send.
+
+Acceptance:
+- Done item 1: 10 boots in a row with `BT-ACCEPT PASS` and `ready` under 3000 ms.
+- Done item 2: 5 of those in a row (the same boots) with `reports` at least 1 and the `devices`
+  and `rssi` values present. "Known peer seen" stays open: the image holds no peer address.
+- Done item 4 for these boots: `overrun=0` on every boot, no `uart errors` failure, and the
+  `ibs ... rx N bytes, 0 skipped` line above (bytes the receiver dropped).
+- ADB returns after every boot. Bluetooth under Android (done item 5) is checked once after the
+  batch, with the user's permission (stage 0).
+
+Entropy across boots of one image. `build_enchilada.py` packs a fresh 32-byte `entropy.seed` per
+build, but on this phone the kernel takes the boot loader's `/chosen/rng-seed` first and erases
+the bundled seed (`random: firmware seed` on enchilada boots:
+`results/oneplus-6/main-landing-1/enchilada-console-1.log:7`; `kernel/src/random.rs`,
+`platform/fdt/boot.rs` `tree`). So each boot is seeded by the loader, not by the image. And the
+only randomness the run uses is the random static address, which a passive scan never sends: had
+the loader given no seed, the repeated address would still never leave the phone. So the batch
+reuses one image. Not checked per boot: the `random:` line scrolls off the frame, and the seed's
+freshness is the loader's.
+
 ### Stage 7: connect and read (5 boots). First transmission; needs the user's go-ahead
 
 Purpose: the end-to-end goal. Set a random static address; create a connection to the known
@@ -681,6 +774,7 @@ Exit: the done-item-3 line on 5 boots in a row, and the peer's own log showing o
 | Host unit | UART register model, refusals, counters | `cargo test -p qcom-geni --lib` (from `driver/`) |
 | Host unit | Start-up against the fake controller, IBS, TLV | `cargo test --manifest-path driver/qca-bt/Cargo.toml` |
 | Host unit | HCI, L2CAP, ATT against scripted traces | `cargo test --manifest-path driver/bt-host/Cargo.toml` |
+| Host unit | The owner, alone and served to a client through the codec; refusals; no address or name in output | `cargo test --manifest-path dross/phone/bt-owner/Cargo.toml` |
 | Source comparison | Segments and configuration edit vs pinned Linux C | `python3 driver/qca-bt/tools/check-source.py` |
 | Cross build | All three crates and `btcheck` | `cargo build --release --target aarch64-unknown-none` |
 | Kernel host harness | New profile in the power coordinator: missing metadata, partial acknowledgement, quarantine | extend `dross/user/qcom-platform/tools/check-kernel-power.py` |
