@@ -36,6 +36,8 @@ struct Fake {
     flow: Option<(u64, u16)>,
     flow_read: u16,
     sent: Vec<Vec<u8>>,
+    joins: usize,
+    fail_first_join: bool,
     ioctls: Vec<(u32, Vec<u8>)>,
     seed_seen: bool,
 }
@@ -66,6 +68,8 @@ impl Fake {
             flow: None,
             flow_read: 0,
             sent: Vec::new(),
+            joins: 0,
+            fail_first_join: false,
             ioctls: Vec::new(),
             seed_seen: false,
         }
@@ -288,9 +292,15 @@ impl Fake {
             after.push((69, 0, Vec::new()));
         }
         if cmd == C_SET_SSID {
+            self.joins += 1;
             after.push((0, 0, Vec::new()));
             after.push((16, 0, Vec::new()));
-            after.push((46, 6, Vec::new()));
+            if self.fail_first_join && self.joins == 1 {
+                after.push((46, 8, Vec::new()));
+                after.push((6, 0, Vec::new()));
+            } else {
+                after.push((46, 6, Vec::new()));
+            }
         }
         let (id, buf) = self.resp_bufs.remove(0);
         self.dma_write(buf, &reply);
@@ -445,6 +455,11 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(&ssid.1[..8], &[4, 0, 0, 0, b'h', b'o', b'm', b'e']);
     assert_eq!(&ssid.1[36..42], &[0xff; 6]);
     assert!(matches!(join(&mut dev, b"x", Security::Wpa2Psk(b"short"), None, 1), Err(Error::Malformed)));
+    // A failed attempt's events must not decide the next attempt.
+    dev.bus.joins = 0;
+    dev.bus.fail_first_join = true;
+    assert!(matches!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), None, 1_000_000_000).unwrap(), Joined::Failed { event: 46, status: 8, .. }));
+    assert_eq!(join(&mut dev, b"home", Security::Wpa2Passphrase(b"correct horse"), None, 1_000_000_000).unwrap(), Joined::Authorized);
     let mut frame = vec![0u8; 14 + 300];
     frame[..6].copy_from_slice(&[0xff; 6]);
     frame[6..12].copy_from_slice(&[2, 0x11, 0x22, 0x33, 0x44, 0x55]);

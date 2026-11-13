@@ -1019,6 +1019,13 @@ impl<B: Bus> Device<B> {
             self.download_blob(fw.calibration, "calload", "calload_status")?;
             log!(self.bus, "wifi: calibration loaded ({} bytes)", fw.calibration.len());
         }
+        match self.get_var("cap", &[], 512) {
+            Ok(cap) => {
+                let text = String::from_utf8_lossy(cap.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+                log!(self.bus, "wifi: cap {}", text.trim());
+            }
+            Err(e) => log!(self.bus, "wifi: cap {e:?}"),
+        }
         let ver = self.get_var("ver", &[], 256)?;
         let ver = String::from_utf8_lossy(ver.split(|&b| b == 0).next().unwrap_or(&[])).trim().into();
         log!(self.bus, "wifi: firmware {ver}");
@@ -1054,9 +1061,10 @@ impl<B: Bus> Device<B> {
     }
 
     /// Wait for events until `done` returns true or the timeout passes.
-    pub fn wait_events(&mut self, timeout_ns: u64, mut done: impl FnMut(&FwEvent) -> bool) -> Result<bool> {
+    /// Events from index `from` on are offered to `done`.
+    pub fn wait_events(&mut self, from: usize, timeout_ns: u64, mut done: impl FnMut(&FwEvent) -> bool) -> Result<bool> {
         let start = self.bus.now_ns();
-        let mut seen = 0;
+        let mut seen = from;
         loop {
             self.poll()?;
             while seen < self.events.len() {
@@ -1185,7 +1193,7 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
     let params = crate::scan::passive_request(crate::scan::Version::from_observed_major(major)?, sync_id)?;
     let first = dev.events.len();
     dev.set_var("escan", &params)?;
-    let done = dev.wait_events(timeout_ns, |e| e.kind == event::ESCAN_RESULT && e.status != 8)?;
+    let done = dev.wait_events(first, timeout_ns, |e| e.kind == event::ESCAN_RESULT && e.status != 8)?;
     let mut seen: Vec<Seen> = Vec::new();
     let mut final_status = None;
     let mut decode_errors = 0;
@@ -1396,7 +1404,7 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
     dev.ioctl(0, C_SET_SSID, &params, 0)?;
     let (mut associated, mut keyed) = (false, !secured);
     let mut failure = None;
-    let done = dev.wait_events(timeout_ns, |e| {
+    let done = dev.wait_events(first, timeout_ns, |e| {
         match (e.kind, e.status) {
             (E_SET_SSID, 0) => associated = true,
             (E_SET_SSID, _) => failure = Some((e.kind, e.status, e.reason)),
