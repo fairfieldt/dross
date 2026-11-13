@@ -229,6 +229,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-host"
+version = "0.1.0"
+
+[[package]]
 name = "cc"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -570,6 +574,14 @@ dependencies = [
  "dross-rt",
  "fdt",
  "sha2",
+]
+
+[[package]]
+name = "oscar-bluetooth-control"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+ "dross-rt",
 ]
 
 [[package]]

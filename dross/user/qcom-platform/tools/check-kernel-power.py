@@ -3,7 +3,22 @@
 
 The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_usb_power, qcom_aop,
-qcom_mss_io, RSC, ledger and QMP state execute. The native AOP mapping boundary is
+qcom_mss_io, qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth
+cases (run on --overlay-dtb, the tree with stock DTBO entry 5 applied) check
+that profile 8 writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh and sends
+Wi-Fi's exact L7A/L17A/L25A and rfclka2 words, rfclka2 last; with MSS (and so
+Wi-Fi's rail and rfclka2 plan) in the frozen policy, that Bluetooth's identical
+words are admitted and voted again (bt-wifi); that UART_ATTACH, on the hand-off stage 2
+measured, writes only GPIO45-48 CTL and listed engine 6 words and reads no
+engine word while the SE6 branch is stopped; that UART_LINE writes only the
+SE6 RCG (the two gcc-sdm845.c rows, clk-rcg2 shared-ops order) and the
+engine divider, with the read stopped (S cancel) before the line words and
+started again after them with UART_PARAM_RFR_OPEN (S_CMD0 only ever
+0x08000080, R11 msm_geni_serial.c:1103-1110, :1969, :2067-2068), and that a
+read ignoring cancel and abort poisons the port (bt-rx-stuck); that
+UART_SEND/RECV stay inside one FIFO per call; and
+that a transmit that never finishes is cancelled by UART_SEND's flush, after
+which the 2400 line and the power-off byte still go. The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -15,8 +30,8 @@ root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(p
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
-(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power']:
+(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-geni={path='+json.dumps(str(root/'driver/qcom-geni'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
+for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_usb_power','qcom_bt_uart']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
  if name=='qcom_aop':
@@ -36,13 +51,27 @@ pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn si
 pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}pub fn delay_us(us:u64){crate::model().lock().unwrap().time+=us*1000;}}
-pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}}
-#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,time:u64,fail_arc:bool}
+pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
- pub fn read32(a:u64)->u32{let m=crate::model().lock().unwrap();*m.words.get(&a).unwrap_or(&0)}
+ pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
  pub fn write32(a:u64,v:u32){let mut m=crate::model().lock().unwrap();m.writes.push((a,v));m.words.insert(a,v);
   if a==0x179e0d08{m.words.insert(0x179e0d04,0);}
+  // The SE6 RCG latches a configuration update at once.
+  if a==0x117754{m.words.insert(a,v&!1);}
+  // Engine 6: a main cancel (0x604 = 4) ends the transmit command and sets
+  // CANCELLED (0x610 bit 4), leaving the TX FIFO words; 0x618 clears 0x610.
+  if a==0x898604&&v==4{let s=m.words.get(&0x898610).copied().unwrap_or(0);m.words.insert(0x898610,s|1<<4);let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st&!1);}
+  if a==0x898618{let s=m.words.get(&0x898610).copied().unwrap_or(0);m.words.insert(0x898610,s&!v);}
+  // Engine 6 read (secondary): S_CMD0 opcode 1 starts it (0x40 bit 12); S
+  // cancel (0x634 = 4) ends it and sets S_CMD_CANCEL (0x640 bit 4); S abort
+  // (0x634 = 2) ends it and the abort bit reads clear; 0x648 clears 0x640.
+  // With rx_stuck the read ignores both.
+  if a==0x898630&&v>>27==1{let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st|1<<12);}
+  if a==0x898634&&!m.rx_stuck&&(v==4||v==2){let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st&!(1<<12));
+   if v==4{let s=m.words.get(&0x898640).copied().unwrap_or(0);m.words.insert(0x898640,s|1<<4);}else{m.words.insert(a,0);}}
+  if a==0x898648{let s=m.words.get(&0x898640).copied().unwrap_or(0);m.words.insert(0x898640,s&!v);}
   if a==0x179e0d14&&v&(1<<24)!=0&&!m.fail_arc{m.words.insert(0x179e0d04,1);for i in 0..16{m.words.insert(0x179e0d3c+i*20,(1<<8)|(1<<16));}}
   // USB GCC: the power domain reports up, an RCG update takes.
   if a==0x10f004&&v&1==0{m.words.insert(0x10f008,1<<16);}
@@ -104,7 +133,7 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_usb_power','qcom_bt_uart']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -121,7 +150,7 @@ source+=r'''
   fn verify_deadline(&self,now:u64,deadline:u64)->Result<(),Error>{let actual=crate::time::now_ns();if now>actual||deadline>self.deadline{return Err(Error::InvalidArgs)}if actual>=self.deadline{return Err(Error::TimedOut)}Ok(())}
   fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail")||std::env::var("MSS_CASE").unwrap_or_default().ends_with("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
  }
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB&&profile!=p::BT{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
 fn adsp_database()->Vec<u8> {
     let cx:&[u8]=&[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let xo:&[u8]=&[0,0,32,0,80,0,128,0];
@@ -164,6 +193,28 @@ fn adsp_database()->Vec<u8> {
    if case=="adsp-coexist-link-fail"{model().lock().unwrap().words.insert(0xc300014,0xffff0000);assert!(p::acquire(&process,&authority).is_err());assert!(modem.verify_mss_owner(&process).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);}
   }
  }
+ /// Bluetooth's resources; with `wifi`, also mss.lvl and L5A, so MSS and the
+ /// Wi-Fi rail/rfclka2 plan join the policy. rfclka2 is VRM 0x40040.
+ fn bt_database(wifi:bool)->Vec<u8>{
+  let arc:&[u8]=&[0,0,48,0,128,0,0,1];let bcm=|vcd:u8|->[u8;8]{[1,0,0,0,1,0,vcd,0]};
+  let (cn,qup,sn)=(bcm(2),bcm(4),bcm(2));
+  let (arcs,vrms):(&[(&str,&[u8])],&[(&str,&[u8])])=if wifi{
+   (&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc),("mss.lvl",arc)],&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[]),("rfclka2",&[]),("ldoa5",&[])])
+  }else{(&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)],&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[]),("rfclka2",&[])])};
+  let groups:[(u16,&[(&str,&[u8])]);3]=[(3,arcs),(4,vrms),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
+  let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
+  for (group,(kind,entries)) in groups.into_iter().enumerate(){
+   let h=8+group*16;let auxiliary=at+entries.len()*24;
+   bytes[h..h+2].copy_from_slice(&kind.to_le_bytes());bytes[h+2..h+4].copy_from_slice(&((at-144)as u16).to_le_bytes());
+   bytes[h+4..h+6].copy_from_slice(&((auxiliary-144)as u16).to_le_bytes());bytes[h+6..h+8].copy_from_slice(&(entries.len()as u16).to_le_bytes());let mut next=auxiliary;
+   for (i,(name,data)) in entries.iter().enumerate(){
+    let p=at+i*24;bytes[p..p+name.len()].copy_from_slice(name.as_bytes());
+    let address=(u32::from(kind)<<16)+(i as u32+1)*16;bytes[p+16..p+20].copy_from_slice(&address.to_le_bytes());
+    bytes[p+20..p+22].copy_from_slice(&(data.len()as u16).to_le_bytes());bytes[p+22..p+24].copy_from_slice(&((next-auxiliary)as u16).to_le_bytes());
+    bytes[next..next+data.len()].copy_from_slice(data);next+=data.len();
+   }at=next;
+  }bytes
+ }
  fn usb_database()->Vec<u8>{
   let groups:[(u16,&[(&str,&[u8])]);2]=[
    (4,&[("smpa7",&[]),("ldoa1",&[]),("ldoa12",&[]),("bobb1",&[]),("ldoa24",&[])]),
@@ -180,6 +231,234 @@ fn adsp_database()->Vec<u8> {
     bytes[next..next+data.len()].copy_from_slice(data);next+=data.len();
    }at=next;
   }bytes
+ }
+ /// Writes outside the RSC.
+ fn bt_gcc_writes()->Vec<(u64,u32)>{model().lock().unwrap().writes.iter().copied().filter(|&(a,_)|!(0x179e0000..0x179e4000).contains(&a)).collect()}
+ /// RPMh commands as (address, data): TCS0 slot 0 address then data.
+ fn rsc_commands()->Vec<(u32,u32)>{model().lock().unwrap().writes.windows(2).filter(|w|w[0].0==0x179e0d34&&w[1].0==0x179e0d38).map(|w|(w[0].1,w[1].1)).collect()}
+ const ENGINE_WRITES:[u64;36]=[0x20,0x24,0x28,0x48,0x4c,0x22c,0x254,0x25c,0x260,0x264,0x268,0x26c,0x270,0x280,0x284,0x288,0x28c,0x294,0x2a4,0x2a8,0x2ac,0x600,0x604,0x614,0x618,0x630,0x634,0x644,0x648,0x700,0x80c,0x810,0x814,0xe18,0xe1c,0xe30];
+ const PIN_CTL:[u64;4]=[0x352d000,0x352e000,0x352f000,0x3530000];
+ /// Every non-RSC write since `from` is a listed engine 6 word, a GPIO45-48
+ /// CTL, the SE6 RCG's CMD/CFG/M/N/D, or one of the profile's two GCC votes.
+ fn bt_writes_allowed(from:usize){
+  for &(a,v) in &model().lock().unwrap().writes[from..]{
+   if (0x179e0000..0x179e4000).contains(&a){continue;}
+   let ok=(a>=0x898000&&ENGINE_WRITES.contains(&(a-0x898000)))||PIN_CTL.contains(&a)||(0x117754..=0x117764).contains(&a)||a==0x152000||a==0x15200c;
+   assert!(ok,"write {a:#x}={v:#x} outside the stage 3 list");
+  }
+ }
+ fn engine_word(a:u64)->Option<u32>{model().lock().unwrap().writes.iter().rev().find(|w|w.0==0x898000+a).map(|w|w.1)}
+ /// The transmit command's status bit (0x40 bit 0), leaving the read's bit 12.
+ fn tx_running(on:bool){let mut m=model().lock().unwrap();let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,if on{st|1}else{st&!1});}
+ fn read_running()->bool{model().lock().unwrap().words.get(&0x898040).copied().unwrap_or(0)&1<<12!=0}
+ /// UART_LINE's engine writes since `at`: the read stopped by a cancel (RX
+ /// enables off first, status cleared), the line words, manual RFR, then the
+ /// read started with RFR_OPEN and its RX enables back on.
+ fn line_restarts_read(at:usize){
+  let m=model().lock().unwrap();let w=&m.writes[at..];
+  let pos=|a:u64,v:Option<u32>|w.iter().position(|x|x.0==a&&v.is_none_or(|v|x.1==v)).unwrap_or_else(||panic!("no write {a:#x} in {w:x?}"));
+  let (cancel,clear,trans,rfr,start)=(pos(0x898634,Some(4)),pos(0x898648,None),pos(0x89825c,None),pos(0x8982ac,None),pos(0x898630,Some(0x0800_0080)));
+  assert!(cancel<clear&&clear<trans&&trans<rfr&&rfr<start,"order {w:x?}");
+  assert!(w[..cancel].iter().any(|x|x.0==0x898644&&x.1&3<<26==0)&&w[..cancel].iter().any(|x|x.0==0x898614&&x.1&3<<26==0),"RX enables off before the cancel");
+  assert!(w[start..].iter().any(|x|x.0==0x898644&&x.1&3<<26==3<<26)&&w[start..].iter().any(|x|x.0==0x898614&&x.1&3<<26==3<<26),"RX enables back on");
+  assert!(!w.contains(&(0x898634,2)),"cancel acknowledged, no abort");
+  assert_eq!(w.iter().filter(|x|x.0==0x898630).count(),1);
+  assert_ne!(m.words.get(&0x898040).copied().unwrap_or(0)&1<<12,0,"read running");
+ }
+ const BT_RAILS_CLOCK:[(u32,u32);10]=[(0x40010,1800),(0x40018,7),(0x40014,1),(0x40020,1304),(0x40028,7),(0x40024,1),(0x40030,3104),(0x40038,7),(0x40034,1),(0x40044,1)];
+ /// rfclka2 shared with Wi-Fi: with MSS admitted, Wi-Fi's L5A/L7A/L17A/L25A
+ /// and rfclka2 words are in the frozen policy before Bluetooth's; the
+ /// identical Bluetooth words are admitted and voted, nothing for L5A.
+ fn bt_wifi_case(){
+  use qcom_platform::{cmd_db::Database,wlan::WlanPower,bt::BtPower};
+  let process=Arc::new(process::Process);
+  let bytes=bt_database(true);
+  {let db=Database::parse(&bytes).unwrap();let wifi=WlanPower::prepare(&db).unwrap();let plan=BtPower::prepare(&db).unwrap();
+   assert_eq!(plan.clock(),wifi.commands()[12]);assert_eq!((plan.clock().address,plan.clock().data),(0x40044,1));}
+  p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();
+  p::register_optional_mss(&tree).unwrap();p::register_optional_bt(&tree).unwrap();
+  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  let mss=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let modem=mss.lease();mss.complete_after_install().unwrap();
+  // Wi-Fi's plan is in the frozen policy: refused for the modem's state, not
+  // as missing ("rail plan not in the frozen RPMh policy"), with no write.
+  let writes=model().lock().unwrap().writes.len();
+  let wlan=p::mss_wlan_rails(&process,&modem);assert!(wlan.is_err()&&wlan!=Err(Error::NotSupported),"{wlan:?}");
+  assert_eq!(model().lock().unwrap().writes.len(),writes);
+  let before=rsc_commands().len();
+  let pending=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::BT,size:1}).unwrap();pending.complete_after_install().unwrap();
+  let sent=rsc_commands();assert!(sent.len()>=before+10);assert_eq!(sent[sent.len()-10..],BT_RAILS_CLOCK);
+  assert!(sent[before..].iter().all(|&(a,_)|!(0x40050..0x40060).contains(&a)),"no L5A word from Bluetooth");
+  assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
+ }
+ fn bt_case(){
+  use platform::qcom_bt_uart as bt;
+  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
+  let bytes=bt_database(false);p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  assert!(!p::kernel_mmio_owned(0x898000,4));
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_bt(&tree).unwrap();
+  assert!(matches!(p::register_optional_bt(&tree),Err(Error::Busy)));
+  for(base,bytes)in[(0x898000,0x4000),(0x8c0004,4),(0x352d000,4),(0x3530004,4),(0x117754,4)]{assert!(p::kernel_mmio_owned(base,bytes));}
+  for(base,bytes)in[(0x89c000,0x4000),(0x3531000,4),(0x3d59000,4)]{assert!(!p::kernel_mmio_owned(base,bytes));}
+  assert!(model().lock().unwrap().writes.is_empty());hardware();
+  let case=std::env::var("MSS_CASE").unwrap();
+  if case=="bt-clock-off"{model().lock().unwrap().words.insert(0x117750,1<<31);}
+  unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  if case=="bt-clock-off"{
+   assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();
+   assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
+   assert!(rsc_commands().iter().all(|&(a,_)|a>>16!=4),"no rail vote after a refused clock");return;
+  }
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
+  assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
+  // Wi-Fi's words for L7A, L17A, L25A (voltage, HPM, enable) and rfclka2
+  // (enable): one request each, last.
+  let sent=rsc_commands();assert!(sent.len()>=10);assert_eq!(sent[sent.len()-10..],BT_RAILS_CLOCK);
+  assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
+  let writes=model().lock().unwrap().writes.len();
+  let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert_eq!(lease.verify_mss_owner(&process),Err(Error::WrongType));
+  // Not attached yet: no step reaches the engine.
+  assert_eq!(bt::line(&process,&lease,2),Err(Error::NotSupported));
+  assert_eq!(bt::send(&process,&lease,b"x",false),Err(Error::NotSupported));
+  // The phone's stage 2 hand-off (bt-stage2-boot-1): UART firmware, 32-word
+  // FIFOs, wrapper 0x10010000, DFS off with the RCG at XO, pins function 0.
+  let engine_read=|m:&Model|m.reads.iter().any(|a|(0x898000..0x89c000).contains(a));
+  {let mut m=model().lock().unwrap();m.reads.clear();
+   if case=="bt-stopped"{m.words.insert(0x117750,1<<31);}
+   for(a,v)in[(0x898068,0x0202u32),(0x898e24,0x2020_0000),(0x898e28,0x2020_0000),(0x898048,0x11),(0x8c0004,0x1001_0000),(0x117758,0x0010_0000),(0x117768,0x20),
+    (0x352d000,1),(0x352e000,1),(0x352f000,3),(0x3530000,1)]{m.words.insert(a,v);}}
+  let writes=model().lock().unwrap().writes.len();
+  let result=bt::attach(&process,&lease);
+  if case=="bt-stopped"{
+   assert_eq!(result,Err(Error::Busy));assert!(!engine_read(&model().lock().unwrap()));assert_eq!(model().lock().unwrap().writes.len(),writes);
+   assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),writes);return;
+  }
+  let word=result.unwrap();assert_eq!(word&0xff,u64::from(b'c'));
+  assert_eq!(word&!0xff,bt::PINS_DIFFER|bt::HANDOFF_OK|bt::PASS|bt::ATTACHED_PORT);
+  {let m=model().lock().unwrap();assert!(engine_read(&m));
+   assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read at attach");
+   assert!(m.reads.iter().chain(m.writes.iter().map(|w|&w.0)).all(|&a|a!=0x898240),"SE_UART_IO_MACRO_CTRL neither read nor written");
+   let pins:Vec<(u64,u32)>=m.writes[writes..].iter().copied().filter(|w|(0x3400000..0x4000000).contains(&w.0)).collect();
+   assert_eq!(pins,[(0x352d000,4),(0x352e000,5),(0x352f000,7),(0x3530000,4)]);
+   assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");
+   // The read starts once, with UART_PARAM_RFR_OPEN.
+   assert_eq!(m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect::<Vec<_>>(),[0x0800_0080]);}
+  assert!(read_running());
+  bt_writes_allowed(writes);
+  assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));
+  assert_eq!(bt::line(&other,&lease,2),Err(Error::AccessDenied));
+  assert_eq!(bt::line(&process,&lease,4),Err(Error::InvalidArgs));
+  // 115200 with flow control: the 7.3728 MHz row, then divider 2.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
+  let rcg=|from:usize|->Vec<(u64,u32)>{model().lock().unwrap().writes[from..].iter().copied().filter(|w|(0x100000..0x200000).contains(&w.0)).collect()};
+  assert_eq!(rcg(at),[(0x117754,2),(0x11775c,384),(0x117760,0xc476),(0x117764,0xc2f6),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
+  assert_eq!(engine_word(0x48),Some(2<<4|1));assert_eq!(engine_word(0x4c),Some(2<<4|1));
+  assert_eq!(engine_word(0x25c).map(|v|v&2),Some(0),"CTS honoured");assert_eq!(engine_word(0x2ac),Some(0),"RTS automatic");
+  line_restarts_read(at);
+  // 2400 without flow control: same rate, no GCC write, divider 96.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));assert!(rcg(at).is_empty());
+  assert_eq!(engine_word(0x48),Some(96<<4|1));assert_eq!(engine_word(0x25c).map(|v|v&2),Some(2));assert_eq!(engine_word(0x2ac),Some(1<<31|1<<1));
+  line_restarts_read(at);
+  // 3.2 Mbaud: the 102.4 MHz row over the 7.3728 MHz one, divider 1.
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,3),Ok(1));
+  assert_eq!(rcg(at),[(0x117754,2),(0x11775c,128),(0x117760,0xff08),(0x117764,0xfe88),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
+  assert_eq!(engine_word(0x48),Some(1<<4|1));
+  line_restarts_read(at);
+  // A transmit still running refuses a line change and a send.
+  tx_running(true);
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,1),Err(Error::Busy));
+  let word=bt::send(&process,&lease,b"abc",false).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&1,0);
+  assert_eq!(model().lock().unwrap().writes.len(),at);
+  tx_running(false);
+  // Send: one command, all words into the FIFO at once.
+  let at=model().lock().unwrap().writes.len();
+  let word=bt::send(&process,&lease,&[1,2,3,4,5],false).unwrap();assert_eq!(word&0xffff_ffff,5);
+  {let m=model().lock().unwrap();let fifo:Vec<u32>=m.writes[at..].iter().filter(|w|w.0==0x898700).map(|w|w.1).collect();assert_eq!(fifo,[0x04030201,5]);
+   assert!(m.writes[at..].contains(&(0x898270,5)));assert!(m.writes[at..].contains(&(0x898600,1<<27)));}
+  // At most one 32-word FIFO per call.
+  let word=bt::send(&process,&lease,&[0x55;256],false).unwrap();assert_eq!(word&0xffff_ffff,128);
+  // Status only: RX and CTS levels.
+  model().lock().unwrap().words.insert(0x898908,3);
+  let word=bt::send(&process,&lease,&[],false).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>34&3,3);
+  // Pad levels from the TLMM IO words (bit 0): RTS (GPIO46) and TX (GPIO47)
+  // high, CTS and RX low; other IO bits ignored; read only.
+  {let mut m=model().lock().unwrap();m.words.insert(0x352d004,2);m.words.insert(0x352e004,1);m.words.insert(0x352f004,3);m.words.insert(0x3530004,0);}
+  let at=model().lock().unwrap().writes.len();
+  let word=bt::send(&process,&lease,&[],false).unwrap();assert_eq!(word>>36&15,0b0110);assert_eq!(word>>40,0);
+  assert_eq!(model().lock().unwrap().writes.len(),at,"a state read writes nothing");
+  let word=bt::send(&process,&lease,&[0x5a],false).unwrap();assert_eq!(word&0xffff_ffff,1);assert_eq!(word>>36&15,0b0110);
+  {let m=model().lock().unwrap();assert!(m.writes[at..].iter().all(|w|!(0x3400000..0x4000000).contains(&w.0)),"no TLMM write in a send");}
+  {let mut m=model().lock().unwrap();for a in [0x352d004,0x352e004,0x352f004]{m.words.insert(a,0);}}
+  // Receive: one word, an overrun counted once.
+  {let mut m=model().lock().unwrap();m.words.insert(0x898804,1);m.words.insert(0x898780,0x44434241);m.words.insert(0x898640,1<<25);}
+  let mut out=[0u8;8];assert_eq!(bt::recv(&process,&lease,&mut out),Ok(4));assert_eq!(&out[..4],b"ABCD");
+  {let mut m=model().lock().unwrap();m.words.insert(0x898804,0);m.words.insert(0x898640,0);}
+  assert_eq!(bt::recv(&process,&lease,&mut out),Ok(0));
+  assert_eq!(bt::recv(&process,&lease,&mut []),Ok(1));
+  // A transmit that never finishes (command active, 2 words left), an empty
+  // receive, then the flush (UART_SEND flush 1, as start-up and shutdown do
+  // before each power byte) cancels it; start-up's 2400 line goes over the 2
+  // words the cancel left (no command runs, so nothing is cut), then the
+  // power-off byte as a new command.
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
+  let word=bt::send(&process,&lease,&[0x55,0xaa,0x33,0xcc,0x0f,0xf0,0x69,0x96],false).unwrap();assert_eq!(word&0xffff_ffff,8);
+  tx_running(true);model().lock().unwrap().words.insert(0x898800,2);
+  let mut scratch=[0u8;64];assert_eq!(bt::recv(&process,&lease,&mut scratch),Ok(0));
+  let at=model().lock().unwrap().writes.len();
+  bt::send(&process,&lease,&[],true).unwrap();
+  {let m=model().lock().unwrap();let w=&m.writes[at..];
+   assert!(w.contains(&(0x898604,4)),"transmit cancelled");assert!(!w.contains(&(0x898604,2)),"cancel acknowledged, no abort");}
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));
+  let word=bt::send(&process,&lease,&[0xc0],false).unwrap();assert_eq!(word&0xffff_ffff,1);
+  let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,0,"not poisoned");assert_eq!(c>>56&0x7f,1,"one cancelled transmit");
+  model().lock().unwrap().words.insert(0x898800,0);
+  // A transmit that never finishes (say CTS held during the version query):
+  // a line change still refuses, so no byte is ever cut; the
+  // flush (UART_SEND flush 1, as start-up and shutdown do before each power
+  // byte) ends it, and the 2400 line and 0xC0 follow.
+  assert_eq!(bt::line(&process,&lease,2),Ok(2));
+  tx_running(true);
+  let at=model().lock().unwrap().writes.len();
+  assert_eq!(bt::line(&process,&lease,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at,"a refused line writes nothing");
+  let word=bt::send(&process,&lease,&[],true).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&3,3,"idle, FIFO empty after the flush");
+  assert!(model().lock().unwrap().writes[at..].contains(&(0x898604,4)));
+  assert_eq!(bt::line(&process,&lease,0),Ok(96));
+  let word=bt::send(&process,&lease,&[0xc0],false).unwrap();assert_eq!(word&0xffff_ffff,1);
+  // A flush with nothing running writes nothing; flush operand 2 is refused by the syscall, not here.
+  let at=model().lock().unwrap().writes.len();
+  bt::send(&process,&lease,&[],true).unwrap();assert_eq!(model().lock().unwrap().writes.len(),at);
+  let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,0,"not poisoned");assert_eq!(c>>56&0x7f,2,"two cancelled transmits");
+  bt_writes_allowed(writes);
+  assert_eq!(bt_gcc_writes().iter().filter(|w|(0x100000..0x200000).contains(&w.0)&&!(0x117754..=0x117764).contains(&w.0)).count(),2,"no other GCC write");
+  // S_CMD0 only ever UART_START_READ with RFR_OPEN: at attach and after each
+  // of the seven line changes that reached the engine.
+  {let m=model().lock().unwrap();let starts:Vec<u32>=m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect();
+   assert_eq!(starts,[0x0800_0080;8]);}
+  assert!(read_running());
+  if case=="bt-rx-stuck"{
+   // A read that ignores the cancel and the abort: UART_LINE gives up after
+   // the two bounded waits, writes no line word and no second read, and the
+   // port is poisoned.
+   model().lock().unwrap().rx_stuck=true;
+   let at=model().lock().unwrap().writes.len();
+   assert_eq!(bt::line(&process,&lease,2),Err(Error::Busy));
+   {let m=model().lock().unwrap();let w=&m.writes[at..];
+    assert_eq!(w.iter().filter(|x|x.0==0x898634).map(|x|x.1).collect::<Vec<_>>(),[4,2]);
+    assert!(w.iter().all(|x|x.0!=0x898630&&x.0!=0x89825c&&x.0!=0x8982ac),"{w:x?}");}
+   let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,1,"poisoned");
+   let at=model().lock().unwrap().writes.len();
+   assert_eq!(bt::line(&process,&lease,2),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at);
+   bt_writes_allowed(writes);
+  }
  }
  // USB device mode: stock-node admission, the lease, the GCC sequence on modeled
  // registers, owner-only windows and SMMU admission. No controller register.
@@ -224,6 +503,8 @@ fn adsp_database()->Vec<u8> {
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("usb"){usb_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
+  if std::env::var("MSS_CASE").as_deref()==Ok("bt-wifi"){bt_wifi_case();return;}
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
@@ -265,6 +546,10 @@ for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power',
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
+ # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck']:
+  print('Scenario:',case,flush=True)
+  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-overlay'))
 if a.fajita_overlay_dtb:
