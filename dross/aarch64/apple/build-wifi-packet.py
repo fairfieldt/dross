@@ -25,7 +25,6 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FIRMWARE = Path('/usr/share/firmware/wifi/C-4387__s-C2')
-FILES = {1: 'maldives.trx', 2: 'P-hokkaido_M-TPHN_V-u__m-4.7.txt', 3: 'hokkaido.clmb', 4: 'hokkaido.txcb'}
 WIFI = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
         '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @module/wifi-4387.bin=firmware')
 FLAGS = '-C link-arg=-zmax-page-size=4096'
@@ -43,50 +42,16 @@ def load(name, path):
     return module
 
 
-def normalize_nvram(text):
-    lines = []
-    for raw in text.decode('ascii').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
-            continue
-        if '=' not in line:
-            raise ValueError('NVRAM line without =: ' + line)
-        key, value = line.split('=', 1)
-        lines.append(key.strip() + '=' + value.strip())
-    return ('\n'.join(lines) + '\n').encode()
-
-
-WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
-            '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
-WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
-WIFI_CHECK = 'native wifi-http-check @wifiview=view @wifiresolver=resolver'
-
-
-
 def firmware_module(source, private, credentials=None):
-    parts = {kind: (source / name).read_bytes() for kind, name in FILES.items()}
-    parts[2] = normalize_nvram(parts[2])
-    parts[5] = (private / 'wifi-calibration-msf.bin').read_bytes()
-    parts[6] = (private / 'mac-address-wifi0.bin').read_bytes()
-    if len(parts[6]) != 6 or parts[6][0] & 1:
+    extra = {5: (private / 'wifi-calibration-msf.bin').read_bytes(), 6: (private / 'mac-address-wifi0.bin').read_bytes()}
+    if len(extra[6]) != 6 or extra[6][0] & 1:
         raise ValueError('private MAC must be one unicast address')
     if credentials:
         c = json.loads(Path(credentials).read_text())
         if c.get('security', 'wpa2') not in ('wpa2', 'wpa3', 'open') or '\n' in c['ssid'] + c.get('password', ''):
             raise ValueError('credentials need ssid, password and security wpa2|wpa3|open')
-        parts[7] = (c['ssid'] + '\n' + c.get('password', '') + '\n' + c.get('security', 'wpa2') + '\n').encode()
-    header = bytearray(b'DWIFI001' + struct.pack('<I', len(parts)))
-    offset = 12 + 12 * len(parts)
-    data = bytearray()
-    for kind, blob in parts.items():
-        header += struct.pack('<III', kind, offset + len(data), len(blob))
-        data += blob
-        data += bytes(-len(data) % 16)
-    labels = {**FILES, 5: 'calibration'}
-    record = {labels[k]: {'bytes': len(v), 'sha256': hashlib.sha256(v).hexdigest()}
-              for k, v in parts.items() if k not in (6, 7)}
-    record['credentials'] = 7 in parts
-    return bytes(header + data), record
+        extra[7] = (c['ssid'] + '\n' + c.get('password', '') + '\n' + c.get('security', 'wpa2') + '\n').encode()
+    return load('wifi_firmware_module', HERE / 'wifi_firmware.py').module(source, extra)
 
 
 def main():

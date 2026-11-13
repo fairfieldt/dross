@@ -185,7 +185,7 @@ impl<P: PinCtrl> Native<P> {
         // OETH starts with Info and a down link, before netd's first read.
         if let Some(channel) = &self.ethernet {
             let info = oscar_ethernet::encode(oscar_ethernet::Packet::Info(oscar_ethernet::Info {
-                mac: module.part(6).and_then(|m| m.try_into().ok()).unwrap_or([0; 6]),
+                mac: self.wifi_mac.or_else(|| module.part(6).and_then(|m| m.try_into().ok())).unwrap_or([0; 6]),
                 mtu: 1500,
                 link: oscar_ethernet::Link { up: false, mbps: 0 },
             }))
@@ -198,11 +198,23 @@ impl<P: PinCtrl> Native<P> {
             dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
         }
         let parts = [1, 2, 3, 4, 5, 6].map(|k| module.part(k));
-        let [Some(code), Some(nvram), Some(clm), txcap, calibration, Some(mac)] = parts else {
+        let [Some(code), Some(nvram), Some(clm), txcap, calibration, mac] = parts else {
             println!("apple-pcie-link: Wi-Fi firmware module incomplete");
             return Err(Error::InvalidArgs);
         };
-        let mac: [u8; 6] = mac.try_into().map_err(|_| Error::InvalidArgs)?;
+        // The device tree's loader data wins over any bundled copy.
+        let cal_dt = self.wifi_cal.take();
+        let calibration = cal_dt.as_deref().or(calibration);
+        let mac: [u8; 6] = match (self.wifi_mac, mac) {
+            (Some(m), _) => m,
+            (None, Some(m)) => m.try_into().map_err(|_| Error::InvalidArgs)?,
+            (None, None) => {
+                println!("apple-pcie-link: Wi-Fi has no MAC address");
+                return Err(Error::InvalidArgs);
+            }
+        };
+        println!("apple-pcie-link: Wi-Fi loader data from device tree: mac={} calibration={}",
+            self.wifi_mac.is_some(), cal_dt.is_some());
         let fw = pcie::Firmware {
             code,
             nvram,
@@ -264,7 +276,7 @@ impl<P: PinCtrl> Native<P> {
                 return Ok(());
             }
         };
-        let result = (|| -> apple_wifi::Result<Option<pcie::Rsn>> {
+        let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
             device.console();
             device.preinit(&fw)?;
             device.console();
@@ -274,21 +286,40 @@ impl<P: PinCtrl> Native<P> {
             println!("apple-pcie-link: Wi-Fi interface up");
             let seen = pcie::escan(&mut device, 15_000_000_000)?;
             let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
+            let _ = &wanted;
             for s in &seen {
                 let configured = wanted.is_some_and(|w| w == &s.ssid[..]);
                 println!("apple-pcie-link: Wi-Fi scan {} configured={configured}", pcie::describe(s));
             }
-            // The strongest BSS of the configured network supplies its RSN.
-            let ap = wanted.and_then(|w| seen.iter().filter(|s| s.ssid == w).max_by_key(|s| s.rssi))
-                .and_then(|s| pcie::parse_rsn(&s.ies));
-            Ok(ap)
+            Ok(seen)
         })();
-        let joined = match (&result, module.part(7)) {
-            (Ok(ap), Some(credentials)) => join_network(&mut device, credentials, ap.as_ref()),
-            _ => false,
+        let seen = result.as_ref().map(|s| s.as_slice()).unwrap_or(&[]);
+        let mut store = self.store.take().map(dross_rt::protocol::directory::Client::new);
+        let networks = saved_networks(module.part(7), store.as_mut());
+        let mut joined = match &result {
+            Ok(_) => join_best(&mut device, &networks, seen),
+            Err(_) => false,
         };
+        // Not connected: look for newly saved networks every 10 s.
+        while result.is_ok() && !joined && store.is_some() {
+            for _ in 0..50 {
+                let _ = device.poll();
+                device.console();
+                dross_rt::thread::sleep(Duration::from_millis(200));
+            }
+            let networks = saved_networks(None, store.as_mut());
+            if networks.is_empty() {
+                continue;
+            }
+            match pcie::escan(&mut device, 15_000_000_000) {
+                Ok(seen) => joined = join_best(&mut device, &networks, &seen),
+                Err(e) => println!("apple-pcie-link: Wi-Fi rescan {e:?}"),
+            }
+        }
         device.console();
-        println!("apple-pcie-link: Wi-Fi result {result:?}; events {}", device.events.len());
+        // A one-line summary: a large log write can stall behind the console.
+        println!("apple-pcie-link: Wi-Fi scan {:?} BSS, joined {joined}, events {}",
+            result.as_ref().map(|s| s.len()), device.events.len());
         for e in device.events.iter().filter(|e| e.kind != 69).take(32) {
             println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={} flags={:#x} len={}", e.kind, e.status, e.reason, e.flags, e.data.len());
         }
@@ -307,12 +338,62 @@ impl<P: PinCtrl> Native<P> {
 }
 
 /// Credentials part: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
-fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8], ap: Option<&pcie::Rsn>) -> bool {
-    let mut lines = credentials.split(|&b| b == b'\n');
-    let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) else {
-        println!("apple-pcie-link: Wi-Fi credentials malformed");
-        return false;
-    };
+/// Saved networks: a test packet's bundled part, else the device's private
+/// Wi-Fi store (fsd `wifi` service through the broker view).
+fn saved_networks(part: Option<&[u8]>, store: Option<&mut dross_rt::protocol::directory::Client>) -> Vec<oscar_wifi_control::store::Network> {
+    use oscar_wifi_control::store::{self, Kind, Network};
+    if let Some(credentials) = part {
+        let mut lines = credentials.split(|&b| b == b'\n');
+        if let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) {
+            let kind = match kind { b"open" => Kind::Open, b"wpa3" => Kind::Wpa3, _ => Kind::Wpa2 };
+            return alloc::vec![Network { kind, ssid: ssid.to_vec(), secret: secret.to_vec() }];
+        }
+    }
+    let Some(broker) = store else { return Vec::new() };
+    use dross_rt::protocol::{directory, filesystem::{Directory, open_flags}, schema::PROTOCOL_FILES};
+    let deadline = Deadline::from_now(Duration::from_secs(10));
+    let result = broker
+        .connect("wifi", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, deadline)
+        .map_err(|e| alloc::format!("broker {e:?}"))
+        .and_then(|c| Directory::new(c.endpoint).map_err(|e| alloc::format!("directory {e:?}")))
+        .and_then(|mut d| d.open(store::FILE, open_flags::READ, deadline).map_err(|e| alloc::format!("open {e:?}")))
+        .and_then(|mut f| f.read_to_end(store::MAX_BYTES, deadline).map_err(|e| alloc::format!("read {e:?}")))
+        .and_then(|bytes| store::decode(&bytes).map_err(|e| alloc::format!("decode {e:?}")));
+    match result {
+        Ok(networks) => {
+            println!("apple-pcie-link: Wi-Fi {} saved networks", networks.len());
+            networks
+        }
+        Err(e) => {
+            println!("apple-pcie-link: Wi-Fi saved networks unavailable: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Join the strongest visible saved network, trying the others in turn.
+fn join_best<B: Bus>(device: &mut pcie::Device<B>, networks: &[oscar_wifi_control::store::Network], seen: &[pcie::Seen]) -> bool {
+    let mut visible: Vec<(i16, usize)> = networks.iter().enumerate()
+        .filter_map(|(i, n)| seen.iter().filter(|s| s.ssid == n.ssid).map(|s| s.rssi).max().map(|r| (r, i)))
+        .collect();
+    visible.sort_by(|a, b| b.0.cmp(&a.0));
+    println!("apple-pcie-link: Wi-Fi {} of {} saved networks visible", visible.len(), networks.len());
+    for (_, i) in visible {
+        let n = &networks[i];
+        let ap = seen.iter().filter(|s| s.ssid == n.ssid).max_by_key(|s| s.rssi).and_then(|s| pcie::parse_rsn(&s.ies));
+        let kind: &[u8] = match n.kind {
+            oscar_wifi_control::store::Kind::Open => b"open",
+            oscar_wifi_control::store::Kind::Wpa2 => b"wpa2",
+            oscar_wifi_control::store::Kind::Wpa3 => b"wpa3",
+        };
+        if join_network(device, &n.ssid, &n.secret, kind, ap.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn join_network<B: Bus>(device: &mut pcie::Device<B>, ssid: &[u8], secret: &[u8], kind: &[u8], ap: Option<&pcie::Rsn>) -> bool {
     let security = match kind {
         b"open" => pcie::Security::Open,
         b"wpa3" => pcie::Security::Wpa3Sae(secret),
