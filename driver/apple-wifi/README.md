@@ -12,7 +12,9 @@ Bring-up polls. Before host-ready, `start` lets the bus owner route the
 function's MSI (`Bus::enable_msi`) and unmasks the D2H doorbells, as brcmfmac
 does; the firmware traps if MSI is switched on later. Once running, the owner
 sleeps on the MSI, clearing doorbell status (`acknowledge_interrupt`) before
-each drain of the completion rings.
+each drain of the completion rings. `set_power_save` selects PM_FAST (with
+brcmfmac's 2 s `pm2_sleep_ret`) or PM_OFF; the owner turns it on with the
+interface and uses PM_MAX while the machine is suspended.
 `src/pcie_tests.rs` runs the whole sequence against a CPU model of the chip
 and firmware.
 

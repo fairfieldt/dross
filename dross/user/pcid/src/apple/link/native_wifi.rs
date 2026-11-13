@@ -341,15 +341,9 @@ impl<P: PinCtrl> Native<P> {
         let ethernet = self.ethernet.take();
         let power = self.power.take();
         let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref(), power.as_ref());
-        // Test packets only: a fixed power-save measurement schedule (`power-ab SECONDS`).
-        let schedule = module
-            .part(8)
-            .and_then(|p| core::str::from_utf8(p).ok())
-            .and_then(|s| s.trim().strip_prefix("power-ab "))
-            .and_then(|s| s.parse::<u64>().ok());
         // Never returns, so the device, its DMA region and windows stay mapped.
         let _keep = (&view, &memory, &module);
-        service::run(controller, store, server, ethernet, wake, power, schedule)
+        service::run(controller, store, server, ethernet, wake, power)
     }
 }
 

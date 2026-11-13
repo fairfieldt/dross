@@ -340,9 +340,6 @@ fn participate<B: Bus>(controller: &mut Controller<AppleBackend<B>>, channel: Ha
     }
 }
 
-/// Test packets only: the power-save measurement phases, each `period` long.
-const PHASES: [&str; 7] = ["PM_OFF", "PM_FAST", "PM_MAX", "PM_OFF", "PM_FAST", "PM_MAX", "radio off"];
-
 /// Run the service until the machine stops.
 pub(super) fn run<B: Bus>(
     mut controller: Controller<AppleBackend<B>>,
@@ -351,11 +348,8 @@ pub(super) fn run<B: Bus>(
     oeth: Option<OwnedHandle>,
     mut wake: Wake,
     mut power: Option<OwnedHandle>,
-    schedule: Option<u64>,
 ) -> ! {
     let mut suspended = false;
-    // Phases start 30 s after the first association, once the boot's checks are done.
-    let (mut schedule_start, mut phase) = (None::<u64>, usize::MAX);
     use oscar_ethernet::{Link as OLink, Packet, decode, encode};
     let raw = oeth.as_ref().map(|c| c.as_handle().as_raw());
     let mut link_reported = false;
@@ -381,28 +375,6 @@ pub(super) fn run<B: Bus>(
                 println!("apple-pcie-link: Wi-Fi power participant closed");
                 power = None;
                 suspended = false;
-            }
-        }
-        if let Some(period) = schedule {
-            let now = sys::clock();
-            if schedule_start.is_none() && controller.backend().joined.is_some() {
-                schedule_start = Some(now + 30_000_000_000);
-            }
-            if let Some(start) = schedule_start.filter(|&s| now >= s) {
-                let next = ((now - start) / (period * 1_000_000_000)) as usize;
-                if next != phase && next <= PHASES.len() {
-                    phase = next;
-                    let b = controller.backend_mut();
-                    let result = match PHASES.get(phase).copied() {
-                        Some("PM_OFF") => b.device.set_power_save(false),
-                        Some("PM_FAST") => b.device.set_power_save(true),
-                        Some("PM_MAX") => b.device.set_int(pcie::C_SET_PM, pcie::PM_MAX),
-                        Some(_) => b.set_radio(false, now).map(|_| ()).map_err(|_| apple_wifi::Error::Unsupported),
-                        None => b.set_radio(true, now).map(|_| ()).map_err(|_| apple_wifi::Error::Unsupported),
-                    };
-                    println!("apple-pcie-link: Wi-Fi power phase {phase} {} at {} ms: {result:?}",
-                        PHASES.get(phase).copied().unwrap_or("radio on"), now / 1_000_000);
-                }
             }
         }
         let backend = controller.backend_mut();

@@ -781,6 +781,14 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
 - [x] Common Wi-Fi control API (`wifi/control`): scan, join, disconnect and
   radio off/on with automatic rejoin (5.5 s, run 13), saved networks on the
   device.
+- [x] Power save: PM_FAST with brcmfmac's 2 s `pm2_sleep_ret` after the
+  interface comes up and after radio on (firmware default was PM_OFF).
+  Associated and idle, 9.99 W against 10.13 W with PM_OFF; HTTPS 80-90
+  Mbit/s with it on; ping median 3.7 ms. Suspend participant
+  (`power-participant`, powerd's PMQ1/PMR1): PM_MAX with the link up, then
+  PM_FAST again (PM_MAX: 9.97 W idle, 10.01 W at 1 Hz ping, ~70 ms latency).
+  Radio off (firmware down) measured 10.01 W; powering the chip off is not
+  done. Evidence `results/apple-m2/wifi-pcie/run-21.md`.
 - [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
   hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
