@@ -185,7 +185,9 @@ def put(host, path, content, keep=False, mode=None):
     digest = hashlib.sha256(content).hexdigest()
     # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
     # the launcher reads the file it names.
-    path = remote(host, f'if [ -L {path} ]; then readlink -f {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
+    # BusyBox readlink -f fails when the link's file doesn't exist yet, as on a first shipping: the links here are
+    # absolute and one level deep, so plain readlink names the file.
+    path = remote(host, f'if [ -L {path} ]; then readlink {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
     folder, name = path.rsplit('/', 1)
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
