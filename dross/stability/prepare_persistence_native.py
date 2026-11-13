@@ -20,9 +20,12 @@ def configuration(phase,run):
         if line=='mount root /disk' or line.startswith(('native fsd ','require fsready ')) or line in ('channel fsadmin','channel fsready'):continue
         if line.startswith('broker '):line=line.replace('@fsadmin=admin/files ','').replace('files:files,source:files,','')
         if line=='sleep 604800000':
-            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/home']
+            lines+=['check-timeout 240000',f'native-check oscar-persistencecheck 0 @disk=block @module/fsd=fsd @module/oscar-windowd=windowd @module/oscar-persistencecheck=self @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @display=display %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %epoch=$boot-epoch %phase={phase} %run-id={run} %partition=2 %uuid={UUID} %files-root=/home {MOVE}']
         lines.append(line)
     return '\n'.join(lines)+'\n'
+
+# Hallow's disk moves into the shared layout first, as its desktop does (desktop/oscar/platforms/hallow.toml).
+MOVE = next(w for w in __import__('tomllib').loads((Path(__file__).resolve().parents[1] / 'desktop/oscar/platforms/hallow.toml').read_text())['base']['fsd'].split() if w.startswith('%move='))
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
