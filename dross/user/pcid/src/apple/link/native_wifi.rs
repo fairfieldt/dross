@@ -317,7 +317,9 @@ impl<P: PinCtrl> Native<P> {
             }
         }
         device.console();
-        println!("apple-pcie-link: Wi-Fi result {result:?}; events {}", device.events.len());
+        // A one-line summary: a large log write can stall behind the console.
+        println!("apple-pcie-link: Wi-Fi scan {:?} BSS, joined {joined}, events {}",
+            result.as_ref().map(|s| s.len()), device.events.len());
         for e in device.events.iter().filter(|e| e.kind != 69).take(32) {
             println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={} flags={:#x} len={}", e.kind, e.status, e.reason, e.flags, e.data.len());
         }

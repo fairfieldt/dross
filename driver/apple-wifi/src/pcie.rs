@@ -1238,6 +1238,14 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
         }
     }
     log!(dev.bus, "wifi: escan finished={done} status={final_status:?} unique BSS {} decode errors {decode_errors}", seen.len());
+    // Scan results are summarized above; drop their events to bound memory.
+    dev.events.retain_mut({
+        let mut index = 0;
+        move |e| {
+            index += 1;
+            index <= first || e.kind != event::ESCAN_RESULT
+        }
+    });
     Ok(seen)
 }
 
