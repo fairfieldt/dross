@@ -699,6 +699,92 @@ def tray(work, accel):
         qmp_path.unlink(missing_ok=True)
 
 
+def recorder(work, accel):
+    """The Recorder app against the fake microphone (audiod's mic-fake): Enter presses Record, the microphone state
+    goes in use, Enter presses Stop, and `Recording 1.wav` on the disk is a mono 48 kHz WAV of the fake's 1 kHz tone
+    as long as the recording ran. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
+    aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
+    (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
+    import struct
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    apps = work / 'apps.conf'
+    # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
+    apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel root\nchannel fsready\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            # The launcher connects a program's services when it starts it: the files must be there by then.
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            'native mic-fake @micadmin=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
+            f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    seconds = [3.0, 1.5]
+    try:
+        guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
+        guest.wait_for(b'launcher: started oscar-recorder', 90)
+        time.sleep(2)
+        for take, length in enumerate(seconds, 1):
+            # Record is the window's default button: Enter presses it, and Stop after it.
+            monitor_command(socket_path, 'sendkey ret')
+            guest.wait_for(b'mic-fake: capturing', 20)
+            time.sleep(length)
+            monitor_command(socket_path, 'sendkey ret')
+            guest.wait_for(b'mic-fake: stopped after', 20)
+            print(f'ok take {take}: the microphone was in use from Record to Stop', flush=True)
+            time.sleep(2)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    tools = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    debugfs = tools / 'debugfs'
+    # The guest was stopped without unmounting: each take was synced, so replaying the journal must show it.
+    replay = subprocess.run([str(tools / 'e2fsck'), '-fy', str(image)], capture_output=True, text=True)
+    if replay.returncode not in (0, 1):
+        raise RuntimeError(f'the disk does not check clean after its journal:\n{replay.stdout[-2000:]}')
+    listing = subprocess.run([str(debugfs), '-R', 'ls -l /home', str(image)], capture_output=True, text=True).stdout
+    if '.saving' in listing:
+        raise RuntimeError(f'a temporary file was left behind:\n{listing}')
+    for take, length in enumerate(seconds, 1):
+        path = work / f'take-{take}.wav'
+        subprocess.run([str(debugfs), '-R', f'dump "/home/Recording {take}.wav" {path}', str(image)], capture_output=True)
+        data = path.read_bytes() if path.exists() else b''
+        path.unlink(missing_ok=True)
+        if len(data) < 44 or data[:4] != b'RIFF' or data[8:16] != b'WAVEfmt ':
+            raise RuntimeError(f'Recording {take}.wav is not a WAV file ({len(data)} bytes)')
+        kind, channels, rate, _, _, bits = struct.unpack_from('<HHIIHH', data, 20)
+        size = struct.unpack_from('<I', data, 40)[0]
+        if (kind, channels, rate, bits) != (1, 1, 48000, 16) or size != len(data) - 44:
+            raise RuntimeError(f'Recording {take}.wav: format {kind}/{channels}/{rate}/{bits}, {size} of {len(data) - 44} bytes')
+        samples = struct.unpack(f'<{size // 2}h', data[44:])
+        played = len(samples) / 48000
+        if not length - .7 <= played <= length + 1.5:
+            raise RuntimeError(f'Recording {take}.wav holds {played:.2f} s for a {length} s recording')
+        # The fake's wave: peak 3277, 1 kHz, so 2000 zero crossings a second.
+        crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
+        if not 3200 <= max(samples) <= 3277 or abs(crossings / played - 2000) > 40:
+            raise RuntimeError(f'Recording {take}.wav: peak {max(samples)}, {crossings / played:.0f} crossings a second')
+        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -713,7 +799,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

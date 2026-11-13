@@ -15,17 +15,13 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use apple_aop::{Shared, admac as ad, afk, audio, bootargs, epic, level};
 use apple_rtkit::Rtkit;
-use audiod::capture::{self, Captures, Endpoint as Kind};
+use audiod::capture::{self, server::Server};
 use dross_abi::{dma, io, vm};
 use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
-    deadline::{Deadline, Duration},
-    owned::{self, Channel, OwnedHandle},
     pci::{DmaBuffer, DmaSpace},
-    println,
-    protocol::{directory, schema},
-    sys,
+    println, sys,
 };
 dross_rt::main!(main);
 
@@ -355,99 +351,8 @@ impl Aop {
     }
 }
 
-/// The `microphone` (capture) and `microphone/state` (monitor) broker services.
-struct Service {
-    providers: Vec<(OwnedHandle, Kind)>,
-    clients: Vec<(u64, OwnedHandle)>,
-    captures: Captures,
-    next: u64,
-}
-impl Service {
-    fn register(admin: Handle) -> Result<Self> {
-        // SAFETY: init moved this channel end to this process alone.
-        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
-        let mut providers = Vec::new();
-        for (name, kind) in [("microphone", Kind::Capture), ("microphone/state", Kind::Monitor)] {
-            let (ours, theirs) = Channel::pair().map_err(|e| alloc::format!("{name}: {e:?}"))?;
-            admin
-                .register(name, schema::PROTOCOL_MICROPHONE, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), Deadline::from_now(Duration::from_secs(10)))
-                .map_err(|e| alloc::format!("register {name}: {e:?}"))?;
-            providers.push((ours.into_untyped(), kind));
-        }
-        // The admin connection stays open for as long as the services exist.
-        core::mem::forget(admin);
-        Ok(Self { providers, clients: Vec::new(), captures: Captures::new(audio::CHANNELS), next: 1 })
-    }
-    /// Accepts offered endpoints and answers every pending request.
-    fn poll(&mut self) {
-        for (provider, kind) in &self.providers {
-            while let Ok(message) = owned::receive(provider.as_handle(), Deadline::IMMEDIATE) {
-                let Ok(offer) = directory::decode_offer(message) else { continue };
-                let key = self.next;
-                let status = match self.captures.open(key, *kind) {
-                    Ok(()) => {
-                        self.next += 1;
-                        self.clients.push((key, offer.endpoint));
-                        0
-                    }
-                    Err(_) => schema::STATUS_LIMIT,
-                };
-                if let Ok(reply) = directory::offer_reply(offer.id, status) {
-                    let _ = owned::try_send(provider.as_handle(), reply);
-                }
-            }
-        }
-        let now = sys::clock();
-        let mut closed = Vec::new();
-        for (key, endpoint) in &self.clients {
-            let raw = endpoint.as_handle().as_raw();
-            let mut bytes = [0u8; 64];
-            let mut handles = [Handle(0); 4];
-            loop {
-                match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
-                    Ok((length, count)) => {
-                        for handle in &handles[..count] {
-                            let _ = sys::close(*handle);
-                        }
-                        let id = if length >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
-                        let reply = match capture::Request::check(&bytes[..length], count, self.captures.kind(*key), now) {
-                            Ok(request) => self.captures.handle(*key, request),
-                            Err(error) => Some(self.captures.refuse(id, error)),
-                        };
-                        if reply.is_some_and(|reply| sys::channel_write(raw, &reply, &[]).is_err()) {
-                            closed.push(*key);
-                            break;
-                        }
-                    }
-                    Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
-                    Err(_) => {
-                        closed.push(*key);
-                        break;
-                    }
-                }
-            }
-        }
-        for key in closed {
-            self.close(key);
-        }
-        self.watches();
-    }
-    fn watches(&mut self) {
-        for (key, reply) in self.captures.watches(sys::clock()) {
-            let failed = self.clients.iter().find(|c| c.0 == key).is_some_and(|c| sys::channel_write(c.1.as_handle().as_raw(), &reply, &[]).is_err());
-            if failed {
-                self.close(key);
-            }
-        }
-    }
-    fn close(&mut self, key: u64) {
-        self.captures.close(key);
-        self.clients.retain(|c| c.0 != key);
-    }
-}
-
 /// Serves capture for the machine's life: the microphones are on exactly while a session captures.
-fn serve(aop: &mut Aop, service: &mut Service) -> ! {
+fn serve(aop: &mut Aop, service: &mut Server) -> ! {
     let mut samples = Vec::new();
     let mut failed = false;
     loop {
@@ -591,7 +496,7 @@ fn run(boot: &Bootstrap) -> Result<()> {
     }
     match boot.handle("services") {
         Some(admin) => {
-            let mut service = Service::register(admin)?;
+            let mut service = Server::register(admin, audio::CHANNELS).map_err(|e| alloc::format!("register: {e:?}"))?;
             println!("mic: capture service registered");
             serve(&mut aop, &mut service)
         }
