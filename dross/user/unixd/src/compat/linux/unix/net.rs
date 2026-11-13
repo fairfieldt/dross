@@ -219,14 +219,7 @@ impl Socket {
             _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
         };
         loop {
-            let result = self.rpc(op, bytes);
-            if result.as_ref().is_err_and(|&e| e == EAGAIN) {
-                // When netd answered, the bit was clear. Kept as clear here, its setting again is a change, which wakes
-                // pollers: without this, a datagram that comes before the next look at the bits leaves them looking
-                // unchanged, and an edge-triggered epoll (Go's) waits on a socket with data for good.
-                self.endpoint.signals().set(wanted & (SOCKET_READABLE | SOCKET_WRITABLE), 0);
-            }
-            match result {
+            match self.rpc(op, bytes) {
                 Err(EAGAIN) if !nonblocking => {
                     if deadline.is_some_and(|deadline| time::now_ns() >= deadline) {
                         return Err(EAGAIN);

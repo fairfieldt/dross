@@ -10,27 +10,6 @@ are made in `target/tailnet/` for this link alone.
 
 Before it: `./build-linux.sh` and `unix/build.sh`. It replaces the staged Unix root with one holding its test keys.
 
-`run.sh direct dross tun` runs the client's tailscaled with a TUN device instead (`--tun=tailscale0`; unixd's `/dev/net/tun`
-and rtnetlink over netd's run-time links, netstack3/netd/LINKS.md), with `--netfilter-mode=off` and no SOCKS5 proxy. The
-client then reaches the peer by its MagicDNS name directly: TCP, ping, curl and iperf3 (from linux/nettools, built if missing),
-and a native program fetches by name through netd's resolver, which unixd points at 100.100.100.100 when tailscaled rewrites
-`/etc/resolv.conf`. The control server turns MagicDNS on for this.
-
-TUN results, tree `ec7d410e` (net/tun-unixd with net/tun-netd), KVM on `voyage`, same guests as below; logs in
-`results/net-tun-unixd/`. All 17 checks passed in 4 of 5 runs with data (runs 3 to 7, then the repeats); the proxy column is one run of the
-same tree:
-
-| | TUN (runs 5, 6, 7) | proxy, same tree |
-|---|---|---|
-| ping RTT avg, ms | 3.8, 4.1, 6.9 | |
-| iperf3 send / receive, Mbit/s | 59 / 76, 55 / 67, 54 / 66 | |
-| TCP send / receive (sbx), Mbit/s | 53 / 72, 49 / 69, 46 / 75 | 54 / 39 |
-| SSH upload / download, Mbit/s | 28 / 48, 29 / 44, 24 / 33 | 6 / 55 |
-| curl of 1 MiB over HTTPS, ms | 216, 216, 233 | |
-
-In one run (run 4) the TUN path stalled about 10 s into the bulk send and stayed down until tailscaled was restarted; what
-stalled isn't known yet.
-
 ## Results
 
 Stock tailscaled 1.104.5, tree `b15438ac`, under KVM on `voyage`: `-cpu IvyBridge,+x2apic`, 12 CPUs and 4 GiB for the guest under test, 8 and 3 GiB for
