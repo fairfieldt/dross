@@ -18,6 +18,10 @@ impl Client {
     pub fn new(endpoint: OwnedHandle) -> Self {
         Self { endpoint: Some(endpoint), next_id: 1 }
     }
+    /// Any request, and its reply as the service gave it.
+    pub fn request(&mut self, request: Request, deadline: Deadline) -> Result<Reply> {
+        self.call(request, deadline)
+    }
     fn call(&mut self, request: Request, deadline: Deadline) -> Result<Reply> {
         let endpoint = self.endpoint.as_ref().ok_or(Error::Unavailable)?;
         let id = self.next_id;

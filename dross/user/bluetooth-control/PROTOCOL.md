@@ -76,7 +76,11 @@ do pairing, connections, power and Forget. The broker offers the service as
 `client.rs` is a blocking client, `server.rs` the non-blocking service loop,
 `fake.rs` a backend with fixed devices. `bluetooth-fake` serves it in VMs and
 `bluetooth-control-check` exercises it (`%mode=read` on real hardware: it
-pairs with and connects to nothing):
+pairs with and connects to nothing; `%mode=counts` where the radio may only
+receive, `counts.rs`: power on, one discovery, power off, the refusals of a
+backend that cannot pair or connect, and counts and signal strength only,
+never an address or a name). `server::answer` is the server's reply to one
+request, for host tests that go through the codec without a broker.
 
 ```
 channel btadmin
