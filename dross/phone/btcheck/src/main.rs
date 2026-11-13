@@ -39,8 +39,15 @@
 //! sends the version query once at 3.2 Mbaud and once at 115200, and prints
 //! each result with the bytes it brought.
 //!
+//! All of that is printed only when start-up fails. A successful run prints
+//! one line for the baud switch (when 3.2 Mbaud came, when the patch began,
+//! the stale and junk bytes the receiver dropped, the UART errors around the
+//! switch), the timings, the HCI lines and the counters. UART errors before
+//! the patch began (the power bytes, the line changes) are printed but do not
+//! fail the run; errors after it do.
+//!
 //! `%bt-baud-wait-us=N` (1000-10000, Linux's usleep_range(1000, 10000); default
-//! 10000, qca-bt BAUD_SETTLE_US) is the wait after the baud command has left,
+//! 2000, qca-bt BAUD_SETTLE_US) is the wait after the baud command has left,
 //! before the line change.
 //!
 //! `%bt-loopback=1` also sends 96 bytes through the internal loopback at
@@ -339,6 +346,9 @@ struct Uart {
     /// first send after the change (the patch) or the probes.
     tracing: bool,
     switch: Option<Switch>,
+    /// The first send after the change (the patch) and the counters then.
+    patch_ns: Option<u64>,
+    patch_counters: Option<u64>,
     /// The last call the kernel refused and its error.
     refused: Option<(&'static str, Error)>,
 }
@@ -365,8 +375,26 @@ impl Uart {
             reply_trace: None,
             tracing: false,
             switch: None,
+            patch_ns: None,
+            patch_counters: None,
             refused: None,
         }
+    }
+    /// The baud switch in one line, for a run that got through it.
+    fn print_baud_short(&self, stale: usize, skipped: u64) {
+        let (Some(sw), Some(patch)) = (self.switch, self.patch_ns) else { return };
+        let left = self.baud_left.map_or(sw.baud_sent_ns, |(at, _)| at);
+        let errors = match (self.baud_counters.map(counters), self.patch_counters.map(counters)) {
+            (Some([o0, f0, b0, p0]), Some([o1, f1, b1, p1])) => {
+                format!("errors overrun +{} framing +{} break +{} parity +{}", o1 - o0, f1 - f0, b1 - b0, p1 - p0)
+            }
+            _ => String::from("counters refused"),
+        };
+        println!(
+            "btcheck: 3.2 Mbaud {} us after the baud command left, patch {} us after that; dropped {stale} stale, {skipped} junk bytes; {errors}",
+            sw.asked_ns.saturating_sub(left) / 1000,
+            patch.saturating_sub(sw.at_ns) / 1000
+        );
     }
     /// The bytes after the baud command, the RTS pin around it and the
     /// counters around the switch.
@@ -550,6 +578,10 @@ impl Port for Uart {
         if baud {
             self.baud_counters = sys::uart_counters(self.lease).ok();
         }
+        let patch = self.switch.is_some() && self.patch_ns.is_none();
+        if patch {
+            self.patch_counters = sys::uart_counters(self.lease).ok();
+        }
         let sent_ns = sys::clock();
         let r = sys::uart_send(self.lease, bytes);
         let taken = (self.check("UART_SEND", r)? & 0xffff_ffff) as usize;
@@ -565,8 +597,9 @@ impl Port for Uart {
             self.capture = Some(Capture::new());
             self.settle_trace = Some(Trace::new(sent_ns));
             self.tracing = true;
-        } else if self.switch.is_some() {
+        } else if patch {
             // The first send after the change (the patch) ends the trace.
+            self.patch_ns = Some(sent_ns);
             self.tracing = false;
         }
         Ok(taken)
@@ -933,7 +966,16 @@ fn controller(
     let mut baud_timeout = false;
     loop {
         if now_ms() > deadline {
-            println!("btcheck: start-up over {START_BUDGET_MS} ms");
+            let st = s.link().stats();
+            println!(
+                "btcheck: start-up over {START_BUDGET_MS} ms; {} bytes sent, {} in, {} junk",
+                st.bytes_sent, st.bytes_received, st.skipped
+            );
+            let u = s.port();
+            if u.look(STOPPED).is_err() {
+                u.print_refusal();
+            }
+            u.print_looks("at the time limit");
             v.fail("time");
             break;
         }
@@ -988,6 +1030,14 @@ fn controller(
                     E::Port(_) => "uart",
                 };
                 println!("btcheck: start-up failed at {stage}: {e:?}");
+                let st = s.link().stats();
+                println!(
+                    "btcheck: receiver dropped {} stale, {} junk bytes ({} times), last {:?}",
+                    s.stale_bytes(),
+                    st.skipped,
+                    st.framing_errors,
+                    s.link().last_drop()
+                );
                 let u = s.port();
                 u.print_refusal();
                 if matches!(e, E::Timeout(Stage::Baud)) {
@@ -1003,10 +1053,10 @@ fn controller(
             }
         }
     }
-    if started || versioned {
-        s.port().print_looks("");
-    }
     if started && let Some(r) = s.report() {
+        s.port().print_baud_short(r.stale_bytes, r.skipped);
+        // UART errors from here on fail the run; those at the power bytes and the switch do not.
+        baseline = s.port().patch_counters.or(baseline);
         let t = r.timings;
         println!(
             "btcheck: baud switch {} ms; patch {} segments in {} ms; nvm {} segments in {} ms; reset {} ms",
@@ -1033,13 +1083,13 @@ fn controller(
         }
         let after = sys::uart_counters(lease).ok();
         if after.is_none() || baseline.is_none() || after.map(counters) != baseline.map(counters) {
-            println!("btcheck: UART errors after the version reply (or counters unread)");
+            println!("btcheck: UART errors after the baud reply (or counters unread)");
             v.fail("uart errors");
         }
         let c = link.ibs().counters();
         let st = link.stats();
         println!(
-            "btcheck: ibs sent wake/ack/sleep {}/{}/{} got {}/{}/{}; rx {} bytes, frame errors {}",
+            "btcheck: ibs sent wake/ack/sleep {}/{}/{} got {}/{}/{}; rx {} bytes, {} skipped ({} times)",
             c.sent_wakes,
             c.sent_wake_acks,
             c.sent_sleeps,
@@ -1047,6 +1097,7 @@ fn controller(
             c.received_wake_acks,
             c.received_sleeps,
             st.bytes_received,
+            st.skipped,
             st.framing_errors
         );
     }
