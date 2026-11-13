@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read the phone's USB console on the Mac: wait for a Dross device with the console (1209:0002 alone, 1209:0003 with
-the network), open its
-serial port with DTR set, and save everything it sends until the device leaves or the time runs out.
+the network), open its serial port with DTR set, and save everything it sends until the device leaves the bus, which
+is how every image ends, or --read runs out (900 s, past the 10 min session cap).
 
 Run it before the boot, from anywhere; it needs no administrator rights and changes no settings:
 
@@ -77,7 +77,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, required=True, help='new file for the console text')
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
-    p.add_argument('--read', type=float, default=60, help='seconds to read once the port is open')
+    p.add_argument('--read', type=float, default=900, help='at most this many seconds of reading once the port is open')
     p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
     a = p.parse_args(argv)
     out = a.out.resolve()

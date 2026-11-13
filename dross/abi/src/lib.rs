@@ -100,7 +100,7 @@ pub mod sys {
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
     /// `dross,usb-session-ms` allowed (at most 10 min). ShouldWait while another guarded operation is in flight;
     /// NotSupported without a session. No operand: nothing a caller says can count as progress.
-    pub const USB_SESSION_STEP: u64 = 145;
+    pub const USB_SESSION_STEP: u64 = 147;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
