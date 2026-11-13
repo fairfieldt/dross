@@ -55,7 +55,7 @@ WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlres
                  'channel wifiadmin', 'channel wifiui', 'channel wifisuspend']
 WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
-               'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
+               'service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
                'require pinctrlready 5000 7265616479',
                'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0']
 # A `service`: init restarts it and a shipped build replaces it (DRIVER-RESTART.md); a stopping run hands its

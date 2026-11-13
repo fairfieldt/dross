@@ -41,12 +41,33 @@ impl Backend for Native {
     }
 }
 pub struct Owner {
-    _hardware: Bootstrap,
+    _hardware: Option<Bootstrap>,
+    resource: Handle,
     engine: Engine<Native>,
     session: Session,
+    service: dross_rt::service::Service,
+}
+/// A restart's handoff (DRIVER-RESTART.md): magic, whether this owner held the
+/// reset asserted, the session's last request ID; and the MMIO resource, since
+/// the capsule is read once.
+const HANDOFF: &[u8; 8] = b"PINCTRL1";
+fn adopt(handoff: &dross_rt::service::Handoff) -> Option<(bool, u64, Handle)> {
+    let b = &handoff.bytes;
+    if b.len() != 24 || &b[..8] != HANDOFF || b[8] > 1 || b[9..16] != [0; 7] || handoff.handles.len() != 1 {
+        return None;
+    }
+    Some((b[8] == 1, u64::from_le_bytes(b[16..24].try_into().ok()?), handoff.handles[0]))
 }
 impl Owner {
     pub fn from_bootstrap(boot: &Bootstrap) -> Result<Self, Error> {
+        let mut service = dross_rt::service::Service::from(boot);
+        if let Some((asserted, last_id, resource)) = service.handoff().as_ref().and_then(adopt) {
+            dross_rt::println!("pinctrl: run {} takes over GPIO166 (owner asserted {asserted})", service.start());
+            let mut owner = Self::with_resource(boot, None, resource, service, true)?;
+            owner.engine.adopt_assertion(asserted);
+            owner.session.adopt_last_id(last_id);
+            return Ok(owner);
+        }
         let hardware = Bootstrap::read(boot.handle("hardware").ok_or(Error::AccessDenied)?)?;
         if hardware.value_u64("chip") != Some(0x8112)
             || hardware.value("board") != Some("apple,j413")
@@ -64,6 +85,16 @@ impl Owner {
             return Err(Error::InvalidArgs);
         }
         let resource = hardware.handle("mmio").ok_or(Error::AccessDenied)?;
+        let resumed = service.start() > 1;
+        Self::with_resource(boot, Some(hardware), resource, service, resumed)
+    }
+    fn with_resource(
+        boot: &Bootstrap,
+        hardware: Option<Bootstrap>,
+        resource: Handle,
+        service: dross_rt::service::Service,
+        resumed: bool,
+    ) -> Result<Self, Error> {
         let mut info = [0; 6];
         sys::raw(
             dross_abi::sys::OBJECT_INFO,
@@ -80,11 +111,17 @@ impl Owner {
         }
         let memory = sys::mem_physical(resource, BASE, VIEW_BYTES)?;
         let view = sys::vm_map(memory, 0, VIEW_BYTES, 0, vm::READ | vm::WRITE)?;
-        let power =
-            apple_pmgr::client::Client::new(boot.handle("power").ok_or(Error::AccessDenied)?)?;
+        let power = boot.handle("power").ok_or(Error::AccessDenied)?;
+        let power = if resumed {
+            apple_pmgr::client::Client::resumed(power)?
+        } else {
+            apple_pmgr::client::Client::new(power)?
+        };
         let session = Session::new(boot.handle("reset").ok_or(Error::AccessDenied)?)?;
         Ok(Self {
             _hardware: hardware,
+            resource,
+            service,
             engine: Engine::new(Native {
                 view,
                 _memory: memory,
@@ -96,6 +133,17 @@ impl Owner {
     pub fn serve(mut self) -> ! {
         let mut reported = None;
         loop {
+            if self.service.stop_requested() {
+                // Nothing to quiesce: the pin keeps its level. Hand over who asserted it.
+                let mut b = [0u8; 24];
+                b[..8].copy_from_slice(HANDOFF);
+                b[8] = self.engine.owner_asserted() as u8;
+                b[16..].copy_from_slice(&self.session.last_id().to_le_bytes());
+                if let Err(e) = self.service.stopped(&b, &[self.resource]) {
+                    dross_rt::println!("pinctrl: handoff refused {e:?}; exiting without one");
+                }
+                sys::exit(0);
+            }
             self.session.poll(&mut self.engine);
             let fault = self.session.last_fault();
             if fault != reported {
