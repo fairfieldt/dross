@@ -120,6 +120,11 @@ def main():
     p.add_argument('--desktop', type=Path, required=True, help='a desktop: kernel.Image, desktop.bundle, manifest.json')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--reuse-dross', type=Path, help='an earlier package whose dross/ files are already on DROSSBOOT')
+    p.add_argument('--boot-update', type=Path,
+                   help='a prepare_update.py package whose boot.bin update-boot.sh installs on DROSSBOOT first (keeping '
+                        'the current one as previous.bin); SHA256SUMS records it as dross/boot.bin so stage-stage1.sh '
+                        'checks it. boot-ram.bin comes from --reuse-dross. Copy only top-level files to hallow: there '
+                        'dross/ is a link to DROSSBOOT')
     a = p.parse_args()
     out = a.out.resolve()
     if out.exists():
@@ -138,12 +143,19 @@ def main():
     (out / 'stage1.bin').write_bytes(code + MARKER.encode() + spec.encode() + bytes(64))
     ram = f'chainload={BOOT_UUID.lower()};dross/boot-ram.bin\n'
     (out / 'stage1-ram.bin').write_bytes(code + ram.encode() + bytes(64))
+    if a.boot_update and not a.reuse_dross:
+        p.error('--boot-update needs --reuse-dross for boot-ram.bin')
     if a.reuse_dross:
         sums = dict(reversed(line.split('  ', 1)) for line in (a.reuse_dross / 'SHA256SUMS').read_text().splitlines())
         for name in ('boot.bin', 'boot-ram.bin'):
             shutil.copyfile(a.reuse_dross / 'dross' / name, out / 'dross' / name)
             if sha(out / 'dross' / name) != sums['dross/' + name]:
                 p.error(f'{a.reuse_dross}/dross/{name} differs from its SHA256SUMS')
+    if a.boot_update:
+        sums = dict(reversed(line.split('  ', 1)) for line in (a.boot_update / 'SHA256SUMS').read_text().splitlines())
+        shutil.copyfile(a.boot_update / 'boot.bin', out / 'dross/boot.bin')
+        if sha(out / 'dross/boot.bin') != sums['boot.bin']:
+            p.error(f'{a.boot_update}/boot.bin differs from its SHA256SUMS')
     else:
         work = ROOT / 'target' / (out.name + '-work')
         shutil.rmtree(work, ignore_errors=True)
