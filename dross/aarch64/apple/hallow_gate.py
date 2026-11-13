@@ -10,6 +10,7 @@ An unclaimed restart leaves hallow on the installed desktop, which is where the 
 """
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from m1n1_installed import claim_proxy, installed_proxy
@@ -46,7 +47,18 @@ def claim_when_up(proxyclient, deadline, primary=PRIMARY, secondary=SECONDARY, p
 
 
 def restart_dross(target=DROSS, key=KEY):
-    """Asks the running dross to restart, through powerd (reboot from a shell). True if the request went through."""
+    """Asks the running dross to restart: `reboot` through powerd, or, if that hangs or is refused, the SMC restart
+    remote-restart.py ships (images from integration 71361045 on). True if a restart is under way."""
+    if reboot_request(target, key):
+        return True
+    host = target.split('@', 1)[-1]
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('remote-restart.py')), '--host', host],
+                            capture_output=True, text=True, timeout=300)
+    return result.returncode == 0
+
+
+def reboot_request(target, key):
+    """`reboot` from a shell, which powerd ends cleanly. False if it hangs or is refused."""
     argv = ['/usr/bin/ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
             '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', target, 'reboot']
     try:
