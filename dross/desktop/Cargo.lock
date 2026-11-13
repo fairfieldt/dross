@@ -1814,6 +1814,7 @@ dependencies = [
 name = "oscar-tray"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
