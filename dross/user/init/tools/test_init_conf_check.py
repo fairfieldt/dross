@@ -67,6 +67,33 @@ class Capacities(unittest.TestCase):
         self.assertIn('hardware/apple-audio-playback', move_only)
         self.assertNotIn('hardware/apple-pcie-dma', move_only)  # Entry::new: every kind has DUPLICATE
 
+    def test_a_service_shipped_on_a_disk_comes_after_the_disk_is_ready(self):
+        # #2019: a build shipped to a disk must run from the first start, never after the built-in.
+        launcher = 'service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher\n'
+        on_disk = 'service apple-dcpd %shipped=/disk/dross-m2/services/apple-dcpd\n'
+        ready = 'require fsready 60000 7265616479\n'
+        self.assertIn(ready, HALLOW)
+        for line in (launcher, on_disk):
+            early = HALLOW.replace(ready, line + ready)
+            errors = checker.check(early)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn('the disk mounted at /disk', errors[0])
+            self.assertIn('move the service line after it', errors[0])
+            self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
+        # The default /tmp/services and a line with no %shipped are never on a disk.
+        for line in ('service apple-dcpd\n', 'service apple-dcpd %shipped=/tmp/services/dcp\n'):
+            self.assertEqual(checker.check(HALLOW.replace(ready, line + ready)), [])
+
+    def test_a_service_shipped_on_the_root_comes_after_the_root_moves(self):
+        conf = 'channel r\nchannel ready\nroot r ready\nnative fsd @r=service @ready=ready\n'
+        line = 'service x %shipped=/srv/x\n'
+        self.assertIn('moves to disk at line 4', ' '.join(checker.check(line + conf)))
+        self.assertEqual(checker.check(conf + line), [])
+
+    def test_a_mount_nothing_waits_for_is_reported(self):
+        conf = 'channel fs\nmount fs /disk\nnative fsd @fs=service\nservice x %shipped=/disk/x\n'
+        self.assertIn('nothing waits for its server', ' '.join(checker.check(conf)))
+
     def test_channel_sender_count(self):
         self.assertTrue(checker.check(f'channel c {checker.limits()["CHANNEL_SENDERS"] + 1}\n'))
 

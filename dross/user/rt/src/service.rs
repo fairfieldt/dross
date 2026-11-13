@@ -14,6 +14,10 @@ use alloc::vec::Vec;
 pub const STOP: &[u8; 4] = b"stop";
 /// What a stopping program writes first in its answer; the handoff's bytes follow.
 pub const STOPPED: &[u8; 7] = b"stopped";
+/// After STOPPED, marks a handoff with more handles than one message carries: a count of them follows, then the
+/// bytes, and the message's one handle is a channel holding the handles in messages of up to MSG_HANDLES.
+/// Init passes the message on as it is.
+const SPLIT: &[u8; 8] = b"handoff+";
 
 /// This run of a service, if the program was started as one.
 pub struct Service {
@@ -53,7 +57,8 @@ impl Service {
         // Any four-byte message without handles, as the first services (apple-isp) accepted it.
         self.stop.is_some_and(|stop| matches!(sys::channel_read(stop, &mut [0u8; 8], &mut [], 0), Ok((4, 0))))
     }
-    /// The previous run's handoff, if it left one. Taken once.
+    /// The previous run's handoff, if it left one. Taken once. A handoff with more handles than one message
+    /// carries comes back whole; if some of them did not arrive, it holds those that did.
     pub fn handoff(&mut self) -> Option<Handoff> {
         let channel = self.handoff.take()?;
         let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
@@ -62,19 +67,58 @@ impl Service {
         let _ = sys::close(channel);
         let (n, nh) = result.ok()?;
         bytes.truncate(n);
-        Some(Handoff { bytes, handles: handles[..nh].to_vec() })
+        let split = n >= SPLIT.len() + 8 && bytes[..SPLIT.len()] == *SPLIT && nh == 1;
+        if !split {
+            return Some(Handoff { bytes, handles: handles[..nh].to_vec() });
+        }
+        let count = u64::from_le_bytes(bytes[SPLIT.len()..SPLIT.len() + 8].try_into().unwrap()) as usize;
+        bytes.drain(..SPLIT.len() + 8);
+        let rest = handles[0];
+        let mut all = Vec::with_capacity(count.min(dross_abi::CHANNEL_DEPTH * dross_abi::MSG_HANDLES));
+        while all.len() < count {
+            match sys::channel_read(rest, &mut [], &mut handles, 0) {
+                Ok((_, got)) => all.extend_from_slice(&handles[..got]),
+                Err(_) => break,
+            }
+        }
+        let _ = sys::close(rest);
+        Some(Handoff { bytes, handles: all })
     }
     /// Tell init this run has stopped and leave `bytes` and `handles` for the next one. Call it after the
-    /// device is quiesced, then exit. The handles are moved: they must carry TRANSFER.
+    /// device is quiesced, then exit. The handles are moved: they must carry TRANSFER. Up to
+    /// CHANNEL_DEPTH x MSG_HANDLES of them (16384); beyond one message's MSG_HANDLES they travel on a channel
+    /// of their own, which `handoff` reads back.
     pub fn stopped(&self, bytes: &[u8], handles: &[Handle]) -> Result<(), dross_abi::Error> {
         let stop = self.stop.ok_or(dross_abi::Error::NotFound)?;
-        if STOPPED.len() + bytes.len() > dross_abi::MSG_BYTES || handles.len() > dross_abi::MSG_HANDLES {
+        let split = handles.len() > dross_abi::MSG_HANDLES;
+        let header = STOPPED.len() + if split { SPLIT.len() + 8 } else { 0 };
+        if header + bytes.len() > dross_abi::MSG_BYTES
+            || handles.len() > dross_abi::CHANNEL_DEPTH * dross_abi::MSG_HANDLES
+        {
             return Err(dross_abi::Error::InvalidArgs);
         }
-        let mut message = Vec::with_capacity(STOPPED.len() + bytes.len());
+        let mut message = Vec::with_capacity(header + bytes.len());
         message.extend_from_slice(STOPPED);
+        if !split {
+            message.extend_from_slice(bytes);
+            return sys::channel_write(stop, &message, handles);
+        }
+        message.extend_from_slice(SPLIT);
+        message.extend_from_slice(&(handles.len() as u64).to_le_bytes());
         message.extend_from_slice(bytes);
-        sys::channel_write(stop, &message, handles)
+        let (ours, theirs) = sys::channel_create()?;
+        for group in handles.chunks(dross_abi::MSG_HANDLES) {
+            if let Err(error) = sys::channel_write(ours, &[], group) {
+                let _ = sys::close(ours);
+                let _ = sys::close(theirs);
+                return Err(error);
+            }
+        }
+        // What was written stays readable once this end is gone.
+        let _ = sys::close(ours);
+        sys::channel_write(stop, &message, &[theirs]).inspect_err(|_| {
+            let _ = sys::close(theirs);
+        })
     }
 }
 
