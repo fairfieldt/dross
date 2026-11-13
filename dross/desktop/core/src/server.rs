@@ -645,6 +645,10 @@ impl Server {
     pub fn dimensions(&self) -> (u32, u32) {
         (self.screen.width(), self.screen.height())
     }
+    /// Everything is drawn again in the next frame: for a compositor that lost what it had drawn.
+    pub fn damage_everything(&mut self) {
+        self.add_damage(self.screen.bounds());
+    }
     pub fn is_dirty(&self) -> bool {
         self.first_frame || !self.damage.is_empty()
     }

@@ -39,6 +39,7 @@ pub fn audit_socket_cycles() {
 }
 
 pub type Errno = i64;
+pub const EPERM: Errno = 1;
 pub const ENOENT: Errno = 2;
 pub const EINTR: Errno = 4;
 pub const EBADF: Errno = 9;

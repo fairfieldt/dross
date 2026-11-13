@@ -12,6 +12,10 @@
 //!                          image's SHA-256, then `trial` for a trial), installs .dross-boot/update/boot.bin, writes
 //!                          .dross-boot/update/result and removes the staged image; with nothing pending it only
 //!                          logs the slots, so an ordinary boot writes nothing to the boot partition
+//!                          `%slot=` (init's $dross-boot-slot, what stage 1 loaded) then settles a trial: `trial`
+//!                          confirms it once this start has run TRIAL_OK_SECONDS (the line comes late in the graph,
+//!                          after the desktop); `previous` with the trial marker still set means the trial failed
+//!                          and stage 1 fell back, so the slots are put back (the failed image kept as failed.bin)
 //! Files come from `@files` (an fsd directory) or `@view` (a broker view with `files:files`).
 //! Run from a `service` line it stays up after its command, idle, until init asks it to stop: init restarts a
 //! service that exits, and a restart (ship.py --restart boot-update) is how a staged image applies without a reboot.
@@ -186,6 +190,7 @@ fn install_from(root: &mut Directory, path: &str, sha256: [u8; 32], trial: bool,
 }
 
 const PENDING: &str = ".dross-boot/update/pending";
+const TRIAL_OK_SECONDS: u64 = 30;
 const STAGED: &str = ".dross-boot/update/boot.bin";
 const RESULT: &str = ".dross-boot/update/result";
 
@@ -195,9 +200,36 @@ fn write_file(root: &mut Directory, path: &str, text: &str) -> Result<(), FileEr
     file.sync(soon())
 }
 
-/// Installs a staged image if one is pending; otherwise only reports. The result and the outcome go to RESULT.
+/// Confirms or puts back a trial, by what stage 1 loaded.
+fn settle(boot: &Bootstrap, root: &mut Directory, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<()> {
+    let status = boot_slots::status(fs);
+    if !status.trial {
+        return Ok(());
+    }
+    match boot.value("slot") {
+        Some("trial") => {
+            println!("boot-update: a trial start; confirming after {TRIAL_OK_SECONDS} s");
+            dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
+            boot_slots::confirm(fs)?;
+            let _ = write_file(root, RESULT, "confirmed: the trial image booted OK and is now the current one\n");
+            println!("boot-update: trial confirmed");
+        }
+        Some("previous") => {
+            let after = boot_slots::revert(fs)?;
+            let _ = write_file(root, RESULT, &format!("trial failed: stage 1 went back to the previous image, which is \
+                current again; the failed image is dross/failed.bin. {after:?}\n"));
+            println!("boot-update: the trial failed; previous image restored as current");
+        }
+        other => println!("boot-update: trial marker set, slot {other:?}: leaving it"),
+    }
+    let _ = root.sync(soon());
+    Ok(())
+}
+
+/// Installs a staged image if one is pending; otherwise settles a trial or only reports. The outcome goes to RESULT.
 fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let mut root = files(boot)?;
+    settle(boot, &mut root, fs)?;
     let pending = match root.open(PENDING, READ, soon()) {
         Ok(mut file) => String::from_utf8(file.read_to_end(256, soon()).map_err(|e| format!("{PENDING}: {e:?}"))?)
             .map_err(|_| String::from("pending is not text"))?,

@@ -4,6 +4,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &CStr = c"honeykrisp";
 pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
+pub const DIAGNOSTICS: Option<unsafe extern "C" fn(*mut u8, usize) -> usize> = Some(diagnostics);
+pub const HOLD_FACTORY: Option<unsafe extern "C" fn(u32) -> i32> = Some(hold_factory);
+
+/// agxd's factory, kept by native-agx to connect again if agxd restarts.
+unsafe extern "C" fn hold_factory(channel: u32) -> i32 {
+    // SAFETY: the module owns this handle; native-agx consumes it on every path.
+    match unsafe { dross_native_agx::hold_factory(channel) } {
+        Ok(()) => 0,
+        Err(e) => e.0.max(1),
+    }
+}
+
+/// native-agx's timing of each agxd call: `OPERATION COUNT TOTAL_NS MAX_NS` lines.
+unsafe extern "C" fn diagnostics(out: *mut u8, capacity: usize) -> usize {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for (op, count, total, max) in dross_native_agx::timing::snapshot() {
+        let _ = writeln!(text, "{op:?} {count} {total} {max}");
+    }
+    let n = text.len().min(capacity);
+    if n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, n) };
+    }
+    text.len()
+}
 
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 

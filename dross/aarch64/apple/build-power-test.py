@@ -69,11 +69,12 @@ done
 '''
 
 
-def headless(desktop, out, replace=(), load=0, log=False, smc_events=True):
-    """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
+def headless(desktop, out, replace=(), load=0, log=False, smc_events=True, whole=False, conf=None):
+    """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py). With
+    `whole`, every line stays and only modules are swapped; `conf` replaces the graph outright."""
     keep = HEADLESS + (DISK if log else ())
-    lines = [line for line in (desktop / 'init.conf').read_text().splitlines()
-             if line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
+    lines = [line for line in (conf or desktop / 'init.conf').read_text().splitlines()
+             if whole or conf or line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
     if log:
         fsd = [l for l in lines if l.startswith('native fsd ')]
         assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/home' in fsd[0], 'needs a writable hallow desktop'
@@ -149,6 +150,10 @@ def main():
     parser.add_argument('--log', action='store_true',
                         help='with --headless, keep the writable USB data disk and write kernel log snapshots to '
                              '/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
+    parser.add_argument('--whole', action='store_true',
+                        help='with --headless, keep the whole desktop graph: only --replace swaps modules')
+    parser.add_argument('--conf', type=Path,
+                        help='with --headless, use this init.conf instead of the desktop\'s, as it stands')
     parser.add_argument('--drop-smc-events', action='store_true',
                         help='with --headless, leave out the SMC event route, so SMC notifications stay off')
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
@@ -163,7 +168,7 @@ def main():
         parser.error('--out must be a new directory under target/')
     if args.headless:
         headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace], args.soak,
-                 args.log, not args.drop_smc_events)
+                 args.log, not args.drop_smc_events, args.whole, args.conf)
         print((out / 'init.conf').read_text())
         return
     if not args.action:

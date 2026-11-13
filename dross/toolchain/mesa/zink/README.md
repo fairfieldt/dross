@@ -57,14 +57,12 @@ python3 dross/toolchain/mesa/zink/build.py \
 python3 dross/toolchain/mesa/zink/test.py \
   --build-root target/apple-m2/native-zink \
   --out /absolute/primary/results/new-test-directory
-
-python3 dross/toolchain/mesa/zink/link.py \
-  --build-root target/apple-m2/native-zink \
-  --build-record /absolute/primary/results/completed-coherent-build.json \
-  --adapter target/apple-m2/native-agx-adapter/native/aarch64-unknown-dross/release/libdross_native_agx.a \
-  --adapter-record /absolute/primary/results/qualified-adapter-build.json \
-  --out /absolute/primary/results/new-link-directory
 ```
+
+Programs link GL and Zink from this tree without Honeykrisp
+(`../../native-gl`, `../../native-honeykrisp/plan.py --gl-only`); Zink renders through the program's Vulkan
+driver module, which carries Honeykrisp (`../../vulkan-module`). The `link-2` record below is from before that,
+when one program linked both.
 
 The initial results live in primary
 `results/apple-m2/20261110-preflight/native-zink/`:

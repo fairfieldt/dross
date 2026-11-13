@@ -31,6 +31,8 @@ def main():
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--record',type=Path,required=True)
     parser.add_argument('--out-dir',type=Path,required=True)
+    parser.add_argument('--gl-only',action='store_true',
+                        help='GL, Gallium and Zink without Honeykrisp, for a program whose Vulkan driver is a module')
     args = parser.parse_args()
     root, record_path = args.root.resolve(), args.record.resolve()
     record = json.loads(record_path.read_text())
@@ -69,10 +71,18 @@ def main():
     watches.append(qualified/'cxx/libnativecxx.a')
     exclude = {'libvulkan_lite_runtime.a','libvulkan_lite_instance.a','libvulkan_runtime.a',
                'libvulkan_instance.a','libhk.a','libvulkan_asahi.a'}
-    libraries = [(root/'build/src/asahi/vulkan/libhk.a',True),
-                 (root/'frontend/libdross_gl_frontend.a',False)]
-    libraries += [(root/'build'/name,False) for name in record['libraries'] if Path(name).name not in exclude]
-    libraries += [(qualified/name,False) for name in record['drm_libraries']]
+    if args.gl_only:
+        # The driver is in the program's module (toolchain/driver-module); nothing here may bring a second one.
+        libraries = [(root/'frontend/libdross_gl_frontend.a',False)]
+        libraries += [(root/'build'/name,False) for name in record['libraries']
+                      if Path(name).name not in exclude and not name.startswith(('src/asahi/','src/poly/'))]
+        # Gallium's winsys helpers name libdrm; with no device files here, its calls fail.
+        libraries += [(qualified/name,False) for name in record['drm_libraries']]
+    else:
+        libraries = [(root/'build/src/asahi/vulkan/libhk.a',True),
+                     (root/'frontend/libdross_gl_frontend.a',False)]
+        libraries += [(root/'build'/name,False) for name in record['libraries'] if Path(name).name not in exclude]
+        libraries += [(qualified/name,False) for name in record['drm_libraries']]
     libraries.append((qualified/'cxx/libnativecxx.a',False))
     names = set()
     for path,whole in libraries:
@@ -90,7 +100,7 @@ def main():
               'libraries':[{'path':str(p),'whole':w,'sha256':tools.sha(p)} for p,w in libraries],
               'bundled_archives':False,'hardware_operations':0}
     args.out_dir.mkdir(parents=True,exist_ok=True)
-    (args.out_dir/'honeykrisp-link-plan.json').write_text(json.dumps(output,indent=2)+'\n')
+    (args.out_dir/('gl-link-plan.json' if args.gl_only else 'honeykrisp-link-plan.json')).write_text(json.dumps(output,indent=2)+'\n')
 
 
 if __name__=='__main__':

@@ -27,7 +27,8 @@ The script prepares pinned sources, uses this directory's toolchain and release
 profile, and stages `unix-netd` and `native-net-test` under the Unix workspace's
 native output directory. `../unix/build.sh` calls it automatically. The normal
 Unix/QEMU test image runs native capability tests before the Linux and SSH tests.
-Native UDP, IPv6 and DNS are implemented. With `dhcp 1` the service keeps an IPv4
+Native UDP, IPv6 and DNS are implemented. The Linux adapter also has IPv4 ICMP
+echo sockets, which ping uses; ICMPv6 echo (ping6) is not done. With `dhcp 1` the service keeps an IPv4
 address from a server ([dhcp/](dhcp/)); IPv6 addresses and routes also come from
 router advertisements. Shared-memory I/O and administration remain future work.
 

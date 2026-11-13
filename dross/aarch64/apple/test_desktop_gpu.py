@@ -44,7 +44,7 @@ class GpuCompositor(unittest.TestCase):
         self.assertIn(' %windowd=native', session)
         # Without DCP it copies to the boot framebuffer: no scanout channel anywhere.
         self.assertNotIn('scanout', text)
-        self.assertLess(text.index('native apple-agxd '), text.index('native oscar-session '))
+        self.assertLess(text.index('service apple-agxd '), text.index('native oscar-session '))
 
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
         text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
@@ -79,7 +79,7 @@ class GpuCompositor(unittest.TestCase):
     def test_vkcheck_runs_once_the_agx_owner_starts(self):
         text = configure(agx=True, vkcheck=True)
         self.assertEqual(text.count('native-check oscar-vkcheck 0 @+agx=gpu'), 1)
-        self.assertLess(text.index('native apple-agxd '), text.index('native-check oscar-vkcheck '))
+        self.assertLess(text.index('service apple-agxd '), text.index('native-check oscar-vkcheck '))
         self.assertLess(text.index('native-check oscar-vkcheck '), text.index('native oscar-session '))
         with self.assertRaises(ValueError):
             configure(vkcheck=True)

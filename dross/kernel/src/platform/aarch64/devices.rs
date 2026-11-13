@@ -86,6 +86,10 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Keep the platform collection in its own message as owners are added;
         // init expands it without changing any individual grant or its rights.
         let mut description = String::from("apple-platform-version 1\n");
+        // Which DROSSBOOT slot stage 1 loaded (m1n1_trial): boot, previous or trial; none for RAM boots.
+        let slot = fdt.find_node("/chosen").and_then(|n| n.property("dross,boot-slot")).and_then(|p| p.as_str())
+            .filter(|s| matches!(*s, "boot" | "previous" | "trial")).unwrap_or("none");
+        description.push_str(&format!("dross-boot-slot {slot}\n"));
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
         isp_resources(fdt, &mut description, &mut grants);

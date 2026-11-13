@@ -74,6 +74,13 @@ The service with two NICs runs on x86_64 with `python3 two-link-vm.py` and on
 AArch64 with `python3 ../aarch64/test-virtio.py two-links wifi-only` after
 `../aarch64/build.sh` and the native programs it packs (see that script).
 
+ICMP echo sockets (`icmp-echo-test`) run the same way: an engine pings a peer
+engine over Ethernet and itself over loopback, and checks the socket's identifier
+on the wire, reply delivery to that socket only, truncation, the 16-reply queue
+bound, refusals and close. The Linux side is in the Unix probe (`unix/probe`):
+ping and raw ICMP sockets to 127.0.0.1, and BusyBox ping where `/usr/bin/ping` is
+installed. `unix-probe --ping ADDRESS` runs the same checks against another host.
+
 `vm-test.py` boots the selected finite native program as init and stops on its
 success marker or a failure/timeout. For `native-net-test` it supplies the netd
 and fixture executable images as boot modules; the fixture spawns its own peers

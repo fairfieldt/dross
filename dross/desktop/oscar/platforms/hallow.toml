@@ -153,7 +153,7 @@ channels = ["channel bootslots", "channel bootview"]
 broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
 late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
 # After the desktop: a trial image is confirmed once boot-update has run 30 s.
-after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply"]
+after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot"]
 
 # One client with camera authority and one view without: streams, then checks the camera went off. It checks only
 # when shipped (%run-from-start=2): ship.py --restart camera-check runs it on the running machine.
@@ -165,7 +165,8 @@ late = ["service camera-check @camcheck=view @camdenied=denied %run-from-start=2
 # The sole AGX owner; native GPU programs get renderer connections, and the platform's Vulkan driver, through the launcher.
 [features.agx]
 channels = ["channel agx"]
-late = ["native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]
+# A service, so a new build replaces it on the running machine (user/apple-agxd/RESTART.md).
+late = ["service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]
 launcher = "@+agx=gpu"
 
 [features.vulkan-driver]
