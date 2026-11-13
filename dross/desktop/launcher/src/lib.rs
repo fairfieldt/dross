@@ -107,6 +107,7 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
             "linux" => Reach::Linux,
             "audio" => Reach::Audio,
             "location" => Reach::Location,
+            "camera" => Reach::Camera,
             _ => return None,
         };
         if reach.contains(&one) {
