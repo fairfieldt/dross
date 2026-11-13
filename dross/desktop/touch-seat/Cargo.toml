@@ -1,0 +1,19 @@
+[package]
+name = "oscar-touch-seat"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+# The phone's touch worker to the window server's seat. Its own package, so that only a phone image links
+# qcom-platform.
+[dependencies]
+oscar-desktop = { path = "../core" }
+dross-rt = { path = "../../user/rt", default-features = false, features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+qcom-platform = { path = "../../user/qcom-platform", features = ["native-api"] }
+
+[[bin]]
+name = "oscar-touch-seat"
+path = "src/main.rs"
+test = false
+bench = false

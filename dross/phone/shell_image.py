@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Build a OnePlus 6 image that boots into Oscar's touch shell; no phone commands.
+
+The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
+notch. qcom-touchd reads the touchscreen for the length of the session and oscar-touch-seat passes its
+contacts to the window server's seat. dwc3d is the USB console (the kernel log, 1209:0002) and holds a USB
+session: the kernel feeds the probe watchdog only while a host on the cable keeps the bus running, so
+without one the phone resets after about 18 s. At the end of the session dwc3d leaves the bus and init
+reboots.
+
+Home lists Notepad, Scrawl and Every Control: the programs that need no disk, network or Linux. The clock
+is the image's build time plus the time since boot, in UTC. Wi-Fi and the battery are left out of the
+status bar: nothing reads them yet.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT.parent
+sys.path.insert(0, str(ROOT / 'phone'))
+import enchilada_dtb  # noqa: E402
+import fdt  # noqa: E402
+
+# Panel pixels, as aarch64/phone.py has them for the same phone; the notch is an estimate until it is measured.
+PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)}}
+SCALE = 3
+APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
+FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+DESKTOP = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-keyboard', 'oscar-launcher', *APPS]
+# As user/dwc3d/tools/capture-console-image.py gives them to the console.
+USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
+       '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
+       '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
+       '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
+       '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
+       '@resource/system=resource/system']
+# dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
+TAIL_MS = 11_000
+
+
+def configuration(board, session_ms):
+    width, height = PANEL[board]['size']
+    cutout = PANEL[board]['cutout']
+    until = session_ms + TAIL_MS
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
+    return '\n'.join([
+        'channel usbdone', 'channel frames', 'channel seat', 'channel launch', 'channel keyboard',
+        'native dwc3d @usbdone=done ' + ' '.join(USB) + f' %usb-until-ms={until} %usb-session-ms={session_ms}',
+        'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
+        '@launch=launcher @keyboard=client/keyboard %app=none %mobile=1 '
+        f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
+        f'%offset=$display-offset %format=$display-format %scale={SCALE}',
+        f'native oscar-keyboard @keyboard=window %width={width // SCALE} %screen-height={height // SCALE}',
+        f'native oscar-launcher @launch=windowd {apps} {fonts} %max-width={width // SCALE - 12} '
+        f'%max-height={height // SCALE - 28} %touch=1',
+        # The sensor after the screen is up, as the window check ordered them.
+        'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
+        f'%session-ms={session_ms}',
+        'native oscar-touch-seat @frames=frames @seat=seat',
+        f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', ''])
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
+    p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB; it names the board')
+    p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
+    p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
+    p.add_argument('--session-ms', type=int, default=240_000, help='how long the shell stays up (10000..600000)')
+    a = p.parse_args()
+    if not 10_000 <= a.session_ms <= 600_000:
+        p.error('--session-ms must be 10000..600000: the kernel refuses a longer USB session')
+    out, record = a.out.resolve(), a.record.resolve()
+    if out.exists() or record.exists():
+        p.error('fresh --out and --record required; never replace an artifact that was booted')
+    inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+    board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
+    if board not in PANEL:
+        # qcom-touchd and the kernel's touch session know the OnePlus 6's sensor and panel only.
+        p.error(f'no touch shell for {board} yet')
+    git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
+    head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
+    out.mkdir(parents=True)
+    (out / 'input.conf').write_text(configuration(board, a.session_ms))
+    commands = []
+    env = dict(os.environ, CARGO_NET_OFFLINE='true')
+    began = time.time_ns()
+    with (out / 'build.log').open('w') as log:
+        def run(command, **extra):
+            commands.append(command)
+            subprocess.run(command, cwd=ROOT, env=dict(env, **extra), stdout=log, stderr=subprocess.STDOUT, check=True)
+
+        def module(binary, name):
+            run([sys.executable, 'rv64/module.py', str(binary), str(out / f'{name}.elf')])
+            return f'{name}={out / f"{name}.elf"}'
+        user = out / 'cargo-user'
+        cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none']
+        run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
+        run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
+        desktop = out / 'cargo-desktop'
+        run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
+             '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-notepad',
+             '-p', 'oscar-scrawl', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
+             'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-scrawl/app,'
+             'oscar-keyboard/native,oscar-ui-native/native', *[x for name in DESKTOP for x in ('--bin', name)]])
+        modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
+                   module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
+                   *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
+                   *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS]]
+        run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
+             '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
+             *[x for m in modules for x in ('--module', m)], '--probe-watchdog', '--usb-session-ms', str(a.session_ms)],
+            CARGO_TARGET_DIR=str(out / 'cargo'))
+    image = out / f'dross-{board}.img'
+    names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
+             'dwc3d.elf', 'qcom-touchd.elf', *[f'{name}.elf' for name in DESKTOP]]
+    result = {
+        'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
+        and git('status', '--porcelain') == '',
+        'time_started_ns': began, 'time_finished_ns': time.time_ns(),
+        'session_ms': a.session_ms, 'console_until_ms': a.session_ms + TAIL_MS,
+        'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
+        'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},
+        'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},
+        'artifacts': {n: {'bytes': (out / n).stat().st_size, 'sha256': sha(out / n)} for n in names},
+        'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
+        'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
+                 'qcom-touchd with the Cold5 touch authority for the session, through oscar-touch-seat to the seat; '
+                 'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
+                 'them, and a USB session that feeds the probe watchdog while a host drives the bus; reboot at the '
+                 'end. No GPU, Wi-Fi, battery, storage or buttons.',
+        'unverified': ['the CPU window server on this panel: how fast it repaints 1080x2280',
+                       'touch polls and USB session steps sharing the probe watchdog past 60 s',
+                       'the touch (Cold5) and USB/UFS power leases held together',
+                       'the notch estimate'],
+    }
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(result, indent=1) + '\n')
+    print(json.dumps({'image': str(image), 'bytes': image.stat().st_size, 'sha256': sha(image),
+                      'record': str(record), 'clean': result['worktree_clean']}, indent=1))
+    print('no phone commands were run')
+
+
+if __name__ == '__main__':
+    main()

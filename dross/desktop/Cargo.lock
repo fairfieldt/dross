@@ -1784,6 +1784,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-touch-seat"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "qcom-platform",
+]
+
+[[package]]
 name = "oscar-trash"
 version = "0.1.0"
 dependencies = [
