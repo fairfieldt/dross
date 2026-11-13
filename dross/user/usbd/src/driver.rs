@@ -1411,6 +1411,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
     }
     println!("input ready");
     let mut reported = false;
+    let (mut wakes, mut wakes_since, mut missed) = ((0u32, 0u32, 0u32, 0u32), sys::clock(), ((0u32, 0u32), (0u32, 0u32)));
     loop {
         if let Some(p)=&mut power {
             x.input_live=false;
@@ -1444,7 +1445,29 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
         x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
-        let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
+        // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
+        // already posted when a wait ran out (an interrupt that never woke us).
+        let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
+        match x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100))) {
+            Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
+            Ok(_) => wakes.1 += 1,
+            Err(_) => {
+                wakes.2 += 1;
+                if x.events.read32(x.ev_idx * 16 + 12) & 1 == x.ev_cycle {
+                    wakes.3 += 1;
+                    missed = (before, (x.opr(USBSTS), x.m.read32(x.rt + 0x20)));
+                }
+            }
+        }
+        if sys::clock() - wakes_since >= 5_000_000_000 {
+            if wakes.3 != 0 {
+                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}, {} with an event waiting (USBSTS/IMAN before the wait {:#x}/{:#x}, after {:#x}/{:#x})",
+                    wakes.0, wakes.1, wakes.2, wakes.3, missed.0.0, missed.0.1, missed.1.0, missed.1.1);
+            } else {
+                println!("USB wakes in 5 s: interrupt {} channel {} timeout {}", wakes.0, wakes.1, wakes.2);
+            }
+            (wakes, wakes_since) = ((0, 0, 0, 0), sys::clock());
+        }
     }
 }
 
