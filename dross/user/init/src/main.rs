@@ -606,7 +606,25 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> 
     let shipped = shipped.or_else(|| Some(alloc::format!("{}/{name}", service::SHIPPED_DIR)));
     let system = b.handle("resource/system").and_then(|system| sys::dup(system, rights::ALL).ok());
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
-    service::start(service::Service { name, built_in, shipped, system, handles: core::mem::take(&mut args.handles),
+    // Hardware capsules are read once here and given to each start afresh (service.rs).
+    let capsule_names: alloc::vec::Vec<&str> = words[1..].iter()
+        .filter_map(|w| w.strip_prefix("@hardware/").and_then(|r| r.split_once('=')).map(|(_, name)| name)).collect();
+    let mut capsules = alloc::vec::Vec::new();
+    let mut handles = alloc::vec::Vec::new();
+    for (given, handle) in core::mem::take(&mut args.handles) {
+        if !capsule_names.contains(&given.as_str()) {
+            handles.push((given, handle));
+            continue;
+        }
+        match service::Capsule::read(given.clone(), handle) {
+            Some(capsule) => capsules.push(capsule),
+            None => {
+                println!("init.conf: service {name}: capsule {given} holds no message; given as it is");
+                handles.push((given, handle));
+            }
+        }
+    }
+    service::start(service::Service { name, built_in, shipped, system, handles, capsules,
         values: core::mem::take(&mut args.values), cpu })
 }
 
