@@ -858,6 +858,12 @@ impl Desktop<'_> {
             let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = dross_rt::protocol::gpu::driver(b)? {
+                let driver = unsafe { OwnedHandle::from_raw(driver) };
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                owners.push(driver);
+            }
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
@@ -940,7 +946,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -948,6 +954,12 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = dross_rt::protocol::gpu::driver(self.b)? {
+                let driver: OwnedHandle = unsafe { OwnedHandle::from_raw(driver) };
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                renderer.push(driver);
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;
