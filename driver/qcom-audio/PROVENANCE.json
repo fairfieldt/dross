@@ -187,6 +187,18 @@
     "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/pinctrl/qcom/pinctrl-sdm845.c",
     "sha256": "aa1906ab1684635391dfb363c01765eeccee368f433de6118accdff659c05aed",
     "bytes": 43208
+   },
+   {
+    "path": "arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/arch/arm64/boot/dts/qcom/sdm845-oneplus-enchilada.dts",
+    "sha256": "ad028b2bcf989dc7c008a24ee64a875278020b1cafcb88f461250fc848a7d50f",
+    "bytes": 1451
+   },
+   {
+    "path": "drivers/pinctrl/qcom/pinctrl-msm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/pinctrl/qcom/pinctrl-msm.c",
+    "sha256": "e8a5f175150c967266dee459b1eeadb793975fc9dc5b7c6eb6991a42d6962f9b",
+    "bytes": 43532
    }
   ]
  },

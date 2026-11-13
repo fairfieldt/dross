@@ -4,10 +4,11 @@
 The image takes UFS power and installs its Apps SMMU domain (the ADSP's ASM
 bank for stream 0x1821 sits beside it; UFS is never used), then runs the ADSP
 start image's sequence (power, PAS1 InitImage/MemSetup, LOAD, AuthAndReset,
-SMP2P ready, LPASS GLINK, apr_audio_svc, AVCS GET_STATE), then one 2.0 s,
--20 dBFS, 1 kHz test tone through the MAX98927 speaker amplifier at its lowest
-gains, closes everything with the amplifier off and reboots with the ADSP
-running. It never calls the PAS1 shutdown. Inputs are the hash-pinned OEM files
+SMP2P ready, LPASS GLINK, apr_audio_svc, AVCS GET_STATE), then one 5.0 s,
+-12 dBFS, 1 kHz diagnostic tone through the MAX98927 speaker amplifier (speaker
++3 dB, digital -2 dB) with the I2S pads and amplifier status read before, during
+and after it and one audio-verdict line, closes everything with the amplifier
+off and reboots with the ADSP running. It never calls the PAS1 shutdown. Inputs are the hash-pinned OEM files
 and the board DTBs, read from results/; outputs go to --out under target/.
 """
 import argparse
@@ -166,8 +167,10 @@ x = {
     'config': (out / 'input.conf').read_text(),
     'scope': 'UFS power and Apps SMMU domain (UFS unused), ADSP power, PAS1 InitImage/MemSetup, LOAD of 13 segments, '
              'AuthAndReset, bounded SMP2P ready wait, LPASS GLINK, apr_audio_svc, one AVCS GET_STATE, private Apps SMMU '
-             'bank for ADSP stream 0x1821, MAX98927 reset and muted R11 setup at the lowest gains, QUAT MI2S pads, '
-             'one 2.0 s -20 dBFS 1 kHz tone (AFE clock/I2S/start, ASM map/open/format/run/20 writes/EOS, ADM open/route), '
+             'bank for ADSP stream 0x1821, MAX98927 reset and muted R11 setup (speaker +3 dB, digital -2 dB), QUAT MI2S pads, '
+             'one 5.0 s -12 dBFS 1 kHz tone (AFE clock/I2S/start, ASM map/open/format/run/50 writes/EOS, ADM open/route), '
+             'read-only diagnostics (pad input-bit sampling of GPIO58/59/61 idle, before, 1 s in and after; MAX98927 '
+             'interrupt raw/state/flag, clock monitor, brownout and enables; SMMU fault registers; audio-verdict line), '
              'amplifier off and reset low, close/unmap/ADM close/AFE stop/clock off, pads restored, reboot with the ADSP '
              'running. No PAS1 shutdown, TX port, codec, microphone or amplifier feedback.',
 }

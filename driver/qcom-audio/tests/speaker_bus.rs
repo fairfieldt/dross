@@ -144,10 +144,13 @@ fn whole_amplifier_path_passes_the_fence_with_leftover_dma_and_gsi_settings() {
         assert_eq!(max98927::prepare_tone(&mut state.with_io(fenced(&m))), Ok(0x43));
         max98927::enable(&mut state.with_io(fenced(&m))).unwrap();
         assert_eq!((m.borrow().amp[&0x3a], m.borrow().amp[&0xff]), (1, 1));
+        // The diagnostic's status reads pass the fence; the enables read back last.
+        let d = max98927::diagnostic(&mut state.with_io(fenced(&m))).unwrap();
+        assert_eq!((d[11], d[12]), (1, 1));
         max98927::disable(&mut state.with_io(fenced(&m))).unwrap();
         let m = m.borrow();
         assert!(m.refused.is_empty(), "fence refused {:x?}", m.refused);
-        assert_eq!((m.amp[&0x3a], m.amp[&0xff], m.amp[&0x3c], m.amp[&0x36]), (0, 0, 1, 0));
+        assert_eq!((m.amp[&0x3a], m.amp[&0xff], m.amp[&0x3c], m.amp[&0x36]), (0, 0, 1, 0x38));
         assert_eq!(m.se[&0x258] & 1, 0);
         assert_eq!(m.se[&0xe18], 0);
     }

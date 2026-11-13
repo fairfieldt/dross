@@ -1,32 +1,52 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One 2 s, -20 dBFS speaker listening-test tone over the apr_audio_svc channel that
+//! One 5 s, -12 dBFS speaker diagnostic tone over the apr_audio_svc channel that
 //! core_state left open, inside the same ADSP lifecycle window.
 //!
 //! 1. Apps SMMU: a private bank for the ADSP's ASM stream 0x1821 (smmu_wlan.rs
 //!    rules, beside the installed Apps/UFS domain of this process), one NC
 //!    buffer with the whole tone, mapped read-only at IOVA 0x10000000; the
 //!    ADSP sees it at 0x1_10000000 (q6asm-dai.c: address | (sid & 0xf) << 32).
-//! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted at the lowest
-//!    gains, then the QUAT MI2S RX pads go to qua_mi2s.
+//! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted (speaker +3 dB,
+//!    digital -2 dB), then the QUAT MI2S RX pads go to qua_mi2s.
 //! 3. qcom_audio::tone's APR sequence (Linux q6dsp order): clock, AFE port,
-//!    ASM map/open, ADM open/route, format, run, amplifier on, twenty 100 ms
+//!    ASM map/open, ADM open/route, format, run, amplifier on, fifty 100 ms
 //!    writes, EOS, amplifier off and reset low, then close everything.
 //! 4. Pads back to their boot values. The ADSP keeps running for the reboot.
 //!
-//! Bounds: 6 s at most and ending 3 s before the lifecycle guard, so init's
-//! final sleep and reboot still come before the watchdog. Every exit path,
+//! Diagnostic (qcom_audio::speaker_diag): the I2S pads' input bits sampled
+//! with the pads muxed and the clock off (`idle`), and pads plus the
+//! amplifier's status registers with the AFE port running and the amplifier
+//! still off (`before`), about 1 s into the tone, right after a write is
+//! queued (`1s`), and after RENDERED_EOS with the amplifier still on
+//! (`after`); then the SMMU fault registers and one `audio-verdict:` line.
+//! All of it reads only.
+//!
+//! Bounds: 6.5 s at most and ending 3 s before the lifecycle guard, so init's
+//! final sleep and reboot still come before the watchdog; with less than 6 s
+//! left nothing starts. Every exit path,
 //! including a dead APR channel or an ADSP crash, turns the amplifier off over
 //! I2C (read back) and holds its reset low. Nothing is ever recorded or
 //! captured: no TX port, no codec, no amplifier feedback.
 use super::*;
 use crate::iommu;
 use dross_abi::dma;
-use qcom_audio::tone::{self, Action, Stage as ToneStage, Tone};
+use qcom_audio::{
+    speaker_diag::{self, Pads, Snapshot},
+    tone::{self, Action, Stage as ToneStage, Tone},
+};
 use super::super::qcom_speaker_amp as speaker;
 
-const TONE_BUDGET_NS: u64 = 6_000_000_000;
+// tone-3 (results/oneplus-6/port-20261111/tone-3): 67 ms to RUN, then 534 ms
+// for 500 ms of tone; 5 s of tone needs about 5.5 s and starts with about
+// 9.6 s of the lifecycle left.
+const TONE_BUDGET_NS: u64 = 6_500_000_000;
 const TONE_END_MARGIN_NS: u64 = 3_000_000_000;
-const TONE_MIN_NS: u64 = 4_000_000_000;
+const TONE_MIN_NS: u64 = 6_000_000_000;
+/// The `1s` snapshot follows the queueing of this write (index from 0).
+const SNAPSHOT_WRITE: u8 = 10;
+/// SMMU FSR fault bits (TF..UUT, SS, MULTI) and GFSR fault bits (ICF..UUT, MULTI).
+const FSR_FAULTS: u32 = 0xc000_01fe;
+const GFSR_FAULTS: u32 = 0x8000_01ff;
 const TONE_POLL_NS: u64 = 250_000;
 const TONE_HEALTH_NS: u64 = 10_000_000;
 const TONE_MAX_POLLS: u32 = 40_000;
@@ -63,7 +83,8 @@ impl RunningSession {
         }
         inner.phase = Phase::Tone;
         let started = crate::time::now_ns();
-        let result = self.tone(&mut *inner, process, started);
+        let mut verdict = false;
+        let result = self.tone(&mut *inner, process, started, &mut verdict);
         let after = ms(crate::time::now_ns().saturating_sub(started));
         match result {
             Ok(()) => {
@@ -72,6 +93,9 @@ impl RunningSession {
                 Ok(0)
             }
             Err(error) => {
+                if !verdict {
+                    crate::println!("audio-verdict: {}", speaker_diag::Verdict::NotPlayed);
+                }
                 inner.custody.quarantine();
                 inner.phase = Phase::Quarantined;
                 self.quarantined.store(true, Ordering::Release);
@@ -79,7 +103,7 @@ impl RunningSession {
             }
         }
     }
-    fn tone(&self, inner: &mut Inner, process: &Arc<Process>, started: u64) -> Result<(), Error> {
+    fn tone(&self, inner: &mut Inner, process: &Arc<Process>, started: u64, verdict_printed: &mut bool) -> Result<(), Error> {
         self.check(inner)?;
         let deadline = inner.custody.deadline()?;
         let end = started.saturating_add(TONE_BUDGET_NS).min(deadline.saturating_sub(TONE_END_MARGIN_NS));
@@ -117,11 +141,16 @@ impl RunningSession {
         })?);
         let memory = Arc::new(Memory::dma_noncached(tone::MAPPING_BYTES as u64)?);
         let _pinned = ManuallyDrop::new(memory.clone());
+        // 940 KiB of tone, written 16 KiB at a time.
+        const CHUNK: usize = 16 * 1024;
         let mut pcm = Vec::new();
-        pcm.try_reserve_exact(tone::MAPPING_BYTES).map_err(|_| Error::NoMemory)?;
-        pcm.resize(tone::MAPPING_BYTES, 0);
-        tone::fill_pcm(&mut pcm).map_err(kernel)?;
-        memory.write(0, &pcm)?;
+        pcm.try_reserve_exact(CHUNK).map_err(|_| Error::NoMemory)?;
+        pcm.resize(CHUNK, 0);
+        for offset in (0..tone::MAPPING_BYTES).step_by(CHUNK) {
+            let piece = &mut pcm[..CHUNK.min(tone::MAPPING_BYTES - offset)];
+            tone::pcm_at(offset, piece).map_err(kernel)?;
+            memory.write(offset as u64, piece)?;
+        }
         drop(pcm);
         domain.map(memory.clone(), 0, tone::MAPPING_BYTES as u64, u64::from(tone::IOVA), dma::READ).inspect_err(|e| {
             crate::println!("qcom-tone: FAIL PCM map {e:?}; {}", Faults(&domain));
@@ -147,7 +176,7 @@ impl RunningSession {
             }
         };
         crate::println!(
-            "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -16 dB, no feedback",
+            "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -2 dB, no feedback",
             prepared.revision
         );
         if let Err(e) = speaker::i2s_pads(true, &check) {
@@ -156,6 +185,34 @@ impl RunningSession {
             crate::println!("qcom-tone: FAIL QUAT MI2S pads {e:?}; amp off: {off}; nothing played");
             return Err(e);
         }
+        // Read only: the pads' input bits and, if `amp`, the amplifier status.
+        let snapshot = |name: &str, amp: bool| -> Option<Snapshot> {
+            let (pads, took) = match speaker::sample_pads(&check) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::println!("audio-diag {name}: pads unread {e:?}");
+                    return None;
+                }
+            };
+            crate::println!("audio-diag {name}: {} ({} us)", Pads(&pads), took / 1000);
+            let amp = if amp {
+                match speaker::diagnostic(&check) {
+                    Ok(a) => {
+                        crate::println!("audio-diag {name}: amp {a}");
+                        Some(a)
+                    }
+                    Err(fault) => {
+                        crate::println!("audio-diag {name}: amp unread: {fault}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Some(Snapshot { pads, amp })
+        };
+        snapshot("idle", false);
+        let (mut play, mut last): (Option<Snapshot>, Option<Snapshot>) = (None, None);
 
         // 3. The APR sequence.
         let mut t = Tone::new(FIRST_TOKEN).map_err(kernel)?;
@@ -228,6 +285,10 @@ impl RunningSession {
                         Ok(()) => {
                             if let Err(e) = t.sent(now_us) {
                                 cause = Some(("sequence", kernel(e)));
+                            } else if t.stage() == ToneStage::Write && t.writes_done() == SNAPSHOT_WRITE && play.is_none() {
+                                // A full 100 ms period is queued: time to read
+                                // without starving the stream.
+                                play = snapshot("1s", true);
                             }
                         }
                         Err(e) => {
@@ -244,6 +305,12 @@ impl RunningSession {
                             t.map_handle().unwrap_or(0),
                             t.copp().unwrap_or(0xffff),
                             ms(now.saturating_sub(started))
+                        );
+                        snapshot("before", true);
+                        crate::println!(
+                            "audio-diag: amp on at kernel +{} ms, {} ms of tone follow",
+                            ms(crate::time::now_ns()),
+                            tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
                         );
                         match speaker::enable(process, &check) {
                             Ok(on) => {
@@ -262,6 +329,11 @@ impl RunningSession {
                         }
                     }
                     Ok(Some(Action::AmpOff)) => {
+                        if t.amp_on() && last.is_none() {
+                            // After RENDERED_EOS (or a failure while playing): the
+                            // port still runs, the amplifier is still on.
+                            last = snapshot("after", true);
+                        }
                         let off = speaker::shutdown(process, &check);
                         if t.rendered() {
                             eos_at = Some(now);
@@ -327,11 +399,25 @@ impl RunningSession {
                 t.ignored
             );
         }
+        // The ADSP's reads of the PCM: a context fault on 0x1821, or a global
+        // fault such as an unmatched stream, means it did not read the tone.
+        let smmu = domain.wlan_fault_registers();
+        let smmu_fault = smmu.as_ref().is_ok_and(|r| r.fsr & FSR_FAULTS != 0 || r.gfsr & GFSR_FAULTS != 0);
+        match &smmu {
+            Ok(r) => crate::println!(
+                "audio-diag smmu: CB{} FSR={:08x} GFSR={:08x} GFSYNR0={:08x}",
+                r.bank, r.fsr, r.gfsr, r.gfsynr0
+            ),
+            Err(e) => crate::println!("audio-diag smmu: unreadable {e:?}"),
+        }
+        let verdict = speaker_diag::verdict(played, smmu_fault, play.as_ref(), last.as_ref());
+        *verdict_printed = true;
         if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
-                "qcom-tone: PASS {} ms 1 kHz at -20 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
+                "qcom-tone: PASS {} ms 1 kHz at -12 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
                 tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
             );
+            crate::println!("audio-verdict: {verdict}");
             return Ok(());
         }
         if let Some(fault) = amp_on_fault {
@@ -361,6 +447,7 @@ impl RunningSession {
                 played as u8
             ),
         }
+        crate::println!("audio-verdict: {verdict}");
         Err(match (cause, failure) {
             (Some((_, e)), _) => e,
             (None, Some(f)) => kernel(f.error),

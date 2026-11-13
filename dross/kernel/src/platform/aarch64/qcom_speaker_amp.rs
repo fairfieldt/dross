@@ -12,6 +12,9 @@
 //! before the AFE port starts and back to their boot values afterwards. GPIO60
 //! (SD0, the amplifier's feedback line to the SoC) is never touched.
 //!
+//! For the diagnostic: `sample_pads` reads the three I2S pads' input bits
+//! (read only) and `diagnostic` the amplifier's status registers.
+//!
 //! Pads and tiles: R11 pinctrl-sdm845-v2.c (the FDT's qcom,sdm845-pinctrl-v2):
 //! TLMM 0x3400000 + tile + 0x1000 x gpio; CTL bits pull 1:0, function 5:2,
 //! drive 8:6, OE 9; IO bit 1 is the output level. No interrupt configuration
@@ -23,7 +26,7 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
 use dross_abi::{Error, io};
-use qcom_audio::{max98927, speaker_bus::{self, Fence}};
+use qcom_audio::{max98927, speaker_bus::{self, Fence}, speaker_diag};
 use qcom_geni::{I2c, i2c};
 use qcom_platform::{
     self as common, Registers,
@@ -476,6 +479,39 @@ pub(super) fn i2s_pads(active: bool, check: &dyn Fn() -> Result<(), Error>) -> R
         }
     }
     Ok(())
+}
+/// Input-bit reads per pad. At the 0.1-1 us a TLMM read takes, 2048 reads
+/// span 0.2-2 ms: hundreds of 1.536 MHz BCLK edges and at least ten 48 kHz
+/// word-select edges.
+const PAD_SAMPLES: usize = 2048;
+/// GPIO58 (BCLK), 59 (WS) and 61 (SD1): CTL and IO, then the IO input bit
+/// (bit 0, what Linux msm_gpio_get reads for any function) PAD_SAMPLES times
+/// in a row. Read only. Also returns how long the sampling took.
+pub(super) fn sample_pads(check: &dyn Fn() -> Result<(), Error>) -> Result<([speaker_diag::Pad; 3], u64), Error> {
+    let _held = held()?;
+    let started = crate::time::now_ns();
+    let mut out = [speaker_diag::Pad::default(); 3];
+    for (slot, base) in out.iter_mut().zip([GPIO58, GPIO59, GPIO61]) {
+        check()?;
+        let ctl = io::read32(pad(base, 0));
+        let io_reg = pad(base, 4);
+        let first = io::read32(io_reg);
+        *slot = speaker_diag::Pad::sample(ctl, first, (0..PAD_SAMPLES).map(|_| io::read32(io_reg) & 1 == 1));
+    }
+    Ok((out, crate::time::now_ns().saturating_sub(started)))
+}
+/// The amplifier's DIAGNOSTIC registers (status, flags, clock monitor,
+/// brownout, enables). Read only. A failed transfer is followed by the engine
+/// recovery, so the amplifier-off that comes later starts on a usable bus.
+pub(super) fn diagnostic(check: &dyn Fn() -> Result<(), Error>) -> Result<speaker_diag::Amp, Fault> {
+    let none = |error| Fault { error, access: None, transfer: 0 };
+    let held = held().map_err(|_| none(qcom_audio::Error::Busy))?;
+    let mut h = held.lock();
+    let result = with_bus(&mut h, check, |bus| max98927::diagnostic(&mut Dyn(bus))).map(speaker_diag::Amp);
+    if result.as_ref().is_err_and(|f| matches!(f.error, qcom_audio::Error::Transport(_))) {
+        let _ = recover(&mut h, check);
+    }
+    result
 }
 /// Amplifier power-up wait before the first read after GLOBAL_EN. R11 and
 /// Linux never read the amplifier right after enabling it (cached regmap);

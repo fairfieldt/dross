@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Actual stock MAX98927L register transport: 16-bit BE address, 8-bit value.
 //! `Amplifier`: identity, inherited enable-state reads and muted serial setup.
-//! The tone functions below: the fixed R11 setup table at the lowest gains,
-//! then enable and disable for one short test tone. No DSM or calibration.
+//! The tone functions below: the fixed R11 setup table with the speaker gain
+//! 12 dB under R11, then enable and disable for one short test tone, and the
+//! status registers the diagnostic reads. No DSM or calibration.
 //! The reset GPIO belongs to the kernel's pad owner, not to this module.
 use crate::{Error, Result};
 use core::mem::ManuallyDrop;
@@ -125,8 +126,10 @@ impl<I: I2c, P> Amplifier<I, P> {
 /// values except: the amplifier's PCM transmit (V/I feedback on SD0) stays
 /// disabled and high-Z and the V/I measurement is off, so nothing is captured;
 /// speaker gain is code 1 (+3 dB, R11 "Speaker Volume" lowest non-mute) instead
-/// of 5 (+15 dB) and digital gain code 0 (-16 dB, R11 "Digital Gain" lowest)
-/// instead of 0x38. The flag marks values read back and compared.
+/// of 5 (+15 dB). Digital gain is R11's 0x38 (-2 dB; Linux max98927_probe
+/// writes the same): the listening test tone-listen-1 used code 0 (-16 dB)
+/// with -20 dBFS samples (36 dB under digital full scale into the lowest
+/// speaker gain, 26 dB under R11's gains) and nobody heard it. The flag marks values read back and compared.
 pub const TONE_SETUP: [(u16, u8, bool); 51] = [
     // reg_channel_map[0], mono
     (0x0041, 0x01, false), // Boost_Control_3
@@ -170,7 +173,7 @@ pub const TONE_SETUP: [(u16, u8, bool); 51] = [
     (0x001d, 0xff, true),  // PCM_Tx_HiZ_Control_B
     (0x003e, 0x00, true),  // Measurement_enables (R11 0x03): V/I sense off
     (0x0035, 0x00, true),  // PDM_Rx_Enable
-    (0x0036, 0x00, true),  // AMP_volume_control (R11 0x38): -16 dB
+    (0x0036, 0x38, true),  // AMP_volume_control: -2 dB, as R11
     (0x0037, 0x33, false), // AMP_DSP_Config
     (0x0039, 0x01, false), // DRE_Control
     (0x003c, 0x01, true),  // Speaker_Gain (R11 0x05): +3 dB
@@ -193,7 +196,7 @@ pub const TONE_SERIAL: [(u16, u8, u8); 5] =
 pub const SPEAKER_GAIN: u16 = 0x003c;
 pub const DIGITAL_GAIN: u16 = 0x0036;
 pub const SPEAKER_GAIN_CODE: u8 = 0x01;
-pub const DIGITAL_GAIN_CODE: u8 = 0x00;
+pub const DIGITAL_GAIN_CODE: u8 = 0x38;
 
 /// Whether `(register, value)` is a write the tone path makes. The kernel's
 /// bus fence refuses every other three-byte write.
@@ -206,10 +209,17 @@ pub fn tone_write_allowed(register: u16, value: u8) -> bool {
 /// Interrupt_Raw_1..3 (R11 max98927.h): live thermal/brownout, clock
 /// start/stop, power-up done/fail and boost status. Read only.
 pub const RAW_STATUS: [u16; 3] = [0x0001, 0x0002, 0x0003];
+/// What the diagnostic reads, in this order (R11 max98927.h names, all in R11
+/// max98927_readable_register): Interrupt_Raw_1..3, Interrupt_State_1..3,
+/// Interrupt_Flag_1..3, Clock_monitor_enable, Brownout_status, AMP_enables,
+/// Global_Enable. Read only; nothing is cleared.
+pub const DIAGNOSTIC: [u16; 13] =
+    [0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x0011, 0x0051, AMPLIFIER, GLOBAL];
 /// Registers the tone path reads.
 pub fn tone_read_allowed(register: u16) -> bool {
     [REVISION, GLOBAL, AMPLIFIER].contains(&register)
         || RAW_STATUS.contains(&register)
+        || DIAGNOSTIC.contains(&register)
         || TONE_SETUP.iter().any(|&(r, _, _)| r == register)
         || TONE_SERIAL.iter().any(|&(r, _, _)| r == register)
 }
@@ -227,7 +237,7 @@ fn write(bus: &mut impl I2c, register: u16, value: u8) -> Result<()> {
 fn both_disabled(bus: &mut impl I2c) -> Result<bool> {
     Ok(read(bus, GLOBAL)? & 1 == 0 && read(bus, AMPLIFIER)? & 1 == 0)
 }
-fn gains_lowest(bus: &mut impl I2c) -> Result<()> {
+fn gains_expected(bus: &mut impl I2c) -> Result<()> {
     if read(bus, SPEAKER_GAIN)? & 7 != SPEAKER_GAIN_CODE || read(bus, DIGITAL_GAIN)? & 0x7f != DIGITAL_GAIN_CODE {
         return Err(Error::Readback);
     }
@@ -258,36 +268,44 @@ pub fn prepare_tone(bus: &mut impl I2c) -> Result<u8> {
             return Err(Error::Readback);
         }
     }
-    gains_lowest(bus)?;
+    gains_expected(bus)?;
     if !both_disabled(bus)? {
         return Err(Error::Active);
     }
     Ok(revision)
 }
 /// R11 max98927_stream_mute(unmute), mono, after checking the gains are
-/// still the lowest codes: SPK_EN then GLOBAL_EN by regmap_update_bits. R11
+/// still the tone codes: SPK_EN then GLOBAL_EN by regmap_update_bits. R11
 /// and Linux use a cached regmap in which neither register is volatile, so
 /// each is read at most once, before its write, and never right after the
 /// amplifier powers up; this does the same. `enabled` checks afterwards.
 pub fn enable(bus: &mut impl I2c) -> Result<()> {
-    gains_lowest(bus)?;
+    gains_expected(bus)?;
     for register in [AMPLIFIER, GLOBAL] {
         let old = read(bus, register)?;
         write(bus, register, old | 1)?;
     }
     Ok(())
 }
-/// Both enables set and the gains still the lowest codes, read back after
+/// Both enables set and the gains still the tone codes, read back after
 /// the caller's power-up wait.
 pub fn enabled(bus: &mut impl I2c) -> Result<()> {
     if read(bus, GLOBAL)? & 1 != 1 || read(bus, AMPLIFIER)? & 1 != 1 {
         return Err(Error::Readback);
     }
-    gains_lowest(bus)
+    gains_expected(bus)
 }
 /// Interrupt_Raw_1..3.
 pub fn raw_status(bus: &mut impl I2c) -> Result<[u8; 3]> {
     Ok([read(bus, RAW_STATUS[0])?, read(bus, RAW_STATUS[1])?, read(bus, RAW_STATUS[2])?])
+}
+/// The DIAGNOSTIC registers, in order.
+pub fn diagnostic(bus: &mut impl I2c) -> Result<[u8; 13]> {
+    let mut v = [0; 13];
+    for (value, register) in v.iter_mut().zip(DIAGNOSTIC) {
+        *value = read(bus, register)?;
+    }
+    Ok(v)
 }
 /// One amplifier register access, for naming the one that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
