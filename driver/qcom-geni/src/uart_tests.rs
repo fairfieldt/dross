@@ -30,6 +30,9 @@ struct Fake {
     step_words: usize,
     cancel_ack: bool,
     abort_ack: bool,
+    /// Under internal loopback CTS never reads ready: the phone's bt-stage3-1
+    /// transmitter that never finished (its cause is not known).
+    loop_cts_stuck: bool,
 }
 impl Fake {
     fn ready(depth: usize) -> Self {
@@ -56,6 +59,7 @@ impl Fake {
             step_words: 1,
             cancel_ack: true,
             abort_ack: true,
+            loop_cts_stuck: false,
         }
     }
     fn get(&self, o: u32) -> u32 {
@@ -74,7 +78,7 @@ impl Fake {
         if manual & 1 << 31 != 0 { manual & 2 == 0 } else { self.rx_fifo.len() < self.get(reg::RX_RFR) as usize }
     }
     fn cts_ready(&self) -> bool {
-        if self.loopback() { self.rts_ready() } else { self.cts_ready }
+        if self.loopback() { !self.loop_cts_stuck && self.rts_ready() } else { self.cts_ready }
     }
     /// The TX watermark is level-triggered and latched.
     fn update(&mut self) {
@@ -163,6 +167,11 @@ impl Registers for Io {
             }
             reg::COMMAND => {
                 assert_eq!(v, 1 << 27);
+                // v6.12 qcom_geni_serial.c:669-673: a new command over words a
+                // cancel left behind discards them.
+                if !f.tx_active {
+                    f.tx_fifo.clear();
+                }
                 f.tx_active = true;
                 f.tx_left = f.get(reg::TX_TRANS_LEN) as usize;
             }
@@ -457,8 +466,15 @@ fn send_bound_is_exact_then_the_command_is_cancelled() {
     assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4]);
     assert_eq!(p.counters().tx_cancelled, 1);
     assert!(!p.poisoned());
-    // The words a cancel left behind block the next send instead of leading it.
-    assert_eq!(p.send(&[2], 3), Err(Error::Busy));
+    // The words a cancel left behind do not block the next send; as Linux's
+    // start_tx_fifo, the new command starts over them and they never leave.
+    assert_eq!(f.borrow().tx_fifo.len(), 4);
+    assert_eq!(p.send(&[2], 3), Ok(TxState { idle: false, fifo_empty: false }));
+    f.borrow_mut().cts_ready = true;
+    p.wait_tx_idle(4).unwrap();
+    assert_eq!(f.borrow().wire.last(), Some(&2));
+    assert_eq!(f.borrow().wire.len(), 1, "no stale byte left");
+    assert_eq!(p.counters().tx_stale, 1);
     // A bounded wait for an earlier command: Busy, without starting another.
     let (mut p, f) = port(4, LineState::Init115200Flow);
     p.send(&[1; 8], 5).unwrap();
@@ -649,4 +665,52 @@ fn moving_port_state_repeats_no_setup() {
     assert!(f.borrow().writes.is_empty());
     p.send(&[1], 5).unwrap();
     assert_eq!(p.line(), Some(LineState::Init115200NoFlow));
+}
+
+#[test]
+fn a_loopback_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
+    // bt-stage3-1: loopback at 115200 with flow, the 8 pattern bytes, and a
+    // transmitter that never finishes (here: CTS never ready in loopback).
+    let (mut p, f) = port(32, LineState::Init115200Flow);
+    f.borrow_mut().loop_cts_stuck = true;
+    p.set_loopback(true).unwrap();
+    p.set_line(LineState::Init115200Flow, SLOW, Oversampling::X32).unwrap();
+    p.send(&[0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96], 10).unwrap();
+    assert_eq!(p.receive(&mut [0; 8], 20), Ok(0));
+    assert_eq!(p.wait_tx_idle(20), Err(Error::Timeout));
+    assert_eq!(p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32), Err(Error::Busy));
+    // The flush cancels the command once; its two words stay in the FIFO.
+    assert_eq!(p.flush_tx(10), Ok(true));
+    assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4]);
+    assert_eq!(f.borrow().tx_fifo.len(), 2);
+    assert!(!p.poisoned());
+    // Nothing running: no write.
+    let n = f.borrow().writes.len();
+    assert_eq!(p.flush_tx(10), Ok(false));
+    assert_eq!(f.borrow().writes.len(), n);
+    // Loopback off, start-up's 2400 line, and the power-off byte goes alone.
+    p.set_loopback(false).unwrap();
+    p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32).unwrap();
+    p.send(&[0xc0], 10).unwrap();
+    p.wait_tx_idle(20).unwrap();
+    assert_eq!(f.borrow().wire, [0xc0]);
+    let c = p.counters();
+    assert_eq!((c.tx_cancelled, c.tx_stale), (1, 1));
+}
+
+#[test]
+fn a_flush_the_engine_ignores_poisons_the_port() {
+    let (mut p, f) = port(4, LineState::Init115200Flow);
+    {
+        let mut f = f.borrow_mut();
+        f.cts_ready = false;
+        f.cancel_ack = false;
+        f.abort_ack = false;
+    }
+    p.send(&[1; 8], 5).unwrap();
+    assert_eq!(p.flush_tx(5), Err(Error::Poisoned));
+    assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4, 2]);
+    assert!(p.poisoned());
+    assert_eq!(p.flush_tx(5), Err(Error::Poisoned));
+    assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4, 2]);
 }

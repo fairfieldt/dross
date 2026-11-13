@@ -305,8 +305,11 @@ pub struct Counters {
     pub rx_last: u32,
     pub rx_bytes: u32,
     pub tx_bytes: u32,
-    /// Transmit commands cancelled or aborted after an error or a bound.
+    /// Transmit commands cancelled or aborted after an error, a bound or a
+    /// flush.
     pub tx_cancelled: u32,
+    /// Transmit commands started over words a cancel left in the TX FIFO.
+    pub tx_stale: u32,
 }
 
 /// After a send: whether the main command finished (every byte left the
@@ -444,6 +447,16 @@ impl<R: Registers> Port<R> {
     pub fn send(&mut self, bytes: &[u8], polls: u32) -> Result<TxState> {
         self.engine().send(bytes, polls)
     }
+    /// v6.12 qcom_geni_serial_flush_buffer (:1134), which serdev_device_
+    /// write_flush reaches and hci_qca.c calls before each power byte (:1400):
+    /// qcom_geni_serial_cancel_tx_cmd (:714-724) ends an unfinished transmit
+    /// command, cancel else abort, each bounded by `polls`. Returns whether one
+    /// was running; with none, nothing is written. Words a cancel leaves in the
+    /// TX FIFO never leave without a command; the next send starts over them.
+    /// An engine that acknowledges neither poisons the port.
+    pub fn flush_tx(&mut self, polls: u32) -> Result<bool> {
+        self.engine().flush_tx(polls)
+    }
     /// Drains received bytes into `out`, polling at most `polls` times until
     /// at least one byte is there. Returns the count (0 when none came).
     pub fn receive(&mut self, out: &mut [u8], polls: u32) -> Result<usize> {
@@ -551,10 +564,12 @@ impl<R: Registers> Engine<'_, R> {
             left -= 1;
             self.io.pause();
         }
-        // Linux start_tx_fifo restarts a command over words a cancel left
-        // behind; this refuses instead, so stale bytes never precede ours.
+        // Words a cancel left behind: v6.12 start_tx_fifo (:669-683) starts a
+        // new command over them and notes that they are discarded. fill()
+        // counts the FIFO words after the command starts, so it never writes
+        // past the depth either way.
         if self.io.read32(reg::TX_STATUS)? & TX_WORDS != 0 {
-            return Err(Error::Busy);
+            self.state.counters.tx_stale = self.state.counters.tx_stale.wrapping_add(1);
         }
         // start_tx_fifo, then handle_tx_fifo with no command active.
         self.io.write32(reg::IRQ_CLEAR, u32::MAX)?;
@@ -619,12 +634,28 @@ impl<R: Registers> Engine<'_, R> {
         self.io.write32(reg::IRQ_CLEAR, TX_WM)
     }
     fn fail(&mut self, error: Error, polls: u32) -> Result<TxState> {
+        // The send's own error is the one reported; poisoned() tells the rest.
+        let _ = self.end_tx(polls);
+        Err(error)
+    }
+    fn flush_tx(&mut self, polls: u32) -> Result<bool> {
+        self.ready()?;
+        if self.io.read32(reg::STATUS)? & 1 == 0 {
+            return Ok(false);
+        }
+        self.end_tx(polls)?;
+        Ok(true)
+    }
+    /// stop_tx_fifo's watermark, then cancel_tx; poisons when neither cancel
+    /// nor abort ends the command.
+    fn end_tx(&mut self, polls: u32) -> Result<()> {
         self.state.counters.tx_cancelled = self.state.counters.tx_cancelled.wrapping_add(1);
         let _ = self.io.write32(reg::TX_WATERMARK, 0);
         if !matches!(self.cancel_tx(polls), Ok(true)) {
             self.state.poisoned = true;
+            return Err(Error::Poisoned);
         }
-        Err(error)
+        Ok(())
     }
     /// __qcom_geni_serial_cancel_tx_cmd: cancel, else abort; both bounded.
     fn cancel_tx(&mut self, polls: u32) -> Result<bool> {
