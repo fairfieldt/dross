@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bt-host"
+version = "0.1.0"
+
+[[package]]
 name = "dross-abi"
 version = "0.1.0"
 
@@ -36,8 +40,14 @@ dependencies = [
 name = "phone-btcheck"
 version = "0.1.0"
 dependencies = [
+ "bt-host",
  "dross-rt",
+ "qca-bt",
 ]
+
+[[package]]
+name = "qca-bt"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"

@@ -8,6 +8,8 @@ license = "GPL-2.0-only"
 
 [dependencies]
 dross-rt = { path = "../../user/rt" }
+qca-bt = { path = "../../../driver/qca-bt" }
+bt-host = { path = "../../../driver/bt-host" }
 
 [[bin]]
 name = "phone-btcheck"

@@ -1,15 +1,24 @@
 //! Bluetooth phone checker (phone/plans/bluetooth.md): one finite stage per
-//! boot, chosen in init.conf with `%btcheck-stage=N`. Built so far:
+//! boot, chosen in init.conf with `%btcheck-stage=N`. Stage 2 (the read-only
+//! inventory) has run; the kernel now also routes the pins and attaches the
+//! engine in UART_ATTACH, so only stage 3 is built:
 //!
-//! Stage 2: acquire the Bluetooth power profile 8 (the wrapper 0 and engine
-//! 6 clock votes) from `resource/qcom-bt-power`, then UART_ATTACH, which has
-//! the kernel read and print the engine, clock and pin inventory. This
-//! program prints the verdict word and exits 0 on PASS, 1 otherwise. It writes
-//! nothing; the kernel keeps the votes until the reset.
+//! Stage 3: acquire the Bluetooth power profile 8 (clock votes and the L7A,
+//! L17A, L25A rails) from `resource/qcom-bt-power`; UART_ATTACH; optionally a
+//! few bytes through the engine's internal loopback at 115200 (`%bt-loopback=1`;
+//! the pattern holds neither 0xFC nor 0xC0); then the WCN3990 start-up of
+//! driver/qca-bt over UART_LINE/SEND/RECV: power-off and power-on bytes,
+//! version query, baud switch to 3.2 Mbaud, patch and NVM download, HCI_Reset;
+//! then driver/bt-host's start-up (HCI_Reset, Read_Local_Version, Read_BD_ADDR,
+//! Read_Buffer_Size, LE_Read_Buffer_Size, the two event masks). Nothing here
+//! scans, advertises or connects; no address is printed. Last, the
+//! pre-shutdown command and the power-off byte, so Android finds the chip
+//! idle. Prints timings, the UART error counters and one PASS/FAIL line that
+//! names the first failing step.
 //!
 //! ```text
 //! check-timeout 10000
-//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power %btcheck-stage=2
+//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %bt-loopback=1
 //! sleep 5000
 //! reboot
 //! ```
@@ -20,18 +29,39 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use alloc::vec::Vec;
+use bt_host::{Host, HostEvent, hci::PacketType as HciType};
+use dross_rt::{Error, Handle, abi::vm, bootstrap::Bootstrap, println, sys};
+use qca_bt::{
+    h4::PacketType,
+    link::{Link, LinkError},
+    port::{Line, Port},
+    startup::{Config, Shutdown, Stage, Startup, Step},
+    vendor::POWER_ON_PULSE,
+};
 dross_rt::main!(main);
 
-/// UART_ATTACH verdict bits, as kernel qcom_bt_uart.rs defines them.
+/// UART_ATTACH result bits, as kernel qcom_bt_uart.rs defines them.
 const PINS_DIFFER: u64 = 1 << 8;
 const HANDOFF_OK: u64 = 1 << 9;
 const PASS: u64 = 1 << 10;
+const ATTACHED_PORT: u64 = 1 << 11;
+/// Everything from the first UART byte to HCI ready must fit in this, well
+/// inside the 15 s boot (the download alone is about 0.7 s at 3.2 Mbaud).
+const START_BUDGET_MS: u64 = 6000;
+/// Bound on each controller answer during start-up and shutdown.
+const REPLY_MS: u64 = 1000;
+/// Loopback pattern: no 0xFC (power on) and no 0xC0 (power off).
+const PATTERN: [u8; 8] = [0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96];
+
+fn now_ms() -> u64 {
+    sys::clock() / 1_000_000
+}
 
 fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => match boot.value_u64("btcheck-stage") {
-            Some(2) => stage2(&boot),
+            Some(3) => stage3(&boot),
             Some(n) => {
                 println!("btcheck: stage {n} is not built");
                 1
@@ -50,32 +80,448 @@ fn main(handle: Handle) -> i32 {
     code
 }
 
-fn stage2(boot: &Bootstrap) -> i32 {
+/// A boot module mapped read-only, cut to the length init.conf names.
+fn module(boot: &Bootstrap, name: &str, key: &str) -> Result<&'static [u8], &'static str> {
+    let h = boot.handle(name).ok_or("module handle missing")?;
+    let bytes = boot.value_u64(key).ok_or("module length missing")?;
+    let size = sys::mem_size(h).map_err(|_| "module size")?;
+    if bytes == 0 || bytes > size {
+        return Err("module shorter than its length");
+    }
+    let at = sys::vm_map(h, 0, size, 0, vm::READ).map_err(|_| "module map")?;
+    // SAFETY: a read-only mapping of `size` bytes that stays until exit.
+    Ok(unsafe { core::slice::from_raw_parts(at as *const u8, bytes as usize) })
+}
+
+/// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
+/// left and the CTS/RX levels around it.
+struct Uart {
+    lease: Handle,
+    line: Option<Line>,
+    pulse_ms: Option<u64>,
+    /// SEND state words: just before the power-on byte, at the port reopen
+    /// 100 ms after it.
+    before_pulse: Option<u64>,
+    after_pulse: Option<u64>,
+}
+impl Uart {
+    fn state(&self) -> Result<u64, Error> {
+        sys::uart_send(self.lease, &[])
+    }
+}
+impl Port for Uart {
+    type Error = Error;
+    fn send(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        let pulse = self.pulse_ms.is_none() && self.line == Some(Line::Init115200NoFlow) && bytes == [POWER_ON_PULSE];
+        if pulse && self.before_pulse.is_none() {
+            self.before_pulse = Some(self.state()?);
+        }
+        let taken = (sys::uart_send(self.lease, bytes)? & 0xffff_ffff) as usize;
+        if pulse && taken == 1 {
+            self.pulse_ms = Some(now_ms());
+        }
+        Ok(taken)
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        sys::uart_recv(self.lease, buf)
+    }
+    fn set_line(&mut self, line: Line) -> Result<(), Error> {
+        let state = match line {
+            Line::Boot2400NoFlow => 0,
+            Line::Init115200NoFlow => 1,
+            Line::Init115200Flow => 2,
+            Line::Run3200000Flow => 3,
+        };
+        // The kernel refuses a line change while a byte is still leaving;
+        // give the transmitter up to 5 ms, then ask once more.
+        if let Err(Error::Busy) = sys::uart_line(self.lease, state, false) {
+            let until = now_ms() + 5;
+            while self.state()? >> 32 & 3 != 3 && now_ms() < until {
+                sys::yield_now();
+            }
+            sys::uart_line(self.lease, state, false)?;
+        }
+        if line == Line::Init115200Flow && self.pulse_ms.is_some() && self.after_pulse.is_none() {
+            self.after_pulse = Some(self.state()?);
+        }
+        self.line = Some(line);
+        Ok(())
+    }
+    fn tx_empty(&mut self) -> Result<bool, Error> {
+        Ok(self.state()? >> 32 & 3 == 3)
+    }
+    fn now_ms(&mut self) -> u64 {
+        now_ms()
+    }
+}
+
+fn levels(word: Option<u64>) -> (u64, u64) {
+    word.map_or((9, 9), |w| (w >> 35 & 1, w >> 34 & 1))
+}
+
+/// Counters word of UART_RECV: (overrun, framing, break, parity).
+fn counters(word: u64) -> [u64; 4] {
+    [word & 0xffff, word >> 16 & 0xffff, word >> 32 & 0xffff, word >> 48 & 0xff]
+}
+
+struct Verdict {
+    first: Option<&'static str>,
+}
+impl Verdict {
+    fn fail(&mut self, step: &'static str) {
+        if self.first.is_none() {
+            self.first = Some(step);
+        }
+    }
+}
+
+fn stage3(boot: &Bootstrap) -> i32 {
+    let mut v = Verdict { first: None };
     let Some(authority) = boot.handle("resource/qcom-bt-power") else {
-        println!("btcheck: stage 2 FAIL: no resource/qcom-bt-power");
+        println!("btcheck: stage 3 FAIL at power: no resource/qcom-bt-power");
         return 1;
     };
+    let (patch, nvm) = match (
+        module(boot, "firmware/crbtfw21", "bt-patch-bytes"),
+        module(boot, "firmware/crnv21", "bt-nvm-bytes"),
+    ) {
+        (Ok(p), Ok(n)) => (p, n),
+        (Err(e), _) | (_, Err(e)) => {
+            println!("btcheck: stage 3 FAIL at firmware: {e}");
+            return 1;
+        }
+    };
+    // The TLV header's length must cover exactly the module's named length.
+    if patch.len() < 4 || (u32::from_le_bytes([patch[0], patch[1], patch[2], patch[3]]) >> 8) as usize + 4 != patch.len() {
+        println!("btcheck: stage 3 FAIL at firmware: patch length differs from its TLV header");
+        return 1;
+    }
+    let mut nvm: Vec<u8> = nvm.to_vec();
     let lease = match sys::platform_power_acquire(authority) {
         Ok(lease) => lease,
         Err(e) => {
-            println!("btcheck: stage 2 FAIL: clock votes refused {e:?}");
+            println!("btcheck: stage 3 FAIL at power: {e:?}");
             return 1;
         }
     };
     match sys::uart_attach(lease) {
+        Ok(word) if word & ATTACHED_PORT != 0 => println!(
+            "btcheck: attached, path ({}), pins {}",
+            (word & 0xff) as u8 as char,
+            if word & PINS_DIFFER != 0 { "routed to qup6" } else { "were stock" }
+        ),
         Ok(word) => {
-            let path = (word & 0xff) as u8 as char;
             println!(
-                "btcheck: stage 2 path ({path}), pins {}, attach {}, {}",
-                if word & PINS_DIFFER != 0 { "need writing" } else { "as stock" },
-                if word & HANDOFF_OK != 0 { "ready" } else { "refused" },
-                if word & PASS != 0 { "PASS" } else { "FAIL" }
+                "btcheck: stage 3 FAIL at attach: word {word:x} (inventory {}, engine {})",
+                if word & PASS != 0 { "ok" } else { "failed" },
+                if word & HANDOFF_OK != 0 { "idle" } else { "refused" }
             );
-            if word & PASS != 0 { 0 } else { 1 }
+            return 1;
         }
         Err(e) => {
-            println!("btcheck: stage 2 FAIL: UART_ATTACH {e:?}");
+            println!("btcheck: stage 3 FAIL at attach: {e:?}");
+            return 1;
+        }
+    }
+    if boot.value_u64("bt-loopback") == Some(1) {
+        match loopback(lease) {
+            Ok(()) => println!("btcheck: loopback 115200 {} bytes OK", PATTERN.len()),
+            Err(why) => {
+                println!("btcheck: loopback FAIL: {why}");
+                v.fail("loopback");
+            }
+        }
+    }
+    let ok = controller(lease, patch, &mut nvm, &mut v);
+    match sys::uart_counters(lease) {
+        Ok(word) => {
+            let [overrun, framing, brk, parity] = counters(word);
+            println!(
+                "btcheck: uart overrun {overrun} framing {framing} break {brk} parity {parity}{}",
+                if word >> 63 != 0 { ", port poisoned" } else { "" }
+            );
+        }
+        Err(e) => println!("btcheck: uart counters refused {e:?}"),
+    }
+    match (ok, v.first) {
+        (true, None) => {
+            println!("btcheck: stage 3 PASS");
+            0
+        }
+        (_, first) => {
+            println!("btcheck: stage 3 FAIL at {}", first.unwrap_or("controller"));
             1
+        }
+    }
+}
+
+/// Internal loopback at 115200 with flow control (RTS looped to CTS), a few
+/// bytes, then loopback off. RX is drained first.
+fn loopback(lease: Handle) -> Result<(), &'static str> {
+    sys::uart_line(lease, 2, true).map_err(|_| "line refused")?;
+    let result = (|| {
+        let mut scratch = [0u8; 64];
+        for _ in 0..16 {
+            if sys::uart_recv(lease, &mut scratch).map_err(|_| "receive refused")? == 0 {
+                break;
+            }
+        }
+        let taken = sys::uart_send(lease, &PATTERN).map_err(|_| "send refused")? & 0xffff_ffff;
+        if taken != PATTERN.len() as u64 {
+            return Err("send not taken");
+        }
+        let mut got = [0u8; PATTERN.len()];
+        let mut have = 0;
+        let until = now_ms() + 20;
+        while have < got.len() && now_ms() < until {
+            have += sys::uart_recv(lease, &mut got[have..]).map_err(|_| "receive refused")?;
+        }
+        if have != got.len() {
+            return Err("bytes missing");
+        }
+        if got != PATTERN {
+            return Err("bytes differ");
+        }
+        Ok(())
+    })();
+    sys::uart_line(lease, 2, false).map_err(|_| "loopback off refused")?;
+    result
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::PowerOff => "power-off byte",
+        Stage::PowerOn => "power-on byte",
+        Stage::Version => "version",
+        Stage::Files => "files",
+        Stage::Baud => "baud switch",
+        Stage::Patch => "patch",
+        Stage::Nvm => "nvm",
+        Stage::Reset => "HCI reset",
+        Stage::PreShutdown => "pre-shutdown",
+    }
+}
+
+/// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
+fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict) -> bool {
+    let uart = Uart { lease, line: None, pulse_ms: None, before_pulse: None, after_pulse: None };
+    let config = Config { reply_timeout_ms: REPLY_MS, patch_product: 0x000a, patch_version: None };
+    let mut s = Startup::new(uart, config);
+    let begin = now_ms();
+    let deadline = begin + START_BUDGET_MS;
+    let mut nvm = Some(nvm);
+    let mut version_ms = None;
+    // Counters when the version reply came: errors before it belong to the
+    // chip's power-up, after it to the link.
+    let mut baseline = None;
+    let mut started = false;
+    loop {
+        if now_ms() > deadline {
+            println!("btcheck: start-up over {START_BUDGET_MS} ms");
+            v.fail("time");
+            break;
+        }
+        let step = s.step();
+        if version_ms.is_none() && s.version().is_some() {
+            version_ms = Some(now_ms());
+            baseline = sys::uart_counters(lease).ok();
+        }
+        match step {
+            Ok(Step::Busy) => {}
+            Ok(Step::Wait(_)) => sys::yield_now(),
+            Ok(Step::NeedFiles(names)) => {
+                let ver = s.version().unwrap();
+                let from = s.port().pulse_ms.unwrap_or(begin);
+                println!(
+                    "btcheck: version product {:08x} patch {:04x} rom {:04x} soc {:08x}, {} ms after 0xFC",
+                    ver.product_id,
+                    ver.patch_ver,
+                    ver.rom_ver,
+                    ver.soc_id,
+                    version_ms.unwrap_or(from) - from
+                );
+                if names.patch.file() != "crbtfw21.tlv" || names.nvm.file() != "crnv21.bin" {
+                    println!("btcheck: controller asks {} and {}; only crbtfw21/crnv21 are packed", names.patch.file(), names.nvm.file());
+                    v.fail("files");
+                    break;
+                }
+                if let Err(e) = s.provide_files(patch, nvm.take().unwrap()) {
+                    println!("btcheck: files refused {e:?}");
+                    v.fail("files");
+                    break;
+                }
+            }
+            Ok(Step::Done) => {
+                started = true;
+                break;
+            }
+            Err(e) => {
+                use qca_bt::startup::Error as E;
+                let stage = match e {
+                    E::TxStuck(st) | E::Timeout(st) | E::Link(st) | E::Segment { stage: st, .. } => stage_name(st),
+                    E::Version(_) => "version",
+                    E::Patch(_) | E::Nvm(_) | E::Unexpected => "files",
+                    E::CommandStatus { .. } => "vendor command",
+                    E::ResetStatus(_) => "HCI reset",
+                    E::Port(_) => "uart",
+                };
+                println!("btcheck: start-up failed at {stage}: {e:?}");
+                if matches!(e, E::Timeout(Stage::Version)) {
+                    let u = s.port();
+                    let (b, a, n) = (levels(u.before_pulse), levels(u.after_pulse), levels(u.state().ok()));
+                    println!(
+                        "btcheck: silence after 0xFC: cts/rx before {}/{}, after {}/{}, now {}/{}",
+                        b.0, b.1, a.0, a.1, n.0, n.1
+                    );
+                }
+                v.fail(stage);
+                break;
+            }
+        }
+    }
+    if started && let Some(r) = s.report() {
+        let t = r.timings;
+        println!(
+            "btcheck: baud switch {} ms; patch {} segments in {} ms; nvm {} segments in {} ms; reset {} ms",
+            t.baud.saturating_sub(t.version),
+            r.patch_segments,
+            t.patch.saturating_sub(t.baud),
+            r.nvm_segments,
+            t.nvm.saturating_sub(t.patch),
+            t.reset.saturating_sub(t.nvm)
+        );
+    }
+    let mut link = s.into_link();
+    let mut ready = false;
+    if started {
+        match host(&mut link, deadline) {
+            Ok(()) => {
+                ready = true;
+                println!("btcheck: HCI ready {} ms after the first UART byte", now_ms() - begin);
+            }
+            Err(step) => v.fail(step),
+        }
+        let after = sys::uart_counters(lease).ok();
+        if after.is_none() || baseline.is_none() || after.map(counters) != baseline.map(counters) {
+            println!("btcheck: UART errors after the version reply (or counters unread)");
+            v.fail("uart errors");
+        }
+        let c = link.ibs().counters();
+        let st = link.stats();
+        println!(
+            "btcheck: ibs sent wake/ack/sleep {}/{}/{} got {}/{}/{}; rx {} bytes, frame errors {}",
+            c.sent_wakes,
+            c.sent_wake_acks,
+            c.sent_sleeps,
+            c.received_wakes,
+            c.received_wake_acks,
+            c.received_sleeps,
+            st.bytes_received,
+            st.framing_errors
+        );
+    }
+    // qca_power_off with the pre-shutdown command once HCI is up, else
+    // qca_power_shutdown: the power-off byte only.
+    let mut sd = Shutdown::new(link, started, REPLY_MS);
+    let until = now_ms() + 2 * REPLY_MS;
+    let off = loop {
+        match sd.step() {
+            Ok(Step::Done) => break sd.report(),
+            Ok(_) if now_ms() > until => break None,
+            Ok(_) => sys::yield_now(),
+            Err(e) => {
+                println!("btcheck: shutdown failed {e:?}");
+                break None;
+            }
+        }
+    };
+    match off {
+        Some(r) => println!(
+            "btcheck: shutdown: pre-shutdown {}, power-off byte {}",
+            if !started { "skipped" } else if r.pre_shutdown_answered { "answered" } else { "unanswered" },
+            if r.pulse_sent { "sent" } else { "NOT sent" }
+        ),
+        None => {
+            println!("btcheck: shutdown did not finish");
+            v.fail("shutdown");
+        }
+    }
+    started && ready && v.first.is_none()
+}
+
+/// driver/bt-host start-up over the link: HCI_Reset, Read_Local_Version,
+/// Read_BD_ADDR (kept as a flag only), Read_Buffer_Size, LE_Read_Buffer_Size
+/// and the event masks. No radio command.
+fn host(link: &mut Link<Uart>, deadline: u64) -> Result<(), &'static str> {
+    let mut host = Host::new(bt_host::Config::default()).map_err(|_| "host config")?;
+    host.start(now_ms()).map_err(|_| "host start")?;
+    let mut pending: Option<(PacketType, Vec<u8>)> = None;
+    loop {
+        let now = now_ms();
+        if now > deadline {
+            println!("btcheck: host start-up over budget");
+            return Err("time");
+        }
+        if pending.is_none() {
+            pending = host.poll_transmit().map(|t| {
+                let kind = match t.kind {
+                    HciType::Command => PacketType::Command,
+                    HciType::Acl => PacketType::Acl,
+                    HciType::Event => PacketType::Event,
+                };
+                (kind, t.bytes)
+            });
+        }
+        if let Some((kind, bytes)) = &pending {
+            match link.send_packet(*kind, bytes) {
+                Ok(()) => pending = None,
+                Err(LinkError::QueueFull) => {}
+                Err(e) => {
+                    println!("btcheck: host send failed {e:?}");
+                    return Err("host link");
+                }
+            }
+        }
+        match link.poll() {
+            Ok(Some(p)) => {
+                let kind = match p.kind {
+                    PacketType::Event => Some(HciType::Event),
+                    PacketType::Acl => Some(HciType::Acl),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let _ = host.handle_packet(now, kind, p.bytes);
+                }
+            }
+            Ok(None) => sys::yield_now(),
+            Err(e) => {
+                println!("btcheck: host receive failed {e:?}");
+                return Err("host link");
+            }
+        }
+        host.tick(now_ms());
+        while let Some(event) = host.poll_event() {
+            match event {
+                HostEvent::Ready(info) => {
+                    let ver = info.version;
+                    println!(
+                        "btcheck: HCI {} rev {:04x}, LMP {} sub {:04x}, manufacturer {:04x}",
+                        ver.hci_version, ver.hci_subversion, ver.lmp_version, ver.lmp_subversion, ver.company_id
+                    );
+                    println!(
+                        "btcheck: LE ACL {} bytes x {}{}",
+                        info.le_buffer.acl_length,
+                        info.le_buffer.acl_packets,
+                        if info.shared_buffers { " (shared buffers)" } else { "" }
+                    );
+                    return Ok(());
+                }
+                HostEvent::Failed(f) => {
+                    println!("btcheck: host start-up failed at {:?}: {:?}", f.step, f.kind);
+                    return Err("host start-up");
+                }
+                _ => {}
+            }
         }
     }
 }
