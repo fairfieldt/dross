@@ -10,7 +10,7 @@ use ash::vk::{self, Handle as _};
 use std::{
     ffi::{CStr, c_char, c_int, c_uint, c_void},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long the next frame waits for the last one's copy.
@@ -397,6 +397,63 @@ impl Chain {
     }
 }
 
+/// What a frame's presentation costs, logged every `Timing::EVERY` as `oscar-quake: timing ...`: the interval between
+/// acquires (the engine's whole frame), the wait for the last frame's copy fence and for the window server, and how
+/// many frames reached the window.
+struct Timing {
+    since: Option<Instant>,
+    last: Option<Instant>,
+    frames: u32,
+    intervals: u32,
+    shown: u32,
+    dropped: u32,
+    interval: (Duration, Duration),
+    fence: (Duration, Duration),
+    server: (Duration, Duration),
+}
+static TIMING: Mutex<Timing> = Mutex::new(Timing::new());
+
+impl Timing {
+    const EVERY: Duration = Duration::from_secs(10);
+    const fn new() -> Self {
+        Self { since: None, last: None, frames: 0, intervals: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
+               fence: (Duration::ZERO, Duration::ZERO), server: (Duration::ZERO, Duration::ZERO) }
+    }
+    fn add(sum: &mut (Duration, Duration), value: Duration) {
+        sum.0 += value;
+        sum.1 = sum.1.max(value);
+    }
+    fn frame(&mut self, at: Instant, fence: Duration, server: Duration) {
+        let since = *self.since.get_or_insert(at);
+        if let Some(last) = self.last.replace(at) {
+            Self::add(&mut self.interval, at - last);
+            self.intervals += 1;
+        }
+        self.frames += 1;
+        Self::add(&mut self.fence, fence);
+        Self::add(&mut self.server, server);
+        if at - since >= Self::EVERY {
+            let ms = |(sum, max): (Duration, Duration), n: u32| {
+                format!("{:.3}/{:.3}", sum.as_secs_f64() * 1e3 / n.max(1) as f64, max.as_secs_f64() * 1e3)
+            };
+            println!(
+                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} interval_ms={} fence_ms={} server_ms={}",
+                (at - since).as_secs_f64(),
+                self.frames,
+                self.shown,
+                self.dropped,
+                ms(self.interval, self.intervals),
+                ms(self.fence, self.frames),
+                ms(self.server, self.frames)
+            );
+            *self = Self { since: Some(at), last: Some(at), ..Self::new() };
+        }
+    }
+    fn presented(&mut self, shown: bool) {
+        if shown { self.shown += 1 } else { self.dropped += 1 }
+    }
+}
+
 /// Honeykrisp's import granule, VkPhysicalDeviceExternalMemoryHostPropertiesEXT's minImportedHostPointerAlignment.
 const GRANULE: u64 = 16384;
 
@@ -664,9 +721,12 @@ unsafe extern "system" fn acquire(
     let (submit, nothing) = {
         let mut guard = CHAIN.lock().unwrap();
         let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+        let start = Instant::now();
+        let mut fenced = Duration::ZERO;
         if chain.copying {
             // SAFETY: this chain's device and fence.
             let waited = unsafe { (chain.f.wait_for_fences)(chain.device, 1, &chain.fence, vk::TRUE, COPY_LIMIT_NS) };
+            fenced = start.elapsed();
             if waited == vk::Result::SUCCESS {
                 // SAFETY: as above, and the fence is no longer in use.
                 unsafe {
@@ -684,7 +744,9 @@ unsafe extern "system" fn acquire(
                 platform::present_ready();
             }
         }
+        let served = Instant::now();
         platform::wait_for_frame(SERVER_LIMIT);
+        TIMING.lock().unwrap().frame(start, fenced, served.elapsed());
         // SAFETY: the caller's.
         unsafe { *index = chain.next };
         chain.next = (chain.next + 1) % IMAGES;
@@ -726,6 +788,7 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let result = unsafe { (chain.f.queue_submit)(queue, 1, &submit, fence) };
     if result == vk::Result::SUCCESS {
         chain.copying = free;
+        TIMING.lock().unwrap().presented(free);
     }
     if !results.is_null() {
         // SAFETY: one result per swapchain.
