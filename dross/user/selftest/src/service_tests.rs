@@ -632,7 +632,28 @@ fn regression_checks() -> Result<(), Error> {
     Ok(())
 }
 
+/// The M2 desktop with Wi-Fi registers nine providers with one broker; at a limit of eight the ninth was refused,
+/// init's `require netready` failed and hallow reset before SSH came up. Fill the limit, then require one refusal.
+fn provider_limit_checks() -> Result<(), Error> {
+    const M2_WIFI_DESKTOP_PROVIDERS: usize = 9;
+    ok(protocol::schema::MAX_PROVIDERS >= M2_WIFI_DESKTOP_PROVIDERS)?;
+    let mut server = directory::Server::new()?;
+    let mut controls = Vec::new();
+    for i in 0..protocol::schema::MAX_PROVIDERS {
+        let (control, endpoint) = Channel::pair()?;
+        server
+            .add_provider(&alloc::format!("p{i}"), PROTOCOL_ECHO, directory::ENDPOINT_RIGHTS, endpoint.into_untyped())
+            .map_err(pe)?;
+        controls.push(control);
+    }
+    let (_control, endpoint) = Channel::pair()?;
+    let refused = server.add_provider("one-too-many", PROTOCOL_ECHO, directory::ENDPOINT_RIGHTS, endpoint.into_untyped());
+    ok(refused == Err(protocol::ProtocolError::Limit))
+}
+
 pub fn run(t: &mut Tally, b: &Bootstrap) {
+    let r = provider_limit_checks();
+    t.check("service broker holds the M2 Wi-Fi desktop's providers and refuses past its limit", r.is_ok(), "");
     let r = regression_checks();
     if let Err(e) = r {
         dross_rt::println!("service regression: {e:?}");
