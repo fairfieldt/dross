@@ -797,6 +797,14 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   on. Firmware down alone (the old radio off) saved nothing over PM_FAST
   idle. Suspend uses the same power-off (untested on hardware: needs the
   lid). Evidence `results/apple-m2/wifi-pcie/run-22.md` .. `run-25.md`.
+- [x] 30-minute soak on the standard `--wifi` desktop (`--wifi-check soak`):
+  radio off 20 s every 5 min, 5 cycles twice, rejoins 7.1-8.2 s; Wi-Fi
+  owner 37.0 MB and netd 20.1 MB resident throughout (no growth). A rejoin
+  that the AP followed with a disassociation made the link flap (stale join
+  events), fixed in 2d0512b2. HTTPS over Wi-Fi: no drops between radio and
+  netd; 6 Mbit/s from a 180 ms-away server (TCP window bound), 72-90 Mbit/s
+  from a near one. Evidence `results/apple-m2/wifi-pcie/run-26.md` ..
+  `run-28.md`.
 - [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
   hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
