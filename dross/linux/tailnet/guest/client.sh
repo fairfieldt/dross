@@ -24,7 +24,8 @@ LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
 LIMIT=90 bounded sbx socks $SOCKS sbx-peer:5000 15s
 if [ -f /etc/tailnet-tun ]; then
     # Through tailscale0 by MagicDNS name, with no proxy: ICMP, HTTPS and iperf3 both ways.
-    LIMIT=30 bounded netbox ping -c 20 sbx-peer | sed 's/^/TAILNET-PING /'
+    ln -sf /usr/local/bin/netbox /tmp/ping
+    LIMIT=30 bounded /tmp/ping -c 20 sbx-peer | sed 's/^/TAILNET-PING /'
     LIMIT=60 bounded curl -sk -o /dev/null -w 'TAILNET-CURL %{http_code} %{size_download} bytes in %{time_total} s\n' https://sbx-peer:8443/big
     LIMIT=30 bounded iperf3 -c sbx-peer -t 10 | sed 's/^/TAILNET-IPERF-SEND /'
     LIMIT=30 bounded iperf3 -c sbx-peer -t 10 -R | sed 's/^/TAILNET-IPERF-RECEIVE /'
