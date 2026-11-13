@@ -35,3 +35,10 @@ path = "src/bin/audio-test-init.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "mic-fake"
+path = "src/bin/mic-fake.rs"
+required-features = ["native"]
+test = false
+bench = false

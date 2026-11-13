@@ -65,5 +65,23 @@ class Rag(unittest.TestCase):
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 
+class BootUpdate(unittest.TestCase):
+    def test_boot_update_serves_drossboot_only_and_passes_init_checks(self):
+        text = configure(boot_update=True)
+        ans = next(line for line in text.splitlines() if line.startswith('service apple-ans '))
+        self.assertIn(f'%partition={desktop.DROSSBOOT_GUID}', ans.split())
+        self.assertIn('@bootslots=block', ans.split())
+        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply', text)
+        self.assertIn('channel bootslots\n', text)
+        broker = next(line for line in text.splitlines() if line.startswith('broker '))
+        self.assertIn('@bootview=view/bootupdate %rules/bootupdate=files:files', broker)
+        sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
+        import init_conf_check
+        self.assertEqual(init_conf_check.check(text), [])
+
+    def test_without_it_the_internal_disk_is_unowned(self):
+        self.assertNotIn('apple-ans', configure())
+
+
 if __name__ == '__main__':
     unittest.main()

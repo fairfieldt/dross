@@ -172,6 +172,8 @@ reboot
         for program, path in tailnet.items():
             archive.add(path, arcname='oscar/bin/' + program)
         archive.add(ROOT / 'desktop/oscar/tailscale.sh', arcname='etc/tailscale.sh')
+        # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
+        archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
         state.linkname = '/disk/.tailscale'

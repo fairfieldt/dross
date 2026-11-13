@@ -78,6 +78,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Terminal (`oscar-term`) | linux | linux | linux | linux | linux | no |
 | Notepad (`oscar-notepad`) | native | native | native | native | native | native |
 | Scrawl (`oscar-scrawl`) | native | native | native | native | native | native |
+| Recorder (`oscar-recorder`) | native | native | native | native | native | native |
 | Six (`oscar-six`) | native | native | native | native | native | native |
 | Oscar (`oscar-chat-gui`) | native | native | native | native | native | native |
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native |
@@ -86,8 +87,9 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
+| Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | oscar-quakegl (linux) | no |
+| Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--browser` | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
@@ -97,7 +99,7 @@ What isn't the catalog's own app, and why:
 | --- | --- | --- |
 | Quake | five | No Vulkan yet: Cedar has no Vulkan driver, and the pinned RISC-V Mesa has no LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL in its place. |
 | Quake | aarch64 | No Vulkan yet: the pinned AArch64 Mesa has no LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe. |
-| Quake | hallow | Native Quake on Honeykrisp ships in every image with the AGX owner (`--agx`; `cargo xtask image hallow` adds it with its GPU options). Only an image without it runs QuakeSpasm on softpipe, until task #2056 reports native Quake running on hallow. |
+| Quake | hallow | Native Quake renders on the AGX: every image with its owner (`--agx`) ships it, and hallow has no other Quake. |
 | Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
 | Browser | deck, indite, five | Servo is built only for AArch64 so far. |
 | Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |

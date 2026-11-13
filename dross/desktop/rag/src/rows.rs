@@ -64,12 +64,14 @@ fn post(post: &Post, list: &List, ctx: &Ctx) -> ListRow {
     let read = ctx.read.is_read(&post.id);
     let mut row = ListRow::item(post.id.clone(), post.title.clone());
     // Bold while unread, with a dot before it; a read one has the room of a dot (1.5).
+    // The dot is the same ink as the title: bold and a quiet dot say unread between
+    // them, and a coloured one would be a second statement the line doesn't make.
     row.title_bold = !read;
     row.title_lines = 2;
     row.mark = Some(if read {
         Mark::NoDot
     } else {
-        Mark::Dot(ctx.theme.accent)
+        Mark::Dot(ctx.theme.ink)
     });
     row.trailing = ctx.intl.format(&age::short(
         age::since(post.created, ctx.now).unwrap_or(age::Age::Now),
@@ -263,12 +265,24 @@ pub fn groups(groups: &Groups, unread: &dyn Fn(&Target) -> Option<u64>, ctx: &Ct
     rows
 }
 
+/// What a group is shown as (1.4). `front` and `all` are what qoi calls the two places
+/// every account has; they are never what a person is told — those are the Front page
+/// row and the All row, by their own names. Everything else is Reddit's own spelling,
+/// without an `r/`.
+pub fn display(name: &str, intl: &Intl) -> String {
+    match name {
+        "front" => intl.format(&crate::m::group_front()),
+        "all" => intl.format(&crate::m::group_all()),
+        other => other.to_string(),
+    }
+}
+
 /// One group or person (1.4). Names show as Reddit has them, without an `r/`.
 fn group(target: &Target, ctx: &Ctx, unread: &dyn Fn(&Target) -> Option<u64>) -> ListRow {
     let name = match target {
-        Target::Front => ctx.intl.format(&crate::m::group_front()),
-        Target::All => ctx.intl.format(&crate::m::group_all()),
-        Target::Group(name) | Target::User(name) => name.clone(),
+        Target::Front => display("front", ctx.intl),
+        Target::All => display("all", ctx.intl),
+        Target::Group(name) | Target::User(name) => display(name, ctx.intl),
     };
     let mut row = ListRow::item(key(target), name);
     // A group with unread posts in what has been loaded is bold, with the count (1.4).

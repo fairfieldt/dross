@@ -1,11 +1,20 @@
 //! One GPT partition as the whole block device a client sees. A driver that may write the internal SSD binds to a
-//! partition by its unique GUID, and only one of the Linux filesystem type: it can't reach macOS's partitions, the
-//! GPT itself or free space, whatever a client asks.
+//! partition by its unique GUID, and only one of dross's types: Linux filesystem data (dross-data) or Microsoft basic
+//! data (the FAT boot partition, DROSSBOOT). It can't reach macOS's partitions (APFS, Apple_Boot, recovery), the GPT
+//! itself or free space, whatever a client asks.
 
 /// GPT's Linux filesystem data type, 0FC63DAF-8483-4772-8E79-3D69D8477DE4, as stored on disk.
 pub const LINUX_DATA: [u8; 16] = [
     0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
 ];
+
+/// GPT's Microsoft basic data type, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, as stored on disk: FAT boot partitions.
+pub const BASIC_DATA: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
+/// The only partition types a driver binds to.
+pub const BINDABLE: [[u8; 16]; 2] = [LINUX_DATA, BASIC_DATA];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -21,7 +30,7 @@ pub enum Error {
     NoTable,
     /// No partition has that unique GUID.
     NotFound,
-    /// It exists but isn't a Linux filesystem partition.
+    /// It exists but its type isn't one of BINDABLE.
     WrongType,
     /// Its extent is outside the table's usable area, or overlaps another partition.
     BadExtent,
@@ -68,8 +77,8 @@ pub fn entries_of(header: &[u8]) -> Result<(u64, usize), Error> {
     Ok((u64_at(header, 72), count * entry))
 }
 
-/// The partition with this unique GUID (on-disk byte order), which must be a Linux filesystem partition inside the
-/// usable area that overlaps no other entry.
+/// The partition with this unique GUID (on-disk byte order), which must be of a BINDABLE type, inside the usable area,
+/// and overlap no other entry.
 pub fn find(header: &[u8], entries: &[u8], unique: &[u8; 16]) -> Result<Range, Error> {
     let (_, bytes) = entries_of(header)?;
     if entries.len() < bytes || crc32(&entries[..bytes]) != u32_at(header, 88) {
@@ -81,7 +90,7 @@ pub fn find(header: &[u8], entries: &[u8], unique: &[u8; 16]) -> Result<Range, E
     let mut found = None;
     for e in used.clone() {
         if &e[16..32] == unique {
-            if &e[..16] != &LINUX_DATA {
+            if !BINDABLE.iter().any(|kind| e[..16] == kind[..]) {
                 return Err(Error::WrongType);
             }
             found = Some((u64_at(e, 32), u64_at(e, 40)));
@@ -162,7 +171,10 @@ pub(crate) mod tests {
 
     pub const DATA: &str = "6A5E1D3C-0B4F-4C2A-9D8E-7F6A5B4C3D2E";
     pub const MACOS: &str = "D9D36338-97AF-4F8B-9D88-DD848CDA5DD0";
+    pub const BOOT: &str = "8BA673CE-7483-40A4-B417-94081283AA78";
+    const RECOVERY: &str = "F873B32E-626B-4208-9A55-C8DA81A89FEC";
     const APFS: &str = "7C3457EF-0000-11AA-AA11-00306543ECAC";
+    const APPLE_BOOT: &str = "426F6F74-0000-11AA-AA11-00306543ECAC";
 
     /// A table like hallow's after the approved change, scaled down: macOS, then dross-data.
     pub fn table(entries_lba: u64, data_extent: (u64, u64)) -> (Vec<u8>, Vec<u8>) {
@@ -176,6 +188,8 @@ pub(crate) mod tests {
         };
         put(0, APFS, MACOS, (6, 999));
         put(1, "0FC63DAF-8483-4772-8E79-3D69D8477DE4", DATA, data_extent);
+        put(2, "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", BOOT, (5000, 5999));
+        put(3, APPLE_BOOT, RECOVERY, (6000, 6999));
         let mut header = vec![0u8; 4096];
         header[..8].copy_from_slice(b"EFI PART");
         header[8..12].copy_from_slice(&[0, 0, 1, 0]);
@@ -197,8 +211,10 @@ pub(crate) mod tests {
         let (header, entries) = table(2, (1000, 4999));
         assert_eq!(entries_of(&header), Ok((2, 128 * 128)));
         assert_eq!(find(&header, &entries, &guid(DATA).unwrap()), Ok(Range { first: 1000, blocks: 4000 }));
-        // macOS's container is there, but it isn't a Linux partition.
+        // The FAT boot partition binds too; macOS's container and its Apple_Boot partition never do.
+        assert_eq!(find(&header, &entries, &guid(BOOT).unwrap()), Ok(Range { first: 5000, blocks: 1000 }));
         assert_eq!(find(&header, &entries, &guid(MACOS).unwrap()), Err(Error::WrongType));
+        assert_eq!(find(&header, &entries, &guid(RECOVERY).unwrap()), Err(Error::WrongType));
         assert_eq!(find(&header, &entries, &guid("00000000-0000-0000-0000-000000000001").unwrap()), Err(Error::NotFound));
     }
 
@@ -220,6 +236,7 @@ pub(crate) mod tests {
     fn guid_text_matches_the_disk_layout() {
         // The Linux type's on-disk bytes, from its text form.
         assert_eq!(guid("0FC63DAF-8483-4772-8E79-3D69D8477DE4"), Some(LINUX_DATA));
+        assert_eq!(guid("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"), Some(BASIC_DATA));
         assert_eq!(guid("0FC63DAF84834772-8E79-3D69D8477DE4"), None);
     }
 }

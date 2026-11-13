@@ -122,6 +122,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-isp"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-camera",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [
@@ -230,6 +239,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "boot-slots"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "fatfs",
+ "sha2",
 ]
 
 [[package]]
@@ -465,6 +484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fatfs"
+version = "0.4.0"
+source = "git+https://github.com/rafalh/rust-fatfs?rev=4eccb50d011146fbed20e133d33b22f3c27292e7#4eccb50d011146fbed20e133d33b22f3c27292e7"
+dependencies = [
+ "bitflags",
+ "log",
+]
+
+[[package]]
 name = "fdt"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -590,6 +618,14 @@ name = "oscar-bluetooth-control"
 version = "0.1.0"
 dependencies = [
  "bt-host",
+ "dross-rt",
+]
+
+[[package]]
+name = "oscar-camera"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
  "dross-rt",
 ]
 

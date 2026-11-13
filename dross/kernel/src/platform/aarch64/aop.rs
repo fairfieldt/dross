@@ -88,6 +88,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     text.push_str("@hardware/apple-aop\n");
     handles.push(Entry::with_rights(
         Object::Channel(consumer),
-        rights::READ | rights::WAIT | rights::TRANSFER,
+        // DUPLICATE: init reads the capsule once and gives each run of the owner, a restartable service, its grants.
+        rights::READ | rights::WAIT | rights::TRANSFER | rights::DUPLICATE,
     ));
 }
