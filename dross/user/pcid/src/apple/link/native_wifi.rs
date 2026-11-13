@@ -294,7 +294,9 @@ impl<P: PinCtrl> Native<P> {
             device.enable_events(&[0, 3, 5, 6, 7, 11, 12, 16, 46, 54, 69])?;
             device.set_int(pcie::C_SET_INFRA, 1)?;
             device.set_int(pcie::C_UP, 1)?;
-            println!("apple-pcie-link: Wi-Fi interface up");
+            let before = device.power_mode();
+            device.set_power_save(true)?;
+            println!("apple-pcie-link: Wi-Fi interface up; power save {before:?} -> PM_FAST");
             let seen = pcie::escan(&mut device, 15_000_000_000)?;
             let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
             let _ = &wanted;
@@ -337,10 +339,11 @@ impl<P: PinCtrl> Native<P> {
             None => None,
         };
         let ethernet = self.ethernet.take();
-        let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref());
+        let power = self.power.take();
+        let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref(), power.as_ref());
         // Never returns, so the device, its DMA region and windows stay mapped.
         let _keep = (&view, &memory, &module);
-        service::run(controller, store, server, ethernet, wake)
+        service::run(controller, store, server, ethernet, wake, power)
     }
 }
 

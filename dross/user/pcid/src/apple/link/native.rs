@@ -115,6 +115,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             matches!(
                 v.0.as_str(),
                 "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
+                    | "power-participant"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -310,6 +311,8 @@ pub struct Seed {
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
+    /// powerd's suspend participant channel (quiesce/resume).
+    pub power: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -503,7 +506,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=10) {
+        if !matches!(seed.handle_count(), 5..=11) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -550,6 +553,11 @@ impl Seed {
             } else {
                 None
             },
+            power: if meta.handle("power-participant").is_some() {
+                Some(take(&mut seed, &meta, "power-participant")?)
+            } else {
+                None
+            },
             mode: seed_mode(&meta).unwrap(),
         };
         for c in [
@@ -562,6 +570,9 @@ impl Seed {
         }
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
+        }
+        if let Some(c) = &out.power {
+            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
         }
         if let Some(dma) = &out.dma {
             if info(dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
@@ -592,6 +603,7 @@ pub struct Native<P> {
     ethernet: Option<OwnedHandle>,
     store: Option<OwnedHandle>,
     services: Option<OwnedHandle>,
+    power: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
@@ -614,6 +626,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            power,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -692,6 +705,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            power,
             wifi_windows,
             wifi_irq,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
