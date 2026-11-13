@@ -142,6 +142,18 @@ pub(crate) fn call(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u64,
     if op == pmic::LAST_FAILURE_OP {
         return Ok(LAST_FAILURE.load(Ordering::Relaxed));
     }
+    if op == pmic::KEY_WAIT_STEP {
+        if a != 0 || b != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        if SERVICE.lock().state == State::Absent {
+            return Err(Error::NotSupported);
+        }
+        let mut guard = super::qcom_watchdog_runtime::borrow_key_wait()?;
+        guard.verify_deadline(crate::time::now_ns(), guard.deadline())?;
+        guard.complete_after_healthy_operation()?;
+        return Ok(0);
+    }
     let mut service = SERVICE.lock();
     ensure(&mut service)?;
     let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;

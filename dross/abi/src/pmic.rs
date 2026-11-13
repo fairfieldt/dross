@@ -14,3 +14,7 @@ pub const READ: u64 = 2;
 /// (the service stops), 5 no channel for the peripheral, 6 not the write owner, 7 forbidden register,
 /// 8 invalid request, 9 unsupported arbiter version (status is the version word).
 pub const LAST_FAILURE_OP: u64 = 3;
+/// () -> 0. One bounded step of waiting for a key: the kernel borrows the finite-boot guard for at most 1 s and
+/// completes it, which may pet the watchdog (not in the first 2 s, not after 60 s from arming). Between steps
+/// the caller polls with `READ` and sleeps; a caller that stops stepping is reset by the watchdog.
+pub const KEY_WAIT_STEP: u64 = 4;

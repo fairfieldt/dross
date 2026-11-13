@@ -1,0 +1,8 @@
+[package]
+name = "qcom-tlmm"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "SDM845 TLMM v2 pin table, register encode/decode and refusal rules for the pins Dross uses"
+
+[workspace]
