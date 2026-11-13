@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Builds the network tools for a Dross root: curl (HTTPS through mbedTLS), iperf3, and a BusyBox of network applets
-only (nslookup, ping, ping6, traceroute), static Linux programs from pinned upstream sources, compiled with zig for
+"""Builds the network tools for a Dross root: curl (HTTPS through mbedTLS), iperf3, OpenSSH's sftp-server (for scp and
+sftp through Dropbear), and a BusyBox of network applets only (nslookup, ping, ping6, traceroute), static Linux programs from pinned upstream sources, compiled with zig for
 the architecture's musl target. The root's own BusyBox, its shell, is left alone. tools/ship.py --net-tools puts them
 on a running machine.
 
-  usage: linux/nettools/build.py --arch aarch64|x86_64|riscv64     -> target/nettools/ARCH/bin/{curl,iperf3,netbox}"""
+  usage: linux/nettools/build.py --arch aarch64|x86_64|riscv64  -> target/nettools/ARCH/bin/{curl,iperf3,netbox,sftp-server}"""
 import argparse, hashlib, os, re, shutil, subprocess, sys, tarfile, urllib.request
 from pathlib import Path
 
@@ -21,6 +21,10 @@ SOURCES = {
     # The root's BusyBox (unix/build.py), configured with network applets only.
     'busybox': ('1.37.0', 'https://busybox.net/downloads/busybox-1.37.0.tar.bz2',
                 '3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4'),
+    # Only its sftp-server, which Dropbear runs for scp and sftp clients. The same bytes from cdn.openbsd.org and
+    # ftp.openbsd.org.
+    'openssh': ('10.6p2', 'https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz',
+                '9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b'),
     'mbedtls': ('3.6.7', 'https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2',
                 'a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6'),
 }
@@ -130,9 +134,16 @@ def main():
         'netbox-build.log')
     shutil.copy2(box / 'busybox', bin_dir / 'netbox')
 
+    ssh = trees['openssh']
+    if not (ssh / 'Makefile').exists():
+        run(['./configure', f'--host={host}', '--without-openssl', '--without-zlib', '--with-ldflags=-static',
+             '--disable-lastlog', '--disable-utmp', '--disable-wtmp'], ssh, 'openssh-configure.log')
+    run(['make', '-j', jobs, 'sftp-server'], ssh, 'openssh-build.log')
+    shutil.copy2(ssh / 'sftp-server', bin_dir / 'sftp-server')
+
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    for name in ['curl', 'iperf3', 'netbox']:
+    for name in ['curl', 'iperf3', 'netbox', 'sftp-server']:
         path = bin_dir / name
         subprocess.run([objcopy, '--strip-all', path], check=True)
         data = path.read_bytes()
