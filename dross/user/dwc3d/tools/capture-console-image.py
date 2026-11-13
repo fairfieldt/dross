@@ -37,24 +37,26 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start'],
+p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start', 'amp-probe'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
                     'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
                     'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
                     'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
-                    'own thread')
+                    'own thread; amp-probe, that ADSP start, then the 6T TFA9894 revision read with the amplifier left '
+                    'in reset')
 # The Wi-Fi gate's firmware, as capture-rfsa-image.py takes it: the board's own OTA files.
 for name in ['mba', 'bundle', 'wlan']:
     p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
                    'wlanmdsp.mbn')
 p.add_argument('--board-dir', type=Path, help='with --ufs-check wifi-gate: the bdwlan.* files of BOARD-DATA.json')
-p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start: the directory with adsp.mdt and adsp.b02..b13')
+p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start or amp-probe: the directory with adsp.mdt and '
+               'adsp.b02..b13')
 a = p.parse_args()
 wifi = a.ufs_check == 'wifi-gate'
 if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan', 'board_dir']):
     raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, and only it does')
-if (a.ufs_check == 'adsp-start') != (a.adsp is not None):
-    raise SystemExit('--ufs-check adsp-start takes --adsp, and only it does')
+if (a.ufs_check in ('adsp-start', 'amp-probe')) != (a.adsp is not None):
+    raise SystemExit('--ufs-check adsp-start and amp-probe take --adsp, and only they do')
 if a.ufs_check and a.unix:
     raise SystemExit('--ufs-check runs beside the plain console, not --unix')
 if a.network and not a.unix:
@@ -146,7 +148,7 @@ if wifi:
     inputs.update({'mba': a.mba.resolve(), 'bundle': a.bundle.resolve(), 'wlan': a.wlan.resolve()})
     for row in json.loads((root / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
         inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
-adsp = a.ufs_check == 'adsp-start'
+adsp = a.ufs_check in ('adsp-start', 'amp-probe')
 if adsp:
     inputs.update({n: (a.adsp / n).resolve() for n in ['adsp.mdt'] + [f'adsp.b{i:02}' for i in range(2, 14)]})
 unix = a.unix.resolve() if a.unix else None
@@ -338,7 +340,10 @@ x = {
              + (' Once the console is up (or 4 s after Run/Stop), a dwc3d thread starts the ADSP: profile 6 power, '
                 'PAS1 InitImage/MemSetup, the 13 pinned segments, AuthAndReset, the SMP2P ready bit, one APR '
                 'GET_STATE; the DSP keeps running until the reboot. A failure keeps its handles until reset.'
-                if adsp else ''),
+                if adsp else '')
+             + (' Then, under the ADSP lease, the speaker bus (GENI4 votes, I2C pads, GPIO69 high 1 ms then low 1 ms, '
+                'GENI FIFO controller) and one read of the TFA9894 REVISIONNUMBER (0x03 at 0x34); GPIO69 then held '
+                'high, the amplifier in reset and never written.' if a.ufs_check == 'amp-probe' else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')

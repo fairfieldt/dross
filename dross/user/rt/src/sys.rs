@@ -492,6 +492,10 @@ pub fn adsp_core_state(running:Handle)->Result<u32>{
 pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
 }
+/// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
+pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
+    syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
+}
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
