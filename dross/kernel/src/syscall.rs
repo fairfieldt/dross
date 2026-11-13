@@ -192,6 +192,22 @@ fn dma_buffer(p: &Arc<Process>, incoming: &mut IncomingHandles, a: [u64; 6]) -> 
                 crate::physical_dma::reclaim_private(domain, &memory).map(|_| 0)
             }
             dma::private::RECLAIM_DOMAIN => crate::physical_dma::reclaim_private_domain(domain),
+            dma::private::IMPORT => {
+                // The owner must hold the Memory with write access: the device may write it.
+                let memory = get_obj!(p.handles.lock(), a[2] as u32, Memory, rights::READ | rights::WRITE)?;
+                if !memory.writable() || a[4] < memory.size() / dma::private::GRANULE {
+                    return Err(Error::InvalidArgs);
+                }
+                let granules = crate::physical_dma::import_private(domain, memory.clone())?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(granules.len() * 8).map_err(|_| Error::NoMemory)?;
+                granules.iter().for_each(|g| bytes.extend_from_slice(&g.to_le_bytes()));
+                if let Err(error) = copy_out(p, a[3], &bytes) {
+                    let _ = crate::physical_dma::reclaim_private(domain, &memory);
+                    return Err(error);
+                }
+                Ok(granules.len() as u64)
+            }
             _ => Err(Error::InvalidArgs),
         };
     }
@@ -1951,6 +1967,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(target_arch="aarch64")]{
                 let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
                 running.speaker_tone(&p)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::ADSP_SPEAKER_PROBE=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
+                running.speaker_probe(&p)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

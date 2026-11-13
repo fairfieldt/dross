@@ -135,6 +135,10 @@ pub mod sys {
     /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
+    /// (AdspRunning READ,0,0,0,0,0) -> REVISIONNUMBER. Once per Running, after ADSP_CORE_STATE, on the OnePlus 6T:
+    /// the TFA9894's reset pulse and one read of its revision register over the speaker bus, then the amplifier held
+    /// in reset. Nothing is written to the amplifier. NotSupported on a board without an admitted TFA9894.
+    pub const ADSP_SPEAKER_PROBE: u64 = 155;
     /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
     /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
     /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
@@ -515,6 +519,13 @@ pub mod dma {
         /// The trusted supervisor has stopped allocations and proved reset/quiescence
         /// for the entire scope. Returns bytes unpinned, not bytes physically freed.
         pub const RECLAIM_DOMAIN: u64 = 3;
+        /// Pin an existing RAM Memory handle the owner was given, whose every
+        /// 16 KiB granule is aligned and physically contiguous, and copy out one
+        /// u64 physical address per granule. RECLAIM ends the pin. The bytes stay
+        /// charged to their creator and do not count against the private budget.
+        pub const IMPORT: u64 = 4;
+        /// Largest imported Memory.
+        pub const MAX_IMPORT: u64 = 64 << 20;
         pub const GRANULE: u64 = 16 << 10;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
         /// Conservative default total across private custody scopes, independent

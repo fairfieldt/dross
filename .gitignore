@@ -8,6 +8,8 @@
 /driver/target/
 /dross/target/
 /dross/linux/posixtest/target/
+# Cargo output inside individual crates (`cargo test` from a crate directory).
+target/
 __pycache__/
 
 # Cargo also puts build output under each package directory (from 83877bb7 on phone/gps).

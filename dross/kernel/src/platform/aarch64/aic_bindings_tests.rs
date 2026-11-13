@@ -39,3 +39,11 @@ fn scope()->&'static Scope{Box::leak(Box::new(Scope::new(0x81120001,1)))}
  }
  assert_eq!(t.ack(old,|_,_|panic!("old handle")),Err(Error::BadHandle));
 }
+
+#[test]fn granted_msi_binding_is_masked_until_ack_rearms_after_each_delivery_and_dies_with_its_scope(){
+ let mut t=Table::new();t.resize(1000);let s=scope();t.reserve(s,&[782,793],|_,_|{}).unwrap();let mut ops=Vec::new();
+ let h=t.bind(793,1,1,Some(Guard::rearmable(s)),|id,on|ops.push((id,on))).unwrap();assert_eq!(ops,[(793,false)]);
+ t.ack(h,|id,on|ops.push((id,on))).unwrap();assert_eq!(t.delivered(793),Some((1,1)));t.ack(h,|id,on|ops.push((id,on))).unwrap();
+ assert_eq!(ops,[(793,false),(793,true),(793,true)]);
+ t.poison(s,&[782,793],|_,on|assert!(!on)).unwrap();assert_eq!(t.ack(h,|_,_|panic!("rearm after poison")),Err(Error::AccessDenied));
+}

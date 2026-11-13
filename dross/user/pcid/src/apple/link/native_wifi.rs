@@ -3,6 +3,8 @@
 //! mastering and run the BCM4387 bring-up from `apple-wifi` over BAR0/BAR2.
 use super::*;
 use apple_wifi::pcie::{self, Bus};
+#[path = "native_wifi_service.rs"]
+mod service;
 
 /// DMA region for rings and buffers, mapped at this device address.
 const DMA_IOVA: u64 = 0x100000;
@@ -81,10 +83,18 @@ impl Module {
 
 struct WifiBus<'a> {
     config: u64,
+    /// The root port's registers, for its MSI doorbell; None leaves MSI off.
+    msi_port: Option<u64>,
     regs: &'a Window,
     tcm: &'a Window,
 }
 impl Bus for WifiBus<'_> {
+    fn enable_msi(&mut self) {
+        if let Some(port) = self.msi_port {
+            // SAFETY: the owned port page and Wi-Fi ECAM page.
+            unsafe { enable_msi(port, self.config) };
+        }
+    }
     fn cfg_read32(&mut self, offset: u16) -> u32 {
         io::device_fence();
         let v = io::read32(self.config + offset as u64);
@@ -264,7 +274,8 @@ impl<P: PinCtrl> Native<P> {
             io::read32(root + 4) & 0xffff,
             io::read32(wifi + 4) & 0xffff
         );
-        let bus = WifiBus { config: wifi, regs: &regs, tcm: &tcm };
+        let msi_port = self.wifi_irq.is_some().then_some(port);
+        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -293,217 +304,106 @@ impl<P: PinCtrl> Native<P> {
             }
             Ok(seen)
         })();
-        let seen = result.as_ref().map(|s| s.as_slice()).unwrap_or(&[]);
-        let mut store = self.store.take().map(dross_rt::protocol::directory::Client::new);
-        let networks = saved_networks(module.part(7), store.as_mut());
-        let mut joined = match &result {
-            Ok(_) => join_best(&mut device, &networks, seen),
-            Err(_) => false,
-        };
-        // Not connected: look for newly saved networks every 10 s.
-        while result.is_ok() && !joined && store.is_some() {
-            for _ in 0..50 {
-                let _ = device.poll();
-                device.console();
-                dross_rt::thread::sleep(Duration::from_millis(200));
-            }
-            let networks = saved_networks(None, store.as_mut());
-            if networks.is_empty() {
-                continue;
-            }
-            match pcie::escan(&mut device, 15_000_000_000) {
-                Ok(seen) => joined = join_best(&mut device, &networks, &seen),
-                Err(e) => println!("apple-pcie-link: Wi-Fi rescan {e:?}"),
-            }
-        }
         device.console();
-        // A one-line summary: a large log write can stall behind the console.
-        println!("apple-pcie-link: Wi-Fi scan {:?} BSS, joined {joined}, events {}",
-            result.as_ref().map(|s| s.len()), device.events.len());
-        for e in device.events.iter().filter(|e| e.kind != 69).take(32) {
-            println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={} flags={:#x} len={}", e.kind, e.status, e.reason, e.flags, e.data.len());
-        }
-        // Keep the device, its DMA region and windows until watchdog reset.
-        if joined {
-            if let Some(channel) = self.ethernet.take() {
-                bridge(&mut device, channel);
+        let seen = match result {
+            Ok(seen) => seen,
+            Err(e) => {
+                println!("apple-pcie-link: Wi-Fi preinit failed {e:?}");
+                Vec::new()
             }
-        }
-        loop {
-            let _ = device.poll();
-            device.console();
-            dross_rt::thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
-
-/// Credentials part: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
-/// Saved networks: a test packet's bundled part, else the device's private
-/// Wi-Fi store (fsd `wifi` service through the broker view).
-fn saved_networks(part: Option<&[u8]>, store: Option<&mut dross_rt::protocol::directory::Client>) -> Vec<oscar_wifi_control::store::Network> {
-    use oscar_wifi_control::store::{self, Kind, Network};
-    if let Some(credentials) = part {
-        let mut lines = credentials.split(|&b| b == b'\n');
-        if let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) {
-            let kind = match kind { b"open" => Kind::Open, b"wpa3" => Kind::Wpa3, _ => Kind::Wpa2 };
-            return alloc::vec![Network { kind, ssid: ssid.to_vec(), secret: secret.to_vec() }];
-        }
-    }
-    let Some(broker) = store else { return Vec::new() };
-    use dross_rt::protocol::{directory, filesystem::{Directory, open_flags}, schema::PROTOCOL_FILES};
-    let deadline = Deadline::from_now(Duration::from_secs(10));
-    let result = broker
-        .connect("wifi", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, deadline)
-        .map_err(|e| alloc::format!("broker {e:?}"))
-        .and_then(|c| Directory::new(c.endpoint).map_err(|e| alloc::format!("directory {e:?}")))
-        .and_then(|mut d| d.open(store::FILE, open_flags::READ, deadline).map_err(|e| alloc::format!("open {e:?}")))
-        .and_then(|mut f| f.read_to_end(store::MAX_BYTES, deadline).map_err(|e| alloc::format!("read {e:?}")))
-        .and_then(|bytes| store::decode(&bytes).map_err(|e| alloc::format!("decode {e:?}")));
-    match result {
-        Ok(networks) => {
-            println!("apple-pcie-link: Wi-Fi {} saved networks", networks.len());
-            networks
-        }
-        Err(e) => {
-            println!("apple-pcie-link: Wi-Fi saved networks unavailable: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// Join the strongest visible saved network, trying the others in turn.
-fn join_best<B: Bus>(device: &mut pcie::Device<B>, networks: &[oscar_wifi_control::store::Network], seen: &[pcie::Seen]) -> bool {
-    let mut visible: Vec<(i16, usize)> = networks.iter().enumerate()
-        .filter_map(|(i, n)| seen.iter().filter(|s| s.ssid == n.ssid).map(|s| s.rssi).max().map(|r| (r, i)))
-        .collect();
-    visible.sort_by(|a, b| b.0.cmp(&a.0));
-    println!("apple-pcie-link: Wi-Fi {} of {} saved networks visible", visible.len(), networks.len());
-    for (_, i) in visible {
-        let n = &networks[i];
-        let ap = seen.iter().filter(|s| s.ssid == n.ssid).max_by_key(|s| s.rssi).and_then(|s| pcie::parse_rsn(&s.ies));
-        let kind: &[u8] = match n.kind {
-            oscar_wifi_control::store::Kind::Open => b"open",
-            oscar_wifi_control::store::Kind::Wpa2 => b"wpa2",
-            oscar_wifi_control::store::Kind::Wpa3 => b"wpa3",
         };
-        if join_network(device, &n.ssid, &n.secret, kind, ap.as_ref()) {
-            return true;
+        let mut store = service::Store::new(self.store.take());
+        let mut controller = oscar_wifi_control::service::Controller::new(service::AppleBackend::new(device, seen));
+        // A test packet's bundled network, else the networks saved on the device.
+        match module.part(7) {
+            Some(part) => service::provision(&mut controller, &bundled_network(part)),
+            None => match store.load() {
+                Ok(networks) => {
+                    println!("apple-pcie-link: Wi-Fi {} saved networks", networks.len());
+                    service::provision(&mut controller, &networks);
+                }
+                Err(e) => println!("apple-pcie-link: Wi-Fi saved networks unavailable: {e}"),
+            },
         }
+        let server = match self.services.take().map(oscar_wifi_control::server::Server::register) {
+            Some(Ok(server)) => {
+                println!("apple-pcie-link: Wi-Fi serving wifi/control");
+                Some(server)
+            }
+            Some(Err(e)) => {
+                println!("apple-pcie-link: Wi-Fi control service not registered: {e:?}");
+                None
+            }
+            None => None,
+        };
+        let ethernet = self.ethernet.take();
+        let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref());
+        // Never returns, so the device, its DMA region and windows stay mapped.
+        let _keep = (&view, &memory, &module);
+        service::run(controller, store, server, ethernet, wake)
     }
-    false
 }
 
-fn join_network<B: Bus>(device: &mut pcie::Device<B>, ssid: &[u8], secret: &[u8], kind: &[u8], ap: Option<&pcie::Rsn>) -> bool {
-    let security = match kind {
-        b"open" => pcie::Security::Open,
-        b"wpa3" => pcie::Security::Wpa3Sae(secret),
-        _ => pcie::Security::Wpa2Psk(secret),
+/// pcie-apple.c apple_pcie_setup_port (t8103 layout, which T8112 uses): MSIs
+/// written to the doorbell become AIC sources 793 + data; then the Wi-Fi
+/// function's MSI capability sends data 0 there, with INTx off.
+unsafe fn enable_msi(port: u64, function: u64) {
+    const PORT_MSICFG: u64 = 0x124;
+    const PORT_MSIBASE: u64 = 0x128;
+    const PORT_MSIADDR: u64 = 0x168;
+    const DOORBELL: u32 = 0xffff_f000;
+    println!(
+        "apple-pcie-link: Wi-Fi port MSI before: cfg={:#x} base={:#x} addr={:#x}",
+        io::read32(port + PORT_MSICFG),
+        io::read32(port + PORT_MSIBASE),
+        io::read32(port + PORT_MSIADDR)
+    );
+    io::write32(port + PORT_MSIADDR, DOORBELL);
+    io::write32(port + PORT_MSIBASE, 0);
+    io::write32(port + PORT_MSICFG, (5 << 4) | 1); // 32 vectors, enabled
+    io::device_fence();
+    // Find the MSI capability (ID 5) in the function's list.
+    let mut at = io::read32(function + 0x34) & 0xfc;
+    let mut hops = 0;
+    while at != 0 && hops < 48 && io::read32(function + at as u64) & 0xff != 5 {
+        at = (io::read32(function + at as u64) >> 8) & 0xfc;
+        hops += 1;
+    }
+    if at == 0 || hops == 48 {
+        println!("apple-pcie-link: Wi-Fi has no MSI capability");
+        return;
+    }
+    let cap = function + at as u64;
+    let control = io::read32(cap) >> 16;
+    let wide = control & 0x80 != 0;
+    io::write32(cap + 4, DOORBELL);
+    if wide {
+        io::write32(cap + 8, 0);
+    }
+    let data = cap + if wide { 12 } else { 8 };
+    io::write32(data, io::read32(data) & 0xffff_0000);
+    // One vector (MME 0), enabled.
+    io::write32(cap, (io::read32(cap) & !(0x71 << 16)) | (1 << 16));
+    // Command: keep MSE and BME, disable INTx.
+    unsafe { command_store(function + 4, 6 | (1 << 10)) };
+    io::device_fence();
+    println!(
+        "apple-pcie-link: Wi-Fi MSI at {at:#x}: control={:#x} address={:#x} data={:#x}; port cfg={:#x} addr={:#x}",
+        io::read32(cap) >> 16,
+        io::read32(cap + 4),
+        io::read32(data) & 0xffff,
+        io::read32(port + PORT_MSICFG),
+        io::read32(port + PORT_MSIADDR)
+    );
+}
+
+/// A test packet's bundled network: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
+fn bundled_network(part: &[u8]) -> Vec<oscar_wifi_control::store::Network> {
+    use oscar_wifi_control::store::{Kind, Network};
+    let mut lines = part.split(|&b| b == b'\n');
+    let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) else {
+        return Vec::new();
     };
-    let label = core::str::from_utf8(kind).unwrap_or("?");
-    println!("apple-pcie-link: Wi-Fi joining ({label}, SSID {} bytes)", ssid.len());
-    let mut attempts = alloc::vec![(label, security)];
-    // Further WPA2 variants in the same boot: the passphrase handed to the
-    // firmware, then SAE when the AP offers it.
-    if kind == b"wpa2" {
-        attempts.push(("wpa2 passphrase", pcie::Security::Wpa2Passphrase(secret)));
-        if ap.is_none_or(|r| r.akm.contains(&pcie::AKM_SAE)) {
-            attempts.push(("wpa3 sae", pcie::Security::Wpa3Sae(secret)));
-        }
-    }
-    for (label, security) in attempts {
-        println!("apple-pcie-link: Wi-Fi join attempt ({label})");
-        match pcie::join(device, ssid, security, ap, 20_000_000_000) {
-            Ok(pcie::Joined::Authorized) => {
-                println!("apple-pcie-link: Wi-Fi join authorized ({label})");
-                return true;
-            }
-            other => {
-                device.console();
-                println!("apple-pcie-link: Wi-Fi join result ({label}) {other:?}");
-                let _ = device.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC before another attempt
-            }
-        }
-    }
-    // Check the key itself: the PMKID in the AP's message 1 is
-    // HMAC-SHA1(PMK, "PMK Name" | AA | SPA). Only the comparison is logged.
-    if kind == b"wpa2" {
-        match pcie::eapol_probe(device, ssid, ap, 5_000_000_000) {
-            Ok(Some(m1)) => {
-                let mut aa = [0u8; 6];
-                aa.copy_from_slice(&m1[6..12]);
-                let spa = device.mac;
-                let info = m1.get(19..21).map(|b| u16::from_be_bytes([b[0], b[1]])).unwrap_or(0);
-                match apple_wifi::pmk::eapol_m1_pmkid(&m1) {
-                    Some(theirs) => {
-                        let mut pmk = apple_wifi::pmk::wpa2_pmk(secret, ssid);
-                        let ours = apple_wifi::pmk::pmkid(&pmk, &aa, &spa);
-                        pmk.fill(0);
-                        println!("apple-pcie-link: Wi-Fi M1 key info {info:#06x}; PMKID matches our PMK: {}", ours == theirs);
-                    }
-                    None => println!("apple-pcie-link: Wi-Fi M1 key info {info:#06x} ({} bytes) has no PMKID", m1.len()),
-                }
-            }
-            Ok(None) => println!("apple-pcie-link: Wi-Fi EAPOL probe saw no message 1"),
-            Err(e) => println!("apple-pcie-link: Wi-Fi EAPOL probe {e:?}"),
-        }
-    }
-    false
-}
-
-/// OETH bridge: received frames to netd, netd frames to the flow ring.
-fn bridge<B: Bus>(device: &mut pcie::Device<B>, channel: OwnedHandle) -> ! {
-    use oscar_ethernet::{Link, Packet, decode, encode};
-    let raw = channel.as_handle().as_raw();
-    let up = encode(Packet::Link(Link { up: true, mbps: 0 })).unwrap();
-    if let Err(e) = sys::channel_write(raw, &up, &[]) {
-        println!("apple-pcie-link: Wi-Fi OETH link-up write {e:?}");
-    }
-    println!("apple-pcie-link: Wi-Fi OETH link up");
-    let mut bytes = alloc::vec![0u8; oscar_ethernet::MAX_PACKET];
-    let mut handles = [Handle(0); 4];
-    let (mut rx, mut tx, mut dropped) = (0u64, 0u64, 0u64);
-    let mut report = sys::clock();
-    loop {
-        let _ = device.poll();
-        for frame in core::mem::take(&mut device.rx_frames) {
-            match sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]) {
-                Ok(()) => rx += 1,
-                Err(_) => dropped += 1,
-            }
-        }
-        let mut moved = false;
-        for _ in 0..32 {
-            match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
-                Ok((n, 0)) => {
-                    if let Ok(Packet::Frame(frame)) = decode(&bytes[..n]) {
-                        match device.send(frame) {
-                            Ok(()) => tx += 1,
-                            Err(e) => {
-                                dropped += 1;
-                                println!("apple-pcie-link: Wi-Fi send {e:?}");
-                            }
-                        }
-                        moved = true;
-                    }
-                }
-                Ok((_, n)) => {
-                    for h in &handles[..n] {
-                        let _ = sys::close(*h);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if sys::clock() - report > 5_000_000_000 {
-            report = sys::clock();
-            device.console();
-            println!("apple-pcie-link: Wi-Fi OETH rx={rx} tx={tx} dropped={dropped} tx_errors={}", device.tx_status_errors);
-            for e in core::mem::take(&mut device.events).iter().filter(|e| e.kind != 69) {
-                println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={}", e.kind, e.status, e.reason);
-            }
-        }
-        if !moved {
-            dross_rt::thread::sleep(Duration::from_millis(1));
-        }
-    }
+    let kind = match kind { b"open" => Kind::Open, b"wpa3" => Kind::Wpa3, _ => Kind::Wpa2 };
+    alloc::vec![Network { kind, ssid: ssid.to_vec(), secret: secret.to_vec() }]
 }

@@ -91,6 +91,8 @@ pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLE
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemMemoryInfo {
     pub physical_free: u64,
+    /// The kernel heap's physical footprint: its segments and the tables mapping them. Segments come and go
+    /// as allocations move between them; free memory changes by exactly as much.
     pub heap_committed: u64,
     pub heap_used: u64,
     pub stack_tables: u64,
@@ -492,6 +494,10 @@ pub fn adsp_core_state(running:Handle)->Result<u32>{
 pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
 }
+/// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
+pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
+    syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
+}
 
 /// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
 /// (from `resource/qcom-bt-power`): the kernel's inventory, pin routing and
@@ -712,6 +718,12 @@ pub fn dma_private_buffer_create(resource: Handle, size: u64) -> Result<(Handle,
     let memory = syscall(n::DMA_BUFFER, [resource.0 as u64,
         dross_abi::dma::private::ALLOCATE_16K, size, &mut physical as *mut _ as u64, 0, 0])?;
     Ok((Handle(memory as u32), physical))
+}
+/// Pin a writable RAM Memory the owner was given; `granules` receives each
+/// 16 KiB granule's physical address. Returns the granule count.
+pub fn dma_private_import(resource: Handle, memory: Handle, granules: &mut [u64]) -> Result<usize> {
+    syscall(n::DMA_BUFFER, [resource.0 as u64, dross_abi::dma::private::IMPORT,
+        memory.0 as u64, granules.as_mut_ptr() as u64, granules.len() as u64, 0]).map(|n| n as usize)
 }
 /// The trusted owner must prove hardware cannot reach this backing before reclaim.
 pub fn dma_private_buffer_reclaim(resource: Handle, memory: Handle) -> Result<()> {

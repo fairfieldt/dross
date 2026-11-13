@@ -23,7 +23,9 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
            --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
-           --gateway IP, its storage options, --agx for the GPU owner the browser needs)
+           --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
+           internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
+           composes on the GPU, through DCP's scanout with --dcp (adds --agx)
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
 
@@ -48,6 +50,7 @@ struct Options {
     quake_data: Option<PathBuf>,
     browser: Option<PathBuf>,
     browser_roots: Option<PathBuf>,
+    gpu_compositor: bool,
     test: bool,
     rest: Vec<String>,
 }
@@ -55,7 +58,8 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, test: false, rest: Vec::new() };
+                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, test: false,
+                          rest: Vec::new() };
     let mut out = None;
     let mut source = None;
     let mut i = 2;
@@ -70,6 +74,11 @@ fn parse(args: &[String]) -> Result<Options> {
             "--browser-roots" => o.browser_roots = Some(absolute(&value(i)?)?),
             "--test" => {
                 o.test = true;
+                i += 1;
+                continue;
+            }
+            "--gpu-compositor" => {
+                o.gpu_compositor = true;
                 i += 1;
                 continue;
             }
@@ -181,6 +190,10 @@ fn run(args: &[String]) -> Result<()> {
         "hallow" => hallow(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
+    // Every image's init.conf (as a file, in a bundle or in the ESP) must fit init's fixed capacities: a channel's
+    // ends, a process's bootstrap message, the broker's seed. Fail here rather than on the machine.
+    let out = b.o.out.display().to_string();
+    b.run("python3", &["user/init/tools/init_conf_check.py", &out], &[])?;
     let mut files = BTreeMap::new();
     for path in &artifacts {
         let name = path.strip_prefix(&b.o.out).unwrap_or(path).display().to_string();
@@ -327,6 +340,15 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
                         "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
+    if b.o.gpu_compositor {
+        // Honeykrisp and the compositor, built in this checkout; the GPU compositor needs the AGX owner.
+        b.run("python3", &["desktop/gpu/build-m2.py"], &[])?;
+        let compositor = b.root.join("toolchain/target/build/aarch64-unknown-dross/release/oscar-windowd-gpu");
+        args.extend(["--windowd-gpu".into(), compositor.display().to_string()]);
+        if !b.o.rest.iter().any(|a| a == "--agx") {
+            args.push("--agx".into());
+        }
+    }
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     b.run("python3", &args, &[])?;

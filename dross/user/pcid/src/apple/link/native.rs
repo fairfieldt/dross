@@ -114,7 +114,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -124,10 +124,16 @@ fn seed_roles(meta: &Bootstrap) -> bool {
 
 /// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages.
 const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
+/// The Wi-Fi function's MSI: AIC source of the first PCIe MSI vector.
+const WIFI_IRQ: u32 = 793;
+/// Handles in the link capsule: the cold-link pages, the Wi-Fi windows and the Wi-Fi interrupt.
+const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1;
 fn link_descriptor(meta: &Bootstrap) -> bool {
-    meta.handles.len() == link::WINDOWS.len() + WIFI_WINDOWS.len()
+    meta.handles.len() == LINK_HANDLES
         && meta.values.len() - meta.values.iter().filter(|(n, _)| n == "wifi-mac" || n == "wifi-cal").count()
-            == 19 + 2 * WIFI_WINDOWS.len()
+            == 19 + 2 * WIFI_WINDOWS.len() + 1
+        && meta.handles[link::WINDOWS.len() + WIFI_WINDOWS.len()].0 == "wifi-irq"
+        && meta.value_u64("wifi-irq") == Some(WIFI_IRQ as u64)
         && WIFI_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
             meta.handles[link::WINDOWS.len() + i].0 == *name
                 && meta.value_u64(&format!("{name}-base")) == Some(*base)
@@ -303,6 +309,7 @@ pub struct Seed {
     pub firmware: Option<OwnedHandle>,
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
+    pub services: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -496,7 +503,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=9) {
+        if !matches!(seed.handle_count(), 5..=10) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -535,6 +542,11 @@ impl Seed {
             },
             store: if meta.handle("store").is_some() {
                 Some(take(&mut seed, &meta, "store")?)
+            } else {
+                None
+            },
+            services: if meta.handle("services").is_some() {
+                Some(take(&mut seed, &meta, "services")?)
             } else {
                 None
             },
@@ -579,7 +591,9 @@ pub struct Native<P> {
     firmware: Option<OwnedHandle>,
     ethernet: Option<OwnedHandle>,
     store: Option<OwnedHandle>,
+    services: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
+    wifi_irq: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
     wifi_cal: Option<Vec<u8>>,
@@ -599,6 +613,7 @@ impl<P: PinCtrl> Native<P> {
             firmware,
             ethernet,
             store,
+            services,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -610,7 +625,7 @@ impl<P: PinCtrl> Native<P> {
             capsule.as_handle(),
             Deadline::from_now(Duration::from_secs(2)),
         )?;
-        if message.handle_count() != link::WINDOWS.len() + WIFI_WINDOWS.len() {
+        if message.handle_count() != LINK_HANDLES {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
@@ -652,6 +667,7 @@ impl<P: PinCtrl> Native<P> {
         for (name, _, _) in WIFI_WINDOWS {
             wifi_windows.push(take(&mut message, &meta, name)?);
         }
+        let wifi_irq = Some(take(&mut message, &meta, "wifi-irq")?);
         println!(
             "apple-pcie-link: radio PWREN DT binding={} power domains={}; pinned J413 source profile, no synthesized DT binding",
             meta.value_u64("radio-power-dtb-binding").unwrap(),
@@ -675,7 +691,9 @@ impl<P: PinCtrl> Native<P> {
             firmware,
             ethernet,
             store,
+            services,
             wifi_windows,
+            wifi_irq,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {

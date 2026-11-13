@@ -337,3 +337,58 @@ fn concurrent_rpc_ids_need_not_arrive_in_numeric_order() {
         );
     }
 }
+#[test]
+fn bo_import_carries_whole_granules_and_flags_its_memory_attachment() {
+    let packet = RequestPacket {
+        request_id: 9,
+        request: Request::BoImport {
+            offset: GRANULE,
+            size: 4 * GRANULE,
+            flags: 2,
+            vm: 3,
+        },
+    };
+    let encoded = encode_request(&packet).unwrap();
+    assert!(encoded.header.import_memory && !encoded.header.body_memory);
+    assert_eq!(encoded.header.attachment_count(), 2);
+    let bytes = encoded.channel_bytes().unwrap();
+    assert_eq!(decode_request(&bytes, None).unwrap(), packet);
+    // The import flag belongs to BoImport requests alone.
+    let mut missing = bytes.clone();
+    missing[24] &= !8;
+    assert_eq!(decode_request(&missing, None), Err(Error::Malformed));
+    let create = encode_request(&RequestPacket {
+        request_id: 9,
+        request: Request::BoCreate {
+            size: GRANULE,
+            flags: 0,
+            vm: 0,
+        },
+    })
+    .unwrap()
+    .channel_bytes()
+    .unwrap();
+    let mut stray = create.clone();
+    stray[24] |= 8;
+    assert_eq!(decode_request(&stray, None), Err(Error::Malformed));
+    for (offset, size) in [(1, GRANULE), (0, GRANULE + 1), (0, 0)] {
+        let mut bad = bytes.clone();
+        bad[32..40].copy_from_slice(&u64::to_le_bytes(offset));
+        bad[40..48].copy_from_slice(&u64::to_le_bytes(size));
+        assert_eq!(decode_request(&bad, None), Err(Error::Malformed));
+    }
+    let reply = ReplyPacket {
+        request_id: 9,
+        op: Op::BoImport,
+        result: Ok(Reply::BoCreated {
+            bo: 5,
+            size: 4 * GRANULE,
+        }),
+    };
+    let encoded = encode_reply(&reply).unwrap();
+    assert!(!encoded.header.bo_memory && !encoded.header.import_memory);
+    assert_eq!(
+        decode_reply(&encoded.channel_bytes().unwrap()).unwrap(),
+        reply
+    );
+}

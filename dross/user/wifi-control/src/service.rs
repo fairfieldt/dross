@@ -104,7 +104,40 @@ impl<B: Backend> Controller<B> {
                 require(describe, capability::SET_RADIO)?;
                 self.backend.set_radio(enabled, now_ns).map(Reply::Status)
             }
+            Request::SaveNetwork(network) => {
+                manage(authority)?;
+                let profile = match network.security {
+                    Security::Open => Profile::open(&network.ssid, None)?,
+                    Security::Wpa2PersonalCcmp => {
+                        Profile::wpa2_personal(&network.ssid, None, crate::profile::Secret::Passphrase(network.secret()))?
+                    }
+                    _ => return Err(Error::Unsupported),
+                };
+                // Saving again replaces the network of the same name.
+                if let Some(old) = self.profiles.iter().find(|(_, p)| p.ssid() == profile.ssid()).map(|(id, _)| *id) {
+                    if self.backend.status(now_ns)?.profile != Some(old) {
+                        self.profiles.retain(|(id, _)| *id != old);
+                    }
+                }
+                self.provision(profile).map(Reply::Saved)
+            }
+            Request::ListNetworks => Ok(Reply::Networks(self.saved())),
+            Request::ForgetNetwork(id) => {
+                manage(authority)?;
+                self.forget(id, now_ns).map(|()| Reply::Forgotten)
+            }
         }
+    }
+    /// Saved networks without secrets, in saving order.
+    pub fn saved(&self) -> Vec<crate::wire::SavedNetwork> {
+        self.profiles
+            .iter()
+            .map(|(id, p)| crate::wire::SavedNetwork { id: *id, security: p.security(), ssid: p.ssid() })
+            .collect()
+    }
+    /// Every saved profile, for the owner to persist (secrets included).
+    pub fn profiles(&self) -> impl Iterator<Item = (ProfileId, &Profile)> {
+        self.profiles.iter().map(|(id, p)| (*id, p))
     }
     pub fn backend(&self) -> &B {
         &self.backend

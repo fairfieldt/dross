@@ -1,4 +1,5 @@
-//! Private bounded acceptance actor. Only the CPU compositor writes the display.
+//! Private bounded acceptance actor. It reads the boot framebuffer, or with a
+//! `view` channel the surface DCP shows for a compositor that scans out.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -18,6 +19,26 @@ fn channel(b:&mut Bootstrap,name:&str,rights:u32)->Channel {
 }
 fn flush(to:&Channel,q:&mut VecDeque<Message>)->Result<(),Error>{
     while let Some(m)=q.pop_front(){match to.try_send(m){Ok(())=>{},Err(e)if e.error==Error::ShouldWait=>{q.push_front(e.message);break},Err(e)=>return Err(e.error)}}Ok(())
+}
+/// The compositor's scanout surface from apple-dcpd's view channel, read-only,
+/// once a compositor holds it (ENODEV until then).
+fn shown(view:OwnedHandle)->(Memory,Display){
+    let ch=view.as_handle().as_raw();let started=sys::clock();
+    let mut request=[0u8;8];request[..4].copy_from_slice(&3u32.to_le_bytes());
+    loop{
+        assert!(sys::clock().saturating_sub(started)<20_000_000_000,"script view: no compositor surface");
+        sys::channel_write(ch,&request,&[]).expect("script view request");
+        let(mut bytes,mut handles)=([0u8;48],[Handle(0);1]);
+        let(n,nh)=sys::channel_read(ch,&mut bytes,&mut handles,sys::after_ms(1000)).expect("script view reply");
+        let status=i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if status==-19&&nh==0{let mut idle=[0u8;8];let _=sys::channel_read(ch,&mut idle,&mut [],sys::after_ms(100));continue;}
+        assert!(status==0&&n==48&&nh==1,"script view reply status={status}");
+        let word=|i:usize|u32::from_le_bytes(bytes[8+i*4..12+i*4].try_into().unwrap());
+        let total=u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let memory=unsafe{OwnedHandle::from_raw(handles[0])}.try_into_memory().unwrap();
+        println!("servo-script: reading the DCP scanout surface {}x{}",word(1),word(2));
+        return(memory,Display{width:word(1),height:word(2),stride:word(3),offset:0,bytes:total,format:bootinfo::PixelFormat::Bgr});
+    }
 }
 fn queue(q:&mut VecDeque<Message>,m:Message){assert!(q.len()<32,"script relay backlog");q.push_back(m);}
 fn event(q:&mut VecDeque<Message>,i:Input){let bytes=Packet::new(0,0,oscar_desktop::protocol::Message::Input(i)).encode().unwrap();queue(q,Message::try_from_bytes(&bytes).unwrap());}
@@ -72,13 +93,16 @@ fn main(h:Handle)->i32 {
     let mut b=Bootstrap::read(h).unwrap();sys::close(h).unwrap();
     let launch=b.value("launch")==Some("browser");
     let roles:&[&str]=if launch {&["framebuffer","seat","windowd","launcher","control","done"]}else{&["framebuffer","seat","windowd","browser","done"]};
-    assert_eq!(b.handles.len(),roles.len());
-    assert!(b.handles.iter().enumerate().all(|(i,(n,raw))|roles.contains(&n.as_str()) && !b.handles[..i].iter().any(|(other,r)|other==n||r==raw)));
+    let viewing=b.handles.iter().any(|(n,_)|n=="view");
+    assert_eq!(b.handles.len(),roles.len()+usize::from(viewing));
+    assert!(b.handles.iter().enumerate().all(|(i,(n,raw))|(roles.contains(&n.as_str())||n=="view") && !b.handles[..i].iter().any(|(other,r)|other==n||r==raw)));
     for (i,(key,_)) in b.values.iter().enumerate(){assert!(["program","boot-epoch","width","height","stride","offset","format","launch","page-title","flow"].contains(&key.as_str())&&!b.values[..i].iter().any(|(k,_)|k==key));}
     assert!(b.value_u64("boot-epoch").is_some_and(|v|v>0));
     let raw=take(&mut b,"framebuffer").try_into_memory().unwrap();
     let display=Display{width:b.value_u64("width").unwrap().try_into().unwrap(),height:b.value_u64("height").unwrap().try_into().unwrap(),stride:b.value_u64("stride").unwrap().try_into().unwrap(),offset:b.value_u64("offset").unwrap_or(0),bytes:raw.size().unwrap(),format:match b.value("format").unwrap(){"bgr"=>bootinfo::PixelFormat::Bgr,"rgb"=>bootinfo::PixelFormat::Rgb,"x2r10g10b10"=>bootinfo::PixelFormat::Bgr10,_=>panic!("script pixel format")}};
-    display.validate().unwrap();let memory:Memory=raw.try_duplicate(dross_rt::abi::rights::READ|dross_rt::abi::rights::MAP).unwrap();drop(raw);
+    display.validate().unwrap();let mut memory:Memory=raw.try_duplicate(dross_rt::abi::rights::READ|dross_rt::abi::rights::MAP).unwrap();drop(raw);
+    let mut display=display;
+    if viewing{let(m,d)=shown(take(&mut b,"view"));d.validate().unwrap();memory=m;display=d;}
     assert!(matches!(sys::vm_map(memory.as_handle().as_raw(),0,display.bytes,0,3),Err(Error::AccessDenied)),"script display became writable");
     let mapping=memory.map(0,display.bytes,dross_rt::abi::vm::READ).unwrap();let at=mapping.address();
     let rw=dross_rt::abi::rights::READ|dross_rt::abi::rights::WRITE|dross_rt::abi::rights::WAIT|dross_rt::abi::rights::TRANSFER;

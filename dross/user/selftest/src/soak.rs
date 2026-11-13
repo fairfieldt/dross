@@ -124,10 +124,11 @@ pub fn run(boot: &Bootstrap) -> i32 {
         for i in 0..16 { batch(image, account, 2 * (epoch * 16 + i)); }
         let now = sample(system, timer);
         report(epoch, now);
-        // All physical backing, including stack table frames, must return.
-        assert_eq!(now.physical_free, baseline.physical_free);
+        // All physical backing, including stack table frames, must return. The heap may give back an emptied
+        // segment, or take one, as long-lived allocations settle into different segments; its footprint
+        // (heap_committed) then moves exactly to or from free memory, so their sum and its occupancy stay exact.
+        assert_eq!(now.physical_free + now.heap_committed, baseline.physical_free + baseline.heap_committed);
         assert_eq!(now.stack_tables, baseline.stack_tables);
-        assert_eq!(now.heap_committed, baseline.heap_committed);
         assert_eq!(now.heap_used, baseline.heap_used);
         if duration_ms != 0 {
             assert_eq!(sys::notify_wait(timer, sys::after_ms(1000)), Err(Error::TimedOut));
