@@ -17,10 +17,15 @@
 //! idle. Prints timings, the UART error counters and one PASS/FAIL line that
 //! names the first failing step; a refused UART call is printed with its name
 //! and the kernel's error (the kernel prints its reason just before). Around
-//! the power bytes it looks at the line four times (before 0xC0, after 0xC0,
-//! after 0xFC, and where start-up stopped) and prints, for each, the CTS and
-//! RX levels, whether the transmitter is empty, the bytes received so far and
-//! the error counters.
+//! the power bytes it looks at the line five times (before 0xC0, after 0xC0's
+//! settle, as soon as 0xFC has left, at the port reopen 100 ms later, and
+//! where start-up stopped) and prints, for each, the CTS and RX levels the
+//! engine sees, the pad levels of the CTS, RTS, TX and RX pins, whether the
+//! transmitter is empty, the bytes received so far and the error counters.
+//! While each power byte leaves it samples the TX pin (low samples out of all,
+//! and how long the byte took); during the version wait it samples the RX
+//! line (engine and pin) and the RTS pin. Those separate a TX pin that never
+//! moves, an RTS never asserted and a chip that never answers.
 //!
 //! ```text
 //! check-timeout 10000
@@ -104,8 +109,9 @@ fn module(boot: &Bootstrap, name: &str, key: &str) -> Result<&'static [u8], &'st
 }
 
 /// One look at the line: the UART_SEND state word (CTS and RX levels,
-/// transmitter idle and FIFO empty), the bytes UART_RECV has returned so far
-/// (the RX FIFO drained first), and the UART_RECV error counters.
+/// transmitter idle and FIFO empty, pad levels), the bytes UART_RECV has
+/// returned so far (the RX FIFO drained first), and the UART_RECV error
+/// counters.
 #[derive(Clone, Copy)]
 struct Look {
     state: u64,
@@ -113,12 +119,55 @@ struct Look {
     counters: Option<u64>,
 }
 /// Where the looks are taken: just before the power-off byte; after its
-/// settle, before the line goes to 115200; at the port reopen 100 ms after
-/// the power-on byte; where start-up stopped.
+/// settle (flow on), before the line goes to 115200 without flow; as soon as
+/// the power-on byte has left and flow is on again; at the port reopen 100 ms
+/// later; where start-up stopped.
 const BEFORE_OFF: usize = 0;
 const AFTER_OFF: usize = 1;
-const AFTER_ON: usize = 2;
-const STOPPED: usize = 3;
+const ON_LEFT: usize = 2;
+const AFTER_ON: usize = 3;
+const STOPPED: usize = 4;
+const LOOKS: usize = 5;
+/// UART_SEND state word: bit 34 RX and 35 CTS as the engine sees them; bits
+/// 39:36 the pad levels of GPIO45 CTS, 46 RTS, 47 TX, 48 RX (kernel
+/// qcom_bt_uart.rs send_word).
+const RX: u32 = 34;
+const CTS: u32 = 35;
+const PAD_CTS: u32 = 36;
+const PAD_RTS: u32 = 37;
+const PAD_TX: u32 = 38;
+const PAD_RX: u32 = 39;
+/// How long the TX pin is sampled after a power byte is queued: one byte is
+/// 4.17 ms at 2400 baud and 87 us at 115200.
+const SAMPLE_OFF_MS: u64 = 10;
+const SAMPLE_ON_MS: u64 = 2;
+
+fn bit(word: u64, at: u32) -> u64 {
+    word >> at & 1
+}
+fn pins(word: u64) -> String {
+    format!("{}{}{}{}", bit(word, PAD_CTS), bit(word, PAD_RTS), bit(word, PAD_TX), bit(word, PAD_RX))
+}
+
+/// TX pin samples while one power byte left: how many, how many low, and
+/// microseconds from the send until the transmitter was idle (None: still
+/// busy at the end of the window).
+#[derive(Clone, Copy, Default)]
+struct TxSamples {
+    n: u32,
+    low: u32,
+    left_us: Option<u64>,
+}
+/// Samples during the version wait (one per receive poll): RX low as the
+/// engine sees it and at the pin, RTS pin high (not ready), CTS high.
+#[derive(Clone, Copy, Default)]
+struct WaitSamples {
+    n: u32,
+    rx_low: u32,
+    rx_pin_low: u32,
+    rts_high: u32,
+    cts_high: u32,
+}
 
 /// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
 /// left, the looks around the power bytes, every byte received, and the last
@@ -127,7 +176,12 @@ struct Uart {
     lease: Handle,
     line: Option<Line>,
     pulse_ms: Option<u64>,
-    looks: [Option<Look>; 4],
+    looks: [Option<Look>; LOOKS],
+    /// TX pin while 0xC0 and while 0xFC left.
+    tx_samples: [Option<TxSamples>; 2],
+    /// From the port reopen until the first byte or the stop look.
+    watching: bool,
+    wait: WaitSamples,
     /// Bytes UART_RECV returned, and the first few of them.
     rx_bytes: u64,
     rx_first: [u8; 8],
@@ -143,7 +197,10 @@ impl Uart {
             lease,
             line: None,
             pulse_ms: None,
-            looks: [None; 4],
+            looks: [None; LOOKS],
+            tx_samples: [None; 2],
+            watching: false,
+            wait: WaitSamples::default(),
             rx_bytes: 0,
             rx_first: [0; 8],
             rx_first_len: 0,
@@ -153,6 +210,9 @@ impl Uart {
     /// Drain the RX FIFO (qca-bt discards these bytes at the port reopen in
     /// any case), then record a look at `at`.
     fn look(&mut self, at: usize) -> Result<(), Error> {
+        if at == STOPPED {
+            self.watching = false;
+        }
         let mut scratch = [0u8; 64];
         for _ in 0..16 {
             if self.recv(&mut scratch)? == 0 {
@@ -166,7 +226,7 @@ impl Uart {
     }
     /// One line per look taken; the first bytes received, if any.
     fn print_looks(&self, stopped: &str) {
-        let names = ["before 0xC0", "after 0xC0", "after 0xFC", stopped];
+        let names = ["before 0xC0", "after 0xC0", "0xFC left", "after 0xFC", stopped];
         for (name, look) in names.iter().zip(self.looks) {
             let Some(l) = look else { continue };
             let errors = match l.counters.map(counters) {
@@ -174,15 +234,50 @@ impl Uart {
                 None => String::from("counters refused"),
             };
             println!(
-                "btcheck: {name}: cts {} rx {}, tx {}, {} bytes in, {errors}",
-                l.state >> 35 & 1,
-                l.state >> 34 & 1,
+                "btcheck: {name}: cts {} rx {}, pins cts/rts/tx/rx {}, tx {}, {} bytes in, {errors}",
+                bit(l.state, CTS),
+                bit(l.state, RX),
+                pins(l.state),
                 if l.state >> 32 & 3 == 3 { "empty" } else { "busy" },
                 l.bytes
             );
         }
+        for (name, t) in ["0xC0", "0xFC"].iter().zip(self.tx_samples) {
+            let Some(t) = t else { continue };
+            match t.left_us {
+                Some(us) => println!("btcheck: TX pin during {name}: low in {} of {} samples; left in {us} us", t.low, t.n),
+                None => println!("btcheck: TX pin during {name}: low in {} of {} samples; still busy", t.low, t.n),
+            }
+        }
+        let w = self.wait;
+        if w.n > 0 {
+            println!(
+                "btcheck: version wait {} samples: rx low {} (pin {}), rts pin high {}, cts high {}",
+                w.n, w.rx_low, w.rx_pin_low, w.rts_high, w.cts_high
+            );
+        }
         if self.rx_first_len > 0 {
             println!("btcheck: first bytes in: {:02x?}", &self.rx_first[..self.rx_first_len]);
+        }
+    }
+    /// Polls the state word from the send of a power byte until the
+    /// transmitter is idle with its FIFO empty or `window_ms` has passed,
+    /// counting samples with the TX pin low.
+    fn sample_tx(&mut self, sent_ns: u64, window_ms: u64) -> Result<TxSamples, Error> {
+        let mut t = TxSamples::default();
+        let until = sent_ns + window_ms * 1_000_000;
+        loop {
+            let w = self.state()?;
+            let now = sys::clock();
+            t.n += 1;
+            t.low += (bit(w, PAD_TX) == 0) as u32;
+            if w >> 32 & 3 == 3 {
+                t.left_us = Some((now - sent_ns) / 1000);
+                return Ok(t);
+            }
+            if now >= until {
+                return Ok(t);
+            }
         }
     }
     /// Records the result of `call` (a refusal, or none after a success),
@@ -207,19 +302,37 @@ impl Port for Uart {
     fn send(&mut self, bytes: &[u8]) -> Result<usize, Error> {
         let pulse = self.pulse_ms.is_none() && self.line == Some(Line::Init115200NoFlow) && bytes == [POWER_ON_PULSE];
         // The start-up's power-off byte; shutdown's comes after the looks.
-        if self.looks[BEFORE_OFF].is_none() && self.line == Some(Line::Boot2400NoFlow) && bytes == [POWER_OFF_PULSE] {
+        let off = self.looks[BEFORE_OFF].is_none() && self.line == Some(Line::Boot2400NoFlow) && bytes == [POWER_OFF_PULSE];
+        if off {
             self.look(BEFORE_OFF)?;
         }
+        let sent_ns = sys::clock();
         let r = sys::uart_send(self.lease, bytes);
         let taken = (self.check("UART_SEND", r)? & 0xffff_ffff) as usize;
+        if off && taken == 1 {
+            self.tx_samples[0] = Some(self.sample_tx(sent_ns, SAMPLE_OFF_MS)?);
+        }
         if pulse && taken == 1 {
             self.pulse_ms = Some(now_ms());
+            self.tx_samples[1] = Some(self.sample_tx(sent_ns, SAMPLE_ON_MS)?);
         }
         Ok(taken)
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.watching {
+            let w = self.state()?;
+            let s = &mut self.wait;
+            s.n += 1;
+            s.rx_low += (bit(w, RX) == 0) as u32;
+            s.rx_pin_low += (bit(w, PAD_RX) == 0) as u32;
+            s.rts_high += bit(w, PAD_RTS) as u32;
+            s.cts_high += bit(w, CTS) as u32;
+        }
         let r = sys::uart_recv(self.lease, buf);
         let n = self.check("UART_RECV", r)?;
+        if n > 0 {
+            self.watching = false;
+        }
         let keep = n.min(self.rx_first.len() - self.rx_first_len);
         self.rx_first[self.rx_first_len..self.rx_first_len + keep].copy_from_slice(&buf[..keep]);
         self.rx_first_len += keep;
@@ -250,9 +363,15 @@ impl Port for Uart {
         }
         self.check(call, r)?;
         self.line = Some(line);
-        // qca-bt's port reopen, 100 ms after the power-on byte.
-        if line == Line::Init115200Flow && self.pulse_ms.is_some() && self.looks[AFTER_ON].is_none() {
-            self.look(AFTER_ON)?;
+        if line == Line::Init115200Flow && self.pulse_ms.is_some() {
+            // Flow back on as soon as the power-on byte has left; then qca-bt's
+            // port reopen, 100 ms after it, and the version wait.
+            if self.looks[ON_LEFT].is_none() {
+                self.look(ON_LEFT)?;
+            } else if self.looks[AFTER_ON].is_none() {
+                self.look(AFTER_ON)?;
+                self.watching = true;
+            }
         }
         Ok(())
     }
