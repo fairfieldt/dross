@@ -521,6 +521,23 @@ impl Desktop<'_> {
         Some(memory)
     }
 
+    /// The Vulkan driver module for a GPU program it starts, without write access: one shipped as
+    /// `bin/VERSION/NAME`, where `vulkan-driver` names it (`vulkan-honeykrisp`), so a new driver applies to the
+    /// next program started, otherwise its own granted one. None if it has neither.
+    fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let b = self.b;
+        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+            .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
+            && let Some(memory) = self.shipped(name)
+        {
+            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let _ = sys::close(memory);
+            println!("launcher: the shipped {name}");
+            return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
+        }
+        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
     /// A file from the `programs` service, if it's there.
     fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
         let until = || Deadline::from_now(Duration::from_secs(35));
@@ -690,7 +707,10 @@ impl Desktop<'_> {
         }
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
+            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
+            }
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -875,6 +895,11 @@ impl Desktop<'_> {
             let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                owners.push(driver);
+            }
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
@@ -957,7 +982,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -965,6 +990,11 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                renderer.push(driver);
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;

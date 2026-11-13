@@ -1,6 +1,9 @@
-use dross_host::allocator::{
-    dross_host_alloc, dross_host_allocation_size, dross_host_free, dross_host_realloc,
-};
+unsafe extern "C" {
+    fn dross_host_alloc(size: usize, align: usize, zero: bool) -> *mut u8;
+    fn dross_host_allocation_size(pointer: *const u8) -> usize;
+    fn dross_host_free(pointer: *mut u8);
+    fn dross_host_realloc(pointer: *mut u8, size: usize) -> *mut u8;
+}
 use std::{
     cell::RefCell,
     collections::BTreeMap,
