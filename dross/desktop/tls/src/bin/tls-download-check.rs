@@ -171,6 +171,9 @@ fn main(bootstrap: Handle) -> i32 {
             config,
             peer: None,
         };
+        if rounds == 0 {
+            soak(&mut c, &source, bytes);
+        }
         // A small fetch first: DHCP and DNS may still be on their way, and it times the handshake.
         let until = sys::clock() + 120_000_000_000;
         let mut tries = 0;
@@ -189,9 +192,6 @@ fn main(bootstrap: Handle) -> i32 {
                 }
                 Err(e) => return Err(e),
             }
-        }
-        if rounds == 0 {
-            soak(&mut c, &source, bytes);
         }
         for _ in 0..rounds {
             fetch(&mut c, &source, bytes)?;

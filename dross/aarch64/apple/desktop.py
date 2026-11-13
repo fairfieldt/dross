@@ -64,7 +64,10 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None,
+                  wifi_netd='shared', soak_minutes=30):
+    # wifi_netd='separate' (soak A/B only): Wi-Fi gets its own netd, the 09f82ceb layout, and the soak uses it.
+    separate = wifi and wifi_netd == 'separate'
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -74,6 +77,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
         + (['channel soaknet', 'channel soakresolver'] if wifi_check == 'soak' else []) \
+        + (['channel wifinetservice', 'channel wifinetready'] if separate else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
@@ -133,19 +137,23 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
             via = '' if wifi_check == 'soak' else f' %gateway={gateway}'
             line += f' %ip={address.ip} %prefix={address.network.prefixlen}{via} %dns-server={dns}'
-            if wifi_check == 'soak':
+            if wifi_check == 'soak' and not separate:
                 line += ' @soaknet=native/network @soakresolver=native/resolver'
             if screenshot_port:
                 line += ' @shotnet=native/listen'
-            if wifi:
+            if wifi and not separate:
                 line += WIFI_NETD_LINK
+            if separate:
+                result.append(line)
+                line = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1'
+                        + (' @soaknet=native/network @soakresolver=native/resolver' if wifi_check == 'soak' else ''))
         if line.startswith('native oscar-session '):
             if wifi:
                 result.append(WIFI_SERVICE)
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}'
-                              + (' %minutes=30' if wifi_check == 'soak' else ''))
+                              + (f' %minutes={soak_minutes}' if wifi_check == 'soak' else ''))
             if wifi_check == 'soak':
                 # Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute. Not Cloudflare's
                 # speed test: it answers 429 after ~300 MB (run 26).
@@ -222,6 +230,9 @@ def main():
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
+    parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
+                        help='soak A/B: Wi-Fi as netd link 2 (standard) or in its own netd')
+    parser.add_argument('--soak-minutes', type=int, default=30)
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
@@ -340,7 +351,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
+                                  args.wifi_netd, args.soak_minutes))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

@@ -403,6 +403,8 @@ pub(super) fn run<B: Bus>(
     let mut bytes = alloc::vec![0u8; oscar_ethernet::MAX_PACKET];
     let mut handles = [Handle(0); 4];
     let (mut rx, mut tx, mut report) = (0u64, 0u64, sys::clock());
+    // Frames lost between the radio and netd: RX when the OETH channel is full, TX when the firmware refuses one.
+    let (mut rx_dropped, mut tx_dropped, mut tx_peak) = (0u64, 0u64, 0usize);
     let mut store_seen = false;
     loop {
         let mut busy = false;
@@ -512,8 +514,12 @@ pub(super) fn run<B: Bus>(
             }
             let frames = backend.device.as_mut().map(|d| core::mem::take(&mut d.rx_frames)).unwrap_or_default();
             for frame in frames {
-                if up && sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]).is_ok() {
-                    rx += 1;
+                if up {
+                    if sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]).is_ok() {
+                        rx += 1;
+                    } else {
+                        rx_dropped += 1;
+                    }
                 }
             }
             for _ in 0..32 {
@@ -524,8 +530,14 @@ pub(super) fn run<B: Bus>(
                         }
                         if let Ok(Packet::Frame(frame)) = decode(&bytes[..n]) {
                             busy = true;
-                            if up && backend.device.as_mut().is_some_and(|d| d.send(frame).is_ok()) {
-                                tx += 1;
+                            if up {
+                                match backend.device.as_mut().map(|d| (d.send(frame).is_ok(), d.tx_in_flight())) {
+                                    Some((true, in_flight)) => {
+                                        tx += 1;
+                                        tx_peak = tx_peak.max(in_flight);
+                                    }
+                                    _ => tx_dropped += 1,
+                                }
                             }
                         }
                     }
@@ -544,7 +556,8 @@ pub(super) fn run<B: Bus>(
                 d.console();
                 d.tx_status_errors
             });
-            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            tx_peak = 0;
         }
         if !busy {
             wake.wait(ROUND_NS);
