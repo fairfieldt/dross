@@ -58,13 +58,19 @@ fn main() {
     let dir = PathBuf::from(&args[1]);
     let out = PathBuf::from(&args[2]);
     let parts: Vec<Vec<u8>> = (2..=13).map(|n| std::fs::read(dir.join(format!("adsp.b{n:02}"))).unwrap()).collect();
-    let bytes = bundle::encode(|n| parts.get((n - 2) as usize).map(Vec::as_slice)).unwrap();
+    let metadata = std::fs::read(dir.join("adsp.mdt")).unwrap();
+    // The directory is one handset's image: its metadata names the variant, and the other variant refuses its parts.
+    let variant = qcom_audio::adsp::validate_metadata(&metadata).unwrap();
+    let other = if variant == bundle::Variant::Enchilada { bundle::Variant::Fajita } else { bundle::Variant::Enchilada };
+    assert!(bundle::encode(other, |n| parts.get((n - 2) as usize).map(Vec::as_slice)).is_err());
+    let bytes = bundle::encode(variant, |n| parts.get((n - 2) as usize).map(Vec::as_slice)).unwrap();
     assert_eq!(bytes.len(), bundle::LOGICAL_BYTES);
     std::fs::write(out.join("adsp-loads.bin"), &bytes).unwrap();
     let parsed = bundle::Bundle::parse(&bytes).unwrap();
+    assert_eq!(parsed.variant(), variant);
     assert!(parsed.segment(0).is_none() && parsed.segment(1).is_none() && parsed.segment(14).is_none());
-    assert!(bundle::encode(|_| None).is_err());
-    assert!(bundle::validate_part(14, &[]).is_err());
+    assert!(bundle::encode(variant, |_| None).is_err());
+    assert!(bundle::validate_part(variant, 14, &[]).is_err());
     let mut padded = bytes.clone();
     padded.resize(bundle::PADDED_BYTES, 0);
     bundle::Bundle::parse(&padded).unwrap();
@@ -78,8 +84,8 @@ fn main() {
         bad.resize(length, 0);
         assert!(bundle::Bundle::parse(&bad).is_err());
     }
-    let metadata = std::fs::read(dir.join("adsp.mdt")).unwrap();
     let image = Arc::new(Firmware::parse(&metadata, |n| parsed.segment(n)).unwrap());
+    assert_eq!(image.variant(), variant);
     let mut ram = Ram::new(0);
     let mut stager = stage::Stager::new(image.clone());
     let mut steps = 0;
@@ -91,6 +97,7 @@ fn main() {
         }
     }
     assert_eq!(stager.state(), stage::State::Complete);
+    // Every LOAD's memory size, zero fill included: the same for both variants.
     assert_eq!(stager.written(), 27_159_252);
     assert!(stager.step(&mut ram).is_err());
     assert_eq!(ram.writes, ram.reads);

@@ -4,6 +4,8 @@
 //! Exact OxygenOS11.1.2.2 metadata/segment geometry is recorded in
 //! results/oneplus-6/port-20261111/audio/adsp-static-metadata.json. Image hashes
 //! are checked separately against the public OTA; this is not authentication.
+//! The OnePlus 6T's own 11.1.2.2 image (results/oneplus-6t/port-20261112/wifi-inputs/image/) is a second variant:
+//! the same program layout, with segments 4 and 5 each 32 bytes longer in the file, and its own hashes.
 use qcom_mdt::{Error, Image, Plan, Program, Region, Result};
 
 pub const PAS: u64 = 1;
@@ -20,6 +22,38 @@ pub fn aop_on_packet() -> [u8; AOP_PACKET_BYTES] {
     bytes[..AOP_ON.len()].copy_from_slice(AOP_ON);
     bytes
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Variant {
+    /// OnePlus 6 A6003, 11.1.2.2 (the image this module was written for).
+    Enchilada,
+    /// OnePlus 6T A6013, 11.1.2.2.
+    Fajita,
+}
+impl Variant {
+    pub const ALL: [Variant; 2] = [Variant::Enchilada, Variant::Fajita];
+    /// SHA-256 of the exact 7452-byte signed metadata (adsp.mdt).
+    pub const fn metadata_sha256(self) -> [u8; 32] {
+        match self {
+            Variant::Enchilada => ENCHILADA_METADATA,
+            Variant::Fajita => FAJITA_METADATA,
+        }
+    }
+    fn loads(self) -> &'static [Load; 13] {
+        match self {
+            Variant::Enchilada => &LOADS,
+            Variant::Fajita => &FAJITA_LOADS,
+        }
+    }
+}
+const ENCHILADA_METADATA: [u8; 32] = [
+    0xcb, 0xb4, 0x54, 0xa4, 0x5b, 0xa5, 0x26, 0x83, 0xb6, 0xb6, 0xe6, 0xd0, 0x52, 0x76, 0xa2, 0x44, 0xe5, 0x61,
+    0x06, 0x9c, 0x9d, 0x60, 0x44, 0xea, 0x4c, 0xcc, 0x8c, 0x8c, 0x11, 0x06, 0xdb, 0x0b,
+];
+const FAJITA_METADATA: [u8; 32] = [
+    0x80, 0x73, 0xda, 0x8b, 0xd4, 0x0e, 0x10, 0x31, 0xfe, 0xf8, 0x7b, 0xcd, 0x0a, 0xdf, 0xb1, 0x8f, 0x26, 0xc6,
+    0x24, 0x72, 0x17, 0x4d, 0x20, 0x86, 0xa5, 0x16, 0xa2, 0xdc, 0xcd, 0xff, 0xad, 0xa2,
+];
 
 #[derive(Clone, Copy)]
 struct Load {
@@ -45,25 +79,30 @@ const LOADS: [Load; 13] = [
     Load { address: 0x8dbde000, offset: 0xa74000, files: 167848, memory: 167936, flags: 0x8000004, alignment: 4096 },
     Load { address: 0x8dc08000, offset: 0xa9d000, files: 0, memory: 3112960, flags: 0x8000004, alignment: 4096 },
 ];
+/// The 6T's: LOADS but for the file sizes of program headers 4 and 5 (32 bytes more each).
+const FAJITA_LOADS: [Load; 13] = {
+    let mut loads = LOADS;
+    loads[2].files = 1849280;
+    loads[3].files = 1144476;
+    loads
+};
 
 /// Exact OEM MDT admission only; no split resolver, staging or hardware access.
 /// The immutable 7452-byte signed metadata is distinct from its padded NC page.
-pub fn validate_metadata(metadata: &[u8]) -> Result<()> {
+pub fn validate_metadata(metadata: &[u8]) -> Result<Variant> {
     use sha2::{Digest, Sha256};
     if metadata.len() != METADATA_BYTES {
         return Err(Error::Length);
     }
-    const SHA256: [u8; 32] = [
-        0xcb, 0xb4, 0x54, 0xa4, 0x5b, 0xa5, 0x26, 0x83, 0xb6, 0xb6, 0xe6, 0xd0, 0x52, 0x76, 0xa2, 0x44, 0xe5, 0x61,
-        0x06, 0x9c, 0x9d, 0x60, 0x44, 0xea, 0x4c, 0xcc, 0x8c, 0x8c, 0x11, 0x06, 0xdb, 0x0b,
-    ];
-    if Sha256::digest(metadata).as_slice() != SHA256 {
-        return Err(Error::Unsupported);
-    }
-    metadata_image(metadata)?;
-    Ok(())
+    let digest = Sha256::digest(metadata);
+    let variant = Variant::ALL
+        .into_iter()
+        .find(|v| digest.as_slice() == v.metadata_sha256())
+        .ok_or(Error::Unsupported)?;
+    metadata_image(metadata, variant)?;
+    Ok(variant)
 }
-fn metadata_image(metadata: &[u8]) -> Result<Image<'_>> {
+fn metadata_image(metadata: &[u8], variant: Variant) -> Result<Image<'_>> {
     if metadata.len() != METADATA_BYTES
         || metadata.get(16..20) != Some(&[2, 0, 164, 0])
         || metadata.get(24..28) != Some(&(REGION.base as u32).to_le_bytes())
@@ -99,7 +138,7 @@ fn metadata_image(metadata: &[u8]) -> Result<Image<'_>> {
     {
         return Err(Error::Unsupported);
     }
-    for (n, load) in LOADS.iter().enumerate() {
+    for (n, load) in variant.loads().iter().enumerate() {
         if p[n + 2]
             != (Program {
                 index: (n + 2) as u16,
@@ -120,14 +159,15 @@ fn metadata_image(metadata: &[u8]) -> Result<Image<'_>> {
 
 pub struct Firmware {
     plan: Plan,
+    variant: Variant,
 }
 impl Firmware {
     /// Uses the shared MDT parser and exact board envelope; split blobs are
     /// indexed by ELF program-header number, not by compacted PT_LOAD ordinal.
     /// Zero-file b14 is pure BSS and must never request a nonexistent .b14 file.
     pub fn parse<'a>(metadata: &[u8], split: impl FnMut(u16) -> Option<&'a [u8]>) -> Result<Self> {
-        validate_metadata(metadata)?;
-        let image = metadata_image(metadata)?;
+        let variant = validate_metadata(metadata)?;
+        let image = metadata_image(metadata, variant)?;
         let plan = image.plan(REGION, split)?;
         if plan.region != REGION
             || plan.relocation_base != REGION.base
@@ -138,12 +178,30 @@ impl Firmware {
         {
             return Err(Error::Outside);
         }
-        Ok(Self { plan })
+        Ok(Self { plan, variant })
+    }
+    /// The handset image this metadata is.
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
     /// This immutable plan is not a write/reset receipt. Native staging must
     /// separately retain actual PAS1 quiescence, power, allocator and recovery
     /// custody before touching any byte in the reservation.
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+}
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    #[test]
+    fn the_6t_load_table_differs_only_in_two_file_sizes() {
+        for (n, (a, b)) in FAJITA_LOADS.iter().zip(LOADS.iter()).enumerate() {
+            assert_eq!((a.address, a.offset, a.memory, a.flags, a.alignment), (b.address, b.offset, b.memory, b.flags, b.alignment));
+            assert_eq!(a.files != b.files, n == 2 || n == 3);
+            assert!(a.files <= a.memory);
+        }
+        assert_ne!(Variant::Enchilada.metadata_sha256(), Variant::Fajita.metadata_sha256());
+        assert_eq!(validate_metadata(&[0; METADATA_BYTES]), Err(Error::Unsupported));
     }
 }

@@ -190,6 +190,10 @@ fn run(args: &[String]) -> Result<()> {
         "hallow" => hallow(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
+    // Every image's init.conf (as a file, in a bundle or in the ESP) must fit init's fixed capacities: a channel's
+    // ends, a process's bootstrap message, the broker's seed. Fail here rather than on the machine.
+    let out = b.o.out.display().to_string();
+    b.run("python3", &["user/init/tools/init_conf_check.py", &out], &[])?;
     let mut files = BTreeMap::new();
     for path in &artifacts {
         let name = path.strip_prefix(&b.o.out).unwrap_or(path).display().to_string();

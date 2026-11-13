@@ -135,7 +135,7 @@ pub struct NvSnapshot<H: Hardware, C: DmaMemory> {
 /// Before either entry-array read, reject a changed exact header policy. The
 /// real parser additionally bounds entries outside this known usable region.
 pub(super) fn check_header(h: &Header) -> Result<()> {
-    let e = metadata::CAPTURED;
+    let e = metadata::HANDSETS.iter().find(|e| e.disk == h.disk).copied().unwrap_or(metadata::CAPTURED);
     if h.entry_count != e.entry_count
         || h.entries_crc != e.entry_array_crc32
         || h.first_usable != e.usable_first

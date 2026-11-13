@@ -299,6 +299,19 @@ impl Buffer {
             deadline,
         })
     }
+    /// Between full checks: this buffer is still ready, for this process and epoch, inside the request's window.
+    /// Reads no device and no shared memory; the full check (`verify_owned`) does.
+    fn quick(&self, owned: &Owned, process: &Arc<Process>, deadline: u64) -> Result<(), Error> {
+        if !self.ready.load(Ordering::Acquire)
+            || !Arc::ptr_eq(process, &self.process)
+            || owned.epoch != self.epoch
+            || crate::time::now_ns() >= deadline
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+    /// `full` makes the access verify ownership before and after it (`verify_owned`); otherwise `quick`.
     pub(super) fn read_owned(
         &self,
         owned: &mut Owned,
@@ -307,11 +320,12 @@ impl Buffer {
         deadline: u64,
         offset: usize,
         out: &mut [u8],
+        full: bool,
     ) -> Result<(), Error> {
         let at = Self::range(offset, out.len())?;
-        self.verify_owned(owned, process, guard, deadline)?;
+        if full { self.verify_owned(owned, process, guard, deadline)? } else { self.quick(owned, process, deadline)? }
         self.memory.read(at, out)?;
-        self.verify_owned(owned, process, guard, deadline)
+        if full { self.verify_owned(owned, process, guard, deadline) } else { self.quick(owned, process, deadline) }
     }
     pub(super) fn write_owned(
         &self,
@@ -321,11 +335,12 @@ impl Buffer {
         deadline: u64,
         offset: usize,
         bytes: &[u8],
+        full: bool,
     ) -> Result<(), Error> {
         let at = Self::range(offset, bytes.len())?;
-        self.verify_owned(owned, process, guard, deadline)?;
+        if full { self.verify_owned(owned, process, guard, deadline)? } else { self.quick(owned, process, deadline)? }
         self.memory.write(at, bytes)?;
-        self.verify_owned(owned, process, guard, deadline)
+        if full { self.verify_owned(owned, process, guard, deadline) } else { self.quick(owned, process, deadline) }
     }
 }
 #[cfg(not(test))]

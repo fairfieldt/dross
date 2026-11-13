@@ -30,8 +30,9 @@ out, record = a.out.resolve(), a.record.resolve()
 if out.exists() or record.exists():
     raise SystemExit('Fresh --out and --record required; never replace an artifact that was booted')
 sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
-BUNDLE_SHA256 = '7bdac3117d3731425c817fe983371e06934218b16e6e73da475af196caf0cb1c'  # audio/adsp-load-oracle-1.json
-MDT_SHA256 = 'cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b'
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from adsp_pins import PINNED  # noqa: E402
 
 
 def describe(f):
@@ -87,13 +88,15 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
+metadata.add((Path(__file__).parent / 'adsp_pins.py').resolve())
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 firmware = {n: (a.firmware / n).resolve() for n in ['adsp.mdt'] + [f'adsp.b{i:02}' for i in range(2, 14)]}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve(), **firmware}
 input_before = {k: describe(f) for k, f in inputs.items()}
-if input_before['adsp.mdt']['sha256'] != MDT_SHA256:
-    raise SystemExit('adsp.mdt does not match the pinned OEM metadata')
+if input_before['adsp.mdt']['sha256'] not in PINNED:
+    raise SystemExit('adsp.mdt does not match a pinned OEM metadata')
+bundle_sha256 = PINNED[input_before['adsp.mdt']['sha256']]
 out.mkdir(parents=True)
 shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
 shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
@@ -115,7 +118,7 @@ with (out / 'build.log').open('w') as log:
     run(['cargo', 'run', '--offline', '--locked', '--release', '-p', 'qcom-audio', '--example', 'adsp_load',
          '--target-dir', str(out / 'cargo-driver'), '--', str(a.firmware.resolve()), str(out)], root / 'driver')
     (out / 'rust-staged.bin').unlink()  # 26 MiB host staging copy; the oracle already compared it
-    if sha(out / 'adsp-loads.bin') != BUNDLE_SHA256:
+    if sha(out / 'adsp-loads.bin') != bundle_sha256:
         raise SystemExit('LOAD bundle differs from the one the load oracle compared with R11')
     run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'phone/adspstartcheck/Cargo.toml',
          '--target', 'aarch64-unknown-none', '--target-dir', str(out / 'cargo-checker')], root / 'dross')
@@ -127,6 +130,10 @@ with (out / 'build.log').open('w') as log:
          '--module', 'adsp-mdt=' + str(out / 'adsp.mdt'), '--module', 'adsp-loads=' + str(out / 'adsp-loads.bin'),
          '--probe-watchdog'], root / 'dross', CARGO_TARGET_DIR=str(out / 'cargo'))
 shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
+import sys
+sys.path.insert(0, str(root / 'dross/phone'))
+import enchilada_dtb, fdt  # noqa: E401,E402
+board = enchilada_dtb.board(fdt.parse((out / 'mainline-input.dtb').read_bytes()))
 graphs, unknown, changed = {}, [], []
 for label, base in [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
                     ('build', out / 'cargo/release'), ('checker', out / 'cargo-checker/aarch64-unknown-none'),
@@ -148,8 +155,8 @@ for f in metadata:
 for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
-names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', 'phone-adsp-startcheck.elf', 'input.conf',
-         'init.conf', 'adsp.mdt', 'adsp-loads.bin', 'native.bundle', 'dross-enchilada.img', 'build.log']
+names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'phone-adsp-startcheck.elf', 'input.conf',
+         'init.conf', 'adsp.mdt', 'adsp-loads.bin', 'native.bundle', f'dross-{board}.img', 'build.log']
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -168,6 +175,6 @@ record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
 print(json.dumps({'record': str(record), 'pass': x['pass_all_linked_inputs_unchanged'],
                   'graphs': {k: len(v) for k, v in graphs.items()}, 'unknown': len(unknown), 'changed': len(changed),
-                  'image': artifacts['dross-enchilada.img']}, indent=1))
+                  'board': board, 'image': artifacts[f'dross-{board}.img']}, indent=1))
 if unknown or changed:
     raise SystemExit('Linked source proof refused; do not boot this image')
