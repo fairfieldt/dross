@@ -69,7 +69,9 @@ USB = ['%ufs-domain=phone-modemd', '@resource/qcom-ufs-power=resource/qcom-ufs-p
        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
-       '@resource/system=resource/system']
+       '@resource/system=resource/system',
+       # The phone's own serial number as the USB serial string, so a host with two phones can name one.
+       '%usb-serial=$qcom-serial']
 # The Bluetooth controller's patch and configuration, as phone/plans/bluetooth.md pins them: the files of the OTA's
 # bluetooth partition image, the same on both phones' images.
 BT_FIRMWARE = {'crbtfw21': ('image/crbtfw21.tlv', 217676, 'd2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862'),

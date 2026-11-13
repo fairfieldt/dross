@@ -666,7 +666,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         (Some(_), None) => Identity::console(macs),
         (None, Some(_)) => Identity::new(macs),
         (None, None) => return step("grants", Err(Error::Power("resource/system or ethernet"))),
-    };
+    }
+    .with_serial(boot.value("usb-serial"));
     // A console stops at usb-until-ms; the network alone runs until netd closes its channel.
     // `usb-stay` 1 is a phone in normal use (the kernel feeds its own watchdog): the device stays on the bus for
     // as long as the phone is up, whether or not a host is there, and comes back when one is plugged in again.

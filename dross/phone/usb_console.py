@@ -18,7 +18,9 @@ A phone in normal use has no end of its own. To restart it from the Mac:
 
 This writes the console's one request (`dross: restart`) to the port and waits for the device to leave the bus. The
 phone shuts down as at the end of any image and comes back in Android. Exit status: 0 once the device has left, 2 if
-there was no device, 3 if it had no port, 4 if it was still there 30 s after the request. Holding power for about
+there was no device, 3 if it had no port, 4 if it was still there 30 s after the request. With two phones on the
+Mac, --serial names one by its serial number (the one adb and fastboot show): without it the first found is used, and
+the other still being there reads as this one not having left. Holding power for about
 12 s remains the way out when the phone does not answer.
 """
 import argparse
@@ -71,10 +73,12 @@ def callouts(entry):
     return found
 
 
-def find(devices, vendor=VENDOR, products=PRODUCTS):
-    """(kept properties, callout paths) of the first matching device, or None."""
+def find(devices, vendor=VENDOR, products=PRODUCTS, serial=None):
+    """(kept properties, callout paths) of the first matching device, or None. With `serial`, only the phone whose
+    USB serial string is that."""
     for device in devices:
-        if device.get('idVendor') == vendor and device.get('idProduct') in products:
+        if device.get('idVendor') == vendor and device.get('idProduct') in products \
+                and (serial is None or device.get('USB Serial Number') == serial):
             kept = {k: device[k] for k in KEPT if k in device and isinstance(device[k], (int, str))}
             return kept, callouts(device)
     return None
@@ -93,12 +97,12 @@ def open_port(path):
     return fd
 
 
-def restart(wait, poll, lister, now, sleep):
+def restart(wait, poll, lister, now, sleep, serial=None):
     """Asks the phone to restart and waits for it to leave the bus. Returns the exit status."""
     began = now()
     found = None
     while now() - began < wait:
-        found = find(listing(lister) or [])
+        found = find(listing(lister) or [], serial=serial)
         if found and found[1]:
             break
         sleep(poll)
@@ -118,7 +122,7 @@ def restart(wait, poll, lister, now, sleep):
     left = False
     while now() - asked < 30:
         devices = listing(lister)
-        if devices is not None and not find(devices):
+        if devices is not None and not find(devices, serial=serial):
             left = True
             break
         sleep(poll)
@@ -135,12 +139,14 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, help='new file for the console text')
     p.add_argument('--restart', action='store_true', help='ask a phone in normal use to restart, and wait for it to go')
+    p.add_argument('--serial', help="only the phone with this USB serial string: its own serial number, as adb and "
+                   "fastboot show it. With two phones attached, name one")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
     p.add_argument('--read', type=float, default=900, help='at most this many seconds of reading once the port is open')
     p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
     a = p.parse_args(argv)
     if a.restart:
-        return restart(min(a.wait, 10), a.poll, lister, now, sleep)
+        return restart(min(a.wait, 10), a.poll, lister, now, sleep, a.serial)
     if a.out is None:
         p.error('--out is required to read the console')
     out = a.out.resolve()
@@ -166,7 +172,7 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
             record['ioreg_failures'] = record.get('ioreg_failures', 0) + 1
             sleep(a.poll)
             continue
-        found = find(devices)
+        found = find(devices, serial=a.serial)
         if found and found[1]:
             break
         if found and 'device' not in record:
