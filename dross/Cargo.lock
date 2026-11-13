@@ -118,6 +118,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]
