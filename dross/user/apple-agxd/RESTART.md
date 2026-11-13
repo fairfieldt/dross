@@ -1,6 +1,6 @@
 # Restarting apple-agxd on a running system
 
-The plan; none of it is built yet. How agxd meets dross/DRIVER-RESTART.md. The AGX firmware runs from the moment agxd boots its ASC until a
+How agxd meets dross/DRIVER-RESTART.md. The AGX firmware runs from the moment agxd boots its ASC until a
 full reset: there is no second boot of it (firmware.rs, "retaining epoch until full watchdog reset"). So a new
 agxd can only take over the epoch the old one started. A restart is a clean stop with a handoff.
 
@@ -89,3 +89,14 @@ stop. Clients see PeerClosed:
 - CPU: the epoch written to a handoff and read back gives the same state (FakeIo, as uat/client_tests.rs).
 - Hallow: `ship.py --restart apple-agxd` on a running session, then oscar-vkcheck and the compositor run
   again without a reboot.
+
+## Status
+
+Built, not yet run on hardware: the fixed CPU window, the handoff of blocks, UAT, graph, RTKit and the
+owner's state, the stop (owner_service.rs) and the adopting start (preflight_adopted, firmware::adopt).
+Host checks: check-uat-allocation.py (14 tests) and execution/check.py (101 tests), apple-rtkit's tests.
+
+Before the first `ship.py --restart apple-agxd` on hallow:
+
+- agxd starts from a `service` line (aarch64/apple/desktop.py).
+- oscar-windowd-gpu reconnects when its GPU connection closes. Today it exits, and with it the desktop.
