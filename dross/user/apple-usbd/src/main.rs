@@ -132,8 +132,8 @@ fn description(channel: Handle, deadline: u64) -> Option<(Vec<u8>, Vec<Handle>)>
     Some((bytes, handles[..nh].to_vec()))
 }
 
-/// A run that found nothing to take over: an earlier run ended without a handoff, so its DMA group and the
-/// descriptions it read are gone until the next boot. Waits for a stop rather than starting again and again.
+/// A run that cannot take the port: an earlier run ended without a handoff and the kernel could not release what
+/// it held. Waits for a stop rather than starting again and again.
 fn stranded(service: &Service, what: &str) -> i32 {
     println!("apple-usbd: start {} has no handoff, and {what} was taken by an earlier run; reboot to use this port", service.start());
     while !service.stop_requested() { sleep(1000); }
@@ -173,7 +173,6 @@ fn main(boot: Handle) -> i32 {
         None => b.handle("phy").and_then(|h| description(h, wait)),
     };
     if b.handle("phy").is_some() && phy_description.is_none() { return stranded(&service, "the PHY description"); }
-    if !first && adopted.is_none() && left.is_none() { return stranded(&service, "the DMA group"); }
     let phy = phy_description.as_ref().and_then(|(bytes, handles)| Phy::new(&Bootstrap::parse(bytes, handles)));
     let mut port = match (phy, phy_description) {
         (Some(phy), Some(description)) => Some(Port { index: b.value_u64("port").unwrap_or(0), dwc: Regs::at(mapping, 0x10000), phy,
@@ -209,8 +208,16 @@ fn main(boot: Handle) -> i32 {
     let granule = b.value_u64("granule").expect("USB DMA granule");
     let space = match adopted {
         Some((domain, next)) => DmaSpace::adopt(domain, granule, next).expect("handed-over USB DMA domain"),
-        None => DmaSpace::platform(b.handle("resource/dma").expect("USB stream-group authority"),
-            b.value_u64("device").expect("USB stream group"), granule).expect("isolated USB DMA domain"),
+        // After a crash the kernel releases the group once it has seen the controller stop.
+        None => match DmaSpace::platform(b.handle("resource/dma").expect("USB stream-group authority"),
+            b.value_u64("device").expect("USB stream group"), granule) {
+            Ok(space) => space,
+            Err(e) if !first => {
+                println!("apple-usbd: the USB DMA group is still held ({e:?})");
+                return match &port { Some(port) => stranded(&port.service, "the DMA group"), None => 0 };
+            }
+            Err(e) => panic!("isolated USB DMA domain: {e:?}"),
+        },
     };
     let notification = sys::notify_create().expect("USB notification");
     let irq = IrqEvent::wired(b.handle("resource/irq").expect("USB IRQ authority"),
