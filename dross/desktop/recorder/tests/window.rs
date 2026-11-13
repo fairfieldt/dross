@@ -63,6 +63,8 @@ fn failures_return_to_idle_with_the_reason() {
     app.started(&mut ui);
     app.save_failed(&mut ui, &Why::DiskFull);
     assert!(!app.is_recording() && says(&mut ui, "Can't save: the disk is full"));
+    app.start_failed(&mut ui, &Why::Gone);
+    assert!(says(&mut ui, "Can't start: the microphone was restarted. Close Recorder and open it again."));
     app.save_failed(&mut ui, &Why::Other("TimedOut".into()));
     assert!(says(&mut ui, "Can't save: it failed (TimedOut)"));
 }

@@ -40,6 +40,7 @@ fn native_why(error: dross_rt::Error) -> Why {
     match error {
         dross_rt::Error::Busy | dross_rt::Error::NoResources => Why::Busy,
         dross_rt::Error::AccessDenied => Why::NotAllowed,
+        dross_rt::Error::PeerClosed | dross_rt::Error::BadHandle => Why::Gone,
         other => Why::Other(format!("{other:?}")),
     }
 }

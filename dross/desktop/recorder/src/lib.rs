@@ -122,6 +122,8 @@ pub enum Why {
     DiskFull,
     NotAllowed,
     Busy,
+    /// The capture endpoint closed: its service restarted, and only a new start of this program gets another.
+    Gone,
     /// Anything else, by its code name.
     Other(String),
 }
@@ -131,6 +133,7 @@ impl Why {
             Why::DiskFull => m::disk_full(),
             Why::NotAllowed => m::not_allowed(),
             Why::Busy => m::busy(),
+            Why::Gone => m::gone(),
             Why::Other(code) => m::failed(code),
         }
     }
