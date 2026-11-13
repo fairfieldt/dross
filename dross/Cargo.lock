@@ -1104,10 +1104,8 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
- "qcom-loc",
  "qcom-rmtfs",
  "sha2",
- "wcn3990",
 ]
 
 [[package]]

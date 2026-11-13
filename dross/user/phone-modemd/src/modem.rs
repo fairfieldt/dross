@@ -39,17 +39,16 @@ fn retain() -> ! {
 /// the active slot's modem partition), then the NV snapshot, modem start and
 /// WLFW discovery as the Wi-Fi gate runs them (ufsd::rfsa). Returns the WLFW
 /// session; what keeps it alive is never released.
-fn bring_up(boot: Bootstrap) -> Option<Handle> {
+fn bring_up(grants: Grants) -> Option<Handle> {
     use ufsd::{
         modem_load,
-        native::{Registers, sdm845_dma},
+        native::Registers,
         probe::NvStaging,
         rfsa::{self, Firmware, Inputs},
     };
+    let Grants { boot, lease, mut space } = grants;
     // Staging is private CPU memory and must exist before any UFS DMA.
     let staging = NvStaging::allocate_native().ok()?;
-    let lease = sys::platform_power_acquire(boot.handle("resource/qcom-ufs-power")?).ok()?;
-    let mut space = sdm845_dma(&boot).ok()?;
     let firmware = match Firmware::from_boot(&boot) {
         Some(firmware) => firmware,
         None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, &mut space) {
@@ -70,9 +69,19 @@ fn bring_up(boot: Bootstrap) -> Option<Handle> {
     Some(session)
 }
 
+/// The modem's grants, with the UFS lease and the Apps/UFS domain taken when
+/// the process starts, as dwc3d took them before this process held storage: the
+/// domain is installed before anything else asks for an SMMU bank. No UFS
+/// command is sent until a client starts a session.
+struct Grants {
+    boot: Bootstrap,
+    lease: Handle,
+    space: dross_rt::pci::DmaSpace,
+}
+
 enum Phase {
-    /// Not started; the grants are still here.
-    Down(Option<Bootstrap>),
+    /// Not started; the grants are still here (None: they were missing or refused).
+    Down(Option<Grants>),
     Starting { since: u64, done: Receiver<Option<Handle>> },
     Up { session: Handle, port: Option<Port>, up_at: u64 },
     Failed,
@@ -90,7 +99,21 @@ pub struct Modem {
 impl Modem {
     /// `boot` holds the grants `ufsd::rfsa::Inputs` and the UFS lease need.
     pub fn new(boot: Bootstrap) -> Self {
-        Self { phase: Phase::Down(Some(boot)), wanted: None, loc: None, closing: None }
+        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None }
+    }
+
+    fn storage(boot: Bootstrap) -> Option<Grants> {
+        if !Self::ready(&boot) {
+            println!("modemd: modem grants or board data missing; location unavailable");
+            return None;
+        }
+        let lease = sys::platform_power_acquire(boot.handle("resource/qcom-ufs-power")?)
+            .inspect_err(|e| println!("modemd: UFS power {e:?}; location unavailable"))
+            .ok()?;
+        let space = ufsd::native::sdm845_dma(&boot)
+            .inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}; location unavailable"))
+            .ok()?;
+        Some(Grants { boot, lease, space })
     }
 
     /// The grants are here; the firmware comes from the boot image or the modem partition.
@@ -167,7 +190,7 @@ impl Modem {
 impl Backend for Modem {
     fn description(&self) -> Description {
         let ready = match &self.phase {
-            Phase::Down(Some(boot)) => Self::ready(boot),
+            Phase::Down(Some(_)) => true,
             Phase::Down(None) | Phase::Failed => false,
             Phase::Starting { .. } | Phase::Up { .. } => true,
         };
@@ -190,12 +213,12 @@ impl Backend for Modem {
 
     fn start(&mut self, now: u64) -> ControlResult<()> {
         if let Phase::Down(boot) = &mut self.phase {
-            let Some(boot) = boot.take() else { return Err(oscar_location_control::Error::Unavailable) };
+            let Some(grants) = boot.take() else { return Err(oscar_location_control::Error::Unavailable) };
             let (send, done) = channel();
             let thread = dross_rt::thread::spawn_with(
                 dross_rt::thread::Options { stack_bytes: STACK_BYTES, ..Default::default() },
                 move || {
-                    let _ = send.send(bring_up(boot));
+                    let _ = send.send(bring_up(grants));
                 },
             );
             match thread {
