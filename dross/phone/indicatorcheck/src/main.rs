@@ -36,8 +36,9 @@ fn boot_ms() -> u64 {
 fn sleep_ms(n: Handle, ms: u64) {
     let _ = sys::notify_wait(n, sys::after_ms(ms));
 }
-fn rd(h: Handle, flat: u64, n: u64) -> Option<u64> {
-    sys::pmic(h, pmic::READ, flat, n).ok()
+/// A PMI8998 (slave 3) register by its 16-bit address; the read call takes the flat `slave << 16 | address`.
+fn rd(h: Handle, address: u64, n: u64) -> Option<u64> {
+    sys::pmic(h, pmic::READ, 3 << 16 | address, n).ok()
 }
 
 fn led(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
@@ -78,7 +79,9 @@ fn led(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
     let c3 = rd(lpg, 0xb346, 1);
     let c4 = rd(lpg, 0xb446, 1);
     let c5 = rd(lpg, 0xb546, 1);
-    let readback = en.map(|v| v & 0xe0) == Some(0) && [c3, c4, c5].iter().all(|c| c.map(|v| v & 0x80) == Some(0));
+    let readback = en.map(|v| v & 0xe0) == Some(0) && [c3, c4, c5].iter().all(|c| c.map(|v| v & 0xc0) == Some(0));
+    let src = rd(tri, 0xd045, 1);
+    out!("led: source select after {:?} (found 3 on the phone)", src);
     out!("led: off readback {} (triled {:?} ctl {:?} {:?} {:?})", if readback { "ok" } else { "FAILED" }, en, c3, c4, c5);
     ok && readback
 }

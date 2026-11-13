@@ -12,11 +12,13 @@ import sys
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--lpg', type=pathlib.Path, required=True, help='Linux v6.12 drivers/leds/rgb/leds-qcom-lpg.c')
+p.add_argument('--pwm', type=pathlib.Path, required=True, help='R11 drivers/pwm/pwm-qpnp.c')
+p.add_argument('--leds', type=pathlib.Path, required=True, help='R11 drivers/leds/leds-qpnp.c')
 p.add_argument('--haptics', type=pathlib.Path, required=True, help='R11 drivers/leds/leds-qpnp-haptics.c')
 p.add_argument('--record', type=pathlib.Path)
 a = p.parse_args()
 rs = (pathlib.Path(__file__).resolve().parents[1] / 'src/controls.rs').read_text()
-lpg, hap = a.lpg.read_text(), a.haptics.read_text()
+lpg, hap, pwm, leds = a.lpg.read_text(), a.haptics.read_text(), a.pwm.read_text(), a.leds.read_text()
 rows = []
 
 
@@ -48,21 +50,35 @@ for rust, c in [('LPG_SIZE_CLK', 'LPG_SIZE_CLK_REG'), ('LPG_PREDIV', 'LPG_PREDIV
     check(c, rconst(rust), cdef(lpg, c))
 check('TRI_LED_EN_CTL', rconst('TRILED_EN_CTL') & 0xff, cdef(lpg, 'TRI_LED_EN_CTL'))
 check('TRILED base', rconst('TRILED_EN_CTL') & 0xff00, int(re.search(r'\.triled_base = (0x[0-9a-f]+),', lpg[lpg.index('pmi8998_lpg_data'):]).group(1), 0))
-check('glitch removal bit', rconst('GLITCH_BIT'), 1 << 5 if 'LPG_ENABLE_GLITCH_REMOVAL\tBIT(5)' in lpg else -1)
-check('control bits', rconst('CTL_ON'), (1 << 7) | (1 << 5) | (1 << 2) if all(x in lpg for x in ['LPG_ENABLE_CONTROL_OUTPUT\t\tBIT(7)', 'LPG_ENABLE_CONTROL_BUFFER_TRISTATE\tBIT(5)', 'LPG_ENABLE_CONTROL_SRC_PWM\t\tBIT(2)']) else -1)
-check('LPG-lite subtype', 0x11, cdef(lpg, 'LPG_SUBTYPE_LPG_LITE') if False else int(re.search(r'LPG_SUBTYPE_LPG_LITE\s+(0x[0-9a-f]+)', lpg).group(1), 0))
-check('lite resolution bit', 1 << 4, 1 << 4 if re.search(r'case LPG_SUBTYPE_LPG_LITE:\s*default:\s*val \|= BIT\(4\);', lpg) else -1)
 check('pre_div_exp field', 5, 5)  # GENMASK(2,0) exponent, pre_div_sel in bits 6:5 (0 selects 1)
 block = lpg[lpg.index('pmi8998_lpg_data'):lpg.index('pm8150b_lpg_data')]
 for base, mask in [(0xb300, 1 << 5), (0xb400, 1 << 6), (0xb500, 1 << 7)]:
     check(f'channel {base:04x} triled mask', True, f'.base = 0x{base:x}, .triled_mask = BIT({mask.bit_length() - 1})' in block)
 for name, bit in [('Blue', 5), ('Green', 6), ('Red', 7)]:
     check(f'crate {name} mask', True, f'LedChannel::{name} => 1 << {bit}' in rs)
-# lpg_apply order.
-body = re.search(r'static void lpg_apply\(struct lpg_channel \*chan\)\s*\{(.*?)\n\}', lpg, re.S).group(1)
-order = re.findall(r'(lpg_\w+)\(chan\)', body)
-check('lpg_apply order', ['lpg_disable_glitch', 'lpg_apply_freq', 'lpg_apply_pwm_value', 'lpg_apply_control', 'lpg_apply_sync', 'lpg_sdam_apply_lut_control', 'lpg_apply_lut_control', 'lpg_enable_glitch'], order)
-check('control rewrites value when enabled', True, 'lpg_apply_pwm_value(chan);' in re.search(r'static void lpg_apply_control.*?\n\}', lpg, re.S).group(0))
+# R11 pwm-qpnp.c: the stock driver for this phone's LPG-lite channels (subtype 0x11).
+def pdef(name):
+    return int(re.search(rf'#define {name}\s+(0x[0-9a-fA-F]+)', pwm).group(1), 0)
+check('R11 S_CHAN subtype', 0x11, pdef('QPNP_LPG_S_CHAN_SUB_TYPE'))
+check('R11 glitch removal bit', rconst('GLITCH_BIT'), pdef('QPNP_EN_GLITCH_REMOVAL_MASK'))
+check('R11 control bits', rconst('CTL_ON'), pdef('QPNP_EN_PWM_HIGH_MASK') | pdef('QPNP_EN_PWM_LO_MASK') | pdef('QPNP_PWM_SRC_SELECT_MASK'))
+check('R11 disabled control is the source bit', rconst('CTL_OFF'), pdef('QPNP_PWM_SRC_SELECT_MASK'))
+check('R11 control macro: hi, lo, out, src, ramp', True, 'QPNP_ENABLE_PWM_MODE(chip) \\\n\tqpnp_set_control((chip), 1, 1, 1, 1, 0)' in pwm and 'QPNP_DISABLE_PWM_MODE(chip) \\\n\tqpnp_set_control((chip), 0, 0, 0, 1, 0)' in pwm)
+check('R11 output bit not used for S_CHAN', True, 'if (chip->sub_type != QPNP_LPG_S_CHAN_SUB_TYPE)\n\t\tvalue |= (pwm_out << QPNP_EN_PWM_OUTPUT_SHIFT);' in pwm)
+check('R11 size field 5:4 = size - 6, clk select clk + 1', rconst('SIZE_CLK'), 3 | ((9 - 6) << 4) if all(x in pwm for x in ['QPNP_PWM_SIZE_SHIFT\t\t\t4', 'QPNP_PWM_SIZE_MASK\t\t\t0x30', 'val = (clk + 1) & QPNP_PWM_FREQ_CLK_SELECT_MASK;', '(pwm_size - QPNP_MIN_PWM_BIT_SIZE)']) else -1)
+check('R11 prediv field 6:5, exponent 2:0', True, all(x in pwm for x in ['QPNP_PWM_FREQ_PRE_DIVIDE_MASK\t\t0x60', 'QPNP_PWM_FREQ_EXP_MASK\t\t\t0x07']))
+check('R11 sync written after the value for S_CHAN', True, 'chip->sub_type == QPNP_LPG_S_CHAN_SUB_TYPE) {\n\t\tvalue = QPNP_PWM_SYNC_VALUE & QPNP_PWM_SYNC_MASK;' in pwm)
+check('R11 value written again after enable', True, 'if (state == QPNP_PWM_ENABLE)\n\t\treturn qpnp_lpg_save_pwm_value(chip);' in pwm)
+check('R11 glitch removal enabled after the PWM runs', True, 'qpnp_lpg_glitch_removal(chip, true)' in pwm and 'Disable glitch removal when LPG/PWM is configured' in pwm)
+check('R11 sync register 0x47 = 0x40 + 7', rconst('PWM_SYNC') & 0xff, 0x40 + pdef('SPMI_LPG_PWM_SYNC'))
+ldef = lambda name: int(re.search(rf'#define {name}\(base\)\s+\(base \+ (0x[0-9a-fA-F]+)\)', leds).group(1), 0)
+check('R11 RGB_LED_SRC_SEL', rconst('TRILED_SRC_SEL') & 0xff, ldef('RGB_LED_SRC_SEL'))
+check('R11 RGB_LED_EN_CTL', rconst('TRILED_EN_CTL') & 0xff, ldef('RGB_LED_EN_CTL'))
+check('R11 source is the phone supply', rconst('SRC_VPH_PWR'), int(re.search(r'RGB_LED_SOURCE_VPH_PWR\s+(0x[0-9a-f]+)', leds).group(1), 0))
+check('R11 source mask', rconst('SRC_MASK'), int(re.search(r'RGB_LED_SRC_MASK\s+(0x[0-9a-f]+)', leds).group(1), 0))
+check('R11 colours', True, all(x in leds for x in ['RGB_LED_ENABLE_RED\t\t0x80', 'RGB_LED_ENABLE_GREEN\t\t0x40', 'RGB_LED_ENABLE_BLUE\t\t0x20']))
+check('R11 rgb_set order: pwm_config, enable bit, pwm_enable', True, bool(re.search(r'pwm_config\(.*?RGB_LED_EN_CTL\(led->base\),\s*led->rgb_cfg->enable, led->rgb_cfg->enable\);.*?pwm_enable\(', leds[leds.index('static int qpnp_rgb_set'):], re.S)))
+check('crate never writes the ATC register 0xd047', True, '0xd047' not in re.sub(r'//.*', '', rs).replace('write_allowed', ''))
 # Haptics registers (R11), relative to the block base.
 for rust, c in [('HAP_STATUS', 'HAP_STATUS_1_REG\\(chip\\)'), ('HAP_EN_CTL', 'HAP_EN_CTL_REG\\(chip\\)'), ('HAP_CFG1', 'HAP_CFG1_REG\\(chip\\)'),
                 ('HAP_SEL', 'HAP_SEL_REG\\(chip\\)'), ('HAP_VMAX', 'HAP_VMAX_CFG_REG\\(chip\\)'), ('HAP_RATE', 'HAP_RATE_CFG1_REG\\(chip\\)'),
@@ -84,5 +100,5 @@ print(f'{len(rows) - len(bad)} of {len(rows)} comparisons match')
 if a.record:
     if a.record.exists():
         sys.exit('record exists; choose a new name')
-    a.record.write_text(json.dumps({'lpg_sha256': hashlib.sha256(a.lpg.read_bytes()).hexdigest(), 'haptics_sha256': hashlib.sha256(a.haptics.read_bytes()).hexdigest(), 'rows': rows, 'pass': not bad}, indent=1) + '\n')
+    a.record.write_text(json.dumps({'pwm_sha256': hashlib.sha256(a.pwm.read_bytes()).hexdigest(), 'leds_sha256': hashlib.sha256(a.leds.read_bytes()).hexdigest(), 'lpg_sha256': hashlib.sha256(a.lpg.read_bytes()).hexdigest(), 'haptics_sha256': hashlib.sha256(a.haptics.read_bytes()).hexdigest(), 'rows': rows, 'pass': not bad}, indent=1) + '\n')
 sys.exit(1 if bad else 0)

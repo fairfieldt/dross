@@ -240,9 +240,11 @@ struct Control {
     stray: [u32; 2],
     pins: [u64; 4],
     last_pulse_end: u64,
+    /// TRILED source select as found, restored when the LED goes fully off.
+    led_source: Option<u8>,
 }
 static CONTROL: Mutex<Control> =
-    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
+    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0, led_source: None });
 
 pub(crate) fn control_admitted() -> bool {
     SERVICE.lock().state != State::Absent
@@ -454,9 +456,20 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
         (c::PROFILE_LED, c::LED_SET) => {
             let ch = *controls::LedChannel::ALL.get(a as usize).ok_or(Error::InvalidArgs)?;
             let duty = u16::try_from(b).map_err(|_| Error::InvalidArgs)?;
+            if duty != 0 && control.led_source.is_none() {
+                // R11 `qpnp_rgb_init`: the TRILED draws from the phone supply. Remember what was there.
+                let old = controls::led_source(arbiter, controls::LED_SOURCE_PHONE_SUPPLY).map_err(ctl_failure)?;
+                control.led_source = Some(old);
+            }
             controls::led_set(arbiter, ch, duty).map_err(ctl_failure).map(|r| r.ctl as u64 | (r.triled as u64) << 8)
         }
-        (c::PROFILE_LED, c::LED_ALL_OFF) => controls::led_all_off(arbiter).map_err(ctl_failure).map(|_| 0),
+        (c::PROFILE_LED, c::LED_ALL_OFF) => {
+            let off = controls::led_all_off(arbiter).map_err(ctl_failure);
+            if let Some(old) = control.led_source.take() {
+                controls::led_source(arbiter, old).map_err(ctl_failure)?;
+            }
+            off.map(|_| 0)
+        }
         (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
             if a > 0xff || b == 0 || b > controls::HAP_MAX_MS as u64 {
                 return Err(Error::InvalidArgs);
