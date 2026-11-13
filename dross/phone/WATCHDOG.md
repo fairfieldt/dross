@@ -183,3 +183,22 @@ The recorded disassembly and original-word checks are in
 `stock-reset-binary.json`. Stock convention probe queries availability of
 `0x82000601` with 64-bit A0 `0xc2000601`; generic Linux 6.12 instead queries
 `0x02000601`. Keep this firmware distinction explicit during qualification.
+
+## Normal use
+
+Everything above is the probe rule, for finite test images: only the operation in flight pets, so a boot that stops
+making progress ends in the bite. An image someone uses is not a probe. `build_enchilada.py --probe-watchdog
+--normal-use` adds `/chosen dross,watchdog-kernel-feed`: the guard is armed and checked exactly as before, which the
+touch, PMIC and power services need, and the kernel also pets it from its timer interrupt
+(`qcom_watchdog_runtime::kernel_feed`), on whichever CPU takes it, no sooner than 2 s after the last pet and under the
+same readback rules. The scheduler keeps a timer deadline for it. The boot then needs no cable, no session and has no
+end; `phone/shell_image.py` builds its images this way.
+
+What this gives up is stated above: a CPU stuck in the secure world no longer ends the boot while another CPU's timer
+runs. A kernel that takes no timer interrupt anywhere, or a guard that faults (a changed register, a counter off its
+rate), is still not fed and still resets. For anything else the way out is the PMIC's own power-key reset, which Dross
+never configures or touches: the live PON registers enable power-alone reset at 10.256 s then 2 s
+(`results/oneplus-6/port-20261111/buttons/resin-sources-1.md`). It has not been tried under Dross.
+
+Host model: `cargo test --manifest-path driver/adreno630/Cargo.toml --test watchdog-runtime` (the two normal-use cases).
+No phone has run it yet.
