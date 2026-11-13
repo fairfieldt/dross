@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Measures hallow's USB devices from the host during a native session: a download over the wired USB Ethernet and a
+read of a file on the USB disk, timed with the guest's own clock. The disk is only read.
+
+  usb-throughput.py --ticket ID --out results/.../throughput.json [--megabytes N] [--disk-file PATH] [--command CMD]
+
+Runs under an active hallow lease, while capture-network.py has the desktop up. --command only runs CMD in the guest
+and prints what it wrote, to find a file to read. The download is served from this host's address on hallow's network,
+for the length of the run."""
+import argparse, functools, http.server, json, re, socket, subprocess, threading, time
+from pathlib import Path
+
+GUEST = '192.168.0.206'
+CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
+
+
+def ssh(ticket, script, timeout):
+    command = ['gpuq', '--on', 'hallow', 'run', str(ticket), '--', 'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+               '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'AddKeysToAgent=no', '-o', 'ServerAliveInterval=2',
+               '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
+               '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client'),
+               f'root@{GUEST}', script]
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+
+class Zeros(http.server.BaseHTTPRequestHandler):
+    """One body of zeros: the link is measured, not this host's disk."""
+    def __init__(self, size, *args):
+        self.size = size
+        super().__init__(*args)
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Length', str(self.size))
+        self.end_headers()
+        chunk = bytes(1 << 20)
+        try:
+            for _ in range(self.size >> 20):
+                self.wfile.write(chunk)
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+def interval(text, name):
+    """Seconds between the guest's two uptime stamps around a step."""
+    stamps = dict(re.findall(rf'^USBT ({name}[01]) ([0-9.]+)$', text, re.M))
+    if len(stamps) != 2:
+        return None
+    return float(stamps[name + '1']) - float(stamps[name + '0'])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--ticket', type=int, required=True)
+    parser.add_argument('--out', type=Path)
+    parser.add_argument('--megabytes', type=int, default=128)
+    parser.add_argument('--disk-file', help='a file on the USB disk, at least --megabytes long, as the guest names it')
+    parser.add_argument('--command')
+    args = parser.parse_args()
+    if args.command:
+        result = ssh(args.ticket, args.command, 60)
+        print(result.stdout, end='')
+        raise SystemExit(result.returncode)
+    if not args.out or args.out.exists() or 'results' not in args.out.resolve().parts:
+        parser.error('--out must be a new file under results/')
+    # The address this host uses to reach the guest; the guest has no other way to us.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((GUEST, 9))
+        host = probe.getsockname()[0]
+    size = args.megabytes << 20
+    server = http.server.ThreadingHTTPServer((host, 0), functools.partial(Zeros, size))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f'http://{host}:{server.server_address[1]}/zeros'
+    script = f'''b=/bin/busybox
+stamp() {{ IFS=' ' read -r up idle < /proc/uptime; printf 'USBT %s %s\\n' "$1" "$up"; }}
+stamp net0
+$b wget -q -O /dev/null {url}
+printf 'USBT net-status %s\\n' $?
+stamp net1
+'''
+    if args.disk_file:
+        script += f'''stamp disk0
+$b dd if='{args.disk_file}' of=/dev/null bs=1048576 count={args.megabytes} 2>&1
+printf 'USBT disk-status %s\\n' $?
+stamp disk1
+'''
+    started = time.time()
+    result = ssh(args.ticket, script, 300)
+    server.shutdown()
+    text = result.stdout
+    record = {'megabytes': args.megabytes, 'host_seconds': time.time() - started, 'ssh_status': result.returncode,
+              'guest_output': text, 'guest_errors': result.stderr[-2000:], 'url': url}
+    for name, status in (('net', 'net-status'), ('disk', 'disk-status')):
+        seconds = interval(text, name)
+        ok = re.search(rf'^USBT {status} 0$', text, re.M) is not None
+        if name == 'disk':
+            copied = re.search(r'^(\d+)\+0 records in$', text, re.M)
+            ok = ok and copied is not None and int(copied[1]) == args.megabytes
+        if seconds and ok:
+            record[name] = {'seconds': seconds, 'megabytes_per_second': args.megabytes / seconds,
+                            'megabits_per_second': args.megabytes * 8 * 1.048576 / seconds}
+    record['passed'] = 'net' in record and ('disk' in record or not args.disk_file)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(record, indent=2) + '\n')
+    print(json.dumps({k: record.get(k) for k in ('net', 'disk', 'passed')}, indent=2))
+    raise SystemExit(0 if record['passed'] else 1)
+
+
+if __name__ == '__main__':
+    main()
