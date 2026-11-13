@@ -1861,6 +1861,10 @@ impl Memory {
             let phys = self.page_phys((at / PAGE) as usize);
             let zero = phys == 0 && self.paged;
             let dst = &mut buf[done..done + n];
+            // Chosen before the window opens, as in `write`: only the leaf copy runs inside it.
+            let src = if zero { core::ptr::null() }
+                else if self.is_dma_noncached() { crate::dma_noncached::alias(phys + at % PAGE) as *const u8 }
+                else { mem::virt(phys + at % PAGE) as *const u8 };
             {
                 // Only emitted leaf memcpy/memset runs while F is open.
                 #[cfg(target_arch="aarch64")]
@@ -1868,8 +1872,6 @@ impl Memory {
                 if zero {
                     dst.fill(0);
                 } else {
-                    let src = if self.is_dma_noncached() { crate::dma_noncached::alias(phys + at % PAGE) }
-                        else { mem::virt(phys + at % PAGE) } as *const u8;
                     // SAFETY: inside one page of this object, through its matching kernel alias, and the checked
                     // output slice.
                     unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
