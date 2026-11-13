@@ -103,7 +103,6 @@ class BenchBuilder(unittest.TestCase):
             put(root / 'toolchain/target/modules/x86_64/vulkan-radv')
             for name in desktop.FONTS:
                 put(root / 'desktop/fonts' / name)
-            put(root / 'desktop/oscar/apps.conf')
             put(root / 'unix/target/native/x86_64-unknown-none/release/unix-netd')
             put(root / 'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
             put(root / 'unix/target/src/busybox-1.37.0/busybox')

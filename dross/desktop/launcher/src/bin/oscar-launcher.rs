@@ -10,7 +10,8 @@
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
-//! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
+//! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
+//! (desktop/oscar/catalog.toml), used where nothing was shipped.
 //! See `tools/ship.py`.
 #![no_std]
 #![no_main]
@@ -349,6 +350,10 @@ struct Desktop<'a> {
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
+    /// The commands last logged as listed, so a change in the list shows in the log once.
+    listed: String,
+    /// What the list has that this machine can't run, by command.
+    hidden: String,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -581,10 +586,27 @@ impl Desktop<'_> {
             .ok()
     }
 
-    /// Finds out what can be started: the list on the disk, or else what's built in.
+    /// Finds out what can be started, and logs the list when it changes.
     fn refresh(&mut self) {
-        // A full image supplies its app list with the matching program modules.
-        let bundled = self.b.handle("apps").and_then(|memory| {
+        self.load();
+        let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
+        if listed != self.listed {
+            println!("launcher: lists {listed}");
+            if !self.hidden.is_empty() {
+                println!("launcher: hides {} (no GPU)", self.hidden);
+            }
+            self.listed = listed;
+        }
+    }
+
+    /// What can be started: the image's list, the list on the disk, or else what's built in.
+    fn load(&mut self) {
+        // A list shipped to the running machine (tools/ship.py --apps) comes first, so a new app shows without a new
+        // image; then the one a full image supplies with its program modules.
+        let shipped = self
+            .read_shipped("apps.conf")
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let bundled = || self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
             if size > 64 << 10 {
                 return None;
@@ -598,20 +620,16 @@ impl Desktop<'_> {
                 .ok()
                 .map(|text| String::from(text.trim_end_matches('\0')))
         });
-        if let Some(text) = bundled.or_else(|| {
-            self.read_shipped("apps.conf")
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-        }) {
-            self.available = text
+        if let Some(text) = shipped.or_else(bundled) {
+            // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
+            let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
+            let (available, hidden): (Vec<App>, Vec<App>) = text
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
-                .filter(|e| {
-                    e.command != "quake-wgpu"
-                        || self.b.value("gpu-hardware") == Some("1")
-                        || self.b.value("gpu-software") == Some("1")
-                })
-                .collect();
+                .partition(|e| e.command != "quake-wgpu" || gpu);
+            self.available = available;
+            self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -1339,6 +1357,8 @@ fn main(bootstrap: Handle) -> i32 {
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
+        listed: String::new(),
+        hidden: String::new(),
     };
     desktop.refresh();
     desktop.publish();
