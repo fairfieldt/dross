@@ -14,6 +14,7 @@ pub struct Ethernet {
     pub dropped_rx: u64,
     arp: crate::ethernet_diag::Witness,
     stats: Stats,
+    announce: crate::announce::Announcer,
 }
 /// Five-second traffic counters, logged while there is traffic or a stall.
 #[derive(Default)]
@@ -54,6 +55,7 @@ impl Ethernet {
             dropped_rx: 0,
             arp: crate::ethernet_diag::Witness::default(),
             stats: Stats::default(),
+            announce: crate::announce::Announcer::default(),
         })
     }
     /// Sends a frame that isn't the stack's. Dropped if the queue is full: its sender retransmits.
@@ -156,7 +158,26 @@ impl Ethernet {
         let filled = self.tx.len() == MAX_TX;
         self.flush()?;
         more |= filled && self.tx.len() < MAX_TX;
+        let interface = engine.interface_on(self.link);
+        self.announce.observe(
+            self.info.link.up && interface.is_some_and(|i| i.up),
+            interface.map_or([0; 4], |i| i.address),
+            now,
+        );
+        if let Some(address) = self.announce.due(sys::clock()) {
+            sys::log(&alloc::format!(
+                "netd: NIC {:02x?} announced {address:?} ({} of {})",
+                self.info.mac,
+                self.announce.sent(),
+                crate::announce::COUNT
+            ));
+            self.send(crate::announce::frame(self.info.mac, address))?;
+        }
         Ok(more)
+    }
+    /// When this link next needs service without traffic: a scheduled address announcement.
+    pub fn deadline(&self) -> u64 {
+        self.announce.deadline().unwrap_or(u64::MAX)
     }
     fn flush(&mut self) -> Result<(), Error> {
         if !self.info.link.up {

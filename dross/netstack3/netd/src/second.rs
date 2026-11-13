@@ -131,7 +131,11 @@ impl Second {
         }
     }
     pub fn deadline(&self) -> u64 {
-        self.manager.as_ref().map_or(u64::MAX, Manager::deadline)
+        let announce = match &self.state {
+            State::Ready(nic) => nic.deadline(),
+            _ => u64::MAX,
+        };
+        self.manager.as_ref().map_or(u64::MAX, Manager::deadline).min(announce)
     }
     pub fn wait(&mut self, queue: Handle, delivered: &[u64], rearm: &mut Vec<u64>) -> Result<(), Error> {
         use dross_abi::event::{PEER_CLOSED, READABLE};
