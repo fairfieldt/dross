@@ -3,6 +3,7 @@
 //! Bootstrap: `window`, and values `width` and `height`. The argument `-basedir` says where the player's data is.
 #[path = "../../quake/src/bin/oscar-quake/platform.rs"]
 mod platform;
+mod audio;
 
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::Window;
