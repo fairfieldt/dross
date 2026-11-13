@@ -349,6 +349,7 @@ NATIVE_CARGO = {
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
     'oscar-camera-view': ['-p', 'oscar-camera-view', '--features', 'app', '--bin', 'oscar-camera-view'],
+    'oscar-recorder': ['-p', 'oscar-recorder', '--features', 'app', '--bin', 'oscar-recorder'],
     'oscar-rag': ['-p', 'oscar-rag', '--no-default-features', '--features', 'app', '--bin', 'oscar-rag'],
 }
 LINUX_CARGO = {
