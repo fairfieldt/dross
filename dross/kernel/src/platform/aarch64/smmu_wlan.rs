@@ -6,7 +6,7 @@
 //! re-read before the first write, readback, the bank's own TLBIALL+SYNC after
 //! its CBAR carries the new VMID, the SMR published last, and a final check that
 //! only the chosen rows changed. Writes happen in smmu.rs `install`.
-use super::{Binding, Group, PAGE, Prepared, Table, apps_profile_owner, handoff_error, inventory, model, stream_control};
+use super::{Binding, Group, Master, PAGE, Prepared, Table, apps_profile_owner, handoff_error, inventory, master_quiescent, model, stream_control};
 use dross_abi::Error;
 #[cfg(test)]
 use crate::smmu_test_io as io;
@@ -61,8 +61,14 @@ pub(super) fn choose_wlan(s: &inventory::Snapshot, stream: u32, mask: u32, exclu
 }
 pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) -> Result<Prepared, Error> {
     let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
-    // Same caller custody as the Apps/UFS handoff: the current process owns the UFS lease.
-    apps_profile_owner(peer)?;
+    if group.master == Master::Usb {
+        // A user-owned bank: the caller holds the USB lease and the controller
+        // is halted; the Apps/UFS domain may belong to any process.
+        master_quiescent(group)?;
+    } else {
+        // Same caller custody as the Apps/UFS handoff: the current process owns the UFS lease.
+        apps_profile_owner(peer)?;
+    }
     let ufs_bank = peer.active.lock().as_ref().map(|b| b.bank).ok_or(Error::Busy)?;
     let snapshot = observe_twice(base)?;
     let (bank, smr, vmid) = choose_wlan(&snapshot, group.scope.stream, group.scope.mask, ufs_bank).inspect_err(|e| {

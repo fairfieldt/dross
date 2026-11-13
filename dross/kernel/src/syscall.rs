@@ -1788,6 +1788,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::USB_SESSION_STEP => {
+            if a.iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            #[cfg(target_arch = "aarch64")]
+            { crate::board::qcom_power::usb_session_step(&p) }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
         sys::ADSP_SPEAKER_TONE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
@@ -1982,6 +1989,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 match crate::iommu::platform_power_profile(a[1])? {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
                 return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));

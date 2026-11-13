@@ -27,7 +27,12 @@ def main():
     p.add_argument('--modem-session-seconds', type=int, metavar='N',
                    help='Let completed modem serve steps pet the probe watchdog for N s '
                         '(1-60; needs --probe-watchdog)')
+    p.add_argument('--usb-session-ms', type=int,
+                   help='with --probe-watchdog: allow a USB session this long (/chosen dross,usb-session-ms); '
+                        'the kernel refuses more than 600000')
     a = p.parse_args()
+    if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
+        p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
     modules = []
@@ -53,6 +58,8 @@ def main():
         if chosen is None:
             p.error('adapted board tree has no /chosen node')
         chosen.set('dross,native-probe-watchdog', b'')
+    if a.usb_session_ms is not None:
+        chosen.set('dross,usb-session-ms', a.usb_session_ms.to_bytes(4, 'big'))
     if a.modem_session_seconds is not None:
         # The kernel allows up to 30 min; a phone boot here is kept to 60 s from
         # modem start, and the watchdog still bites 18 s after the last pet.

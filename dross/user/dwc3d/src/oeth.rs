@@ -1,4 +1,5 @@
 //! The OETH front end (unix/ethernet/PROTOCOL.md): the loop in virtiod's `net.rs`, over a `Channel` so it can run in a test.
+use crate::descriptors::Class;
 use crate::gadget::Driver;
 use crate::{Bus, Error};
 use alloc::{collections::VecDeque, vec::Vec};
@@ -56,7 +57,7 @@ impl Front {
         let mut moved = self.report_link(driver);
         // Host to netd: a frame stays in its buffer while the queue is full, so the controller runs out of buffers and NAKs.
         while self.outgoing.len() < QUEUE_LIMIT {
-            let Some(()) = driver.receive(&mut self.frame) else { break };
+            let Some(()) = driver.receive(Class::Ecm, &mut self.frame) else { break };
             moved = true;
             if !self.frame.is_empty() {
                 self.outgoing.push_back(encode(Packet::Frame(&self.frame)).unwrap());
@@ -78,7 +79,7 @@ impl Front {
         for _ in 0..CHANNEL_BUDGET {
             let up = driver.link().up;
             // A frame this long needs the most lines, so this also covers a frame needing a zero-length packet after it.
-            if up && !driver.can_send(1024) {
+            if up && !driver.can_send(Class::Ecm, 1024) {
                 break;
             }
             let length = match channel.receive(&mut self.packet) {
@@ -89,7 +90,7 @@ impl Front {
             let Ok(Packet::Frame(frame)) = decode(&self.packet[..length]) else { return Err(Error::BadPacket) };
             moved = true;
             if up {
-                driver.send(frame);
+                driver.send(Class::Ecm, frame);
             } else {
                 self.dropped += 1;
             }

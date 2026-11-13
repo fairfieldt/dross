@@ -34,6 +34,7 @@ struct Hooks {
     fail_guard_at: Option<usize>,
     fail_complete: bool,
     deny_owner: bool,
+    deny_usb_owner: bool,
     fault_on_write: Option<u64>,
 }
 static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
@@ -53,6 +54,9 @@ mod board {
     pub mod qcom_power {
         pub fn require_ufs_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
             if crate::hooks().lock().unwrap().deny_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
+        }
+        pub fn require_usb_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
+            if crate::hooks().lock().unwrap().deny_usb_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
         }
     }
     pub struct UfsHandoffGuard;
@@ -867,5 +871,79 @@ fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
     hooks().lock().unwrap().events.clear();
     assert!(smmu::Domain::new_wlan().is_err());
     assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))));
+    drop(ufs);
+}
+
+/// The USB lease holder's bank: GCC shows the USB power domain and branches on,
+/// the core reports halted, and the caller holds the lease.
+fn usb_powered_and_halted() {
+    write(0x10f008, 1 << 16);
+    write(0x17d038, 1 << 31);
+    for branch in [0x10f00c, 0x10502c, 0x18201c] {
+        write(branch, 1);
+    }
+    write(0x0a60c70c, 1 << 22);
+}
+fn open_usb() -> Result<smmu::Domain, Error> {
+    let id = smmu::register_usb()?;
+    smmu::Domain::new_platform(id & !(1 << 63))
+}
+#[test]
+fn usb_bank_is_a_private_bank_for_the_lease_holder_with_its_smr_last() {
+    let _guard = setup();
+    assert_eq!(smmu::register_usb().err(), Some(Error::NotSupported), "needs the Apps/UFS group");
+    smmu::register_ufs(scope()).unwrap();
+    let id = smmu::register_usb().unwrap();
+    assert_eq!(smmu::platform_power_profile(id & !(1 << 63)), Ok(smmu::PlatformPowerProfile::Usb));
+    usb_powered_and_halted();
+    assert!(matches!(open_usb(), Err(Error::Busy)), "no Apps/UFS domain installed yet");
+    let ufs = open().unwrap();
+    hooks().lock().unwrap().events.clear();
+    let usb = open_usb().unwrap();
+    let events = trace();
+    let writes: Vec<(u64, u64)> =
+        events.iter().filter_map(|e| if let Event::Write(p, v) = e { Some((*p, *v)) } else { None }).collect();
+    // As for WLAN on the same recorded namespace: bank 4, SMR6, VMID1; stream 0x740 mask 0.
+    assert_eq!(writes[0], (0x15001810, 1), "CBA2R.VA64 first");
+    assert_eq!(writes[1], (0x15001010, 0x1f301), "CBAR stage1 with VMID1");
+    let s2cr = event_at(&events, Event::Write(0x15000c18, (2 << 24) | 4));
+    let smr = event_at(&events, Event::Write(0x15000818, (1 << 31) | 0x740));
+    assert!(s2cr < smr);
+    for (p, _) in &writes {
+        let o = p - 0x15000000;
+        assert!([0x818, 0xc18, 0x1010, 0x1810].contains(&o) || (0x44000..0x45000).contains(&o), "write {o:#x}");
+    }
+    let m = std::sync::Arc::new(memory::Memory::new(2));
+    usb.map(m.clone(), 0, 8192, 0x100000, dma::READ | dma::WRITE).unwrap();
+    assert_eq!(usb.unmap(0x100000, 8192), Err(Error::Busy), "the controller may still own it");
+    drop(usb);
+    drop(m);
+    drop(ufs);
+}
+#[test]
+fn usb_bank_refuses_without_writing_unless_powered_halted_and_leased() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_usb().unwrap();
+    let ufs = open().unwrap();
+    let cases: [(&str, fn()); 5] = [
+        ("no USB lease", || hooks().lock().unwrap().deny_usb_owner = true),
+        ("power domain off", || write(0x10f008, 0)),
+        ("TBU off", || write(0x17d038, 0)),
+        ("master clock off", || write(0x10f00c, 1 << 31 | 1)),
+        ("controller running", || write(0x0a60c70c, 0)),
+    ];
+    for (name, break_it) in cases {
+        usb_powered_and_halted();
+        hooks().lock().unwrap().deny_usb_owner = false;
+        break_it();
+        hooks().lock().unwrap().events.clear();
+        assert!(open_usb().is_err(), "{name}");
+        assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))), "{name} wrote");
+    }
+    // And with everything in place it installs.
+    usb_powered_and_halted();
+    hooks().lock().unwrap().deny_usb_owner = false;
+    drop(open_usb().unwrap());
     drop(ufs);
 }
