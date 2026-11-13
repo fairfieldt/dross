@@ -225,4 +225,4 @@ unless = "browser"
 reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
 
 [platforms.five.exceptions.tray]
-reason = "rv-desktop's session gives the launcher no status services yet, so the tray would have nothing to show."
+reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."

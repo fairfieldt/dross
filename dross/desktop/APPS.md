@@ -51,7 +51,7 @@ What isn't the catalog's own app, and why:
 | Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
 | Browser | deck, indite, five | Servo is built only for AArch64 so far. |
 | Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |
-| Tray | five | rv-desktop's session gives the launcher no status services yet. |
+| Tray | five | Not yet built or run for RISC-V. |
 
 Rag (`oscar-rag`, tasks #2047 and #2048) isn't in the catalog yet: it isn't on main. It gets one entry when it lands.
 
