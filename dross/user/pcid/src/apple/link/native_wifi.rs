@@ -85,6 +85,8 @@ struct WifiBus<'a> {
     config: u64,
     /// The root port's registers, for its MSI doorbell; None leaves MSI off.
     msi_port: Option<u64>,
+    /// First bring-up only: pause at each step so the log reader keeps up.
+    pause: bool,
     regs: &'a Window,
     tcm: &'a Window,
 }
@@ -170,7 +172,9 @@ impl Bus for WifiBus<'_> {
     }
     fn step(&mut self, what: &str) {
         println!("wifi: step {what}");
-        dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        if self.pause {
+            dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        }
     }
 }
 
@@ -277,7 +281,7 @@ impl<P: PinCtrl> Native<P> {
             io::read32(wifi + 4) & 0xffff
         );
         let msi_port = self.wifi_irq.is_some().then_some(port);
-        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
+        let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -416,12 +420,18 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
             self.root_saved[i] = io::read32(self.root + offset);
         }
         let deadline = sys::clock() + 1_900_000_000;
-        link::Engine::new(&mut *self.native)
+        let result = link::Engine::new(&mut *self.native)
             .power_off(deadline)
-            .map_err(|f| alloc::format!("{:?} in {:?}", f.fault, f.phase))
+            .map_err(|f| alloc::format!("{:?} in {:?}", f.fault, f.phase));
+        dross_rt::thread::sleep(Duration::from_millis(10));
+        println!("apple-pcie-link: Wi-Fi off: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
+        result
     }
     fn power_on(&mut self) -> Result<pcie::Device<WifiBus<'a>>, alloc::string::String> {
         let started = sys::clock();
+        println!("apple-pcie-link: Wi-Fi on: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
         let link_ns = link::Engine::new(&mut *self.native)
             .relink(started + 1_900_000_000)
             .map_err(|f| alloc::format!("relink {:?} in {:?}", f.fault, f.phase))?;
@@ -447,16 +457,31 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
             io::write32(self.port + apple::RID2SID as u64 + 4 * self.slot, (1 << 31) | 0x100);
             io::device_fence();
         }
-        let id = io::read32(self.config);
-        if id & 0xffff != 0x14e4 {
-            return Err(alloc::format!("Wi-Fi function ID {id:#x} after relink"));
-        }
+        // The function must answer before anything else touches it.
+        let mut tries = 0;
+        let id = loop {
+            let id = io::read32(self.config);
+            if id & 0xffff == 0x14e4 {
+                break id;
+            }
+            tries += 1;
+            if tries == 100 {
+                return Err(alloc::format!("Wi-Fi function silent 1 s after relink (link {:#x})", io::read32(self.port + 0x208)));
+            }
+            dross_rt::thread::sleep(Duration::from_millis(10));
+        };
+        let link = io::read32(self.port + 0x208);
+        println!("apple-pcie-link: Wi-Fi function {id:#x} answered {} ms after relink (link {link:#x})", tries * 10);
         for (offset, value) in WIFI_ENDPOINT {
             io::write32(self.config + offset, value);
             io::device_fence();
         }
         // SAFETY: the owned Wi-Fi ECAM page; memory decode and bus mastering.
         unsafe { command_store(self.config + 4, 6) };
+        // Bluetooth's set-up after Wi-Fi's, so the root window covers both.
+        if !CHIP.restore(self.port, self.root) {
+            println!("apple-pcie-link: Wi-Fi power on: Bluetooth set-up failed");
+        }
         // The chip was off: nothing reads the region, and the driver starts from zero.
         // SAFETY: the owned DMA mapping, DMA_BYTES long.
         unsafe { core::ptr::write_bytes(self.dma as *mut u8, 0, DMA_BYTES as usize) };
@@ -464,6 +489,7 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         let bus = WifiBus {
             config: self.config,
             msi_port: self.msi.then_some(self.port),
+            pause: false,
             regs: self.regs,
             tcm: self.tcm,
         };

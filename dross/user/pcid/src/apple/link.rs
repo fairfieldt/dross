@@ -131,7 +131,12 @@ pub enum Register {
     PhyControl,
     MsiConfig,
     RootBusNumbers,
+    /// PORT_INTSTAT: link up/down events (write one to clear).
+    Interrupts,
 }
+/// PORT_INT_LINK_UP and PORT_INT_LINK_DOWN in PORT_INTSTAT.
+pub const LINK_UP_EVENT: u32 = 1 << 12;
+pub const LINK_EVENTS: u32 = (1 << 12) | (1 << 14);
 impl Register {
     pub const fn location(self) -> (Page, u16) {
         match self {
@@ -145,6 +150,7 @@ impl Register {
             Self::PhyControl => (Page::Phy, 4),
             Self::MsiConfig => (Page::Port, 0x124),
             Self::RootBusNumbers => (Page::Root, 0x18),
+            Self::Interrupts => (Page::Port, 0x100),
         }
     }
 }
@@ -165,9 +171,9 @@ pub enum Action {
     AllowAppClockGating,
     StartLtssm,
     NumberRootBus { before: u32 },
-    /// Power cycle only: clear PORT_PERST_OFF, then stop the LTSSM.
-    AssertPortReset,
+    /// Power cycle only: stop the LTSSM; clear the link events.
     StopLtssm,
+    ClearLinkEvents,
 }
 impl Action {
     pub const fn register(self) -> Register {
@@ -176,8 +182,9 @@ impl Action {
             Self::AccessPhy | Self::FinishPhyAccess => Register::PhyControl,
             Self::RequestRef0 | Self::RequestRef1 | Self::EnablePhyRef => Register::PhyConfig,
             Self::EnablePortRef | Self::AllowRefClockGating => Register::RefClock,
-            Self::ReleasePortReset | Self::AssertPortReset => Register::Reset,
+            Self::ReleasePortReset => Register::Reset,
             Self::StartLtssm | Self::StopLtssm => Register::Ltssm,
+            Self::ClearLinkEvents => Register::Interrupts,
             Self::NumberRootBus { .. } => Register::RootBusNumbers,
         }
     }
@@ -193,8 +200,8 @@ impl Action {
             Self::EnablePhyRef => previous | (1 << 9) | (1 << 10),
             Self::AllowRefClockGating | Self::AllowAppClockGating => previous & !(1 << 8),
             Self::StartLtssm => 1,
-            Self::AssertPortReset => previous & !1,
             Self::StopLtssm => 0,
+            Self::ClearLinkEvents => LINK_EVENTS,
             Self::NumberRootBus { .. } => (previous & 0xff000000) | ROOT_BUS_NUMBERS,
         }
     }
@@ -504,8 +511,9 @@ impl<H: Hardware> Engine<H> {
         self.run(deadline).map_err(|fault| self.failure(fault))
     }
     /// After a completed bring-up, power the group off: endpoint reset (AP166
-    /// PERST, then PORT_PERST_OFF clear), LTSSM stopped, rail low. The SoC
-    /// side stays: PMGR domain, app clock and refclk, RID2SID, MSI and DART.
+    /// PERST), LTSSM stopped, rail low. The SoC side stays: PMGR domain, app
+    /// clock and refclk, PORT_PERST_OFF (clearing it resets the root complex,
+    /// as run 22 showed, and Linux never clears it), RID2SID, MSI and DART.
     /// The caller has stopped every function's DMA first.
     pub fn power_off(&mut self, deadline: u64) -> Result<(), Failure> {
         if self.used {
@@ -526,7 +534,6 @@ impl<H: Hardware> Engine<H> {
         if !gpio.bank_active_stable || !gpio.asserted {
             return Err(Fault::Reset);
         }
-        self.apply(Action::AssertPortReset, deadline)?;
         self.apply(Action::StopLtssm, deadline)?;
         self.phase = Phase::Radio;
         let radio = self.checked(deadline, |h| h.ensure_radio_off(deadline))?;
@@ -570,7 +577,9 @@ impl<H: Hardware> Engine<H> {
         if !gpio.bank_active_stable || !gpio.asserted {
             return Err(Fault::Reset);
         }
-        self.apply(Action::ReleasePortReset, deadline)?;
+        if self.checked(deadline, |h| h.read(Register::Reset))? & 1 == 0 {
+            self.apply(Action::ReleasePortReset, deadline)?;
+        }
         let gpio = self.checked(deadline, |h| h.deassert_reset(deadline))?;
         if !gpio.bank_active_stable || gpio.asserted {
             return Err(Fault::Reset);
@@ -580,8 +589,27 @@ impl<H: Hardware> Engine<H> {
         self.phase = Phase::Ready;
         self.poll(Register::Status, 1, 0, READY_NS, deadline)?;
         self.phase = Phase::Training;
-        self.apply(Action::StartLtssm, deadline)?;
-        self.poll(Register::LinkStatus, 1, 4, LINK_NS, deadline)?;
+        // The port's link bit can still show the old link (runs 23-24). As
+        // Linux's resume does, require a fresh link-up event, retrying the
+        // LTSSM on a link-down or no event, then give the functions 100 ms.
+        let mut up = false;
+        for _ in 0..3 {
+            self.apply(Action::StopLtssm, deadline)?;
+            self.apply(Action::ClearLinkEvents, deadline)?;
+            self.apply(Action::StartLtssm, deadline)?;
+            let events = self.wait_events(LINK_NS, deadline)?;
+            if events & LINK_EVENTS == LINK_UP_EVENT
+                && self.checked(deadline, |h| h.read(Register::LinkStatus))? & 5 == 1
+            {
+                up = true;
+                break;
+            }
+        }
+        if !up {
+            return Err(Fault::LiveLink);
+        }
+        self.apply(Action::ClearLinkEvents, deadline)?;
+        self.pause(CONFIG_WAIT_NS, deadline)?;
         let after = self.port(deadline)?;
         if after.block().is_some() {
             return Err(Fault::Hardware);
@@ -639,6 +667,19 @@ impl<H: Hardware> Engine<H> {
             return Err(Fault::Hardware);
         }
         Ok(())
+    }
+    /// Link events seen within `span`, or 0 when none came.
+    fn wait_events(&mut self, span: u64, deadline: u64) -> Result<u32, Fault> {
+        let until = self.time(deadline)?.saturating_add(span).min(deadline);
+        loop {
+            let events = self.checked(deadline, |h| h.read(Register::Interrupts))? & LINK_EVENTS;
+            let now = self.time(deadline)?;
+            if events != 0 || now >= until {
+                return Ok(events);
+            }
+            let next = now.saturating_add(POLL_NS).min(until);
+            self.checked(deadline, |h| h.wait_until(next))?;
+        }
     }
     fn poll(
         &mut self,
