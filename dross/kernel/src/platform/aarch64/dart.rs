@@ -192,6 +192,14 @@ impl LegacyDomain {
             stream.flush()?;
             assert_eq!(io::read32(stream.base + 0x1000 + stream.sid as u64 * 4), 1, "DART translation/bypass state");
         }
+        if matches!(domain.group.master, Master::Isp { .. }) {
+            // Freshly powered: clear whatever error state the DARTs came up with before their interrupt is enabled.
+            for stream in &domain.streams {
+                io::write32(stream.base + 0x100, io::read32(stream.base + 0x100));
+                io::write32(stream.base + 0x1c0, u32::MAX);
+                io::write32(stream.base + 0x104, 0);
+            }
+        }
         for &(physical, len, iova) in &domain.group.firmware {
             domain.map_firmware(physical, len, iova)?;
             crate::println!("dart: device group {device} maps firmware memory {physical:#x}+{len:#x} at {iova:#x}");
@@ -388,14 +396,21 @@ pub fn handle_fault(source: u32) -> bool {
     let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| io::read32(mem::map_mmio(base, 0x4000) + 0x100) & (1 << 31) != 0);
     let any = sharing.iter().any(|g| flagged(g));
     for group in sharing.into_iter().filter(|g| !any || flagged(g)) {
-        group.failed.store(true, Ordering::Release);
+        let first = !group.failed.swap(true, Ordering::AcqRel);
         for &(base, sid) in &group.streams {
             let base = mem::map_mmio(base, 0x4000);
             let error = io::read32(base + 0x100);
             let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
             Stream { base, sid }.disable();
-            io::write32(base + 0x100, 1 << 31);
-            crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+            // Acknowledge as Linux's apple_dart_t8110_irq does: the error word written back, then the
+            // per-stream error bits. A master that keeps running would fault on every access from here on
+            // (results/apple-m2/m2-camera/run-1: the machine starved), so this DART's errors are then masked.
+            io::write32(base + 0x100, error);
+            io::write32(base + 0x1c0, u32::MAX);
+            io::write32(base + 0x104, u32::MAX);
+            if first {
+                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+            }
         }
     }
     true

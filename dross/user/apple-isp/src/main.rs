@@ -15,6 +15,7 @@
 //! (default 4) in `%preset=N`, logging each frame's statistics, never its content, and exits.
 //! A `calibration` handle is the sensor's calibration file (aarch64/apple/camera_calibration.py); without it the
 //! firmware runs uncalibrated. `%firmware-log=1` copies the firmware's own log lines to the system log.
+//! `%delay-ms=N` waits that long before touching the hardware.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
@@ -214,6 +215,8 @@ mod driver {
             (bytes[..4] == 0x1921_0106u32.to_be_bytes()).then_some(bytes)
         });
         if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
+        // For tests: leave the hardware alone for a while, so a log taken before then shows the machine without the camera.
+        if let Some(ms) = boot.value_u64("delay-ms") { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms.min(600_000))); }
         // Taking the group raises isp_sys and maps the firmware: the registers below need that power.
         let space = match DmaSpace::platform_at(authority, device, 16384, heap_top) {
             Ok(space) => space,
