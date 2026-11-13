@@ -25,10 +25,8 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "g
 [target.'cfg(all(target_os = "dross", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
 wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan"] }
-[target.'cfg(all(target_os = "dross", target_arch = "x86_64"))'.dependencies]
-dross-native-mesa = { path = "../../toolchain/native-mesa" }
-[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
 dross-native-vulkan = { path = "../../toolchain/native-vulkan" }
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
 dross-native-honeykrisp = { path = "../../toolchain/native-honeykrisp", optional = true }
 [target.'cfg(all(target_os = "dross", not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 oscar-wgpu-client = { path = "../wgpu-remote/client" }

@@ -165,6 +165,16 @@ def native_gpu_grants(args):
     return ' '.join(grants)
 
 
+def grant_vulkan_driver(conf):
+    """Give the Vulkan driver module (toolchain/driver-module) to each native program granted a gpud connection;
+    programs that start GPU programs pass it on. BusyBox-started Linux programs use Alpine's Mesa instead."""
+    gpu = re.compile(r'@\S+=gpu(\s|$)')
+    return [line + ' @module/vulkan-radv=vulkan-driver'
+            if re.match(r'(native|native-check|check) ', line) and not re.match(r'(check|start) busybox ', line)
+            and gpu.search(line) else line
+            for line in conf]
+
+
 def gpu_clients(names):
     """A gpud connection for each program named: init.conf's channels, and gpud's ends of them. A program gets the
     other end as `gpu`, `@NAME=gpu`."""
@@ -731,6 +741,8 @@ def stage(args, mesa, target):
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
     conf = deck_conf(args)
+    conf = grant_vulkan_driver(conf)
+    files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
@@ -790,7 +802,8 @@ def stage_mac(args, mesa, target):
     gpu0 = ['gpu0-sensors'] if bench else ['gpu0-vkcheck'] if args.check else []
     # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
     gpu1 = (['gpu1-sensors', 'gpu1-session', 'gpu1-launcher'] if bench else
-            ['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
+            ['gpu1-vkcheck', 'gpu1-nvkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck',
+             'gpu-sessioncheck']
             if args.check else ['gpu1-session', 'gpu1-launcher'])
     if args.full_check:
         gpu1 += ['gpu1-check-windowd', 'gpu1-check-launcher']
@@ -827,7 +840,9 @@ def stage_mac(args, mesa, target):
     if args.check and not bench:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
-                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6']
+                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6',
+                 # The same checks as a native program, on the RADV driver module.
+                 'native-check oscar-vkcheck-native 0 @gpu1-nvkcheck=gpu']
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
@@ -847,6 +862,10 @@ def stage_mac(args, mesa, target):
                      f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                      f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
                  launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
+    conf = grant_vulkan_driver(conf)
+    files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
+    if args.check and not bench:
+        files['oscar-vkcheck-native'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-vkcheck').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode()})
     if args.check:
         files['entropy.seed'] = os.urandom(32)

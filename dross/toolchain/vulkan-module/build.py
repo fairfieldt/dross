@@ -89,7 +89,16 @@ def family_archives(family, out):
                              '(desktop/gpu/build-m2.py builds them)')
         return plan_archives(TOOLCHAIN / 'native-honeykrisp/plan.py',
                              ['--root', roots[0], '--record', roots[1]], out)
-    raise SystemExit(f'no Mesa archives for {family} yet')
+    if family == 'radv':
+        # toolchain/mesa/build.py's tree. RADV's dispatch tables refer weakly to its entry points, so its own
+        # archive goes in whole; the rest by ordinary extraction.
+        root = TOOLCHAIN / 'target/native-graphics'
+        mesa = sorted((root / 'build-mesa/src').rglob('*.a'))
+        if not mesa:
+            raise SystemExit('build RADV first: toolchain/mesa/build.py')
+        extra = [root / 'cxx/libnativecxx.a', root / 'stage/usr/lib/libdrm_amdgpu.a', root / 'stage/usr/lib/libdrm.a']
+        return [(path, path.name == 'libvulkan_radeon.a') for path in mesa + extra]
+    raise SystemExit(f'no Mesa archives for {family}')
 
 
 def check(module, arch):
@@ -139,7 +148,7 @@ def main():
     script.write_text(f'{{ global: {ENTRY}; local: *; }};\n')
     command = [llvm('rust-lld'), '-flavor', 'gnu', '-shared', '-o', out, '--version-script', script,
                '-u', ENTRY, '-Bsymbolic', '-z', 'now', '-z', 'relro', '-z', 'text', '-z', 'noexecstack',
-               '-z', 'max-page-size=4096', '-z', 'separate-loadable-segments', '--hash-style=sysv', '--gc-sections',
+               '-z', 'max-page-size=4096', '-z', 'separate-loadable-segments', '-z', 'start-stop-visibility=hidden', '--hash-style=sysv', '--gc-sections',
                '--build-id=sha1', '--eh-frame-hdr', '--strip-debug']
     for archive, whole in family_archives(args.family, out.with_suffix('.plan')):
         command += ['--whole-archive', archive, '--no-whole-archive'] if whole else [archive]

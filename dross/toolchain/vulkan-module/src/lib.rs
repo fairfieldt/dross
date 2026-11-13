@@ -1,8 +1,9 @@
 //! A GPU driver module's own code: the exported table, and the runtime it shares with its program
 //! (`toolchain/driver-module/DESIGN.md`). `build.py` links this with the family's Mesa into the module.
-#[cfg(not(any(feature = "probe", feature = "honeykrisp")))]
+#[cfg(not(any(feature = "probe", feature = "honeykrisp", feature = "radv")))]
 compile_error!("select the module's family");
-#[cfg(all(feature = "probe", feature = "honeykrisp"))]
+#[cfg(any(all(feature = "probe", feature = "honeykrisp"), all(feature = "probe", feature = "radv"),
+          all(feature = "honeykrisp", feature = "radv")))]
 compile_error!("select one family");
 
 use dross_driver_module::{ABI, HOST_ABI, KIND_VULKAN, ModuleV1};
@@ -15,6 +16,10 @@ use probe as family;
 mod honeykrisp;
 #[cfg(feature = "honeykrisp")]
 use honeykrisp as family;
+#[cfg(feature = "radv")]
+mod radv;
+#[cfg(feature = "radv")]
+use radv as family;
 
 #[unsafe(no_mangle)]
 pub static dross_driver_module_v1: ModuleV1 = ModuleV1 {

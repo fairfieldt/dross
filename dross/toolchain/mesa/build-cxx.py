@@ -39,7 +39,8 @@ sources.append(ROOT/'c-runtime/c/cxxabi.cpp')
 # SpiderMonkey's ICU units require real RTTI. Select the matching libc++abi
 # exception-pointer/handler implementations instead of libc++'s unimplemented
 # fallback. The existing native no-C++-exceptions build contract is preserved.
-flags = ['-O2', '-std=c++23', '-fno-exceptions', '-frtti',
+# Position-independent: linked into programs and into GPU driver modules (../driver-module).
+flags = ['-O2', '-fPIC', '-std=c++23', '-fno-exceptions', '-frtti',
          '-ffunction-sections', '-fdata-sections', '-D_LIBCPP_BUILDING_LIBRARY',
          '-D_LIBCXXABI_BUILDING_LIBRARY', '-DLIBCXX_BUILDING_LIBCXXABI',
          '-D_LIBCPP_ENABLE_EXPERIMENTAL', '-DNDEBUG', '-I'+str(cpp/'src')]

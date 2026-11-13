@@ -350,17 +350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dross-native-mesa"
-version = "0.1.0"
-dependencies = [
- "ash",
- "dross-abi",
- "dross-c-runtime",
- "dross-host",
- "dross-rt",
-]
-
-[[package]]
 name = "dross-native-turnip"
 version = "0.1.0"
 dependencies = [
@@ -1903,7 +1892,6 @@ dependencies = [
  "ash",
  "dross-abi",
  "dross-native-honeykrisp",
- "dross-native-mesa",
  "dross-native-vulkan",
  "dross-rt",
  "oscar-desktop",

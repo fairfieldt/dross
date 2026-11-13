@@ -14,12 +14,15 @@ crate-type = ["staticlib"]
 probe = []
 # Apple AGX through agxd: Mesa's Honeykrisp and the native-agx transport.
 honeykrisp = ["dep:dross-native-agx"]
+# AMD GCN (the Mac Pro's D700s, the Deck) through gpud: Mesa's RADV and its gpud client.
+radv = ["dep:dross-native-mesa"]
 
 [dependencies]
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-driver-module = { path = "../driver-module" }
 dross-c-runtime = { path = "../c-runtime", default-features = false }
 dross-native-agx = { path = "../native-agx", optional = true }
+dross-native-mesa = { path = "../native-mesa", optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

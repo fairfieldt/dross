@@ -37,6 +37,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-native-mesa"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-rt"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +60,7 @@ dependencies = [
  "dross-c-runtime",
  "dross-driver-module",
  "dross-native-agx",
+ "dross-native-mesa",
  "dross-rt",
 ]
 
