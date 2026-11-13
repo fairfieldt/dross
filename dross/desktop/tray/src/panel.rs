@@ -20,8 +20,9 @@ pub const BATTERY_SIZE: (u32, u32) = (220, 84);
 pub const NETWORK_SIZE: (u32, u32) = (220, 84);
 
 const SECOND: u64 = 1_000_000_000;
-/// How long after one scan the next starts, while the panel is open.
-const RESCAN: u64 = 20 * SECOND;
+/// How long after one scan the next starts, while the panel is open. Starting one holds a real radio's service, and
+/// so this window, for a few seconds.
+const RESCAN: u64 = 60 * SECOND;
 /// How long a join may take, and how long it may sit with the link down before that's a refusal.
 const JOIN_LIMIT: u64 = 30 * SECOND;
 const JOIN_SETTLE: u64 = 4 * SECOND;
@@ -149,7 +150,12 @@ impl WifiPanel {
             self.saved = saved;
         }
         if current.radio == Radio::On {
-            self.scan(wifi, now);
+            // The first scan waits for the next refresh, so that the panel is drawn, saying it's looking, before it.
+            if self.last.is_none() && self.next_scan == 0 {
+                self.next_scan = now + 1;
+            } else {
+                self.scan(wifi, now);
+            }
         } else {
             self.found.clear();
             self.scanning = None;

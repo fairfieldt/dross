@@ -205,7 +205,12 @@ impl Opened {
         let mut service = Service::new();
         panel.refresh(&mut ui, &mut service, SECOND);
         ui.frame().unwrap();
-        Self { ui, panel, service, now: SECOND }
+        let mut opened = Self { ui, panel, service, now: SECOND };
+        // The panel is drawn before its first scan, which a real radio takes seconds to start.
+        assert!(opened.says("Looking for networks…") && opened.rows().is_empty());
+        assert!(!opened.service.calls.iter().any(|call| call.starts_with("Scan")));
+        opened.later(1);
+        opened
     }
     /// Lets time pass, as the program's loop does while the panel is open.
     fn later(&mut self, seconds: u64) {
@@ -360,9 +365,10 @@ fn wifi_panel_without_a_radio_switch_or_a_service() {
     let mut panel = WifiPanel::build(&mut ui, capability::SCAN | capability::JOIN | capability::DISCONNECT);
     let mut service = Service::new();
     panel.refresh(&mut ui, &mut service, SECOND);
+    panel.refresh(&mut ui, &mut service, 2 * SECOND);
     assert!(ui.describe().iter().all(|i| i.role != Role::Checkbox), "no switch for a radio that can't be switched");
     service.gone = true;
-    panel.refresh(&mut ui, &mut service, 2 * SECOND);
+    panel.refresh(&mut ui, &mut service, 3 * SECOND);
     assert!(ui.describe().iter().any(|i| i.name == "Wi-Fi isn't responding." && i.shown));
     assert!(panel.status().is_none());
 }

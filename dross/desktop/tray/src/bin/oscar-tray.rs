@@ -53,8 +53,8 @@ struct WifiService {
 }
 impl Wifi for WifiService {
     fn call(&mut self, request: Request) -> oscar_wifi_control::Result<Reply> {
-        // A join or a scan is only started by its call, so every answer is quick.
-        let until = soon(3000);
+        // Starting a scan takes a real radio three or four seconds; everything else answers at once.
+        let until = soon(if matches!(request, Request::Scan(_)) { 15_000 } else { 5000 });
         let reply = match request {
             Request::Describe => self.client.describe(until).map(Reply::Describe),
             Request::Status => self.client.status(until).map(Reply::Status),
