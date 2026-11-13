@@ -29,6 +29,12 @@ pub unsafe extern "C" fn modf(x: f64, i: *mut f64) -> f64 {
     *i = b;
     a
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn modff(x: f32, i: *mut f32) -> f32 {
+    let (fraction, integer) = libm::modff(x);
+    *i = integer;
+    fraction
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scalbn(x: f64, n: i32) -> f64 {

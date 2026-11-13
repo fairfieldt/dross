@@ -1,4 +1,10 @@
 //! VMSAv8-64 4 KiB translation: TTBR0 for user space, TTBR1 for the kernel, 48-bit addresses in both.
+#[path = "paging_adsp.rs"]
+pub(crate) mod adsp;
+#[path = "paging_mss.rs"]
+pub(crate) mod mss;
+#[path = "paging_smem_readonly.rs"]
+pub(crate) mod smem_readonly;
 pub use crate::address_space::*;
 use crate::mem;
 use core::arch::asm;
@@ -79,6 +85,64 @@ pub fn map_mmio(phys: u64, len: u64) -> u64 {
     }
     DEVICE_MAP + phys
 }
+
+/// A read-only device view of explicitly reserved, no-map firmware RAM.
+///
+/// # Safety
+/// The caller validated the entire page-rounded range against a live FDT
+/// reservation excluded from allocation and all normal/cacheable mappings.
+/// The range remains firmware-owned for the mapping's lifetime. This is not
+/// an alternative path for allocating or mapping ordinary RAM.
+pub(crate) unsafe fn map_no_map_firmware(phys: u64, len: u64) -> Result<u64, Error> {
+    let end=phys.checked_add(len).filter(|&end|len!=0 && end<=1<<39)
+        .ok_or(Error::OutOfRange)?;
+    if (phys|len)%4096!=0 || !ready() {return Err(Error::InvalidArgs);}
+    let _guard=MMIO_LOCK.lock();
+    for page in (phys..end).step_by(4096) {
+        // Reject a cached direct-map alias even if the caller's FDT check was
+        // mistaken. AT reports a missing translation without dereferencing it.
+        let par:u64;
+        unsafe {asm!("at s1e1r, {va}","isb","mrs {par}, par_el1",
+            va=in(reg)mem::virt(page),par=out(reg)par);}
+        if par&1==0 {return Err(Error::AccessDenied);}
+    }
+    for page in (phys..end).step_by(4096) {
+        let entry=leaf_slot(kernel_map_root(),DEVICE_MAP+page,||mem::try_alloc_phys_zeroed(1))?;
+        let value=page|VALID|TABLE|ACCESSED|ATTR_DEVICE_NONPOSTED|AP_READ_ONLY|PXN|UXN;
+        unsafe {
+            if *entry!=0 && *entry!=value {return Err(Error::Busy);}
+            *entry=value;
+        }
+    }
+    after_install(0,false);
+    Ok(DEVICE_MAP+phys)
+}
+/// Kernel-private fixed PAS13 reservation. No arbitrary physical operand.
+/// # Safety
+/// The PAS coordinator has admitted exact FDT no-map8c415000+2000 and owns
+/// acknowledged GPU power/recovery leases; no firmware/other owner may access
+/// this staging footprint. It remains pinned/Normal-NC through reset.
+pub(crate) unsafe fn map_pas13_staging(bytes:u64)->Result<u64,Error>{
+    const PHYSICAL:u64=0x8c415000;
+    if !matches!(bytes,4096|8192)||!ready(){return Err(Error::InvalidArgs);}
+    let line=crate::cpu::minimum_data_cache_line().filter(|n|n.is_power_of_two()&&*n<=4096).ok_or(Error::NotSupported)?;
+    let _guard=MMIO_LOCK.lock();
+    for page in (PHYSICAL..PHYSICAL+bytes).step_by(4096){
+        let par:u64;unsafe{asm!("at s1e1r, {va}","isb","mrs {par}, par_el1",va=in(reg)mem::virt(page),par=out(reg)par);}
+        if par&1==0{return Err(Error::AccessDenied);}
+        let entry=leaf_slot(kernel_map_root(),DEVICE_MAP+page,||mem::try_alloc_phys_zeroed(1))?;
+        let value=page|VALID|TABLE|ACCESSED|SHAREABLE|ATTR_NONCACHED|PXN|UXN;
+        unsafe{if *entry!=0&&*entry!=value{return Err(Error::Busy);}*entry=value;}
+    }
+    after_install(0,false);
+    // Discard stale firmware cache aliases before the new owner's first NC
+    // writes. The admitted footprint is wholly replaced; no old data survives.
+    unsafe{asm!("dsb sy",options(nostack,preserves_flags));}
+    let base=DEVICE_MAP+PHYSICAL;
+    for offset in (0..bytes).step_by(line as usize){unsafe{asm!("dc ivac, {}",in(reg)base+offset,options(nostack,preserves_flags));}}
+    unsafe{asm!("dsb sy",options(nostack,preserves_flags));}
+    Ok(base)
+}
 pub fn init(kernel_root: u64, empty_root: u64) {
     KERNEL_ROOT.store(kernel_root, Ordering::Release);
     EMPTY_ROOT.store(empty_root, Ordering::Release);
@@ -143,6 +207,11 @@ pub fn flush_page(va: u64) {
 pub const FAULT_READ: u64 = vm::READ;
 #[cfg(feature = "audit-test")]
 pub const FAULT_WRITE: u64 = vm::WRITE;
+/// Normal-NC private DMA or validated borrowed firmware, never executable and never Device memory.
+pub fn user_noncached_leaf(phys: u64, flags: u64) -> u64 {
+    phys | VALID | TABLE | ACCESSED | NOT_GLOBAL | PXN | UXN | SHAREABLE | ATTR_NONCACHED
+        | AP_USER | if flags & vm::WRITE == 0 { AP_READ_ONLY } else { 0 }
+}
 pub fn user_leaf(phys: u64, flags: u64, uncached: bool, display: bool) -> u64 {
     // Inherited scanout is normal non-cacheable memory, matching the kernel console's alias.
     let attributes = if uncached {

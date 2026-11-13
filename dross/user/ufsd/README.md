@@ -1,8 +1,12 @@
 # ufsd
 
 UFS storage driver for the OnePlus 6T port: UFSHCI, UTP transfer requests, the SCSI commands a block device needs, and the
-block protocol of [fsd](../fsd/README.md), from one named GPT partition and nothing else. **It has never run on a phone.**
-What it has run on is QEMU's PCI model, an independent implementation of the interface, but no PHY or silicon. Build:
+block protocol of [fsd](../fsd/README.md), from one named GPT partition and nothing else.
+The OnePlus6 SDM845 port has physically qualified power/safe-stop ownership, private Apps-SMMU DMA,
+LUN0 identification, READ10 of both GPT copies and read-only ext4 mounting through fsd.
+The three-process service read 4096 bytes of system/build.prop (CRC d4ed9429); native writes remain unqualified.
+Evidence: results/oneplus-6/port-20261111/storage/ufs-{gpt1-independent-review,files1-physical-status}.json.
+The PCI reset path is tested against QEMU's independent UFS model. Build:
 
 ```
 cargo test --manifest-path dross/Cargo.toml -p ufsd --lib --target aarch64-apple-darwin
@@ -60,7 +64,33 @@ taken back with UTRLCLR and retried; if it can't, that poisons too. CHECK CONDIT
 asks with REQUEST SENSE if there is none. FLUSH is SYNCHRONIZE CACHE (10) with IMMED clear, and its failure is an error.
 
 All DMA goes through `DmaMemory`, with a flush or invalidate for each direction of each structure, and whatever the device
-writes in cache lines of its own. `native.rs`'s `Buffer` is the seam for the real backend: today it is for x86's coherent DMA.
+writes in cache lines of its own. On x86 `native.rs` uses coherent DMA fences. On AArch64 the same buffer calls the kernel's
+privileged DMA cache-sync API, rounding to 128-byte units. The single active UTRD, command, response, PRDT and small-data areas
+are isolated at those boundaries; no dirty neighboring live structure is discarded. Synchronization failure aborts rather
+than publishing an unsynchronized request. This new native backend has compiled, but has not yet performed phone disk I/O.
+
+## OnePlus 6 native hookup
+
+Android inventory on 2026-11-11 confirmed an A6003 (`enchilada`) with six ordinary LUNs. `userdata` is `sda17` on LUN0;
+`persist` shares LUN0. Boot firmware is on LUNs1/2/4, and modem state on LUN5. The existing safety policy fits this layout
+without weakening any refusal. Sysfs sizes/model were denied to rootless ADB; no capacity or device-model acceptance is claimed.
+Evidence: `results/oneplus-6/port-20261111/inventory/storage.log`.
+
+On AArch64, a powered `resource/ufs-mmio` selects inherited SDM845 takeover in the normal `ufsd` binary. It additionally
+requires a per-stream `resource/ufs-dma`, `ufs-dma-group` and `ufs-dma-granule=4096`, which create a real platform IOMMU domain.
+Neither a raw physical DMA fallback nor a bootstrap boolean can satisfy those capabilities. The platform owner must hold
+rails, clocks and interconnect votes before forwarding powered MMIO. Inspecting idle handoff precedes changing firmware's
+DMA translation. A controller that cannot be inherited is refused; it does not fall back to resetting the PHY.
+
+The host grant covers standard MMIO `0x01d84000+0x2500` (page mapping `+0x3000`) and never the separate ICE region.
+`ufsd-sdm845-check` supports two qualification stages: with only powered MMIO it logs CAP/version/Qualcomm registers and
+handoff state without writing a register; with a valid DMA grant it takes over the idle controller, opens read-only LUN0
+`userdata` through full descriptor/capacity/GPT fencing, compares two reads of its first block, then stops. It issues no
+storage write commands. The test is bounded by existing command deadlines and an outer owner timeout.
+
+`user/qcom-platform` provides the cold-control inventory and source-derived power owner. It forwards its private cold UFS
+grant only after acknowledged RPMh requests and GCC/GDSC ownership succeed. The power transition itself remains unverified
+on hardware until separately recorded. Build and host tests are not UFS silicon acceptance.
 
 `qcom.rs` is the SDM845 layer: vendor registers, the QMP PHY tables, clocks, rails and resets behind a `Soc` trait. **It is
 unproven: only its order is tested, against a recording fake.** Its tables match Linux 7.0-rc6 and U-Boot, by a comparison of
@@ -107,3 +137,73 @@ latches status with interrupts masked, as UFSHCI says a controller does, where U
 Phases 3 and 6 have the rest: which partitions share a logical unit, whether a phone's backup GPT sits at the end (if not, this
 refuses), and whether READ CAPACITY and the unit descriptor agree. Then link startup, real timing, the device's reset, and
 everything in `qcom.rs`.
+
+## Finite OnePlus6 SCSI qualification
+
+`ufsd-sdm845-scsi-check` is a separate finite probe for the observed A6003 controller. It acquires the real kernel power/list-stop lease, then requests the existing scoped SMMU domain. Foreign overlapping SMRs, unknown translating contexts/ASIDs, unsupported geometry and active engines still refuse; there is no physical DMA fallback.
+
+The probe allocates one 8 KiB control buffer, with independently owned 128-byte cache regions and privileged PoC maintenance. It issues NOP, read-only fDeviceInit/Unit0 queries, bounded TEST UNIT READY, INQUIRY and READ CAPACITY(10). REQUEST SENSE is allowed only for missing inline sense. Unit0 must be enabled and nonboot, and its descriptor geometry must match READ CAPACITY. No block read/write, REPORT LUNS, other LUN, flag/descriptor/calibration write or READ CAPACITY(16) fallback is available.
+
+It programs only its owned stopped list addresses, masks interrupts, starts the transfer list and rings slot0. The task engine remains stopped. It never writes HCE, UIC, IS or UTRLCLR, and never reads UIC error-history registers. Requests have 500 ms deadlines and an independent poll limit; the entire probe has a 4 s deadline. Unknown DMA completion permanently poisons the probe and retains its process/handles until the independently armed finite boot watchdog resets the phone. A successful result requires its transfer list stopped again, task list0 and both doorbells0 before exit.
+
+Build with `cargo build --release --target aarch64-unknown-none -p ufsd --features native --bin ufsd-sdm845-scsi-check`. It needs `resource/qcom-ufs-power`, `resource/qcom-ufs-regs`, `resource/qcom-ufs-dma`, and the exact dynamic `qcom-ufs-dma-group`/4096-byte `qcom-ufs-dma-granule` values. Copy the group value from kernel bootstrap rather than inventing a stream/context number. The kernel owns the fault IRQ; this polled probe needs no user IRQ grant or raw SMMU registers.
+
+Primary evidence is `results/oneplus-6/port-20261111/storage/ufs-scsi-probe-manifest.json`, `ufs-scsi-scope-audit.json` and `scsi-probe-tests-2.log`. The host suite passes 149 tests, including exact command scope, boot-unit refusal, cache visibility, geometry mismatch, terminal timeout and no reset/clear/error-history access. Native AArch64 compilation passes. These checks establish no physical DMA acceptance; root controls the hardware test and keeps the accepted finite boot recovery enabled.
+
+## Finite SDM845 read-only service
+
+`ufsd-sdm845-ro` uses the qualified inherited transport, not the PCI reset path.
+It requires the actual kernel power/stop lease and scoped SMMU capability. It
+selects exactly one fresh-GPT-validated `system_a`, `system_b`, `odm_a` or `odm_b`
+view. Its ordinary64KiB client window contains no DMA descriptors. Reads use
+one-block READ10 completions and CPU copies; WRITE returns EROFS and read-only
+FLUSH does nothing. Existing `safety.rs` writable policy is unchanged.
+
+This is a finite bring-up service:500ms per command,4s transport lifetime, under
+an independently accepted whole-boot reset guard. Unknown completion retains
+ownership until reset. No HCE/PHY reset, IS acknowledgment, UTRLCLR, timeout retry,
+SYNCHRONIZE CACHE or journal replay is used. Persistent service needs a separately
+qualified lifetime/recovery owner; this smoke test does not establish one.
+
+`ufsd-sdm845-ro-check` takes the same resources and `%partition=system_a`; it
+checks the existing block protocol's INFO/READ/EROFS behavior and inventories the
+ext4 superblock. That inventory is not an fsd mount. The physical three-process
+cohort also qualified this service with fsd's default read-only mount:
+
+```
+channel disk
+channel files
+native ufsd-sdm845-ro @disk=block RESOURCE_GRANTS %lun=0 %partition=system_a
+native fsd @disk=block @files=files
+native-check ufsd-sdm845-file-check 0 @files=files
+```
+
+Replace `RESOURCE_GRANTS` with the exact power/MMIO/SMMU capabilities and group
+values from `ufsd-sdm845-gpt-check.conf`. No writable flag is accepted. The file
+checker requests only READ of `system/build.prop` or `build.prop`, reports its
+size/read CRC and never creates, writes, syncs or replays anything. Unsupported
+ext4 features or a dirty journal must be refused by fsd, preserving Android/ADB.
+The captured LUN0 GPT fully allocates usable blocks; no scratch area is selected.
+
+### Fixed modem-LUN metadata qualifier
+
+`ufsd-sdm845-nv-inventory` uses a separate `NvInventory` wrapper fixed to LUN5,
+identified by Android sysfs under UFS1d84000. It queries Unit5, refuses disabled
+or boot units before SCSI commands, matches INQUIRY/READ CAPACITY to the unit
+geometry, and reads only both GPT headers/entry arrays. The copied report keeps
+raw disk/type/unique GUID bytes, attributes, partition names and extents. There
+is no NV payload read, public block interface, arbitrary LUN argument or media
+write. Ordinary `Probe`/`PhoneDisk` remain LUN0 and system/odm only.
+
+The existing private8KiB DMA, scoped SMMU/power owner,500ms command/4s whole
+probe bounds and known-stop requirement apply unchanged. Unknown completion
+retains ownership until the independent finite boot reset. Host tests check
+exact Unit5/CDB/metadata-LBA scope, boot refusal, GPT CRC refusal, no writes and
+terminal timeout; the existing LUN0 suite remains required. These CPU tests do
+not establish the phone's actual LUN5 geometry or authorize NV backing.
+
+The test device model now echoes the SCSI request LUN in the response header,
+matching QEMU's `ufs_build_upiu_header`; its prior all-zero response only modeled
+LUN0. Source: https://raw.githubusercontent.com/qemu/qemu/master/hw/ufs/ufs.c.
+Test commands, source/artifact hashes and physical results are recorded under
+`results/oneplus-6/port-20261111/wifi/nv-lun5-*` in the primary checkout.

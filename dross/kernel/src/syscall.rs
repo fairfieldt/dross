@@ -16,6 +16,10 @@ use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
 
 mod task;
+mod mss;
+mod wlfw;
+#[cfg(target_arch="aarch64")]mod rmtfs;
+mod touch;
 
 type R = Result<u64, Error>;
 
@@ -111,6 +115,38 @@ impl IncomingHandles {
         self.publish(core::iter::once(entry))?;
         Ok(id as u64)
     }
+    /// Complete the actual held guard after install, while the handle table is
+    /// still locked. Another thread cannot observe a guessed output identity
+    /// between publication and rollback if final qualification fails.
+    fn one_guarded(&mut self, entry: Entry, complete: impl FnOnce() -> Result<(), Error>) -> R {
+        let index = self.ids.iter().position(|&id| id != 0).ok_or(Error::NoResources)?;
+        let id = self.ids[index];
+        let mut table = self.process.handles.lock();
+        if !table.reserved(id, self.token) { return Err(Error::PeerClosed); }
+        assert!(table.finish_transfer(id, self.token, Some(entry)).is_none());
+        self.ids[index] = 0;
+        if let Err(error) = complete() {
+            let closed = table.remove(id);
+            drop(table); drop(closed);
+            return Err(error);
+        }
+        Ok(id as u64)
+    }
+    /// Atomic fixed publisher input consumption and output install. Rights and
+    /// distinct input identities were validated before reservation/effects.
+    #[cfg(target_arch="aarch64")]
+    fn one_guarded_consuming(&mut self,entry:Entry,inputs:&mut rmtfs::ReservedInputs,complete:impl FnOnce()->Result<(),Error>)->R{
+        let index=self.ids.iter().position(|h|*h!=0).ok_or(Error::NoResources)?;let id=self.ids[index];
+        let mut table=self.process.handles.lock();
+        if !inputs.belongs(&self.process)||!table.reserved(id,self.token)||!inputs.valid(&table){return Err(Error::PeerClosed)}
+        assert!(table.finish_transfer(id,self.token,Some(entry)).is_none());self.ids[index]=0;
+        inputs.consume_locked(&mut table);
+        if let Err(error)=complete(){
+            inputs.restore_consumed_locked(&mut table);let closed=table.remove(id);drop(table);drop(closed);return Err(error)
+        }
+        inputs.consumed();drop(table);Ok(id as u64)
+    }
+
 }
 impl Drop for IncomingHandles {
     fn drop(&mut self) {
@@ -195,6 +231,18 @@ fn device_timestamp(
     let scope = resource.device_timestamp_scope()?;
     if a[1..].iter().any(|&operand| operand != 0) { return Err(Error::InvalidArgs); }
     read(scope)
+}
+
+fn authenticate_zap(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>)->Result<(),Error>)->R{
+    let handles=p.handles.lock();
+    let authority=get_obj!(handles,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+    if authority.kind!=Kind::GpuZapAuth{return Err(Error::WrongType);}
+    if authority.base!=13||authority.size!=1{return Err(Error::AccessDenied);}
+    if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+    let input=handles.get(u32::try_from(a[1]).map_err(|_|Error::BadHandle)?)?;
+    let Object::Memory(image)=&input.object else{return Err(Error::WrongType);};
+    if input.rights&rights::READ==0||input.rights&rights::WRITE!=0||!image.is_immutable()||image.writable(){return Err(Error::AccessDenied);}
+    let image=image.clone();drop(handles);run(&authority,image).map(|_|0)
 }
 
 #[cfg(feature = "audit-test")]
@@ -581,7 +629,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::RESOURCE_SUB
         | sys::IRQ_MSI
         | sys::IRQ_BIND
-        | sys::DMA_DOMAIN_CREATE => 1,
+        | sys::DMA_DOMAIN_CREATE
+        | sys::DMA_MEMORY_NC_CREATE
+        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
+        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1139,12 +1190,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) {
+            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) || crate::platform::platform_power_mmio_owned(phys,size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
             #[cfg(target_arch="aarch64")]
             if let Some(entry)=crate::board::pmgr_owner::map(&p,a[0] as u32,phys,size)? {
                 return incoming.one(entry);
@@ -1811,6 +1864,272 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::TOUCH_SESSION => {
+            let (lease_handle,output_handle)=touch::arguments(a)?;
+            #[cfg(target_arch="aarch64")]
+            {
+                let (lease,output) = {
+                    let handles = p.handles.lock();
+                    let lease = get_obj!(handles,lease_handle,PowerLease,rights::WRITE)?;
+                    let output = get_obj!(handles,output_handle,Memory,rights::WRITE)?;
+                    if !output.is_private_output(dross_abi::touch::SNAPSHOT_BYTES) { return Err(Error::AccessDenied); }
+                    (lease,output)
+                };
+                lease.touch_preflight(&p)?;
+                let bytes = lease.touch_session(&p,a[1])?;
+                // Fixed copied record after actual healthy guard completion.
+                output.write(0,&bytes)?;
+                Ok(0)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            { let _=(lease_handle,output_handle);Err(Error::NotSupported) }
+        },
+        sys::ADSP_INVENTORY => {
+            if a[1..].iter().any(|&n| n != 0) { return Err(Error::InvalidArgs); }
+            let authority = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            if authority.kind != Kind::AdspInventory { return Err(Error::WrongType); }
+            if authority.base != 1 || authority.size != 1 { return Err(Error::AccessDenied); }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let pending = crate::board::adsp_inventory_acquire(&authority)?;
+                let entry = Entry::with_rights(Object::Memory(pending.memory()), rights::READ | rights::MAP);
+                incoming.one_guarded(entry, || pending.complete_after_install())
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::ADSP_START=>{
+            #[cfg(target_arch="aarch64")]{
+                let (authority_handle,initialized_handle,bundle_handle)=crate::board::qcom_adsp_start::input_handles(a)?;
+                let (authority,initialized,bundle)={
+                    let table=p.handles.lock();
+                    let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
+                    if authority.kind!=Kind::AdspStart{return Err(Error::WrongType);}
+                    if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
+                    let initialized=get_obj!(table,initialized_handle,AdspInitialized,rights::READ)?;
+                    let bundle=get_obj!(table,bundle_handle,Memory,rights::READ)?;
+                    (authority,initialized,bundle)
+                };
+                let mut pending=crate::board::qcom_adsp_start::start(&p,&authority,initialized,bundle)?;
+                incoming.one_guarded(Entry::new(Object::AdspRunning(pending.session())),||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::ADSP_CORE_STATE=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
+                running.core_state(&p).map(u64::from)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::USB_SESSION_STEP => {
+            if a.iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            #[cfg(target_arch = "aarch64")]
+            { crate::board::qcom_power::usb_session_step(&p) }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::PMIC=>{
+            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::READ)?;
+                crate::board::qcom_pmic::call(&authority,a[1],a[2],a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::PMIC_CONTROL=>{
+            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::ADSP_SPEAKER_TONE=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let running=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,AdspRunning,rights::READ)?;
+                running.speaker_tone(&p)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::ADSP_PREPARE=>{
+            #[cfg(target_arch="aarch64")]{
+                let (authority_handle,power_handle,metadata_handle)=crate::board::qcom_adsp_prepare::input_handles(a)?;
+                let (authority,power,metadata)={
+                    let table=p.handles.lock();
+                    let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
+                    if authority.kind!=Kind::AdspPrepare{return Err(Error::WrongType);}
+                    if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
+                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?;
+                    let metadata=get_obj!(table,metadata_handle,Memory,rights::READ)?;
+                    (authority,power,metadata)
+                };
+                let mut pending=crate::board::qcom_adsp_prepare::prepare(&p,&authority,power,metadata)?;
+                incoming.one_guarded(Entry::new(Object::AdspInitialized(pending.session())),||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::RMTFS_PUBLISHER_BIND=>{
+            #[cfg(target_arch="aarch64")]{
+                let mut input=rmtfs::bind(&p,a)?;
+                let mut pending=crate::board::qcom_rmtfs::bind(&p,&input.authority,input.lease,input.domain)?;
+                incoming.one_guarded_consuming(Entry::new(Object::RmtfsIssuer(pending.issuer())),&mut input.reserved,||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::RMTFS_BACKING_SEAL=>{
+            #[cfg(target_arch="aarch64")]{
+                let mut input=rmtfs::seal(&p,a)?;
+                let mut pending=crate::board::qcom_rmtfs::seal(&p,input.issuer,input.images)?;
+                incoming.one_guarded_consuming(Entry::new(Object::RmtfsBacking(pending.backing())),&mut input.reserved,||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::WLAN_START => {
+            // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
+            if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,key)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let key=if a[1]==1 {
+                        let id=u32::try_from(a[2]).map_err(|_|Error::BadHandle)?;
+                        let m=get_obj!(t,id,Memory,rights::READ)?;
+                        if t.get(id)?.rights&rights::WRITE!=0||!m.is_immutable()||m.writable(){return Err(Error::AccessDenied);}
+                        Some(m)
+                    } else { None };
+                    (session,key)
+                };
+                crate::board::qcom_wlfw::wlan_start(&session,&p,key)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
+        sys::MODEM_SERVE | sys::QRTR_OPEN => {
+            if a[2..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                if n==sys::MODEM_SERVE {
+                    crate::board::qcom_wlfw::modem_serve(&session,&p,a[1])
+                } else {
+                    crate::board::qcom_wlfw::qrtr_open(&session,&p,a[1])
+                }
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_SEND => {
+            if a[4..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,request)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let request=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
+                    (session,request)
+                };
+                crate::board::qcom_wlfw::qrtr_send(&session,&p,a[1],&request,a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_RECV => {
+            if a[3..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,out)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let out=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::WRITE)?;
+                    (session,out)
+                };
+                crate::board::qcom_wlfw::qrtr_receive(&session,&p,a[1],&out)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::WLFW_DISCOVER => {
+            let mut inputs=wlfw::inputs(&p,a)?;
+            #[cfg(target_arch="aarch64")]
+            {
+                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.board,inputs.backing)?;
+                incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(acquisition.session())),&mut inputs.reserved,||acquisition.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {let _=inputs;Err(Error::NotSupported)}
+        },
+        sys::MSS_START => {
+            #[cfg(target_arch="aarch64")]
+            { mss::start(&p,a,crate::board::mss_start) }
+            #[cfg(not(target_arch="aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::GPU_GX_CONTROL=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]
+            {
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_power::ensure_gx_retention(&lease,&p).map(|_|0)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::PLATFORM_POWER_ACQUIRE => {
+            if a[1..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
+            let handle=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+            let authority=get_obj!(p.handles.lock(),handle,Resource,rights::WRITE)?;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let acquisition=crate::board::qcom_power::acquire(&p,&authority)?;
+                let handle=insert(&mut incoming,Object::PowerLease(acquisition.lease()))?;
+                if let Err(error)=acquisition.complete_after_install(){
+                    let closed=p.handles.lock().remove(handle as u32);drop(closed);
+                    return Err(error);
+                }
+                Ok(handle)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {let _=authority;Err(Error::NotSupported)}
+        }
+        sys::DMA_MEMORY_NC_CREATE => {
+            if a[2..].iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            let handle = u32::try_from(a[0]).map_err(|_| Error::BadHandle)?;
+            let domain = get_obj!(p.handles.lock(), handle, Domain, rights::WRITE)?;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if !matches!(domain.as_ref(), Domain::Smmu(_)) { return Err(Error::NotSupported); }
+                let memory = Memory::dma_noncached_in(a[1],p.account.clone())?;
+                insert(&mut incoming,Object::Memory(Arc::new(memory)))
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            { let _ = domain; Err(Error::NotSupported) }
+        }
+        sys::DMA_CACHE_SYNC => {
+            if a[4] != 0 || a[5] != 0 { return Err(Error::InvalidArgs); }
+            let memory = get_obj!(p.handles.lock(), a[0] as u32, Memory, rights::WRITE)?;
+            memory.dma_cache_sync(a[1], a[2], a[3]).map(|_| 0)
+        }
+        // The ABI is reserved for the fixed PAS13 owner. Firmware execution is
+        // unavailable until its watchdog and power/staging path are qualified.
+        sys::AUTHENTICATE_ZAP => {
+            #[cfg(target_arch="aarch64")]
+            {authenticate_zap(&p,a,crate::board::qcom_pas::authenticate)}
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
@@ -1830,6 +2149,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(target_arch = "aarch64")]
             if r.kind == Kind::SocDma {
                 r.check(Kind::SocDma, a[1], 1)?;
+                match crate::iommu::platform_power_profile(a[1])? {
+                    Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
+                    None=>{},
+                }
                 let domain=Domain::new_platform_for(&p,a[1])?;
                 let restricted=domain.retained_pcie();
                 let object=Object::Domain(Arc::new(domain));
@@ -1861,7 +2186,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
             };
-            if a[5] & !(dma::READ | dma::WRITE) != 0 {
+            let mut allowed = dma::READ | dma::WRITE;
+            #[cfg(target_arch = "aarch64")]
+            { allowed |= dma::EXECUTE | dma::PRIVILEGED; }
+            if a[5] & !allowed != 0 {
                 return Err(Error::InvalidArgs);
             }
             if e.rights & rights::MAP == 0

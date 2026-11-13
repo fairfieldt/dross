@@ -1,0 +1,59 @@
+[package]
+name = "adreno630"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Adreno 630 GMU HFI and bounded command submission primitives"
+
+[workspace]
+
+[features]
+default = []
+native-api = ["dep:dross-rt", "dep:dross-abi", "qcom-platform/native-api"]
+native = ["native-api", "dross-rt/runtime"]
+
+[dependencies]
+qcom-platform = { path = "../../dross/user/qcom-platform" }
+dross-rt = { path = "../../dross/user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../dross/abi", optional = true }
+
+[[bin]]
+name = "adreno-fwcheck"
+path = "src/fwcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dev-dependencies]
+fdt = "0.1.5"
+qcom-mdt = { path = "../qcom-mdt" }
+spin = "0.9"
+dross-abi = { path = "../../dross/abi" }
+
+[[bin]]
+name = "adreno-gmucheck"
+path = "src/gmucheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "adreno-powercheck"
+path = "src/powercheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "adreno-cpcheck"
+path = "src/cpcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "adreno-leasecheck"
+path = "src/leasecheck.rs"
+required-features = ["native"]
+test = false
+bench = false

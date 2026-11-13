@@ -1,7 +1,9 @@
 //! A scripted USB host and a stand-in for netd, around a driver running on the fake. All of it runs on one thread: each loop gives the
 //! driver a turn, then issues a token as a host controller would and retries on NAK, up to a bound.
-use super::{BULK_IN, BULK_OUT, ControlStage, Dma, EP0_IN, EP0_OUT, Fake, FakeBus, Memory, NOTIFY_IN, Token};
+use super::{ControlStage, Dma, EP0_IN, EP0_OUT, Fake, FakeBus, Memory, Token};
+use dwc3d::descriptors::{Class, Ports, ports};
 use dwc3d::Error;
+use dwc3d::console::{Console, Source};
 use dwc3d::descriptors::{DEVICE_MAC, Identity, Macs};
 use dwc3d::gadget::Driver;
 use dwc3d::layout;
@@ -66,14 +68,36 @@ pub enum Got {
     Link(Link),
 }
 
+/// Lines for the console, as the kernel log gives them.
+#[derive(Default)]
+pub struct Lines(pub VecDeque<Vec<u8>>);
+
+impl Source for Lines {
+    fn next(&mut self, out: &mut Vec<u8>) -> bool {
+        match self.0.pop_front() {
+            Some(line) => {
+                out.extend_from_slice(&line);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 pub struct World {
     pub fake: Rc<RefCell<Fake>>,
     pub memory: Rc<Memory>,
     pub driver: Driver<FakeBus, Dma>,
+    /// The network front (polled when there is a network function), and the console and its source.
     pub front: Front,
+    pub network: bool,
+    pub console: Option<(Console, Lines)>,
     pub pipe: Pipe,
     /// The address the host uses.
     pub address: u32,
+    /// The network function's endpoints and the console's; the same function's when there is one.
+    pub net: Ports,
+    pub con: Ports,
     /// Bytes of an IN frame not yet ended by a short packet.
     partial: Vec<u8>,
     /// OUT packets not yet accepted, the next first.
@@ -95,11 +119,55 @@ impl World {
         let fake = Rc::new(RefCell::new(Fake::new(memory.clone())));
         prepare(&mut fake.borrow_mut());
         let mac = identity.macs.device;
+        let at = |class| ports(identity.functions.iter().position(|&c| c == class).unwrap_or(0));
+        let (net, con) = (at(Class::Ecm), at(Class::Acm));
+        let has_console = identity.functions.contains(&Class::Acm);
+        let has_network = identity.functions.contains(&Class::Ecm);
         let mut driver = Driver::attach(FakeBus(fake.clone()), Dma(memory.clone()), identity)?;
         driver.start()?;
         let mut pipe = Pipe::default();
+        let console = has_console.then(|| (Console::new(), Lines::default()));
         let front = Front::start(&mut pipe, mac)?;
-        Ok(World { fake, memory, driver, front, pipe, address: 0, partial: Vec::new(), out_queue: VecDeque::new() })
+        if !has_network {
+            pipe.to_netd.clear();
+        }
+        Ok(World {
+            fake,
+            memory,
+            driver,
+            front: Some(front).filter(|_| has_network).unwrap_or_else(|| Front::start(&mut Pipe::default(), mac).unwrap()),
+            network: has_network,
+            console,
+            pipe,
+            address: 0,
+            net,
+            con,
+            partial: Vec::new(),
+            out_queue: VecDeque::new(),
+        })
+    }
+
+    /// The ACM console instead of ECM.
+    pub fn console() -> World {
+        Self::with_identity(|_| {}, Identity::console(Macs::from_device(DEVICE_MAC).unwrap())).unwrap()
+    }
+
+    /// The console at interfaces 0-1 and the network at 2-3.
+    pub fn composite() -> World {
+        Self::with_identity(|_| {}, Identity::console_and_network(Macs::from_device(DEVICE_MAC).unwrap())).unwrap()
+    }
+
+    /// A Mac's order for both functions [inference: never run against a Mac]: descriptors, the configuration, ECM's data
+    /// interface to setting 0, its MAC string, setting 1, the packet filter, then a program opening the console.
+    pub fn enumerate_composite(&mut self) -> Result<Vec<u8>, HostError> {
+        let configuration = self.enumerate_console()?;
+        let (control, data) = (self.net.control_interface as u8, self.net.data_interface as u8);
+        self.set_interface(data, 0)?;
+        self.get_descriptor(3, 4, 26)?;
+        self.set_interface(data, 1)?;
+        self.control([0x21, 0x43, 0x1f, 0, control, 0, 0, 0])?;
+        self.open_console()?;
+        Ok(configuration)
     }
 
     pub fn hw(&self) -> RefMut<'_, Fake> {
@@ -109,7 +177,12 @@ impl World {
     /// The driver's turn, as the native loop takes it.
     pub fn try_turn(&mut self) -> Result<(), Error> {
         self.driver.poll()?;
-        self.front.poll(&mut self.driver, &mut self.pipe)?;
+        if let Some((console, lines)) = &mut self.console {
+            console.poll(&mut self.driver, lines);
+        }
+        if self.network {
+            self.front.poll(&mut self.driver, &mut self.pipe)?;
+        }
         self.pump_out();
         Ok(())
     }
@@ -163,6 +236,94 @@ impl World {
             Token::Ack => Ok(data),
             other => panic!("status stage answered {other:?}"),
         }
+    }
+
+    /// A request with an OUT data stage: the data in packets, then an IN status stage.
+    pub fn control_out(&mut self, setup: [u8; 8], data: &[u8]) -> Result<(), HostError> {
+        assert_eq!(u16::from_le_bytes([setup[6], setup[7]]) as usize, data.len());
+        self.send_setup(setup)?;
+        let mut packets: Vec<&[u8]> = data.chunks(64).collect();
+        if data.len() % 64 == 0 {
+            packets.push(&[]);
+        }
+        for packet in packets {
+            let address = self.address;
+            let mut sent = false;
+            for _ in 0..TURNS {
+                self.turn();
+                match self.hw().control_out(address, packet) {
+                    Token::Nak => continue,
+                    Token::Ack => {
+                        sent = true;
+                        break;
+                    }
+                    Token::Stall => return Err(HostError::Stall),
+                    Token::Silence => return Err(HostError::Timeout),
+                    other => panic!("OUT data answered {other:?}"),
+                }
+            }
+            if !sent {
+                return Err(HostError::Timeout);
+            }
+            if packet.len() < 64 {
+                break;
+            }
+        }
+        match self.next_control_token(EP0_IN, ControlStage::Status)? {
+            Token::Ack => Ok(()),
+            other => panic!("status stage answered {other:?}"),
+        }
+    }
+
+    /// Enumerates the console in a Mac's order, as far as the descriptors go [inference: never run against a Mac].
+    pub fn enumerate_console(&mut self) -> Result<Vec<u8>, HostError> {
+        self.reset_bus();
+        self.get_descriptor(1, 0, 8)?;
+        self.reset_bus();
+        self.set_address(5)?;
+        self.get_descriptor(1, 0, 18)?;
+        assert_eq!(self.get_descriptor(6, 0, 10), Err(HostError::Stall));
+        let head = self.get_descriptor(2, 0, 9)?;
+        let configuration = self.get_descriptor(2, 0, u16::from_le_bytes([head[2], head[3]]))?;
+        for index in 0..=3 {
+            self.get_descriptor(3, index, 255)?;
+        }
+        self.set_configuration(1)?;
+        Ok(configuration)
+    }
+
+    /// What a host program opening the port makes its driver send, as Linux `cdc-acm` and termios do: the line coding, then
+    /// DTR and RTS.
+    pub fn open_console(&mut self) -> Result<(), HostError> {
+        let i = self.con.control_interface as u8;
+        let coding = self.control([0xa1, 0x21, 0, 0, i, 0, 7, 0])?;
+        assert_eq!(coding.len(), 7);
+        self.control_out([0x21, 0x20, 0, 0, i, 0, 7, 0], &[0x80, 0x25, 0, 0, 0, 0, 8])?;
+        self.control([0x21, 0x22, 3, 0, i, 0, 0, 0]).map(|_| ())
+    }
+
+    /// Everything the console sends until it has nothing more for a few turns.
+    pub fn read_console(&mut self) -> Vec<u8> {
+        let mut text = Vec::new();
+        let mut idle = 0;
+        while idle < 8 {
+            self.turn();
+            let address = self.address;
+            let ep = self.con.bulk_in as usize;
+            match self.hw().in_token(address, ep) {
+                Token::Data(packet) => {
+                    text.extend_from_slice(&packet);
+                    idle = 0;
+                }
+                Token::Nak | Token::Silence => idle += 1,
+                other => panic!("console IN answered {other:?}"),
+            }
+        }
+        text
+    }
+
+    pub fn log(&mut self, line: &str) {
+        self.console.as_mut().expect("a console world").1 .0.push_back(line.as_bytes().to_vec());
     }
 
     /// Sends a SETUP and runs until the controller has taken it.
@@ -279,7 +440,7 @@ impl World {
     pub fn pump_out(&mut self) {
         let address = self.address;
         while let Some(packet) = self.out_queue.front() {
-            let token = self.fake.borrow_mut().out_token(address, BULK_OUT, packet);
+            let token = self.fake.borrow_mut().out_token(address, self.net.bulk_out as usize, packet);
             match token {
                 Token::Ack => {
                     self.out_queue.pop_front();
@@ -305,7 +466,8 @@ impl World {
     /// One IN packet into the frame being assembled. Some(frame) when a short packet ends it.
     pub fn poll_in(&mut self) -> Option<Vec<u8>> {
         let address = self.address;
-        let token = self.hw().in_token(address, BULK_IN);
+        let ep = self.net.bulk_in as usize;
+        let token = self.hw().in_token(address, ep);
         match token {
             Token::Data(packet) => {
                 let short = packet.len() < 512;
@@ -330,7 +492,8 @@ impl World {
     /// One notification, if the interrupt endpoint has one.
     pub fn poll_notify(&mut self) -> Option<Vec<u8>> {
         let address = self.address;
-        let token = self.hw().in_token(address, NOTIFY_IN);
+        let ep = self.net.notify as usize;
+        let token = self.hw().in_token(address, ep);
         self.turn();
         match token {
             Token::Data(packet) => Some(packet),

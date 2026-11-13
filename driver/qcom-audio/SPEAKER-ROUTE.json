@@ -1,0 +1,149 @@
+{
+  "scope": "Source-qualified Enchilada speaker route. No playback, amp enable, reset, calibration or physical operation authorized by this file. Native activation requires separate reviewed actual owners.",
+  "board": {
+    "device": "OnePlus6 A6003 enchilada, SDM845, OOS11.1.2.2 /2111252325",
+    "actual_android": "audio/android-speaker-identification-{1,2,3}.json: bound max98927 at Linux i2c-2/2-003a, physical controller890000.i2c; card0/device sound-tavil. Revision, card name and control values unread/permission denied. Bus2 is not GENI index4.",
+    "static_metadata": "speaker-route-board-metadata-1.json resolves exact retained merged FDT: op,smartpa=max98927; max98927L@3a mono_stereo_mode0, reset69; WSA maxdev0. A future native owner must revalidate actual handed FDT/overlay, not trust this static fixture hash.",
+    "physical_signal_path": "ADSP ASM PCM -> ADM/COPP audio RX matrix -> AFE QUATERNARY_MI2S_RX0x1006 -> GPIO58bitclock/GPIO59WS/GPIO61SD1 -> mono MAX98927L -> speaker. MAX feedback uses QUATERNARY_MI2S_TX0x1007 via SD0GPIO60.",
+    "not_on_speaker_signal_path": "WCD934x/Tavil SLIM-NGD/SoundWire are other codec/headset/mic paths; R11 MAX-specific QUAT DAI link names max98927/max98927-aif1 directly. This does not assert those shared blocks may be powered off.",
+    "pcm": "48kHz,16bits,2slots,normal I2S,SoC master/MAX slave,SD1 channel_mode2,stereo1,internalWS1. Mono amp combines stereo slots; do not change to a one-slot/mono clock.",
+    "pins": "Exact pinctrl-sdm845-v2 c3fcc8d8...fa6b324 only. GPIO58/59/60/61 NORTH;69 EAST at03545000;89/90 SOUTH qup4 selectors2/3. Preserve actual intr routing and exclusive masked owner; do not reuse v1 table.",
+    "geni": "Fixed GENI4@890000+4000, SPI605/INTID637; no raw user MMIO or GPI/DMA grant. Reuse kernel-owned bounded FIFO transport and actual source/clock/IRQ receipts. Child address is fixed0x3a with BE16 register index and8bit register data."
+  },
+  "r11_selection_proof": {
+    "file": "asoc/sdm845.c",
+    "symbols": [
+      "msm_populate_snd_card_dailinks",
+      "msm_mi2s_be_dai_links_max",
+      "msm_mi2s_snd_startup",
+      "msm_mi2s_set_sclk",
+      "update_mi2s_clk_val"
+    ],
+    "rule": "MAX links selected only by op,smartpa=max98927 and actual smartpa_present; the latter is set only after successful MAX revision read. Corresponding TFA branch is separate, not this observed board."
+  },
+  "vendor_xml": {
+    "source": "inventory/audio-config/vendor/etc/mixer_paths_tavil.xml SHA44f1c04e9c3e7aa371e45b85d45db41f6d24ebccdba17e07ca3b9aecffdde090",
+    "active_route": "deep-buffer-playback quat_i2s maps MultiMedia1 to QUAT_MI2S_RX; low-latency-playback quat_i2s maps MultiMedia5. Native APR needs the equivalent real ASM-session/ADM route, not an Android mixer name.",
+    "wrong_shortcut": "speaker/speaker-mono base paths have their WSA/SLIM controls commented out. Their generic names and the mono Profile MMI path do not establish active MAX setup/protection."
+  },
+  "minimum_ordered_playback_contract": [
+    {
+      "stage": "Owned ADSP/APR",
+      "requirements": "Actual authenticated PAS1 running +fresh SMP2P/host2/GLINK/APR service ownership, fixed process/epoch and independent recovery. Q6CORE GET_STATE must return actual ready state; ACCEPTED/basic ACK/event is not sufficient. No new RSC/AOP writer."
+    },
+    {
+      "stage": "Muted amp transport/identity",
+      "requirements": "Admit actual FDT exact GENI4/MAX/v2 pins; preserve firmware floor through sole coordinator; qualify current SE source/firmware/FIFO width/depth and retain masked637 owner. Source driver has regulator handling inside #if0 and no supplies on amp DT node: do not invent a rail. Validate reset/pad live state before any write. A reviewed cold sequence is GPIO69 low10ms/high5ms from max98927_reset, followed by bounded REV_ID01ff read; initially keep Global00ff and Amp003a disabled."
+    },
+    {
+      "stage": "Muted amp setup",
+      "requirements": "Only after separate reviewed amp owner, apply actual selected mono7-row map and qualified common46-row map with strict readbacks while disabled, then I2S format/slave/normal polarity/16bit/48k/BCLKratio32. Original hw_params sets Mode20=40,Clock22=2,SR23=8,SR24=88 from zero; existing Rust muted intersection leaves IVADC low nibble unchanged and cannot establish feedback."
+    },
+    {
+      "stage": "LPASS clock/pads",
+      "requirements": "R11 machine sends AFE_SVC_CMD_SET_PARAM100f3 with module1028f/param10290 and20B afe_clk_set:minor1,clock106,freq1536000,attributes/root0,enable1, then actual ACK. Configure v2 qua_mi2s GPIO58/59 andSD1GPIO61 (SD0GPIO60 for feedback) with exact admitted pad metadata. No APSS GCC LPASS clock guess or raw clock write replaces this ADSP command."
+    },
+    {
+      "stage": "AFE/topology/protection",
+      "requirements": "AFE SET_PARAM_V2 for QUAT_RX I2S:minor1,width16,SD1,stereo1,internalWS1,48000,linearPCM. R11 afe_port_start first sends calibration-selected custom/port topology, then config ACK then DEVICE_START100e5 ACK. DSM RX/TX IDs10001061/10001060 exist, but selecting their profile/parameters must be derived from the exact OEM calibration database/loader, not guessed because literals appear in headers. Establish TX feedback if required by chosen profile before amp unmute."
+    },
+    {
+      "stage": "ASM PCM memory",
+      "requirements": "Use one private bounded ADSP-reachable PCM owner, actual IOMMU/XPU/no-alias proof appropriate to ADSP. MSS RFSA VMID15 receipt is not ADSP memory authority. Send ASM map-regions10d92 and require actual nonzero returned10d93 map handle; do not infer device access from a physical address or copy the stock ION address hack. Fixed small blocks, no arbitrary user address."
+    },
+    {
+      "stage": "ASM/ADM routing",
+      "requirements": "Open write V3 opcode10db3 (R11 q6asm_open_write_v4 still emits this opcode and selects media block v4); actual session/stream ports and callbacks. Send packed signed little-endian48k/16bit/2ch media format. ADM device-open10326 requires actual successful COPP-id response, endpoint1006; route one returned COPP to actual ASM session with matrix-map10325 and require correlated ACK. No caller-selected/fabricated session,COPP,map handle,topology."
+    },
+    {
+      "stage": "Bounded audible playback",
+      "requirements": "Only after memory/route/clock/amp/protection receipts succeed, queue PCM WRITE_V210dab with real map handle and bounded buffer ID, RUN10daa, and enable amp/global through fixed source-derived muted/unmute order. Each block retains memory until exact WRITE_DONE10d99 with matched address/handle/sequence/token; transport completion alone cannot recycle PCM. Initial amplitude/duration policy needs review; zero/silence is not audible playback proof."
+    },
+    {
+      "stage": "Healthy stop",
+      "requirements": "Bounded EOS/drain -> source DSM ramp-down if feedback active -> mute/global and amp disabled readback -> port stop100e6 and clock-disable ACK -> stream/ADM close -> actual memory unmap ACK. On any unknown completion/reset/ownership fault retain all resources and independent recovery; no retry/power-off/reclaim inference."
+    }
+  ],
+  "next_concrete_safe_qualification": "Once ADSP host2/APR is physically ready, qualify fixed Q6CORE-ready and in-band AFE clock/config ACKs with amp still disabled; separately controller/amp readonly identity under kernel-only PIO owner. Then exact OEM DSM/topology provenance plus PCM map/routing state can authorize the first bounded tone. No Tavil/SLIM driver is needed merely to construct the direct MAX QUAT speaker signal path.",
+  "remaining_exact_dependencies": [
+    "Actual inherited GENI4 SE source/DFS/pins/reset and fixed maskedIRQ637 custody have not been read natively. Touch GENI12 receipts cannot substitute.",
+    "Exact OEM DSM/calibration/topology selection is not established by generic vendor mixer XML. R11 reads per-device resistance from /persist/spkr_calibration.bin (and_r variant) in debug configuration and submits it to DSM TX10001068/param10001065; those are private retained calibration, not writable scratch. Do not log values, write calibration, or transplant another board profile.",
+    "Public OTA MTP/QRD ACDB assets exist, including MTP_Speaker_cal.acdb, but filename/literal occurrence is not validated active ACDB selection. Need actual calibration-loader/DB schema evidence before using their fields.",
+    "ADSP PCM memory ownership and actual returned memory-map handle need their own source-qualified mapping contract. Neither PAS firmware reservation nor MSS RFSA shared buffer qualifies arbitrary PCM RAM."
+  ],
+  "source_pin": {
+    "r11_commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+    "files": [
+      {
+        "path": "asoc/sdm845.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/sdm845.c",
+        "sha256": "a15fba3a0f2b2a895ef77525291ff225bf71008853386dbdddf12e3c881574fa",
+        "bytes": 225402
+      },
+      {
+        "path": "asoc/codecs/max/max98927.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/codecs/max/max98927.c",
+        "sha256": "95a508f601be459649aecf484e197cc8122a0554ebad45be3a845496ad2f3e09",
+        "bytes": 71240
+      },
+      {
+        "path": "asoc/codecs/max/max98927.h",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/codecs/max/max98927.h",
+        "sha256": "fe54d44a88faeeb2682e73f921c0079801a012ab4c7a5852d6625eb3db61c56d",
+        "bytes": 68922
+      },
+      {
+        "path": "asoc/msm-pcm-routing-v2.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/msm-pcm-routing-v2.c",
+        "sha256": "ca8aa4fa0e3adfb8fa35b7355204989bbe19f2aab54453c4e8f0ee78b2a7430f",
+        "bytes": 789071
+      },
+      {
+        "path": "asoc/msm-pcm-q6-v2.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/msm-pcm-q6-v2.c",
+        "sha256": "2c87424a3455f7b73cc740cf15bf5d26847b128727e947c98c210c2ea1f74c9c",
+        "bytes": 59839
+      },
+      {
+        "path": "dsp/q6asm.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6asm.c",
+        "sha256": "c7886a09955e4494b3a5a20abf7c394327f118b520438607a8ad71b7dc1f8fc9",
+        "bytes": 273223
+      },
+      {
+        "path": "dsp/q6adm.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6adm.c",
+        "sha256": "7e9da345d33786cf23ee8067e70dfe116c6aa55c2f4e69cf0dd7a298c4a51d37",
+        "bytes": 156211
+      },
+      {
+        "path": "dsp/q6afe.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6afe.c",
+        "sha256": "c272a4589609307c76bb8e05753ca2a1e20536f5b0ae94f76fbefe2523a792fb",
+        "bytes": 231347
+      },
+      {
+        "path": "include/dsp/apr_audio-v2.h",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/apr_audio-v2.h",
+        "sha256": "e85fdd49947608f1279f849ed34c68dad49620044aa6f48ae88c9f6b45f5ef2e",
+        "bytes": 341920
+      },
+      {
+        "path": "include/dsp/q6asm-v2.h",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/q6asm-v2.h",
+        "sha256": "2e19439ad27664c276c2a73c3f9fbdba28f87980523505e019743c4b0ba6180f",
+        "bytes": 22090
+      },
+      {
+        "path": "include/dsp/q6adm-v2.h",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/q6adm-v2.h",
+        "sha256": "b3c36e33b6aad40b1f31a8e064a31fc53ba09800437646d8535e8d550ad538c7",
+        "bytes": 5976
+      }
+    ],
+    "pinctrl": "audio/speaker-route-board-metadata-1.json",
+    "xml": "inventory/audio-config/manifest.json"
+  },
+  "source_oracle": "tools/audit-speaker-route.py compiles original MAX tables/hw_params/set_clock and machine clock functions with explicitly modeled PCM/register boundaries; compiles9 original APR structs and17 constant opcodes. Existing C/Rust wire-oracle independently covers68B I2S SET_PARAM packet. Not hardware proof.",
+  "hardware_operations": 0
+}

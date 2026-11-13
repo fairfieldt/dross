@@ -17,6 +17,14 @@ pub use oscar_desktop::server::TOTAL_PIXELS;
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const MAX_UPLOAD_RANGES: usize = MAX_DRAWS;
+/// A bounded upload allocation, independent of output dimensions. The actual
+/// frame owns these words; no client mapping is aliased into GPU memory.
+fn upload_capacity(words: usize) -> Result<u64> {
+    ensure!(words <= MAX_WORDS, "composition upload exceeds recording bound");
+    let bytes = words.checked_mul(4).context("upload byte count overflow")?;
+    let capacity = bytes.max(4096).checked_next_power_of_two().context("upload capacity overflow")?;
+    Ok(capacity.min(MAX_WORDS * 4) as u64)
+}
 static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
 const WAIT_NS: u64 = 500_000_000;
 /// How long one turn of the window server waits for a frame before going back to its clients: a whole normal frame.
@@ -334,6 +342,7 @@ struct Buffer {
     mapped: *mut u8,
     imported: bool,
     native: Option<NativeMapping>,
+    bytes: u64,
 }
 /// One queue and one bounded submission in flight. All waits have a finite timeout.
 pub struct Renderer {
@@ -399,10 +408,15 @@ impl Renderer {
                 None => ash::Entry::load()?,
             }
         };
-        #[cfg(target_os = "dross")]
+        #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
         let entry = {
             ensure!(library.is_none(), "native compositor uses static RADV");
             dross_native_mesa::entry()
+        };
+        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+        let entry = {
+            ensure!(library.is_none(), "native compositor requires its build-selected provider");
+            dross_native_vulkan::entry().map_err(anyhow::Error::msg)?
         };
         let mut extensions = Vec::new();
         let mut flags = vk::InstanceCreateFlags::empty();
@@ -570,6 +584,7 @@ impl Renderer {
         };
         let mut b = Buffer {
             handle,
+            bytes: size,
             ..Buffer::default()
         };
         let result = (|| -> Result<()> {
@@ -744,7 +759,7 @@ impl Renderer {
         self.fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
         self.upload = self.buffer(
             pdev,
-            (MAX_WORDS * 4) as u64,
+            if cfg!(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")) { 4096 } else { (MAX_WORDS * 4) as u64 },
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         self.readback = self.buffer(
@@ -783,7 +798,7 @@ impl Renderer {
         };
         let info = [vk::DescriptorBufferInfo::default()
             .buffer(self.upload.handle)
-            .range((MAX_WORDS * 4) as u64)];
+            .range(self.upload.bytes)];
         unsafe {
             d.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
@@ -1044,6 +1059,19 @@ impl Renderer {
         self.drain()?;
         Ok(self.output())
     }
+    /// Finite hardware-check preparation. Imported output is never modified by
+    /// this helper. The following actual GPU copy must overwrite every poison
+    /// word before a compositor reference comparison can succeed.
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    pub fn poison_readback_for_check(&mut self) -> Result<()> {
+        ensure!(!self.in_flight && !self.poisoned && !self.readback.imported, "private completed readback required");
+        ensure!(!self.readback.mapped.is_null() && self.readback.bytes % 4 == 0, "readback mapping missing");
+        for word in 0..self.readback.bytes as usize / 4 {
+            unsafe { self.readback.mapped.cast::<u32>().add(word).write_volatile(0x5a5a5a5a); }
+        }
+        dross_abi::io::device_fence();
+        Ok(())
+    }
     /// The last finished frame. Only meaningful once `wait` has said Done.
     pub fn output(&self) -> &[u32] {
         let (_, output_height) = self.output_dimensions();
@@ -1051,6 +1079,30 @@ impl Renderer {
         unsafe {
             std::slice::from_raw_parts(self.readback.mapped.cast(), self.output_pitch as usize * output_height as usize)
         }
+    }
+    /// Grow only after the preceding actual device fence has completed. TU's
+    /// private24MiB aperture cannot cover the legacy36MiB upfront upload BO.
+    /// Other providers retain that existing upfront allocation.
+    fn ensure_upload(&mut self, used: usize) -> Result<()> {
+        let needed = used.checked_mul(4).context("upload size overflow")? as u64;
+        if needed <= self.upload.bytes { return Ok(()); }
+        ensure!(!self.in_flight && !self.poisoned, "upload growth requires completed healthy owner");
+        let capacity = upload_capacity(used)?;
+        let replacement = self.buffer(self.physical_device, capacity, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let old = core::mem::replace(&mut self.upload, replacement);
+        let info = [vk::DescriptorBufferInfo::default().buffer(self.upload.handle).range(self.upload.bytes)];
+        unsafe {
+            self.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor).dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)], &[]);
+            self.device.unmap_memory(old.memory);
+            self.device.destroy_buffer(old.handle, None);
+            self.device.free_memory(old.memory, None);
+        }
+        // A replacement has no previous snapshot. The entire recorded frame
+        // must be uploaded even if its CPU word layout otherwise matches.
+        self.upload_state.last = None;
+        Ok(())
     }
     /// Starts a frame. There can only be one in flight: wait for the last first.
     pub fn submit(&mut self, frame: &Frame) -> Result<()> {
@@ -1061,6 +1113,7 @@ impl Renderer {
             (frame.width, frame.height) == (self.width, self.height),
             "frame dimensions differ"
         );
+        self.ensure_upload(frame.used)?;
         let (output_width, output_height) = self.output_dimensions();
         let d = &self.device;
         // SAFETY: recording owns upload words; no preceding submission remains in flight.
@@ -1080,11 +1133,11 @@ impl Renderer {
             )?;
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE)];
             d.cmd_pipeline_barrier(
                 self.cb,
                 vk::PipelineStageFlags::HOST,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &host,
                 &[],
@@ -1602,5 +1655,57 @@ mod tests {
         let mut frame = Frame::new(4096, 2048).unwrap();
         server.paint(&mut frame).unwrap();
         frame.check().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod upload_capacity_tests {
+    use super::*;
+    #[test]
+    fn small_oscr_windows_fit_proven_fullpanel_aperture() {
+        let words = 320 * 240 + 160 * 96 + 4096;
+        assert_eq!(upload_capacity(words).unwrap(), 524288);
+        assert!(19_881_984 + 172_032 + 4096 + upload_capacity(words).unwrap() < 24 << 20);
+    }
+    #[test]
+    fn growth_is_page_aligned_and_never_exceeds_recording_bound() {
+        for words in [0, 1, 1024, 1025, 1_000_000, MAX_WORDS - 1, MAX_WORDS] {
+            let bytes = upload_capacity(words).unwrap();
+            assert!(bytes >= words as u64 * 4 && bytes % 4096 == 0 && bytes <= (MAX_WORDS * 4) as u64);
+        }
+        assert!(upload_capacity(MAX_WORDS + 1).is_err());
+        assert!(upload_capacity(usize::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod compositor_fixture;
+
+#[cfg(test)]
+mod phone_touch_capacity_tests {
+    use super::*;
+    #[test]
+    fn actual_phone_touch_scene_fits_private_client_aperture() {
+        use oscar_desktop::protocol::{Message, Packet};
+        let scene = |width, height| {
+            let mut server = Server::new(1080, 2280).unwrap();
+            for (client, w, h, title) in [(1, width, height, "Touch"), (2, 160, 96, "Terminal")] {
+                let out = server.request(client, Packet::new(1, 0, Message::CreateShared { width:w, height:h, title:title.into() }));
+                let created = out.iter().find(|d| d.client == client && matches!(d.packet.message, Message::CreatedShared { .. })).unwrap();
+                assert!(matches!(created.packet.message, Message::CreatedShared { width: a, height: b } if (a,b)==(w,h)));
+                server.present_shared(client, created.packet.window, 2, |pixels| pixels.fill(0xff20d060)).unwrap();
+            }
+            let mut frame = Frame::new(1080, 2280).unwrap();
+            frame.reset(); server.paint(&mut frame).unwrap(); frame.check().unwrap();
+            (frame.used, upload_capacity(frame.used).unwrap())
+        };
+        // Actual native output and fixed command BO requirements were measured
+        // in results/oneplus-6/port-20261111/gpu-panelreq-1/observations.json.
+        let fixed = 19_881_984 + 172_032 + 2 * 4096;
+        let (words, upload) = scene(480, 960);
+        assert!(fixed + upload < 24 << 20);
+        let (_, too_large) = scene(720, 1600);
+        assert!(fixed + too_large > 24 << 20);
+        println!("actual phone scene words={words} upload={upload} fixed={fixed} aperture={} oversized_upload={too_large}",24<<20);
     }
 }

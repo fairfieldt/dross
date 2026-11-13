@@ -402,6 +402,118 @@ pub fn dma_unmap(domain: Handle, iova: u64, len: u64) -> Result<()> {
     syscall(n::DMA_UNMAP, [domain.0 as u64, iova, len, 0, 0, 0]).map(|_| ())
 }
 
+/// Authenticate the board's fixed GPU ZAP image. The trusted power owner must
+/// remain held throughout authentication and subsequent GPU startup.
+pub fn authenticate_zap(authority: Handle, immutable_elf: Handle) -> Result<()> {
+    syscall(n::AUTHENTICATE_ZAP, [authority.0 as u64, immutable_elf.0 as u64, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// Acquire this process's fixed platform profile; no user-supplied power-ready flag or raw operation.
+/// One USB session step (`USB_SESSION_STEP`): Ok((live, DSTS)).
+pub fn usb_session_step() -> Result<(bool, u32)> {
+    syscall(n::USB_SESSION_STEP, [0; 6]).map(|v| (v & 1 != 0, (v >> 32) as u32))
+}
+
+pub fn platform_power_acquire(authority: Handle) -> Result<Handle> {
+    syscall(n::PLATFORM_POWER_ACQUIRE, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
+}
+
+/// Ensure GX retention under the actual process-bound kernel GPU power lease.
+/// The sole operation is fixed; this cannot turn GX off/on or select a value.
+pub fn gpu_gx_control(lease:Handle)->Result<()>{
+    syscall(n::GPU_GX_CONTROL,[lease.0 as u64,0,0,0,0,0]).map(|_|())
+}
+
+/// Start the board's one fixed MSS firmware session under this process's held
+/// profile3 power lease. No transport handle, epoch or physical address returns.
+pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Handle) -> Result<()> {
+    syscall(n::MSS_START,[authority.0 as u64,immutable_mba.0 as u64,immutable_bundle.0 as u64,0,0,0]).map(|_|())
+}
+
+/// Discover WLFW through this process's actual retained modem session.
+/// No caller packet, node, epoch, address or deadline is accepted.
+pub fn wlfw_discover(authority:Handle,wlan:Handle,backing:Handle,board:Handle)->Result<Handle>{
+    syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,backing.0 as u64,board.0 as u64,0,0]).map(|h|Handle(h as u32))
+}
+/// WLAN start-up after mission mode on a ready WLFW session; returns the WMI ready status.
+pub fn wlan_start(session:Handle)->Result<u64>{
+    syscall(n::WLAN_START,[session.0 as u64,0,0,0,0,0])
+}
+/// As wlan_start, with the read-only network key boot module (SSID + PMK) for
+/// the WPA2 handshake after association.
+pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
+    syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
+}
+/// One bounded modem serve step on a WLFW session: datagrams delivered to ports.
+pub fn modem_serve(session: Handle, bound_ns: u64) -> Result<u64> {
+    syscall(n::MODEM_SERVE, [session.0 as u64, bound_ns, 0, 0, 0, 0])
+}
+/// A local port on the WLFW session's router, bound to an announced service.
+pub fn qrtr_open(session: Handle, service: u32) -> Result<u32> {
+    syscall(n::QRTR_OPEN, [session.0 as u64, service as u64, 0, 0, 0, 0]).map(|p| p as u32)
+}
+/// Queue the first `length` bytes of `request` as one datagram from `port`.
+pub fn qrtr_send(session: Handle, port: u32, request: Handle, length: usize) -> Result<u64> {
+    syscall(n::QRTR_SEND, [session.0 as u64, port as u64, request.0 as u64, length as u64, 0, 0])
+}
+/// The oldest datagram for `port`, written at offset 0 of `out` (4096 bytes or more); 0 when none.
+pub fn qrtr_recv(session: Handle, port: u32, out: Handle) -> Result<usize> {
+    syscall(n::QRTR_RECV, [session.0 as u64, port as u64, out.0 as u64, 0, 0, 0]).map(|n| n as usize)
+}
+/// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
+/// power/PAS, shared-memory write, payload or caller-selected range returns.
+pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
+    syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
+}
+/// One read-only SPMI PMIC operation (`dross_abi::pmic`) on a `PmicRead` resource.
+pub fn pmic(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
+    syscall(n::PMIC, [authority.0 as u64, op, a, b, 0, 0])
+}
+/// One named PMIC or pin control operation (`dross_abi::pmic::control`) on a `PmicControl` resource.
+pub fn pmic_control(authority: Handle, op: u64, a: u64, b: u64) -> Result<u64> {
+    syscall(n::PMIC_CONTROL, [authority.0 as u64, op, a, b, 0, 0])
+}
+/// Fixed cold PAS1 InitImage/MemSetup under the actual profile6 owner.
+/// Exact immutable OEM MDT only; initialized state grants no DSP mapping/start.
+pub fn adsp_prepare(authority:Handle,power:Handle,metadata:Handle)->Result<Handle>{
+    syscall(n::ADSP_PREPARE,[authority.0 as u64,power.0 as u64,metadata.0 as u64,0,0,0]).map(|h|Handle(h as u32))
+}
+
+/// Exact OEM LOAD/Auth and fresh LPASS ready under the original initialization lifecycle.
+pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Handle>{
+    syscall(n::ADSP_START,[authority.0 as u64,initialized.0 as u64,bundle.0 as u64,0,0,0]).map(|h|Handle(h as u32))
+}
+
+/// One read-only AVCS GET_STATE over the running ADSP's APR channel: the raw state.
+pub fn adsp_core_state(running:Handle)->Result<u32>{
+    syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
+}
+/// The fixed speaker test tone on a Running ADSP after adsp_core_state.
+pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
+    syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
+}
+
+/// Bind a transferable one-shot publisher grant to this process's actual owners.
+pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
+    syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
+}
+/// Consume issuer/source views into opaque private backing. No transfer, mapping,
+/// payload output, media writes or per-CDB provenance is granted.
+pub fn rmtfs_backing_seal(issuer:Handle,images:[Handle;4])->Result<Handle>{
+    syscall(n::RMTFS_BACKING_SEAL,[issuer.0 as u64,images[0].0 as u64,images[1].0 as u64,images[2].0 as u64,images[3].0 as u64,0]).map(|h|Handle(h as u32))
+}
+
+/// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
+pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
+    syscall(n::DMA_MEMORY_NC_CREATE, [domain.0 as u64, bytes, 0, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// Cache ownership transfer for isolated, pinned, mutable DMA RAM. The caller
+/// must stop CPU writes before INVALIDATE and hold the device until CLEAN ends.
+pub fn dma_cache_sync(memory: Handle, offset: u64, len: u64, operation: u64) -> Result<()> {
+    syscall(n::DMA_CACHE_SYNC, [memory.0 as u64, offset, len, operation, 0, 0]).map(|_| ())
+}
+
 /// Starts a static Linux executable with `argv` and `envp`; `bootstrap` (moved) becomes its native handle 1.
 pub fn spawn_linux(image: Handle, argv: &[&str], envp: &[&str], bootstrap: Option<Handle>) -> Result<Handle> {
     let join = |v: &[&str]| v.iter().flat_map(|s| s.bytes().chain(core::iter::once(0))).collect::<alloc::vec::Vec<u8>>();
@@ -695,4 +807,17 @@ pub fn sio_admac_deny_advance(h:Handle,epoch:u64)->Result<u64>{syscall(n::SIO_AD
 pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_deny::Snapshot>{
  let mut s=dross_abi::sio_admac_deny::Snapshot::default();
  syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
+}
+
+/// Fixed read-only descriptor discovery through the actual retained Cold5 owner.
+pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
+    syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
+        output.0 as u64, 0, 0, 0]).map(|_| ())
+}
+
+pub fn touch_configure(lease:Handle,output:Handle)->Result<()>{
+    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::CONFIGURE,output.0 as u64,0,0,0]).map(|_|())
+}
+pub fn touch_poll(lease:Handle,output:Handle)->Result<()>{
+    syscall(n::TOUCH_SESSION,[lease.0 as u64,dross_abi::touch::POLL,output.0 as u64,0,0,0]).map(|_|())
 }

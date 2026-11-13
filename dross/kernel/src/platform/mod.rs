@@ -1,6 +1,46 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
 pub(crate) mod device_timestamp;
 
+/// Cache maintenance is privileged on AArch64. The caller first validates an
+/// owned RAM object/range; no user VA or physical-address operand reaches here.
+/// PoC operations and barriers follow Linux v6.12 arch/arm64/mm/cache.S.
+pub(crate) fn dma_cache_sync(address: u64, bytes: u64, operation: u64) -> Result<(), dross_abi::Error> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::asm;
+        use dross_abi::{Error, dma::sync};
+        let ctr: u64;
+        unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr); }
+        let stride = 4u64 << ((ctr >> 16) & 15);
+        let cwg = (ctr >> 24) & 15;
+        if stride > sync::ALIGN || (cwg != 0 && 4u64 << cwg > sync::ALIGN) {
+            return Err(Error::NotSupported);
+        }
+        unsafe { asm!("dsb sy"); }
+        let mut at = address;
+        while at < address + bytes {
+            unsafe {
+                match operation {
+                    sync::CLEAN => asm!("dc cvac, {}", in(reg) at),
+                    sync::INVALIDATE => asm!("dc ivac, {}", in(reg) at),
+                    sync::CLEAN_INVALIDATE => asm!("dc civac, {}", in(reg) at),
+                    _ => return Err(Error::InvalidArgs),
+                }
+            }
+            at += stride;
+        }
+        unsafe { asm!("dsb sy"); }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = (address, bytes, operation);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    { let _ = (address, bytes, operation); return Err(dross_abi::Error::NotSupported); }
+    Ok(())
+}
+
 /// Read one platform-selected device timer. Authority is checked separately;
 /// unsupported boards must not fall back to the scheduler's virtual counter.
 pub fn device_timestamp(scope: u64) -> Result<u64, dross_abi::Error> {
@@ -154,4 +194,15 @@ pub(crate) fn sio_guard(p:&alloc::sync::Arc<crate::process::Process>,r:dross_abi
 }
 pub(crate) fn sio_guard_output_failed(){
     #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::guard_output_failed();
+}
+/// Reserved shared platform controls cannot be recovered through a broader physical grant.
+pub fn platform_power_mmio_owned(physical:u64,bytes:u64)->bool {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::qcom_power::kernel_mmio_owned(physical,bytes)
+        || crate::board::finite_watchdog_mmio_owned(physical,bytes)
+        || crate::board::adsp_inventory_mmio_owned(physical,bytes)
+        || crate::board::qcom_pmic::kernel_mmio_owned(physical,bytes)
+        || crate::board::qcom_adsp_start::kernel_mmio_owned(physical,bytes);
+    #[cfg(not(target_arch = "aarch64"))]
+    {let _=(physical,bytes);false}
 }

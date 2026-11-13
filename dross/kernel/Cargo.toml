@@ -12,6 +12,7 @@ bench = false
 [dependencies]
 sha2 = { version = "0.10.9", default-features = false }
 bootinfo = { path = "../bootinfo" }
+qcom-platform = { path = "../user/qcom-platform", default-features = false }
 acpi-tables = { path = "../acpi" }
 pmm = { path = "../pmm" }
 spin = "0.10"
@@ -47,3 +48,13 @@ x86_64 = { version = "0.15", default-features = false, features = ["instructions
 
 [target.'cfg(not(target_arch = "x86_64"))'.dependencies]
 fdt = "0.1.5"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+qcom-geni = { path = "../../driver/qcom-geni" }
+qcom-spmi = { path = "../../driver/qcom-spmi" }
+qcom-tlmm = { path = "../../driver/qcom-tlmm" }
+qcom-audio = { path = "../../driver/qcom-audio" }
+qcom-mss = { path = "../../driver/qcom-mss" }
+qcom-rmtfs = { path = "../../driver/qcom-rmtfs" }
+wcn3990 = { path = "../../driver/wcn3990" }
+qcom-mdt = { path = "../../driver/qcom-mdt" }

@@ -1,0 +1,37 @@
+[
+  {
+    "path": "adspr.jsn",
+    "bytes": 403,
+    "sha256": "4781dc9312fa017b0e611c752dae2183c0f205af8300b28417a496dae511b0a5"
+  },
+  {
+    "path": "adspua.jsn",
+    "bytes": 555,
+    "sha256": "d6c6376f53e5449eb4f7b9e5a30679ebc2a9afaad28c13ff171f979e7b1af1f6"
+  },
+  {
+    "path": "cdspr.jsn",
+    "bytes": 403,
+    "sha256": "15e148599165b38f68e62302d63c87caa5f0b164deb81aa419bbb4ecf920bc4b"
+  },
+  {
+    "path": "modemr.jsn",
+    "bytes": 405,
+    "sha256": "44ebb965dd299e798c69914718ae23525db343b5f2169b81e686bdd7db841e3d"
+  },
+  {
+    "path": "modemuw.jsn",
+    "bytes": 713,
+    "sha256": "e75d94b61df3e86c5b3f7a976d93f726cb85f2b897a8ea80a0924b9bb9c1a3bf"
+  },
+  {
+    "path": "slpir.jsn",
+    "bytes": 403,
+    "sha256": "5343b1141c19ab1e1d22583941e05984834f7c8060de92212b3cc330b370a65b"
+  },
+  {
+    "path": "slpius.jsn",
+    "bytes": 405,
+    "sha256": "68e78c2cca89c18931ca1b241abf277bda1b75d939d8a8573bfabc43f049ed26"
+  }
+]
