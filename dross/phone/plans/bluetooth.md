@@ -401,6 +401,13 @@ console: attach says "read running (RFR open)"; RTS (the second pin digit) reads
 "0xFC left" and "after 0xFC" (it stays 1 at "before 0xC0", a no-flow line); the version wait reads
 "rts pin high 0".
 
+Image bt-stage3-7 (`bt-stage3-image-7.json`, host checks `bt-merge-main-*.log`): bt-stage3-6 rebuilt
+after merging main (28a9d7cb), not yet booted. The Bluetooth sources, btcheck and `init.conf` are
+unchanged. btcheck now takes its lease through `PLATFORM_POWER_ACQUIRE` 151 (main's number; it was
+120). The UART calls stay 137-140, profile 8. Main also adds two `qcom-display:` console lines at
+boot. The record lists main's other boot-path changes. Expected on the console: as for
+bt-stage3-6.
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
