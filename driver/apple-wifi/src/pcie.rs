@@ -1175,6 +1175,27 @@ pub struct Seen {
     pub security: Option<String>,
     /// Information elements from the scan result.
     pub ies: Vec<u8>,
+    /// Control channel (brcmf_bss_info_le ctl_ch), 0 if not reported.
+    pub control_channel: u8,
+}
+impl Seen {
+    /// The shared control API's view of this BSS.
+    pub fn bss(&self) -> Option<oscar_wifi_control::Bss> {
+        use oscar_wifi_control::{Bss, Security as S, Ssid};
+        let rsn = parse_rsn(&self.ies);
+        let security = match rsn {
+            None if self.capability & 0x10 == 0 => S::Open,
+            Some(r) if r.akm.contains(&AKM_PSK) && r.pairwise.contains(&SUITE_CCMP) => S::Wpa2PersonalCcmp,
+            _ => S::OtherProtected,
+        };
+        Some(Bss {
+            bssid: self.bssid,
+            ssid: Ssid::new(&self.ssid).ok()?,
+            frequency_mhz: crate::scan::frequency(self.chanspec, self.control_channel).ok()?,
+            signal_dbm: self.rssi,
+            security,
+        })
+    }
 }
 
 /// Run one active escan and collect results. Requires the interface up and
@@ -1231,10 +1252,11 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
         let ie_offset = u16::from_le_bytes(bss[116..118].try_into().unwrap()) as usize;
         let ie_len = u32::from_le_bytes(bss[120..124].try_into().unwrap()) as usize;
         let ies = bss.get(ie_offset..ie_offset.saturating_add(ie_len)).unwrap_or(&[]).to_vec();
+        let control_channel = bss[88];
         if let Some(s) = seen.iter_mut().find(|s| s.bssid == bssid) {
             s.rssi = s.rssi.max(rssi);
         } else {
-            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security, ies });
+            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security, ies, control_channel });
         }
     }
     log!(dev.bus, "wifi: escan finished={done} status={final_status:?} unique BSS {} decode errors {decode_errors}", seen.len());
@@ -1256,8 +1278,6 @@ pub enum Security<'a> {
     /// WPA2-Personal, 8..63 byte passphrase; the host derives the PMK and
     /// passes it raw (brcmf_set_pmk).
     Wpa2Psk(&'a [u8]),
-    /// WPA2-Personal with the passphrase itself (BRCMF_WSEC_PASSPHRASE).
-    Wpa2Passphrase(&'a [u8]),
     /// WPA3-Personal SAE; the WCC vendor path passes the password with
     /// BRCMF_WSEC_PASSPHRASE (wcc/core.c brcmf_wcc_set_sae_pwd).
     Wpa3Sae(&'a [u8]),
@@ -1330,7 +1350,7 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
     }
     let secured = !matches!(security, Security::Open);
     match security {
-        Security::Wpa2Psk(p) | Security::Wpa2Passphrase(p) if !(8..=63).contains(&p.len()) => return Err(Error::Malformed),
+        Security::Wpa2Psk(p) if !(8..=63).contains(&p.len()) => return Err(Error::Malformed),
         Security::Wpa3Sae(p) if p.is_empty() || p.len() > 128 => return Err(Error::Malformed),
         _ => {}
     }
@@ -1391,7 +1411,7 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
             pmk.fill(0);
             dev.ioctl(0, control::SET_WSEC_PMK, command.bytes(), 0)?;
         }
-        Security::Wpa2Passphrase(p) | Security::Wpa3Sae(p) => {
+        Security::Wpa3Sae(p) => {
             // brcmf_set_wsec(..., BRCMF_WSEC_PASSPHRASE) in the 262-byte struct.
             let mut command = alloc::vec![0u8; 262];
             command[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
@@ -1435,46 +1455,6 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
 }
 
 /// One-line summary without the network name.
-/// Associate with the host supplicant selected (firmware supplicant off) and
-/// return the first EAPOL frame the AP sends, then disassociate. Used to
-/// check the PMK against message 1's PMKID.
-pub fn eapol_probe<B: Bus>(dev: &mut Device<B>, ssid: &[u8], ap: Option<&Rsn>, timeout_ns: u64) -> Result<Option<Vec<u8>>> {
-    let ap_caps = ap.map(|r| r.caps).unwrap_or(0);
-    let mfp: u32 = if ap_caps & 0x40 != 0 { 2 } else if ap_caps & 0x80 != 0 { 1 } else { 0 };
-    let caps: u16 = match mfp { 2 => 0xc0, 1 => 0x80, _ => 0 };
-    let mut ie = alloc::vec![48u8, 0, 1, 0];
-    ie.extend_from_slice(&ap.map(|r| r.group).unwrap_or(SUITE_CCMP).to_be_bytes());
-    ie.extend_from_slice(&1u16.to_le_bytes());
-    ie.extend_from_slice(&SUITE_CCMP.to_be_bytes());
-    ie.extend_from_slice(&1u16.to_le_bytes());
-    ie.extend_from_slice(&AKM_PSK.to_be_bytes());
-    ie.extend_from_slice(&caps.to_le_bytes());
-    ie[1] = (ie.len() - 2) as u8;
-    let _ = dev.set_var("wpaie", &ie);
-    dev.set_var("wpa_auth", &0x80u32.to_le_bytes())?;
-    dev.set_var("auth", &0u32.to_le_bytes())?;
-    dev.set_var("wsec", &4u32.to_le_bytes())?;
-    let _ = dev.set_var("mfp", &mfp.to_le_bytes());
-    dev.set_var("sup_wpa", &0u32.to_le_bytes())?;
-    let mut params = [0u8; 48];
-    params[..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
-    params[4..4 + ssid.len()].copy_from_slice(ssid);
-    params[36..42].fill(0xff);
-    dev.rx_frames.clear();
-    dev.ioctl(0, C_SET_SSID, &params, 0)?;
-    let start = dev.bus.now_ns();
-    let mut found = None;
-    while found.is_none() && dev.bus.now_ns() - start < timeout_ns {
-        dev.poll()?;
-        found = dev.rx_frames.iter().find(|f| f.get(12..14) == Some(&[0x88, 0x8e][..])).cloned();
-        dev.bus.sleep_us(1000);
-    }
-    let other = dev.rx_frames.len();
-    log!(dev.bus, "wifi: EAPOL probe: {} received frames, EAPOL {}", other, found.is_some());
-    let _ = dev.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
-    Ok(found)
-}
-
 pub fn describe(seen: &Seen) -> String {
     format!("ssid_len={} rssi={} chanspec={:#06x} cap={:#06x} security={:?}",
         seen.ssid.len(), seen.rssi, seen.chanspec, seen.capability, seen.security)

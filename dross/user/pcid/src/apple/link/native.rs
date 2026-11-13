@@ -114,7 +114,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -303,6 +303,7 @@ pub struct Seed {
     pub firmware: Option<OwnedHandle>,
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
+    pub services: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -496,7 +497,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=9) {
+        if !matches!(seed.handle_count(), 5..=10) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -535,6 +536,11 @@ impl Seed {
             },
             store: if meta.handle("store").is_some() {
                 Some(take(&mut seed, &meta, "store")?)
+            } else {
+                None
+            },
+            services: if meta.handle("services").is_some() {
+                Some(take(&mut seed, &meta, "services")?)
             } else {
                 None
             },
@@ -579,6 +585,7 @@ pub struct Native<P> {
     firmware: Option<OwnedHandle>,
     ethernet: Option<OwnedHandle>,
     store: Option<OwnedHandle>,
+    services: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
@@ -599,6 +606,7 @@ impl<P: PinCtrl> Native<P> {
             firmware,
             ethernet,
             store,
+            services,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -675,6 +683,7 @@ impl<P: PinCtrl> Native<P> {
             firmware,
             ethernet,
             store,
+            services,
             wifi_windows,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
