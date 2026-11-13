@@ -1,0 +1,26 @@
+[package]
+name = "oscar-bluetooth-control"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Shared Bluetooth control: discovery, pairing, connections and radio power over any controller"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "bluetooth-fake"
+path = "src/bin/bluetooth-fake.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "bluetooth-control-check"
+path = "src/bin/bluetooth-control-check.rs"
+required-features = ["native"]
+test = false
+bench = false

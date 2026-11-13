@@ -1,0 +1,137 @@
+//! Exercises a `bluetooth/control` service through a broker view. Bootstrap:
+//! `view`, a broker view with a `bluetooth/control:bluetooth` rule.
+//! `%mode=read` (for real hardware) describes, reads status, runs one
+//! discovery and lists paired devices: it pairs with and connects to nothing.
+//! The default mode also pairs, connects and forgets, against `bluetooth-fake`.
+//! Exit 0 if every step behaves.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
+use oscar_bluetooth_control::{
+    Device, DiscoverRequest, DiscoveryState, PairingState, Power, Transport, client::{Client, SERVICE}, flag,
+};
+dross_rt::main!(main);
+
+fn d() -> Deadline {
+    Deadline::from_now(Duration::from_secs(20))
+}
+
+fn discover(c: &mut Client) -> Result<alloc::vec::Vec<Device>, &'static str> {
+    let first = c.discover(DiscoverRequest { generation: 0, cursor: 0 }, d()).map_err(|_| "discover")?;
+    let generation = first.generation;
+    let started = sys::clock();
+    loop {
+        let mut devices = alloc::vec::Vec::new();
+        let mut cursor = 0;
+        let state = loop {
+            let page = c.discover(DiscoverRequest { generation, cursor }, d()).map_err(|_| "discovery page")?;
+            devices.extend_from_slice(&page.entries);
+            match page.next_cursor {
+                Some(next) => cursor = next,
+                None => break page.state,
+            }
+        };
+        match state {
+            DiscoveryState::Complete => return Ok(devices),
+            DiscoveryState::Running if sys::clock() - started < 40_000_000_000 => {
+                dross_rt::thread::sleep(Duration::from_millis(500))
+            }
+            _ => return Err("discovery did not complete"),
+        }
+    }
+}
+
+fn run(b: &Bootstrap) -> Result<(), &'static str> {
+    let view = b.handle("view").ok_or("no view")?;
+    // SAFETY: the bootstrap's handle, used only here.
+    let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
+    let connection = (0..600)
+        .find_map(|_| match broker.connect(SERVICE, schema::PROTOCOL_BLUETOOTH_CONTROL, directory::ENDPOINT_RIGHTS, d()) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                dross_rt::thread::sleep(Duration::from_millis(200));
+                None
+            }
+        })
+        .ok_or("connect")?;
+    let mut c = Client::new(connection.endpoint);
+    let description = c.describe(d()).map_err(|_| "describe")?;
+    println!(
+        "bluetooth-control-check: backend {:?} {:?} operations {:#x} transports {:#x}",
+        description.backend, description.readiness, description.operations, description.transports
+    );
+    let status = c.status(d()).map_err(|_| "status")?;
+    println!(
+        "bluetooth-control-check: power {:?} address {} paired {} connected {}",
+        status.power, status.address.is_some(), status.paired, status.connected
+    );
+    if status.power != Power::On {
+        return Err("radio not on");
+    }
+    let devices = discover(&mut c)?;
+    let count = |t: Transport| devices.iter().filter(|d| d.id.transport == t).count();
+    println!(
+        "bluetooth-control-check: discovery found {} LE and {} BR/EDR devices, {} named, {} input",
+        count(Transport::Le), count(Transport::Classic),
+        devices.iter().filter(|d| !d.name.is_empty()).count(),
+        devices.iter().filter(|d| d.flags & flag::INPUT != 0).count()
+    );
+    let paired = c.devices(d()).map_err(|_| "list")?;
+    println!("bluetooth-control-check: {} paired devices", paired.len());
+    if b.value("mode") == Some("read") {
+        return Ok(());
+    }
+    // Against the fake: pair its keyboard by passkey, then its mouse.
+    let keyboard = devices.iter().find(|d| d.appearance == 0x03C1).ok_or("no keyboard")?.id;
+    let mouse = devices.iter().find(|d| d.appearance == 0x03C2).ok_or("no mouse")?.id;
+    let pairing = c.pair(keyboard, d()).map_err(|_| "pair")?;
+    if pairing.state != PairingState::DisplayPasskey || pairing.passkey.is_none() {
+        return Err("no passkey shown");
+    }
+    println!("bluetooth-control-check: passkey {:06}", pairing.passkey.unwrap_or(0));
+    let started = sys::clock();
+    while c.pairing(d()).map_err(|_| "pairing")?.state != PairingState::Paired {
+        if sys::clock() - started > 10_000_000_000 {
+            return Err("keyboard did not pair");
+        }
+        dross_rt::thread::sleep(Duration::from_millis(100));
+    }
+    if c.pair(mouse, d()).map_err(|_| "pair mouse")?.state != PairingState::Paired {
+        return Err("mouse did not pair");
+    }
+    let status = c.disconnect(mouse, d()).map_err(|_| "disconnect")?;
+    if (status.paired, status.connected) != (2, 1) {
+        return Err("disconnect did not show");
+    }
+    if c.connect(mouse, d()).map_err(|_| "connect")?.connected != 2 {
+        return Err("connect did not show");
+    }
+    if c.set_power(false, d()).map_err(|_| "power off")?.power != Power::Off {
+        return Err("power off did not take");
+    }
+    if c.set_power(true, d()).map_err(|_| "power on")?.power != Power::On {
+        return Err("power on did not take");
+    }
+    c.forget(keyboard, d()).map_err(|_| "forget")?;
+    let left = c.devices(d()).map_err(|_| "list")?;
+    if left.len() != 1 || left[0].id != mouse || left[0].flags & flag::PAIRED == 0 {
+        return Err("forget did not show");
+    }
+    Ok(())
+}
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("bluetooth-control-check bootstrap");
+    let _ = sys::close(boot);
+    match run(&b) {
+        Ok(()) => {
+            println!("bluetooth-control-check: PASS");
+            0
+        }
+        Err(step) => {
+            println!("bluetooth-control-check: FAIL {step}");
+            1
+        }
+    }
+}
