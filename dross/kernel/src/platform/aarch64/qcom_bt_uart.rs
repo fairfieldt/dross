@@ -12,11 +12,19 @@
 //! entry 5 applied (status "ok"), its wrapper, GCC and TLMM, the stock pin
 //! states it names, and `/vendor/bt_wcn3990`. No MMIO is read until a held
 //! profile 7 lease shows the branches running.
-use dross_abi::Error;
+//!
+//! UART_ATTACH at stage 2 is a read-only inventory, taken twice and compared:
+//! the SE6 clock (votes, halts, RCG CMD/CFG/M/N/D, DFS control 0x17768 and the
+//! eight DFS banks, clk-rcg2.c:52-57), thirteen engine status words, the
+//! wrapper version (0x8c0004) and the CTL/IO words of GPIO45-48. It prints the
+//! decoded values and which clock path of the plan (section 6) they select.
+use core::sync::atomic::{AtomicBool, Ordering};
+use dross_abi::{Error, io};
+use qcom_geni::uart::{self, Inventory, Oversampling};
 use qcom_platform::{
-    self as common, Registers,
+    self as common, Block, Registers,
     cmd_db::Database,
-    geni::{ClockObservation, ControllerPower, Engine, State},
+    geni::{ClockObservation, ControllerPower, Engine, PerformanceBank, State},
     rpmh::Rsc,
 };
 use spin::Mutex;
@@ -193,4 +201,233 @@ pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>)
         clock.branches[2]
     );
     Ok(ClocksHeld { power, clock })
+}
+
+// ---- Stage 2: read-only inventory (UART_ATTACH) ----
+
+/// Engine words read (geni-se.h:78-118): status 0x40, M/S clock 0x48/0x4c,
+/// FIFO interface 0x64, firmware 0x68, clock select 0x7c, DMA mode 0x258,
+/// line inputs 0x908, FIFO parameters 0xe24/0xe28 (the plan's ten), plus the
+/// GSI event enable 0xe18 and TX/RX FIFO status 0x800/0x804 that
+/// uart::inventory and check_handoff need. All are status words with no read
+/// side effect; the FIFO data windows (0x700, 0x780) are never read.
+const ENGINE_READS: [u32; 13] = [0x40, 0x48, 0x4c, 0x64, 0x68, 0x7c, 0x258, 0x800, 0x804, 0x908, 0xe18, 0xe24, 0xe28];
+/// Wrapper QUP_HW_VER (qcom-geni-se.c QUP_HW_VER_REG).
+const WRAPPER_VERSION: u64 = 4;
+/// Stock CTL bits 8:0 (pull 1:0, function 5:2, drive 8:6; R11
+/// pinctrl-sdm845-v2.c PINGROUP): qup6 is function 1 on GPIO45-48
+/// (:1492-1495) and 2 mA is drive 0; CTS and RX no pull, RTS pull-down, TX
+/// pull-up, as the admitted stock pin states say.
+const STOCK_CTL: [u32; 4] = [1 << 2, 1 << 2 | 1, 1 << 2 | 3, 1 << 2];
+const ROLES: [&str; 4] = ["CTS", "RTS", "TX", "RX"];
+/// Verdict word bits: 7:0 the clock path letter ('a', 'b', 'c' or '-'),
+/// bit 8 pins differ from stock, bit 9 check_handoff accepted the engine,
+/// bit 10 PASS. Mirrored in phone/btcheck.
+pub(crate) const PINS_DIFFER: u64 = 1 << 8;
+pub(crate) const HANDOFF_OK: u64 = 1 << 9;
+pub(crate) const PASS: u64 = 1 << 10;
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// Engine 6 window for uart::inventory: the listed reads only, never a write.
+struct EngineReads(u64);
+impl qcom_geni::Registers for EngineReads {
+    fn read32(&self, o: u32) -> qcom_geni::Result<u32> {
+        if !ENGINE_READS.contains(&o) {
+            return Err(qcom_geni::Error::Mapping);
+        }
+        Ok(io::read32(self.0 + u64::from(o)))
+    }
+    fn write32(&mut self, _: u32, _: u32) -> qcom_geni::Result<()> {
+        Err(qcom_geni::Error::Mapping)
+    }
+    fn now_us(&self) -> u64 {
+        crate::time::now_ns() / 1000
+    }
+    fn pause(&mut self) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    clock: ClockObservation,
+    engine: Inventory,
+    wrapper: u32,
+    banks: [PerformanceBank; 8],
+    pins: [[u32; 2]; 4],
+}
+/// The SE6 clock first: votes set, halts running, root on, twice the same.
+/// Only then the engine, the wrapper, the DFS banks and the pins.
+fn snapshot(gcc: &impl Registers) -> Result<Snapshot, &'static str> {
+    let first = common::geni::observe_clock(gcc, Engine::Uart6).map_err(|_| "GCC read")?;
+    let second = common::geni::observe_clock(gcc, Engine::Uart6).map_err(|_| "GCC read")?;
+    if common::geni::stable_controller(&first, &second).is_err() {
+        crate::println!(
+            "bt-uart: SE6 clock not running: 5200c={:08x} halts {:08x} {:08x} {:08x} cmd={:08x}",
+            second.votes,
+            second.branches[0],
+            second.branches[1],
+            second.branches[2],
+            second.command
+        );
+        return Err("SE6 clock not running");
+    }
+    let engine = uart::inventory(&EngineReads(crate::mem::map_mmio(SE, SE_BYTES))).map_err(|_| "engine read")?;
+    let wrapper = io::read32(crate::mem::map_mmio(WRAPPER, WRAPPER_BYTES) + WRAPPER_VERSION);
+    let root = Engine::Uart6.root();
+    let mut banks = [PerformanceBank { configuration: 0, m: 0, n: 0 }; 8];
+    for (level, bank) in banks.iter_mut().enumerate() {
+        let [c, m, n] = common::geni::performance_offsets(level as u32).map_err(|_| "bank offset")?;
+        let read = |o| gcc.read(Block::Gcc, root + o).map_err(|_| "GCC read");
+        *bank = PerformanceBank { configuration: read(c)?, m: read(m)?, n: read(n)? };
+    }
+    let pins = PINS.map(|(_, page)| {
+        let at = crate::mem::map_mmio(page, 4096);
+        [io::read32(at), io::read32(at + 4)]
+    });
+    Ok(Snapshot { clock: first, engine, wrapper, banks, pins })
+}
+
+/// Hz as MHz with the fraction exact and trailing zeros dropped.
+struct Mhz(u64);
+impl core::fmt::Display for Mhz {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (whole, mut fraction, mut digits) = (self.0 / 1_000_000, self.0 % 1_000_000, 6);
+        if fraction == 0 {
+            return write!(f, "{whole}");
+        }
+        while fraction % 10 == 0 {
+            fraction /= 10;
+            digits -= 1;
+        }
+        write!(f, "{whole}.{fraction:0digits$}")
+    }
+}
+fn pull(ctl: u32) -> &'static str {
+    ["none", "down", "keeper", "up"][(ctl & 3) as usize]
+}
+
+/// Print the inventory; returns the verdict word.
+fn report(s: &Snapshot, matched: bool) -> u64 {
+    let e = &s.engine;
+    crate::println!(
+        "bt-uart: fw={:08x} protocol={} fifo-if={} dma={} gsi={:x}",
+        e.fw_revision,
+        e.protocol(),
+        if e.fifo_disabled { "off" } else { "on" },
+        if e.dma_mode { "on" } else { "off" },
+        e.gsi_events
+    );
+    crate::println!(
+        "bt-uart: status={:08x} txw={} rx={:08x} mclk={:08x} sclk={:08x} clksel={:x}",
+        e.status,
+        e.tx_words,
+        e.rx_status,
+        e.m_clock,
+        e.s_clock,
+        e.clock_select
+    );
+    crate::println!(
+        "bt-uart: tx fifo {}x{} bit, rx fifo {}x{} bit, ios={:x} rx={} cts={}",
+        e.tx_depth(),
+        e.tx_width(),
+        e.rx_depth(),
+        e.rx_width(),
+        e.ios,
+        e.rx_high() as u8,
+        e.cts_high() as u8
+    );
+    let oversampling = Oversampling::from_wrapper_version(s.wrapper);
+    crate::println!("bt-uart: wrapper version {:08x}: {} clocks per bit", s.wrapper, oversampling.clocks());
+    let c = &s.clock;
+    let dfs = c.dfs & 1 != 0;
+    let root = PerformanceBank { configuration: c.configuration, m: c.m, n: c.n };
+    crate::println!(
+        "bt-uart: RCG cmd={:08x} cfg={:08x} m={:x} n={:x} dfs={:08x}",
+        c.command,
+        c.configuration,
+        c.m,
+        c.n,
+        c.dfs
+    );
+    match (dfs, root.rate_hz()) {
+        (true, _) => crate::println!("bt-uart: DFS on, level {}, engine bank {}", c.dfs >> 1 & 15, e.clock_bank()),
+        (false, Some(hz)) => crate::println!("bt-uart: DFS off, RCG {} MHz", Mhz(hz)),
+        (false, None) => crate::println!("bt-uart: DFS off, RCG rate unknown"),
+    }
+    for (level, b) in s.banks.iter().enumerate() {
+        match b.rate_hz() {
+            Some(hz) => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: {} MHz", b.configuration, b.m, b.n, Mhz(hz)),
+            None => crate::println!("bt-uart: bank{level} {:08x} {:x} {:x}: ?", b.configuration, b.m, b.n),
+        }
+    }
+    let mut differ = false;
+    for (i, (&(gpio, _), [ctl, input])) in PINS.iter().zip(s.pins).enumerate() {
+        let stock = ctl & 0x1ff == STOCK_CTL[i];
+        differ |= !stock;
+        crate::println!(
+            "bt-uart: GPIO{gpio} {} ctl={ctl:x} f{} pull {} {}mA in={} {}",
+            ROLES[i],
+            ctl >> 2 & 15,
+            pull(ctl),
+            ((ctl >> 6 & 7) + 1) * 2,
+            input & 1,
+            if stock { "stock" } else { "NOT stock" }
+        );
+    }
+    let handoff = uart::check_handoff(e);
+    crate::println!("bt-uart: attach check {:?}", handoff);
+    // Which start-up and run rates the clock already offers exactly.
+    let rates: [Option<u64>; 8] = s.banks.map(|b| b.rate_hz());
+    let reach = |baud| {
+        dfs && rates
+            .iter()
+            .flatten()
+            .any(|&hz| u32::try_from(hz).is_ok_and(|hz| uart::divider(hz, baud, oversampling).is_ok()))
+    };
+    let (start, run) = (reach(2400) && reach(115_200), reach(3_200_000));
+    let path = match (dfs, start, run) {
+        (false, ..) => b'c',
+        (true, true, true) => b'a',
+        (true, true, false) => b'b',
+        (true, false, _) => b'-',
+    };
+    let why = match path {
+        b'a' => "banks make 2400, 115200 and 3.2M",
+        b'b' => "banks lack 3.2M, use a fallback",
+        b'c' => "DFS off, kernel writes the RCG",
+        _ => "banks lack a start-up rate, replan",
+    };
+    crate::println!(
+        "bt-uart: verdict path ({}): {why}; pins {}",
+        path as char,
+        if differ { "need writing" } else { "as stock" }
+    );
+    crate::println!("bt-uart: snapshots {}", if matched { "match" } else { "DIFFER" });
+    let pass = matched && e.protocol() == uart::PROTOCOL_UART;
+    crate::println!("bt-uart: stage 2 {}", if pass { "PASS" } else { "FAIL" });
+    u64::from(path)
+        | if differ { PINS_DIFFER } else { 0 }
+        | if handoff.is_ok() { HANDOFF_OK } else { 0 }
+        | if pass { PASS } else { 0 }
+}
+
+/// UART_ATTACH, stage 2: once per boot, under this process's held profile 7
+/// lease and the power registry lock. Two read-only snapshots, compared, then
+/// the report. Writes nothing.
+pub(crate) fn attach(
+    process: &alloc::sync::Arc<crate::process::Process>,
+    lease: &super::qcom_power::LeaseArc,
+) -> Result<u64, Error> {
+    if ADMITTED.lock().is_none() {
+        return Err(Error::NotSupported);
+    }
+    if ATTACHED.swap(true, Ordering::AcqRel) {
+        return Err(Error::Busy);
+    }
+    super::qcom_power::bt_read_only(process, lease, |gcc| {
+        let (a, b) = snapshot(gcc).and_then(|a| snapshot(gcc).map(|b| (a, b))).map_err(|why| {
+            crate::println!("bt-uart: stage 2 FAIL: {why}");
+            Error::Busy
+        })?;
+        Ok(report(&a, a == b))
+    })
 }

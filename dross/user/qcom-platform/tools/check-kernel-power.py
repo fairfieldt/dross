@@ -5,7 +5,9 @@ The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_aop, qcom_mss_io,
 qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth cases (--dtb
 must then be a tree with stock DTBO entry 5 applied) check that profile 7
-writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh. The native AOP mapping boundary is
+writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh, and
+that UART_ATTACH's stage 2 inventory writes nothing and reads no engine word
+while the SE6 branch is stopped. The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -15,7 +17,7 @@ root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(p
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
-(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
+(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-geni={path='+json.dumps(str(root/'driver/qcom-geni'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
 for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_bt_uart']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
@@ -37,10 +39,10 @@ pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}}
 pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
-#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,time:u64,fail_arc:bool}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
- pub fn read32(a:u64)->u32{let m=crate::model().lock().unwrap();*m.words.get(&a).unwrap_or(&0)}
+ pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
  pub fn write32(a:u64,v:u32){let mut m=crate::model().lock().unwrap();m.writes.push((a,v));m.words.insert(a,v);
   if a==0x179e0d08{m.words.insert(0x179e0d04,0);}
   if a==0x179e0d14&&v&(1<<24)!=0&&!m.fail_arc{m.words.insert(0x179e0d04,1);for i in 0..16{m.words.insert(0x179e0d3c+i*20,(1<<8)|(1<<16));}}
@@ -201,6 +203,27 @@ fn adsp_database()->Vec<u8> {
   let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert_eq!(lease.verify_mss_owner(&process),Err(Error::WrongType));
+  // Stage 2 inventory: engine 6 reporting UART firmware, 16-word FIFOs, DFS
+  // on with 19.2, 7.3728 and 102.4 MHz banks, stock pins.
+  let engine_read=|m:&Model|m.reads.iter().any(|a|(0x898000..0x89c000).contains(a));
+  {let mut m=model().lock().unwrap();m.reads.clear();
+   if case=="bt-stopped"{m.words.insert(0x117750,1<<31);}
+   for(a,v)in[(0x898068,0x0200u32),(0x898e24,0x2010_0000),(0x898e28,0x2010_0000),(0x8c0004,0x1000_0000),(0x117768,1|1<<1),
+    (0x117774,1|6<<8|2<<12),(0x1177b4,384),(0x1177f4,!(15625u32-384)),(0x117778,1|6<<8|2<<12),(0x1177b8,128),(0x1177f8,!(375u32-128)),
+    (0x352d000,1<<2),(0x352e000,1<<2|1),(0x352f000,1<<2|3),(0x3530000,1<<2)]{m.words.insert(a,v);}}
+  let writes=model().lock().unwrap().writes.len();
+  let result=platform::qcom_bt_uart::attach(&process,&lease);
+  assert_eq!(model().lock().unwrap().writes.len(),writes);
+  if case=="bt-stopped"{assert_eq!(result,Err(Error::Busy));assert!(!engine_read(&model().lock().unwrap()));}
+  else{
+   let word=result.unwrap();assert_eq!(word&0xff,u64::from(b'a'));
+   assert_eq!(word&!0xff,platform::qcom_bt_uart::HANDOFF_OK|platform::qcom_bt_uart::PASS);
+   let m=model().lock().unwrap();assert!(engine_read(&m));
+   assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read");
+  }
+  assert_eq!(platform::qcom_bt_uart::attach(&process,&lease),Err(Error::Busy));
+  assert_eq!(platform::qcom_bt_uart::attach(&other,&lease),Err(Error::Busy));
+  assert_eq!(model().lock().unwrap().writes.len(),writes);
  }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
@@ -241,7 +264,7 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','bt','bt-clock-off']:
+for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail','bt','bt-clock-off','bt-stopped']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_bt_uart','QMP','RSC','ledger','publication']),indent=2))

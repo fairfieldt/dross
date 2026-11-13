@@ -579,6 +579,35 @@ impl PerformanceBank {
     pub fn cxo_19m2(&self) -> bool {
         self.configuration & ((7 << 8) | (3 << 12)) == 0 && self.configuration & 31 <= 1
     }
+    /// The bank's rate as Linux v6.12 clk_rcg2_dfs_populate_freq decodes it
+    /// (clk-rcg2.c:1382-1428, calc_rate :159-168): source select bits 10:8,
+    /// half-integer divider bits 4:0 (0 counts as 1), mode bits 13:12 with
+    /// 16-bit M and N = ~N + M. Parents are QUP gcc_parent_map_0
+    /// (gcc-sdm845.c:113-117) at their nominal rates: XO 19.2 MHz, GPLL0
+    /// 600 MHz, GPLL0 out-even 300 MHz (the rates ftbl_gcc_qupv3_wrap0_s0
+    /// rows :435-449 assume). None for another source or a zero N.
+    pub fn rate_hz(&self) -> Option<u64> {
+        let parent: u64 = match self.configuration >> 8 & 7 {
+            0 => 19_200_000,
+            1 => 600_000_000,
+            6 => 300_000_000,
+            _ => return None,
+        };
+        let hid = match self.configuration & 31 {
+            0 => 1,
+            h => u64::from(h),
+        };
+        let mut rate = parent * 2 / (hid + 1);
+        if self.configuration >> 12 & 3 != 0 {
+            let m = u64::from(self.m & 0xffff);
+            let n = u64::from(!self.n & 0xffff) + m;
+            if n == 0 {
+                return None;
+            }
+            rate = rate * m / n;
+        }
+        Some(rate)
+    }
 }
 #[cfg(test)]
 mod dfs_tests {
@@ -598,6 +627,39 @@ mod dfs_tests {
         for selector in [8, 0x21, 0x100, u32::MAX] {
             assert_eq!(performance_offsets(selector), Err(Error::Unsupported));
         }
+    }
+    /// Every ftbl_gcc_qupv3_wrap0_s0_clk_src row (gcc-sdm845.c:435-449),
+    /// encoded as clk-rcg2 programs a bank: CFG = (2h - 1) | source << 8 |
+    /// dual-edge mode when M/N is used, M = m, N = ~(n - m).
+    #[test]
+    fn bank_rates_decode_every_qup_frequency_table_row() {
+        let rows: [(u64, u32, u32, u32, u32); 15] = [
+            (7_372_800, 6, 1, 384, 15625),
+            (14_745_600, 6, 1, 768, 15625),
+            (19_200_000, 0, 1, 0, 0),
+            (29_491_200, 6, 1, 1536, 15625),
+            (32_000_000, 6, 1, 8, 75),
+            (48_000_000, 6, 1, 4, 25),
+            (64_000_000, 6, 1, 16, 75),
+            (80_000_000, 6, 1, 4, 15),
+            (96_000_000, 6, 1, 8, 25),
+            (100_000_000, 6, 5, 0, 0),
+            (102_400_000, 6, 1, 128, 375),
+            (112_000_000, 6, 1, 28, 75),
+            (117_964_800, 6, 1, 6144, 15625),
+            (120_000_000, 6, 4, 0, 0),
+            (128_000_000, 1, 1, 16, 75),
+        ];
+        for (hz, source, hid, m, n) in rows {
+            let mode = if n != 0 { 2 << 12 } else { 0 };
+            let bank = PerformanceBank { configuration: hid | source << 8 | mode, m, n: !(n.wrapping_sub(m)) };
+            assert_eq!(bank.rate_hz(), Some(hz), "{hz}");
+        }
+        let unknown = PerformanceBank { configuration: 5 << 8, m: 0, n: 0 };
+        assert_eq!(unknown.rate_hz(), None);
+        let zero_n = PerformanceBank { configuration: 6 << 8 | 2 << 12, m: 0, n: 0xffff };
+        assert_eq!(zero_n.rate_hz(), None);
+        assert_eq!(PerformanceBank { configuration: 0, m: 0, n: 0 }.rate_hz(), Some(19_200_000));
     }
     #[test]
     fn dfs_target_requires_known_actual_bank_not_static_root_cfg_or_nominal_pll() {

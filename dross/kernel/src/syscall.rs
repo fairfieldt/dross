@@ -1829,6 +1829,17 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        // Bluetooth UART, stage 2: the read-only engine 6 inventory under the
+        // caller's profile 7 lease. LINE/SEND/RECV are reserved for stage 3.
+        sys::UART_ATTACH=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_bt_uart::attach(&p,&lease)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_LINE|sys::UART_SEND|sys::UART_RECV=>Err(Error::NotSupported),
         sys::WLAN_START => {
             // a[1] = 1: a[2] is the read-only network key module (SSID + PMK).
             if a[3..].iter().any(|&n| n != 0) || a[1] > 1 || (a[1] == 0 && a[2] != 0) {

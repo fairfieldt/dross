@@ -1072,6 +1072,24 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
         Ok(())
     })
 }
+/// One fixed read-only Bluetooth UART operation (qcom_bt_uart::attach) under
+/// this process's held profile 7 lease. The registry lock serializes it with
+/// every power transaction. No RPMh traffic or write; a refusal of the reads
+/// does not quarantine, as nothing changed.
+pub(super) fn bt_read_only<T>(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+    operation: impl FnOnce(&KernelRegisters) -> Result<T, Error>,
+) -> Result<T, Error> {
+    lease.bound(process)?;
+    if lease.profile != BT {
+        return Err(Error::WrongType);
+    }
+    with_existing_owner(|owner| {
+        owner.verify(lease)?;
+        operation(&KernelRegisters)
+    })
+}
 /// This process still holds the ADSP lease and the speaker votes were held.
 /// Registry lock only; no RPMh traffic.
 pub(super) fn verify_adsp_speaker(process: &Arc<Process>) -> Result<(), Error> {

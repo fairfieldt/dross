@@ -14,7 +14,7 @@ mod qcom_adsp_power;
 pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;
-mod qcom_bt_uart;
+pub(crate) mod qcom_bt_uart;
 mod qcom_adsp_irqs;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
