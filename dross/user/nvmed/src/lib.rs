@@ -7,3 +7,4 @@ pub mod service;
 pub mod namespace;
 pub mod ans;
 pub mod sart;
+pub mod partition;

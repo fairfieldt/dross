@@ -176,3 +176,30 @@ cable, actual disk persistence, persistent private host keys, normal power polic
 and watchdog/update rollback remain physical/integration gates. Preserve the
 macOS/Recovery installation and the existing bootstrap until Root performs that
 qualification. The build prepares no installation, NVRAM or media command.
+
+## Hardware results, 2026-11-12
+
+Evidence is in the primary checkout's `results/apple-m2/20261110-preflight/boot-storage/`.
+`run-independent-ram.py` RAM-chainloads standalone objects through the installed proxy.
+The native payload path boots the desktop to SSH in about 16 s. The loader's RTC epoch
+matched pinkerton within a second, entropy came from the firmware seed, and the
+installation ID and SSH host key stayed the same on the external disk across boots.
+
+Two failures shaped the tools:
+
+- Four consecutive watchdog resets without clearing the PMU panic counter sent
+  hallow to Recovery Assistant. `ram_payload_client.py` now clears it before every
+  dispatch and records the value it read; `test_ram_guard.py` fails if a chainload
+  path stops clearing it. The run script stops at the first boot that does not
+  return to the installed proxy.
+- These graphs end in a 7-day `sleep`; the kernel unmounts only when init exits,
+  so writable sessions ended in a watchdog reset with the ext4 journal active, and
+  read-only desktops then failed at fsready. fsd now replays such a journal in
+  memory for read-only mounts. Sessions should end through powerd's
+  `reboot powersystem`.
+
+`m1n1_installed.py` adds the installed USB gate: a boot object starting with
+`dross.installed=1` waits 5 s for a USB host to configure the device, runs the
+proxy if one does, and otherwise boots its payload without the RAM watchdog guard.
+Its RAM test did not yet show the gated proxy. Installing it in Dross development
+needs recoveryOS and the owner, and is not done.

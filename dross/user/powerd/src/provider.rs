@@ -44,6 +44,17 @@ impl Provider {
     pub fn lost(&self) -> bool {
         self.endpoint.is_none()
     }
+    /// No broker acknowledgement is outstanding.
+    pub fn idle(&self) -> bool {
+        self.pending.is_none()
+    }
+    /// The broker endpoint signals `wake` bit 1 when readable.
+    pub fn bind(&self, wake: dross_rt::Handle) -> Result<(), dross_rt::Error> {
+        match &self.endpoint {
+            Some(endpoint) => dross_rt::sys::channel_bind(endpoint.as_handle().as_raw(), wake, 1),
+            None => Ok(()),
+        }
+    }
     fn retire(&mut self, service: &mut Service) {
         if let Some(pending) = self.pending.take() {
             if let Some(id) = pending.staged {

@@ -11,7 +11,7 @@ use apple_dcp::{
     iomfb::{self, Context, Event, Method, Rpc, Surface, callback, request},
 };
 use dross_abi::dma;
-use dross_rt::{bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
 
 /// A display register the DCP asks for by index, and where iBoot's tables
 /// already map it for the DCP (zero if they don't).
@@ -32,8 +32,11 @@ pub struct Iomfb {
     shm: DmaBuffer,
     rpc: Rpc,
     registers: [Option<Register>; 5],
-    /// Buffers the DCP asked for; kept for as long as this service lives.
-    buffers: Vec<DmaBuffer>,
+    /// Buffers the DCP asked for, by descriptor; kept for as long as this service lives.
+    buffers: Vec<(u32, DmaBuffer)>,
+    /// The PIODMA stream's domain, adopted when the DCP first maps a buffer there.
+    piodma: Option<Handle>,
+    piodma_device: Option<(Handle, u64)>,
     descriptors: u32,
     chunks: Vec<u8>,
     pub modes: Vec<dict::Mode>,
@@ -94,7 +97,11 @@ impl Iomfb {
             rpc: Rpc::default(),
             registers,
             buffers: Vec::new(),
-            descriptors: 0,
+            piodma: None,
+            piodma_device: b.handle("piodma-dma").zip(b.value_u64("piodma-device")),
+            // Descriptor IDs start at 1: the DCP takes 0 as a failed allocation (Asahi dcp.c
+            // reserves it; results/apple-m2/m2-dcp/probe-3f/run-1).
+            descriptors: 1,
             chunks: Vec::new(),
             modes: Vec::new(),
             scale: 0,
@@ -438,11 +445,14 @@ impl Iomfb {
             }
             129 => callback::allocate_bandwidth_answer(input).to_vec(),
             201 => {
-                // PIODMA uses another display DART stream this service does not hold.
-                println!("dcp: IOMFB map_piodma refused");
-                let mut out = vec![0; 20];
-                out[16..20].copy_from_slice(&22u32.to_le_bytes());
-                out
+                // Map a buffer the DCP allocated into PIODMA's stream at the same address.
+                let id = callback::piodma_buffer(input);
+                let mapped = self.map_piodma(id);
+                println!("dcp: IOMFB map_piodma {id}: {mapped:x?}");
+                match mapped {
+                    Ok(dva) => callback::map_buf_answer(dva, 0).to_vec(),
+                    Err(_) => callback::map_buf_answer(0, 22).to_vec(),
+                }
             }
             202 => Vec::new(),
             209 => (sys::clock() / 1_000_000).to_le_bytes().to_vec(),
@@ -486,7 +496,7 @@ impl Iomfb {
                     println!("dcp: IOMFB buffer {id}: {size} bytes at {:#x}", buffer.iova);
                     let answer =
                         callback::allocate_answer(0, buffer.iova, size.next_multiple_of(4096), id);
-                    self.buffers.push(buffer);
+                    self.buffers.push((id, buffer));
                     answer.to_vec()
                 }
             }
@@ -534,6 +544,33 @@ impl Iomfb {
                 Vec::new()
             }
         })
+    }
+    fn map_piodma(&mut self, id: u64) -> Result<u64> {
+        let (_, buffer) = self
+            .buffers
+            .iter()
+            .find(|(d, _)| *d as u64 == id)
+            .ok_or("no such buffer")?;
+        if self.piodma.is_none() {
+            let (authority, device) = self.piodma_device.ok_or("no PIODMA authority")?;
+            let handle = sys::raw(
+                dross_abi::sys::DMA_DOMAIN_CREATE,
+                [authority.0 as u64, device, 0, 0, 0, 0],
+            )
+            .map_err(|_| "PIODMA DART adoption")?;
+            self.piodma = Some(Handle(handle as u32));
+        }
+        // The DCP keeps using it until it says so; it stays mapped for this service's life.
+        sys::dma_map(
+            self.piodma.unwrap(),
+            buffer.mem,
+            0,
+            buffer.len as u64,
+            buffer.iova,
+            dma::READ | dma::WRITE,
+        )
+        .map_err(|_| "PIODMA mapping")?;
+        Ok(buffer.iova)
     }
     fn descriptor(&mut self) -> u32 {
         let id = self.descriptors;

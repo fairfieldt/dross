@@ -13,7 +13,7 @@ fn main() {
             p.extension().is_some_and(|s| s == "c")
                 && !matches!(
                     p.file_stem().unwrap().to_str().unwrap(),
-                    "ext4_mkfs" | "ext4_mbr" | "ext4"
+                    "ext4_mbr" | "ext4"
                 )
         })
         .collect();

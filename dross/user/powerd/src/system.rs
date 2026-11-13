@@ -137,8 +137,9 @@ impl Service {
             self.control = None;
             return;
         };
-        let status = self.engine.run(&mut self.backend, self.chosen.unwrap_or(action), request);
-        receipt(format_args!("powerd: {action:?} status={status:?}"));
+        let run = self.chosen.unwrap_or(action);
+        let status = self.engine.run(&mut self.backend, run, request);
+        receipt(format_args!("powerd: {run:?} status={status:?}"));
         let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.route()), &[]);
     }
 }

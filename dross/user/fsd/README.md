@@ -41,6 +41,10 @@ into memory, as Linux does for a read-only mount, and serves the recovered files
 without writing the disk; the replay may hold at most 64 MiB, and a larger one is
 refused with `EROFS`. A writable mount recovers the journal on the disk before serving
 requests. fsd logs the superblock's state and feature flags before every mount.
+
+`oscar_format` makes a new journaled ext4 filesystem with lwext4's own mkfs, which
+writes every metadata block itself, so stale data in a new partition is never read as
+metadata. It refuses a device that already holds ext4, APFS or HFS+.
 There is no fallback that writes an unsupported volume.
 
 The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of

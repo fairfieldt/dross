@@ -198,7 +198,9 @@ fn run(b: &Bootstrap) -> Result<()> {
     .map_err(|_| "DCP DART adoption")?;
     // iBoot already gave the running DCP some buffers. As in m1n1, accept a
     // pre-allocated address without replying; this service never touches them.
-    let rt = Rtkit::new(mailbox, Some(space), (0, u64::MAX));
+    let mut rt = Rtkit::new(mailbox, Some(space), (0, u64::MAX));
+    // The DCP's own log explains its failures (a firmware crash otherwise says nothing).
+    rt.syslog = true;
     let mut dcp = Dcp {
         rt,
         iomfb: alloc::collections::VecDeque::new(),
@@ -602,7 +604,10 @@ fn serve_view(out: &Output, ch: Handle) -> bool {
         let _ = sys::channel_write(ch, &scanout::status_reply(scanout::EINVAL), &[]);
         return true;
     }
-    let shown = out.session.view().and_then(|()| out.surface.as_ref().ok_or(scanout::ENODEV));
+    let shown = out
+        .session
+        .view()
+        .and_then(|()| out.surface.as_ref().ok_or(scanout::ENODEV));
     let surface = match shown {
         Ok(surface) => surface,
         Err(status) => {

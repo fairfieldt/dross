@@ -7,6 +7,7 @@ struct Model {
     clock: usize,
     fail: Option<Action>,
     metadata: [u8; 6],
+    pmu: Vec<bool>,
 }
 impl Source for Model {
     fn now(&mut self) -> u64 {
@@ -25,14 +26,19 @@ impl Source for Model {
             Completion::Written
         })
     }
+    fn pmu(&mut self, power_off: bool, _: u64) -> Result<(), Fault> {
+        self.pmu.push(power_off);
+        Ok(())
+    }
 }
 fn model() -> Model {
     Model {
         ledger: vec![],
-        times: (10..17).collect(),
+        times: (10..18).collect(),
         clock: 0,
         fail: None,
         metadata: [4, b'c', b'h', b'8', b'*', 0x40],
+        pmu: vec![],
     }
 }
 fn request() -> Request {
@@ -112,7 +118,7 @@ fn every_explicit_command_failure_stops_before_next_action() {
 }
 #[test]
 fn original_deadline_or_clock_fault_at_every_boundary_stops_and_retains() {
-    for index in 1..7 {
+    for index in 1..8 {
         for late in [false, true] {
             let mut s = model();
             s.times[index] = if late { 1000 } else { 0 };
@@ -121,7 +127,8 @@ fn original_deadline_or_clock_fault_at_every_boundary_stops_and_retains() {
             let count = match index {
                 1 => 0,
                 2 | 3 => 1,
-                4 | 5 => 2,
+                // 5: before the PMU cells; 6: before the final command.
+                4..=6 => 2,
                 _ => 3,
             };
             assert_eq!(s.ledger.len(), count);
@@ -187,4 +194,16 @@ fn routes_name_the_sequence() {
         assert_eq!(Request::decode(&r.encode(route), 0, route, 10), Some(r));
     }
     assert_eq!(Request::decode(&r.encode(Route::SmcOff), 0, Route::Smc, 10), None);
+}
+#[test]
+fn pmu_cells_are_written_once_before_the_final_command() {
+    for (kind, off) in [(Kind::Restart, false), (Kind::PowerOff, true)] {
+        let mut source = model();
+        assert_eq!(Engine::new().run_kind(&mut source, request(), kind), Status::CommandAcknowledged);
+        assert_eq!(source.pmu, vec![off]);
+    }
+    let mut source = model();
+    source.fail = Some(Action::Warning);
+    assert_eq!(Engine::new().run_kind(&mut source, request(), Kind::Restart), Status::Hardware);
+    assert!(source.pmu.is_empty());
 }

@@ -400,6 +400,17 @@ pub mod callback {
         put(&mut out, 24, &(!ok as u32).to_le_bytes());
         out
     }
+    /// map_piodma (D201): which allocated buffer.
+    pub fn piodma_buffer(input: &[u8]) -> u64 {
+        u64_at(input, 0)
+    }
+    /// map_piodma's answer: (vaddr, dva, status).
+    pub fn map_buf_answer(dva: u64, status: u32) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        put(&mut out, 8, &dva.to_le_bytes());
+        put(&mut out, 16, &status.to_le_bytes());
+        out
+    }
     /// allocate_buffer (D451): the size asked for.
     pub fn allocate_size(input: &[u8]) -> u64 {
         u64_at(input, 4)
@@ -849,7 +860,11 @@ mod tests {
         swap_submit(8, Some(&boot), false, None, &mut out);
         assert_eq!(&out[SWAP + 11..SWAP + 15], b"r03w");
         assert_eq!(out[SWAP + 2], 0);
-        assert_eq!(&out[260..264], &1u32.to_le_bytes(), "no background clear, surface 0 only");
+        assert_eq!(
+            &out[260..264],
+            &1u32.to_le_bytes(),
+            "no background clear, surface 0 only"
+        );
         assert_eq!(&out[743..756], &[0; 13], "backlight untouched");
     }
 

@@ -107,6 +107,10 @@ pub trait Source {
     /// Actual adapter is serialized with every other SMC command. Uncertain
     /// transport must park the raw owner, not return to unrelated SMC work.
     fn transaction(&mut self, command: Command, deadline: u64) -> Result<Completion, Fault>;
+    /// Linux's reboot notifier, between the warning and the final command: PMU
+    /// boot_stage 0 (a clean shutdown) and shutdown_flag set only to power off;
+    /// without the flag, off1 restarts. A source without the PMU returns Ok.
+    fn pmu(&mut self, power_off: bool, deadline: u64) -> Result<(), Fault>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -174,6 +178,10 @@ impl Engine {
                 return Err(Fault::Metadata);
             }
             for action in kind.actions() {
+                if matches!(action, Action::Restart | Action::Off) {
+                    self.clock(source, request.deadline)?;
+                    source.pmu(kind == Kind::PowerOff, request.deadline)?;
+                }
                 self.state = State::Retained(action);
                 self.clock(source, request.deadline)?;
                 let completion = source.transaction(action.command(), request.deadline)?;

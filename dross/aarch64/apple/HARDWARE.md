@@ -24,6 +24,12 @@ full DCP control follows separately.
   read-only native SMC/PMIC RTC source path and real production Files/bootstrap
   CPU qualification. RTC replies are injected; physical UTC remains unavailable
   until hardware transport, counter/offset and ownership are accepted.
+- [x] Native payload boot from RAM (2026-11-12, `boot-storage/ram-1`, `ram-2`): the
+  m1n1-prepared desktop reaches SSH in 16 s with fresh firmware entropy, native
+  RTC UTC within 1 s of pinkerton, the external data disk, an SSH host key kept
+  on that disk and a boot-state installation ID unchanged across boots.
+- [ ] Installed USB gate: an installed-format object RAM-chainloaded with the cable
+  attached did not come up as the `dross-installed` proxy; cause not yet known.
 - [ ] Installed cold boot without pinkerton or a development cable, with actual
   GPU/MTP/SMC metadata, fresh entropy, external data identity, persistent keys
   and settings, target UTC, and update/rollback acceptance. No media, bootstrap
@@ -222,8 +228,20 @@ Remaining baseline acceptance:
   children and exits zero. Six complete captures contain the flow; the final
   capture times out before remote execution. Recovery passes. Launcher-palette
   interaction and physical HID remain separate from this boot-start test.
-- [ ] Longer mixed application/file/network sessions. External browsing, TLS
-  and persistent profiles remain open.
+- [x] The hardware-rendered browser loads network pages over wired Ethernet.
+  An HTTPS page from pinkerton, signed by a test CA in the browser's roots,
+  passes the scripted typing, click, resize and close flow. `https://example.com/`
+  loads through DNS and the public CA bundle. In the VM, a certificate from an
+  ungranted CA is refused. Browser starts waited 10 s for the USB Ethernet link:
+  without that, pages loaded before link-up failed as unreachable.
+- [x] Browser in the full desktop with the AGX owner keeps its profile on the
+  USB disk: a page's localStorage written in one boot is read back in the next.
+  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. These AGX
+  desktops did not unmount cleanly (init refused the graphics drain with the AGX
+  owner), leaving the journal dirty; a non-AGX writable boot replayed it. End
+  writable AGX desktops with powerd's restart.
+- [ ] Longer mixed application/file/network sessions, and launcher-palette
+  Browser use on hardware (passes in the VM).
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
@@ -271,6 +289,22 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
+  apple-dcpd now drives the running DCP on hallow through iBoot's display
+  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
+  streams on iBoot's tables, which sit in a carveout above the RAM it hands
+  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
+  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
+  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
+  faults. The window server's `scanout` channel uses that path, so a
+  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
+  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
+  IOMFB, needed for brightness, modes and swap completion, also works
+  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
+  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
+  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
+  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
+  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
+  no DART faults. The brightness change was accepted but not observed.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -371,8 +405,8 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   timeout. All four SSH captures and watchdog recovery pass.
 - [ ] Physical lid transitions/notifications, power-button events, wake sources
   and user-visible power policy. SMC notifications (`NTAP=1`) now carry power
-  button and lid events to powerd; a button press ends the session with its
-  configured power action. Waiting for an attended run. New SMC/MTP startup and lid-query coexistence
+  button and lid events to powerd. On hallow a button press ended the session
+  and powered off (user report, two runs); lid and battery lines are unconfirmed. New SMC/MTP startup and lid-query coexistence
   pass in the combined desktop; a fresh physical input matrix is still open.
 - [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
   translation, firmware services and all active device owners.
@@ -381,8 +415,11 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   With a 20 s session, hallow returns to m1n1 after 27.5 s and 27.6 s; the
   kernel watchdog path on the same Image takes 37.7 s. Evidence:
   `power-smc-session/` under the run's primary results.
-- [ ] Power-off (`MBSE=offw`, `off1`) is implemented on the same route and
-  waits for an attended run. The watchdog reset remains the fallback.
+- [ ] Power-off (`MBSE=offw`, PMU boot stage and shutdown flag, `off1`) turns
+  hallow off, but it starts again at once (two attended runs). The second run
+  set and read back the PMU flag. Now the button acts on release and
+  notifications are turned off first, as Linux does; this needs another
+  attended run. Evidence: `power-attended/`.
 - [ ] RTC-backed UTC and time continuity across sleep and independent boot.
   Tethered loading currently supplies UTC from pinkerton.
 
@@ -576,7 +613,13 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   planning, plus a dormant RO inventory capsule and negotiated ADT collector.
   These activate no hardware executor. Same-boot metadata, power/access review,
   firmware retention and exclusive ownership precede Identify or block reads.
+- [x] Read-only GPT read through the installed proxy's m1n1 NVMe calls
+  (`boot-storage/gpt-1`): four partitions and the 499,290,112-byte gap after the
+  Dross stub. iBoot leaves ANS powered with its CPU stopped.
 - [ ] Native ANS owner with RTKit, NVMMU/SART controls and bounded queues/reset.
+  `apple-ans` booted ANS's RTKit with SART-allowed buffers, enabled the controller,
+  passed Identify (controller) and put the coprocessor to sleep; the namespace list
+  is unsupported, so namespace 1 is used. The GPT read check is next.
   The internal SSD is not an ordinary PCI NVMe device for driver integration.
 - [ ] Read-only device/partition identification and hash verification.
 - [ ] Partition-bounded block authority and an agreed dross data layout that
