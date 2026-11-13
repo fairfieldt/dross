@@ -220,7 +220,11 @@ impl Tun {
                 Ok(message) => message,
                 // netd removed the link.
                 Err(ReadError::PeerClosed) => return Err(EBADFD),
-                Err(ReadError::Wait(WaitError::TimedOut)) => return Err(EAGAIN),
+                Err(ReadError::Wait(WaitError::TimedOut)) => {
+                    // Empty when asked: kept as unreadable, the next message is a change that wakes pollers (see net.rs).
+                    attached.endpoint.signals().set(dross_abi::event::READABLE, 0);
+                    return Err(EAGAIN);
+                }
                 Err(ReadError::Wait(_)) => return Err(EINTR),
                 Err(ReadError::TooSmall(..)) => return Err(EIO),
             };
@@ -282,6 +286,7 @@ impl Tun {
                 }
                 Err((dross_abi::Error::ShouldWait, _)) => {
                     attached.counts[2].fetch_add(1, Ordering::Relaxed);
+                    attached.endpoint.signals().set(dross_abi::event::WRITABLE, 0);
                     return Err(EAGAIN);
                 }
                 Err(_) => return Err(EBADFD),
