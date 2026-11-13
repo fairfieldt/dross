@@ -14,7 +14,7 @@ const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_admac, register_asc, register_adopted_asc};
+pub use groups::{register, register_admac, register_asc, register_asc_streams, register_adopted_asc};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -120,8 +120,10 @@ impl LegacyDomain {
             }
             let mut streams = Vec::new();
             streams.try_reserve(group.streams.len()).map_err(|_| Error::NoMemory)?;
-            for &(base, sid) in &group.streams {
-                let base = mem::map_mmio(base, 0x4000);
+            for &(physical, sid) in &group.streams {
+                // A group's streams on one DART share its table: only another owner's stream is a conflict.
+                let own = group.streams.iter().filter(|s| s.0 == physical && s.1 < 32).fold(0u32, |m, s| m | 1 << s.1);
+                let base = mem::map_mmio(physical, 0x4000);
                 if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff) {
                     return Err(Error::NotSupported);
                 }
@@ -133,7 +135,7 @@ impl LegacyDomain {
                     }
                 } else {
                     if io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
-                    if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                    if io::read32(base + 0xc00) & !own != 0 { return Err(Error::Busy); }
                 }
                 streams.push(Stream { base, sid });
             }

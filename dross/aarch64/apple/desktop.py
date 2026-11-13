@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES
+from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
 from firmware import FIRMWARE_SHA256
 
 
@@ -64,7 +64,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, mic_check=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -136,6 +136,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
+            if mic_check is not None:
+                # The AOP owner measures the internal microphones once and turns them off: it logs levels
+                # and a spectrum, keeps no audio, and offers no capture service.
+                result.append(f'native apple-aop @hardware/apple-aop=hardware %mode=check %ms={mic_check} %verbose=1')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -204,6 +208,9 @@ def main():
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
+                        help='start the always-on processor and measure the internal microphones for MS ms (default 2000, '
+                             'at most 5000): logs levels and a spectrum, keeps no audio')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -213,6 +220,8 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if args.windowd_gpu and not args.agx:
         parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
+    if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
+        parser.error('--mic-check takes 100 to 5000 ms')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -266,6 +275,11 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+    if args.mic_check is not None:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                        '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bin', 'apple-aop'],
+                       cwd=ROOT, check=True)
+        services.append('apple-aop')
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
@@ -298,12 +312,12 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu)))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.mic_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),
-                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES if n in modules))
+                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES + AOP_SERVICES if n in modules))
     conf.write_text(text)
     for name in list(modules):
         if name not in relocated:
@@ -317,7 +331,7 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

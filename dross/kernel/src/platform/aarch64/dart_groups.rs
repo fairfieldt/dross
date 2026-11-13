@@ -77,6 +77,10 @@ pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32)
 pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
     register_group(Master::Asc { control }, alloc::vec![stream], irq)
 }
+/// A stopped coprocessor with a DMA controller it powers itself: streams of one DART sharing a table.
+pub fn register_asc_streams(control: u64, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
+    register_group(Master::Asc { control }, streams, irq)
+}
 /// `devices`: register windows (physical, length, device address) the kernel maps for the coprocessor on adoption.
 pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: (u64, u64),
     devices: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
