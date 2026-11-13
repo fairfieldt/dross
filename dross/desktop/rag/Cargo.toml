@@ -26,6 +26,8 @@ oscar-text-native = { path = "../text-native", optional = true }
 
 # Reddit's Markdown, read for where code and links are.
 pulldown-cmark = { path = "../vendor/pulldown-cmark" }
+# The Markdown reader itself, with Rag's own policy.
+oscar-markdown = { path = "../markdown" }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }

@@ -571,6 +571,35 @@ fn opening_a_post_marks_it_from_what_it_said_before() {
 }
 
 #[test]
+fn asking_for_the_comments_again_is_a_new_generation() {
+    let mut model = Model::default();
+    model.open_post(&post("t3_z1"), 1_762_000_600, CommentSort::Best);
+    let first = model.generation();
+    assert_eq!(model.thread.as_ref().unwrap().generation, first);
+    // Another sort (1.6): the comments are asked for again, and the ask carries a
+    // generation of its own, so what is still on its way from the first is too old (2.4).
+    assert!(model.thread.as_mut().unwrap().set_sort(CommentSort::Top));
+    let asking = model.refresh_thread().expect("a thread is open");
+    assert_eq!(
+        asking,
+        request::Request::Comments {
+            group: "rust".into(),
+            link: "z1".into(),
+            sort: CommentSort::Top
+        }
+    );
+    assert!(model.generation() > first, "a newer ask");
+    let thread = model.thread.as_ref().unwrap();
+    assert_eq!(thread.generation, model.generation());
+    assert_eq!(thread.sort, CommentSort::Top);
+    assert!(thread.current.is_none(), "nothing is current again");
+
+    // With no thread open there's nothing to ask for.
+    model.thread = None;
+    assert!(model.refresh_thread().is_none());
+}
+
+#[test]
 fn an_answer_goes_to_the_pane_it_belongs_to() {
     let mut model = Model::default();
     model.open(&Target::Group("rust".into()));

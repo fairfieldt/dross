@@ -229,7 +229,9 @@ fn a_thread_is_its_post_and_its_comments_in_order() {
     assert!(top.is_op);
     assert!(top.stickied);
     assert_eq!(top.distinguished, Distinguished::Moderator);
-    assert_eq!(top.children.len(), 1);
+    // The reply, and the marker that says there are more of them: said as a field or as
+    // a thing among the replies, it is the same statement, and the node ends with it.
+    assert_eq!(top.children.len(), 2);
 
     // The replies are nested, and what's held back under them is read from the node.
     let reply = comment(first(&top.children));

@@ -126,3 +126,47 @@ error_reauth = {{Sign in again: open qoi in a browser.}}
 error_upstream = {{Reddit had a problem. Try again.}}
 error_unreadable = {{The server sent something unreadable.}}
 try_again = {{Try again}}
+
+# The reading pane (1.6).
+read_none = {{Select a post to read it.}}
+read_loading = {{Loading comments…}}
+no_comments = {{No comments yet.}}
+
+# The header block. Each line is one label and what it names.
+head_from = {{From}}
+head_group = {{Group}}
+head_posted = {{Posted}}
+head_link = {{Link}}
+
+# The heading above the comments, and the sorts it can be asked in.
+comments_sorted = {{Comments, sorted by}}
+comments_best = {{Best}}
+comments_top = {{Top}}
+comments_new = {{New}}
+comments_old = {{Old}}
+comments_controversial = {{Controversial}}
+comments_qa = {{Q&A}}
+
+# What a comment's author line says besides who wrote it.
+tag_op = {{OP}}
+tag_moderator = {{Moderator}}
+tag_admin = {{Admin}}
+tag_new = {{new}}
+to_user = {{to {$user}}}
+
+# A collapsed comment says how many replies are hidden with it.
+replies = .input {$count :number}
+  .match $count
+  one {{{$count} reply}}
+  * {{{$count} replies}}
+
+# What Reddit held back. The top level has no number to say.
+load_replies = .input {$count :number}
+  .match $count
+  one {{Load {$count} more reply}}
+  * {{Load {$count} more replies}}
+load_more_comments = {{Load more comments}}
+couldnt_load = {{Couldn't load. Try again.}}
+
+# Reading on, when the list has nothing left that hasn't been read (1.6).
+no_more_unread = {{No more unread posts.}}

@@ -1675,6 +1675,7 @@ dependencies = [
  "dross-rt",
  "oscar-http",
  "oscar-intl",
+ "oscar-markdown",
  "oscar-msgc",
  "oscar-text",
  "oscar-text-native",

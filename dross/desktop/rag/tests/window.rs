@@ -5,10 +5,12 @@
 
 use oscar_intl::Intl;
 use oscar_rag::{
-    App, HEIGHT, WIDTH,
+    App, HEIGHT, MIN_HEIGHT, WIDTH,
     api::{ApiError, Code},
     net::interpret,
+    request::CommentSort,
     request::{Answer, Failure, Reply, Request},
+    window,
 };
 use oscar_text::TextSystem;
 use oscar_ui::{Action, AnyId, Event, Headless, Info, Input, Item, Key, Mods, Role, Ui, UiOptions};
@@ -41,18 +43,24 @@ fn text() -> TextSystem {
 
 /// A window with nothing in it yet, as it opens.
 fn opened() -> (Ui<Headless>, App) {
+    opened_at(HEIGHT)
+}
+
+/// The same at a given height. The list and the reading pane divide what's left, so a
+/// short window is how a test gets a reading pane it has to scroll (1.3).
+fn opened_at(height: u32) -> (Ui<Headless>, App) {
     let mut ui = Ui::open(
         Headless::default(),
         UiOptions {
             width: WIDTH,
-            height: HEIGHT,
+            height,
             scale: 1,
             text: text(),
             intl: Intl::new(&["en"]),
         },
     )
     .unwrap();
-    let app = App::build(&mut ui);
+    let app = App::build(&mut ui, height);
     ui.frame().unwrap();
     (ui, app)
 }
@@ -98,7 +106,11 @@ fn pending(app: &mut App) -> Vec<Request> {
 /// Opens the window, asks what it asks at start, and answers it. The account is `dross`,
 /// and reads three groups.
 fn signed_in() -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = opened();
+    signed_in_at(HEIGHT)
+}
+
+fn signed_in_at(height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened_at(height);
     app.start();
     settle(&mut ui, &mut app);
     server(&mut ui, &mut app);
@@ -107,7 +119,11 @@ fn signed_in() -> (Ui<Headless>, App) {
 
 /// The same, with the front page's first page read.
 fn with_posts() -> (Ui<Headless>, App) {
-    let (mut ui, mut app) = signed_in();
+    posts_at(HEIGHT)
+}
+
+fn posts_at(height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = signed_in_at(height);
     // The front page is what a window with an account opens on (1.4).
     let asked = server(&mut ui, &mut app);
     assert!(matches!(asked.as_slice(), [Request::Listing { group, .. }] if group == "front"));
@@ -126,9 +142,10 @@ fn later() -> Value {
     let ids = ["t3_z4", "t3_z5", "t3_z6"];
     let posts = page["posts"].as_array_mut().unwrap();
     assert_eq!(posts.len(), ids.len());
-    for (post, id) in posts.iter_mut().zip(ids) {
+    for (at, (post, id)) in posts.iter_mut().zip(ids).enumerate() {
         post["id"] = json!(id);
         post["link_id"] = json!(id.trim_start_matches("t3_"));
+        post["title"] = json!(format!("Second page {}", at + 1));
     }
     page["after"] = json!(null);
     page
@@ -147,8 +164,61 @@ fn said(request: &Request) -> (u16, Vec<u8>) {
         Request::Listing { .. } => (200, body("listing.json")),
         Request::Health => (200, body("health.json")),
         Request::Accounts => (200, body("accounts.json")),
+        // The thread of whatever was asked for, said to be that post (1.6).
+        Request::Comments { group, link, .. } => (200, json(&thread_for(group, link))),
+        Request::More { .. } if MORE_FAILS.with(|f| f.get()) => (500, Vec::new()),
+        // A branch under a comment is answered whole (2.2); a top-level row by its ids.
+        Request::More {
+            parent: Some(_), ..
+        } => (200, json(&branch())),
+        Request::More { .. } => (200, body("more.json")),
         _ => (204, Vec::new()),
     }
+}
+
+// What the fake server answers a `more` request with, when it isn't answering (1.6).
+thread_local! {
+    static MORE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The posts of both pages the fake server has, which is where a thread's title comes
+/// from: the same post, said the same way.
+fn listing_posts() -> Vec<Value> {
+    let mut out = fixture("listing.json")["posts"].as_array().unwrap().clone();
+    out.extend(later()["posts"].as_array().unwrap().clone());
+    out
+}
+
+/// What the fake server answers a branch under a comment with: that whole branch, the
+/// reply that was already there, the one that comes now, and what is still held back.
+fn branch() -> Value {
+    let mut answer = fixture("more.json");
+    let things = answer["things"].as_array_mut().unwrap();
+    things.retain(|thing| {
+        thing["parent_id"] == json!("t1_c1") || thing["more"]["parent_id"] == json!("t1_c1")
+    });
+    let reply = fixture("thread.json")["comments"][0]["children"][0].clone();
+    things.insert(0, reply);
+    answer
+}
+
+/// The fixture thread, as the answer for the post that was asked for. The words are the
+/// fixture's; which post it belongs to is the request's.
+fn thread_for(group: &str, link: &str) -> Value {
+    let mut thread = fixture("thread.json");
+    let id = format!("t3_{link}");
+    let titled = listing_posts()
+        .into_iter()
+        .find(|post| post["id"] == json!(id))
+        .map(|post| post["title"].clone());
+    let post = &mut thread["post"];
+    post["id"] = json!(id);
+    post["link_id"] = json!(link);
+    post["sub"] = json!(group);
+    if let Some(title) = titled {
+        post["title"] = title;
+    }
+    thread
 }
 
 // --- reading the window ---
@@ -596,4 +666,308 @@ fn an_error_is_held_until_the_next_thing_works() {
     server(&mut ui, &mut app);
     let said = status(&mut ui);
     assert!(said.contains("all") && said.contains("3 posts"), "{said}");
+}
+
+// --- the reading pane (1.6) ---
+
+/// After the fixture's post and comments, so that nothing is said to be new and ages are
+/// the ones the window shows (2.5).
+const AFTER: i64 = 1_762_100_000;
+
+/// The window with the first post open and its comments read.
+fn with_thread() -> (Ui<Headless>, App) {
+    thread_at(HEIGHT)
+}
+
+/// The same, in a window `height` tall. Short enough that the reading pane has to scroll.
+fn thread_at(height: u32) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = posts_at(height);
+    app.set_clock(Some(AFTER));
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(asked.as_slice(), [Request::Comments { link, .. }] if link == "z1"),
+        "opening a post asks for its comments"
+    );
+    (ui, app)
+}
+
+/// What the reading pane says, line by line, without the direction marks.
+fn reading(ui: &mut Ui<Headless>) -> Vec<String> {
+    ui.describe()
+        .into_iter()
+        .find(|info| info.role == Role::Document && info.shown)
+        .map(|info| info.value.lines().map(plain).collect())
+        .unwrap_or_default()
+}
+
+fn says(ui: &mut Ui<Headless>, text: &str) -> bool {
+    reading(ui).iter().any(|line| line == text)
+}
+
+/// Where the reading pane is scrolled to, and how far it could go. The third scroll in
+/// the tree is the reading pane's: groups, posts, reading (1.3).
+fn place(ui: &mut Ui<Headless>) -> (u32, u32) {
+    let at = ui
+        .describe()
+        .into_iter()
+        .filter(|info| info.role == Role::ScrollArea)
+        .nth(2)
+        .expect("the reading pane scrolls");
+    let (here, all) = at.value.split_once('/').expect("a place is said");
+    (here.parse().unwrap(), all.parse().unwrap())
+}
+
+/// Clicks the words a person would click, in the reading pane.
+fn click_words(ui: &mut Ui<Headless>, app: &mut App, needle: &str) {
+    let id = app.reading();
+    let at = ui
+        .get(id)
+        .and_then(|document| document.text_rect(needle))
+        .unwrap_or_else(|| panic!("'{needle}' is on the page: {}", reading(ui).join(" / ")));
+    let where_ = ui
+        .describe()
+        .into_iter()
+        .find(|info| info.id == AnyId::from(id))
+        .expect("the reading pane is described")
+        .rect;
+    let x = where_.x + at.x + at.w as i32 / 2;
+    let y = where_.y + at.y + at.h as i32 / 2;
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+    settle(ui, app);
+}
+
+/// Gives the reading pane the keyboard, which is where the single keys are asked (1.9).
+fn read_with_keyboard(ui: &mut Ui<Headless>, app: &mut App) {
+    let id = AnyId::from(app.reading());
+    ui.focus(id);
+    settle(ui, app);
+}
+
+/// A key as the window server gives one: the key, what it types, the release. A plain
+/// letter is only the program's once nothing wanted what it types (1.9).
+fn press(ui: &mut Ui<Headless>, app: &mut App, letter: char) {
+    ui.type_text(&letter.to_string());
+    settle(ui, app);
+}
+
+#[test]
+fn opening_a_post_shows_it_and_marks_it_read() {
+    let (mut ui, mut app) = with_posts();
+    let before = status(&mut ui);
+    assert!(before.contains("3 unread"), "{before}");
+    app.set_clock(Some(AFTER));
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    server(&mut ui, &mut app);
+    // It is read now: one less in the list's count (1.5).
+    let said = status(&mut ui);
+    assert!(said.contains("2 unread"), "{said}");
+    // And the reading pane says the post, in the order 1.6 gives.
+    let lines = reading(&mut ui);
+    let at = lines
+        .iter()
+        .position(|line| line == "How to borrow without copying")
+        .expect("the title is the first thing");
+    assert_eq!(
+        &lines[at + 1..at + 4],
+        ["From u/seaofbroccoli", "Group rust", lines[at + 3].as_str()],
+        "who, where, then when"
+    );
+    assert!(lines[at + 3].starts_with("Posted "), "{}", lines[at + 3]);
+    assert!(says(&mut ui, "Borrow it."), "the post's own words");
+    assert!(says(&mut ui, "Comments, sorted by Best"));
+    assert!(says(&mut ui, "Borrow it."));
+    assert!(says(&mut ui, "Or move it."));
+    // The list row shows it as the one that's open.
+    assert!(
+        item(&mut ui, "Posts", "How to borrow without copying")
+            .is_some_and(|row| row.state.selected)
+    );
+}
+
+#[test]
+fn an_author_line_closes_its_comment_and_counts_its_replies() {
+    let (mut ui, mut app) = with_thread();
+    read_with_keyboard(&mut ui, &mut app);
+    // J makes the first comment the one commands act on, and C closes it: its words and
+    // its replies go, and the line says what's hidden (1.6).
+    press(&mut ui, &mut app, 'j');
+    press(&mut ui, &mut app, 'c');
+    let lines = reading(&mut ui);
+    assert!(!lines.iter().any(|l| l == "Or move it."), "{lines:?}");
+    let line = lines
+        .iter()
+        .find(|l| l.starts_with("u/seaofbroccoli") && l.contains("replies"))
+        .expect("the line counts what it hides");
+    assert!(line.ends_with("· 4 replies"), "{line}");
+    // C again, and it's open as it was.
+    press(&mut ui, &mut app, 'c');
+    assert!(says(&mut ui, "Or move it."));
+    // J again reaches the reply under it, and C acts on that one instead: what J moved
+    // is what C acts on. It has no replies of its own, so its line says no number.
+    press(&mut ui, &mut app, 'j');
+    press(&mut ui, &mut app, 'c');
+    let lines = reading(&mut ui);
+    assert!(!lines.iter().any(|l| l == "Or move it."), "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("u/seaofbroccoli") && l.contains("replies")),
+        "the one above it is still open: {lines:?}"
+    );
+}
+
+#[test]
+fn what_was_held_back_is_asked_for_and_put_in_place() {
+    let (mut ui, mut app) = with_thread();
+    assert!(says(&mut ui, "Load 3 more replies"));
+    click_words(&mut ui, &mut app, "more replies");
+    // While it's on its way the row says so, and clicking it again asks for nothing:
+    // one click, one request (1.6).
+    assert!(says(&mut ui, "Loading…"));
+    click_words(&mut ui, &mut app, "Loading…");
+    // One request, for the ids it was given (1.6, 2.2).
+    let asked = server(&mut ui, &mut app);
+    assert_eq!(asked.len(), 1, "the second click asked for nothing");
+    assert!(
+        matches!(asked.as_slice(), [Request::More { link, parent: Some(parent), ids, .. }]
+            if link == "z1" && parent == "t1_c1" && ids.is_empty()),
+        "{asked:?}"
+    );
+    // The comments come in where the row was: after the reply that was already there,
+    // under the comment they answer, and before the next one at the top level.
+    let lines = reading(&mut ui);
+    let at = lines
+        .iter()
+        .position(|l| l == "I agree.")
+        .expect("what was held back is there");
+    let before = lines[..at].to_vec();
+    assert!(
+        before.iter().any(|l| l == "Or move it."),
+        "after the reply that was there: {lines:?}"
+    );
+    assert!(
+        !before.iter().any(|l| l == "Counterpoint."),
+        "before the next top-level comment: {lines:?}"
+    );
+    // And the row that's left says what it still holds back.
+    assert!(says(&mut ui, "Load 2 more replies"));
+}
+
+#[test]
+fn a_row_that_failed_says_so_and_can_be_used_again() {
+    let (mut ui, mut app) = with_thread();
+    MORE_FAILS.with(|f| f.set(true));
+    click_words(&mut ui, &mut app, "Load more comments");
+    let asked = server(&mut ui, &mut app);
+    assert!(matches!(asked.as_slice(), [Request::More { .. }]));
+    // The row says what happened, and is still a row (1.6).
+    assert!(says(&mut ui, "Couldn't load. Try again."));
+    assert!(!says(&mut ui, "Loading…"));
+    // Using it again asks again; this time it comes back.
+    MORE_FAILS.with(|f| f.set(false));
+    click_words(&mut ui, &mut app, "Couldn't load. Try again.");
+    let asked = server(&mut ui, &mut app);
+    assert!(matches!(asked.as_slice(), [Request::More { .. }]));
+    assert!(says(&mut ui, "I agree."));
+}
+
+#[test]
+fn reading_on_walks_the_unread_and_says_when_there_are_none() {
+    let (mut ui, mut app) = with_thread();
+    read_with_keyboard(&mut ui, &mut app);
+    // Space goes down the page; at the bottom of it it opens the next unread post,
+    // loading more posts when the list runs out, and says when there is nothing left (1.6).
+    let mut said = status(&mut ui);
+    for _ in 0..40 {
+        press(&mut ui, &mut app, ' ');
+        server(&mut ui, &mut app);
+        said = status(&mut ui);
+        if said == "No more unread posts." {
+            break;
+        }
+    }
+    assert_eq!(said, "No more unread posts.");
+    // It walked the whole list: the last post of the page after is what's on the page,
+    // and nothing else happened.
+    assert!(says(&mut ui, "Second page 3"));
+}
+
+#[test]
+fn a_page_up_goes_back_up_the_thread() {
+    let (mut ui, mut app) = thread_at(MIN_HEIGHT);
+    read_with_keyboard(&mut ui, &mut app);
+    press(&mut ui, &mut app, ' ');
+    assert!(place(&mut ui).0 > 0, "Space went down the page");
+    // Shift-Space goes back up (1.6). A shifted key comes as the key with Shift on it
+    // and then what it types, which is what makes it the program's and not a field's.
+    ui.input(Input::press(Key::Character(' '), Mods(Mods::SHIFT)));
+    ui.text(" ");
+    settle(&mut ui, &mut app);
+    assert_eq!(place(&mut ui).0, 0, "back to the top");
+    press(&mut ui, &mut app, ' ');
+    assert!(place(&mut ui).0 > 0);
+    // And so does `B`.
+    press(&mut ui, &mut app, 'b');
+    assert_eq!(place(&mut ui).0, 0, "back to the top");
+}
+
+#[test]
+fn coming_back_to_a_thread_returns_to_where_it_was() {
+    // A window short enough that the thread doesn't fit its reading pane.
+    let (mut ui, mut app) = thread_at(MIN_HEIGHT);
+    read_with_keyboard(&mut ui, &mut app);
+    // Part way down, and not to the bottom: two pages of a pane this short is less than
+    // the thread is tall.
+    for _ in 0..2 {
+        press(&mut ui, &mut app, ' ');
+    }
+    let left = place(&mut ui);
+    assert!(left.0 > 0 && left.0 < left.1, "part way down: {left:?}");
+    // On to the next post, and back.
+    press(&mut ui, &mut app, 'n');
+    server(&mut ui, &mut app);
+    assert!(says(&mut ui, "A parser in 400 lines"));
+    press(&mut ui, &mut app, 'p');
+    // It comes back from memory: nothing is asked for, and the place is where it was.
+    assert!(
+        pending(&mut app).is_empty(),
+        "it is read from what was read"
+    );
+    assert!(says(&mut ui, "How to borrow without copying"));
+    assert_eq!(place(&mut ui), left, "back to the same place");
+}
+
+#[test]
+fn the_sort_link_names_the_other_sorts_and_asks_again() {
+    let (mut ui, mut app) = with_thread();
+    click_words(&mut ui, &mut app, "Best");
+    // A menu of the sorts, the one it says marked (1.6).
+    let menu = ui
+        .describe()
+        .into_iter()
+        .find(|info| info.role == Role::Menu)
+        .expect("the sort link opens a menu");
+    // A menu writes a `&` that is part of a word twice, so that it isn't taken for the
+    // mark on a letter.
+    let offered: Vec<String> = menu.items.iter().map(|item| plain(&item.name)).collect();
+    assert_eq!(
+        offered,
+        ["Best", "Top", "New", "Old", "Controversial", "Q&&A"]
+    );
+    // Choosing one asks for the comments in it, and the heading says so.
+    app.handle(&mut ui, Event::Command(window::SORT_FIRST + 1));
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Comments {
+                sort: CommentSort::Top,
+                ..
+            }]
+        ),
+        "{asked:?}"
+    );
+    assert!(says(&mut ui, "Comments, sorted by Top"));
 }

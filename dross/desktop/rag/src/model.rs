@@ -804,6 +804,12 @@ impl Thread {
             return;
         };
         node.children = under(things, &node.id);
+        // What's still held back is whatever the answer left behind it, not what was
+        // there before the branch was fetched.
+        node.more = node.children.iter().rev().find_map(|child| match child {
+            Thing::More(marked) => Some(marked.clone()),
+            Thing::Comment(_) => None,
+        });
     }
 
     /// At the top level: what comes back goes before the row, the ids that came back as
@@ -839,7 +845,7 @@ impl Thread {
     }
 
     /// The marker at a path.
-    fn marker(&self, path: &Path) -> Option<&api::More> {
+    pub fn marker(&self, path: &Path) -> Option<&api::More> {
         let (last, above) = path.0.split_last()?;
         let things = if above.is_empty() {
             &self.comments
@@ -1183,6 +1189,16 @@ impl Model {
             Answer::Health | Answer::Accounts(_) | Answer::About(_) | Answer::Picture(_) => {}
         }
         changed
+    }
+
+    /// Asking for the open thread's comments again: another sort, or new comments (1.6).
+    /// The generation goes with the ask, so the answer that comes back is this one's,
+    /// and anything still on its way from the last is too old (2.4).
+    pub fn refresh_thread(&mut self) -> Option<request::Request> {
+        let thread = self.thread.as_mut()?;
+        self.generation += 1;
+        thread.generation = self.generation;
+        Some(thread.request())
     }
 
     /// That a `more` row's answer came back for a path the window kept.

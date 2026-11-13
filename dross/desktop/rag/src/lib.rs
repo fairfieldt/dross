@@ -18,6 +18,7 @@ pub mod read;
 pub mod reddit;
 pub mod request;
 pub mod rows;
+pub mod thread_doc;
 pub mod window;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));

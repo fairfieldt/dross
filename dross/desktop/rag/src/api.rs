@@ -535,6 +535,22 @@ fn node(value: &Value, depth: usize) -> Option<Node> {
             Thing::Comment(_) => None,
         })
     });
+    // Said as a field or said as a thing among the replies, it is the same statement:
+    // after the replies there are some comments this didn't carry. It goes into the
+    // children, because that is where a row for it is found and where its answer goes
+    // back to (1.6, 2.2).
+    let children = match &held {
+        Some(marker)
+            if !children
+                .iter()
+                .any(|child| matches!(child, Thing::More(marked) if marked.ids == marker.ids)) =>
+        {
+            let mut with = children;
+            with.push(Thing::More(marker.clone()));
+            with
+        }
+        _ => children,
+    };
     Some(Node {
         id: named(value, "id", "t1_")?.to_string(),
         parent: named(value, "parent_id", "t1_")

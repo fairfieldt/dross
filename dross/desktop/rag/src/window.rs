@@ -1,28 +1,34 @@
-//! The window: the groups pane, the post list, and what is said about them (1.3).
+//! The window: the groups pane, the post list, the reading pane, and what is said about
+//! them (1.3).
 //!
 //! Nothing here holds a socket or a clock of its own. An event becomes a call on
-//! [`model`], and an answer becomes rows. What the network is asked for is collected by
-//! [`App::take_jobs`] for the program to carry, and comes back through [`App::news`];
-//! the words all come from `locale/en.mf2`.
+//! [`model`], and an answer becomes rows and sections. What the network is asked for is
+//! collected by [`App::take_jobs`] for the program to carry, and comes back through
+//! [`App::news`]; the words all come from `locale/en.mf2`.
 
 use crate::{
     m,
-    model::{self, Groups, List, Target, View},
+    model::{self, Model, Target, View},
     net::Job,
-    read::Read,
-    request::{Answer, Failure, Reply, Request, Sort, Top},
-    rows,
+    reddit::{self, Link},
+    request::{Answer, CommentSort, Failure, Reply, Request, Sort, Top},
+    rows, thread_doc,
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 use oscar_intl::Intl;
-use oscar_text::{Family, Style, Truncate, clean};
+use oscar_text::{Align, Family, Style, TextSystem, Truncate, clean};
 use oscar_ui::{
-    AnyId, Backend, Event, Id, Theme, Ui,
-    widgets::{Column, Frame, Label, List as Pane, Row, Scroll, Select, Split},
+    AnyId, Backend, Event, Id, Key, Mods, Theme, Ui,
+    widgets::{
+        Activated, Block, Column, Document, DocumentPlace, Frame, Label, List as Pane, MenuEntry,
+        MenuItem, Row, Scroll, Section, Select, Split, open_context_menu,
+    },
 };
 
 /// As 1.3 draws it.
@@ -32,25 +38,55 @@ pub const HEIGHT: u32 = 680;
 pub const MIN_WIDTH: u32 = 640;
 pub const MIN_HEIGHT: u32 = 420;
 
-/// The groups pane, and the post list over the reading pane, until the bars are moved.
+/// The groups pane's width to start, and what its bar leaves it (1.3).
 const GROUPS_WIDTH: u32 = 170;
 const GROUPS_LEAST: u32 = 120;
 const GROUPS_MOST: u32 = 320;
+/// The post list starts 220 px tall, over the reading pane (1.3).
+const LIST_HEIGHT: u32 = 220;
+/// The row above the list, the status line, and the room between them: what the window
+/// spends before the list and the reading pane divide the rest (1.3). The bar is where a
+/// person corrects the estimate.
+const CHROME: u32 = 90;
+/// The reading pane is at most 68 em wide (1.6), one em being the size text is set in.
+const EM_WIDTH: u32 = 68;
+/// The least the reading pane's bar leaves itself.
+const READING_LEAST: u32 = 120;
 /// What a row's own marks and its trailing age take off a title (1.5). `List` uses the
 /// same room when it cuts one; asking it the same question is what says whether a
 /// tooltip would add anything.
 const ROW_INSET: u32 = 34;
 /// A title is shown over two lines (1.5). More than that means it was cut.
 const TITLE_LINES: usize = 2;
+/// Space goes a page less two lines down (1.6). A line is what text is set at plus the
+/// room the toolkit leaves between them.
+const LINES_KEPT: u32 = 2;
+/// The comment sorts the heading's link offers, in the order 1.6 names them.
+const SORTS: [CommentSort; 6] = [
+    CommentSort::Best,
+    CommentSort::Top,
+    CommentSort::New,
+    CommentSort::Old,
+    CommentSort::Controversial,
+    CommentSort::QandA,
+];
+/// The command number the first item of the sort menu carries; the rest follow the order
+/// 1.6 names them in. A window's own menu, and the test of one, ask by these.
+pub const SORT_FIRST: u32 = 0x2000;
 
 /// The window's state and its controls.
 pub struct App {
-    groups: Groups,
-    list: List,
-    read: Read,
-    /// The post in the reading pane. Nothing else marks a post read (1.5), and the
-    /// reading pane itself is the next milestone.
-    open: Option<String>,
+    /// What is shown and what is remembered: the groups, the list, the thread, the read
+    /// marks (2.3).
+    model: Model,
+    /// Threads read this session, by post, so that coming back is from memory and not
+    /// from the network (1.6).
+    memory: BTreeMap<String, model::Thread>,
+    /// Where each thread was left, so that coming back returns to it (1.6).
+    places: BTreeMap<String, DocumentPlace>,
+    /// The comments in the order the reading pane shows them, which is what `J` and `K`
+    /// move along (1.6).
+    visible: Vec<String>,
     /// Seconds since 1970, when the machine was told (2.5). Without it no row says an age.
     now: Option<i64>,
     /// What has been asked of the network and not heard about: what it was, and the
@@ -61,6 +97,8 @@ pub struct App {
     /// The last thing that went wrong anywhere. The status line holds it until an action
     /// succeeds (1.11).
     error: Option<Failure>,
+    /// Something the window has to say that isn't an error and isn't a count (1.6).
+    notice: Option<String>,
     /// When that was, so that a `retry_after` can be waited out (1.11). Only known when
     /// the machine was told the time (2.5).
     failed_at: Option<i64>,
@@ -76,6 +114,9 @@ pub struct App {
     /// Whether the first group has been opened. It is opened once, from the first answer
     /// that says whether there is an account (1.4).
     opened: bool,
+    /// A thread whose place the reading pane hasn't been given yet. Setting sections and
+    /// scrolling them are two frames apart.
+    to_restore: Option<String>,
     ids: Ids,
     pub closed: bool,
 }
@@ -83,6 +124,8 @@ pub struct App {
 struct Ids {
     groups: Id<Pane>,
     posts: Id<Pane>,
+    reading: Id<Document>,
+    reading_scroll: Id<Scroll>,
     sorts: Id<Row>,
     sort: Id<Select>,
     top: Id<Select>,
@@ -90,9 +133,10 @@ struct Ids {
 }
 
 impl App {
-    /// The window: groups on the left, the sort row and the posts on the right, and a
-    /// line at the bottom saying what state they're in (1.3).
-    pub fn build<B: Backend>(ui: &mut Ui<B>) -> Self {
+    /// The window: groups on the left, the sort row and the posts over the reading pane
+    /// on the right, and a line at the bottom saying what state they're in (1.3).
+    /// `height` is what the window opens at, which is where the list's 220 px come from.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, height: u32) -> Self {
         let body = ui.add(ui.root(), Column::new().padding(6).gap(6));
         ui.set_flex(body, 1);
         let panes = ui.add(
@@ -120,8 +164,15 @@ impl App {
             Select::new(m::top_all(), Vec::new()).width_between(90, 180),
         );
         ui.set_visible(sorts, false);
-        let list_frame = ui.add(side, Frame::sunken());
-        ui.set_flex(list_frame, 1);
+        // The list over the reading pane (1.3). The bar's first place is where the list
+        // is the height 1.3 starts it at.
+        let parts = ui.add(
+            side,
+            Split::new(height.saturating_sub(LIST_HEIGHT + CHROME)).limits(READING_LEAST, u32::MAX),
+        );
+        ui.set_flex(parts, 1);
+
+        let list_frame = ui.add(parts, Frame::sunken());
         let list_scroll = ui.add(list_frame, Scroll::new());
         let posts = ui.add(
             list_scroll,
@@ -130,36 +181,40 @@ impl App {
             Pane::new().label(m::list_posts()).without_type_ahead(),
         );
 
+        let read_frame = ui.add(parts, Frame::sunken());
+        let reading_scroll = ui.add(read_frame, Scroll::new());
+        let reading = ui.add(
+            reading_scroll,
+            Document::new()
+                .padding(thread_doc::PADDING)
+                .most_width(em_width(ui.theme())),
+        );
+
         let status = ui.add(body, Label::plain("").truncate(Truncate::End));
         ui.focus(groups);
 
         let mut app = Self {
-            groups: Groups::default(),
-            // Where the list looks before anything is known says nothing: it is replaced
-            // by the first answer (1.4), and asks for nothing on its own.
-            list: List::new(
-                View::Group {
-                    name: String::new(),
-                    sort: Sort::Hot,
-                    t: Top::All,
-                },
-                0,
-            ),
-            read: Read::default(),
-            open: None,
+            model: Model::default(),
+            memory: BTreeMap::new(),
+            places: BTreeMap::new(),
+            visible: Vec::new(),
             now: None,
             asking: BTreeMap::new(),
             groups_error: None,
             error: None,
+            notice: None,
             failed_at: None,
             out: VecDeque::new(),
             next_id: 1 << 48,
             targets: Vec::new(),
             shown_sort: None,
             opened: false,
+            to_restore: None,
             ids: Ids {
                 groups,
                 posts,
+                reading,
+                reading_scroll,
                 sorts,
                 sort,
                 top,
@@ -169,6 +224,12 @@ impl App {
         };
         app.refresh(ui);
         app
+    }
+
+    /// The reading pane, for a program or a test that needs to ask it where something is
+    /// (1.6).
+    pub fn reading(&self) -> Id<Document> {
+        self.ids.reading
     }
 
     /// What to ask at start: who is signed in, and what they read (1.4).
@@ -205,42 +266,70 @@ impl App {
                     self.open_target(ui, Some(target));
                 }
             }
+            // The arrows move the selection without loading (1.5).
             Event::RowChosen(id, row)
                 if id == self.ids.posts && !self.by_key(ui, self.ids.posts) =>
             {
                 let key = self.key_of(ui, self.ids.posts, row);
                 self.select(ui, key.as_deref());
             }
+            // Enter, a click: the post is opened (1.5).
             Event::RowActivated(id, row) if id == self.ids.posts => {
                 let key = self.key_of(ui, self.ids.posts, row);
                 match key.as_deref() {
                     Some("load-more") => {
-                        let asking = self.list.more();
+                        let asking = self.model.list.as_mut().and_then(model::List::more);
                         self.asking_for(asking);
                         self.status_line(ui);
                     }
                     Some("try-again") => self.retry_list(ui),
-                    _ => self.select(ui, key.as_deref()),
+                    Some(id) => self.open_post(ui, id),
+                    None => {}
                 }
             }
             Event::RowChosen(id, at) if id == self.ids.sort => {
                 let chosen = self.offered(ui.intl()).get(at).map(|(sort, _)| *sort);
                 if let Some(sort) = chosen {
-                    let t = self.list.view.sort().1;
-                    let asking = self.list.set_sort(sort, t);
-                    self.asking_for(asking);
-                    self.refresh(ui);
+                    let t = self.view().and_then(|view| match view {
+                        View::Group { t, .. } => Some(*t),
+                        _ => None,
+                    });
+                    if let (Some(list), Some(t)) = (self.model.list.as_mut(), t) {
+                        let asking = list.set_sort(sort, t);
+                        self.asking_for(asking);
+                        self.refresh(ui);
+                    }
                 }
             }
             Event::RowChosen(id, at) if id == self.ids.top => {
                 let chosen = ranges(ui.intl()).get(at).map(|(t, _)| *t);
-                if let Some(t) = chosen {
-                    let sort = self.list.view.sort().0;
-                    let asking = self.list.set_sort(sort, t);
+                let sort = match self.view() {
+                    Some(View::Group { sort, .. }) => *sort,
+                    _ => Sort::Hot,
+                };
+                if let (Some(t), Some(list)) = (chosen, self.model.list.as_mut()) {
+                    let asking = list.set_sort(sort, t);
                     self.asking_for(asking);
                     self.refresh(ui);
                 }
             }
+            // What the reading pane says was used: a comment's line, a row that asked
+            // for what was held back, or a link (1.6, 1.7).
+            Event::Activated(id) if id == self.ids.reading => {
+                let used = ui
+                    .update(self.ids.reading, |document, _| document.take_activated())
+                    .flatten();
+                match used {
+                    Some(Activated::Row(key)) => self.used_row(ui, &key),
+                    Some(Activated::Link(href)) => {
+                        let link = reddit::link(&href);
+                        self.follow(ui, link);
+                    }
+                    Some(Activated::Image(_)) | None => {}
+                }
+            }
+            Event::Command(command) => self.sort_menu(ui, command),
+            Event::UnhandledKey { key, mods } => self.key(ui, key, mods),
             // Nothing else is a person doing something to this window yet.
             _ => {}
         }
@@ -258,49 +347,413 @@ impl App {
             Request::Me | Request::Accounts | Request::Subs | Request::SelectAccount { .. }
         );
         let failed = matches!(reply.answer, Answer::Failed(_));
-        match reply.answer {
-            Answer::Me(who) => self.groups.signed_in(who.signed_in()),
-            Answer::Accounts(list) => self.groups.signed_in(!list.names.is_empty()),
-            Answer::Subs(names) => self.groups.set_subscribed(names),
-            Answer::Listing(page) => {
-                self.list.got(reply.generation, &page);
-            }
-            Answer::Failed(why) => {
-                if groups_lane {
-                    self.groups_error = Some(why.clone());
-                } else {
-                    self.list.failed(reply.generation, &why);
+        if groups_lane {
+            // The groups pane is asked for by two requests at once and has no generation
+            // of its own, so its answer is taken here and not by the model (1.4).
+            match reply.answer {
+                Answer::Me(who) => self.model.groups.signed_in(who.signed_in()),
+                Answer::Accounts(list) => {
+                    self.model.groups.signed_in(!list.names.is_empty());
                 }
-                // What went wrong is the status line's to say, and stays said until
-                // something else succeeds (1.11).
-                self.error = Some(why);
-                self.failed_at = self.now;
+                Answer::Subs(names) => self.model.groups.set_subscribed(names),
+                Answer::Failed(why) => {
+                    self.groups_error = Some(why.clone());
+                    self.error = Some(why);
+                    self.failed_at = self.now;
+                }
+                _ => {}
             }
-            // Nothing else is asked for yet: the reading pane, the pictures and the
-            // writes are the milestones after this one.
-            _ => {}
+            if !failed {
+                self.error = None;
+                self.failed_at = None;
+                self.groups_error = None;
+            }
+            // What the groups should be is only known from an answer that came. A pane
+            // that failed says so in its own place; nothing is opened on a guess (1.4).
+            if !failed {
+                self.open_first(ui);
+            }
+            self.refresh(ui);
+            return;
         }
+        // Everything else is the model's to route: which pane it is for, and whether the
+        // generation says the user has moved on (2.4).
+        // `closed` says the answer was for a thread the user has left; the model took
+        // nothing from it, so there is nothing here to undo (2.4).
+        let changed = self.model.got(&reply);
         if !failed {
             self.error = None;
             self.failed_at = None;
-            if groups_lane {
-                self.groups_error = None;
+            self.notice = None;
+        } else if let Answer::Failed(why) = &reply.answer {
+            self.error = Some(why.clone());
+            self.failed_at = self.now;
+        }
+        if changed.list {
+            self.show_sorts(ui);
+        }
+        if changed.thread || changed.list || changed.groups {
+            self.refresh(ui);
+        } else {
+            self.status_line(ui);
+        }
+    }
+
+    /// The single keys (1.9). They work when a list or the reading pane has focus, which
+    /// is what `Event::UnhandledKey` says: no control wanted the key.
+    fn key<B: Backend>(&mut self, ui: &mut Ui<B>, key: Key, mods: Mods) {
+        let shift = mods.has(Mods::SHIFT);
+        match key {
+            // Reading on (1.6): a page less two lines, and at the bottom the next
+            // unread post.
+            Key::Character(' ') if !shift => self.read_on(ui),
+            // Shift-Space and `B` go back up a page (1.6). Plain Space was the arm
+            // above, so what reaches here is Shift-Space or the letter.
+            Key::Character(' ' | 'b') => {
+                ui.update(self.ids.reading_scroll, |scroll, cx| scroll.page(cx, -1));
+            }
+            Key::Character('n') if shift => self.next_unread(ui),
+            Key::Character('n') => self.step_post(ui, 1),
+            Key::Character('p') => self.step_post(ui, -1),
+            Key::Character('j') => self.step_comment(ui, 1),
+            Key::Character('k') => self.step_comment(ui, -1),
+            Key::Character('c') if !shift => {
+                if let Some(id) = self.current().map(str::to_string) {
+                    self.collapse(ui, &id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What the reading pane's `J` and `K` move between: the comments in the order
+    /// they're shown, with what's collapsed left out (1.6).
+    fn step_comment<B: Backend>(&mut self, ui: &mut Ui<B>, on: isize) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let at = self
+            .current()
+            .and_then(|id| self.visible.iter().position(|id2| id2 == id))
+            .map_or(-1, |at| at as isize);
+        let wanted = (at + on).clamp(0, self.visible.len() as isize - 1) as usize;
+        let Some(id) = self.visible.get(wanted).cloned() else {
+            return;
+        };
+        if let Some(thread) = self.model.thread.as_mut() {
+            thread.set_current(Some(&id));
+        }
+        self.show_reading(ui);
+        // Into view with some room above it (1.6).
+        ui.update(self.ids.reading, |document, cx| {
+            document.scroll_to_section(cx, &thread_doc::key(&id), false)
+        });
+    }
+
+    /// `C`: the current comment is closed, or opened again (1.6).
+    fn collapse<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        if let Some(thread) = self.model.thread.as_mut() {
+            thread.collapse(id);
+        }
+        self.show_reading(ui);
+    }
+
+    /// A row of the reading pane was used (1.6).
+    fn used_row<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str) {
+        // An author line closes its comment and is the comment that commands act on. Its
+        // key is the comment's own name, which is what the model keeps it by (1.6).
+        if key.starts_with("t1_") {
+            self.current_set(ui, key);
+            self.collapse(ui, key);
+            return;
+        }
+        // What was held back is asked for, once, and puts its answer in place.
+        // While its answer is on its way the row says so, and a second click asks for
+        // nothing: one click, one request (1.6).
+        let busy = self.model.thread.as_ref().is_some_and(
+            |thread| matches!(&thread.state, model::ThreadState::More(at) if at == key),
+        );
+        if busy {
+            return;
+        }
+        let asking = self
+            .model
+            .thread
+            .as_mut()
+            .and_then(|thread| thread.more_by_key(key));
+        self.asking_for(asking);
+        self.show_reading(ui);
+    }
+
+    /// A link of the reading pane was followed (1.7).
+    fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, link: Link) {
+        match link {
+            Link::Group(name) => self.open_target(ui, Some(Target::Group(name))),
+            Link::User(name) => self.open_target(ui, Some(Target::User(name))),
+            Link::Sort => self.show_sort_menu(ui),
+            // A post in the list is opened; one that isn't has no words here to show.
+            Link::Post { link, .. } => {
+                let known = self
+                    .model
+                    .list
+                    .as_ref()
+                    .is_some_and(|list| list.has(&full(&link)));
+                if known {
+                    self.open_post(ui, &full(&link));
+                }
+            }
+            // A hidden passage, and anywhere else, are shown as they are for now (1.7).
+            Link::Spoiler { .. } | Link::Outside(_) => {}
+        }
+    }
+
+    /// The menu the heading's sort link opens: the other sorts, the current one marked
+    /// (1.6). Changing it asks for the comments again.
+    fn show_sort_menu<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(current) = self.model.thread.as_ref().map(|thread| thread.sort) else {
+            return;
+        };
+        let entries: Vec<MenuEntry> = SORTS
+            .iter()
+            .enumerate()
+            .map(|(at, sort)| {
+                let item = MenuItem::new(marked(&named(ui.intl(), *sort)), SORT_FIRST + at as u32)
+                    .radio()
+                    .enabled(*sort != current);
+                MenuEntry::Item(if *sort == current {
+                    item.checked(true)
+                } else {
+                    item
+                })
+            })
+            .collect();
+        // The menu opens where the sort is named.
+        let named = ui.intl().format(&thread_doc::words(current));
+        let at = ui
+            .get(self.ids.reading)
+            .and_then(|document| document.text_rect(&named))
+            .map(|rect| (rect.x, rect.y + rect.h as i32))
+            .unwrap_or((0, 0));
+        let (x, y) = self.where_in(ui, self.ids.reading.into(), at);
+        ui.update(self.ids.reading, |_, cx| {
+            open_context_menu(cx, entries, x, y, false)
+        });
+    }
+
+    /// A sort from that menu (1.6). The comments are asked for again in it.
+    fn sort_menu<B: Backend>(&mut self, ui: &mut Ui<B>, command: u32) {
+        let Some(chosen) = command
+            .checked_sub(SORT_FIRST)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| SORTS.get(at).copied())
+        else {
+            return;
+        };
+        let changed = self
+            .model
+            .thread
+            .as_mut()
+            .is_some_and(|thread| thread.set_sort(chosen));
+        if !changed {
+            return;
+        }
+        let asking = self.model.refresh_thread();
+        self.asking_for(asking);
+        self.refresh(ui);
+    }
+
+    /// Space (1.6): a page less two lines down, and at the bottom of the reading pane
+    /// the next unread post.
+    fn read_on<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let at_end = ui.get(self.ids.reading_scroll).is_some_and(Scroll::at_end);
+        if !at_end {
+            let room = ui.theme().text_size + ui.theme().gap;
+            ui.update(self.ids.reading_scroll, |scroll, cx| {
+                let less = LINES_KEPT * room;
+                let page = scroll.view().saturating_sub(less);
+                let to = scroll.offset() + page.max(1);
+                scroll.scroll_to(cx, to);
+            });
+            return;
+        }
+        self.next_unread(ui);
+    }
+
+    /// The next post in the list that hasn't been read, opened (1.6, 1.9). With none
+    /// left and more pages to fetch, the next page is fetched; with nothing left at all
+    /// the status line says so and nothing else happens.
+    fn next_unread<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let wanted = self.model.list.as_ref().and_then(|list| {
+            let open = self.open_id();
+            let shown = list.visible(&self.model.read, open);
+            let after = list
+                .selected_row(&self.model.read, open)
+                .map_or(0, |at| at + 1);
+            shown
+                .into_iter()
+                .skip(after)
+                .find(|at| !self.model.read.is_read(&list.posts[*at].id))
+        });
+        match wanted {
+            Some(at) => {
+                if let Some(id) = self
+                    .model
+                    .list
+                    .as_ref()
+                    .map(|list| list.posts[at].id.clone())
+                {
+                    self.open_post(ui, &id);
+                }
+            }
+            None => {
+                let more = self
+                    .model
+                    .list
+                    .as_mut()
+                    .is_some_and(|list| list.after.is_some());
+                if more {
+                    let asking = self.model.list.as_mut().and_then(model::List::more);
+                    self.asking_for(asking);
+                    self.refresh(ui);
+                    return;
+                }
+                self.say(ui, ui.intl().format(&m::no_more_unread()));
             }
         }
-        // What the groups should be is only known from an answer that came. A pane that
-        // failed says so in its own place; nothing is opened on a guess (1.4, 1.11).
-        if groups_lane && !failed {
-            self.open_first(ui);
+    }
+
+    /// `N` and `P`: the next and previous post, opened (1.9).
+    fn step_post<B: Backend>(&mut self, ui: &mut Ui<B>, on: isize) {
+        let wanted = self.model.list.as_ref().and_then(|list| {
+            let open = self.open_id();
+            let shown = list.visible(&self.model.read, open);
+            let here = list.selected_row(&self.model.read, open)?;
+            let at = here as isize + on;
+            if at < 0 {
+                return None;
+            }
+            shown.get(at as usize).copied()
+        });
+        let wanted = wanted.and_then(|at| {
+            self.model
+                .list
+                .as_ref()
+                .map(|list| list.posts[at].id.clone())
+        });
+        if let Some(id) = wanted {
+            self.open_post(ui, &id);
         }
+    }
+
+    /// Opens a post in the reading pane, which marks it read (1.5, 1.6). One read earlier
+    /// this session comes back from memory, at the place it was left; nothing else is
+    /// asked for by itself (1.6).
+    fn open_post<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        if self.open_id() == Some(id) || self.model.list.as_ref().is_none_or(|list| !list.has(id)) {
+            return;
+        }
+        // The list comes to it as a click would have: what's open is what's selected (1.5).
+        self.select_id(ui, id);
+        self.leave_reading(ui);
+        if let Some(known) = self.memory.get(id).cloned() {
+            self.model.thread = Some(known);
+            self.to_restore = Some(id.to_string());
+            self.refresh(ui);
+            return;
+        }
+        let post = self
+            .model
+            .list
+            .as_ref()
+            .and_then(|list| list.posts.iter().find(|post| post.id == id).cloned());
+        let Some(post) = post else { return };
+        // Without a clock there's no time to mark it read at; nothing is then new, which
+        // is what a window that says no ages does (2.5).
+        let at = self.now.unwrap_or(i64::MAX);
+        let asking = self.model.open_post(&post, at, CommentSort::Best);
+        self.to_restore = Some(id.to_string());
+        self.asking_for(Some(asking));
         self.refresh(ui);
+    }
+
+    /// Moves the list's selection to a post, by its name (1.5).
+    fn select_id<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        let here = self.open_id().map(str::to_string);
+        let wanted = self.model.list.as_ref().and_then(|list| {
+            let at = list.posts.iter().position(|post| post.id == id)?;
+            let shown = list.visible(&self.model.read, here.as_deref());
+            shown.iter().position(|post| *post == at)
+        });
+        let Some(row) = wanted else { return };
+        let changed = self
+            .model
+            .list
+            .as_mut()
+            .is_some_and(|list| list.select(row, &self.model.read, here.as_deref()));
+        if changed {
+            self.show_posts(ui);
+        }
+    }
+
+    /// The reading pane is being left: where it was, and what was read, are kept (1.6).
+    fn leave_reading<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(id) = self.open_id().map(str::to_string) else {
+            return;
+        };
+        let at_end = ui.get(self.ids.reading_scroll).is_some_and(Scroll::at_end);
+        let place = ui
+            .get(self.ids.reading)
+            .and_then(Document::first_visible)
+            .filter(|_| !at_end);
+        match place {
+            Some(place) => {
+                self.places.insert(id.clone(), place);
+            }
+            None => {
+                self.places.remove(&id);
+            }
+        }
+        if let Some(thread) = self.model.thread.as_ref() {
+            self.memory.insert(id, thread.clone());
+        }
+        self.visible.clear();
+    }
+
+    /// The current comment, what `C` and the commands act on (1.6).
+    fn current(&self) -> Option<&str> {
+        self.model.thread.as_ref()?.current.as_deref()
+    }
+
+    fn current_set<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        if let Some(thread) = self.model.thread.as_mut() {
+            thread.set_current(Some(id));
+        }
+        self.show_reading(ui);
+    }
+
+    /// The post in the reading pane, which is the one the list marks as open (1.5).
+    fn open_id(&self) -> Option<&str> {
+        self.model
+            .thread
+            .as_ref()
+            .map(|thread| thread.post.id.as_str())
+    }
+
+    fn view(&self) -> Option<&View> {
+        self.model.list.as_ref().map(|list| &list.view)
     }
 
     /// The list of groups is what says how many are unread, and only among what was
     /// loaded this session: nothing is fetched for a group that hasn't been opened (1.4).
     fn unread(&self) -> impl Fn(&Target) -> Option<u64> {
-        let here = self.list.view.target();
-        let read = &self.read;
-        let posts = &self.list.posts;
+        let here = self.view().and_then(View::target);
+        let read = &self.model.read;
+        let posts = self
+            .model
+            .list
+            .as_ref()
+            .map(|list| list.posts.as_slice())
+            .unwrap_or(&[]);
         move |target| {
             if here.as_ref() != Some(target) || posts.is_empty() {
                 return None;
@@ -315,12 +768,10 @@ impl App {
         let Some(target) = target else { return };
         // The same group again is not a reason to start its list again. A row that is
         // not a group — Try again — is handled where it is said.
-        if self.list.view.target().as_ref() == Some(&target) {
+        if self.view().and_then(View::target).as_ref() == Some(&target) {
             return;
         }
-        self.groups.opened(&target);
-        self.opened = true;
-        let asking = self.list.open(target.view());
+        let asking = self.model.open(&target);
         self.asking_for(asking);
         self.refresh(ui);
     }
@@ -332,13 +783,12 @@ impl App {
             return;
         }
         self.opened = true;
-        let target = if self.groups.signed_in {
+        let target = if self.model.groups.signed_in {
             Target::Front
         } else {
             Target::All
         };
-        self.groups.opened(&target);
-        let asking = self.list.open(target.view());
+        let asking = self.model.open(&target);
         self.asking_for(asking);
         self.status_line(ui);
     }
@@ -349,7 +799,14 @@ impl App {
         if self.waiting() {
             return;
         }
-        let asking = self.list.open(self.list.view.clone());
+        let view = self.view().cloned();
+        let asking = match view {
+            Some(view) => match view.target() {
+                Some(target) => self.model.open(&target),
+                None => self.model.search(view),
+            },
+            None => None,
+        };
         self.asking_for(asking);
         self.refresh(ui);
     }
@@ -378,17 +835,8 @@ impl App {
 
     /// Choosing a post. It is not read until it is opened (1.5), and nothing is asked.
     fn select<B: Backend>(&mut self, ui: &mut Ui<B>, key: Option<&str>) {
-        let Some(key) = key else { return };
-        let Some(at) = self.list.posts.iter().position(|post| post.id == key) else {
-            return;
-        };
-        // The model counts the rows that show, not the posts there are.
-        let shown = self.list.visible(&self.read, self.open.as_deref());
-        let Some(row) = shown.iter().position(|post| *post == at) else {
-            return;
-        };
-        if self.list.select(row, &self.read, self.open.as_deref()) {
-            self.refresh(ui);
+        if let Some(key) = key {
+            self.select_id(ui, key);
         }
     }
 
@@ -411,7 +859,7 @@ impl App {
     /// has a sort; a person's posts and a search are shown as the server gives them.
     /// Front page starts at Best, which nothing else offers.
     fn offered(&self, intl: &Intl) -> Vec<(Sort, String)> {
-        let View::Group { name, .. } = &self.list.view else {
+        let Some(View::Group { name, .. }) = self.view() else {
             return Vec::new();
         };
         let mut words = Vec::new();
@@ -431,7 +879,7 @@ impl App {
     fn show_sorts<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let offered = self.offered(ui.intl());
         let words: Vec<String> = offered.iter().map(|(_, words)| words.clone()).collect();
-        let (sort, t) = self.list.view.sort();
+        let (sort, t) = self.view().map(View::sort).unwrap_or((Sort::Hot, Top::All));
         let chosen = offered
             .iter()
             .position(|(offered, _)| *offered == sort)
@@ -456,19 +904,20 @@ impl App {
                 choose.set_chosen(Some(t as usize))
             });
         }
-        let has_sort = matches!(self.list.view, View::Group { .. });
+        let has_sort = matches!(self.view(), Some(View::Group { .. }));
         ui.set_visible(self.ids.sorts, has_sort);
         ui.set_visible(self.ids.top, has_sort && sort == Sort::Top);
     }
 
-    /// Says the state of both panes again (1.3).
+    /// Says the state of everything again (1.3).
     fn refresh<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let theme = *ui.theme();
         let cut = self.cut_titles(ui, &theme);
         let cut = |title: &str| cut.contains(title);
         self.show_groups(ui, &theme, &cut);
-        self.show_posts(ui, &theme, &cut);
+        self.show_posts(ui);
         self.show_sorts(ui);
+        self.show_reading(ui);
         self.status_line(ui);
         let title = self.title(ui);
         let _ = ui.set_title(&title);
@@ -484,18 +933,18 @@ impl App {
             Some(why) => rows::failed(why, ui.intl()),
             None => {
                 let ctx = rows::Ctx {
-                    read: &self.read,
+                    read: &self.model.read,
                     now: self.now,
                     intl: ui.intl(),
                     theme,
                     cut,
                 };
                 let unread = self.unread();
-                rows::groups(&self.groups, &unread, &ctx)
+                rows::groups(&self.model.groups, &unread, &ctx)
             }
         };
         self.targets = rows.iter().map(|row| rows::target(&row.key)).collect();
-        let selected = self.list.view.target().as_ref().map(rows::key);
+        let selected = self.view().and_then(View::target).as_ref().map(rows::key);
         ui.update(self.ids.groups, |pane, cx| {
             pane.set_rows(cx, rows);
             if let Some(key) = selected {
@@ -504,18 +953,28 @@ impl App {
         });
     }
 
-    fn show_posts<B: Backend>(&self, ui: &mut Ui<B>, theme: &Theme, cut: &dyn Fn(&str) -> bool) {
+    fn show_posts<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let theme = *ui.theme();
+        let cut = self.cut_titles(ui, &theme);
+        let cut = |title: &str| cut.contains(title);
         let ctx = rows::Ctx {
-            read: &self.read,
+            read: &self.model.read,
             now: self.now,
             intl: ui.intl(),
-            theme,
-            cut,
+            theme: &theme,
+            cut: &cut,
         };
-        let rows = rows::posts(&self.list, self.open.as_deref(), &ctx);
-        let selected = self
-            .list
-            .selected_row(&self.read, self.open.as_deref())
+        let here = self.open_id().map(str::to_string);
+        let Some(list) = self.model.list.as_ref() else {
+            ui.update(self.ids.posts, |pane, cx| {
+                pane.set_rows(cx, Vec::new());
+                pane.clear_selection();
+            });
+            return;
+        };
+        let rows = rows::posts(list, here.as_deref(), &ctx);
+        let selected = list
+            .selected_row(&self.model.read, here.as_deref())
             .and_then(|at| rows.get(at))
             .map(|row| row.key.clone());
         ui.update(self.ids.posts, |pane, cx| {
@@ -527,26 +986,80 @@ impl App {
         });
     }
 
+    /// The reading pane (1.6): the post and its comments, or the words that say there's
+    /// nothing to read.
+    fn show_reading<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let theme = *ui.theme();
+        let Some(thread) = self.model.thread.as_ref() else {
+            self.visible.clear();
+            let said = ui.intl().format(&m::read_none());
+            let block = Block {
+                color: Some(theme.detail_ink),
+                align: Align::Center,
+                ..Block::plain(said)
+            };
+            ui.update(self.ids.reading, |document, _| {
+                document.set_sections(vec![Section {
+                    key: String::from(thread_doc::none_key()),
+                    blocks: vec![block],
+                }])
+            });
+            return;
+        };
+        let cut = self.cut_links(ui, thread, &theme);
+        let cut = |address: &str| {
+            cut.get(address)
+                .cloned()
+                .unwrap_or_else(|| address.to_string())
+        };
+        let ctx = thread_doc::Ctx {
+            read: &self.model.read,
+            now: self.now,
+            intl: ui.intl(),
+            theme: &theme,
+            cut: &cut,
+        };
+        let sections = thread_doc::sections(thread, &ctx);
+        // What `J` and `K` move along is what's on the page, in its order (1.6).
+        self.visible = rows_of_comments(&sections);
+        let id = thread.post.id.clone();
+        ui.update(self.ids.reading, |document, _| {
+            document.set_sections(sections)
+        });
+        // A thread that was left somewhere comes back there (1.6).
+        if self.to_restore.as_deref() == Some(id.as_str()) {
+            self.to_restore = None;
+            if let Some(place) = self.places.get(&id) {
+                let place = place.clone();
+                ui.update(self.ids.reading, |document, cx| {
+                    document.scroll_to_place(cx, &place)
+                });
+            }
+        }
+    }
+
     /// The titles the post list would have to cut (1.5's tooltip). The list cuts a title
     /// at its own width, less its marks and its trailing age; this asks the same question
     /// of the same width, so a tooltip is offered only where it would say something the
     /// row couldn't.
     fn cut_titles<B: Backend>(&self, ui: &mut Ui<B>, theme: &Theme) -> BTreeSet<String> {
         let mut cut = BTreeSet::new();
-        let Some(width) = self.pane_width(ui, self.ids.posts) else {
+        let Some(width) = self.pane_width(ui, self.ids.posts.into()) else {
             return cut;
         };
         let room = width.saturating_sub(ROW_INSET);
         if room < 40 {
             return cut;
         }
-        let style = Style {
-            size: theme.text_size,
-            family: Family::Sans,
-            ..Default::default()
-        };
+        let style = text_style(theme);
         let text = ui.text_system();
-        for post in &self.list.posts {
+        let posts = self
+            .model
+            .list
+            .as_ref()
+            .map(|list| list.posts.as_slice())
+            .unwrap_or(&[]);
+        for post in posts {
             // The same text the list draws, got the same way it gets it.
             let said = clean::display(&post.title);
             if text.layout(&said, &style, Some(room * 4)).lines() > TITLE_LINES {
@@ -556,46 +1069,94 @@ impl App {
         cut
     }
 
-    /// How wide a pane is, as the last frame laid it out. Before the first there is
+    /// The addresses of what's open, cut to the reading pane's width (1.6). The window is
+    /// the only thing that knows that width, so it answers the question the reading pane
+    /// asks; what's copied stays the whole address.
+    fn cut_links<B: Backend>(
+        &self,
+        ui: &mut Ui<B>,
+        thread: &model::Thread,
+        theme: &Theme,
+    ) -> BTreeMap<String, String> {
+        let mut cut = BTreeMap::new();
+        let Some(url) = thread.post.url.as_deref() else {
+            return cut;
+        };
+        let Some(width) = self.pane_width(ui, self.ids.reading.into()) else {
+            return cut;
+        };
+        let room = width.saturating_sub(2 * thread_doc::PADDING + ROW_INSET);
+        let label = ui.intl().format(&m::head_link());
+        let room = room.saturating_sub(label.len() as u32 + 1);
+        if room < 20 {
+            return cut;
+        }
+        let style = text_style(theme);
+        let text = ui.text_system();
+        if let Some(said) = cut_middle(url, room, &style, text) {
+            cut.insert(url.to_string(), said);
+        }
+        cut
+    }
+
+    /// How wide a control is, as the last frame laid it out. Before the first there is
     /// nothing to measure against, and no title is known to be cut.
-    fn pane_width<B: Backend>(&self, ui: &mut Ui<B>, pane: Id<Pane>) -> Option<u32> {
-        let id: AnyId = pane.into();
+    fn pane_width<B: Backend>(&self, ui: &mut Ui<B>, pane: AnyId) -> Option<u32> {
         ui.describe()
             .iter()
-            .find(|info| info.id == id)
+            .find(|info| info.id == pane)
             .map(|info| info.rect.w)
             .filter(|width| *width > 0)
+    }
+
+    /// Where in the window a point inside a control is, for a menu that opens there.
+    fn where_in<B: Backend>(&self, ui: &mut Ui<B>, control: AnyId, at: (i32, i32)) -> (i32, i32) {
+        ui.describe()
+            .iter()
+            .find(|info| info.id == control)
+            .map(|info| (info.rect.x + at.0, info.rect.y + at.1))
+            .unwrap_or((at.0, at.1))
     }
 
     /// The status line (1.3): what's in the list, or what is loading, or the last thing
     /// that went wrong, held there until an action succeeds (1.11).
     fn status_line<B: Backend>(&self, ui: &mut Ui<B>) {
         let group = self.group_name();
-        let words = match (&self.list.state, &self.error) {
-            (model::State::Failed(why), _) => rows::words(why, ui.intl()),
-            (_, Some(why)) if !matches!(self.list.state, model::State::Loading) => {
-                rows::words(why, ui.intl())
-            }
-            (model::State::Loading | model::State::More, _) => {
-                ui.intl().format(&m::status_loading(group))
-            }
-            _ => {
-                let intl = ui.intl();
-                let unread = self
-                    .list
-                    .posts
-                    .iter()
-                    .filter(|post| !self.read.is_read(&post.id))
-                    .count();
-                intl.format(&m::status_count(
-                    group.clone(),
-                    intl.format(&m::status_posts(self.list.posts.len() as i64)),
-                    intl.format(&m::status_unread(unread as i64)),
-                ))
-            }
+        let list = self.model.list.as_ref();
+        let state = list.map(|list| &list.state);
+        // A list on its way and nothing to show yet say the same thing (1.3).
+        let loading = matches!(state, Some(model::State::Loading | model::State::More))
+            || (list.is_none() && !self.asking.is_empty());
+        let words = match state {
+            Some(model::State::Failed(why)) => rows::words(why, ui.intl()),
+            _ if loading => ui.intl().format(&m::status_loading(group)),
+            _ => match (&self.error, &self.notice) {
+                (Some(why), _) => rows::words(why, ui.intl()),
+                (None, Some(said)) => alloc::borrow::ToOwned::to_owned(said),
+                (None, None) => {
+                    let intl = ui.intl();
+                    let posts = list.map(|list| list.posts.as_slice()).unwrap_or(&[]);
+                    let unread = posts
+                        .iter()
+                        .filter(|post| !self.model.read.is_read(&post.id))
+                        .count();
+                    intl.format(&m::status_count(
+                        group.clone(),
+                        intl.format(&m::status_posts(posts.len() as i64)),
+                        intl.format(&m::status_unread(unread as i64)),
+                    ))
+                }
+            },
         };
         let words = words.to_string();
         ui.update(self.ids.status, |line, _| line.set_plain(words));
+    }
+
+    /// Something the status line is to say that isn't an error (1.6). The next thing
+    /// that works takes it back.
+    fn say<B: Backend>(&mut self, ui: &mut Ui<B>, said: String) {
+        self.notice = Some(said);
+        self.status_line(ui);
     }
 
     /// The window's title: the group, then the program (1.3).
@@ -605,9 +1166,10 @@ impl App {
 
     /// What the window is looking at, as the title and the status line say it.
     fn group_name(&self) -> String {
-        match &self.list.view {
-            View::Group { name, .. } | View::User { name, .. } => name.clone(),
-            View::Search { query, .. } => query.clone(),
+        match self.view() {
+            Some(View::Group { name, .. }) | Some(View::User { name, .. }) => name.clone(),
+            Some(View::Search { query, .. }) => query.clone(),
+            None => String::new(),
         }
     }
 
@@ -620,7 +1182,7 @@ impl App {
         let Some(request) = asking else { return };
         let id = self.next_id;
         self.next_id += 1;
-        let generation = self.list.generation;
+        let generation = self.generation_for(&request);
         self.asking.insert(id, request.clone());
         self.out.push_back(Job {
             id,
@@ -628,6 +1190,127 @@ impl App {
             request,
         });
     }
+
+    /// The generation a request belongs to: the one the pane that asked for it carries
+    /// (2.4). What comes back is matched against it, so an answer to a list or a thread
+    /// the user has left changes nothing. What the groups pane asks for has no generation
+    /// of its own, and isn't dropped by one.
+    fn generation_for(&self, request: &Request) -> u64 {
+        match request {
+            Request::Listing { .. } => self.model.list.as_ref().map_or(0, |list| list.generation),
+            Request::Comments { .. } | Request::More { .. } => self
+                .model
+                .thread
+                .as_ref()
+                .map_or(0, |thread| thread.generation),
+            _ => 0,
+        }
+    }
+}
+
+/// The words a sort is named with.
+fn named(intl: &Intl, sort: CommentSort) -> String {
+    intl.format(&thread_doc::words(sort))
+}
+
+/// A menu label that says its words and nothing else: a menu takes an `&` as the mark on
+/// the letter that opens it, so one that is part of a word is said twice.
+fn marked(words: &str) -> String {
+    words.replace('&', "&&")
+}
+
+/// An address too long for the line, cut in the middle so that the host at the front and
+/// the end of it both stay (1.6). The same shape the toolkit cuts a line with, asked of
+/// the text system the reading pane draws with, and cut only between graphemes. Nothing
+/// when the address fits as it is.
+fn cut_middle(address: &str, room: u32, style: &Style, text: &mut TextSystem) -> Option<String> {
+    let edges = graphemes(address);
+    let whole = edges.len().saturating_sub(1);
+    if whole < 3 || text.layout(address, style, None).width() <= room {
+        return None;
+    }
+    // Fewer graphemes each end until what's left fits. The front is kept longer, since
+    // that's the part that says where the address is.
+    let mut best = None;
+    let (mut keep, mut high) = (0, whole);
+    while keep < high {
+        let middle = keep + (high - keep).div_ceil(2);
+        let said = piece(address, &edges, middle);
+        if text.layout(&said, style, None).width() <= room {
+            keep = middle;
+            best = Some(said);
+        } else {
+            high = middle - 1;
+        }
+    }
+    // A window too narrow for anything still shows what it leads to.
+    Some(best.unwrap_or_else(|| piece(address, &edges, 2)))
+}
+
+/// Where one grapheme of `text` ends and the next begins, by byte.
+fn graphemes(text: &str) -> Vec<usize> {
+    let mut edges = vec![0];
+    let mut at = 0;
+    while at < text.len() {
+        let next = clean::next_grapheme(text, at);
+        if next <= at {
+            break;
+        }
+        edges.push(next);
+        at = next;
+    }
+    edges
+}
+
+/// The first and last `keep` graphemes of `text`, with an ellipsis where the rest was.
+fn piece(text: &str, edges: &[usize], keep: usize) -> String {
+    let head = keep.div_ceil(2).min(edges.len() - 1);
+    let tail = (keep / 2).min(edges.len() - 1);
+    format!(
+        "{}\u{2026}{}",
+        &text[..edges[head]],
+        &text[edges[edges.len() - 1 - tail]..]
+    )
+}
+
+/// A line of the reading pane is 68 em at most (1.6).
+fn em_width(theme: &Theme) -> u32 {
+    EM_WIDTH * theme.text_size
+}
+
+/// The text a title or an address is set in.
+fn text_style(theme: &Theme) -> Style<'_> {
+    Style {
+        size: theme.text_size,
+        family: Family::Sans,
+        ..Default::default()
+    }
+}
+
+/// The comments in the order the reading pane shows them, from the rows it made. A
+/// collapsed comment's line is there and its replies aren't, which is what `J` and `K`
+/// are asked to respect (1.6).
+fn rows_of_comments(sections: &[Section]) -> Vec<String> {
+    let mut out = Vec::new();
+    for section in sections {
+        for block in &section.blocks {
+            let Some(row) = block.row.as_ref() else {
+                continue;
+            };
+            if row.key.starts_with("t1_") {
+                out.push(row.key.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A post's full name, which is what the list and the read marks are keyed by.
+fn full(link: &str) -> String {
+    if link.starts_with("t3_") {
+        return link.to_string();
+    }
+    format!("t3_{link}")
 }
 
 /// Over what period Top counts (1.5), in the order the row shows them.

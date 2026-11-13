@@ -125,7 +125,7 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
 
-    let mut app = App::build(&mut ui);
+    let mut app = App::build(&mut ui, height);
     app.set_clock(now());
     // Where qoi is, if the launcher knows. Without it every ask says what it couldn't
     // reach, and File > Server is where a person puts it (1.11).
