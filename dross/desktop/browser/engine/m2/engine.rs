@@ -161,6 +161,17 @@ impl Timings {
         for (op, count, total, max) in dross_native_honeykrisp::owner_call_timings() {
             println!("browser: timing agx={op} count={count} total_ns={total} max_ns={max}");
         }
+        #[cfg(target_os = "dross")]
+        {
+            unsafe extern "C" {
+                fn dross_gl_shader_cache_stats(out: *mut u64);
+            }
+            let mut c = [0u64; 5];
+            // SAFETY: five writable values.
+            unsafe { dross_gl_shader_cache_stats(c.as_mut_ptr()) };
+            println!("browser: timing shader_cache hits={} misses={} stores={} too_large={} failures={}",
+                     c[0], c[1], c[2], c[3], c[4]);
+        }
         println!("browser: timing engine_loops={}", self.loops);
     }
 }
