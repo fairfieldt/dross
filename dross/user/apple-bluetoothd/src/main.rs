@@ -37,7 +37,10 @@ dross_rt::main!(main);
 
 const IDENTITY: u32 = 0x5f71_14e4;
 /// The log reader takes a snapshot about every second.
-const STEP_PAUSE_MS: u64 = 2200;
+const STEP_PAUSE_MS: u64 = 1000;
+/// EXPERIMENT: first chip access at this uptime, after the wired log reader is attached and
+/// before Wi-Fi touches the chip at 12 s.
+const START_NS: u64 = 6_500_000_000;
 const WINDOWS: [(&str, u64, u64); 3] =
     [("btcfg", 0x690101000, 0x1000), ("btbar2", 0x6c2000000, 0x1000000), ("btbar0", 0x6c3000000, 0x100000)];
 
@@ -431,6 +434,9 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         }
     }
     send(owner, owner::WANTED, 1);
+    if sys::clock() < START_NS {
+        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
+    }
     let mut server = match b.handle("services") {
         // SAFETY: the bootstrap's handle, used only here.
         Some(services) => match Server::register(unsafe { OwnedHandle::from_raw(services) }) {

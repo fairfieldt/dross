@@ -206,6 +206,20 @@ impl<P: PinCtrl> Native<P> {
             .map_err(|_| Error::InvalidArgs)?;
             sys::channel_write(channel.as_handle().as_raw(), &info, &[])?;
         }
+        // EXPERIMENT (m2/bluetooth-early-experiment): both DMA maps and Bluetooth's go-ahead come
+        // before the wait for the log reader, so Bluetooth reads its boot stage before Wi-Fi has
+        // touched the chip at all.
+        // All DART mappings precede bus mastering; MAP compares the whole
+        // config inventory with its creation baseline.
+        let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
+        let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+        self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
+        println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
+        // Bluetooth's DMA region too: no map is admitted once either function has changed.
+        let bluetooth = self.bluetooth_map();
+        if bluetooth {
+            self.bluetooth_start();
+        }
         let now = sys::clock();
         if now < START_NS {
             println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
@@ -247,14 +261,6 @@ impl<P: PinCtrl> Native<P> {
         }
         let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
         let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
-        // All DART mappings precede bus mastering; MAP compares the whole
-        // config inventory with its creation baseline.
-        let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
-        let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
-        self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
-        println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
-        // Bluetooth's DMA region too: no map is admitted once either function has changed.
-        let bluetooth = self.bluetooth_map();
         // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
         // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
         let port = self.pages[0].view.address();
@@ -293,10 +299,6 @@ impl<P: PinCtrl> Native<P> {
                 return Ok(());
             }
         };
-        // Bluetooth comes up on its own thread while Wi-Fi goes on here.
-        if bluetooth {
-            self.bluetooth_start();
-        }
         let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
             firmware_up(&mut device, &fw)?;
             let seen = pcie::escan(&mut device, 15_000_000_000)?;
