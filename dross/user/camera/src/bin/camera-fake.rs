@@ -23,10 +23,10 @@ fn main(handle: Handle) -> i32 {
     println!("camera-fake: serving a 640x480 test pattern");
     let (mut camera, pause) = (Fake::new(), sys::notify_create().expect("notification"));
     let mut streaming = false;
-    let stop = boot.handle("service/stop");
-    let quit = boot.value_u64("quit-after-ms").filter(|_| boot.value_u64("service-start") == Some(1)).map(sys::after_ms);
+    let service = dross_rt::service::Service::from(&boot);
+    let quit = boot.value_u64("quit-after-ms").filter(|_| service.start() == 1).map(sys::after_ms);
     loop {
-        if oscar_camera::stop_requested(stop) {
+        if service.stop_requested() {
             println!("camera-fake: stopping as asked");
             return 0;
         }

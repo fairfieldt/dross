@@ -41,7 +41,7 @@ class Camera(unittest.TestCase):
         text = configure(camera=True)
         # A service: init restarts it, and a shipped driver replaces it on the running machine.
         driver = line(text, 'service apple-isp ')
-        self.assertIn(' %shipped=/oscar/system/apple-isp ', driver)
+        self.assertNotIn('%shipped', driver)
         self.assertIn(' @camadmin=services', driver)
         self.assertIn(' @resource/apple-isp-dma=dma %device=$apple-isp-dma ', driver)
         self.assertIn(' @/usr/lib/dross/firmware/isp-imx558.dat=calibration', driver)

@@ -71,8 +71,3 @@ pub enum Error {
     TimedOut,
 }
 pub type Result<T> = core::result::Result<T, Error>;
-
-/// For a program init runs as a `service`: init has asked it to stop, on the `service/stop` channel it was given.
-pub fn stop_requested(stop: Option<dross_rt::Handle>) -> bool {
-    stop.is_some_and(|stop| matches!(dross_rt::sys::channel_read(stop, &mut [0u8; 8], &mut [], 0), Ok((4, 0))))
-}

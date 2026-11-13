@@ -259,11 +259,11 @@ mod driver {
             Err(error) => return (1, format!("isp: could not register the camera service: {error:?}")),
         };
         println!("isp: camera service ready; the camera is off until a client starts it");
-        let stop = boot.handle("service/stop");
+        let service = dross_rt::service::Service::from(boot);
         loop {
-            if oscar_camera::stop_requested(stop) {
-                // init is replacing this program: leave the camera off. The kernel powers the ISP down and
-                // releases its DART group when this process has gone.
+            if service.stop_requested() {
+                // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
+                // The kernel proves the ISP's power domains off and releases its DART group when this process has gone.
                 if camera.0.streaming.is_some() { camera.stop(); }
                 return (0, String::from("isp: stopping as asked"));
             }

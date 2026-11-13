@@ -601,7 +601,9 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> 
     let shipped = args.values.iter().position(|(key, _)| key == "shipped").map(|at| args.values.remove(at).1);
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
-    let name = name.rsplit('/').next().unwrap_or(&name).into();
+    let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
+    // Every service can be replaced by shipping a build: ship.py --restart NAME writes this path.
+    let shipped = shipped.or_else(|| Some(alloc::format!("{}/{name}", service::SHIPPED_DIR)));
     let system = b.handle("resource/system").and_then(|system| sys::dup(system, rights::ALL).ok());
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
     service::start(service::Service { name, built_in, shipped, system, handles: core::mem::take(&mut args.handles),
