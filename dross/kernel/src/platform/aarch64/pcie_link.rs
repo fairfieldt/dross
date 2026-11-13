@@ -76,6 +76,13 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
             rights::READ | rights::WRITE | rights::TRANSFER,
         ));
     }
+    // The Wi-Fi function's MSI: the first vector of msi-ranges <&aic 0 793 1 32>. It binds under the PCIe
+    // fault scope, so a link fault masks it.
+    description.push_str("@wifi-irq\nwifi-irq 793\n");
+    grants.push(Entry::with_rights(
+        Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: 793, size: 1 })),
+        rights::READ | rights::WRITE | rights::TRANSFER,
+    ));
     // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
     // calibration for the firmware, hex-encoded.
     if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/wifi@0,0") {

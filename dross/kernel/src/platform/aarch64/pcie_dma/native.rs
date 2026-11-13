@@ -58,6 +58,8 @@ pub fn present()->bool{FAULT.get().is_some()}
 pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{present()&&pa<0x68100c000&&pa.saturating_add(len)>0x681008000}
 pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)}
 pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
+/// The fault scope of an MSI vector (793..825): a link fault or a lost owner masks the vector for good.
+pub(crate) fn msi_scope(source:u32)->Option<&'static Scope>{(present()&&(793..825).contains(&source)).then_some(&IRQ_SCOPE)}
 pub fn process_dying(p:&Process){if let Some(g)=GROUP.get(){g.process_dying(p)}}
 pub fn handle_fault(source:u32)->bool{
     if !owns_irq(source){return false}
