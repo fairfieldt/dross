@@ -27,6 +27,10 @@ const PHYSICAL_LIMIT: u64 = 1 << 40;
 // retired table/dummy pages. This is not a reclamation or quiescence proof.
 // Rationale and CPU qualification: results/apple-m2/20261110-preflight/agx-lifecycle-next/.
 const MAX_RETAINED_BYTES: u64 = 64 << 20;
+/// Where every firmware block's CPU view goes, one after another with a page between: a fixed window, so the
+/// next run can map a handed-over block at the same address and every copied CPU address stays valid
+/// (RESTART.md). Automatic placement starts at layout::AUTO_BASE and stays far below it.
+const CPU_WINDOW: u64 = 0x0000_6000_0000_0000;
 const PHYSICAL_MASK: u64 = 0x0000_ffff_ffff_c000;
 pub const TIMESTAMP_BASE: u64 = 0xffffffae10000000;
 pub const UNKNOWN_PAGE: u64 = 0x7fffff8000;
@@ -560,6 +564,8 @@ struct NativeMemory {
     block_index: PhysicalIndex,
     source_views: Vec<(Handle, u64, u64)>,
     line: u64,
+    /// The next free address in CPU_WINDOW.
+    window: u64,
 }
 fn cache_line_minimum(minimum: u64, local: u64) -> Result<u64, Error> {
     // Each CPU view is 4 KiB aligned. A larger align-down stride could name
@@ -591,6 +597,7 @@ impl NativeMemory {
                 block_index: PhysicalIndex::default(),
                 source_views: Vec::new(),
                 line,
+                window: CPU_WINDOW,
             })
         }
     }
@@ -670,9 +677,11 @@ impl Memory for NativeMemory {
         {
             return Err(Error::InvalidArgs);
         }
-        let cpu = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)?;
+        let at = self.window;
+        self.window = at.checked_add(bytes + PAGE).ok_or(Error::OutOfRange)?;
+        let cpu = sys::vm_map(memory, 0, bytes, at, vm::READ | vm::WRITE)?;
         self.blocks[index].cpu = cpu;
-        if cpu == 0 || cpu % 4096 != 0 {
+        if cpu != at {
             return Err(Error::InvalidArgs);
         }
         // SAFETY: this fresh private allocation is exclusive to the CPU and no

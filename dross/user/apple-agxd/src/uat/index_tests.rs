@@ -50,6 +50,7 @@ mod index_tests {
             block_index: PhysicalIndex::default(),
             source_views: Vec::new(),
             line: 64,
+            window: CPU_WINDOW,
         };
         for (row, physical) in [0x90000, 0x10000].into_iter().enumerate() {
             memory.blocks.push(Block {

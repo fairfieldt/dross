@@ -75,14 +75,26 @@ mod sys{
   Ok((Handle(s.allocations.len() as u32),physical))
  }
  pub fn mem_size(h:Handle)->Result<u64,Error>{let s=STATE.lock().unwrap();let b=s.allocations.get(h.0 as usize-1).ok_or(Error::NotFound)?;Ok(b.bytes+if s.fault==Fault::Size{PAGE}else{0})}
- pub fn vm_map(h:Handle,_:u64,_:u64,_:u64,_:u64)->Result<u64,Error>{
+ // A view placed exactly at the address asked for, as the kernel places one, holding the allocation's bytes.
+ unsafe extern "C"{fn mmap(at:*mut u8,len:usize,prot:i32,flags:i32,fd:i32,offset:i64)->*mut u8;}
+ #[cfg(target_os="macos")]const FIXED_ANONYMOUS:i32=0x10|0x1000|0x2;
+ #[cfg(not(target_os="macos"))]const FIXED_ANONYMOUS:i32=0x10|0x20|0x2;
+ pub fn vm_map(h:Handle,_:u64,len:u64,at:u64,_:u64)->Result<u64,Error>{
   let s=STATE.lock().unwrap();let a=s.allocations.get(h.0 as usize-1).ok_or(Error::NotFound)?;
-  match s.fault{Fault::Map=>Err(Error::NoMemory),Fault::MapZero=>Ok(0),Fault::MapUnaligned=>Ok(a.cpu as u64+1),_=>Ok(a.cpu as u64)}
+  match s.fault{Fault::Map=>return Err(Error::NoMemory),Fault::MapZero=>return Ok(0),Fault::MapUnaligned=>return Ok(at+1),_=>{}}
+  assert!(at!=0&&len==a.bytes);
+  let view=unsafe{mmap(at as *mut u8,len as usize,3,FIXED_ANONYMOUS,-1,0)};assert_eq!(view as u64,at);
+  unsafe{std::ptr::copy_nonoverlapping(a.cpu as *const u8,view,len as usize)};Ok(at)
  }
 }
 '''
 
 TESTS = r'''
+#[test]fn blocks_take_consecutive_fixed_addresses_in_the_window(){
+ reset();let mut m=memory();let a=m.allocate(PAGE).unwrap();let b=m.allocate(3*PAGE).unwrap();let c=m.allocate(PAGE).unwrap();
+ assert_eq!((a.cpu,b.cpu,c.cpu),(CPU_WINDOW,CPU_WINDOW+2*PAGE,CPU_WINDOW+6*PAGE));
+ assert_eq!(m.window,CPU_WINDOW+8*PAGE);
+}
 #[test]fn page_allocation_churn_stops_at_epoch_limit_without_releasing_or_reusing_custody(){
  reset();let mut m=memory();let pages=(MAX_RETAINED_BYTES/PAGE) as usize;
  for _ in 0..pages{let b=m.allocate(PAGE).unwrap();assert_eq!(m.block(b.physical,0,PAGE),Ok(b));}
@@ -114,7 +126,7 @@ fn seed_custody(m:&mut NativeMemory,bytes:u64){m.blocks.push(Block{memory:Handle
 }
 
 fn reset(){FAIL_ALLOCATION.with(|f|f.set(0));let mut s=STATE.lock().unwrap();*s=State{fault:Fault::None,next:1<<35,allocations:Vec::new(),calls:0};io::ACQUIRES.store(0,Ordering::SeqCst);}
-fn memory()->NativeMemory{NativeMemory{resource:Handle(9),blocks:Vec::new(),block_index:PhysicalIndex::default(),source_views:Vec::new(),line:64}}
+fn memory()->NativeMemory{NativeMemory{resource:Handle(9),blocks:Vec::new(),block_index:PhysicalIndex::default(),source_views:Vec::new(),line:64,window:CPU_WINDOW}}
 #[test]fn exact_abi_allocation_size_limits_are_rejected_before_metadata_or_dma(){reset();let mut m=memory();for bytes in [0,(dma::private::MAX_ALLOCATION)+1,u64::MAX]{assert_eq!(m.allocate(bytes),Err(Error::OutOfRange));}assert_eq!(rounded(dma::private::MAX_ALLOCATION),Ok(dma::private::MAX_ALLOCATION));assert_eq!(rounded((dma::private::MAX_ALLOCATION)-1),Ok(dma::private::MAX_ALLOCATION));assert_eq!(STATE.lock().unwrap().calls,0);assert!(m.blocks.is_empty());}
 #[test]fn both_metadata_reservation_failures_precede_any_private_dma(){
  for allocation in [1,2]{reset();let mut m=memory();FAIL_ALLOCATION.with(|f|f.set(allocation));assert_eq!(m.allocate(PAGE),Err(Error::NoMemory));FAIL_ALLOCATION.with(|f|f.set(0));assert_eq!(STATE.lock().unwrap().calls,0);assert!(m.blocks.is_empty());assert!(m.block_index.entries.is_empty());}
@@ -157,6 +169,7 @@ def main():
     fragments = {
         'rounded': block(source, 'fn rounded('),
         'retained_limit': re.search(r'const MAX_RETAINED_BYTES: u64 = [^;]+;', source).group(),
+        'window': re.search(r'const CPU_WINDOW: u64 = [^;]+;', source).group(),
         'PhysicalIndex': source[source.index('/// Exact physical-base lookup only.'):source.index('struct Tables<M: Memory>')],
         'Block': block(source, 'pub(crate) struct Block'),
         'NativeMemory': block(source, 'struct NativeMemory'),
@@ -166,7 +179,7 @@ def main():
     }
     projection = (PREAMBLE.replace('__ABI_MAX_ALLOCATION__', str(maximum))
                   + '\n#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' + fragments['Block']
-                  + '\n' + fragments['retained_limit'] + '\n' + fragments['rounded'] + '\n' + fragments['PhysicalIndex']
+                  + '\n' + fragments['retained_limit'] + '\n' + fragments['window'] + '\n' + fragments['rounded'] + '\n' + fragments['PhysicalIndex']
                   + '\n' + fragments['NativeMemory'] + '\nimpl NativeMemory{\n'
                   + fragments['block'] + '\n' + fragments['allocate'] + '\n'
                   + fragments['read64'] + '\n}\n' + TESTS)
@@ -198,7 +211,7 @@ def main():
             if result.returncode:
                 raise RuntimeError(name + ' exited ' + str(result.returncode))
         text = (evidence / 'test.log').read_text()
-        passed = '11 passed; 0 failed' in text
+        passed = '12 passed; 0 failed' in text
     except Exception as error:
         manifest['error'] = str(error)
     finally:
@@ -209,7 +222,7 @@ def main():
         manifest['cleanup'] = {'path': str(work), 'files': len(files), 'bytes': sum(p.stat().st_size for p in files), 'removed': True}
         shutil.rmtree(work)
         (evidence / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps({'passed': manifest['passed'], 'host_tests': 11 if manifest['passed'] else 0, 'evidence': str(evidence)}))
+    print(json.dumps({'passed': manifest['passed'], 'host_tests': 12 if manifest['passed'] else 0, 'evidence': str(evidence)}))
     return 0 if manifest['passed'] else 1
 
 
