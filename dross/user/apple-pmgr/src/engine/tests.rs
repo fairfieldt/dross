@@ -62,6 +62,7 @@ fn only_selected_dependency_closure_is_raised_in_parent_order() {
         (Domain::PcieGp, &[4, 5, 6, 7]),
         (Domain::AudioDma, &[0, 1, 9, 10, 11]),
         (Domain::Mca1, &[0, 1, 9, 10, 11, 12]),
+        (Domain::Mca2, &[0, 1, 9, 10, 11, 13]),
     ] {
         let mut engine = Engine::new(Fake::off());
         assert_eq!(engine.ensure_on(domain, 1_000_000_000).unwrap().raw, 255);

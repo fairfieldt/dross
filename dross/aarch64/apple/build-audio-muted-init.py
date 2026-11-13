@@ -25,11 +25,22 @@ AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio
                    '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                       '@!hardware/apple-audio-playback=playback %cpu=0')}
+                       '@!hardware/apple-audio-playback=playback %cpu=0'),
+         # Muted amplifiers, sense capture and kernel lease renewal, then a planned cut.
+         'lease': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback %cpu=0')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
-          ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr')]
+          ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr'), ('apple-watchdog', 'apple-watchdog'),
+          ('apple-smc', 'apple-smc'), ('powerd', 'powerd')]
 # RAM root and wired SSH only: no internal or external disk, display, SMC or MTP.
-BASE = """channel ethernet
+BASE = """channel sessiondone
+channel smc
+channel smcpower
+channel smcready
+channel smcsystem
+channel powersystem
+channel powerready
+channel ethernet
 channel netready
 channel pmgraudio
 channel pmgrready
@@ -40,11 +51,18 @@ require netready 30000 7265616479
 check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey
 start /usr/sbin/dropbear -F -s -p 192.168.0.206:22 -r /tmp/m2-hostkey
 check /usr/bin/kmsg 0 /tmp/boot.log
+native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds
+native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready %chip=$apple-smc-chip %board=$apple-smc-board @smcsystem=restart
+require smcready 5000 7265616479
+native powerd @smcpower=smc @powerready=ready @smcsystem=smc-system @powersystem=system
+require powerready 5000 7265616479
 native apple-pmgr @hardware/apple-pmgr=hardware @pmgrready=ready @pmgraudio=audio
 require pmgrready 5000 7265616479
 """ + LOW + """
 check /bin/busybox 0 uname -a
-sleep 604800000
+# The session ends at run.py --runtime; init then restarts hallow through powerd and the SMC.
+require sessiondone 90000000 646f6e65
+reboot powersystem
 """
 
 
@@ -52,9 +70,9 @@ def configuration(mode):
     lines = BASE.splitlines()
     lines.insert(lines.index(LOW) + 1, AUDIO[mode])
     text = '\n'.join(lines) + '\n'
-    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'reboot', 'fsd', 'disk'):
+    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'fsd', 'disk'):
         assert word not in text.lower(), word
-    assert text.count('native apple-audio ') == 1 and lines[-1] == 'sleep 604800000'
+    assert text.count('native apple-audio ') == 1 and lines[-1] == 'reboot powersystem'
     return text
 
 
