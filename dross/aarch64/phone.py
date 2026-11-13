@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import platform
@@ -32,20 +33,24 @@ DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner
 # network start without one.
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
-APPS, RECIPES, GRANTS = ship.image_apps('aarch64')
+APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 
 
 def build():
     subprocess.run([str(ROOT / 'aarch64/build.sh')], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'virtiod',
                     '--features', 'virtiod/native', '--bins'], cwd=ROOT, check=True)
+    # The service broker, and the location service with its scripted receiver: this machine has no modem.
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'phone-modemd',
+                    '--features', 'native', '--bin', 'phone-modemd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
                     '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
                     'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
     for name in APPS:
         subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *RECIPES[name][0]],
-                       cwd=ROOT, check=True)
+                       cwd=ROOT, env={**os.environ, **BUILD_ENV}, check=True)
 
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-keyboard','--example','layout','--release'],cwd=ROOT,check=True)
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
@@ -62,10 +67,14 @@ def configuration(width, height, scale, check=False, cutout=None):
     return f'''channel seat
 channel launch
 channel keyboard
+channel locadmin
+channel services
+broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location
+native phone-modemd @locadmin=services %backend=fake
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @keyboard=client/keyboard {"@inputcheck=client/inputcheck" if check else ""} %app=none %mobile=1 {status} %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %scale={scale}
 native oscar-keyboard @keyboard=window %width={width // scale} %screen-height={height // scale}
-native oscar-launcher @launch=windowd {apps} {fonts} %max-width={cw} %max-height={ch} %touch=1
+native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={cw} %max-height={ch} %touch=1
 {probe}sleep 86400000
 reboot
 '''
@@ -264,15 +273,32 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     log=(out/'qemu.log').read_text(errors='replace')
     if log.count('launcher: started oscar-notepad')!=1:raise RuntimeError('app activation duplicated a running app')
     wait_for(child,out/'qemu.log','inputcheck: case 3 passed',5)
+    def open_from_home(program):
+        # Home, then the page the program's icon is on, then the icon.
+        qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
+        page,slot=divmod(APPS.index(program),home['per_page'])
+        for _ in range(page):
+            qmp.tap(*middle(home['forward']),width,height);time.sleep(.2)
+        qmp.tap(*middle(home['cells'][slot]),width,height)
     # A tap on an icon starts its program; a second tap brings the same one forward.
     for said in ['started','activated']:
-        qmp.tap(20*scale,height-24*scale,width,height);time.sleep(.3)
-        qmp.tap(*middle(home['cells'][APPS.index('oscar-controls')]),width,height)
+        open_from_home('oscar-controls')
         wait_for(child,out/'qemu.log',f'launcher: {said} oscar-controls',15)
     time.sleep(.5)
     qmp.screen(out,'app',dimensions,panel)
+    # GPS, against the scripted receiver: Start, the receiver's start-up, then satellites. The button is the
+    # first thing in the window, under its title bar.
+    open_from_home('oscar-gps')
+    wait_for(child,out/'qemu.log','gps: window open, receiver present',15)
+    time.sleep(.5)
+    qmp.tap(width//2,(home['status']+24+12+22)*scale,width,height)
+    wait_for(child,out/'qemu.log','gps: start',10)
+    time.sleep(1.5)
+    qmp.screen(out,'gps-starting',dimensions,panel)
+    time.sleep(8.5)
+    qmp.screen(out,'gps',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=2:
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=3:
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
@@ -320,7 +346,8 @@ def main():
         (work / 'init.conf').write_text(conf)
         (out / 'init.conf').write_text(conf)
         bundle = work / 'modules'
-        pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'),
+        pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
+                      ('phone-modemd', NATIVE / 'phone-modemd'),
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],

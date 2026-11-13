@@ -39,7 +39,7 @@ PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)}}
 SCALE = 3
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import ship  # noqa: E402
-APPS, RECIPES, GRANTS = ship.image_apps('aarch64')
+APPS, RECIPES, GRANTS, BUILD_ENV = ship.image_apps('aarch64')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
         'oscar-launcher']
@@ -50,7 +50,9 @@ KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware
         'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
-# As user/dwc3d/tools/capture-console-image.py gives them to the console.
+# As user/dwc3d/tools/capture-console-image.py gives them to the console. The UFS grants go to the modem owner
+# when it joins the image; until then they stay here, where every boot so far has had them: whether the USB bank
+# comes up with nobody installing the Apps/UFS domain first has not been tried.
 USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
        '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
@@ -78,14 +80,18 @@ def configuration(board, probe_ms):
                      *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
-        'channel keyboard',
+        'channel keyboard', 'channel locadmin', 'channel services',
+        # The service broker. Programs reach what a machine has through it; here the location service's place is
+        # kept for the modem owner (phone-modemd @locadmin=services), which is not in this image yet, so GPS says
+        # there is no receiver.
+        'broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location',
         'native dwc3d @usbdone=done ' + ' '.join(USB) + ' ' + usb,
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
         f'%offset=$display-offset %format=$display-format %scale={SCALE}',
         f'native oscar-keyboard @keyboard=window %width={width // SCALE} %screen-height={height // SCALE}',
-        f'native oscar-launcher @launch=windowd {apps} {fonts} %max-width={width // SCALE - 12} '
+        f'native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={width // SCALE - 12} '
         f'%max-height={height // SCALE - 28} %touch=1',
         # The sensor after the screen is up, as the window check ordered them.
         'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
@@ -140,6 +146,7 @@ def main():
         cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none']
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
+        run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
@@ -148,11 +155,12 @@ def main():
         # Each program as the table builds it for any machine.
         for name in APPS:
             run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
-                 '--target-dir', str(desktop), *RECIPES[name][0]])
+                 '--target-dir', str(desktop), *RECIPES[name][0]], **BUILD_ENV)
         run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
+                   module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
@@ -163,7 +171,7 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',

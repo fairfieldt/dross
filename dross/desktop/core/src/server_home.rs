@@ -317,6 +317,24 @@ const JOYSTICK: Sprite = [
     "................",
     "................",
 ];
+const DISH: Sprite = [
+    "................",
+    "..........##....",
+    ".........#..#...",
+    "....##....#..#..",
+    "...#ww#....#.#..",
+    "..#wwww#..#..#..",
+    "..#wwwww##..#...",
+    "..#wwwwww#.#....",
+    "...#wwwwww#.....",
+    "....#wwwww#.....",
+    ".....#www#......",
+    "......###.......",
+    "......#.#.......",
+    ".....#...#......",
+    "....#######.....",
+    "................",
+];
 /// The picture for a launcher command. One it doesn't know gets a plain window.
 fn sprite(command: &str) -> &'static Sprite {
     match command {
@@ -325,6 +343,7 @@ fn sprite(command: &str) -> &'static Sprite {
         "browser" => &GLOBE,
         "six" => &CODE,
         "scrawl" => &PENCIL,
+        "gps" => &DISH,
         "oscar-chat" | "oscar chat" => &BUBBLE,
         "lichess" => &PAWN,
         "doom" | "quake" | "quake-wgpu" => &JOYSTICK,

@@ -11,6 +11,7 @@ desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
 # The machines' architectures, by what `uname -m` says there.
 ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
+# What a build needs in its environment for the architecture: the musl linker, and a C compiler for native AArch64.
 MUSL_ENV = {}
 # Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built
 # elsewhere. One table for every machine: `use_architecture` fills these two for the one being shipped to.
@@ -28,6 +29,10 @@ def tables(arch):
     NONE, MUSL = ('--target', none), ('--target', linux)
     linker = f'CARGO_TARGET_{linux.upper().replace("-", "_")}'
     musl_env = {f'{linker}_LINKER': 'rust-lld', f'{linker}_RUSTFLAGS': '-C link-self-contained=yes'}
+    if arch == 'aarch64':
+        # The C in the TLS programs' dependencies, as aarch64/build-desktop.py compiles it for a native AArch64 program.
+        musl_env.update({'CC_aarch64_unknown_none': str(desktop / 'tools/cc-native-aarch64'),
+                         'AR_aarch64_unknown_none': str(desktop / 'tools/ar-native')})
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
     programs = {
         'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
@@ -38,6 +43,7 @@ def tables(arch):
         'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
         'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
         'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
+        'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
         'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
         'oscar-doom': (None, musl),
         'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
@@ -94,7 +100,8 @@ def image_apps(arch):
     listed = [name for name in dict.fromkeys(order) if name in programs]
     grants = {'en-words.txt': 'grant/oscar-scrawl/file/en-words.txt', 'webb3-ca.pem': 'grant/oscar-webb3/ca',
               'lichess-ca.pem': 'grant/oscar-lichess/ca'}
-    return listed, programs, {name: (DATA[name], handle) for name, handle in grants.items()}
+    environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
+    return listed, programs, {name: (DATA[name], handle) for name, handle in grants.items()}, environment
 
 
 use_architecture('x86_64')
@@ -136,7 +143,9 @@ def built(name, build, directory, *, env=None):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                       env={**(os.environ if env is None else env), **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
+                       env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
+                                                                        if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
+                       check=True, stderr=subprocess.DEVNULL)
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
     with tempfile.NamedTemporaryFile() as stripped:

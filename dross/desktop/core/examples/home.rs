@@ -14,9 +14,11 @@ fn main() {
     let home = server.home_layout();
     let cells: Vec<String> = (0..home.per_page().min(args[4] as usize)).map(|slot| rect(home.cell(slot))).collect();
     let rows: Vec<String> = (0..4).map(|row| rect(home.row(row))).collect();
+    let forward = home.pager.map_or(String::from("null"), |pager| rect(pager[1]));
     println!(
-        "{{\"status\":{},\"search\":{},\"tabs\":[{},{}],\"cells\":[{}],\"rows\":[{}]}}",
+        "{{\"status\":{},\"per_page\":{},\"forward\":{forward},\"search\":{},\"tabs\":[{},{}],\"cells\":[{}],\"rows\":[{}]}}",
         server.status_height(),
+        home.per_page(),
         rect(home.search),
         rect(home.tabs[0]),
         rect(home.tabs[1]),
