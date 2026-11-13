@@ -1,14 +1,42 @@
 #!/usr/bin/env python3
-"""Pack page-aligned native boot modules for the SBI initrd handover."""
+"""Pack page-aligned native boot modules for the SBI initrd handover.
+
+--deflate writes the bundle deflated (DROSSRZ1, dross/boot-bundle), for a boot partition too small for it as it is: the
+phones' 64 MiB boot_a. The kernel unpacks it at boot; without --deflate the bundle is as it always was."""
 import argparse
 import os
 from pathlib import Path
 import struct
 import time
+import zlib
+
+DEFLATED = b'DROSSRZ1'
+
+
+def deflate(bundle):
+    """A DROSSRV1 bundle deflated, as dross/boot-bundle reads it: magic, the bundle's length, the zlib stream's length,
+    a zero word, the stream, zeros to a page boundary."""
+    if len(bundle) < 4096 or len(bundle) % 4096 or bundle[:8] != b'DROSSRV1':
+        raise ValueError('expected DROSSRV1 bundle')
+    stream = zlib.compress(bundle, 9)
+    packed = DEFLATED + struct.pack('<QQQ', len(bundle), len(stream), 0) + stream
+    return packed + bytes(-len(packed) % 4096)
+
+
+def inflate(data):
+    """The DROSSRV1 bundle in either form."""
+    if data[:8] != DEFLATED:
+        return data
+    size, length, reserved = struct.unpack_from('<QQQ', data, 8)
+    bundle = zlib.decompress(data[32:32+length])
+    if reserved or len(bundle) != size:
+        raise ValueError('damaged DROSSRZ1 bundle')
+    return bundle
 
 
 def unpack(data):
-    """Validate the unchanged DROSSRV1 wire format before host-side repackaging."""
+    """Validate the unchanged DROSSRV1 wire format before host-side repackaging. A deflated bundle is unpacked first."""
+    data = inflate(data)
     if len(data) < 4096 or data[:8] != b'DROSSRV1':
         raise ValueError('expected DROSSRV1 bundle')
     count = struct.unpack_from('<Q', data, 8)[0]
@@ -33,7 +61,7 @@ def unpack(data):
     return entries
 
 
-def pack(output, modules, *, include_entropy=True):
+def pack(output, modules, *, include_entropy=True, compress=False):
     entries = [(name, Path(path).read_bytes()) for name, path in modules]
     if include_entropy:
         entries.append(('entropy.seed', os.urandom(32)))
@@ -41,6 +69,8 @@ def pack(output, modules, *, include_entropy=True):
         raise ValueError('external entropy must come from the boot loader')
     entries.append(('boot-epoch', str(int(time.time())).encode()))
     encoded = encode(entries)
+    if compress:
+        encoded = deflate(encoded)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(output.suffix + '.tmp')
     temporary.write_bytes(encoded)
@@ -88,8 +118,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--external-entropy', action='store_true',
                         help='Use a fresh /chosen/rng-seed supplied by the boot loader.')
+    parser.add_argument('--deflate', action='store_true',
+                        help='Deflate the bundle (DROSSRZ1), for a boot partition too small for it as it is.')
     parser.add_argument('output', type=Path)
     parser.add_argument('modules', nargs='+', metavar='NAME=PATH')
     args = parser.parse_args()
     pack(args.output, [item.split('=', 1) for item in args.modules],
-         include_entropy=not args.external_entropy)
+         include_entropy=not args.external_entropy, compress=args.deflate)

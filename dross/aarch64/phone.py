@@ -351,7 +351,9 @@ def main():
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
                       *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],
-                      *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')])
+                      *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')],
+             # The phones boot their bundle deflated (phone/build_enchilada.py), so their emulation does too.
+             compress=args.device != 'deck')
         qmp_path = Path(sockets) / 'qmp'
         display = 'none' if args.check else ('cocoa,zoom-to-fit=on' if platform.system() == 'Darwin' else 'gtk,zoom-to-fit=on')
         command = ['qemu-system-aarch64', '-name', f'Oscar {args.device}', '-machine', 'virt,gic-version=3',
