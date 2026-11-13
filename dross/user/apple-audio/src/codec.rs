@@ -370,9 +370,15 @@ pub const DVC_MUTE: u8 = 0xc9;
 /// Active mode with the digital volume at mute, so I/V sense runs while no
 /// sample can reach the speaker. Only the protected lease owner calls this.
 pub fn activate_digitally_muted<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
+    activate(io, address, DVC_MUTE)
+}
+/// Active mode at a set digital volume (read back before the mode changes),
+/// V/I sense kept powered. Only the protected lease owner calls this, under a
+/// renewed kernel lease and a model decision.
+pub fn activate<A: Access>(io: &mut A, address: u8, dvc: u8) -> Result<u8, Error> {
     let mut c = Paged { io, address, page: 0, report: Report::default() };
-    c.write(0, DVC, DVC_MUTE)?;
-    c.expect(0, DVC, DVC_MUTE)?;
+    c.write(0, DVC, dvc)?;
+    c.expect(0, DVC, dvc)?;
     let p = c.update(PWR_CTRL, PWR_CTRL_MODE, 0)?;
     let read = c.read(0, PWR_CTRL)?;
     if read != p || read & PWR_CTRL_MODE != 0 {

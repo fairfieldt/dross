@@ -147,6 +147,21 @@ pub const PORT_DATA: u32 = 1 << (FE * 2);
 pub const PORT_CLOCK: u32 = (FE + 1) << 8;
 pub const PORT_ENABLE_BITS: u32 = 0x6 | 0x8;
 
+/// Low-level test tone: 750 Hz (64 samples per cycle, so a 1024-frame period
+/// holds exactly 16 cycles and the cyclic ring has no seam) at `amplitude`
+/// of full scale, S32 in all four playback channels.
+pub fn tone(frames: &mut [[i32; PLAYBACK_CHANNELS as usize]], amplitude: f64) {
+    const N: usize = 64;
+    for (i, frame) in frames.iter_mut().enumerate() {
+        let x = 2.0 * core::f64::consts::PI * (i % N) as f64 / N as f64;
+        // sin(x) for x in [0, 2π): fold to [-π, π] and use a 9th-order series.
+        let y = if x > core::f64::consts::PI { x - 2.0 * core::f64::consts::PI } else { x };
+        let y2 = y * y;
+        let sin = y * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0 * (1.0 - y2 / 42.0 * (1.0 - y2 / 72.0))));
+        let v = (sin * amplitude * i32::MAX as f64) as i32;
+        *frame = [v; PLAYBACK_CHANNELS as usize];
+    }
+}
 pub mod admac {
     pub const TX_START: u64 = 0x0;
     pub const TX_STOP: u64 = 0x4;
@@ -238,6 +253,19 @@ mod tests {
         assert_eq!((s.mean[0], s.rms[0], s.peak[0]), (100, 223, 300));
         assert_eq!(s.peak[7], 32768);
         assert_eq!(sense::stats(&samples[..15]), None);
+    }
+    #[test]
+    fn tone_is_a_seamless_low_level_sine() {
+        let mut frames = [[0i32; 4]; 1024];
+        tone(&mut frames, 0.1);
+        let peak = frames.iter().map(|f| f[0].unsigned_abs()).max().unwrap();
+        let full = i32::MAX as u32;
+        assert!(peak > full / 10 - full / 1000 && peak <= full / 10 + full / 1000, "{peak}");
+        assert_eq!(frames[0], [0; 4]);
+        assert_eq!(frames[16][0], frames[16 + 64][0]);
+        assert!(frames[1023][0] < 0 && frames[1023][0] > -(full as i32) / 100);
+        let sum: i64 = frames.iter().map(|f| f[0] as i64).sum();
+        assert!(sum.unsigned_abs() / 1024 < full as u64 / 1000);
     }
     #[test]
     fn nco_channel_one_encodes_the_speaker_bit_clock_exactly() {
