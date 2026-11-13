@@ -23,6 +23,8 @@ const BAR0_BUS: u32 = 0xc300_0000;
 /// Root port memory base/limit covering c0000000..c30fffff.
 const ROOT_MEMORY: u32 = 0xc300_c000;
 const IDENTITY: u32 = 0x5f71_14e4;
+/// Bluetooth's first chip access, by uptime (see `run`).
+const START_NS: u64 = 45_000_000_000;
 
 /// The DMA region, mapped before any endpoint may master the bus.
 pub(super) struct Region {
@@ -277,7 +279,6 @@ impl<P: PinCtrl> Native<P> {
         let bar2_window = windows.pop().unwrap();
         let config = Mapped::map(windows.pop().unwrap(), BT_WINDOWS[0].1, BT_WINDOWS[0].2)?.address;
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
-        configure(config, port, root)?;
         self.bt_config = Some(config);
         let bus = BluetoothBus {
             config,
@@ -298,7 +299,7 @@ impl<P: PinCtrl> Native<P> {
             code.len(), ptb.len(), loader.calibration.len(), loader.bf_calibration.len(), loader.address.is_some()
         );
         let services = self.bt_services.take().map(Shared);
-        dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || run(bus, va, loader, services.map(|s| s.0)))?;
+        dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || run(bus, (port, root), va, loader, services.map(|s| s.0)))?;
         Ok(())
     }
 }
@@ -338,10 +339,23 @@ impl Link for RingLink {
     }
 }
 
-fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandle>) {
+fn run(bus: BluetoothBus, (port, root): (u64, u64), va: usize, loader: Loader, services: Option<OwnedHandle>) {
     use super::chip_power::Function;
     let chip = &super::wifi::CHIP;
     chip.set_wanted(Function::Bluetooth, true);
+    // While Bluetooth bring-up can still fault this process, let Wi-Fi join and prove its
+    // connection first, so each boot still shows whether Wi-Fi is unaffected.
+    let now = sys::clock();
+    if now < START_NS {
+        println!("apple-pcie-link: Bluetooth starts at {} s uptime", START_NS / 1_000_000_000);
+        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
+    }
+    // The root port and its routes are written here once; Wi-Fi's thread only reads them at this point.
+    if let Err(error) = configure(bus.config, port, root) {
+        println!("apple-pcie-link: Bluetooth STOP {error:?}");
+        chip.set_wanted(Function::Bluetooth, false);
+        return;
+    }
     let mut server = match services.map(Server::register) {
         Some(Ok(server)) => {
             println!("apple-pcie-link: Bluetooth serving bluetooth/control");

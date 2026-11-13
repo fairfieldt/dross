@@ -313,6 +313,13 @@ impl<B: Bus> Device<B> {
         bus.cfg_write32(CFG_SUBSYSTEM_CTRL, (control & !(1 << 19)) | 1 << 16);
         let after = bus.cfg_read32(CFG_SUBSYSTEM_CTRL);
         log!(bus, "bluetooth: subsystem control {control:#x} -> {after:#x}");
+        // Bring-up diagnostics (results/apple-m2/bluetooth/run-2: the first BAR2 read took an
+        // external abort 0.7 ms after these writes). Give the chip time, and record its state.
+        bus.sleep_us(100_000);
+        let words: Vec<u32> = (0..0x100u16).step_by(4).map(|at| bus.cfg_read32(at)).collect();
+        for (n, row) in words.chunks(8).enumerate() {
+            log!(bus, "bluetooth: config {:#04x}: {row:08x?}", n * 32);
+        }
 
         let mut raw = [0u8; otp::SIZE];
         for (i, b) in raw.iter_mut().enumerate() {
@@ -328,6 +335,11 @@ impl<B: Bus> Device<B> {
         log!(bus, "bluetooth: OTP stepping={} vendor={}", identity.stepping, identity.vendor);
 
         let mut device = Self { bus, dma, state, xfer, completion, received: VecDeque::new(), identity, stray: 0 };
+        // The chip sleeps when idle and then answers nothing; this register wakes it
+        // (`bcm4377_enqueue` writes it before every message).
+        device.bus.bar0_write32(BAR0_SLEEP_CONTROL, SLEEP_AWAKE);
+        device.bus.sleep_us(50_000);
+        log!(device.bus, "bluetooth: wake written; reading bootstage");
         device.boot(firmware.code)?;
         device.setup_rti(context)?;
         device.open()?;
@@ -622,10 +634,7 @@ impl<B: Bus> Device<B> {
 
     /// Processes completions (`bcm4377_irq`); received packets queue for [`Device::recv`].
     pub fn poll(&mut self) -> Result<()> {
-        let rti = self.bus.bar2_read32(BAR2_RTI_STATUS);
-        if rti > 2 {
-            return Err(Error::Rti(rti));
-        }
+        // Shared memory only: a BAR read of a sleeping chip is an external abort here.
         for id in [C_CONTROL_ACK, C_HCI_ACL_EVENT, C_HCI_ACL_ACK, C_SCO_ACK, C_SCO_EVENT] {
             self.poll_ring(id);
         }
