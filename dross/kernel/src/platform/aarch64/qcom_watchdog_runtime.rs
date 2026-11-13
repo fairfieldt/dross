@@ -715,6 +715,7 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::TOUCH,
         super::qcom_power::TOUCH_COLD,
         super::qcom_power::ADSP,
+        super::qcom_power::USB,
     ].contains(&profile) {
         return Err(Error::InvalidArgs);
     }

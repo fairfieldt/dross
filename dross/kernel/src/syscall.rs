@@ -1982,6 +1982,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 match crate::iommu::platform_power_profile(a[1])? {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
                 return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));

@@ -47,15 +47,20 @@ enum Master {
     /// ADSP ASM shared memory, Apps stream 0x1821/0 (sdm845.dtsi q6asmdai
     /// iommus): a private bank as for WLAN, for the speaker test tone.
     AdspAudio,
+    /// The DWC3 USB controller, Apps stream 0x740/0 (stock ssusb@a600000
+    /// iommus): a private bank as for WLAN, owned by the user process that
+    /// holds the USB power lease.
+    Usb,
 }
-/// Kernel-owned private Apps banks beside the installed Apps/UFS domain.
+/// Private Apps banks beside the installed Apps/UFS domain.
 fn private(master: Master) -> bool {
-    matches!(master, Master::Wlan | Master::AdspAudio)
+    matches!(master, Master::Wlan | Master::AdspAudio | Master::Usb)
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformPowerProfile {
     Ufs,
     Gpu,
+    Usb,
 }
 /// Registry metadata only: central DMA admission uses the actual caller-bound
 /// power lease before Domain::new_platform may inspect any hardware.
@@ -65,6 +70,7 @@ pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error>
     Ok(match group.master {
         Master::Ufs => PlatformPowerProfile::Ufs,
         Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
+        Master::Usb => PlatformPowerProfile::Usb,
         Master::Wlan | Master::AdspAudio => return Err(Error::NotSupported),
     })
 }
@@ -143,6 +149,15 @@ pub fn register_adsp_audio() -> Result<u64, Error> {
     register(
         Master::AdspAudio,
         UfsScope { controller: 0x17300000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x1821, mask: 0, irq: 0 },
+    )
+}
+/// DWC3 stream 0x740/0 on the Apps SMMU (stock ssusb@a600000 iommus, mainline
+/// usb_1_dwc3). Metadata only; requires the Apps/UFS group. A domain is made by
+/// the USB lease holder, with the controller halted (master_quiescent).
+pub fn register_usb() -> Result<u64, Error> {
+    register(
+        Master::Usb,
+        UfsScope { controller: 0x0a600000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x740, mask: 0, irq: 0 },
     )
 }
 fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
@@ -240,8 +255,31 @@ fn power_ready(group: &Group) -> Result<(), Error> {
     }
     Ok(())
 }
+/// The USB controller can't address memory: its power domain is up, the
+/// branches the kernel profile holds are on (so DSTS is readable) and the core
+/// reports halted (DSTS.DEVCTRLHLT, Linux core.h). Only the lease holder asks.
+fn usb_quiescent(group: &Group) -> Result<(), Error> {
+    let gcc = group.scope.gcc;
+    if mapped_read(gcc + 0xf008) & (1 << 16) == 0
+        || !branch_on(gcc + 0xf00c)
+        || !branch_on(gcc + 0x502c)
+        || !branch_on(gcc + 0x8201c)
+    {
+        return Err(Error::Busy);
+    }
+    let process = crate::sched::try_current_process().ok_or(Error::AccessDenied)?;
+    crate::board::qcom_power::require_usb_owner(&process)?;
+    if mapped_read(group.scope.controller + 0xc70c) & (1 << 22) == 0 {
+        crate::println!("smmu: Usb controller not halted; no bank");
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
+    if group.master == Master::Usb {
+        return usb_quiescent(group);
+    }
     if private(group.master) {
         // Before binding, no host CE ring exists, so stream 0x40 cannot address
         // host memory. After binding, unmap refuses separately.
@@ -1130,7 +1168,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         Error::NoResources
     })?;
     let candidates = match group.master {
-        Master::Ufs | Master::Wlan | Master::AdspAudio => geometry.stage2..geometry.contexts,
+        Master::Ufs | Master::Wlan | Master::AdspAudio | Master::Usb => geometry.stage2..geometry.contexts,
         Master::AdrenoGpu => 0..1,
         Master::AdrenoGmu => 1..2,
     };
