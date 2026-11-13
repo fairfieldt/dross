@@ -19,7 +19,7 @@ class NativeGpuCatalog(unittest.TestCase):
         programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver']})
         manifest=app_catalog.manifest(programs,'a'*40,3,'aarch64',native_gpu=True)
         self.assertEqual(manifest['hardware_only_apps'],['oscar-quake-session','oscar-wgpudraw'])
-        self.assertEqual(len(manifest['software_apps']),12)
+        self.assertEqual(len(manifest['software_apps']),len(app_catalog.entries(app_catalog.apps_conf('aarch64'))))
         self.assertNotIn('oscar-wgpu-service',manifest['programs'])
         for required in ['oscar-wgpudraw','oscar-quake-wgpu','oscar-quakeserver']:
             missing=dict(programs);del missing[required]

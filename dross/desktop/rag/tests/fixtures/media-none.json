@@ -1,0 +1,42 @@
+{
+ "posts": [
+  {
+   "id": "t3_v1",
+   "link_id": "v1",
+   "title": "A clip of the boot",
+   "author": "seaofbroccoli",
+   "sub": "rust",
+   "score": 42,
+   "likes": true,
+   "comments": 7,
+   "created": 1762000000.0,
+   "permalink": "https://reddit.com/r/rust/comments/v1/a_clip_of_the_boot/",
+   "path": "/r/rust/comments/z1/how_to_borrow_without_copying/",
+   "domain": "v.redd.it",
+   "url": "https://v.redd.it/abc",
+   "over18": false,
+   "stickied": false,
+   "distinguished": "",
+   "hint": "video",
+   "media": {
+    "kind": "video",
+    "src": "https://v.redd.it/abc",
+    "width": 1280,
+    "height": 720,
+    "poster": null
+   },
+   "thumb": null,
+   "full": null,
+   "gallery": null,
+   "gallery_thumbs": null,
+   "video": null,
+   "video_width": null,
+   "video_height": null,
+   "yt": null,
+   "selftext": "",
+   "selftext_html": null,
+   "subscribers": 250000
+  }
+ ],
+ "after": null
+}

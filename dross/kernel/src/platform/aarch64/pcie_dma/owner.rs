@@ -10,7 +10,11 @@ use super::core::{Backend,Engine,Lease,SCOPE};
 pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_passive_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
 impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
-struct Owner{process:Weak<Process>,lease:Arc<Lease>}
+/// `process` is whoever uses the lease now. A map-capable owner's death detaches it (an empty Weak) instead of
+/// closing the lease: while a handle to its View lives, for example in a driver's restart handoff
+/// (DRIVER-RESTART.md), the next process to use that handle adopts the lease. The View's last handle closing
+/// still closes, poisons and blocks exactly as before.
+struct Owner{process:Mutex<Weak<Process>>,lease:Arc<Lease>}
 pub struct Group<B:Backend>{claimed:AtomicBool,cold:AtomicBool,faulted:AtomicBool,owner:Once<Owner>,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
 impl<B:Backend> Group<B>{
     pub fn new(engine:Engine<B>)->Self{Self::with_boundary(engine,&NO_BOUNDARY)}
@@ -25,10 +29,13 @@ impl<B:Backend> Group<B>{
     /// report explicit unavailable owner evidence; callbacks run without Gate.
     pub fn report<R>(&self,report:impl FnOnce(Trace)->R)->R{let trace={self.engine.try_lock().map(|engine|engine.diagnostic()).unwrap_or_else(Trace::unavailable)};report(trace)}
     fn matches(&self,p:&Process,lease:&Lease)->bool{
-        self.owner.get().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.as_ptr(),p))
+        self.owner.get().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.lock().as_ptr(),p))
     }
     pub fn cold_handle_lost(&self,p:&Process){if self.cold.load(Ordering::Acquire){self.process_dying(p)}}
-    pub fn process_dying(&self,p:&Process){if let Some(o)=self.owner.get(){if self.matches(p,&o.lease){self.close(&o.lease)}}}
+    pub fn process_dying(&self,p:&Process){if let Some(o)=self.owner.get(){if self.matches(p,&o.lease){
+        // The one-use cold owner still closes at death. A map-capable lease waits for its View's last handle.
+        if self.cold.load(Ordering::Acquire){self.close(&o.lease)}else{*o.process.lock()=Weak::new()}
+    }}}
     pub fn fault(&self){self.fault_source(782)}
     pub fn fault_source(&self,source:u32){
         // Even before owner publication, an event permanently refuses claim.
@@ -63,7 +70,7 @@ impl<B:Backend+'static> View<B>{
         if cold.is_some()&&!group.boundary.cold_supported(){return Err(Error::NotSupported)}
         if device!=SCOPE{return Err(Error::NotFound)}
         let lease=Arc::new(Lease::new(Arc::as_ptr(p)as usize as u64,1));
-        let owner=Owner{process:Arc::downgrade(p),lease:lease.clone()};
+        let owner=Owner{process:Mutex::new(Arc::downgrade(p)),lease:lease.clone()};
         // Only a CAS and immutable, allocation-free pointer publication inside
         // the Process thread lock. Every device Gate and I/O is outside it.
         p.pcie_initial_publish(||{
@@ -81,6 +88,11 @@ impl<B:Backend+'static> View<B>{
     }
     pub fn map_diagnosed(&self,p:&Process,m:B::Memory,o:u64,l:u64,i:u64,f:u64)->Result<(),(Error,Trace)>{
         self.map(p,m,o,l,i,f).map_err(|error|(error,self.group.report(|mut t|{if t.first.is_none(){if t.stage==Stage::Map{t.returned()}else{t=Trace::owner()}}t})))
+    }
+    /// A process holding this View's handle takes over a lease whose owner died without closing it.
+    pub fn adopt(&self,p:&Arc<Process>){
+        if self.group.cold.load(Ordering::Acquire)||self.lease.closing.load(Ordering::Acquire)||p.is_dying(){return}
+        if let Some(o)=self.group.owner.get(){let mut owner=o.process.lock();if owner.strong_count()==0{*owner=Arc::downgrade(p)}}
     }
     pub fn authorize(&self,p:&Process)->Result<(),Error>{
         if p.is_dying()||!self.group.matches(p,&self.lease)||self.lease.closing.load(Ordering::Acquire){return Err(Error::AccessDenied)}

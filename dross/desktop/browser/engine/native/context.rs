@@ -49,6 +49,7 @@ impl Timing {
 #[derive(Default)]
 pub(crate) struct ReadbackTimings {
     allocation: Timing,
+    gpu_finish: Timing,
     gl_read_pixels: Timing,
     row_flip: Timing,
 }
@@ -56,12 +57,14 @@ pub(crate) struct ReadbackTimings {
 impl ReadbackTimings {
     pub fn merge(&mut self, other: Self) {
         self.allocation.merge(other.allocation);
+        self.gpu_finish.merge(other.gpu_finish);
         self.gl_read_pixels.merge(other.gl_read_pixels);
         self.row_flip.merge(other.row_flip);
     }
 
     pub fn report(&self) {
         self.allocation.report("readback_allocation");
+        self.gpu_finish.report("readback_gpu_finish");
         self.gl_read_pixels.report("gl_read_pixels");
         self.row_flip.report("readback_row_flip");
     }
@@ -293,6 +296,13 @@ impl RenderingContext for NativeRenderingContext {
             for (key, _) in packing {
                 gl.pixel_store_i32(key, if key == glow::PACK_ALIGNMENT { 1 } else { 0 });
             }
+            // Separate the frame's GPU work from the copy: glReadPixels otherwise waits for both.
+            let finish_started = Instant::now();
+            gl.finish();
+            self.readback_timings
+                .borrow_mut()
+                .gpu_finish
+                .record(finish_started.elapsed());
             let read_started = Instant::now();
             gl.read_pixels(
                 rectangle.min.x,

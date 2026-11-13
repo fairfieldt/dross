@@ -97,6 +97,16 @@ reach = ["files", "network"]
 uses = { network = "says it can't reach the server", files = "keeps no drafts" }
 grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
 
+[apps.rag]
+name = "Rag"
+program = "oscar-rag"
+runs = "native"
+size = "960x680"
+reach = ["files", "network"]
+uses = { network = "says it can't reach the server (rd.tdf.sh is on the tailnet)", files = "keeps nothing between runs" }
+grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
+values = { rag = "rd.tdf.sh" }
+
 [apps.python]
 name = "Python"
 program = "oscar-python"
@@ -180,6 +190,7 @@ uses = { network = "shows no network icon", audio = "shows no volume", files = "
 scrawl = "Its word list is a boot-image Memory grant (file/en-words.txt); it moves to a read-only resource service."
 webb3 = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
 lichess = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
+rag = "Its CA roots (webb3's) are a boot-image Memory grant (ca); they move to a read-only resource service."
 browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
 doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
 quake = "Quake reads %quake (/root/quake in the RAM root, /data/quake on x86's data volume); task #2056 moves it to its Quake folder."

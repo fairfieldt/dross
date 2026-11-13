@@ -348,6 +348,7 @@ NATIVE_CARGO = {
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
     'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
+    'oscar-rag': ['-p', 'oscar-rag', '--no-default-features', '--features', 'app', '--bin', 'oscar-rag'],
 }
 LINUX_CARGO = {
     'oscar-term': ['-p', 'oscar-term', '--features', 'oscar-term/app', '--bin', 'oscar-term'],

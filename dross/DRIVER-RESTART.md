@@ -1,0 +1,215 @@
+# Restarting and updating drivers on a running system
+
+AGENTS.md: every userland driver and service must be restartable and updateable on a running system: stop it,
+ship a new build, start it again with the same device grants, without rebooting. Its device must be quiesced
+(DMA and interrupts stopped) before the grants pass to the new instance, and its clients must reconnect rather
+than fail.
+
+This document is the one contract for that, the audit of every driver against it (2026-11-13, integration
+branch `webb3/8feddf3cda` plus the lane and phone branches named below), and who converts what.
+
+## The contract
+
+### 1. Init supervises: `service` lines
+
+A driver or service that must be replaceable runs from an init `service` line (user/init/src/service.rs, from
+#2052's m2/camera 114d8d0c). It is written like `native`:
+
+    service apple-isp @resource/...=... @camadmin=services %key=value
+
+- Init keeps every handle the line names and gives each run a duplicate: kernel resources, broker views,
+  channel ends. The peers of a channel end keep one open channel across restarts, because init holds the
+  original. A move-only grant (`@!NAME=`) cannot belong to a service; init refuses the line.
+- When the process exits, for any reason, init starts it again with the same grants; a run that ends within
+  five seconds of starting waits five seconds first.
+- A new build replaces the running one when it appears at `/tmp/services/NAME` (or `%shipped=PATH`). Init looks
+  every three seconds; when the file differs from what runs, it asks the program to stop and starts the file.
+- Each run gets `service/stop`, `service-start` (1, 2, ...) and, after a handoff, `service/handoff`.
+
+### 2. Stop: quiesce, optionally hand over, exit
+
+The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
+
+- Init writes `stop` on `service/stop`. `Service::stop_requested()` never blocks; a driver checks it in its loop
+  or binds the channel to its notification.
+- The driver stops its device: no DMA in flight, device interrupts disabled at the device, coprocessors told to
+  stop where they can be. It finishes or fails outstanding client requests.
+- If the hardware keeps state that cannot be recreated (a coprocessor iBoot started, buffers a coprocessor still
+  reads, a DMA domain whose mappings must stay live), the driver answers with `Service::stopped(bytes, handles)`:
+  init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
+  handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
+  pinned, so the device can keep using them.
+- Then it exits. Init allows five seconds from the stop request; after that it terminates the process.
+- A crash is a stop without a handoff. The kernel must make that safe on its own (section 3).
+
+Test: user/service-check/test-vm.py (AArch64 QEMU under HVF) covers a crash restart, a shipped build replacing
+a running one, and a handoff of bytes and a page of memory.
+
+### 3. Grants: what the kernel guarantees between runs
+
+Grants pass to the next run as duplicates of the handles init kept. For that to be safe and possible:
+
+- **MMIO** (`Resource` Physical → `mem_physical`): mappings vanish with the address space; the next run maps
+  again. Nothing to do.
+- **Interrupts** (`Interrupt` from `IRQ_BIND`/MSI): the kernel masks the source and frees the binding when the
+  last handle closes (AIC, GIC, PLIC, x86 remap). The next run binds again. Nothing to do.
+- **DMA through an IOMMU.** Today aarch64 DART and SMMU groups stay `busy` after their owner dies, with their
+  tables quarantined until reboot (`dart.rs` Drop, `smmu.rs` Drop); the phone and M2 PCIe DMA view is one use
+  per boot. The contract:
+  - *Proven release.* When a domain's last handle closes, the kernel checks, per kind of master, that the
+    master has stopped, using registers only the kernel trusts, then disables the streams, frees the tables and
+    pinned pages and clears `busy`. The proof for the ISP is its power domains reading off (#2052, 68bff254);
+    for a plain ASC coprocessor, its CPU run bit clear after the kernel halts it; for USB, the controller halted
+    and powered as at creation; for ADMAC, its power off. If the proof fails, the group stays reserved and the
+    kernel says so: no driver ever gets a group whose master might still write. In dart.rs (`master_stopped`)
+    today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
+    stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
+    cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
+  - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
+    epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
+    and the next run maps into it. It must also hand over which device addresses are in use, because the next
+    run cannot read them back: `DmaSpace::next()` and `DmaSpace::adopt(domain, granule, next)` for the space,
+    `DmaBuffer::adopt(memory, domain, iova, len)` for each live buffer (user/rt/src/pci.rs).
+  - *M2 PCIe DMA view.* Its single handle carries TRANSFER. Its owner's death detaches the lease instead of closing it; the first live process
+    that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
+    last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
+  - *x86 PCI.* pcid owns domains and MSI. A `service` with a pcid connection keeps it in init; after the run
+    exits, init asks pcid to release that process's functions (bus mastering and MSI off with read-back, domain
+    closed), as gpud-dev and sdhcid's owner do today, then starts the next run.
+  - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must
+    quiesce the device. A crash cannot be proven safe; such a device is reset by the next run before it enables
+    DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).
+- **Hardware capsules** (`@hardware/apple-*`): today a capsule is a one-message channel that its first reader
+  consumes. Init must read each capsule once and keep the handles, as it already does for the
+  `hardware/apple-platform` expansion, so it can give them again.
+- **Authority bound to a process.** Several kernel owners bind to the first process by identity and keep it
+  until reset: the M2 PMGR page, the Qualcomm power leases and their `*_used` once-per-boot flags, the
+  PCIe DMA view, the Adreno ZAP slot, the slider "armed" flags. Under this contract such authority belongs to
+  whoever holds the grant handle, and is released when that process exits, after the same kind of proof as a
+  DMA group. Where the hardware itself is one-shot (TZ authenticating a modem or ZAP once), the driver's restart
+  path is a handoff of the running session, not a second authentication.
+
+### 4. Clients reconnect
+
+- **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
+  peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
+  (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
+  (in-flight requests, cached objects). #2046's tray does this ("clear" on each start).
+- **Broker connections.** A provider re-registers its names on each start through
+  `directory::Client::resumed` on the admin view init kept; the broker replaces the old registration. Client
+  channels that came from an offer die with the old provider: the client sees `PeerClosed` and must connect
+  again through its view, with bounded retries, and redo its session setup. Today no client does: fsd on a dead
+  block channel, netd on a dead link, Mesa's gpud_drm, windowd's present, touch-seat's keys and oscar-gps all
+  treat it as fatal. Each client of a restartable provider needs that reconnect.
+- **netd's links** must re-attach a new OETH channel from a restarted NIC driver (unix/ethernet/PROTOCOL.md
+  already says the supervisor gives a fresh capability).
+
+### 5. Developer entry point: `ship.py --restart NAME`
+
+`dross/desktop/tools/ship.py --restart NAME --host HOST` builds NAME for the machine's architecture, writes it
+to `/tmp/services/NAME` over SSH and waits for init's `service NAME: start N, shipped` line in the kernel log.
+`/tmp` is RAM, so a reboot returns to the image's build; shipping the previous build is the rollback.
+
+### 6. Honest exceptions
+
+- **The driver carrying the link.** Restarting apple-usbd (M2: USB Ethernet), ethd (indite), usbd (Deck: USB
+  Ethernet), dwc3d (phones: USB console and SSH), virtiod (aarch64 QEMU) or the Wi-Fi owner when it is the only
+  link drops the SSH session that sent the restart. They still restart under this contract: ship.py writes the
+  file, disconnects, and waits for SSH to come back, which needs netd to re-attach the new link (section 4) and
+  the driver to restart within the link's tolerance. A machine with a second link (wired plus Wi-Fi) keeps the
+  session.
+- **Session roots.** init itself, unixd (every Unix process, the root mounts and SSH) and the broker carry the
+  restart path and cannot restart through it. fsd and nvmed carry the root filesystem on some machines; until
+  fsd can hand over open files, restarting them means remounting.
+- **Deadlines.** The Deck watchdog must be fed within 120 s, the M2 loader watchdog within 60 s: their restart
+  must complete well inside that, which a five-second stop allows.
+- **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
+  Adreno ZAP, acpid's `_INI`/`_REG`, and the Deck's PSP: these restart only by handing the running session over
+  (section 2), never by starting the hardware twice.
+
+## The audit
+
+Records name how each driver starts, the grants it holds, the state a restart must preserve, what its clients
+do today, and what blocks it. "In process" means the driver runs inside another program and must first become
+its own `service`.
+
+### Apple M2 (hallow)
+
+| Driver | Grants | State to keep | Clients today | Blocks | Owner |
+|---|---|---|---|---|---|
+| apple-isp (camera, m2/camera) | ISP windows, 3-DART `Isp` group, firmware memory | none: each session powers on and off | broker `camera` | none: kernel proves power-off and releases the group (68bff254); unrun on hardware | #2052 |
+| apple-dcpd (display) | ASC, mailbox, 3 adopted DART groups, display registers | iBoot's running DCP, IOMFB shared memory, DCP buffers, scanout surface | windowd-gpu `scanout` (init channel) and `scanout-view` | adopted groups cannot be released; RTKit/IOMFB cannot be re-handshaken | #2034 (reference) |
+| apple-agxd (GPU) | `hardware/apple-agx` capsule, PrivateDma, firmware epoch | firmware epoch "until full reset", every GPU VM | launcher, windowd via `@+agx` factory | capsule consumed; preflight refuses a non-fresh GPU | #2026 |
+| apple-aop (microphones) | `@!hardware/apple-aop` (move-only) | AOP started by us, AFK rings | broker `microphone` | move-only; refuses a running AOP | #2053 |
+| apple-ans + nvmed (internal SSD) | coprocessor, NVMe, SART windows, physical DMA | SART entries (16), pinned buffers | fsd block | SART entries not revoked; restart after sleep never run | #2030 |
+| apple-pcie-link %mode=wifi (BCM4387) | `apple-pcie-link`, `apple-pcie-dma` capsules | firmware we load, fixed-IOVA DMA region, MSI/RID2SID | netd link 2 (never re-attaches), `wifi/control`, Bluetooth bridge | PCIe DMA view one use per boot; capsule consumed | #2023 |
+| apple-bluetoothd (m2/bluetooth) | `hardware/apple-bluetooth`, owner channel | DMA region mapped by the Wi-Fi owner | broker `bluetooth/control` | capsule consumed; single-use owner channel | #2051 |
+| apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
+| apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
+| apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat | "no retained-session contract"; group stays busy | #2034 after the reference |
+| apple-audio (speakers) | `hardware/apple-audio`, `@!apple-audio-playback` | amplifiers, MCA/ADMAC rings | audio leases | cutoff claim once per boot; move-only grant | #2024 |
+| apple-pmgr | PMGR capsule | hardware power states only | pinctrl, audio, Wi-Fi | kernel binds the PMGR page to one process | #2025 |
+| apple-pinctrl | pinctrl capsule (GPIO166) | one pin | Wi-Fi reset | capsule exported once | #2023 |
+| apple-watchdog | watchdog MMIO | session deadline | none | 60 s deadline | #2025 |
+| powerd | SMC channels, broker admin | suspend and lid state | init `reboot powersystem`, launcher menu | single-use channel ends | #2025 |
+
+### x86: indite (Mac Pro), Steam Deck, QEMU
+
+| Driver | Grants | State to keep | Clients today | Blocks | Owner |
+|---|---|---|---|---|---|
+| gpud (AMD, driver/gpud) | pcid connection, firmware blobs, `display`, `client` channels | microcode, GMC, PSP/SMU (Deck), scanout | RADV via gpud_drm (`-EIO`, no reconnect), windowd present | pcid connection dies with it; client channels single-use | x86 integrator; gpud-dev already restarts it |
+| pcid | ECAM, physical, IRQ, IOMMU roots | every function's owner, domains, MSI | every PCI driver | holds all PCI ownership: a session root | not restartable (session root) |
+| usbd (xHCI) | pcid | rings, topology | fsd `-5`, netd exits, windowd exits | carries indite's root disk and input, the Deck's SSH link | x86 integrator |
+| ethd (indite NIC) | pcid | rings, PHY | netd exits, netlog stops | indite's only link | x86 integrator |
+| unix-nic (QEMU e1000) | pcid | rings | netd exits | netd re-attach | #2034 (x86 VM reference) |
+| unix-netd | OETH, netservice, broker admin | sockets, DHCP | every network user | exits when its NIC goes | x86 integrator |
+| nvmed (QEMU) | pcid | queues | fsd `-5` | fsd reconnect | x86 integrator |
+| audiod (HDA, QEMU) | pcid | CORB/RIRB, codec | audio clients | single endpoint | x86 integrator |
+| deck-input | 2 MMIO pages | I2C-HID handshake (redone each start) | seat | grants given once (becomes a service line) | Deck owner |
+| deck-power, deck-watchdog | ioports, MMIO | none / 120 s deadline | none | grants given once | Deck owner |
+| acpid | ACPI tables, regions | `_INI`, `_REG`, EC handoff | init `require`, S3 | firmware one-shots: handoff only | Deck owner |
+| sdhcid | pcid | card init | fsd | session faults are permanent | Deck owner |
+| virtiod (aarch64 QEMU) | virtio MMIO, IRQs, physical DMA | virtqueues for every class | fsd, netd, windowd | one process carries disk, network and display | #2034 |
+
+### Unmatched (five)
+
+Every driver runs inside rv-desktop, which is also the kernel's init: there is no init.conf. rv-gpu (Cedar
+display, PCIe host, MSI receiver), the HDA thread and the xHCI host are in process; gpud (Cedar), nvmed, rv-net
+and fsd are children rv-desktop spawns once. DMA is trusted physical (no IOMMU) and a crash leaks pins until
+reboot. The good parts to keep: nvmed's shutdown-then-reclaim stop, rv-net's halt-then-reclaim, `UsbHost::stop`.
+Conversion means five's session starting from init with `service` lines like the other platforms, with the PCI
+broker in its own process. Owner: #2034, after the reference driver; the standalone rv-* acceptance images stay
+as they are.
+
+### Phones (OnePlus 6/6T, branches oscar/phone-shell, phone/gpu-shell)
+
+The kernel binds every power lease, SMMU domain, modem/WLFW session and ZAP slot to the first process and keeps
+it until reset, with once-per-boot flags (MSS start, WLAN start, RMTFS, UART attach, PAS slot, watchdog
+`*_used`). USB and WLAN SMMU banks depend on phone-modemd's UFS domain, and dwc3d carries the console and SSH.
+Ready now: oscar-phone-status (pmi8998, read-only) and phone-buttonsd once the slider "armed" flag follows its
+owner. Need lease and domain re-binding: ufsd, dwc3d, btd. Handoff only (TZ one-shots): qcom-mss, Wi-Fi, Adreno.
+Owner: #2020.
+
+## Adoption list
+
+| Work | Owner |
+|---|---|
+| init `service`, `dross_rt::service`, handoff, VM test | done (#2052, #2034) |
+| Kernel proven release for every DART/SMMU master kind; capsules re-givable; process-bound authority released on exit | #2034 |
+| pcid release of a service's functions between runs | #2034 |
+| Broker client reconnect helper; netd link re-attach | #2034 |
+| `ship.py --restart` for aarch64, x86_64, riscv64 | #2034 |
+| Reference: apple-dcpd with a handoff (hallow), unix-nic (x86 QEMU) | #2034 |
+| apple-isp | #2052 |
+| apple-usbd | #2050 |
+| Bluetooth | #2051 |
+| apple-audio | #2024 |
+| apple-agxd | #2026 |
+| apple-ans, nvmed | #2030 |
+| apple-aop | #2053 |
+| Wi-Fi owner, pinctrl | #2023 |
+| apple-smc, apple-pmgr, apple-watchdog, powerd | #2025 |
+| Oscar tray | #2046 |
+| apple-mtp, virtiod, Unmatched session | #2034 |
+| Phone drivers | #2020 |
+| x86 and Deck drivers (gpud, usbd, ethd, netd, nvmed, audiod, Deck services) | #2034 after the reference, unless the x86 integrator takes them |

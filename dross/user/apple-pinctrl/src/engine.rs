@@ -65,6 +65,14 @@ impl<B: Backend> Engine<B> {
     pub const fn poisoned(&self) -> bool {
         self.poisoned
     }
+    /// Whether this owner holds the reset asserted: kept across a service restart.
+    pub const fn owner_asserted(&self) -> bool {
+        self.owner_asserted
+    }
+    /// A restarted run takes the previous run's assertion (the pin itself is unchanged).
+    pub fn adopt_assertion(&mut self, asserted: bool) {
+        self.owner_asserted = asserted;
+    }
     fn failure(&mut self, kind: Kind) -> Fault {
         if self.accessed
             || self.writing

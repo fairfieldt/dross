@@ -1,0 +1,12 @@
+[package]
+name = "service-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+[[bin]]
+name = "service-check"
+test = false
+bench = false
+[dependencies]
+dross-rt = {path="../rt"}
+dross-abi = {path="../../abi"}

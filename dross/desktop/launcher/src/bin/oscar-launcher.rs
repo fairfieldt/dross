@@ -12,9 +12,7 @@
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
 //! (desktop/oscar/catalog.toml), used where nothing was shipped.
-//! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
-//! status services of its `services` view, an optional `wifi` view holding `wifi/control`, and an optional `volume`, the
-//! audio service's control endpoint.
+//! See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -31,14 +29,13 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
-    LAUNCHER_TRAY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -65,6 +62,8 @@ struct Entry {
     helper: Option<&'static str>,
     /// It gets its own playback stream, when the launcher has the audio service.
     audio: bool,
+    /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
+    folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
@@ -85,11 +84,13 @@ const ENTRIES: &[Entry] = &[
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
         services: &[], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
         services: &[LOCATION], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "terminal",
@@ -101,6 +102,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "notepad",
@@ -112,6 +114,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "six",
@@ -123,6 +126,7 @@ const ENTRIES: &[Entry] = &[
         services: &[SOURCE],
         helper: Some("six-run"),
         audio: false,
+        folder: None,
     },
     Entry {
         command: "scrawl",
@@ -134,6 +138,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "oscar chat",
@@ -145,6 +150,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "doom",
@@ -156,17 +162,21 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
+    // vkQuake, native, on the Vulkan driver module the platform grants, with the player's data, saves and settings in
+    // the folder Quake of their files: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
         name: m::quake,
         size: (960, 600),
-        environment: Environment::Linux,
-        gpu: false,
+        environment: Environment::Native,
+        gpu: true,
         services: &[],
         helper: None,
         audio: true,
+        folder: Some("Quake"),
     },
     Entry {
         command: "quake-wgpu",
@@ -178,6 +188,7 @@ const ENTRIES: &[Entry] = &[
         services: &[ASSETS, DATAGRAM],
         helper: None,
         audio: false,
+        folder: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -191,6 +202,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: true,
+        folder: None,
     },
     Entry {
         command: "lichess",
@@ -202,6 +214,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "webb3",
@@ -213,6 +226,20 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES, NETWORK],
         helper: None,
         audio: false,
+        folder: None,
+    },
+    // Rag, the reader for the qoi Reddit service: `rag` names the server, `ca` its roots, `proxy` the tailnet.
+    Entry {
+        command: "rag",
+        module: "module/oscar-rag",
+        name: m::rag,
+        size: (960, 680),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[FILES, NETWORK],
+        helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "python",
@@ -224,6 +251,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "controls",
@@ -235,6 +263,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -249,6 +278,7 @@ struct App {
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
     audio: bool,
+    folder: Option<String>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -262,6 +292,7 @@ impl App {
             services: entry.services.to_vec(),
             helper: entry.helper,
             audio: entry.audio,
+            folder: entry.folder.map(String::from),
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -294,14 +325,10 @@ impl App {
                 .collect(),
             helper,
             audio: line.reach.contains(&Reach::Audio),
+            folder: line.folder,
         }
     }
 }
-/// The taskbar's status icons: what `oscar-tray` may ask for, of what this desktop's view of the broker holds. The
-/// user's files are for the desktop's settings, such as the clock's time zone.
-const TRAY: &str = "oscar-tray";
-const TRAY_SERVICES: &[(&str, u32)] =
-    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES)];
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
@@ -314,10 +341,6 @@ struct Desktop<'a> {
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
-    /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
-    grants_wifi: Option<Handle>,
-    /// The system volume's control endpoint, where the session gives one, until the tray has it.
-    grants_volume: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -526,6 +549,23 @@ impl Desktop<'_> {
         Some(memory)
     }
 
+    /// The Vulkan driver module for a GPU program it starts, without write access: one shipped as
+    /// `bin/VERSION/NAME`, where `vulkan-driver` names it (`vulkan-honeykrisp`), so a new driver applies to the
+    /// next program started, otherwise its own granted one. None if it has neither.
+    fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let b = self.b;
+        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+            .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
+            && let Some(memory) = self.shipped(name)
+        {
+            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let _ = sys::close(memory);
+            println!("launcher: the shipped {name}");
+            return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
+        }
+        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
     /// A file from the `programs` service, if it's there.
     fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
         let until = || Deadline::from_now(Duration::from_secs(35));
@@ -681,6 +721,8 @@ impl Desktop<'_> {
             "proxy",
             "webb3",
             "webb3-at",
+            "rag",
+            "rag-at",
             "epoch",
             "boot-epoch",
             "open",
@@ -708,7 +750,10 @@ impl Desktop<'_> {
         }
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
+            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
+            }
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -797,6 +842,36 @@ impl Desktop<'_> {
 
     /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
     /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    /// `folder`, at the root of the user's files, made if it isn't there, as a directory capability for one program:
+    /// writable where the user's files are. None without a files service, or where it can't be made or opened.
+    fn user_folder(&mut self, folder: &str) -> Option<OwnedHandle> {
+        if !oscar_launcher::folder_name(folder) {
+            return None;
+        }
+        let broker = self.services.as_mut()?;
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let opened = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                // On a read-only disk only an existing folder can be opened, and only for reading.
+                match root.create_directory(folder, until) {
+                    Ok(()) | Err(FileError::Exists) => {}
+                    Err(error) => println!("launcher: folder {folder}: {error:?}"),
+                }
+                root.open_directory_endpoint(folder, true, until)
+                    .or_else(|_| root.open_directory_endpoint(folder, false, until))
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match opened {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                println!("launcher: folder {folder}: {error}");
+                None
+            }
+        }
+    }
+
     fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
@@ -838,7 +913,12 @@ impl Desktop<'_> {
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
-        let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
+        // A shipped browser takes the place of the built-in one, as for the other programs.
+        let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let image = match &shipped {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?,
+        };
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
@@ -893,6 +973,11 @@ impl Desktop<'_> {
             let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                owners.push(driver);
+            }
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
@@ -975,7 +1060,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -983,6 +1068,21 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                renderer.push(driver);
+            }
+        }
+        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
+        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
+        if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
+            boot = boot.handle("files", directory.as_handle().as_raw());
+            if graphics.native_agx {
+                renderer.push(directory);
+            } else {
+                let _ = directory.into_raw();
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;
@@ -1065,67 +1165,6 @@ impl Desktop<'_> {
         }
         if entry.command == "quake" { self.graphics_owned.push(process); }
         self.running.push(process);
-        Ok(())
-    }
-
-    /// Starts the status tray, where there is one and something for it to show. It gets a view of the broker
-    /// holding only the status services this desktop has, and a private channel to the window server.
-    fn start_tray(&mut self) -> Result<(), Error> {
-        let shipped = self.shipped(TRAY);
-        let Some(image) = shipped.or(self.b.handle("module/oscar-tray")) else { return Ok(()) };
-        let result = self.run_tray(image);
-        if let Some(memory) = shipped {
-            let _ = sys::close(memory);
-        }
-        result
-    }
-    fn run_tray(&mut self, image: Handle) -> Result<(), Error> {
-        let until = || Deadline::from_now(Duration::from_secs(10));
-        let mut view = None;
-        if let Some(broker) = self.services.as_mut() {
-            let rules: Vec<_> = broker
-                .list(until())
-                .map_err(|_| Error::NoResources)?
-                .into_iter()
-                .filter(|rule| TRAY_SERVICES.iter().any(|(name, protocol)| rule.name == *name && rule.protocol == *protocol))
-                .collect();
-            if !rules.is_empty() {
-                view = broker.delegate(&rules, until()).map_err(|_| Error::NoResources)?.into_endpoint();
-            }
-        }
-        // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
-        let wifi = self.grants_wifi.take();
-        // The audio service's control endpoint, which sets the system volume and nothing else.
-        let volume = self.grants_volume.take();
-        if view.is_none() && wifi.is_none() && volume.is_none() {
-            return Ok(());
-        }
-        let (ours, theirs) = sys::channel_create()?;
-        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_TRAY, &[theirs]) {
-            let _ = sys::close(ours);
-            let _ = sys::close(theirs);
-            return Err(error);
-        }
-        let mut boot = Builder::default().handle("tray", ours);
-        if let Some(view) = view {
-            boot = boot.handle("services", view.into_raw());
-        }
-        if let Some(wifi) = wifi {
-            boot = boot.handle("wifi", wifi);
-        }
-        if let Some(volume) = volume {
-            boot = boot.handle("volume", volume);
-        }
-        if let Some(locale) = self.b.value("locale") {
-            boot = boot.value("locale", locale);
-        }
-        for (name, handle) in &self.b.handles {
-            if name.starts_with("file/") {
-                boot = boot.handle(name, sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?);
-            }
-        }
-        self.running.push(bootstrap::spawn(image, TRAY, boot, u64::MAX)?);
-        println!("launcher: started {TRAY}");
         Ok(())
     }
 
@@ -1306,8 +1345,6 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
-        grants_wifi: b.handle("wifi"),
-        grants_volume: b.handle("volume"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")
@@ -1326,9 +1363,6 @@ fn main(bootstrap: Handle) -> i32 {
     desktop.refresh();
     desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
-    if let Err(error) = desktop.start_tray() {
-        println!("launcher: {TRAY} didn't start: {error:?}");
-    }
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
     for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
         let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();

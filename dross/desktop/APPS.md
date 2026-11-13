@@ -61,7 +61,7 @@ These still read data another way, under `[transitional]` in the catalog. The li
 | Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
 | Doom | The IWAD at `/freedoom1.wad` in the Linux root |
 | Scrawl | Its word list as boot-image Memory |
-| webb3, Lichess | Their CA roots as boot-image Memory |
+| webb3, Lichess, Rag | Their CA roots as boot-image Memory |
 | Browser | Its CA roots and fonts as checked boot-image Memory |
 | Every app | The system fonts, from the launcher as boot-image Memory |
 
@@ -82,6 +82,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Oscar (`oscar-chat-gui`) | native | native | native | native | native | native |
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native |
 | webb3 (`oscar-webb3`) | native | native | native | native | native | native |
+| Rag (`oscar-rag`) | native | native | native | native | native | native |
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
@@ -106,8 +107,6 @@ What isn't the catalog's own app, and why:
 | Python | phone | Its interpreter is built by a script the phone builders don't run yet. |
 | Browser | phone | Built outside the image; the phone builders take no `--browser` yet. |
 | Tray | phone | The touch shell's own status bar (oscar-phone-status) is in its place. |
-
-Rag (`oscar-rag`, tasks #2047 and #2048) isn't in the catalog yet: it isn't on main. It gets one entry when it lands.
 
 ## Before the catalog
 

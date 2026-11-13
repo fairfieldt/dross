@@ -5,6 +5,8 @@
 //! turns the radio off and on and times the reconnect (both for real hardware).
 //! `%mode=power` repeats that three times with 70 s connected and 70 s off, so
 //! the SMC's 30 s power means cover each state; it logs when each state starts.
+//! `%mode=soak` runs `%minutes` (30) and turns the radio off for 20 s every
+//! 5 minutes, logging each rejoin time; it fails if any rejoin takes over 60 s.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -41,6 +43,34 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
             }
             Err("not connected")
         };
+    if b.value("mode") == Some("soak") {
+        connected(&mut c, 90)?;
+        let start = sys::clock();
+        let end = start + b.value_u64("minutes").unwrap_or(30) * 60_000_000_000;
+        let mut cycle = 0;
+        let mut rejoins = alloc::vec::Vec::new();
+        loop {
+            let next = start + (cycle + 1) * 300_000_000_000;
+            if next + 80_000_000_000 > end {
+                break;
+            }
+            dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(next));
+            cycle += 1;
+            c.set_radio(false, d()).map_err(|_| "radio off")?;
+            println!("wifi-control-check: soak cycle {cycle}: radio off at {} ms", sys::clock() / 1_000_000);
+            dross_rt::thread::sleep(Duration::from_secs(20));
+            let on = sys::clock();
+            c.set_radio(true, Deadline::from_now(Duration::from_secs(30))).map_err(|_| "radio on")?;
+            connected(&mut c, 60)?;
+            let ms = (sys::clock() - on) / 1_000_000;
+            rejoins.push(ms);
+            println!("wifi-control-check: soak cycle {cycle}: rejoined {ms} ms after radio on");
+        }
+        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(end));
+        let s = c.status(d()).map_err(|_| "status")?;
+        println!("wifi-control-check: soak done: {cycle} cycles, rejoins {rejoins:?} ms, link {:?} signal {:?}", s.link, s.signal_dbm);
+        return if s.link == Link::Authorized { Ok(()) } else { Err("not connected at the end") };
+    }
     if b.value("mode") == Some("power") {
         connected(&mut c, 90)?;
         for cycle in 1..=3 {

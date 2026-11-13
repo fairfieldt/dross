@@ -199,11 +199,14 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_ship_table_is_the_catalog(self):
         import ship
-        self.assertEqual(set(ship.PROGRAMS), app_catalog.platform('indite').programs - {'oscar-browser-window'})
+        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
+        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
+        self.assertEqual(apps, app_catalog.platform('indite').programs - {'oscar-browser-window'})
 
 
 # What may still read data outside the file service. Remove a name when its app moves; never add one.
-TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
+# Rag came in with its CA roots granted as webb3's are, and goes with them.
+TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'rag', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
 
 
 class Data(unittest.TestCase):

@@ -166,6 +166,19 @@ def native_gpu_grants(args):
     return ' '.join(grants)
 
 
+def grant_vulkan_driver(conf):
+    """Give the Vulkan driver module (toolchain/driver-module) to each native program granted a gpud connection;
+    programs that start GPU programs pass it on. BusyBox-started Linux programs use Alpine's Mesa instead."""
+    gpu = re.compile(r'@\S+=gpu(\s|$)')
+    granted = [line + ' @module/vulkan-radv=vulkan-driver'
+               if re.match(r'(native|native-check|check) ', line) and not re.match(r'(check|start) busybox ', line)
+               and gpu.search(line) else line
+               for line in conf]
+    # The launcher looks for a shipped bin/VERSION/vulkan-radv before using this one.
+    return [line + ' %vulkan-driver=vulkan-radv' if line.startswith('native oscar-launcher ') and 'vulkan-driver' in line
+            else line for line in granted]
+
+
 def gpu_clients(names):
     """A gpud connection for each program named: init.conf's channels, and gpud's ends of them. A program gets the
     other end as `gpu`, `@NAME=gpu`."""
@@ -733,6 +746,8 @@ def stage(args, mesa, target):
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
     conf = deck_conf(args)
+    conf = grant_vulkan_driver(conf)
+    files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
@@ -792,7 +807,8 @@ def stage_mac(args, mesa, target):
     gpu0 = ['gpu0-sensors'] if bench else ['gpu0-vkcheck'] if args.check else []
     # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
     gpu1 = (['gpu1-sensors', 'gpu1-session', 'gpu1-launcher'] if bench else
-            ['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
+            ['gpu1-vkcheck', 'gpu1-nvkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck',
+             'gpu-sessioncheck']
             if args.check else ['gpu1-session', 'gpu1-launcher'])
     if args.full_check:
         gpu1 += ['gpu1-check-windowd', 'gpu1-check-launcher']
@@ -805,9 +821,11 @@ def stage_mac(args, mesa, target):
     conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
+            'channel tray', 'channel trayview',
             *channels0, *channels1, *full_check_channels(args),
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network' + full_check_views(args),
+                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network '
+                '@trayview=view/tray %rules/tray=files:files,net/connect:network' + full_check_views(args),
             'netservice network',
             'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
             'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
@@ -829,7 +847,9 @@ def stage_mac(args, mesa, target):
     if args.check and not bench:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
-                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6']
+                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6',
+                 # The same checks as a native program, on the RADV driver module.
+                 'native-check oscar-vkcheck-native 0 @gpu1-nvkcheck=gpu']
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
@@ -845,10 +865,16 @@ def stage_mac(args, mesa, target):
                  'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
                  'channel terminal',
                  'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
-                     '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
+                     '@tray=tray @module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                      f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                      f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
-                 launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
+                 launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6"),
+                 # The taskbar's status icons, run as a service so a new build replaces them on the running desktop.
+                 f'service oscar-tray @tray=tray @trayview=services {package_apps.font_grants()}']
+    conf = grant_vulkan_driver(conf)
+    files['vulkan-radv'] = (ROOT / 'toolchain/target/modules/x86_64/vulkan-radv').read_bytes()
+    if args.check and not bench:
+        files['oscar-vkcheck-native'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-vkcheck').read_bytes()
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode()})
     if args.check:
         files['entropy.seed'] = os.urandom(32)

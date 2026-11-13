@@ -399,6 +399,19 @@ impl DmaSpace {
         space.next = first;
         Ok(space)
     }
+    /// A domain a previous run of the same driver handed over (DRIVER-RESTART.md), whose mappings stay live.
+    /// New buffers go at or above `next`, which that run passed along with the domain.
+    #[cfg(target_arch="aarch64")]
+    pub fn adopt(domain: Handle, granule: u64, next: u64) -> sys::Result<Self> {
+        if !granule.is_power_of_two() || !(4096..=2 << 20).contains(&granule) || next % granule != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(Self { domain, next, granule, group: 0, grouped: Vec::new(), live: (0, 0) })
+    }
+    /// Where the next buffer would start, for a handoff.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
     /// Explicit coherent physical DMA, with no device address isolation.
     /// # Safety
     /// Caller controls the bus master exclusively and retains this space until
@@ -559,6 +572,12 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    /// A buffer an earlier run handed over with its domain (`DmaSpace::adopt`): its memory, mapped again for
+    /// this process's CPU. The device mapping at `iova` is unchanged.
+    pub fn adopt(mem: Handle, domain: Handle, iova: u64, len: usize) -> sys::Result<Self> {
+        let ptr = sys::vm_map(mem, 0, len as u64, 0, vm::READ | vm::WRITE)?;
+        Ok(Self { mem, domain, ptr, iova, len })
+    }
     /// Another view of the same memory, which owns nothing.
     pub fn view(&self) -> DmaBuffer {
         DmaBuffer { mem: self.mem, domain: self.domain, ptr: self.ptr, iova: self.iova, len: self.len }
