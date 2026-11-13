@@ -6,6 +6,8 @@ const CLOCK_W: u32 = 64;
 /// Tray icons are 16 pixels square, this far apart.
 const TRAY_STEP: u32 = 22;
 pub const MAX_TRAY_ICONS: usize = 8;
+/// What a press on the clock is reported as, among the tray's presses: no icon has this number.
+pub const CLOCK_PRESS: u32 = u32::MAX;
 
 /// Artwork can be supplied here later without changing either shell surface.
 #[derive(Clone, Default)]
@@ -31,12 +33,20 @@ pub(super) struct Desktop {
     pub selected: usize,
     pub modifier: u8,
     pub minute: Option<u64>,
+    /// Seconds on the OS wall clock, in UTC, as last told.
+    pub seconds: Option<u64>,
+    /// Where the clock is read. None shows UTC.
+    pub zone: Option<crate::timezone::Zone>,
     pub icons: Vec<(Client, AppIcon)>,
     /// Status icons by number, in that order from the left. Only what a machine has is here.
     pub tray: Vec<(u32, alloc::sync::Arc<Canvas>)>,
     pub tray_pressed: Vec<u32>,
     /// Clients whose windows are the tray's panels: above the tray, with no taskbar button.
     pub tray_clients: Vec<Client>,
+    /// Something listens for presses on the clock, to offer its settings.
+    pub clock_pressable: bool,
+    /// Where along the taskbar the last reported press was, so that its panel opens above it.
+    pub tray_anchor: i32,
 }
 fn tray_width(icons: usize) -> u32 {
     TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
@@ -173,6 +183,15 @@ impl Server {
     pub fn take_tray_press(&mut self) -> Option<u32> {
         (!self.desktop.tray_pressed.is_empty()).then(|| self.desktop.tray_pressed.remove(0))
     }
+    /// Whether a press on the clock is reported, as `CLOCK_PRESS` from `take_tray_press`.
+    pub fn set_clock_pressable(&mut self, pressable: bool) {
+        self.desktop.clock_pressable = pressable;
+    }
+    /// Where a tray panel this wide opens: above the last press, inside the screen.
+    pub(super) fn tray_panel_x(&self, frame_w: u32) -> i32 {
+        let most = (self.screen.width() as i32 - frame_w as i32 - 4).max(4);
+        (self.desktop.tray_anchor - frame_w as i32 / 2).clamp(4, most).min((self.screen.width() as i32 - frame_w as i32).max(0))
+    }
     /// This client's windows are the tray's panels: they open above the tray and have no taskbar button.
     pub fn set_tray_client(&mut self, client: Client) {
         if self.desktop.tray_clients.len() < MAX_WINDOWS {
@@ -189,9 +208,21 @@ impl Server {
             .saturating_sub(if self.text_seat.mobile { 0 } else { TASKBAR_H })
     }
 
-    /// Seconds on the OS wall clock. None means the platform has no valid wall clock.
+    /// The time zone the taskbar's clock shows, by its IANA name, summer time included. False, changing nothing, for
+    /// a name that isn't one. Until this is called the clock shows UTC.
+    pub fn set_time_zone(&mut self, name: &str) -> bool {
+        let Some(zone) = crate::timezone::zone(name) else { return false };
+        self.desktop.zone = Some(zone);
+        self.set_wall_time(self.desktop.seconds);
+        true
+    }
+    /// Seconds on the OS wall clock, in UTC. None means the platform has no valid wall clock.
     pub fn set_wall_time(&mut self, seconds: Option<u64>) {
-        let minute = seconds.map(|s| s / 60);
+        self.desktop.seconds = seconds;
+        let minute = seconds.map(|s| {
+            let offset = self.desktop.zone.map_or(0, |zone| zone.offset_at(s as i64));
+            (s as i64 + offset as i64).div_euclid(60).rem_euclid(24 * 60) as u64
+        });
         if self.desktop.minute != minute {
             self.desktop.minute = minute;
             self.damage_desktop();
@@ -309,6 +340,15 @@ impl Server {
                 // A program that's behind misses presses rather than acting on a pile of old ones.
                 if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
                     self.desktop.tray_pressed.push(self.desktop.tray[index].0);
+                    self.desktop.tray_anchor = x;
+                }
+                self.down = down;
+                return true;
+            }
+            if self.desktop.clock_pressable && x >= bounds.w as i32 - CLOCK_W as i32 - 4 {
+                if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
+                    self.desktop.tray_pressed.push(CLOCK_PRESS);
+                    self.desktop.tray_anchor = x;
                 }
                 self.down = down;
                 return true;

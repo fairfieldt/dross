@@ -1,7 +1,11 @@
 //! oscar-tray: the taskbar's status icons. The launcher starts it. Bootstrap: `tray`, its private channel to the
 //! window server (`ICON`, `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power` and `net/connect`; optionally `wifi`, a view holding `wifi/control` alone, asked first;
+//! `wifi/control`, `power`, `net/connect` and `files`; optionally `wifi`, a view holding `wifi/control` alone, asked first;
 //! fonts as `file/NAME`; value `locale`.
+//!
+//! A press on the clock opens the time zone list. What's set there goes to the window server at once (`ZONE`) and
+//! into the user's files (`settings.rs`), from where it's read at the next start; where the files can't be written,
+//! it lasts until then.
 //!
 //! An icon is drawn only while its service answers, so a machine shows what it has: no Wi-Fi service, no Wi-Fi icon.
 //! Services are asked again every few seconds, which is also how one that starts late, or comes back, gets its icon.
@@ -17,8 +21,9 @@ use dross_rt::{
     println,
     protocol::{
         directory::{self, ENDPOINT_RIGHTS},
+        filesystem::{Directory, FileError, open_flags},
         network::Network,
-        schema::{PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
@@ -28,8 +33,10 @@ use oscar_text_native::map_font;
 use oscar_tray::{
     icons, m,
     model::{self, BATTERY_ICON, Battery, WIFI_ICON, WIRED_ICON, Wired},
-    panel::{BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, WIFI_SIZE, Wifi, WifiPanel},
+    panel::{BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE, ZonePanel},
+    settings::{self, Settings},
 };
+use oscar_desktop::{server::CLOCK_PRESS, timezone};
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 use oscar_wifi_control::{Status, client, wire::{Reply, Request}};
@@ -82,9 +89,37 @@ struct Services {
     wifi: Option<WifiService>,
     power: Option<powerd::client::Client>,
     network: Option<Network>,
+    /// The user's files, for the desktop's settings.
+    files: Option<Directory>,
+    /// The files have just been reached, so the settings are to be read.
+    files_new: bool,
     next_connect: u64,
 }
 impl Services {
+    /// The desktop's settings as the user's files have them. None while there are no files to ask.
+    fn settings(&mut self) -> Option<Settings> {
+        let files = self.files.as_mut()?;
+        match files.open(settings::PATH, open_flags::READ, soon(4000)).and_then(|mut file| file.read_to_end(settings::MAX_BYTES, soon(4000))) {
+            Ok(bytes) => Some(Settings::parse(core::str::from_utf8(&bytes).unwrap_or(""))),
+            Err(FileError::NotFound) => Some(Settings::default()),
+            Err(_) => None,
+        }
+    }
+    /// Writes the settings. False where they can't be kept, as on a disk that's read-only.
+    fn save(&mut self, settings: &Settings) -> bool {
+        let Some(files) = self.files.as_mut() else { return false };
+        match files.create_directory(settings::DIRECTORY, soon(4000)) {
+            Ok(()) | Err(FileError::Exists) => {}
+            Err(_) => return false,
+        }
+        files
+            .open(settings::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, soon(4000))
+            .and_then(|mut file| {
+                file.write_all(0, settings.text().as_bytes(), soon(4000))?;
+                file.sync(soon(8000))
+            })
+            .is_ok()
+    }
     fn connect(&mut self) {
         let now = sys::clock();
         if now < self.next_connect {
@@ -106,6 +141,13 @@ impl Services {
             }
         }
         let Some(directory) = self.directory.as_mut().filter(|d| !d.is_retired()) else { return };
+        if self.files.is_none()
+            && let Ok(connection) = directory.connect("files", PROTOCOL_FILES, ENDPOINT_RIGHTS, soon(4000))
+            && let Ok(files) = Directory::new(connection.endpoint)
+        {
+            self.files = Some(files);
+            self.files_new = true;
+        }
         if self.power.is_none()
             && !directory.is_retired()
             // powerd takes no deadline further off than two seconds.
@@ -189,6 +231,7 @@ enum Panel {
     Wifi(WifiPanel),
     Battery(BatteryPanel),
     Network(NetworkPanel),
+    Zone(ZonePanel),
 }
 struct Open {
     icon: u32,
@@ -208,8 +251,24 @@ struct Tray {
     battery: Option<Battery>,
     wired: Option<Wired>,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
+    settings: Settings,
 }
 impl Tray {
+    /// Tells the window server the clock's zone.
+    fn send_zone(&self, name: &str) {
+        let mut message = Vec::from(*b"ZONE");
+        message.extend_from_slice(name.as_bytes());
+        let _ = sys::channel_write(self.tray, &message, &[]);
+    }
+    /// Sets the clock's zone now and for later sessions.
+    fn set_zone(&mut self, name: String) {
+        self.send_zone(&name);
+        self.settings.timezone = Some(name);
+        let settings = self.settings.clone();
+        let kept = self.services.save(&settings);
+        println!("tray: time zone {}{}", settings.timezone.as_deref().unwrap_or(""), if kept { "" } else { ", until restart" });
+    }
+
     fn window(&self, (width, height): (u32, u32), title: oscar_intl::Msg) -> Result<Ui<WindowBackend>, BackendError> {
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         if sys::channel_write(self.tray, b"CONN", &[theirs]).is_err() {
@@ -245,6 +304,13 @@ impl Tray {
                 let panel = BatteryPanel::build(&mut ui);
                 Some(Open { icon, ui, panel: Panel::Battery(panel) })
             }),
+            CLOCK_PRESS => {
+                let current = self.settings.timezone.clone().unwrap_or_else(|| String::from(timezone::DEFAULT));
+                self.window(ZONE_SIZE, m::zone_title()).ok().map(|mut ui| {
+                    let panel = ZonePanel::build(&mut ui, &current);
+                    Open { icon, ui, panel: Panel::Zone(panel) }
+                })
+            }
             WIRED_ICON => self.wired.and_then(|_| {
                 let mut ui = self.window(NETWORK_SIZE, m::network_title()).ok()?;
                 let panel = NetworkPanel::build(&mut ui);
@@ -259,6 +325,19 @@ impl Tray {
     /// Asks every service where things stand, and brings the icons and the open panel up to date.
     fn poll(&mut self) {
         self.services.connect();
+        // The settings are read once the files can be: a zone saved in an earlier session takes over from the default.
+        if core::mem::take(&mut self.services.files_new) {
+            match self.services.settings() {
+                Some(settings) => {
+                    if let Some(name) = &settings.timezone {
+                        self.send_zone(name);
+                        println!("tray: time zone {name}");
+                    }
+                    self.settings = settings;
+                }
+                None => self.services.files = None,
+            }
+        }
         let now = sys::clock();
         // The Wi-Fi panel asks for the status itself, along with everything else it shows.
         self.wifi = match (&mut self.open, &mut self.services.wifi) {
@@ -309,7 +388,7 @@ impl Tray {
                 }
                 None => true,
             },
-            None => false,
+            Some(Open { panel: Panel::Zone(_), .. }) | None => false,
         };
         if gone {
             self.open = None;
@@ -346,6 +425,7 @@ impl Tray {
                             (Panel::Wifi(_), None) => Outcome::Close,
                             (Panel::Battery(panel), _) => panel.handle(event),
                             (Panel::Network(panel), _) => panel.handle(event),
+                            (Panel::Zone(panel), _) => panel.handle(&mut open.ui, event),
                         };
                         close = outcome == Outcome::Close;
                         if matches!(&open.panel, Panel::Wifi(panel) if panel.wants_refresh()) {
@@ -360,6 +440,11 @@ impl Tray {
                 },
             }
             if close {
+                if let Some(Open { panel: Panel::Zone(panel), .. }) = &mut self.open
+                    && let Some(name) = panel.take_chosen()
+                {
+                    self.set_zone(name);
+                }
                 self.open = None;
                 // What the panel changed shows in the icon at once.
                 next_poll = 0;
@@ -395,6 +480,8 @@ fn main(bootstrap: Handle) -> i32 {
             wifi: None,
             power: None,
             network: None,
+            files: None,
+            files_new: false,
             next_connect: 0,
         },
         shown: Shown::default(),
@@ -403,6 +490,7 @@ fn main(bootstrap: Handle) -> i32 {
         battery: None,
         wired: None,
         said: (None, None, None),
+        settings: Settings::default(),
     };
     println!("tray: started");
     tray.run();

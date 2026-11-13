@@ -3,7 +3,8 @@ use oscar_text::TextSystem;
 use oscar_tray::{
     icons,
     model::{self, Battery, Joined, Power, Wired, WifiGlyph},
-    panel::{BatteryPanel, NetworkPanel, Outcome, Wifi, WifiPanel},
+    panel::{BatteryPanel, NetworkPanel, Outcome, Wifi, WifiPanel, ZonePanel},
+    settings::Settings,
 };
 use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
 use oscar_wifi_control::{
@@ -428,4 +429,51 @@ fn print_icons() {
         }
         println!();
     }
+}
+
+#[test]
+fn settings_keep_what_they_do_not_know_and_refuse_a_zone_that_is_not_one() {
+    assert_eq!(Settings::parse(""), Settings::default());
+    let settings = Settings::parse("volume 40\ntimezone Europe/London\n\nsomething new\n");
+    assert_eq!(settings.timezone.as_deref(), Some("Europe/London"));
+    assert_eq!(settings.text(), "timezone Europe/London\nvolume 40\nsomething new\n");
+    assert_eq!(Settings::parse(&settings.text()), settings);
+    assert_eq!(Settings::parse("timezone Mars/Olympus\n").timezone, None);
+    let mut changed = settings.clone();
+    changed.timezone = Some("Asia/Tokyo".into());
+    assert_eq!(changed.text(), "timezone Asia/Tokyo\nvolume 40\nsomething new\n");
+}
+
+#[test]
+fn zone_panel_starts_on_the_zone_in_use_and_sets_the_one_chosen() {
+    let mut ui = window(280, 360);
+    let mut panel = ZonePanel::build(&mut ui, "America/Los_Angeles");
+    ui.frame().unwrap();
+    let list = described(&mut ui).into_iter().find(|i| i.role == Role::List && i.name == "Time zones").unwrap();
+    assert!(list.items.len() > 400);
+    assert_eq!(list.value, "America/Los Angeles", "the one in use is chosen, and shown without underscores");
+    let settle = |ui: &mut Ui<Headless>, panel: &mut ZonePanel| {
+        let mut outcome = Outcome::Stay;
+        loop {
+            let clock = ui.backend().clock;
+            match ui.wait(clock).unwrap() {
+                Event::Timeout => return outcome,
+                event => {
+                    if panel.handle(ui, event) == Outcome::Close {
+                        outcome = Outcome::Close;
+                    }
+                }
+            }
+        }
+    };
+    let london = list.items.iter().position(|item| item.name == "Europe/London").unwrap();
+    ui.invoke(list.id, Action::Choose(london));
+    assert_eq!(settle(&mut ui, &mut panel), Outcome::Stay, "choosing a row sets nothing yet");
+    assert_eq!(panel.take_chosen(), None);
+    let set = described(&mut ui).into_iter().find(|i| i.role == Role::Button && i.name == "Set").unwrap();
+    ui.invoke(set.id, Action::Activate);
+    assert_eq!(settle(&mut ui, &mut panel), Outcome::Close);
+    assert_eq!(panel.take_chosen().as_deref(), Some("Europe/London"));
+    assert_eq!(panel.take_chosen(), None, "once");
+    assert_eq!(panel.handle(&mut ui, Event::WindowFocus(false)), Outcome::Close);
 }

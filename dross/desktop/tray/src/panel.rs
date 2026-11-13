@@ -18,6 +18,7 @@ use oscar_wifi_control::{
 pub const WIFI_SIZE: (u32, u32) = (300, 340);
 pub const BATTERY_SIZE: (u32, u32) = (220, 84);
 pub const NETWORK_SIZE: (u32, u32) = (220, 84);
+pub const ZONE_SIZE: (u32, u32) = (280, 360);
 
 const SECOND: u64 = 1_000_000_000;
 /// How long after one scan the next starts, while the panel is open. Starting one holds a real radio's service, and
@@ -508,6 +509,58 @@ impl NetworkPanel {
         match event {
             Event::CloseRequested | Event::WindowFocus(false) => Outcome::Close,
             _ => Outcome::Stay,
+        }
+    }
+}
+
+/// The clock's time zone: every zone by name, the one in use chosen. Typing a name's first letters finds it.
+pub struct ZonePanel {
+    list: Id<List>,
+    set: Id<Button>,
+    chosen: Option<String>,
+}
+impl ZonePanel {
+    /// A zone's name as it's shown: `America/Los Angeles`.
+    pub fn shown(name: &str) -> String {
+        name.replace('_', " ")
+    }
+    pub fn build<B: Backend>(ui: &mut Ui<B>, current: &str) -> Self {
+        let root = ui.root();
+        let page = ui.add(root, Column::new().padding(8).gap(6));
+        ui.set_flex(page, 1);
+        let view = ui.add(page, Scroll::new().background(ui.theme().paper));
+        ui.set_flex(view, 1);
+        let list = ui.add(view, List::new().label(m::zones()));
+        let rows: Vec<ListRow> = oscar_desktop::timezone::names().map(|name| ListRow::item(name, Self::shown(name))).collect();
+        ui.update(list, |list, cx| {
+            list.set_rows(cx, rows);
+            list.select_key(current);
+            list.ensure_visible(cx, current);
+        });
+        let row = ui.add(page, Row::new().gap(4).at_end());
+        let set = ui.add(row, Button::new(m::zone_set()).default());
+        ui.focus(list);
+        Self { list, set, chosen: None }
+    }
+    /// The zone that was set, once: its IANA name. The panel closes with it.
+    pub fn take_chosen(&mut self) -> Option<String> {
+        self.chosen.take()
+    }
+    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Outcome {
+        match event {
+            Event::CloseRequested | Event::WindowFocus(false) => Outcome::Close,
+            Event::Activated(id) if id == self.set => self.choose(ui),
+            Event::RowActivated(id, _) if id == self.list => self.choose(ui),
+            _ => Outcome::Stay,
+        }
+    }
+    fn choose<B: Backend>(&mut self, ui: &mut Ui<B>) -> Outcome {
+        match ui.get(self.list).and_then(|list| list.selected_key()) {
+            Some(name) => {
+                self.chosen = Some(String::from(name));
+                Outcome::Close
+            }
+            None => Outcome::Stay,
         }
     }
 }

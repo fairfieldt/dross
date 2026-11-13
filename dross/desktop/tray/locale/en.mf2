@@ -31,3 +31,6 @@ network_title = {{Network}}
 wired_connected = {{Connected}}
 wired_disconnected = {{Not connected}}
 wired_address = {{Address {$address}}}
+zone_title = {{Time zone}}
+zones = {{Time zones}}
+zone_set = {{Set}}

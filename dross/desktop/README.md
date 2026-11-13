@@ -46,7 +46,7 @@ external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
 
 The desktop taskbar uses the existing theme, has a tray of status icons on the left, and shows the OS wall clock
-in UTC on the right (or `--:--` when unavailable). Mobile profiles keep their existing navigation. Shared windows
+on the right in local time (or `--:--` when unavailable): `core/src/timezone.rs` holds each zone's current rule, summer time included, the default is America/Los_Angeles, and `%timezone=` on `oscar-session` names another. Mobile profiles keep their existing navigation. Shared windows
 that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
 trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
 
@@ -55,7 +55,8 @@ trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a p
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
 server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
-Icon number 30 is kept for volume. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
+Icon number 30 is kept for volume. A press on the clock lists the time zones; the one set is shown at once and kept
+as `timezone NAME` in `.oscar/settings` in the user's files, where the tray reads it at the next start. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
 focus using real USB input in an isolated QEMU guest. `OSCAR_UI_QEMU_OUT` can name a short output path on hosts
