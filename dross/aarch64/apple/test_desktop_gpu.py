@@ -48,14 +48,14 @@ class GpuCompositor(unittest.TestCase):
 
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
         text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
-        dcpd = line(text, 'native apple-dcpd ')
+        dcpd = line(text, 'service apple-dcpd ')
         self.assertTrue(dcpd.endswith(' %iomfb=1 @scanout=scanout @dcpready=ready'))
         self.assertIn('channel scanout\n', text)
         self.assertIn('channel dcpready\n', text)
         self.assertIn(' @scanout=scanout', line(text, 'native oscar-session '))
         # The session's scanout acquire waits only 2 s; it starts once dcpd serves.
         self.assertLess(text.index('require dcpready 30000 7265616479'), text.index('native oscar-session '))
-        self.assertLess(text.index('native apple-dcpd '), text.index('require dcpready '))
+        self.assertLess(text.index('service apple-dcpd '), text.index('require dcpready '))
 
     def test_gpu_programs_get_the_driver_module_with_their_connections(self):
         text = configure(agx=True, windowd_gpu=True, vkcheck=True, vulkan_driver=True)

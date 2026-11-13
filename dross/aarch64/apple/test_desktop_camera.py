@@ -50,7 +50,6 @@ class Camera(unittest.TestCase):
         self.assertIn('%rules/desktop=camera:camera,camera/status:camera,power:power,files:files', broker)
         self.assertIn(' @camadmin=admin/camera', broker)
         self.assertIn('channel camadmin\n', text)
-        self.assertIn(' @module/oscar-camera-view=module/oscar-camera-view', line(text, 'native oscar-launcher '))
         self.assertNotIn('camera-check', text)
 
     def test_check_gets_one_view_with_the_camera_and_one_without(self):
@@ -72,7 +71,6 @@ class Camera(unittest.TestCase):
         self.assertTrue(line(text, 'native apple-isp ').endswith('=calibration %frames=8 %sessions=2'))
         self.assertNotIn('camadmin', text)
         self.assertNotIn('camera:camera', text)
-        self.assertNotIn('oscar-camera-view', text)
 
     def test_default_desktop_has_no_camera(self):
         text = configure()

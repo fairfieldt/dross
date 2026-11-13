@@ -54,6 +54,15 @@ pub fn initialize(_: &Bootstrap) -> Result<(), String> {
     Err("native Honeykrisp requires AArch64 dross".into())
 }
 
+/// Cumulative time per AGX owner call: `(operation, count, total_ns, max_ns)`.
+#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+pub fn owner_call_timings() -> Vec<(String, u64, u64, u64)> {
+    dross_native_agx::timing::snapshot()
+        .into_iter()
+        .map(|(op, count, total, max)| (format!("{op:?}"), count, total, max))
+        .collect()
+}
+
 pub fn device() -> Option<&'static Device> {
     DEVICE.get().and_then(|result| result.as_ref().ok())
 }

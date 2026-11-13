@@ -23,6 +23,12 @@ const UNMUTE_DVC: u8 = 0x28;
 const TONE_AMPLITUDE: f64 = 0.1;
 /// Continuous model-gated lease length, then a planned stop and kernel cut.
 const LEASE_NS: u64 = 120_000_000_000;
+/// Bounds on how far captures may lag their nominal stamps before the NCO
+/// switches rate (window minimum over LOG_EVERY periods, about 4 s).
+const LATE_HIGH_NS: u64 = 4_000_000;
+const LATE_LOW_NS: u64 = 1_000_000;
+/// Runs after which a timing failure no longer restarts the owner by itself.
+const RECOVERIES: u64 = 20;
 /// The tone plays for this many periods (about 2 s), then silence while the
 /// amplifiers stay active and the model keeps deciding.
 const TONE_PERIODS: u64 = 24;
@@ -169,6 +175,37 @@ impl Service {
     pub fn active(&self) -> bool {
         !self.endpoints.is_empty()
     }
+    /// The streams applications opened through the factory, for the next run of
+    /// this driver: their clients keep the same channel across a restart.
+    /// Queued audio is dropped. Init-wired endpoints are init's to give again.
+    fn take_opened(&mut self) -> alloc::vec::Vec<Handle> {
+        let mut taken = alloc::vec::Vec::new();
+        let mut i = 0;
+        while i < self.endpoints.len() {
+            if self.endpoints[i].2 >= 1 << 32 {
+                let (channel, _, key) = self.endpoints.remove(i);
+                self.mixer.close(key);
+                taken.push(channel.into_raw());
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+    /// Streams and the system volume a previous run handed over.
+    fn adopt(&mut self, volume: audiod::stream::Volume, streams: &[Handle]) {
+        self.mixer.volume = volume;
+        for &h in streams {
+            let key = self.next_key;
+            if self.mixer.open(key).is_ok() {
+                self.next_key += 1;
+                // SAFETY: the previous run moved this stream's server end to this process.
+                self.endpoints.push((unsafe { dross_rt::owned::Channel::from_raw(h) }, audiod::stream::Endpoint::Stream, key));
+            } else {
+                let _ = sys::close(h);
+            }
+        }
+    }
     /// Answer every waiting request without blocking.
     pub fn poll(&mut self) {
         use audiod::stream::{self as st, Endpoint, Request};
@@ -292,11 +329,15 @@ impl Owner {
         playback_descriptor: Handle,
         model: Handle,
         mut service: Service,
-    ) {
+        supervisor: &mut dross_rt::service::Service,
+    ) -> bool {
         use crate::feedback::{self as fb, client::Client};
         // SAFETY: init moved this channel end to this process alone.
         let model = unsafe { dross_rt::owned::Channel::from_raw(model) };
-        let say = |s: &str| dross_rt::println!("audio-lease: {s}");
+        let say = |s: &str| {
+            dross_rt::println!("audio-lease: {s}");
+            false
+        };
         // Authorities.
         let Ok(cd) = Bootstrap::read(cutoff_descriptor) else { return say("cutoff descriptor unreadable") };
         let Some(cutoff) = cd.handle("cutoff") else { return say("no cutoff") };
@@ -321,24 +362,40 @@ impl Owner {
         let (Some(dma), Some(group)) = (pd.handle("dma"), pd.value_u64("dma")) else { return say("no DMA group") };
         let epoch = match sys::audio_cutoff_claim(cutoff) {
             Ok(e) => e,
-            Err(e) => return dross_rt::println!("audio-lease: CLAIM {e:?}"),
+            Err(e) => return say(&alloc::format!("CLAIM {e:?}")),
         };
         let shutdown_pin = self.pinctrl_view + 4 * pins::SHUTDOWN_PIN as u64;
         if r(shutdown_pin, 0) & 1 != 0 {
             return say("AP88 not low");
         }
-        // DMA before ADMAC power: translation is installed while sio_adma is off.
-        let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
-            Ok(s) => s,
-            Err(e) => return dross_rt::println!("audio-lease: DART {e:?}"),
-        };
         let tx_bytes = (sp::PERIOD_BYTES * sp::PERIODS as u64) as usize;
         let rx_bytes = (sense::PERIOD_BYTES * sense::PERIODS as u64) as usize;
-        let (Ok(tx), Ok(rx)) = (
-            space.alloc_with(tx_bytes, dross_abi::dma::READ),
-            space.alloc_with(rx_bytes, dross_abi::dma::WRITE),
-        ) else {
-            return say("DMA buffers failed");
+        // DMA before ADMAC power: translation is installed while sio_adma is off. A
+        // previous run's stop hands over its SIO DART domain and both buffers, which
+        // stay mapped; otherwise this run creates them.
+        let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
+        let (space, tx, rx) = match adopted {
+            Some((space, tx, rx, volume, streams)) => {
+                service.adopt(volume, &streams);
+                dross_rt::println!(
+                    "audio-lease: adopted the previous run's DMA domain and buffers, {} streams, volume {volume:?}",
+                    streams.len()
+                );
+                (space, tx, rx)
+            }
+            None => {
+                let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
+                    Ok(s) => s,
+                    Err(e) => return say(&alloc::format!("DART {e:?}")),
+                };
+                let (Ok(tx), Ok(rx)) = (
+                    space.alloc_with(tx_bytes, dross_abi::dma::READ),
+                    space.alloc_with(rx_bytes, dross_abi::dma::WRITE),
+                ) else {
+                    return say("DMA buffers failed");
+                };
+                (space, tx, rx)
+            }
         };
         unsafe {
             core::ptr::write_bytes(tx.ptr as *mut u8, 0, tx_bytes);
@@ -348,22 +405,29 @@ impl Owner {
         civac(rx.ptr, rx_bytes as u64);
         // Power, clocks and controllers while AP88 is low.
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
-            return dross_rt::println!("audio-lease: AudioDma {e:?}");
+            return say(&alloc::format!("AudioDma {e:?}"));
         }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
-        let Ok(image) = crate::nco::Image::for_j413_rate(sp::NCO_HZ) else { return say("NCO rate") };
-        for (i, v) in image.words().into_iter().enumerate() {
+        let (Ok(nominal), Ok(slow)) =
+            (crate::nco::Image::for_j413_rate(sp::BCLK_HZ), crate::nco::Image::for_j413_rate(sp::NCO_HZ))
+        else {
+            return say("NCO rate");
+        };
+        // Start at the nominal rate; the loop below keeps the captures' lag behind
+        // their nominal stamps between LATE_LOW_NS and LATE_HIGH_NS.
+        for (i, v) in nominal.words().into_iter().enumerate() {
             w(n, 4 + 4 * i as u64, v);
         }
+        let mut nco_slow = false;
         m(n, 0, 1 << 31, 1 << 31);
         for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
             if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
-                return dross_rt::println!("audio-lease: {d:?} {e:?}");
+                return say(&alloc::format!("{d:?} {e:?}"));
             }
         }
         for c in &mut self.controllers {
             if let Err(e) = c.inspect() {
-                return dross_rt::println!("audio-lease: I2C inspect {e:?}");
+                return say(&alloc::format!("I2C inspect {e:?}"));
             }
         }
         // MCA: BE ports, speaker FE1 (TX, clock provider), sense FE2 (RXB, consumer).
@@ -435,7 +499,7 @@ impl Owner {
         // The kernel window.
         let deadline = match sys::audio_cutoff_begin(cutoff, epoch) {
             Ok(d) => d,
-            Err(e) => return dross_rt::println!("audio-lease: BEGIN {e:?}"),
+            Err(e) => return say(&alloc::format!("BEGIN {e:?}")),
         };
         let high = sys::clock();
         dross_rt::println!("audio-lease: window deadline=+{}ns", deadline - high);
@@ -536,7 +600,27 @@ impl Owner {
         let mut min_late = u64::MAX;
         let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
+        let mut stopping = false;
+        // A failure of timing rather than of the speakers (a late decision, a refused
+        // renewal, a fast clock): after the cut this run ends, and init's next run
+        // takes a fresh lease. Faults, dead sense or a model limit keep them off.
+        let mut transient = false;
         loop {
+            if supervisor.stop_requested() {
+                // Init restarts or replaces this driver: silence first, then the cut.
+                say("stop requested: muting the amplifiers and cutting AP88");
+                for &(bus, address) in &AMPS {
+                    let mut delay = |ms: u64| sleep(ms);
+                    let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                        (&mut self.controllers[bus], &mut delay);
+                    let _ = codec::set_volume(&mut a, address, codec::DVC_MUTE);
+                }
+                if let Err(e) = sys::audio_cutoff_revoke(cutoff, epoch) {
+                    dross_rt::println!("audio-lease: REVOKE {e:?}; the deadline cuts AP88");
+                }
+                stopping = true;
+                break;
+            }
             let now = sys::clock();
             if r(shutdown_pin, 0) & 1 == 0 {
                 dross_rt::println!(
@@ -579,6 +663,7 @@ impl Owner {
                 min_late = min_late.min(detected.saturating_sub(nominal_end));
                 if early > 30_000_000 {
                     dross_rt::println!("audio-lease: sample clock {early} ns ahead of nominal at period {}; no renewal", k + 1);
+                    transient |= renewing;
                     renewing = false;
                     continue;
                 }
@@ -638,6 +723,23 @@ impl Owner {
                     dross_rt::println!(
                         "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
                     );
+                    // Rate-match the sample clock to the system clock: each stamp is
+                    // nominal, so a lag that only grew (slow clock) would reach the
+                    // model's decision budget (then 20 ms) after about two hours, and a lead
+                    // (fast clock) the 30 ms bound after about six. The rate words
+                    // change in place; the divider and enable stay as they are.
+                    let switch = if nco_slow { min_late > LATE_HIGH_NS } else { min_late < LATE_LOW_NS };
+                    if switch {
+                        nco_slow = !nco_slow;
+                        let image = if nco_slow { slow } else { nominal };
+                        for (i, v) in image.words().into_iter().enumerate().take(3) {
+                            w(n, 4 + 4 * i as u64, v);
+                        }
+                        dross_rt::println!(
+                            "audio-lease: period {k} NCO {} (lag {min_late} ns)",
+                            if nco_slow { "trimmed slow" } else { "back to nominal" }
+                        );
+                    }
                     min_late = u64::MAX;
                 }
                 if verbose { dross_rt::println!(
@@ -651,8 +753,9 @@ impl Owner {
                     other => {
                         dross_rt::println!(
                             "audio-lease: no renewal at period {k} (model {:?}, live {sensed}, faulted {faulted}, gains {gain_mask:#x}, republish {republished:?}); muting, kernel cut follows",
-                            other.map(|d| d.0.attenuation_mb)
+                            other.as_ref().map(|d| d.0.attenuation_mb)
                         );
+                        transient |= renewing && other.is_err() && sensed && !faulted && gain_mask == 15;
                         renewing = false;
                         for &(bus, address) in &AMPS {
                             let mut delay = |ms: u64| sleep(ms);
@@ -681,6 +784,7 @@ impl Owner {
                     }
                     Err(e) => {
                         dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
+                        transient |= renewing;
                         renewing = false;
                         continue;
                     }
@@ -745,13 +849,92 @@ impl Owner {
         w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
-        say("transport stopped; buffers and domain retained");
-        // No speaker path any more: close every application endpoint so clients
-        // see PeerClosed rather than a service that stops answering.
-        drop(service);
-        let _retained = (space, tx, rx, client, model);
-        loop {
-            sleep(1000)
+        // As Linux's terminate_all: stopped channels also drop their rings.
+        for ch in [sp::CHANNEL, sense::CHANNEL] {
+            w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
+            w(admac + ad::chan(ch), ad::CTL, 0);
         }
+        say("transport stopped; buffers and domain retained");
+        let _retained = (client, model);
+        // A stop hands the applications' streams to the next run. After a protection
+        // failure there is no speaker path: close them so clients see PeerClosed rather
+        // than a service that stops answering, and wait for init to ask for a stop.
+        let recover = transient && serving && supervisor.supervised() && supervisor.start() < RECOVERIES;
+        if recover {
+            say("timing failure: ending this run for a fresh lease");
+        }
+        let streams = if stopping || recover { service.take_opened() } else { alloc::vec::Vec::new() };
+        let volume = service.mixer.volume;
+        drop(service);
+        while !stopping && !recover {
+            sleep(1000);
+            stopping = supervisor.stop_requested();
+        }
+        // Let the last bursts land, then hand the still-mapped domain and buffers on.
+        sleep(5);
+        match handover::give(supervisor, &space, &tx, &rx, volume, &streams) {
+            Ok(()) => say("stopped; DMA domain and buffers handed to the next run"),
+            Err(e) => say(&alloc::format!("stopped without a handoff: {e:?}")),
+        };
+        true
+    }
+}
+
+/// What a stopping run leaves the next: the SIO DART domain (its mappings stay live)
+/// and the two buffers, with their device addresses.
+mod handover {
+    use dross_rt::{Handle, pci::{DmaBuffer, DmaSpace}, service::{Handoff, Service}, sys};
+    use audiod::stream::Volume;
+    use dross_abi::vm;
+    extern crate alloc;
+    const MAGIC: &[u8; 16] = b"j413-audio-dma-2";
+    const GRANULE: u64 = 16384;
+
+    pub fn encode(next: u64, tx: (u64, u64), rx: (u64, u64), volume: Volume) -> [u8; 58] {
+        let mut b = [0u8; 58];
+        b[..16].copy_from_slice(MAGIC);
+        for (i, v) in [next, tx.0, tx.1, rx.0, rx.1].into_iter().enumerate() {
+            b[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        b[56] = volume.level;
+        b[57] = volume.muted as u8;
+        b
+    }
+    /// (next, tx iova/len, rx iova/len), if the bytes are this driver's and the sizes match.
+    pub fn decode(b: &[u8], tx_len: u64, rx_len: u64) -> Option<(u64, (u64, u64), (u64, u64), Volume)> {
+        if b.len() != 58 || &b[..16] != MAGIC || b[56] > 100 || b[57] > 1 {
+            return None;
+        }
+        let volume = Volume { level: b[56], muted: b[57] == 1 };
+        let v = |i: usize| u64::from_le_bytes(b[16 + 8 * i..24 + 8 * i].try_into().unwrap());
+        let (next, tx, rx) = (v(0), (v(1), v(2)), (v(3), v(4)));
+        (tx.1 == tx_len.next_multiple_of(GRANULE) && rx.1 == rx_len.next_multiple_of(GRANULE)).then_some((next, tx, rx, volume))
+    }
+    pub fn give(
+        s: &Service,
+        space: &DmaSpace,
+        tx: &DmaBuffer,
+        rx: &DmaBuffer,
+        volume: Volume,
+        streams: &[Handle],
+    ) -> Result<(), dross_abi::Error> {
+        let bytes = encode(space.next(), (tx.iova, tx.len as u64), (rx.iova, rx.len as u64), volume);
+        let mut handles = alloc::vec![space.domain(), tx.mem, rx.mem];
+        handles.extend_from_slice(streams);
+        s.stopped(&bytes, &handles)
+    }
+    /// The domain and buffers, then the system volume and the applications' streams.
+    pub fn adopt(
+        h: &Handoff,
+        tx_bytes: usize,
+        rx_bytes: usize,
+    ) -> Option<(DmaSpace, DmaBuffer, DmaBuffer, Volume, alloc::vec::Vec<Handle>)> {
+        let (next, tx, rx, volume) = decode(&h.bytes, tx_bytes as u64, rx_bytes as u64)?;
+        let [domain, tx_mem, rx_mem, ref streams @ ..] = h.handles[..] else { return None };
+        let view = |mem: Handle, (iova, len): (u64, u64)| {
+            let ptr = sys::vm_map(mem, 0, len, 0, vm::READ | vm::WRITE).ok()?;
+            Some(DmaBuffer { mem, domain, ptr, iova, len: len as usize })
+        };
+        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?, volume, streams.to_vec()))
     }
 }

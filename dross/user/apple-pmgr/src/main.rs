@@ -45,6 +45,9 @@ impl Registers for Mmio {
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("PMGR owner bootstrap");
+    // Under an init `service` line a stop just exits: the forced-on domains stay
+    // on in hardware, and the next run claims the page again (DRIVER-RESTART.md).
+    let service = dross_rt::service::Service::from(&b);
     let hardware =
         Bootstrap::read(b.handle("hardware").expect("PMGR capsule")).expect("PMGR inventory");
     assert!(
@@ -102,10 +105,15 @@ fn main(boot: Handle) -> i32 {
     }
 
     println!("apple-pmgr: fixed I2C/PCIe domains; force-on only");
-    if let Some(ready) = b.handle("ready") {
+    // Init waits for `ready` once, at boot; a restart does not announce again.
+    if let Some(ready) = b.handle("ready").filter(|_| service.start() <= 1) {
         sys::channel_write(ready, b"ready", &[]).expect("PMGR ready");
     }
     loop {
+        if service.stop_requested() {
+            println!("apple-pmgr: stopping for a restart; domains stay on");
+            return 0;
+        }
         if let Some(session) = muted_session.as_mut() {
             session.poll(&mut engine);
         }

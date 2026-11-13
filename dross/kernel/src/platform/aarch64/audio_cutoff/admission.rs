@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Proposed preallocated, single-use control incarnation. Kernel handle/process
-//! hooks supply identities; none of these values is accepted from userspace.
+//! Preallocated control incarnations. Kernel handle/process hooks supply
+//! identities; none of these values is accepted from userspace. An incarnation
+//! is single-use; a new one may begin only after the previous one is retired:
+//! closed by its owner's loss and its cut proven low under the Gate (`retire`).
 //! Publish the candidate key while handles.lock still excludes removal, then
 //! release existing locks before entering Gate. A closing tombstone is never
 //! cleared, including when no core Epoch has been published yet.
@@ -26,6 +28,8 @@ const RESERVING: u8 = 1;
 const PENDING: u8 = 2;
 const ACTIVE: u8 = 3;
 const CLOSED: u8 = 4;
+/// Closed, and its cut proven low: a new claim may start the next incarnation.
+const RETIRED: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     pub lease: u64,
@@ -78,9 +82,19 @@ impl Admission {
         if !key.valid() {
             return Err(Error::Owner);
         }
-        self.stage
+        if self
+            .stage
             .compare_exchange(NEVER, RESERVING, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Error::Closed)?;
+            .is_err()
+        {
+            self.stage
+                .compare_exchange(RETIRED, RESERVING, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| Error::Closed)?;
+            // A fresh incarnation: no published epoch until prepare, not closing.
+            // Stale callbacks still carry the retired key and cannot match.
+            self.epoch.store(0, Ordering::Release);
+            self.closing.store(false, Ordering::Release);
+        }
         // Private no-op in native code; tests interleave permanent process death at
         // the exact unpublished-identity boundary rather than guessing scheduling.
         after_reserve();
@@ -113,7 +127,7 @@ impl Admission {
     /// Immediate admission linearization, before waiting for Gate. This does NOT
     /// mean physical low completed. Close/death then waits for close_under_gate.
     pub fn mark_lost(&self, key: Key) -> bool {
-        if !self.matches(key) {
+        if !self.matches(key) || self.stage.load(Ordering::Acquire) == RETIRED {
             return false;
         }
         self.closing.store(true, Ordering::Release);
@@ -121,7 +135,7 @@ impl Admission {
         true
     }
     pub fn mark_principal_dying(&self, principal: u64) -> bool {
-        if self.stage.load(Ordering::Acquire) < PENDING
+        if !(PENDING..=CLOSED).contains(&self.stage.load(Ordering::Acquire))
             || self.principal.load(Ordering::Relaxed) != principal
         {
             return false;
@@ -129,6 +143,15 @@ impl Admission {
         self.closing.store(true, Ordering::Release);
         self.stage.store(CLOSED, Ordering::Release);
         true
+    }
+    /// Under the Gate, after close_under_gate for `key` and with the cut proven
+    /// low by the caller. Only a closed incarnation of exactly this key retires.
+    pub fn retire(&self, key: Key) -> bool {
+        self.matches(key)
+            && self
+                .stage
+                .compare_exchange(CLOSED, RETIRED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
     fn open_claim(&self, claim: Claim) -> bool {
         self.matches(claim.key)
@@ -287,6 +310,30 @@ mod tests {
                 slot: 31,
             },
         )
+    }
+    #[test]
+    fn a_retired_incarnation_admits_one_fresh_claim_and_ignores_stale_callbacks() {
+        let (a, mut c, mut io, k) = setup();
+        let lease = a.prepare(a.begin_claim(k).unwrap(), &mut c, &mut io, || false).unwrap();
+        // Not retirable while live, nor before its close completed.
+        assert!(!a.retire(k));
+        assert!(a.begin_claim(Key { principal: 12, ..k }).is_err());
+        assert!(a.close_under_gate(k, &mut c, &mut io).unwrap());
+        assert!(!io.high);
+        assert!(!a.retire(Key { slot: 32, ..k }));
+        assert!(a.retire(k));
+        assert!(!a.retire(k));
+        // The old owner's late close/death cannot close the next incarnation.
+        let next = Key { principal: 12, ..k };
+        let claim = a.begin_claim(next).unwrap();
+        assert!(!a.mark_lost(k));
+        assert!(!a.mark_principal_dying(11));
+        assert_eq!(a.published_epoch(next), Some(0));
+        let second = a.prepare(claim, &mut c, &mut io, || false).unwrap();
+        assert!(second.epoch.raw() > lease.epoch.raw());
+        assert!(a.valid(second) && !a.valid(lease));
+        // Only one claim per retirement.
+        assert!(a.begin_claim(Key { principal: 13, ..k }).is_err());
     }
     #[test]
     fn close_in_claim_gap_is_permanent_without_needing_an_epoch() {

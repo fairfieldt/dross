@@ -15,7 +15,9 @@ use dross_rt::{
     bootstrap::Bootstrap,
     deadline::Duration,
     pci::{DmaBuffer, DmaSpace},
-    println, sys,
+    println,
+    service::{self, Service},
+    sys,
 };
 dross_rt::main!(main);
 mod iomfb;
@@ -83,11 +85,17 @@ impl Dcp {
     }
 }
 
-fn run(b: &Bootstrap) -> Result<()> {
+/// Which handoff layout this build writes and reads.
+const HANDOFF: u64 = 1;
+
+fn run(b: &Bootstrap, service: &mut Service) -> Result<()> {
     let asc = map(b, "asc");
     let mailbox = map(b, "mailbox");
     if io::read32(asc + 0x44) & 16 == 0 {
         return Err("DCP is not running; there is no session to adopt");
+    }
+    if let Some(handoff) = service.handoff() {
+        return resume(b, service, mailbox, &handoff);
     }
     let space = DmaSpace::platform_at(
         b.handle("dma").ok_or("DCP DMA authority")?,
@@ -116,14 +124,121 @@ fn run(b: &Bootstrap) -> Result<()> {
         pause();
     }
     println!("dcp: RTKit awake");
-    run_iomfb(&mut dcp, b)
+    run_iomfb(&mut dcp, b, service)
 }
 
-/// Drive the panel through the IOMFB endpoint: modes, swaps with completion,
-/// and the backlight.
-fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
-    let display = iomfb::Iomfb::start(dcp, b)?;
-    let mode = *apple_dcp::dict::best(&display.modes).ok_or("no panel mode")?;
+/// Carry on with the session an earlier run of this service handed over: the DCP is awake, IOMFB started and
+/// in its mode, and the surface the window server draws into stays where it is.
+fn resume(b: &Bootstrap, service: &Service, mailbox: u64, handoff: &service::Handoff) -> Result<()> {
+    let mut r = service::Reader::new(handoff);
+    if r.u64() != Some(HANDOFF) {
+        return Err("a handoff from another build of apple-dcpd");
+    }
+    let next = r.u64().ok_or("short handoff")?;
+    let domain = r.handle().ok_or("short handoff")?;
+    let space = DmaSpace::adopt(domain, 16384, next).map_err(|_| "DCP DMA space from the handoff")?;
+    let mut rt = Rtkit::new(mailbox, Some(space), (0, u64::MAX));
+    rt.syslog = true;
+    // Awake since the first run woke it.
+    (rt.ap, rt.iop) = (0x20, 0x20);
+    let mut dcp = Dcp { rt, iomfb: alloc::collections::VecDeque::new() };
+    let display = iomfb::Iomfb::resume(&mut r, b).ok_or("short IOMFB handoff")?;
+    let surface = match r.u64().ok_or("short handoff")? {
+        0 => None,
+        _ => {
+            let (iova, len) = (r.u64().ok_or("short handoff")?, r.u64().ok_or("short handoff")? as usize);
+            let (memory, domain) = (r.handle().ok_or("short handoff")?, r.handle().ok_or("short handoff")?);
+            let buffer = DmaBuffer::adopt(memory, domain, iova, len).map_err(|_| "surface mapping")?;
+            Some(Surface { buffer, domain })
+        }
+    };
+    let held = r.u64().ok_or("short handoff")? != 0;
+    let frame = r.u64().ok_or("short handoff")? as u32;
+    let cleared = r.u64().ok_or("short handoff")? != 0;
+    if !r.done() {
+        return Err("a handoff longer than this build reads");
+    }
+    let mode = display.modes[0];
+    let mut out = output(b, display, &mode);
+    (out.surface, out.session, out.cleared) = (surface, scanout::Session::resumed(held, frame), cleared);
+    println!("dcp: resumed run {}: frame {frame}, scanout {}", service.start(), if held { "held" } else { "free" });
+    serve_forever(&mut dcp, b, &mut out, service)
+}
+
+/// Answer powerd (powerd::participant): on a quiesce the panel goes black with its backlight off; on a resume
+/// the shown surface and backlight come back. A failed quiesce is refused, which aborts the suspend.
+fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
+    use powerd::participant::{Kind, Reply, Request, Status, BYTES};
+    let mut bytes = [0u8; BYTES + 1];
+    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut [], 0) else { return };
+    let Some(request) = Request::decode(&bytes[..n], nh, sys::clock()) else {
+        println!("dcp: power request refused: not one powerd sends");
+        return;
+    };
+    let status = match request.kind {
+        Kind::Quiesce if out.suspended.is_some() => Status::Done,
+        Kind::Quiesce => {
+            // Restore the level the panel had, as the DCP last reported it.
+            let level = out.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
+                (nits as u64 / out.display.scale.max(1)) as u32
+            }).clamp(1, apple_dcp::iomfb::backlight::MAX);
+            match out.display.swap(dcp, None, true, Some(apple_dcp::iomfb::backlight::dac(0))) {
+                Ok(_) => {
+                    out.suspended = Some(level);
+                    println!("dcp: display off for suspend (backlight {level} to restore)");
+                    Status::Done
+                }
+                Err(error) => {
+                    println!("dcp: display off for suspend failed: {error}");
+                    Status::Refused
+                }
+            }
+        }
+        Kind::Resume => match wake(dcp, out) {
+            Ok(()) => Status::Done,
+            Err(error) => {
+                println!("dcp: display on after suspend failed: {error}");
+                Status::Refused
+            }
+        },
+    };
+    let _ = sys::channel_write(ch, &Reply { status, epoch: request.epoch }.encode(), &[]);
+}
+
+/// Light the panel after a suspend: the window server's surface if it holds scanout, else the firmware's.
+fn wake(dcp: &mut Dcp, out: &mut Output) -> Result<()> {
+    let Some(level) = out.suspended else { return Ok(()) };
+    out.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
+    let result = if out.session.held() && out.surface.is_some() { out.present(dcp) } else { out.restore(dcp) };
+    out.suspended = None;
+    if result.is_ok() {
+        println!("dcp: display on after suspend");
+    }
+    result
+}
+
+/// Leave the running session to the next run: everything the DCP holds or uses goes over, untouched.
+fn hand_over(dcp: &Dcp, out: &Output, service: &Service) -> Result<()> {
+    let (domain, next) = dcp.rt.space().ok_or("no DCP DMA space")?;
+    let mut w = service::Writer::default();
+    w.u64(HANDOFF).u64(next).handle(domain);
+    out.display.hand_over(&mut w);
+    match &out.surface {
+        Some(surface) => {
+            w.u64(1).u64(surface.buffer.iova).u64(surface.buffer.len as u64);
+            w.handle(surface.buffer.mem).handle(surface.domain);
+        }
+        None => {
+            w.u64(0);
+        }
+    }
+    w.u64(out.session.held() as u64).u64(out.session.frame() as u64).u64(out.cleared as u64);
+    service.stopped(&w.bytes, &w.handles).map_err(|_| "handoff refused")?;
+    println!("dcp: stopped; {} bytes and {} handles handed over", w.bytes.len(), w.handles.len());
+    Ok(())
+}
+
+fn output(b: &Bootstrap, display: iomfb::Iomfb, mode: &apple_dcp::dict::Mode) -> Output {
     let boot = Boot::from(b);
     // The window server draws at the firmware framebuffer's size, which on
     // J413 leaves out the rows beside the notch; the panel mode does not.
@@ -134,7 +249,7 @@ fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
         .value_u64("brightness")
         .filter(|&level| level <= apple_dcp::iomfb::backlight::MAX as u64)
         .map(|level| apple_dcp::iomfb::backlight::dac(level as u32));
-    let mut out = Output {
+    Output {
         surface: None,
         boot,
         session: scanout::Session::default(),
@@ -144,7 +259,16 @@ fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
         brightness,
         panel_height: mode.height,
         cleared: false,
-    };
+        suspended: None,
+    }
+}
+
+/// Drive the panel through the IOMFB endpoint: modes, swaps with completion,
+/// and the backlight.
+fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap, service: &Service) -> Result<()> {
+    let display = iomfb::Iomfb::start(dcp, b)?;
+    let mode = *apple_dcp::dict::best(&display.modes).ok_or("no panel mode")?;
+    let mut out = output(b, display, &mode);
     if out.boot.is_none() {
         println!("dcp: no firmware surface to restore; scanout stays with the firmware");
     }
@@ -154,12 +278,12 @@ fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
     {
         test_pattern(dcp, b, &mut out, ms)?;
     }
-    serve_forever(dcp, b, &mut out)
+    serve_forever(dcp, b, &mut out, service)
 }
 
 /// Serve the window server's scanout channel, if there is one, for as long as
 /// the service lives, keeping the DCP session and its buffers.
-fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output) -> Result<()> {
+fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Service) -> Result<()> {
     println!("dcp: ready");
     // Init may hold the window server until scanout is served: its acquire
     // waits only 2 s, and starting the DCP can take longer.
@@ -168,8 +292,26 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output) -> Result<()> {
     }
     let mut channel = b.handle("scanout");
     let mut view = b.handle("view");
+    let power = b.handle("power-participant");
+    let mut stopping = false;
     loop {
         out.pump(dcp)?;
+        // Asked to stop: hand over once nothing of ours is in flight. Requests wait in their channels meanwhile.
+        stopping |= service.stop_requested();
+        if stopping && out.display.idle() && dcp.iomfb.is_empty() {
+            // The next run starts awake: light the panel again first.
+            if out.suspended.is_some() {
+                let _ = wake(dcp, out);
+            }
+            return hand_over(dcp, out, service);
+        }
+        if let Some(ch) = power.filter(|_| !stopping) {
+            serve_power(dcp, out, ch);
+        }
+        if stopping {
+            pause();
+            continue;
+        }
         if let Some(ch) = view {
             if !serve_view(out, ch) {
                 let _ = sys::close(ch);
@@ -223,6 +365,8 @@ impl Boot {
 /// DCP's and the display pipe's DARTs, as m1n1 maps its framebuffer.
 struct Surface {
     buffer: DmaBuffer,
+    /// The display pipe's domain, which maps `buffer` for scanout.
+    domain: Handle,
 }
 
 struct Output {
@@ -238,6 +382,9 @@ struct Output {
     panel_height: u32,
     /// Whether the first swap has cleared the other surfaces.
     cleared: bool,
+    /// While powerd has the machine suspended (lid closed): the backlight level to restore. Presents are answered
+    /// without a swap meanwhile, so the panel stays dark.
+    suspended: Option<u32>,
 }
 impl Output {
     fn surface(&mut self, dcp: &mut Dcp, b: &Bootstrap) -> Result<&Surface> {
@@ -273,7 +420,7 @@ impl Output {
             );
             // The display may read this for as long as the service lives:
             // the domain and buffer are never released.
-            self.surface = Some(Surface { buffer });
+            self.surface = Some(Surface { buffer, domain });
         }
         Ok(self.surface.as_ref().unwrap())
     }
@@ -453,7 +600,7 @@ fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle) -> Result<b
             }
         }
         scanout::Step::Present => {
-            let result = out.present(dcp);
+            let result = if out.suspended.is_some() { Ok(()) } else { out.present(dcp) };
             if let Err(error) = result {
                 println!("dcp: present: {error}");
             }
@@ -536,7 +683,8 @@ fn test_pattern(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ms: u64) -> Resu
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("DCP bootstrap");
-    match run(&b) {
+    let mut service = Service::from(&b);
+    match run(&b, &mut service) {
         Ok(()) => 0,
         Err(error) => {
             println!("dcp: {error}");

@@ -39,6 +39,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
     }
+    // The status tray's channel, whose other end init gives each run of the tray (windowd.rs, TRAY_CLEAR).
+    if let Some(tray) = b.handle("tray") {
+        wb = wb.handle("tray", tray);
+    }
     // A test's channel for pictures of the screen (`oscar-screenshot`).
     if let Some(screenshot) = b.handle("screenshot") {
         wb = wb.handle("screenshot", screenshot);

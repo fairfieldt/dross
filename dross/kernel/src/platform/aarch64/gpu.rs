@@ -173,9 +173,9 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             (regs.next().is_none()
                 && reg.starting_address as u64 == 0x206408000
                 && reg.size.is_some_and(|size| size >= 4096))
-            .then_some(reg)
+            .then_some((reg, super::devices::interrupt_named(&node, "recv-not-empty")))
         });
-    let Some(mailbox) = mailbox else {
+    let Some((mailbox, mailbox_irq)) = mailbox else {
         crate::println!("agx: unexpected ASC mailbox binding");
         return;
     };
@@ -236,6 +236,17 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             kind: Kind::Physical,
             base,
             size: 4096,
+        }))));
+    }
+    // The firmware's messages to the owner, completions included, raise this
+    // level interrupt while the inbox holds any; the owner waits on it instead
+    // of polling. Without it the owner keeps polling.
+    if let Some(irq) = mailbox_irq {
+        description.push_str(&format!("@mailbox-irq\nmailbox-irq {irq}\n"));
+        grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+            kind: Kind::Irq,
+            base: irq as u64,
+            size: 1,
         }))));
     }
     // Query pages are read-only Memory, not writable SGX or global

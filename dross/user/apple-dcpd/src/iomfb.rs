@@ -10,7 +10,7 @@ use apple_dcp::{
     iomfb::{self, Context, Event, Method, Rpc, Surface, callback, request},
 };
 use dross_abi::dma;
-use dross_rt::{Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, service, sys};
 
 /// A display register the DCP asks for by index, and where iBoot's tables
 /// already map it for the DCP (zero if they don't).
@@ -52,6 +52,14 @@ pub struct Iomfb {
     pub completions: u64,
 }
 
+/// The display registers the DCP may ask for, from the service's values.
+fn registers(b: &Bootstrap) -> [Option<Register>; 5] {
+    core::array::from_fn(|n| {
+        let value = |key: &str| b.value_u64(&alloc::format!("disp-{n}-{key}"));
+        Some(Register { base: value("base")?, size: value("size")?, iova: value("iova")? })
+    })
+}
+
 impl Iomfb {
     fn shared(&self) -> Shared<'_> {
         Shared(&self.shm)
@@ -78,17 +86,92 @@ impl Iomfb {
         bytes
     }
 
+    /// True between commands and swaps: nothing of ours is waiting on the DCP, so the session can be handed over.
+    pub fn idle(&self) -> bool {
+        !self.rpc.busy() && self.submitted.is_none()
+    }
+
+    /// What the next run needs to carry on with the running session: the shared memory, the buffers the DCP
+    /// was given (which it keeps using), the PIODMA domain and where the session stands. Call only when idle.
+    pub fn hand_over(&self, w: &mut service::Writer) {
+        w.u64(self.shm.iova).u64(self.shm.len as u64).handle(self.shm.mem);
+        w.u64(self.buffers.len() as u64);
+        for (descriptor, buffer) in &self.buffers {
+            w.u64(*descriptor as u64).u64(buffer.iova).u64(buffer.len as u64).handle(buffer.mem);
+        }
+        match self.piodma {
+            Some(domain) => w.u64(1).handle(domain),
+            None => w.u64(0),
+        };
+        let mode = dict::best(&self.modes).copied().unwrap_or_default();
+        w.u64(mode.id as u64).u64(mode.color as u64).u64(mode.width as u64).u64(mode.height as u64);
+        w.u64(mode.refresh as u64).u64(mode.score as u64);
+        w.u64(self.descriptors as u64).u64(self.scale).u64(self.nits.map_or(u64::MAX, |n| n as u64));
+        w.u64(self.mode_set.map_or(u64::MAX, |m| m as u64)).u64(self.completed as u64).u64(self.completions);
+    }
+
+    /// The session an earlier run handed over (`hand_over`), on a DCP that is already started, powered and
+    /// in its mode. None if the handoff is not one this build reads.
+    pub fn resume(r: &mut service::Reader, b: &Bootstrap) -> Option<Self> {
+        let domain = |r: &mut service::Reader| -> Option<(u64, usize, Handle)> {
+            Some((r.u64()?, usize::try_from(r.u64()?).ok()?, r.handle()?))
+        };
+        let (iova, len, mem) = domain(r)?;
+        // DmaBuffer::adopt needs the domain only to describe the buffer; the DCP's own is already mapped.
+        let shm = DmaBuffer::adopt(mem, Handle(0), iova, len).ok()?;
+        let mut buffers = Vec::new();
+        for _ in 0..r.u64()? {
+            let descriptor = u32::try_from(r.u64()?).ok()?;
+            let (iova, len, mem) = domain(r)?;
+            buffers.push((descriptor, DmaBuffer::adopt(mem, Handle(0), iova, len).ok()?));
+        }
+        let piodma = if r.u64()? == 1 { Some(r.handle()?) } else { None };
+        let small = |v: u64| u32::try_from(v).ok();
+        let mode = dict::Mode {
+            id: small(r.u64()?)?,
+            color: small(r.u64()?)?,
+            width: small(r.u64()?)?,
+            height: small(r.u64()?)?,
+            refresh: small(r.u64()?)?,
+            score: r.u64()? as i64,
+        };
+        let descriptors = small(r.u64()?)?;
+        let scale = r.u64()?;
+        let nits = small(r.u64()?);
+        let mode_set = small(r.u64()?);
+        let completed = small(r.u64()?)?;
+        let completions = r.u64()?;
+        Some(Self {
+            shm,
+            rpc: Rpc::default(),
+            registers: registers(b),
+            buffers,
+            piodma,
+            piodma_device: b.handle("piodma-dma").zip(b.value_u64("piodma-device")),
+            descriptors,
+            chunks: Vec::new(),
+            modes: vec![mode],
+            scale,
+            nits,
+            started: true,
+            powered: true,
+            mode_set,
+            mode_state: mode_set,
+            swap: None,
+            submitted: None,
+            failed: None,
+            completed,
+            completions,
+        })
+    }
+
     /// Start the endpoint and run it through boot, start and power-on, then
     /// set the panel's best mode.
     pub fn start(dcp: &mut Dcp, b: &Bootstrap) -> Result<Self> {
-        let mut registers = [None; 5];
-        for (n, slot) in registers.iter_mut().enumerate() {
-            let value = |key: &str| b.value_u64(&alloc::format!("disp-{n}-{key}"));
-            if let (Some(base), Some(size), Some(iova)) =
-                (value("base"), value("size"), value("iova"))
-            {
+        let registers = registers(b);
+        for (n, register) in registers.iter().enumerate() {
+            if let Some(Register { base, size, iova }) = register {
                 println!("dcp: display register {n}: {base:#x}+{size:#x} at {iova:#x}");
-                *slot = Some(Register { base, size, iova });
             }
         }
         let shm = dcp.rt.allocate(iomfb::SHMEM, dma::READ | dma::WRITE);

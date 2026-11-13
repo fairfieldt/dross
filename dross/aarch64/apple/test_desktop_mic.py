@@ -19,6 +19,7 @@ native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
 native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot
 '''
@@ -59,20 +60,24 @@ class Mic(unittest.TestCase):
 
     def test_speakers_wifi_and_microphones_together_keep_every_rule_and_owner(self):
         # The daily-driver image has all three. Power, Wi-Fi and the microphone each edit the broker line;
-        # speaker audio reaches the launcher by its own channels and leaves the broker alone.
+        # speaker audio reaches the launcher and the tray by their own channels and leaves the broker alone.
         text = configure(audio=True, wifi=True, mic=True)
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
         self.assertEqual(rules, ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files'])
         for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
             self.assertEqual(broker.split().count(word), 1, word)
-        for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'native apple-pcie-link ']:
+        for owner in ['native apple-aop ', 'service apple-audio ', 'service dross-speaker-model ', 'service apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
         launcher = next(l for l in text.splitlines() if l.startswith('native oscar-launcher '))
-        self.assertIn(' @audiofactory=audio @audiocontrol=volume', launcher)
-        # Two move-only capsules, each to its one owner.
+        self.assertIn(' @audiofactory=audio', launcher)
+        self.assertNotIn('@audiocontrol', launcher)
+        tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))
+        self.assertIn(' @wifiui=wifi', tray)
+        self.assertIn(' @audiocontrol=volume', tray)
+        # The AOP capsule is move-only, to its one owner; the speaker capsules go to apple-audio's service line.
         self.assertEqual(text.count('@!hardware/apple-aop=hardware'), 1)
-        self.assertEqual(text.count('@!hardware/apple-audio-playback=playback'), 1)
+        self.assertEqual(text.count(' @hardware/apple-audio-playback=playback '), 1)
         # init's capacities and move-only grants hold for the combined graph (the check every image build runs).
         sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
         import init_conf_check

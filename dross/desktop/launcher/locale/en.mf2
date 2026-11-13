@@ -14,6 +14,7 @@ controls = {{Every Control}}
 camera = {{Camera}}
 
 lichess = {{Lichess}}
+rag = {{Rag}}
 
 browser = {{Browser}}
 gps = {{GPS}}

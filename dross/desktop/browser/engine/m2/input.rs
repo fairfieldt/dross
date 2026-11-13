@@ -307,6 +307,9 @@ fn key(key: OscarKey) -> Key {
         O::Alt => NamedKey::Alt,
         O::Super => NamedKey::Meta,
         O::Dead => NamedKey::Dead,
+        O::VolumeUp => NamedKey::AudioVolumeUp,
+        O::VolumeDown => NamedKey::AudioVolumeDown,
+        O::Power => NamedKey::Power,
         O::Unidentified => NamedKey::Unidentified,
     };
     name.into()

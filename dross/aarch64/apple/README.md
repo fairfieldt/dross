@@ -427,7 +427,12 @@ Build the existing `rv-smoke` Image with `sh aarch64/build.sh rv-smoke` from
 `dross/`. Start hallow's **Dross development** boot volume and identify the
 m1n1 serial ports on pinkerton. The tested primary port was
 `/dev/cu.usbmodemRP40JV9R5W1`, USB `1209:316d`; do not assume that path is stable.
-The installed proxy identifies as `m1n1 uartproxy v1.6.1`.
+Since 2026-11-13 hallow's stage 1 is dross's (`prepare_install.py`): it waits 5 s for a USB host, comes up as
+`m1n1 uartproxy dross-gate` when the development cable is attached, and otherwise chainloads `dross/boot.bin`
+from DROSSBOOT. Asahi's stage 1 identified as `m1n1 uartproxy v1.6.1`; `m1n1_installed.installed_proxy`
+accepts both. To undo, run `restore-asahi.sh` from the install package in macOS and finish step 2 from
+Startup Options (hold the power button from off without releasing; success ends "Installation complete!
+Press enter to reboot.").
 
 The following commands assume the host builder's default output directory and
 an active hallow lease. Chainload the pinned m1n1 into RAM to match its Python

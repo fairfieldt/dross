@@ -1,0 +1,42 @@
+[package]
+name = "oscar-rag"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A newsreader for qoi: Reddit read the way Usenet clients read news"
+
+[features]
+default = ["std"]
+# Tests and the examples.
+std = ["serde_json/std", "oscar-http/std"]
+# The program itself: native on dross. Build with --no-default-features for aarch64-unknown-none.
+app = ["oscar-http/native", "dep:oscar-tls", "oscar-tls/native", "dep:dross-rt", "dep:dross-abi", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+oscar-http = { path = "../http" }
+oscar-tls = { path = "../tls", optional = true }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+# Reddit's Markdown, read for where code and links are.
+pulldown-cmark = { path = "../vendor/pulldown-cmark" }
+# The Markdown reader itself, with Rag's own policy.
+oscar-markdown = { path = "../markdown" }
+# What a picture's bytes become, under the same limits as everywhere else.
+oscar-image = { path = "../image" }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-rag"
+path = "src/bin/oscar-rag.rs"
+required-features = ["app"]
+test = false
+bench = false

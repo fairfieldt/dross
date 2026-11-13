@@ -14,6 +14,10 @@ use dross_rt::{
 /// Returned backing must stay reachable until the coprocessor is quiescent.
 pub trait DmaAllocator {
     fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer>;
+    /// The domain and the next free device address, for a driver's restart handoff (DRIVER-RESTART.md).
+    fn space(&self) -> Option<(dross_rt::Handle, u64)> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +105,9 @@ mod tests {
 impl DmaAllocator for DmaSpace {
     fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer> {
         self.alloc_with(bytes, access)
+    }
+    fn space(&self) -> Option<(dross_rt::Handle, u64)> {
+        Some((self.domain(), self.next()))
     }
 }
 
@@ -289,6 +296,10 @@ impl Rtkit {
             syslog_layout: None,
             endpoints: [0; 8],
         }
+    }
+    /// The allocator's domain and next free device address, for a restart handoff.
+    pub fn space(&self) -> Option<(dross_rt::Handle, u64)> {
+        self.allocator.as_ref()?.space()
     }
     pub fn has_endpoint(&self, endpoint: u8) -> bool {
         self.endpoints[endpoint as usize / 32] & (1 << (endpoint % 32)) != 0
