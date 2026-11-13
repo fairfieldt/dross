@@ -189,8 +189,10 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
     println!("usb: map");
     let mut qscratch = step("map", Region::map(boot, "resource/qcom-usb-qscratch", qcom::QSCRATCH_BASE, qcom::QSCRATCH_BYTES))?;
     let mut phy = step("map", Region::map(boot, "resource/qcom-usb-phy", qcom::QUSB2_BASE, qcom::QUSB2_BYTES))?;
-    let core = step("map", Region::map(boot, "resource/qcom-usb-core", qcom::CORE_BASE, qcom::CORE_BYTES))?;
-    println!("usb: SMMU bank");
+    let mut core = step("map", Region::map(boot, "resource/qcom-usb-core", qcom::CORE_BASE, qcom::CORE_BYTES))?;
+    // The kernel installs the bank only for a halted core; say what it will find.
+    let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
+    println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
     let mut space = step("USB SMMU bank", DmaSpace::platform(usb_dma, group, 4096).map_err(|_| Error::Power("USB SMMU bank")))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
@@ -219,7 +221,8 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
     println!("usb: console until {until} ms");
     let macs = Macs::from_device(DEVICE_MAC).unwrap();
     let mut driver = bring_up(boot, Identity::console(macs))?;
-    let mut log = KernelLog { system, cursor: 0, record: alloc::vec![0; 8192] };
+    // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
+    let mut log = KernelLog { system, cursor: 0, record: alloc::vec![0; 16 << 10] };
     let mut console = Console::new();
     let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
     step("run", driver.start())?;
