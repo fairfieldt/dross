@@ -30,8 +30,10 @@
 //!   loopback bytes never reach the pins.
 //! - UART_SEND: at most one TX FIFO of bytes (32 words) as one transmit
 //!   command, only when the previous one has finished; never waits for the
-//!   line. Reports transmitter idle, TX FIFO empty, and the RX and CTS levels.
-//!   With flush 1 it first ends an unfinished transmit (Linux's write flush).
+//!   line. Reports transmitter idle, TX FIFO empty, the RX and CTS levels the
+//!   engine sees, and the pad levels of GPIO45-48 (TLMM "in", read only), so
+//!   the RTS and TX pins the chip sees can be checked too. With flush 1 it
+//!   first ends an unfinished transmit (Linux's write flush).
 //! - UART_RECV: drains what the RX FIFO holds, once; or the error counters.
 //!
 //! Every refusal prints one line naming the call and the reason.
@@ -501,10 +503,23 @@ const ENGINE_WRITES: [u32; 36] = [
 ];
 /// Further words uart.rs reads once attached: CGC_CTRL, the transfer and
 /// parity configs, the M/S IRQ status, enable and S command control, and the
-/// RX FIFO (0x780, which pops a word).
-const ENGINE_RUN_READS: [u32; 11] = [0x28, 0x25c, 0x280, 0x2a4, 0x2a8, 0x610, 0x614, 0x634, 0x640, 0x644, 0x780];
+/// RX FIFO (0x780, which pops a word); and SE_UART_IO_MACRO_CTRL (0x240), read
+/// once at attach and printed, never written: v6.12 qcom_geni_serial.c:1161-1172
+/// reads it and writes it only for a board with swapped RX/TX or CTS/RTS
+/// (bits 15:4 = 0x464, bits 3:0 = 3), which neither the stock nor the
+/// mainline tree asks for.
+const ENGINE_RUN_READS: [u32; 12] = [0x28, 0x240, 0x25c, 0x280, 0x2a4, 0x2a8, 0x610, 0x614, 0x634, 0x640, 0x644, 0x780];
+const IO_MACRO_CTRL: u32 = 0x240;
 /// IOS bit 0 RX level, bit 1 CTS level (SE_GENI_IOS).
 const IOS: u32 = 0x908;
+/// TLMM IO register of each pin page: bit 0 is the pad's input level whatever
+/// the function (R11 pinctrl-sdm845-v2.c:52, :62 io_reg = ctl + 4, in_bit 0;
+/// pinctrl-msm.c:435-445 msm_gpio_get). Read only.
+const PAD_IO: u64 = 4;
+/// Pad levels of GPIO45 CTS, 46 RTS, 47 TX, 48 RX as bits 0-3.
+fn pads() -> u32 {
+    PINS.iter().enumerate().fold(0, |w, (i, &(_, page))| w | (io::read32(crate::mem::map_mmio(page, 4096) + PAD_IO) & 1) << i)
+}
 const ENGINE_DMA_CFG: u32 = 0xe30;
 /// Engine 6 for the attached port: the listed words only.
 struct EngineIo(u64);
@@ -589,9 +604,11 @@ pub(crate) fn attach(
         })?;
         let oversampling = Oversampling::from_wrapper_version(a.wrapper);
         let fifo_bytes = usize::from(a.engine.tx_depth()) * 4;
+        let io_macro = qcom_geni::Registers::read32(&EngineIo::new(), IO_MACRO_CTRL).map_err(geni_error)?;
         crate::println!(
-            "bt-uart: engine 6 attached: FIFO mode, polled, read running, RTS watermark {} words",
-            a.engine.rx_depth() - 2
+            "bt-uart: engine 6 attached: FIFO mode, polled, read running, RTS watermark {} words; io-macro {io_macro:x}; pins cts/rts/tx/rx {:04b}",
+            a.engine.rx_depth() - 2,
+            pads().reverse_bits() >> 28
         );
         *PORT.lock() = Some(BtPort { port, oversampling, fifo_bytes, rate: None, loopback: false, broken: false });
         Ok(word | ATTACHED_PORT)
@@ -746,13 +763,16 @@ pub(crate) fn line(
 }
 
 /// UART_SEND result: bits 31:0 bytes taken, bit 32 no transmit command
-/// active, bit 33 TX FIFO empty, bit 34 RX level, bit 35 CTS level.
-fn send_word(taken: usize, tx: TxState, ios: u32) -> u64 {
+/// active, bit 33 TX FIFO empty, bit 34 RX level, bit 35 CTS level (both as
+/// the engine sees them, SE_GENI_IOS), bits 39:36 the pad levels of GPIO45
+/// CTS, 46 RTS, 47 TX and 48 RX (TLMM in, read after the send).
+fn send_word(taken: usize, tx: TxState, ios: u32, pads: u32) -> u64 {
     taken as u64
         | u64::from(tx.idle) << 32
         | u64::from(tx.fifo_empty) << 33
         | u64::from(ios & 1) << 34
         | u64::from(ios >> 1 & 1) << 35
+        | u64::from(pads & 15) << 36
 }
 /// UART_SEND: with `flush_first`, Linux's write flush first (an unfinished
 /// transmit command cancelled, else aborted, each bounded by POLLS). Then,
@@ -778,7 +798,7 @@ pub(crate) fn send(
         let level = || ios().map_err(|e| refused(CALL, e, format_args!("line levels unread")));
         let tx = p.port.tx_state().map_err(|e| refused(CALL, geni_error(e), format_args!("engine state unread")))?;
         if bytes.is_empty() || !tx.idle {
-            return Ok(send_word(0, tx, level()?));
+            return Ok(send_word(0, tx, level()?, pads()));
         }
         if !tx.fifo_empty {
             crate::println!("bt-uart: send starts over TX words a cancel left");
@@ -788,7 +808,7 @@ pub(crate) fn send(
             Ok(tx) => tx,
             Err(e) => return Err(refused(CALL, geni_error(e), format_args!("send of {n} ({e:?}); {}", TxReport::read(p)))),
         };
-        Ok(send_word(n, tx, level()?))
+        Ok(send_word(n, tx, level()?, pads()))
     })
 }
 /// UART_RECV with an empty buffer: bits 15:0 overrun, 31:16 framing (S_GP_IRQ_1),

@@ -313,6 +313,8 @@ fn adsp_database()->Vec<u8> {
   assert_eq!(word&!0xff,bt::PINS_DIFFER|bt::HANDOFF_OK|bt::PASS|bt::ATTACHED_PORT);
   {let m=model().lock().unwrap();assert!(engine_read(&m));
    assert!(m.reads.iter().all(|&a|!(0x898700..0x898800).contains(&a)),"FIFO data window read at attach");
+   assert!(m.reads.contains(&0x898240),"SE_UART_IO_MACRO_CTRL read at attach");
+   assert!(m.writes.iter().all(|w|w.0!=0x898240),"SE_UART_IO_MACRO_CTRL never written");
    let pins:Vec<(u64,u32)>=m.writes[writes..].iter().copied().filter(|w|(0x3400000..0x4000000).contains(&w.0)).collect();
    assert_eq!(pins,[(0x352d000,4),(0x352e000,5),(0x352f000,7),(0x3530000,4)]);
    assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");}
@@ -354,6 +356,15 @@ fn adsp_database()->Vec<u8> {
   // Status only: RX and CTS levels.
   model().lock().unwrap().words.insert(0x898908,3);
   let word=bt::send(&process,&lease,&[],false).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>34&3,3);
+  // Pad levels from the TLMM IO words (bit 0): RTS (GPIO46) and TX (GPIO47)
+  // high, CTS and RX low; other IO bits ignored; read only.
+  {let mut m=model().lock().unwrap();m.words.insert(0x352d004,2);m.words.insert(0x352e004,1);m.words.insert(0x352f004,3);m.words.insert(0x3530004,0);}
+  let at=model().lock().unwrap().writes.len();
+  let word=bt::send(&process,&lease,&[],false).unwrap();assert_eq!(word>>36&15,0b0110);assert_eq!(word>>40,0);
+  assert_eq!(model().lock().unwrap().writes.len(),at,"a state read writes nothing");
+  let word=bt::send(&process,&lease,&[0x5a],false).unwrap();assert_eq!(word&0xffff_ffff,1);assert_eq!(word>>36&15,0b0110);
+  {let m=model().lock().unwrap();assert!(m.writes[at..].iter().all(|w|!(0x3400000..0x4000000).contains(&w.0)),"no TLMM write in a send");}
+  {let mut m=model().lock().unwrap();for a in [0x352d004,0x352e004,0x352f004]{m.words.insert(a,0);}}
   // Receive: one word, an overrun counted once.
   {let mut m=model().lock().unwrap();m.words.insert(0x898804,1);m.words.insert(0x898780,0x44434241);m.words.insert(0x898640,1<<25);}
   let mut out=[0u8;8];assert_eq!(bt::recv(&process,&lease,&mut out),Ok(4));assert_eq!(&out[..4],b"ABCD");

@@ -111,7 +111,8 @@ pub mod sys {
     /// transmit runs, queues up to one TX FIFO (128 bytes here) as one
     /// transmit; never waits for the line. Word: bits 31:0 bytes taken (0
     /// while a transmit runs, or for len 0), bit 32 transmitter idle, bit 33
-    /// TX FIFO empty, bit 34 RX level, bit 35 CTS level.
+    /// TX FIFO empty, bit 34 RX level, bit 35 CTS level (as the engine sees
+    /// them), bits 39:36 the pad levels of the CTS, RTS, TX and RX pins.
     pub const UART_SEND: u64 = 139;
     /// (lease, out, len,0,0,0) -> count. Drains what the RX FIFO holds now, up
     /// to len (at most 256); 0 when nothing came. With len 0, the error
