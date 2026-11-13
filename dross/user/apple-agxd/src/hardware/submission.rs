@@ -201,7 +201,8 @@ pub(super) fn publish(h: &mut Hardware<'_>, realm: RealmId, s: &mut Submission) 
     if let Err(error) = checked(h, realm, s).and_then(|_| h.live()) {
         return Decision::RejectedUnpublished(errno(error));
     }
-    if h.serial.is_some() || h.engine.busy() {
+    // Jobs overlap; queue setup, retirement and mappings still run alone.
+    if h.serial.is_some() || !h.engine.can_publish() {
         return Decision::RejectedUnpublished(-16);
     }
     let mut state = s.state.borrow_mut();

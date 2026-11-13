@@ -14,22 +14,22 @@ pub struct Dimension {
     pub precise_sync_rate: u32,
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    budget: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) pos: usize,
+    pub(crate) budget: usize,
 }
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         let end = self.pos.checked_add(n).ok_or(Error::Bounds)?;
         let out = self.bytes.get(self.pos..end).ok_or(Error::Bounds)?;
         self.pos = end;
         Ok(out)
     }
-    fn word(&mut self) -> Result<u32, Error> {
+    pub(crate) fn word(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn tag(&mut self) -> Result<(u32, usize), Error> {
+    pub(crate) fn tag(&mut self) -> Result<(u32, usize), Error> {
         self.budget = self.budget.checked_sub(1).ok_or(Error::Bounds)?;
         self.pos = self.pos.checked_add(3).ok_or(Error::Bounds)? & !3;
         let tag = self.word()?;
@@ -40,7 +40,7 @@ impl<'a> Reader<'a> {
         }
         Ok(((tag >> 24) & 31, (tag & 0xff_ffff) as usize))
     }
-    fn skip(&mut self, depth: usize) -> Result<(), Error> {
+    pub(crate) fn skip(&mut self, depth: usize) -> Result<(), Error> {
         if depth >= 16 {
             return Err(Error::Bounds);
         }

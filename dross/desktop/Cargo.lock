@@ -1477,6 +1477,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-native-honeykrisp",
  "dross-native-mesa",
  "dross-rt",
  "noto-sans-mono-bitmap",

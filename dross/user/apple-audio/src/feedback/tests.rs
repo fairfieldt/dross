@@ -469,3 +469,16 @@ fn immutable_chunk_copy_partial_reply_and_invalid_reduction() {
         assert_eq!(c.accept(&reply, 0, now), Err(Error::Model));
     }
 }
+#[test]
+fn setup_round_trips_and_refuses_handles_shape_and_gain_bounds() {
+    let b = encode_setup(9, 1_000, config());
+    assert_eq!(decode_setup(&b, 0).unwrap(), (9, 1_000, config()));
+    assert!(decode_setup(&b, 1).is_err());
+    assert!(decode_setup(&b[..47], 0).is_err());
+    let mut epoch_zero = b;
+    epoch_zero[8..16].copy_from_slice(&0u64.to_le_bytes());
+    assert!(decode_setup(&epoch_zero, 0).is_err());
+    let mut hot = b;
+    hot[24..28].copy_from_slice(&2100i32.to_le_bytes());
+    assert!(decode_setup(&hot, 0).is_err());
+}

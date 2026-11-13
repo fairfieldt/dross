@@ -553,6 +553,43 @@ fn cross_process_snapshot(image: Handle) {
     alias.unmap().unwrap();
 }
 
+fn import_memory_is_checked_and_carried() {
+    let import = packet(
+        51,
+        Request::BoImport {
+            offset: 0,
+            size: wire::GRANULE,
+            flags: 0,
+            vm: 0,
+        },
+    );
+    let memory = Memory::create(wire::GRANULE, 0).unwrap();
+    let (client, server) = Channel::pair().unwrap();
+    let (_reader, writer) = Channel::pair().unwrap();
+    let alias = memory.try_duplicate(rights::ALL).unwrap();
+    client
+        .try_send(outgoing(
+            &import,
+            alloc::vec![writer.into_untyped(), alias.into_untyped()],
+        ))
+        .unwrap();
+    let received = rpc::receive(server.as_handle().as_untyped(), limit()).unwrap();
+    let (request, endpoint) = received.into_parts();
+    assert!(request.import_memory().is_some());
+    decline(endpoint);
+    // Read-only Memory, a missing attachment, or one on another request is refused.
+    let (_reader, writer) = Channel::pair().unwrap();
+    let readonly = memory
+        .try_duplicate(rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER)
+        .unwrap();
+    rejection(
+        &import,
+        alloc::vec![writer.into_untyped(), readonly.into_untyped()],
+    );
+    let (_reader, writer) = Channel::pair().unwrap();
+    rejection(&import, alloc::vec![writer.into_untyped()]);
+    sys::log("agx rpc: BoImport carries one checked writable RAM Memory");
+}
 fn main(boot: Handle) -> i32 {
     // SAFETY: entry transfers one valid uniquely owned bootstrap endpoint.
     let bootstrap = unsafe { OwnedHandle::from_raw(boot) };
@@ -568,6 +605,7 @@ fn main(boot: Handle) -> i32 {
     malformed_capabilities_and_shapes();
     memory_lookup_and_reply_loss();
     bounded_backpressure_preserves_pending_reply();
+    import_memory_is_checked_and_carried();
     cross_process_snapshot(image.as_handle().as_raw());
     sys::log("agx rpc: native envelope PASS; no GPU/backend execution");
     sys::system_exit(system.as_handle().as_raw(), 0)

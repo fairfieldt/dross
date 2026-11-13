@@ -390,6 +390,15 @@ impl DmaSpace {
         let domain = Handle(sys::raw(dross_abi::sys::DMA_DOMAIN_CREATE, [authority.0 as u64, device, 0, 0, 0, 0])? as u32);
         Ok(Self { domain, next: Self::FIRST, granule, group: 0, grouped: Vec::new(), live: (0, 0) })
     }
+    /// As `platform`, allocating device addresses upward from `first`, for a
+    /// domain whose kernel window starts there.
+    #[cfg(target_arch="aarch64")]
+    pub fn platform_at(authority: Handle, device: u64, granule: u64, first: u64) -> sys::Result<Self> {
+        if first % granule != 0 { return Err(Error::InvalidArgs); }
+        let mut space = Self::platform(authority, device, granule)?;
+        space.next = first;
+        Ok(space)
+    }
     /// Explicit coherent physical DMA, with no device address isolation.
     /// # Safety
     /// Caller controls the bus master exclusively and retains this space until

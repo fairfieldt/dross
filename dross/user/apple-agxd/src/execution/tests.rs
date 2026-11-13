@@ -24,18 +24,76 @@ fn compute_plan() -> Plan {
 }
 #[test]
 fn completion_requires_actual_event_exact_stamp_and_consumed_entries() {
-    assert_eq!(stage_complete(false, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x1ff, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x100, 0x100, 0, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x100, 0x100, 1, 0, 1, 1), Ok(true));
     assert_eq!(
-        stage_complete(true, 0x100, 0x100, 1, RING_ENTRIES, 1, 1),
+        stage_complete(false, 0x100, 0x100, 0x100, 1, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(stage_complete(true, 0, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
+    assert_eq!(
+        stage_complete(true, 0x1ff, 0x100, 0x100, 1, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 0, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 1, 0, 1, 1),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 1, RING_ENTRIES, 1, 1),
         Err(Error::InvalidArgs)
     );
     assert_eq!(
-        stage_complete(true, 0x100, 0x100, 1, 1, 2, 1),
+        stage_complete(true, 0x100, 0x100, 0x100, 1, 1, RING_ENTRIES, 1),
         Err(Error::InvalidArgs)
+    );
+    // A target past the latest stamp the pipe issued is malformed.
+    assert_eq!(
+        stage_complete(true, 0x200, 0x200, 0x100, 1, 1, 1, 1),
+        Err(Error::InvalidArgs)
+    );
+}
+#[test]
+fn later_jobs_on_the_pipe_do_not_hide_an_earlier_completion() {
+    // A later job is published (write 5) and may already have finished.
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x300, 1, 1, 5, 1),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x300, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(true)
+    );
+    // Not yet: the read pointer has not reached this target's tail, or its stamp.
+    assert_eq!(
+        stage_complete(true, 0x300, 0x100, 0x300, 0, 1, 5, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x000, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(false)
+    );
+    // A stamp beyond anything issued is not completion.
+    assert_eq!(
+        stage_complete(true, 0x400, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(false)
+    );
+    // Across the ring's end: tail 2 after a wrap, write 4, read 3.
+    let last = RING_ENTRIES - 1;
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x200, 3, 1, 4, 2),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x200, last, 1, 4, 2),
+        Ok(false)
+    );
+    // Stamps wrap too.
+    assert_eq!(
+        stage_complete(true, 0x0000_0100, 0xffff_ff00, 0x0000_0200, 3, 1, 4, 2),
+        Ok(true)
     );
 }
 #[test]
@@ -46,7 +104,7 @@ fn source_soft_fault_auxiliary_is_not_a_completion_or_fault() {
         auxiliary: 1,
     };
     assert_eq!(event_error(auxiliary), None);
-    assert_eq!(stage_complete(true, 0, 0x100, 1, 1, 1, 1), Ok(false));
+    assert_eq!(stage_complete(true, 0, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
     assert_eq!(
         event_error(event::Event::Fault { payload: [0; 0x34] }),
         Some(Error::InvalidArgs)
@@ -96,6 +154,7 @@ fn serialized_compute_then_render_cannot_mask_the_predecessor_event() {
                 .next(),
             wptr: 1,
             seen: false,
+            mark: 0,
             last_index: 0,
         }
     }
@@ -128,4 +187,79 @@ fn serialized_compute_then_render_cannot_mask_the_predecessor_event() {
         ),
         Err(Error::InvalidArgs)
     );
+}
+
+#[test]
+fn completed_metadata_is_pooled_within_bounds_and_the_rest_is_unmapped() {
+    let mut spare = Vec::new();
+    let mut job = Metadata::default();
+    for id in 0..SPARE_COUNT as u64 + 3 {
+        job.buffers.push(OwnerBuffer::detached(id, 0x4000));
+        job.keys.push((OwnerRole::FirmwarePrivate, 0x100));
+    }
+    job.recycle(&mut spare);
+    assert_eq!(spare.len(), SPARE_COUNT);
+    assert_eq!(job.buffers.len(), 3);
+    assert!(job.keys.is_empty());
+    assert!(
+        spare
+            .iter()
+            .all(|s| s.role == OwnerRole::FirmwarePrivate && s.bytes == 0x100)
+    );
+    let mut spare = Vec::new();
+    let mut large = Metadata::default();
+    for id in 0..3 {
+        large
+            .buffers
+            .push(OwnerBuffer::detached(id, SPARE_BYTES / 2));
+        large.keys.push((OwnerRole::GpuShared, SPARE_BYTES / 2));
+    }
+    large.recycle(&mut spare);
+    assert_eq!(spare.len(), 2);
+    assert_eq!(large.buffers, [OwnerBuffer::detached(2, SPARE_BYTES / 2)]);
+}
+
+fn image(pipes: &[usize]) -> CommandImage {
+    CommandImage {
+        rings: Vec::new(),
+        targets: pipes
+            .iter()
+            .map(|&pipe| StageTarget {
+                pipe,
+                target: event::StampValue::from_raw(0),
+                wptr: 0,
+                seen: false,
+                mark: 0,
+                last_index: 0,
+            })
+            .collect(),
+    }
+}
+#[test]
+fn only_jobs_of_several_compute_commands_are_exposed_together() {
+    assert!(encode::batchable(&[image(&[2]), image(&[2])]));
+    assert!(!encode::batchable(&[image(&[2])]));
+    assert!(!encode::batchable(&[image(&[2]), image(&[0, 1])]));
+    assert!(!encode::batchable(&[image(&[0, 1]), image(&[0, 1])]));
+    assert!(!encode::batchable(&[]));
+}
+
+fn flight(queue: usize, compute: bool) -> InFlight {
+    InFlight {
+        ticket: queue as u64,
+        queue,
+        compute,
+        deadline: u64::MAX,
+    }
+}
+#[test]
+fn jobs_overlap_across_queues_and_only_compute_overlaps_on_one_queue() {
+    assert!(admits(&[], 1, false));
+    assert!(admits(&[flight(1, false)], 2, false));
+    assert!(admits(&[flight(1, true)], 1, true));
+    assert!(!admits(&[flight(1, true)], 1, false));
+    assert!(!admits(&[flight(1, false)], 1, true));
+    assert!(!admits(&[flight(1, false)], 1, false));
+    let full: Vec<_> = (0..MAX_IN_FLIGHT).map(|q| flight(q + 10, true)).collect();
+    assert!(!admits(&full, 1, true));
 }
