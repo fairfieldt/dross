@@ -32,7 +32,9 @@ driver, so a pass shows the driver agrees with that reading, and no more. Source
 The kernel's USB power profile (7, `qcom_platform::usb`) votes the rails and bus, powers the domain, pulses the controller and PHY
 resets, sets the rates and turns the branches on. Then `native.rs`:
 
-1. installs the Apps/UFS SMMU domain if it was given the UFS grants (the USB bank goes beside it);
+1. installs the Apps/UFS SMMU domain if it was given the UFS grants (the USB bank goes beside it). With
+   `%ufs-domain=OWNER` another process installs it instead (phone-modemd in the shell): step 3 waits up to 5 s for it,
+   then installs it here with the same grants, so the console comes up even when that process does not;
 2. takes the USB lease, maps the core, wrapper and PHY pages (the kernel refuses them without the lease);
 3. creates the controller's private Apps SMMU bank for stream 0x740 (the kernel requires the lease and a halted core) and one
    Normal non-cacheable allocation for everything the controller reads or writes, so there is no cache maintenance to get wrong;

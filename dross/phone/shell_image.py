@@ -60,9 +60,12 @@ KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware
         'resource/qcom-keys-irq-control', 'resource/qcom-tlmm-irq']
 # driver/pmi8998-battery GRANTS: read-only.
 BATTERY = ['resource/qcom-pmic-revid-read', 'resource/qcom-pmic-charger-read', 'resource/qcom-pmic-fg-read']
-# As user/dwc3d/tools/capture-console-image.py gives them to the console, without the UFS grants: those belong
-# to the modem owner, which installs the Apps/UFS domain when it starts (the USB bank goes beside it).
-USB = ['@resource/qcom-usb-power=resource/qcom-usb-power',
+# As user/dwc3d/tools/capture-console-image.py gives them to the console. The modem owner installs the Apps/UFS
+# domain when it starts (the USB bank goes beside it); dwc3d waits up to 5 s for it, then installs it with its own
+# copy of the UFS grants, so the console comes up without the modem owner.
+USB = ['%ufs-domain=phone-modemd', '@resource/qcom-ufs-power=resource/qcom-ufs-power',
+       '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
+       '@resource/qcom-usb-power=resource/qcom-usb-power',
        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
@@ -270,7 +273,8 @@ def main():
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
                  ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
-                 'dwc3d as the USB console and network with USB power profile 7; unixd with BusyBox and Dropbear, '
+                 'dwc3d as the USB console and network with USB power profile 7, installing the Apps/UFS domain itself '
+                 'if phone-modemd has not within 5 s; unixd with BusyBox and Dropbear, '
                  'unix-netd at 169.254.64.2 and tcp6-relay to port 22; phone-modemd with the UFS, RMTFS, MSS and WLFW '
                  'grants and the board data, serving location/control, which reads the modem firmware from the active '
                  "slot's modem partition and starts the modem the first time a client starts GPS. "
