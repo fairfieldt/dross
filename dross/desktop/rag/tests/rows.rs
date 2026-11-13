@@ -511,3 +511,31 @@ fn a_row_key_names_the_thing_it_is_a_row_for() {
         assert_eq!(rows::target(&rows::key(&at)), Some(at));
     }
 }
+
+#[test]
+fn a_vote_shows_in_the_points_and_nothing_else_does() {
+    let bench = Bench::new();
+    let mut list = listing(vec![post("t3_z1")], group("rust"));
+    // Nobody has voted it: the points are said like the rest of the line (1.5).
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "482 points"),
+        Some(bench.theme.detail_ink)
+    );
+    // Upvoted: the accent (1.8).
+    list.posts[0].likes = Some(true);
+    assert_eq!(bench.color_of(&list, 0, 0, "482 points"), Some(bench.theme.accent));
+    // Downvoted: red, which is the program's own (2.9).
+    list.posts[0].likes = Some(false);
+    assert_eq!(bench.color_of(&list, 0, 0, "482 points"), Some(rows::RED));
+    // The rest of the line is not the vote's to colour.
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "96 comments"),
+        Some(bench.theme.detail_ink)
+    );
+    // A vote taken back is nothing said about a vote again.
+    list.posts[0].likes = None;
+    assert_eq!(
+        bench.color_of(&list, 0, 0, "482 points"),
+        Some(bench.theme.detail_ink)
+    );
+}

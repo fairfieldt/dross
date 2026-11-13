@@ -13,6 +13,7 @@ use crate::{
     read::Read,
     reddit,
     request::CommentSort,
+    rows,
 };
 use alloc::{
     collections::BTreeMap,
@@ -185,7 +186,12 @@ fn header(post: &Post, ctx: &Ctx) -> Vec<Block> {
         posted.word(&ctx.intl.format(&age::long(at)), None, false);
     }
     posted.gap();
-    posted.word(&ctx.intl.format(&m::detail_points(post.score)), None, false);
+    // A vote the user gave shows in the points themselves (1.8).
+    posted.word(
+        &ctx.intl.format(&m::detail_points(post.score)),
+        rows::voted(post.likes, ctx.theme),
+        false,
+    );
     posted.gap();
     posted.word(
         &ctx.intl.format(&m::detail_comments(post.comments as i64)),
@@ -450,7 +456,11 @@ fn author(
         line.tag(&ctx.intl.format(&m::tag_new()), ctx.theme.accent);
     }
     line.gap();
-    line.word(&ctx.intl.format(&m::detail_points(node.score)), None, false);
+    line.word(
+        &ctx.intl.format(&m::detail_points(node.score)),
+        rows::voted(node.likes, ctx.theme),
+        false,
+    );
     // With no clock the line says the points and nothing about when (2.5).
     if let Some(at) = age::since(node.created, ctx.now) {
         line.gap();

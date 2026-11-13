@@ -94,7 +94,10 @@ fn detail(post: &Post, list: &List, ctx: &Ctx) -> RichLine {
     let mut comma = usize::MAX;
     let mut parts: Vec<(String, Option<u32>)> = vec![
         (format!("u/{}", post.author), muted),
-        (intl.format(&crate::m::detail_points(post.score)), muted),
+        (
+            intl.format(&crate::m::detail_points(post.score)),
+            voted(post.likes, ctx.theme).or(muted),
+        ),
         (
             intl.format(&crate::m::detail_comments(post.comments as i64)),
             muted,
@@ -190,6 +193,16 @@ pub fn failed(why: &Failure, intl: &Intl) -> Vec<ListRow> {
         ListRow::message("error", words(why, intl)),
         ListRow::action("try-again", intl.format(&crate::m::try_again())),
     ]
+}
+
+/// What the points are said as when the vote on them is the user's own (1.8). Nothing
+/// is coloured until it is: a post nobody has voted says nothing about a vote.
+pub fn voted(likes: Option<bool>, theme: &Theme) -> Option<u32> {
+    match likes {
+        Some(true) => Some(theme.accent),
+        Some(false) => Some(RED),
+        None => None,
+    }
 }
 
 /// What one failure is said as (1.11). The words come from the reason qoi gave and the
