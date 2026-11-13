@@ -3,7 +3,7 @@
 //! It models write ownership, denial, failure, a status that is slow or never done, and records every
 //! access to the channel blocks so tests can show what was and was not written.
 use crate::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +28,16 @@ pub struct FakeArbiter {
     /// Every access to a channel block (observer or read/write), in order.
     pub channel_log: Vec<Access>,
     pub pauses: u64,
+    /// Peripherals that model the qpnp interrupt registers (`0x14` clear, `0x15` set, `0x16` clear enable, `0x18`).
+    pub irq_ppids: HashSet<u16>,
+    pub enabled: HashMap<u16, u8>,
+    pub latched: HashMap<u16, u8>,
+    pub acc_enable: HashMap<usize, bool>,
+    pub arb_status: HashMap<usize, u8>,
+    /// Every PMIC write the fake executed, in order: (key, value).
+    pub pmic_writes: Vec<(u32, u8)>,
+    /// PMIC addresses that silently ignore writes, to exercise read-back checks.
+    pub ignore_writes: HashSet<u32>,
     pending: HashMap<u64, u32>,
     rdata: HashMap<u64, [u32; 2]>,
     wdata: HashMap<u64, [u32; 2]>,
@@ -47,6 +57,13 @@ impl FakeArbiter {
             fault_status: 0,
             channel_log: Vec::new(),
             pauses: 0,
+            irq_ppids: HashSet::new(),
+            enabled: HashMap::new(),
+            latched: HashMap::new(),
+            acc_enable: HashMap::new(),
+            arb_status: HashMap::new(),
+            pmic_writes: Vec::new(),
+            ignore_writes: HashSet::new(),
             pending: HashMap::new(),
             rdata: HashMap::new(),
             wdata: HashMap::new(),
@@ -63,6 +80,55 @@ impl FakeArbiter {
     }
     pub fn get(&self, slave: u8, address: u16) -> u8 {
         self.pmic.get(&((ppid(slave, address) as u32) << 8 | (address & 0xff) as u32)).copied().unwrap_or(0)
+    }
+    fn pmic_read(&self, key: u32) -> u8 {
+        let (ppid, low) = ((key >> 8) as u16, (key & 0xff) as u8);
+        if self.irq_ppids.contains(&ppid) {
+            match low {
+                0x15 => return self.enabled.get(&ppid).copied().unwrap_or(0),
+                0x18 => return self.latched.get(&ppid).copied().unwrap_or(0),
+                _ => {}
+            }
+        }
+        self.pmic.get(&key).copied().unwrap_or(0)
+    }
+    fn pmic_write(&mut self, key: u32, value: u8) {
+        self.pmic_writes.push((key, value));
+        if self.ignore_writes.contains(&key) {
+            return;
+        }
+        let (ppid, low) = ((key >> 8) as u16, (key & 0xff) as u8);
+        if self.irq_ppids.contains(&ppid) {
+            match low {
+                0x14 => {
+                    *self.latched.entry(ppid).or_insert(0) &= !value;
+                    return;
+                }
+                0x15 => {
+                    *self.enabled.entry(ppid).or_insert(0) |= value;
+                    return;
+                }
+                0x16 => {
+                    *self.enabled.entry(ppid).or_insert(0) &= !value;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.pmic.insert(key, value);
+    }
+    /// An edge on interrupt `bit` of `ppid`: latched, and visible to the arbiter if enabled at both levels.
+    pub fn fire(&mut self, ppid: u16, bit: u8) {
+        let mask = 1u8 << bit;
+        if self.enabled.get(&ppid).copied().unwrap_or(0) & mask == 0 {
+            return;
+        }
+        *self.latched.entry(ppid).or_insert(0) |= mask;
+        for apid in 0..MAX_PERIPHS {
+            if self.map[apid] != 0 && self.apid_ppid(apid) == ppid as u32 && self.acc_enable.get(&apid).copied().unwrap_or(false) {
+                *self.arb_status.entry(apid).or_insert(0) |= mask;
+            }
+        }
     }
     pub fn channel_writes(&self) -> usize {
         self.channel_log.iter().filter(|a| matches!(a, Access::Write(..))).count()
@@ -115,10 +181,24 @@ impl Regs for FakeArbiter {
                 _ => 0,
             };
         }
+        if address >= l.intr && address < l.intr + INTR_EE_STRIDE * 6 {
+            let (ee, word) = (((address - l.intr) / INTR_EE_STRIDE) as usize, (((address - l.intr) % INTR_EE_STRIDE) / 4) as usize);
+            assert_eq!(ee, 0, "fake: only EE 0 has accumulated status");
+            let mut bits = 0u32;
+            for (&apid, &st) in &self.arb_status {
+                if st != 0 && apid / 32 == word {
+                    bits |= 1 << (apid % 32);
+                }
+            }
+            return bits;
+        }
         if address >= l.chnls && address < l.chnls + 0x10000 * MAX_PERIPHS as u64 {
             self.channel_log.push(Access::Read(address));
             let channel = address & !0xffff;
+            let apid = ((address - l.chnls) / CHNL_APID_STRIDE) as usize;
             return match address & 0xffff {
+                CHNL_ACC_ENABLE => self.acc_enable.get(&apid).copied().unwrap_or(false) as u32,
+                CHNL_IRQ_STATUS => self.arb_status.get(&apid).copied().unwrap_or(0) as u32,
                 REG_STATUS => self.status(channel),
                 _ => 0,
             };
@@ -140,7 +220,7 @@ impl Regs for FakeArbiter {
             let mut data = [0u8; 8];
             if self.fault_status == 0 {
                 for (i, b) in data.iter_mut().enumerate().take(bytes) {
-                    *b = self.pmic.get(&(key + i as u32)).copied().unwrap_or(0);
+                    *b = self.pmic_read(key + i as u32);
                 }
             }
             self.rdata.insert(channel, [u32::from_le_bytes(data[..4].try_into().unwrap()), u32::from_le_bytes(data[4..].try_into().unwrap())]);
@@ -153,6 +233,12 @@ impl Regs for FakeArbiter {
             let apid = ((address - l.chnls) / CHNL_APID_STRIDE) as usize;
             let channel = address & !0xffff;
             match address & 0xffff {
+                CHNL_ACC_ENABLE => {
+                    self.acc_enable.insert(apid, value & 1 != 0);
+                }
+                CHNL_IRQ_CLEAR => {
+                    *self.arb_status.entry(apid).or_insert(0) &= !(value as u8);
+                }
                 REG_WDATA0 => self.wdata.entry(channel).or_insert([0; 2])[0] = value,
                 REG_WDATA1 => self.wdata.entry(channel).or_insert([0; 2])[1] = value,
                 REG_CMD => {
@@ -168,7 +254,7 @@ impl Regs for FakeArbiter {
                     let denied = self.owners[apid] != 0;
                     if !denied && self.fault_status == 0 {
                         for (i, b) in data.iter().enumerate().take(bytes) {
-                            self.pmic.insert(key + i as u32, *b);
+                            self.pmic_write(key + i as u32, *b);
                         }
                     }
                     self.pending.insert(channel, if denied { STATUS_DENIED } else { self.fault_status });

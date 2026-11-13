@@ -309,6 +309,7 @@ dependencies = [
  "qcom-platform",
  "qcom-rmtfs",
  "qcom-spmi",
+ "qcom-tlmm",
  "rand_chacha",
  "rand_core",
  "spin",
@@ -639,6 +640,10 @@ dependencies = [
 
 [[package]]
 name = "qcom-spmi"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-tlmm"
 version = "0.1.0"
 
 [[package]]

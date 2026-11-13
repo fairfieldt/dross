@@ -282,6 +282,20 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             })),rights::READ | rights::TRANSFER | rights::DUPLICATE));
         }
     }
+    // Named control profiles and the two interrupt lines they use: key interrupts (SPMI arbiter INTID 513, TLMM
+    // summary INTID 240), the notification LED and the vibration motor.
+    if super::qcom_pmic::control_admitted() {
+        for (name,profile) in [("qcom-keys-irq-control",1u64),("qcom-led-control",2),("qcom-vibra-control",3)] {
+            description.push_str(&format!("@resource/{name}\n"));
+            grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::PmicControl,base:profile,size:1})),
+                rights::WRITE | rights::TRANSFER));
+        }
+        for (name,intid) in [("qcom-spmi-irq",513u64),("qcom-tlmm-irq",240)] {
+            description.push_str(&format!("@resource/{name}\n"));
+            grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::Irq,base:intid,size:1})),
+                rights::WRITE | rights::TRANSFER));
+        }
+    }
     // PMIC GPIO key pins, volume-key and slider/hall TLMM pins: pages the user program reads, never writes.
     // The TLMM pages are in the stock tree's pinctrl@03400000 (pin page = base + tile + 0x1000*pin).
     if fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]))

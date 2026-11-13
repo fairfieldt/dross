@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Kernel owner of the SDM845 SPMI PMIC arbiter, read-only. The engine is driver/qcom-spmi; this file admits the
-//! exact stock node, maps the three blocks a read needs (core, ownership table, EE 0 observer), probes lazily on the
-//! first call (after the finite probe watchdog is armed) and answers `PMIC` calls against fixed read ranges.
-//! The write-channel block (0x0c600000) is never mapped here, so this stage cannot issue a PMIC write.
+//! Kernel owner of the SDM845 SPMI PMIC arbiter. The engine and the named control sequences are driver/qcom-spmi; this
+//! file admits the exact stock node, maps the blocks a read needs (core, ownership table, EE 0 observer), probes lazily
+//! on the first call (after the finite probe watchdog is armed) and answers `PMIC` read calls against fixed ranges.
+//! `PMIC_CONTROL` calls (key interrupts, LED, vibration) additionally map the 4 KiB write-channel page of each
+//! channel a profile needs and the EE 0 accumulated-status page; every write still goes through the crate's
+//! per-profile write list, with read-back. Key pins on the TLMM are handled here with the qcom-tlmm table.
 //! Sources: driver/qcom-spmi/PROVENANCE.md; node /soc/qcom,spmi@c440000 in
 //! results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb.
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, io, pmic};
-use qcom_spmi::{Arbiter, Regs, SDM845, inventory};
+use qcom_spmi::{Arbiter, Regs, SDM845, controls, inventory};
 use spin::Mutex;
 use crate::resource::{Kind, Resource};
 
@@ -17,18 +19,25 @@ const WINDOWS: [(u64, u64); 3] = [(SDM845.core, 0x2000), (SDM845.cnfg, 0x1000), 
 /// Every block of the stock node, reserved against generic physical grants: core, chnls, obsrvr, intr, cnfg.
 const BLOCKS: [(u64, u64); 5] =
     [(0x0c44_0000, 0x1100), (0x0c60_0000, 0x200_0000), (0x0e60_0000, 0x10_0000), (0x0e70_0000, 0xa_0000), (0x0c40_a000, 0x2_6000)];
+/// Mapped windows: (physical base, length, virtual base). Fixed read windows first, write-channel pages added on demand.
 struct Mmio {
-    virt: [u64; 3],
+    windows: [(u64, u64, u64); 16],
+    count: usize,
 }
 impl Mmio {
+    fn map(&mut self, base: u64, len: u64) {
+        assert!(self.count < self.windows.len());
+        self.windows[self.count] = (base, len, crate::mem::map_mmio(base, len));
+        self.count += 1;
+    }
     fn address(&self, physical: u64) -> u64 {
-        for (i, &(base, len)) in WINDOWS.iter().enumerate() {
+        for &(base, len, virt) in &self.windows[..self.count] {
             if physical >= base && physical < base + len {
-                return self.virt[i] + (physical - base);
+                return virt + (physical - base);
             }
         }
-        // The engine addresses only the blocks it was given; anything else (the write channels) is a bug.
-        panic!("qcom-spmi: access outside the mapped read windows at {physical:#x}");
+        // The engine addresses only the windows it was given; anything else is a bug.
+        panic!("qcom-spmi: access outside the mapped windows at {physical:#x}");
     }
 }
 impl Regs for Mmio {
@@ -40,8 +49,13 @@ impl Regs for Mmio {
         value
     }
     fn write32(&mut self, address: u64, value: u32) {
-        // A read's only write is its observer command.
-        assert!((SDM845.obsrvr..SDM845.obsrvr + 0x10000).contains(&address), "qcom-spmi: write outside the observer block");
+        // Writes go to the observer block (read commands) or to a mapped write-channel page; never to the core,
+        // ownership table or accumulated-status windows.
+        assert!(
+            (SDM845.obsrvr..SDM845.obsrvr + 0x10000).contains(&address)
+                || (SDM845.chnls..SDM845.chnls + 0x200_0000).contains(&address),
+            "qcom-spmi: write outside the observer and channel blocks"
+        );
         io::write32(self.address(address), value);
         io::device_fence();
     }
@@ -119,8 +133,11 @@ fn ensure(service: &mut Service) -> Result<(), Error> {
     if service.arbiter.is_some() {
         return Ok(());
     }
-    let virt = WINDOWS.map(|(base, len)| crate::mem::map_mmio(base, len));
-    match Arbiter::probe(Mmio { virt }, SDM845, 0) {
+    let mut mmio = Mmio { windows: [(0, 0, 0); 16], count: 0 };
+    for (base, len) in WINDOWS {
+        mmio.map(base, len);
+    }
+    match Arbiter::probe(mmio, SDM845, 0) {
         Ok(arbiter) => {
             let used = (0..qcom_spmi::MAX_PERIPHS as u16).filter(|&a| arbiter.entry(a).is_some()).count();
             crate::println!("qcom-spmi: arbiter version {:#010x}, {used} channels mapped", arbiter.version());
@@ -207,4 +224,262 @@ pub(crate) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     }
     let end = base.checked_add(bytes).unwrap_or(u64::MAX);
     BLOCKS.iter().any(|&(at, n)| base < at + n && end > at)
+}
+
+// ------------------------------------------------------------------------------------------------ PMIC_CONTROL
+
+const SOURCES: usize = 7;
+const PINS: [u8; 4] = [24, 52, 124, 126];
+/// Spacing required between two vibration pulses.
+const VIBRA_GAP_NS: u64 = 500_000_000;
+
+struct Control {
+    mapped: bool,
+    armed: [bool; SOURCES],
+    counts: [u32; SOURCES],
+    stray: [u32; 2],
+    pins: [u64; 4],
+    last_pulse_end: u64,
+}
+static CONTROL: Mutex<Control> =
+    Mutex::new(Control { mapped: false, armed: [false; SOURCES], counts: [0; SOURCES], stray: [0; 2], pins: [0; 4], last_pulse_end: 0 });
+
+pub(crate) fn control_admitted() -> bool {
+    SERVICE.lock().state != State::Absent
+}
+
+fn ctl_failure(e: controls::CtlError) -> Error {
+    use controls::CtlError as C;
+    match e {
+        C::Spmi(e) => failure(e),
+        C::NotAllowed => Error::AccessDenied,
+        C::Readback(slave, address, want, got) => {
+            LAST_FAILURE.store(10 << 32 | (slave as u64) << 24 | (address as u64) << 8 | (want ^ got) as u64, Ordering::Relaxed);
+            crate::println!("qcom-pmic: read-back {slave}:{address:04x} wanted {want:02x} got {got:02x}");
+            Error::Busy
+        }
+        C::Refused(why) => {
+            LAST_FAILURE.store(11 << 32, Ordering::Relaxed);
+            crate::println!("qcom-pmic: refused: {why}");
+            Error::Busy
+        }
+        C::Invalid => Error::InvalidArgs,
+    }
+}
+
+/// Map what controls need once: the write-channel page of every channel the three profiles use (never more), the
+/// accumulated-status page of EE 0, and the four slider and hall pin pages.
+fn map_control(service: &mut Service, control: &mut Control) -> Result<(), Error> {
+    if control.mapped {
+        return Ok(());
+    }
+    let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
+    let mut apids = [0u16; 8];
+    for (slot, ppid) in apids.iter_mut().zip([0x008u16, 0x0c4, 0x0c5, 0x3b3, 0x3b4, 0x3b5, 0x3c0, 0x3d0]) {
+        *slot = arbiter.apid_for(ppid).ok_or(Error::NotFound)?;
+    }
+    let mmio = arbiter.regs();
+    mmio.map(SDM845.intr, 0x1000);
+    for apid in apids {
+        mmio.map(SDM845.chnls + qcom_spmi::CHNL_APID_STRIDE * apid as u64, 0x1000);
+    }
+    for (slot, pin) in control.pins.iter_mut().zip(PINS) {
+        let page = qcom_tlmm::address(pin, qcom_tlmm::CTL).map_err(|_| Error::AccessDenied)?;
+        *slot = crate::mem::map_mmio(page, 0x1000);
+    }
+    control.mapped = true;
+    Ok(())
+}
+
+fn tlmm_read(control: &Control, i: usize, register: u64) -> u32 {
+    io::device_fence();
+    let v = io::read32(control.pins[i] + register);
+    io::device_fence();
+    v
+}
+fn tlmm_write(control: &Control, i: usize, register: u64, value: u32) {
+    io::write32(control.pins[i] + register, value);
+    io::device_fence();
+}
+
+fn tlmm_arm(control: &mut Control, i: usize) -> Result<(), Error> {
+    let ctl = tlmm_read(control, i, qcom_tlmm::CTL);
+    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
+    qcom_tlmm::may_take_over(ctl, cfg).map_err(|_| Error::Busy)?;
+    // `msm_gpio_irq_set_type` for both edges with the interrupt still off, then clear the status, then enable.
+    let configured = qcom_tlmm::both_edge_config(cfg);
+    tlmm_write(control, i, qcom_tlmm::INTR_CFG, configured);
+    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
+    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
+    let enabled = qcom_tlmm::enabled(configured);
+    tlmm_write(control, i, qcom_tlmm::INTR_CFG, enabled);
+    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) != enabled {
+        tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
+    let cfg = tlmm_read(control, i, qcom_tlmm::INTR_CFG);
+    tlmm_write(control, i, qcom_tlmm::INTR_CFG, qcom_tlmm::disabled(cfg));
+    let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
+    tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
+    if tlmm_read(control, i, qcom_tlmm::INTR_CFG) & 1 != 0 {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
+fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
+    let mut serviced = 0u32;
+    let mut stray = false;
+    // Channel of each armed PMIC source.
+    let mut apids = [None; 3];
+    for (i, slot) in apids.iter_mut().enumerate() {
+        if control.armed[i] {
+            *slot = controls::irq_apid(arbiter, i).ok();
+        }
+    }
+    for word in 0..16usize {
+        let bits = arbiter.acc_status(word);
+        for bit in 0..32 {
+            if bits & (1 << bit) == 0 {
+                continue;
+            }
+            let apid = (word * 32 + bit) as u16;
+            match (0..3).find(|&i| apids[i] == Some(apid)) {
+                Some(i) => {
+                    let pending = arbiter.irq_status(apid);
+                    let ours = 1u8 << controls::IRQ_SOURCES[i].bit;
+                    if pending & ours != 0 {
+                        control.counts[i] = control.counts[i].wrapping_add(1);
+                        serviced += 1;
+                        let _ = controls::irq_ack(arbiter, i);
+                    }
+                    if pending & !ours != 0 {
+                        // Another interrupt of the same peripheral: clear at the arbiter only, as `cleanup_irq` does.
+                        control.stray[0] += 1;
+                        let _ = arbiter.irq_clear(apid, pending & !ours);
+                    }
+                }
+                None => {
+                    // A channel we did not arm; its status page is not mapped and not ours to clear.
+                    control.stray[0] += 1;
+                    stray = true;
+                }
+            }
+        }
+    }
+    if serviced == 0 && !stray {
+        control.stray[0] += 1;
+        stray = true;
+    }
+    serviced as u64 | if stray { 1 << 31 } else { 0 }
+}
+
+fn service_tlmm(control: &mut Control) -> u64 {
+    let mut serviced = 0u32;
+    for i in 0..4 {
+        if !control.armed[3 + i] {
+            continue;
+        }
+        let status = tlmm_read(control, i, qcom_tlmm::INTR_STATUS);
+        if status & 1 != 0 {
+            control.counts[3 + i] = control.counts[3 + i].wrapping_add(1);
+            serviced += 1;
+            tlmm_write(control, i, qcom_tlmm::INTR_STATUS, status & !1);
+        }
+    }
+    let stray = serviced == 0;
+    if stray {
+        control.stray[1] += 1;
+    }
+    serviced as u64 | if stray { 1 << 31 } else { 0 }
+}
+
+/// `PMIC_CONTROL (authority WRITE, op, a, b)`: see `dross_abi::pmic::control`.
+pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u64, Error> {
+    use dross_abi::pmic::control as c;
+    if authority.kind != Kind::PmicControl {
+        return Err(Error::WrongType);
+    }
+    if authority.size != 1 {
+        return Err(Error::AccessDenied);
+    }
+    let profile = authority.base;
+    let mut service = SERVICE.lock();
+    ensure(&mut service)?;
+    let mut control = CONTROL.lock();
+    map_control(&mut service, &mut control)?;
+    let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
+    let result = match (profile, op) {
+        (c::PROFILE_KEYS_IRQ, c::IRQ_ARM) => {
+            let i = a as usize;
+            if i >= SOURCES || b != 0 || control.armed[i] {
+                return Err(if i >= SOURCES || b != 0 { Error::InvalidArgs } else { Error::Busy });
+            }
+            if i < 3 {
+                controls::irq_arm(arbiter, i).map_err(ctl_failure)?;
+            } else {
+                tlmm_arm(&mut control, i - 3)?;
+            }
+            control.armed[i] = true;
+            Ok(0)
+        }
+        (c::PROFILE_KEYS_IRQ, c::IRQ_DISARM) => {
+            let i = a as usize;
+            if i >= SOURCES || b != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            if !control.armed[i] {
+                return Ok(0);
+            }
+            control.armed[i] = false;
+            if i < 3 {
+                controls::irq_disarm(arbiter, i).map_err(ctl_failure)?;
+            } else {
+                tlmm_disarm(&mut control, i - 3)?;
+            }
+            Ok(0)
+        }
+        (c::PROFILE_KEYS_IRQ, c::IRQ_SERVICE) => match a {
+            0 => Ok(service_pmic(arbiter, &mut control)),
+            1 => Ok(service_tlmm(&mut control)),
+            _ => Err(Error::InvalidArgs),
+        },
+        (c::PROFILE_KEYS_IRQ, c::IRQ_COUNT) => {
+            control.counts.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs)
+        }
+        (c::PROFILE_KEYS_IRQ, c::IRQ_STRAY) => control.stray.get(a as usize).map(|&n| n as u64).ok_or(Error::InvalidArgs),
+        (c::PROFILE_LED, c::LED_SET) => {
+            let ch = *controls::LedChannel::ALL.get(a as usize).ok_or(Error::InvalidArgs)?;
+            let duty = u16::try_from(b).map_err(|_| Error::InvalidArgs)?;
+            controls::led_set(arbiter, ch, duty).map_err(ctl_failure).map(|_| 0)
+        }
+        (c::PROFILE_LED, c::LED_ALL_OFF) => controls::led_all_off(arbiter).map_err(ctl_failure).map(|_| 0),
+        (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
+            if a > 0xff || b == 0 || b > controls::HAP_MAX_MS as u64 {
+                return Err(Error::InvalidArgs);
+            }
+            let now = crate::time::now_ns();
+            if control.last_pulse_end != 0 && now < control.last_pulse_end + VIBRA_GAP_NS {
+                return Err(Error::Busy);
+            }
+            controls::vibra_start(arbiter, a as u8, b as u32).map_err(ctl_failure)?;
+            // The kernel owns the whole pulse: wait here, then stop whatever happened, inside this call.
+            let end = crate::time::now_ns() + b * 1_000_000;
+            while crate::time::now_ns() < end {
+                core::hint::spin_loop();
+            }
+            let report = controls::vibra_stop(arbiter);
+            control.last_pulse_end = crate::time::now_ns();
+            let r = report.map_err(ctl_failure)?;
+            Ok(r.status as u64 | (r.enable as u64) << 8 | (r.play as u64) << 16)
+        }
+        _ => Err(Error::InvalidArgs),
+    };
+    if let Err(Error::TimedOut) = result {
+        service.state = State::Faulted;
+    }
+    result
 }

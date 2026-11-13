@@ -14,8 +14,11 @@ extern crate std;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod inventory;
+pub mod controls;
 #[cfg(test)]
 mod inventory_tests;
+#[cfg(test)]
+mod controls_tests;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +41,12 @@ pub const OBS_EE_STRIDE: u64 = 0x10000;
 pub const OBS_APID_STRIDE: u64 = 0x80;
 /// Read/write channel block: `0x10000 * apid`.
 pub const CHNL_APID_STRIDE: u64 = 0x10000;
+/// Per-channel interrupt registers in the channel block (`pmic_arb_acc_enable_v5`, `_irq_status_v5`, `_irq_clear_v5`).
+pub const CHNL_ACC_ENABLE: u64 = 0x100;
+pub const CHNL_IRQ_STATUS: u64 = 0x104;
+pub const CHNL_IRQ_CLEAR: u64 = 0x108;
+/// `pmic_arb_owner_acc_status_v5`: `0x10000 * ee + 4 * word` in the `intr` block.
+pub const INTR_EE_STRIDE: u64 = 0x10000;
 /// Channel registers (`PMIC_ARB_CMD`, `_STATUS`, `_WDATA0/1`, `_RDATA0/1`).
 pub const REG_CMD: u64 = 0x00;
 pub const REG_STATUS: u64 = 0x08;
@@ -72,9 +81,11 @@ pub struct Layout {
     pub cnfg: u64,
     pub obsrvr: u64,
     pub chnls: u64,
+    /// Accumulated interrupt status block (`intr`): EE `m`, word `n` at `0x10000 * m + 4 * n`.
+    pub intr: u64,
 }
 
-pub const SDM845: Layout = Layout { core: 0x0c44_0000, core_size: 0x1100, cnfg: 0x0c40_a000, obsrvr: 0x0e60_0000, chnls: 0x0c60_0000 };
+pub const SDM845: Layout = Layout { core: 0x0c44_0000, core_size: 0x1100, cnfg: 0x0c40_a000, obsrvr: 0x0e60_0000, chnls: 0x0c60_0000, intr: 0x0e70_0000 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -174,6 +185,32 @@ impl<R: Regs> Arbiter<R> {
             }
         }
         chosen
+    }
+    /// Enable the channel's interrupt accumulation (`SPMI_PIC_ACC_ENABLE_BIT`). Owner EE only.
+    pub fn acc_enable(&mut self, apid: u16, on: bool) -> Result<(), Error> {
+        let e = self.entry(apid).ok_or(Error::NoPeripheral)?;
+        if !e.irq_owner || e.write_owner != self.ee {
+            return Err(Error::NotOwner);
+        }
+        self.regs.write32(self.layout.chnls + CHNL_APID_STRIDE * apid as u64 + CHNL_ACC_ENABLE, on as u32);
+        Ok(())
+    }
+    /// Accumulated status word `word` (APIDs `32 * word ..`) for this EE.
+    pub fn acc_status(&mut self, word: usize) -> u32 {
+        self.regs.read32(self.layout.intr + INTR_EE_STRIDE * self.ee as u64 + 4 * word as u64)
+    }
+    /// The channel's pending peripheral interrupts, one bit per interrupt 0..7.
+    pub fn irq_status(&mut self, apid: u16) -> u8 {
+        self.regs.read32(self.layout.chnls + CHNL_APID_STRIDE * apid as u64 + CHNL_IRQ_STATUS) as u8
+    }
+    /// Clear pending peripheral interrupt bits at the arbiter (the peripheral's latch is cleared separately).
+    pub fn irq_clear(&mut self, apid: u16, bits: u8) -> Result<(), Error> {
+        let e = self.entry(apid).ok_or(Error::NoPeripheral)?;
+        if !e.irq_owner || e.write_owner != self.ee {
+            return Err(Error::NotOwner);
+        }
+        self.regs.write32(self.layout.chnls + CHNL_APID_STRIDE * apid as u64 + CHNL_IRQ_CLEAR, bits as u32);
+        Ok(())
     }
     pub fn into_regs(self) -> R {
         self.regs

@@ -56,6 +56,8 @@ pub enum Kind {
     RmtfsPublisher,
     /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
     PmicRead,
+    /// A named PMIC control profile (base = profile number, size 1); see `dross_abi::pmic::control`.
+    PmicControl,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -76,7 +78,7 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
-        if matches!(self.kind,Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart){return Err(Error::AccessDenied)}
+        if matches!(self.kind,Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart|Kind::PmicControl){return Err(Error::AccessDenied)}
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

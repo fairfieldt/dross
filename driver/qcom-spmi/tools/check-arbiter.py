@@ -111,6 +111,20 @@ for tag in ['r11', 'ml']:
     check(f'{tag} write owner field', True, 'SPMI_OWNERSHIP_PERIPH2OWNER(X)((X)&0x7)' in n)
     check(f'{tag} ppid of address', True, ppid_of_address)
     check(f'{tag} duplicate channel rule', True, write_owner_rule)
+# Interrupt registers: per-channel enable, status, clear in the channel block, accumulated status in `intr`, and the
+# peripheral-side qpnp registers used by controls.rs.
+controls = (pathlib.Path(__file__).resolve().parents[1] / 'src/controls.rs').read_text()
+for tag in ['r11', 'ml']:
+    n = norm(sources[tag])
+    check(f'{tag} acc enable', True, f'0x{rust_const("CHNL_ACC_ENABLE"):x}+0x10000*n' in n)
+    check(f'{tag} irq status', True, f'0x{rust_const("CHNL_IRQ_STATUS"):x}+0x10000*n' in n)
+    check(f'{tag} irq clear', True, f'0x{rust_const("CHNL_IRQ_CLEAR"):x}+0x10000*n' in n)
+    check(f'{tag} owner acc status', True, f'0x{rust_const("INTR_EE_STRIDE"):x}*m+0x4*n' in n)
+    for name, want in [('SET_TYPE', 0x11), ('LATCHED_CLR', 0x14), ('EN_SET', 0x15), ('EN_CLR', 0x16)]:
+        check(f'{tag} QPNPINT_REG_{name}', want, int(re.search(rf'QPNPINT_REG_{name}\s*=\s*(0x[0-9a-fA-F]+)', sources[tag]).group(1), 0))
+check('intr base in layout', 0x0e700000, int(re.search(r'intr: (0x[0-9a-fA-F_]+) \}', rs).group(1).replace('_', ''), 0))
+check('QPNP register constants in controls.rs', True,
+      all(x in controls for x in ['QPNP_TYPE: u16 = 0x11', 'QPNP_LATCHED_CLR: u16 = 0x14', 'QPNP_EN_SET: u16 = 0x15', 'QPNP_EN_CLR: u16 = 0x16']))
 # Timeouts: the engine keeps the larger one, each poll one microsecond.
 check('r11 timeout polls', 100, c_define(sources['r11'], 'PMIC_ARB_TIMEOUT_US'))
 check('ml timeout polls', 1000, c_define(sources['ml'], 'PMIC_ARB_TIMEOUT_US'))

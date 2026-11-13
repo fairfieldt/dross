@@ -5,11 +5,12 @@
 //! power (each under 2 s, up to 15 s per prompt). Mode `slider`: the person moves the slider to top, middle and
 //! bottom (15 s per prompt). Each wait steps the kernel's KeyWait guard, which is the only thing allowed to feed
 //! the watchdog, and ends at its own deadline.
-//! Always exits 0 so the image reboots to Android.
+//! Modes `irq-quiet`, `irq-keys` and `irq-slider` are the same checks with the key and pin interrupts armed: the
+//! kernel counts edges per source, and the polled events are compared with them. Always exits 0 so the image reboots.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
-use dross_rt::{Handle, abi::{pmic, vm}, bootstrap::Bootstrap, sys};
+use dross_rt::{Error, Handle, abi::{pmic, pmic::control as ctl, vm}, bootstrap::Bootstrap, sys};
 use qcom_buttons::{Edge, Key, Keys, Position, Raw, decode_slider};
 dross_rt::main!(run);
 
@@ -39,7 +40,16 @@ const SLIDER_WAIT_MS: u32 = 15000;
 const POLL_MS: u64 = 10;
 const STEP_EVERY_MS: u32 = 100;
 
+/// Interrupt custody: the control resource, one notification, the two bound interrupts.
+struct Irq {
+    control: Handle,
+    notify: Handle,
+    bound: [Handle; 2],
+    wakes: [u32; 2],
+    masked: [bool; 2],
+}
 struct Hw {
+    irq: Option<Irq>,
     pon: Handle,
     keys: Handle,
     pages: [u64; 4],
@@ -74,10 +84,42 @@ impl Hw {
         let level = |i: usize| unsafe { core::ptr::read_volatile((self.pages[i] + 4) as *const u32) } & 1 != 0;
         (level(3), level(1), level(0))
     }
-    fn pause(&self) {
-        // Bounded 10 ms pause: yield until the clock passes it.
+    /// TLMM pin levels in the order 24, 52, 124, 126.
+    fn pins(&self) -> [bool; 4] {
+        core::array::from_fn(|i| unsafe { core::ptr::read_volatile((self.pages[i] + 4) as *const u32) } & 1 != 0)
+    }
+    /// A bounded 10 ms pause. With interrupts armed it is a wait on the notification, so an edge ends it early and
+    /// is serviced here: the kernel reads the cause, counts and clears it, and the line is unmasked again.
+    fn pause(&mut self) {
         let end = sys::after_ms(POLL_MS);
-        while sys::clock() < end {
+        let Some(irq) = self.irq.as_mut() else {
+            while sys::clock() < end {
+                sys::yield_now();
+            }
+            return;
+        };
+        let bits = match sys::notify_wait(irq.notify, end) {
+            Ok(bits) => bits,
+            Err(Error::TimedOut) => 0,
+            Err(e) => {
+                out!("ERR notify {e:?}");
+                0
+            }
+        };
+        for which in 0..2usize {
+            if bits & (1 << which) == 0 {
+                continue;
+            }
+            irq.wakes[which] += 1;
+            let r = sys::pmic_control(irq.control, ctl::IRQ_SERVICE, which as u64, 0).unwrap_or(1 << 31);
+            if r & (1 << 31) != 0 {
+                // Unexplained: leave the line masked and fall back to polling, as the plan says.
+                irq.masked[which] = true;
+            } else {
+                let _ = sys::irq_ack(irq.bound[which]);
+            }
+        }
+        while sys::clock() < end && irq.masked != [false; 2] && bits == 0 {
             sys::yield_now();
         }
     }
@@ -113,12 +155,21 @@ struct Run {
     resin_any: bool,
     first_raw: [Option<u32>; 3],
     continued: [Option<u32>; 3],
+    pin_last: [bool; 4],
+    pin_trans: [u32; 4],
 }
 
 /// One poll: raw levels, RESIN tracking, debounce, and the events it produced.
 fn poll(hw: &mut Hw, run: &mut Run) {
     let now = hw.now_ms();
     let (raw, status) = hw.raw();
+    let pins = hw.pins();
+    for i in 0..4 {
+        if pins[i] != run.pin_last[i] {
+            run.pin_trans[i] += 1;
+            run.pin_last[i] = pins[i];
+        }
+    }
     if status & 2 != 0 {
         run.resin_any = true;
     }
@@ -212,12 +263,20 @@ fn run(handle: Handle) -> i32 {
             }
         }
     }
-    let mut hw = Hw { pon, keys, pages, failed: false, start_ms: sys::clock() / 1_000_000 };
+    let mut hw = Hw { irq: None, pon, keys, pages, failed: false, start_ms: sys::clock() / 1_000_000 };
     let before = hw.pon_config();
+    let irq_mode = mode.starts_with("irq-");
+    let mode = if irq_mode { &mode[4..] } else { mode };
+    if irq_mode {
+        hw.irq = irq_setup(&boot);
+        if hw.irq.is_none() {
+            hw.failed = true;
+        }
+    }
     let (first, _) = hw.raw();
     let mut run = Run {
         keys: Keys::new(first, 0), prompted: [false; 3], satisfied: [false; 3], stray: 0, resin: [false; 3], resin_any: false,
-        first_raw: [None; 3], continued: [None; 3],
+        first_raw: [None; 3], continued: [None; 3], pin_last: hw.pins(), pin_trans: [0; 4],
     };
     let (s126, s52, s24) = hw.slider();
     out!("buttons: {mode} start slider 126={} 52={} 24={}: {}", s126 as u8, s52 as u8, s24 as u8,
@@ -255,6 +314,16 @@ fn run(handle: Handle) -> i32 {
                 }
             }
         }
+        "quiet" => {
+            // Interrupts armed, nobody touching anything: three seconds with no edge, no stray, no wakeup.
+            run.prompted = [true; 3];
+            let t0 = hw.now_ms();
+            while hw.now_ms() - t0 < 3000 {
+                poll(&mut hw, &mut run);
+                hw.pause();
+            }
+            out!("quiet: 3 s");
+        }
         _ => {
             // No person: the wait must reach its own deadline with no event.
             run.prompted = [true; 3];
@@ -263,6 +332,7 @@ fn run(handle: Handle) -> i32 {
             out!("wait: {} after {} ms", if hit { "unexpected press" } else { "no press, ended at deadline" }, hw.now_ms() - t0);
         }
     }
+    let irq_report = irq_finish(&mut hw, &run);
     let after = hw.pon_config();
     let r = &run.keys;
     out!("keys: power {}/{} volup {}/{} voldown {}/{}", r.presses[0], r.releases[0], r.presses[1], r.releases[1], r.presses[2], r.releases[2]);
@@ -277,7 +347,9 @@ fn run(handle: Handle) -> i32 {
         out!("pon before {before:02x?}");
         out!("pon after  {after:02x?}");
     }
-    let pass = !hw.failed && before == after && run.stray == 0 && match mode {
+    let irq_ok = irq_report.map_or(true, |r| r);
+    let pass = irq_ok && !hw.failed && before == after && run.stray == 0 && match mode {
+        "quiet" => run.keys.presses == [0, 0, 0] && run.pin_trans == [0; 4],
         "keys" => run.satisfied == [true; 3] && run.keys.presses == [1, 1, 1] && run.keys.releases == [1, 1, 1],
         "slider" => slider_ok == 3 && run.keys.presses == [0, 0, 0],
         _ => run.keys.presses == [0, 0, 0],
@@ -293,4 +365,74 @@ fn prompt(key: Key) -> &'static str {
         Key::VolumeUp => "volume up",
         Key::Power => "power",
     }
+}
+
+const SOURCE_NAMES: [&str; 7] = ["power", "voldown", "volup", "g24", "g52", "g124", "g126"];
+
+/// Bind both interrupts to one notification, then arm the three PMIC sources and four pins. None of it is left
+/// armed on an error.
+fn irq_setup(boot: &Bootstrap) -> Option<Irq> {
+    let control = boot.handle("resource/qcom-keys-irq-control")?;
+    let (spmi, tlmm) = (boot.handle("resource/qcom-spmi-irq")?, boot.handle("resource/qcom-tlmm-irq")?);
+    let notify = sys::notify_create().ok()?;
+    let b0 = sys::irq_bind(spmi, 513, notify, 1, 0).map_err(|e| out!("ERR bind 513 {e:?}")).ok()?;
+    let b1 = sys::irq_bind(tlmm, 240, notify, 2, 0).map_err(|e| out!("ERR bind 240 {e:?}")).ok()?;
+    let irq = Irq { control, notify, bound: [b0, b1], wakes: [0; 2], masked: [false; 2] };
+    for src in 0..7u64 {
+        if let Err(e) = sys::pmic_control(control, ctl::IRQ_ARM, src, 0) {
+            let last = sys::pmic(boot.handle("resource/qcom-pmic-pon-read")?, pmic::LAST_FAILURE_OP, 0, 0).unwrap_or(0);
+            out!("ERR arm {} {e:?} k{} s{:x}", SOURCE_NAMES[src as usize], last >> 32, last as u32);
+            for undo in 0..src {
+                let _ = sys::pmic_control(control, ctl::IRQ_DISARM, undo, 0);
+            }
+            return None;
+        }
+    }
+    Some(irq)
+}
+
+/// Disarm everything, drain once, release the interrupts, and print the counts. Returns whether the irq checks
+/// passed (no stray, no missed edge, no wake while quiet); None when interrupts were not in use.
+fn irq_finish(hw: &mut Hw, run: &Run) -> Option<bool> {
+    let _ = hw.irq.as_ref()?;
+    // One last service for edges that arrived since the previous wait.
+    for _ in 0..3 {
+        hw.pause();
+    }
+    let irq = hw.irq.take()?;
+    let mut ok = true;
+    let mut edges = [0u32; 7];
+    for src in 0..7u64 {
+        edges[src as usize] = sys::pmic_control(irq.control, ctl::IRQ_COUNT, src, 0).unwrap_or(u64::MAX) as u32;
+    }
+    for src in 0..7u64 {
+        if sys::pmic_control(irq.control, ctl::IRQ_DISARM, src, 0).is_err() {
+            out!("ERR disarm {}", SOURCE_NAMES[src as usize]);
+            ok = false;
+        }
+    }
+    let strays = [0u64, 1].map(|w| sys::pmic_control(irq.control, ctl::IRQ_STRAY, w, 0).unwrap_or(u64::MAX));
+    // Polled events per source: debounced presses and releases for the keys, raw level changes for the pins.
+    let polled: [u32; 7] = [
+        run.keys.presses[0] + run.keys.releases[0],
+        run.keys.presses[2] + run.keys.releases[2],
+        run.keys.presses[1] + run.keys.releases[1],
+        run.pin_trans[0], run.pin_trans[1], run.pin_trans[2], run.pin_trans[3],
+    ];
+    let (mut missed, mut extra) = (0u32, 0u32);
+    for i in 0..7 {
+        out!("irq {:<7} edges {} polled {}", SOURCE_NAMES[i], edges[i], polled[i]);
+        missed += polled[i].saturating_sub(edges[i]);
+        extra += edges[i].saturating_sub(polled[i]);
+    }
+    let pmic_edges: u32 = edges[..3].iter().sum();
+    let tlmm_edges: u32 = edges[3..].iter().sum();
+    out!("irq: pmic {pmic_edges} tlmm {tlmm_edges} stray {} missed {missed} extra {extra}", strays[0] + strays[1]);
+    out!("irq wakes: spmi {} tlmm {} masked {}", irq.wakes[0], irq.wakes[1], irq.masked.iter().any(|&m| m) as u8);
+    if strays != [0, 0] || missed != 0 || irq.masked.iter().any(|&m| m) {
+        ok = false;
+    }
+    let _ = sys::close(irq.bound[0]);
+    let _ = sys::close(irq.bound[1]);
+    Some(ok)
 }
