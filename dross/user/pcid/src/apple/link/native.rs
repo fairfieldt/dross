@@ -126,8 +126,10 @@ fn seed_roles(meta: &Bootstrap) -> bool {
 const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
 /// The Wi-Fi function's MSI: AIC source of the first PCIe MSI vector.
 const WIFI_IRQ: u32 = 793;
+/// Handles in the link capsule: the cold-link pages, the Wi-Fi windows and the Wi-Fi interrupt.
+const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1;
 fn link_descriptor(meta: &Bootstrap) -> bool {
-    meta.handles.len() == link::WINDOWS.len() + WIFI_WINDOWS.len() + 1
+    meta.handles.len() == LINK_HANDLES
         && meta.values.len() - meta.values.iter().filter(|(n, _)| n == "wifi-mac" || n == "wifi-cal").count()
             == 19 + 2 * WIFI_WINDOWS.len() + 1
         && meta.handles[link::WINDOWS.len() + WIFI_WINDOWS.len()].0 == "wifi-irq"
@@ -623,7 +625,7 @@ impl<P: PinCtrl> Native<P> {
             capsule.as_handle(),
             Deadline::from_now(Duration::from_secs(2)),
         )?;
-        if message.handle_count() != link::WINDOWS.len() + WIFI_WINDOWS.len() {
+        if message.handle_count() != LINK_HANDLES {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
