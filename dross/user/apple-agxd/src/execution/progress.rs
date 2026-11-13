@@ -355,7 +355,9 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }
             let run = job.running.as_mut().unwrap();
             if run.next < run.images.len() {
+                let t = crate::broker::diagnostics::clock();
                 encode::start_image(engine, job)?;
+                crate::broker::diagnostics::phase(4, t);
                 return Ok(None);
             }
             // Every command has an actual event/exact stamp and consumed ring
@@ -382,7 +384,10 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 .recycle(&mut data.spare);
         }
         let run = job.running.as_mut().unwrap();
-        match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
+        let t = crate::broker::diagnostics::clock();
+        let retired = retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)?;
+        crate::broker::diagnostics::phase(5, t);
+        match retired {
             Progress::Pending => Ok(None),
             Progress::Complete => Ok(Some(())),
         }

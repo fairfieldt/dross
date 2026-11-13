@@ -4,6 +4,19 @@ use apple_agx_service::wire::Op;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 const SLOW_NS: u64 = 100_000_000;
+
+/// Profile of job publication: begin_use+grow, per-command encoding, owner
+/// leases, ring start, and the per-image/next-image path; calls and ns.
+pub(crate) static PHASES: [core::sync::atomic::AtomicU64; 12] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) const PHASE_NAMES: [&str; 6] = ["setup", "commands", "leases", "start", "next_image", "retire"];
+pub(crate) fn phase(index: usize, started_ns: u64) {
+    PHASES[index * 2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    PHASES[index * 2 + 1].fetch_add(clock().saturating_sub(started_ns), core::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn phases() -> [(&'static str, u64, u64); 6] {
+    core::array::from_fn(|i| (PHASE_NAMES[i], PHASES[i * 2].load(core::sync::atomic::Ordering::Relaxed), PHASES[i * 2 + 1].load(core::sync::atomic::Ordering::Relaxed)))
+}
 const REPORT_INTERVAL_NS: u64 = 2_000_000_000;
 const MAX_SLOW_REPORTS: u8 = 64;
 const MAX_FAILURE_REPORTS: u8 = 16;
@@ -53,6 +66,8 @@ pub(crate) struct Observer {
     next_report_ns: u64,
     slow_reports: u8,
     failure_reports: u8,
+    /// Profile: per site (name, calls, total ns, max ns), first 24 sites.
+    sites: [(&'static str, u64, u64, u64); 24],
 }
 impl Observer {
     pub fn observe(
@@ -73,6 +88,16 @@ impl Observer {
                 0
             }
         };
+        if let Some(entry) = self
+            .sites
+            .iter_mut()
+            .find(|e| e.0 == site || e.0.is_empty())
+        {
+            entry.0 = site;
+            entry.1 += 1;
+            entry.2 += elapsed_ns;
+            entry.3 = entry.3.max(elapsed_ns);
+        }
         let record = Record {
             site,
             realm,
