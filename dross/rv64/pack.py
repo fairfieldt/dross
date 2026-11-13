@@ -47,8 +47,23 @@ def pack(output, modules, *, include_entropy=True):
     temporary.replace(output)
 
 
+def check_init_conf(entries):
+    """An init.conf packed here must fit init's fixed capacities (user/init/tools/init_conf_check.py)."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / 'user/init/tools/init_conf_check.py'
+    spec = importlib.util.spec_from_file_location('init_conf_check', path)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    for name, data in entries:
+        if name == 'init.conf':
+            errors = checker.check(data.decode(errors='replace'))
+            if errors:
+                raise ValueError('init.conf exceeds a fixed capacity:\n  ' + '\n  '.join(errors))
+
+
 def encode(entries):
     entries = list(entries)
+    check_init_conf(entries)
     if not 0 < len(entries) <= 48 or len({name for name, _ in entries}) != len(entries):
         raise ValueError('too many modules or duplicate names')
     header = bytearray(4096)
