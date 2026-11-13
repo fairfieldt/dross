@@ -46,6 +46,10 @@ impl Inputs {
         Self::with_firmware(boot, Firmware::from_boot(boot)?)
     }
     /// The grants and board data from the bootstrap, the firmware from `firmware`.
+    /// The same grants with other firmware, for firmware read after the grants were taken.
+    pub fn firmware(self, firmware: Firmware) -> Self {
+        Self { mba: firmware.mba, bundle: firmware.bundle, wlan: firmware.wlan, ..self }
+    }
     pub fn with_firmware(boot: &Bootstrap, firmware: Firmware) -> Option<Self> {
         if boot.value_u64("qcom-rmtfs-publisher-schema") != Some(1)
             || boot.value_u64("qcom-rmtfs-snapshot-bytes") != Some(6422528)
