@@ -21,10 +21,13 @@
 //!   UART firmware with no command active, FIFO mode and DMA off, and DFS is
 //!   off (clock path (c), the one stage 2 measured). Then GPIO45-48 to qup6 with
 //!   stock's pulls at 2 mA, read back, and the engine attached in FIFO mode
-//!   (qcom_geni::uart::Port::attach), receive running, polled, no interrupt.
-//! - UART_LINE: one fixed line state. Boot2400NoFlow and Init115200* run the
-//!   SE6 RCG at 7.3728 MHz (dividers 96 and 2), Run3200000Flow at 102.4 MHz
-//!   (divider 1), 32 clocks per bit; the RCG is written only when the rate
+//!   (qcom_geni::uart::Port::attach), receive running (started with
+//!   UART_PARAM_RFR_OPEN, as R11 and v6.12's SE DMA path), polled, no interrupt.
+//! - UART_LINE: one fixed line state, written with the read stopped and started
+//!   again after (R11 set_termios), so RTS follows the new state.
+//!   Boot2400NoFlow and Init115200* run the SE6 RCG at 7.3728 MHz (dividers
+//!   96 and 2), Run3200000Flow at 102.4 MHz (divider 1), 32 clocks per bit;
+//!   the RCG is written only when the rate
 //!   changes (qcom_platform::bt::program_rate), with no transmit command
 //!   running. Turning loopback off first ends an unfinished transmit, so
 //!   loopback bytes never reach the pins.
@@ -496,6 +499,7 @@ impl Registers for Se6Rcg {
 /// 0x630/0x634, S IRQ enable/clear 0x644/0x648, TX FIFO 0x700, TX/RX/RFR
 /// watermarks 0x80c/0x810/0x814, GSI events 0xe18, SE IRQ enable 0xe1c, DMA
 /// general config 0xe30 (clock gating only). Never a DMA address or length.
+/// The S command takes one value only, S_CMD_START_READ.
 const ENGINE_WRITES: [u32; 36] = [
     0x20, 0x24, 0x28, 0x48, 0x4c, 0x22c, 0x254, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270, 0x280, 0x284, 0x288, 0x28c,
     0x294, 0x2a4, 0x2a8, 0x2ac, 0x600, 0x604, 0x614, 0x618, 0x630, 0x634, 0x644, 0x648, 0x700, 0x80c, 0x810, 0x814,
@@ -508,6 +512,11 @@ const ENGINE_WRITES: [u32; 36] = [
 /// reads it and writes it only for a board with swapped RX/TX or CTS/RTS
 /// (bits 15:4 = 0x464, bits 3:0 = 3), which neither the stock nor the
 /// mainline tree asks for.
+/// SE_GENI_S_CMD0: UART_START_READ with UART_PARAM_RFR_OPEN, 0x08000080 (R11
+/// msm_geni_serial.c:1103-1110; v6.12 qcom_geni_serial.c:843), at attach and
+/// after each line change.
+const S_COMMAND: u32 = 0x630;
+const S_CMD_START_READ: u32 = uart::START_READ;
 const ENGINE_RUN_READS: [u32; 12] = [0x28, 0x240, 0x25c, 0x280, 0x2a4, 0x2a8, 0x610, 0x614, 0x634, 0x640, 0x644, 0x780];
 const IO_MACRO_CTRL: u32 = 0x240;
 /// IOS bit 0 RX level, bit 1 CTS level (SE_GENI_IOS).
@@ -536,7 +545,7 @@ impl qcom_geni::Registers for EngineIo {
         Ok(io::read32(self.0 + u64::from(o)))
     }
     fn write32(&mut self, o: u32, v: u32) -> qcom_geni::Result<()> {
-        if !ENGINE_WRITES.contains(&o) {
+        if !ENGINE_WRITES.contains(&o) || (o == S_COMMAND && v != S_CMD_START_READ) {
             return Err(qcom_geni::Error::Mapping);
         }
         io::write32(self.0 + u64::from(o), v);
@@ -553,8 +562,8 @@ impl qcom_geni::Registers for EngineIo {
         }
     }
 }
-/// Bound on uart.rs's own waits (stopping a running read at attach,
-/// cancelling a failed transmit): 1000 polls, about 1 ms.
+/// Bound on uart.rs's own waits (stopping a running read at attach and at each
+/// line change, cancelling a failed transmit): 1000 polls, about 1 ms, each.
 const POLLS: u32 = 1000;
 /// Bytes UART_SEND copies in and UART_RECV hands out per call.
 pub(crate) const SEND_MAX: usize = 256;
@@ -606,7 +615,7 @@ pub(crate) fn attach(
         let fifo_bytes = usize::from(a.engine.tx_depth()) * 4;
         let io_macro = qcom_geni::Registers::read32(&EngineIo::new(), IO_MACRO_CTRL).map_err(geni_error)?;
         crate::println!(
-            "bt-uart: engine 6 attached: FIFO mode, polled, read running, RTS watermark {} words; io-macro {io_macro:x}; pins cts/rts/tx/rx {:04b}",
+            "bt-uart: engine 6 attached: FIFO mode, polled, read running (RFR open), RTS watermark {} words; io-macro {io_macro:x}; pins cts/rts/tx/rx {:04b}",
             a.engine.rx_depth() - 2,
             pads().reverse_bits() >> 28
         );
@@ -691,9 +700,12 @@ fn with_port<T>(
 /// 3 Run3200000Flow; loopback 0 or 1 (SE_UART_LOOPBACK_CFG, RX from TX and
 /// CTS from RTS). Programs the SE6 RCG first when the line needs the other
 /// rate, then the engine (qcom_geni_serial_set_termios order: rate, then the
-/// divider). Refused while a transmit command runs, so a change never cuts
-/// a byte; words a cancel left in the TX FIFO do not leave without a command
-/// and do not refuse it. Turning loopback off first ends an unfinished
+/// divider), with the read stopped (cancel, else abort, each bounded by
+/// POLLS) and started again with RFR_OPEN after the line words, as R11
+/// set_termios (msm_geni_serial.c:1969, :2067-2068); a read that stops for
+/// neither poisons the port. Refused while a transmit command runs, so a
+/// change never cuts a byte; words a cancel left in the TX FIFO do not leave
+/// without a command and do not refuse it. Turning loopback off first ends an unfinished
 /// transmit (flush): those bytes were for the internal loop and must not
 /// reach the pins. Returns the divider.
 pub(crate) fn line(
@@ -755,7 +767,7 @@ pub(crate) fn line(
             }
             p.loopback = loopback == 1;
         }
-        if let Err(e) = p.port.set_line(line, row.hz, p.oversampling) {
+        if let Err(e) = p.port.set_line(line, row.hz, p.oversampling, POLLS) {
             return Err(refused(CALL, geni_error(e), format_args!("line {state} ({e:?}); {}", TxReport::read(p))));
         }
         Ok(u64::from(divider))

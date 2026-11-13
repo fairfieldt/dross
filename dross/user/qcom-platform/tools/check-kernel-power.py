@@ -12,7 +12,11 @@ words are admitted and voted again (bt-wifi); that UART_ATTACH, on the hand-off 
 measured, writes only GPIO45-48 CTL and listed engine 6 words and reads no
 engine word while the SE6 branch is stopped; that UART_LINE writes only the
 SE6 RCG (the two gcc-sdm845.c rows, clk-rcg2 shared-ops order) and the
-engine divider; that UART_SEND/RECV stay inside one FIFO per call; and,
+engine divider, with the read stopped (S cancel) before the line words and
+started again after them with UART_PARAM_RFR_OPEN (S_CMD0 only ever
+0x08000080, R11 msm_geni_serial.c:1103-1110, :1969, :2067-2068), and that a
+read ignoring cancel and abort poisons the port (bt-rx-stuck); that
+UART_SEND/RECV stay inside one FIFO per call; and,
 for the phone's bt-stage3-1 sequence, that a transmit that never finishes
 is cancelled when loopback goes off or on UART_SEND's flush, after which the
 2400 line and the power-off byte still go. The native AOP mapping boundary is
@@ -48,7 +52,7 @@ pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}pub fn delay_us(us:u64){crate::model().lock().unwrap().time+=us*1000;}}
 pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}pub fn overlaps_ram(_:u64,_:u64)->bool{false}pub fn allocator_overlaps_releasable(_:u64,_:u64)->Result<bool,crate::Error>{Ok(false)}}
-#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,reads:Vec<u64>,time:u64,fail_arc:bool,rx_stuck:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
 pub mod io{
  pub fn read32(a:u64)->u32{let mut m=crate::model().lock().unwrap();m.reads.push(a);*m.words.get(&a).unwrap_or(&0)}
@@ -60,6 +64,14 @@ pub mod io{
   // CANCELLED (0x610 bit 4), leaving the TX FIFO words; 0x618 clears 0x610.
   if a==0x898604&&v==4{let s=m.words.get(&0x898610).copied().unwrap_or(0);m.words.insert(0x898610,s|1<<4);let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st&!1);}
   if a==0x898618{let s=m.words.get(&0x898610).copied().unwrap_or(0);m.words.insert(0x898610,s&!v);}
+  // Engine 6 read (secondary): S_CMD0 opcode 1 starts it (0x40 bit 12); S
+  // cancel (0x634 = 4) ends it and sets S_CMD_CANCEL (0x640 bit 4); S abort
+  // (0x634 = 2) ends it and the abort bit reads clear; 0x648 clears 0x640.
+  // With rx_stuck the read ignores both.
+  if a==0x898630&&v>>27==1{let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st|1<<12);}
+  if a==0x898634&&!m.rx_stuck&&(v==4||v==2){let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,st&!(1<<12));
+   if v==4{let s=m.words.get(&0x898640).copied().unwrap_or(0);m.words.insert(0x898640,s|1<<4);}else{m.words.insert(a,0);}}
+  if a==0x898648{let s=m.words.get(&0x898640).copied().unwrap_or(0);m.words.insert(0x898640,s&!v);}
   if a==0x179e0d14&&v&(1<<24)!=0&&!m.fail_arc{m.words.insert(0x179e0d04,1);for i in 0..16{m.words.insert(0x179e0d3c+i*20,(1<<8)|(1<<16));}}
   // USB GCC: the power domain reports up, an RCG update takes.
   if a==0x10f004&&v&1==0{m.words.insert(0x10f008,1<<16);}
@@ -236,6 +248,23 @@ fn adsp_database()->Vec<u8> {
   }
  }
  fn engine_word(a:u64)->Option<u32>{model().lock().unwrap().writes.iter().rev().find(|w|w.0==0x898000+a).map(|w|w.1)}
+ /// The transmit command's status bit (0x40 bit 0), leaving the read's bit 12.
+ fn tx_running(on:bool){let mut m=model().lock().unwrap();let st=m.words.get(&0x898040).copied().unwrap_or(0);m.words.insert(0x898040,if on{st|1}else{st&!1});}
+ fn read_running()->bool{model().lock().unwrap().words.get(&0x898040).copied().unwrap_or(0)&1<<12!=0}
+ /// UART_LINE's engine writes since `at`: the read stopped by a cancel (RX
+ /// enables off first, status cleared), the line words, manual RFR, then the
+ /// read started with RFR_OPEN and its RX enables back on.
+ fn line_restarts_read(at:usize){
+  let m=model().lock().unwrap();let w=&m.writes[at..];
+  let pos=|a:u64,v:Option<u32>|w.iter().position(|x|x.0==a&&v.is_none_or(|v|x.1==v)).unwrap_or_else(||panic!("no write {a:#x} in {w:x?}"));
+  let (cancel,clear,trans,rfr,start)=(pos(0x898634,Some(4)),pos(0x898648,None),pos(0x89825c,None),pos(0x8982ac,None),pos(0x898630,Some(0x0800_0080)));
+  assert!(cancel<clear&&clear<trans&&trans<rfr&&rfr<start,"order {w:x?}");
+  assert!(w[..cancel].iter().any(|x|x.0==0x898644&&x.1&3<<26==0)&&w[..cancel].iter().any(|x|x.0==0x898614&&x.1&3<<26==0),"RX enables off before the cancel");
+  assert!(w[start..].iter().any(|x|x.0==0x898644&&x.1&3<<26==3<<26)&&w[start..].iter().any(|x|x.0==0x898614&&x.1&3<<26==3<<26),"RX enables back on");
+  assert!(!w.contains(&(0x898634,2)),"cancel acknowledged, no abort");
+  assert_eq!(w.iter().filter(|x|x.0==0x898630).count(),1);
+  assert_ne!(m.words.get(&0x898040).copied().unwrap_or(0)&1<<12,0,"read running");
+ }
  const BT_RAILS_CLOCK:[(u32,u32);10]=[(0x40010,1800),(0x40018,7),(0x40014,1),(0x40020,1304),(0x40028,7),(0x40024,1),(0x40030,3104),(0x40038,7),(0x40034,1),(0x40044,1)];
  /// rfclka2 shared with Wi-Fi: with MSS admitted, Wi-Fi's L5A/L7A/L17A/L25A
  /// and rfclka2 words are in the frozen policy before Bluetooth's; the
@@ -317,7 +346,10 @@ fn adsp_database()->Vec<u8> {
    assert!(m.writes.iter().all(|w|w.0!=0x898240),"SE_UART_IO_MACRO_CTRL never written");
    let pins:Vec<(u64,u32)>=m.writes[writes..].iter().copied().filter(|w|(0x3400000..0x4000000).contains(&w.0)).collect();
    assert_eq!(pins,[(0x352d000,4),(0x352e000,5),(0x352f000,7),(0x3530000,4)]);
-   assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");}
+   assert!(m.writes[writes..].iter().all(|w|!(0x100000..0x200000).contains(&w.0)),"attach wrote GCC");
+   // The read starts once, with UART_PARAM_RFR_OPEN.
+   assert_eq!(m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect::<Vec<_>>(),[0x0800_0080]);}
+  assert!(read_running());
   bt_writes_allowed(writes);
   assert_eq!(bt::attach(&process,&lease),Err(Error::Busy));
   assert_eq!(bt::line(&other,&lease,2,0),Err(Error::AccessDenied));
@@ -330,22 +362,25 @@ fn adsp_database()->Vec<u8> {
   assert_eq!(rcg(at),[(0x117754,2),(0x11775c,384),(0x117760,0xc476),(0x117764,0xc2f6),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
   assert_eq!(engine_word(0x48),Some(2<<4|1));assert_eq!(engine_word(0x4c),Some(2<<4|1));
   assert_eq!(engine_word(0x25c).map(|v|v&2),Some(0),"CTS honoured");assert_eq!(engine_word(0x2ac),Some(0),"RTS automatic");
+  line_restarts_read(at);
   // 2400 without flow control: same rate, no GCC write, divider 96.
   let at=model().lock().unwrap().writes.len();
   assert_eq!(bt::line(&process,&lease,0,0),Ok(96));assert!(rcg(at).is_empty());
   assert_eq!(engine_word(0x48),Some(96<<4|1));assert_eq!(engine_word(0x25c).map(|v|v&2),Some(2));assert_eq!(engine_word(0x2ac),Some(1<<31|1<<1));
+  line_restarts_read(at);
   // 3.2 Mbaud: the 102.4 MHz row over the 7.3728 MHz one, divider 1.
   let at=model().lock().unwrap().writes.len();
   assert_eq!(bt::line(&process,&lease,3,0),Ok(1));
   assert_eq!(rcg(at),[(0x117754,2),(0x11775c,128),(0x117760,0xff08),(0x117764,0xfe88),(0x117758,0x2601),(0x117754,3),(0x117754,0)]);
   assert_eq!(engine_word(0x48),Some(1<<4|1));
+  line_restarts_read(at);
   // A transmit still running refuses a line change and a send.
-  model().lock().unwrap().words.insert(0x898040,1);
+  tx_running(true);
   let at=model().lock().unwrap().writes.len();
   assert_eq!(bt::line(&process,&lease,1,0),Err(Error::Busy));
   let word=bt::send(&process,&lease,b"abc",false).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&1,0);
   assert_eq!(model().lock().unwrap().writes.len(),at);
-  model().lock().unwrap().words.insert(0x898040,0);
+  tx_running(false);
   // Send: one command, all words into the FIFO at once.
   let at=model().lock().unwrap().writes.len();
   let word=bt::send(&process,&lease,&[1,2,3,4,5],false).unwrap();assert_eq!(word&0xffff_ffff,5);
@@ -381,7 +416,7 @@ fn adsp_database()->Vec<u8> {
   // bytes can never reach the pins, and the line changes.
   assert_eq!(bt::line(&process,&lease,2,1),Ok(2));assert_eq!(engine_word(0x22c),Some(3));
   let word=bt::send(&process,&lease,&[0x55,0xaa,0x33,0xcc,0x0f,0xf0,0x69,0x96],false).unwrap();assert_eq!(word&0xffff_ffff,8);
-  {let mut m=model().lock().unwrap();m.words.insert(0x898040,1);m.words.insert(0x898800,2);}
+  tx_running(true);model().lock().unwrap().words.insert(0x898800,2);
   let mut scratch=[0u8;64];assert_eq!(bt::recv(&process,&lease,&mut scratch),Ok(0));
   let at=model().lock().unwrap().writes.len();
   assert_eq!(bt::line(&process,&lease,2,0),Ok(2),"loopback off after an unfinished loopback transmit");
@@ -400,7 +435,7 @@ fn adsp_database()->Vec<u8> {
   // flush (UART_SEND flush 1, as start-up and shutdown do before each power
   // byte) ends it, and the 2400 line and 0xC0 follow.
   assert_eq!(bt::line(&process,&lease,2,0),Ok(2));
-  model().lock().unwrap().words.insert(0x898040,1);
+  tx_running(true);
   let at=model().lock().unwrap().writes.len();
   assert_eq!(bt::line(&process,&lease,0,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at,"a refused line writes nothing");
   let word=bt::send(&process,&lease,&[],true).unwrap();assert_eq!(word&0xffff_ffff,0);assert_eq!(word>>32&3,3,"idle, FIFO empty after the flush");
@@ -413,6 +448,26 @@ fn adsp_database()->Vec<u8> {
   let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,0,"not poisoned");assert_eq!(c>>56&0x7f,2,"two cancelled transmits");
   bt_writes_allowed(writes);
   assert_eq!(bt_gcc_writes().iter().filter(|w|(0x100000..0x200000).contains(&w.0)&&!(0x117754..=0x117764).contains(&w.0)).count(),2,"no other GCC write");
+  // S_CMD0 only ever UART_START_READ with RFR_OPEN: at attach and after each
+  // of the ten line changes that reached the engine.
+  {let m=model().lock().unwrap();let starts:Vec<u32>=m.writes[writes..].iter().filter(|w|w.0==0x898630).map(|w|w.1).collect();
+   assert_eq!(starts,[0x0800_0080;11]);}
+  assert!(read_running());
+  if case=="bt-rx-stuck"{
+   // A read that ignores the cancel and the abort: UART_LINE gives up after
+   // the two bounded waits, writes no line word and no second read, and the
+   // port is poisoned.
+   model().lock().unwrap().rx_stuck=true;
+   let at=model().lock().unwrap().writes.len();
+   assert_eq!(bt::line(&process,&lease,2,0),Err(Error::Busy));
+   {let m=model().lock().unwrap();let w=&m.writes[at..];
+    assert_eq!(w.iter().filter(|x|x.0==0x898634).map(|x|x.1).collect::<Vec<_>>(),[4,2]);
+    assert!(w.iter().all(|x|x.0!=0x898630&&x.0!=0x89825c&&x.0!=0x8982ac),"{w:x?}");}
+   let c=bt::recv(&process,&lease,&mut []).unwrap();assert_eq!(c>>63,1,"poisoned");
+   let at=model().lock().unwrap().writes.len();
+   assert_eq!(bt::line(&process,&lease,2,0),Err(Error::Busy));assert_eq!(model().lock().unwrap().writes.len(),at);
+   bt_writes_allowed(writes);
+  }
  }
  // USB device mode: stock-node admission, the lease, the GCC sequence on modeled
  // registers, owner-only windows and SMMU admission. No controller register.
@@ -501,7 +556,7 @@ for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power',
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)
