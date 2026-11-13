@@ -65,7 +65,10 @@ use netstack3_udp::{
 use packet::{Buf, BufferMut};
 use zerocopy::SplitByteSlice;
 
-pub const MAX_FRAMES: usize = 64;
+/// Output frames one link holds for its driver. TCP releases a burst for each batch of acknowledgements netd hands it,
+/// up to its window, and drops beyond this are losses: 64 lost 810 frames of a 16 MiB download on a 180 ms path
+/// (engine/src/bin/window-test.rs).
+pub const MAX_FRAMES: usize = 1024;
 /// External links an engine can have: Ethernet or IP first, and a second Ethernet one.
 pub const LINKS: usize = 2;
 /// The identifier that marks a device as the second external link; its frames go to their own queue.
@@ -144,6 +147,8 @@ struct State {
     /// One queue for each external link, so that a link that can't take its frames doesn't hold up the other.
     frames: [Mutex<VecDeque<Output>>; LINKS],
     frame_high_water: AtomicU64,
+    /// Frames refused because their link's queue was full: lost, as a full switch port loses them.
+    frames_dropped: AtomicU64,
     deferred: Mutex<Vec<Completion>>,
     events: AtomicU64,
     wakeups: AtomicU64,
@@ -180,6 +185,7 @@ impl Bindings {
                     Mutex::new(VecDeque::new()),
                 ],
                 frame_high_water: AtomicU64::new(0),
+                frames_dropped: AtomicU64::new(0),
                 deferred: Mutex::new(Vec::with_capacity(MAX_DEFERRED)),
                 events: AtomicU64::new(0),
                 wakeups: AtomicU64::new(0),
@@ -263,6 +269,9 @@ impl Bindings {
     }
     pub fn timer_count(&self) -> usize {
         self.state.timers.lock().entries.len()
+    }
+    pub fn frames_dropped(&self) -> u64 {
+        self.state.frames_dropped.load(Ordering::Relaxed)
     }
     pub fn high_water(&self) -> (u64, usize) {
         (
@@ -577,6 +586,7 @@ impl DeviceLayerEventDispatcher for Bindings {
         let link = usize::from(device.bindings_id().0 == SECOND_LINK);
         let mut queue = self.state.frames[link].lock();
         if queue.try_reserve(1).is_err() || queue.len() >= MAX_FRAMES || frame.as_ref().len() > MAX_FRAME_BYTES {
+            self.state.frames_dropped.fetch_add(1, Ordering::Relaxed);
             return Err(DeviceSendFrameError::NoBuffers);
         }
         queue.push_back(Output::Ethernet(frame.into_inner()));
@@ -679,8 +689,14 @@ impl<I: netstack3_core::IpExt> UdpReceiveBindingsContext<I, DeviceId<Self>> for 
         meta: UdpPacketMeta<I>,
         body: &[u8],
     ) -> Result<(), ReceiveUdpError> {
-        id.external_data()
+        if id
+            .external_data()
             .push(meta, device.bindings_id().0.get() as u32, body)
+        {
+            Ok(())
+        } else {
+            Err(ReceiveUdpError::QueueFull)
+        }
     }
     fn on_socket_error(
         &mut self,
@@ -691,20 +707,30 @@ impl<I: netstack3_core::IpExt> UdpReceiveBindingsContext<I, DeviceId<Self>> for 
     }
 }
 impl IcmpEchoBindingsTypes for Bindings {
-    type ExternalData<I: Ip> = ();
+    type ExternalData<I: Ip> = datagrams::EchoRx<I>;
     type SendToken = ();
 }
 impl<I: netstack3_core::IpExt> IcmpEchoBindingsContext<I, DeviceId<Self>> for Bindings {
+    /// `data` is the reply's ICMP header and data; core has checked its checksum and matched its identifier to the
+    /// socket.
     fn receive_icmp_echo_reply<B: BufferMut>(
         &mut self,
-        _id: &IcmpSocketId<I, WeakDeviceId<Self>, Self>,
-        _device: &DeviceId<Self>,
-        _src: I::Addr,
-        _dst: I::Addr,
+        id: &IcmpSocketId<I, WeakDeviceId<Self>, Self>,
+        device: &DeviceId<Self>,
+        src: I::Addr,
+        dst: I::Addr,
         _id_number: u16,
-        _data: B,
+        data: B,
     ) -> Result<(), ReceiveIcmpEchoError> {
-        Err(ReceiveIcmpEchoError::QueueFull)
+        if id.external_data().push(
+            datagrams::EchoMeta { src, dst },
+            device.bindings_id().0.get() as u32,
+            data.as_ref(),
+        ) {
+            Ok(())
+        } else {
+            Err(ReceiveIcmpEchoError::QueueFull)
+        }
     }
 }
 impl DeviceSocketTypes for Bindings {

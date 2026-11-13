@@ -7,12 +7,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from guest import Guest, NATIVE, ROOT, UNIX, VIRTIOD
@@ -178,7 +180,6 @@ NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
 def echo_server():
     """A TCP echo server on this host's tailnet address, which the guest reaches through QEMU's NAT."""
     import socketserver
-    import threading
     address = '127.0.0.1'
     if shutil.which('tailscale'):
         address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
@@ -288,6 +289,85 @@ def wifi_only(work, accel):
     finally:
         guest.close()
         server.shutdown()
+
+
+def same_subnet(work, accel):
+    """Both links on one subnet, as wired and Wi-Fi on a home network: two user networks with the same 10.0.2.0/24.
+    Wired is static (10.0.2.206), the second link takes 10.0.2.15 by DHCP once it comes up. The host pulls 3 MB through
+    each address, before the second link joins and for a minute after, and every transfer must finish quickly.
+    (A QEMU hub joining both NICs to one network stalls even with a separate netd per NIC: it holds every port's
+    traffic while any one NIC is behind, so it can't stand for a switch here.)"""
+    ports = []
+    for _ in range(2):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            ports.append(probe.getsockname()[1])
+    wired_port, wifi_port = ports
+    monitor = work / 'monitor.sock'
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/network '
+              '%ip=10.0.2.206 %prefix=24 %gateway=10.0.2.2 %dhcp2=1\n'
+              'wait netready 60000\n'
+              'native two-link-check @network=network %listen=7\n'
+              'sleep 3000000\nreboot\n')
+    # A switch keeps unicast to its own port: a reply that left by the wrong link reaches a network with no such
+    # connection, and its pull fails.
+    networks = ['-netdev', f'user,id=wired,hostfwd=tcp:127.0.0.1:{wired_port}-10.0.2.206:7',
+                '-netdev', f'user,id=wifi,hostfwd=tcp:127.0.0.1:{wifi_port}-10.0.2.15:7']
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=[*networks,
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    payload = os.urandom(3 << 20)
+
+    def pull(port, what):
+        started = time.monotonic()
+        with socket.create_connection(('127.0.0.1', port), timeout=30) as s:
+            s.settimeout(30)
+            back = bytearray()
+            sender = threading.Thread(target=s.sendall, args=(payload,), daemon=True)
+            sender.start()
+            while len(back) < len(payload):
+                try:
+                    chunk = s.recv(1 << 20)
+                except TimeoutError:
+                    raise RuntimeError(f'{what}: stalled after {len(back)} of {len(payload)} bytes, '
+                                       f'{time.monotonic() - started:.1f} s in; see {guest.log}') from None
+                if not chunk:
+                    raise RuntimeError(f'{what}: connection ended after {len(back)} bytes; see {guest.log}')
+                back += chunk
+            sender.join()
+        seconds = time.monotonic() - started
+        if back != payload:
+            raise RuntimeError(f'{what}: echo differs')
+        return seconds
+
+    times = {'wired before': [], 'wired after': [], 'second after': []}
+    try:
+        deadline = time.monotonic() + 10
+        while not monitor.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        monitor_command(monitor, 'set_link wifi off')
+        guest.wait_for(b'two-link-check: listening on 7', 120)
+        for _ in range(3):
+            times['wired before'].append(pull(wired_port, 'wired before the second link'))
+        monitor_command(monitor, 'set_link wifi on')
+        guest.wait_for(b'DHCP bound 10.0.2.15/24', 60)
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            times['wired after'].append(pull(wired_port, 'wired with the second link up'))
+            times['second after'].append(pull(wifi_port, 'the second link'))
+        guest.check()
+    finally:
+        guest.close()
+    summary = {k: f'{len(v)} pulls, {min(v):.2f}-{max(v):.2f} s' for k, v in times.items() if v}
+    print(f'ok same subnet: {summary}', flush=True)
+    (work / 'times.json').write_text(json.dumps(times))
+    slow = max(times['wired before'])
+    if max(times['wired after'] + times['second after']) > max(5 * slow, 3):
+        raise RuntimeError(f'transfers slowed with both links on one subnet: {times}')
 
 
 def monitor_command(path, line):
@@ -966,6 +1046,124 @@ def shell_open(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
 
 
+def layout(work, accel):
+    """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
+    hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
+    reads and writes the user's files through /disk/home; on the host (debugfs) the files keep their inodes in
+    /dross-m2. Then an older image's fsd (DROSS_OLD_FSD, built from the installed system's commit) boots the same disk
+    with its own roots: it serves the files the new one wrote, the saved Wi-Fi and /.tailscale are there. A disk where a
+    shared name is a plain file changes nothing and says the files were left in place."""
+    sys.path.insert(0, str(ROOT / 'desktop/tools'))
+    import desktop_graph
+    old_fsd = Path(os.environ['DROSS_OLD_FSD'])
+    words = desktop_graph.platform_data('hallow')['base']['fsd'].split()
+    link = next(word for word in words if word.startswith('%link='))
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+
+    def debugfs(image, request, write=False):
+        return subprocess.run([str(sbin / 'debugfs'), *(['-w'] if write else []), '-R', request, str(image)],
+                              capture_output=True).stdout
+
+    def inode(image, path):
+        found = re.search(rb'Inode: (\d+)', debugfs(image, f'stat {path}'))
+        return int(found[1]) if found else None
+
+    files = {'home/notes.txt': b'the user\'s own notes\n', 'home/Quake/id1/pak0.pak': os.urandom(1 << 20),
+             'oscar/bin/3/oscar-notepad': os.urandom(4096),
+             'oscar/apps.conf': b'notepad oscar-notepad native 640x480 files Notepad\n',
+             'wifi/networks': b'saved network\n', 'keys/device.pub': b'key\n'}
+
+    def hallow_disk(name):
+        tree = work / f'{name}-tree'
+        for path, data in files.items():
+            target = tree / 'dross-m2' / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (tree / '.tailscale').mkdir(parents=True)
+        (tree / '.tailscale/tailscaled.state').write_text('{}')
+        image = work / f'{name}.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(tree)], check=True,
+                       stdout=subprocess.DEVNULL)
+        return image
+
+    def boot(image, phase, fsd, checks='', modules=(), stops=False):
+        # With the broker, fsd registers each root it serves (files, programs, wifi) before it says it is ready.
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel services\nmount root /disk\n'
+                'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,programs:files,wifi:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n' + checks + 'reboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel, modules=[('serviced', NATIVE / 'serviced'), *modules])
+        try:
+            guest.finish(120)
+        except RuntimeError:
+            # A boot that should stop (fsd finds no /home) ends in a failed shutdown; any other is a failure.
+            if not stops or b'required service was not ready; stopping this boot' not in guest.output:
+                raise
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        return bytes(guest.output)
+
+    def need(output, phase, lines):
+        for line in lines:
+            if line not in output:
+                raise RuntimeError(f'{phase}: no {line!r}; see {work / (phase + ".log")}')
+
+    new = f'native fsd @disk=block @root=service %writable=1 %files-root=/home %programs-root=/oscar {link} %wifi-root=/wifi'
+    image = hallow_disk('hallow')
+    before = {path: inode(image, f'/dross-m2/{path}') for path in files}
+    output = boot(image, 'link', new, 'check /bin/busybox 0 test -L /disk/home\n'
+                                      'check /bin/busybox 0 cmp /disk/home/notes.txt /disk/dross-m2/home/notes.txt\n'
+                                      'check /bin/busybox 0 test -f /disk/oscar/bin/3/oscar-notepad\n'
+                                      'check /bin/busybox 0 cp /etc/os-release /disk/home/written-by-new.txt\n')
+    need(output, 'link', [b'layout: /home now leads to /dross-m2/home', b'layout: /oscar now leads to /dross-m2/oscar',
+                          b'layout: /wifi now leads to /dross-m2/wifi', b'layout: /home is served from /dross-m2/home',
+                          b'layout: /wifi is served from /dross-m2/wifi'])
+    if b'unexpected' in output or before != {path: inode(image, f'/dross-m2/{path}') for path in files}:
+        raise RuntimeError(f'link: something moved; see {work / "link.log"}')
+    if b'dross-m2/home' not in debugfs(image, 'stat /home') or inode(image, '/dross-m2/home/written-by-new.txt') is None:
+        raise RuntimeError('link: /home is no link to dross-m2/home, or the new file is elsewhere')
+    for path, data in files.items():
+        if debugfs(image, f'cat /dross-m2/{path}') != data:
+            raise RuntimeError(f'link: /dross-m2/{path} differs')
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError('e2fsck: ' + result.stdout + result.stderr)
+    print('ok layout: links at /home, /oscar and /wifi; nothing moved (same inodes); written through /disk/home; e2fsck clean',
+          flush=True)
+
+    old = ('native fsd-old @disk=block @root=service %writable=1 %files-root=/dross-m2/home %programs-root=/dross-m2/oscar '
+           '%wifi-root=/dross-m2/wifi')
+    output = boot(image, 'rollback', old, 'check /bin/busybox 0 cmp /etc/os-release /disk/dross-m2/home/written-by-new.txt\n'
+                                          'check /bin/busybox 0 test -f /disk/dross-m2/oscar/bin/3/oscar-notepad\n'
+                                          'check /bin/busybox 0 test -f /disk/.tailscale/tailscaled.state\n',
+                  modules=[('fsd-old', old_fsd)])
+    if b'require fsready 60000 7265616479: Ok("ready")' not in output or \
+            debugfs(image, 'cat /dross-m2/wifi/networks') != files['wifi/networks']:
+        raise RuntimeError(f'rollback: the old fsd did not serve its roots; see {work / "rollback.log"}')
+    print('ok layout: the installed system\'s fsd serves the same disk: the new files, its programs, the saved Wi-Fi '
+          'and /.tailscale', flush=True)
+
+    output = boot(image, 'again', new)
+    if b'now leads to' in output or b'unexpected' in output:
+        raise RuntimeError(f'again: the layout step changed something; see {work / "again.log"}')
+    print('ok layout: a second boot changes nothing', flush=True)
+
+    image = hallow_disk('conflict')
+    (work / 'plain').write_bytes(b'not a folder\n')
+    debugfs(image, f'write {work / "plain"} /oscar', write=True)
+    before = {path: inode(image, f'/dross-m2/{path}') for path in files}
+    # Without /home, fsd can't serve the user's files: this boot stops, and rollback boots the image before.
+    output = boot(image, 'conflict', new, stops=True)
+    need(output, 'conflict', [b'layout: /oscar is there and is neither a folder nor a link',
+                              b'layout: 1 unexpected; nothing changed, files left in place under /dross-m2'])
+    if b'now leads to' in output or inode(image, '/home') is not None or \
+            before != {path: inode(image, f'/dross-m2/{path}') for path in files}:
+        raise RuntimeError(f'conflict: something changed; see {work / "conflict.log"}')
+    print('ok layout: with a plain file at a shared name, nothing changes, the log says the files were left in place, '
+          'and the boot stops', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -980,7 +1178,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

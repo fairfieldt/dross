@@ -35,6 +35,11 @@ A driver or service that must be replaceable runs from an init `service` line (u
   replaces a running build. A shipped build that does not start, or exits with an error within five seconds of
   starting, gives way to the built-in, which runs until a different build is shipped.
 - Each run gets `service/stop`, `service-start` (1, 2, ...) and, after a handoff, `service/handoff`.
+- A Unix program runs as a service with `%unix=1`: `service /usr/bin/logd %unix=1 /disk/log`. init
+  starts it like a `start` line (its arguments are its argv; the line's handles and values its bootstrap) and
+  everything above applies, but a Unix program cannot read `service/stop`: when a build is shipped, init ends
+  the old run once `%stop-ms` has passed, with no handoff. Its path arguments are on a disk only after the disk is
+  ready, so init_conf_check holds them to the `%shipped` rule.
 
 ### 2. Stop: quiesce, optionally hand over, exit
 

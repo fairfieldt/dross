@@ -35,6 +35,7 @@ from m1n1_installed import MARKER, VERSION
 from m1n1_chainload import VERSION as ROLLBACK
 from m1n1_fastread import VERSION as FASTREAD
 from m1n1_chainload import ADT_VERSION
+from m1n1_trial import VERSION as TRIAL
 
 BOOT_UUID = '8BA673CE-7483-40A4-B417-94081283AA78'
 DATA_UUID = '25F00017-230B-4A7B-8726-AF814DDFAA01'
@@ -132,14 +133,14 @@ def main():
     chain = json.loads((a.chain_tools / 'host-tools.json').read_text())
     if (not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION
             or chain.get('dross_chainload_rollback') != ROLLBACK or chain.get('dross_chainload_fastread') != FASTREAD
-            or chain.get('dross_chainload_adt') != ADT_VERSION):
+            or chain.get('dross_chainload_adt') != ADT_VERSION or chain.get('dross_chainload_trial') != TRIAL):
         p.error('--chain-tools must be a chainloading build with the current USB gate, rollback, fast reads and ADT move')
     m1n1 = a.chain_tools / 'vendor/m1n1/build/m1n1.bin'
     if sha(m1n1) != chain['m1n1_sha256']:
         p.error('chainloading m1n1 differs from its build receipt')
     (out / 'dross').mkdir(parents=True)
     code = m1n1.read_bytes()
-    spec = f'chainload={BOOT_UUID.lower()};dross/boot.bin;dross/rollback;dross/previous.bin\n'
+    spec = f'chainload={BOOT_UUID.lower()};dross/boot.bin;dross/rollback;dross/previous.bin;dross/trial\n'
     (out / 'stage1.bin').write_bytes(code + MARKER.encode() + spec.encode() + bytes(64))
     ram = f'chainload={BOOT_UUID.lower()};dross/boot-ram.bin\n'
     (out / 'stage1-ram.bin').write_bytes(code + ram.encode() + bytes(64))

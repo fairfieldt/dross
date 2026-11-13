@@ -5,12 +5,77 @@
 //! When powerd ends the session (`@ending`), feeding stops after the same 45 s drain as at a timed session's end,
 //! so a session end that hangs still resets the machine. An installed start (seconds 0), whose timer nobody
 //! armed, arms it then.
+//! A trial start of a new installed image (`%slot=trial`, from the kernel's dross-boot-slot; stage 1 armed the
+//! timer) is fed until boot-update confirms it on `@trial` (`ok`), then the timer stops as on any installed start.
+//! Without a confirmation within TRIAL_SECONDS the feeding stops, the timer resets the machine, and stage 1 loads
+//! the previous image. A restart keeps the trial's deadline and whether it was confirmed.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
+const TRIAL_SECONDS: u64 = 180;
+/// The trial's handoff to the next run: its deadline and whether it was confirmed.
+fn hand_trial(service: &dross_rt::service::Service, deadline: u64, confirmed: bool) -> i32 {
+    let mut handoff = dross_rt::service::Writer::default();
+    handoff.u64(deadline).u64(confirmed as u64);
+    let _ = service.stopped(&handoff.bytes, &[]);
+    println!("watchdog: stopping for a restart; the trial continues");
+    0
+}
+/// A trial start: feeds stage 1's timer until boot-update confirms, then stops it. Ok(deadline) once confirmed
+/// (the caller carries on as any installed start); Err(code) when this run ends here.
+fn trial(b: &Bootstrap, at: u64, hz: u64, wake: Handle, service: &dross_rt::service::Service,
+         previous: Option<(u64, bool)>) -> Result<u64, i32> {
+    let confirm = b.handle("trial");
+    if let Some(channel) = confirm {
+        let _ = sys::channel_bind(channel, wake, 3);
+    }
+    let deadline = match previous {
+        Some((deadline, true)) => {
+            println!("watchdog: continuing after a restart; the trial was already confirmed");
+            return Ok(deadline);
+        }
+        Some((deadline, false)) => {
+            println!("watchdog: continuing the trial after a restart, same deadline");
+            deadline
+        }
+        None => {
+            println!("watchdog: trial start; feeding for up to {TRIAL_SECONDS} s until boot-update confirms it");
+            sys::after_ms(TRIAL_SECONDS * 1000)
+        }
+    };
+    while sys::clock() < deadline {
+        if service.stop_requested() {
+            return Err(hand_trial(service, deadline, false));
+        }
+        if let Some(channel) = confirm {
+            let mut message = [0u8; 8];
+            if let Ok((2, 0)) = sys::channel_read(channel, &mut message, &mut [], 0) {
+                if &message[..2] == b"ok" {
+                    io::write32(at + 0x1c, 0);
+                    io::device_fence();
+                    println!("watchdog: trial confirmed; recovery timer stopped");
+                    return Ok(deadline);
+                }
+            }
+        }
+        if io::read32(at + 0x1c) == 4 && io::read32(at + 0x14) == hz as u32 * 60 {
+            io::write32(at + 0x10, 0);
+            io::device_fence();
+        }
+        let _ = sys::notify_wait(wake, sys::after_ms(1000).min(deadline));
+    }
+    println!("watchdog: trial not confirmed in time; letting the recovery timer reset the machine");
+    loop {
+        let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+        if service.stop_requested() {
+            // Still unconfirmed and past its deadline: the next run must not feed either.
+            return Err(hand_trial(service, deadline, false));
+        }
+    }
+}
 enum Fed {
     Deadline,
     /// Init asked this run to stop.
@@ -81,12 +146,20 @@ fn main(boot: Handle) -> i32 {
     let memory = sys::mem_physical(b.handle("resource/mmio").unwrap(), base, 4096)
         .expect("primary watchdog authority");
     let at = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
+    // A confirmed trial carries on below as any installed start; a restart then hands over "confirmed".
+    let mut confirmed = None;
+    if seconds == 0 && b.value("slot") == Some("trial") {
+        match trial(&b, at, hz, wake, &service, previous) {
+            Ok(deadline) => confirmed = Some(deadline),
+            Err(code) => return code,
+        }
+    }
     if seconds == 0 {
         // Keep init's completion endpoint open while the unchanged loader watchdog bounds the short probe.
         loop {
             let _ = sys::notify_wait(wake, dross_rt::FOREVER);
             if service.stop_requested() {
-                return 0;
+                return confirmed.map_or(0, |deadline| hand_trial(&service, deadline, true));
             }
             if ending_now(ending) && io::read32(at + 0x1c) != 4 {
                 // Nobody armed the timer on this start: arm it, so a session end that hangs resets in 60 s.

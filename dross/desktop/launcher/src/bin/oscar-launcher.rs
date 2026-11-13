@@ -7,6 +7,8 @@
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
+//! Run as an init `service` (with `%shipped`), a stop on `service/stop` does the same, and the shipped build starts in its
+//! place on the same windowd channel; a later run skips `%start`.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
@@ -390,6 +392,8 @@ struct Desktop<'a> {
     listed: String,
     /// What the list has that this machine can't run, by command.
     hidden: String,
+    /// This run, when init runs the launcher as a service a shipped build replaces.
+    service: dross_rt::service::Service,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -413,6 +417,10 @@ impl Desktop<'_> {
         Some(handles[0])
     }
     fn stop_requested(&mut self) -> bool {
+        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service).
+        if self.service.stop_requested() {
+            self.stopping = true;
+        }
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
             match sys::channel_read(control, &mut bytes, &mut [], 0) {
@@ -1506,10 +1514,12 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
-        // SAFETY: the bootstrap's handle, which only this uses.
-        services: b
-            .handle("services")
-            .map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
+        // SAFETY: the bootstrap's handle, which only this uses. Run as a service, a later run reuses the same view,
+        // whose request IDs must go on rising past the earlier run's (Client::resumed).
+        services: b.handle("services").map(|h| {
+            let endpoint = unsafe { OwnedHandle::from_raw(h) };
+            if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
+        }),
         windowd,
         font_bytes,
         tags,
@@ -1520,12 +1530,15 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
         listed: String::new(),
         hidden: String::new(),
+        service: dross_rt::service::Service::from(&b),
     };
     desktop.refresh();
     desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
-    for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
+    // A later run of the service is a shipped launcher taking over: the user's session goes on without `%start`.
+    let first_run = desktop.service.start() == 1;
+    for requested in b.value("start").into_iter().filter(|_| first_run).flat_map(|value| value.split(',')) {
         let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();
         if let Some(entry) = entry && let Err(error) = desktop.start(&entry) {
             println!("launcher: {} didn't start: {error:?}", entry.command);

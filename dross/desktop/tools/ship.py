@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
-import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
+import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 import app_catalog
@@ -195,11 +195,11 @@ def put(host, path, content, keep=False, mode=None):
 
 def user_files(host):
     """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
-    for path in ['/disk/dross-m2/home', '/disk/home']:
+    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
+    for path in ['/disk/home', '/disk/dross-m2/home']:
         if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
             return path
-    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
 
 
 def ship_data(host, app, directory):
@@ -415,11 +415,34 @@ def ship_tools(host):
     return len(listed.splitlines())
 
 
+def ship_net_tools(host, arch):
+    """curl, iperf3 and the network applets (nslookup, ping, ping6, traceroute) into /usr/bin, sftp-server where
+    Dropbear runs it for scp and sftp, built by linux/nettools/build.py for the machine's architecture, and Mozilla's
+    roots for curl if the root has none."""
+    subprocess.run([sys.executable, dross / 'linux/nettools/build.py', '--arch', arch], check=True,
+                   stdout=subprocess.DEVNULL)
+    built_dir = dross / 'target/nettools'
+    for name in ['curl', 'iperf3', 'netbox']:
+        changed = put(host, f'/usr/bin/{name}', (built_dir / arch / 'bin' / name).read_bytes(), keep=True, mode='755')
+        print(f'{name}: {"shipped" if changed else "already there"}')
+    changed = put(host, '/usr/libexec/sftp-server', (built_dir / arch / 'bin/sftp-server').read_bytes(), keep=True,
+                  mode='755')
+    print(f'sftp-server: {"shipped" if changed else "already there"}')
+    applets = ['nslookup', 'ping', 'ping6', 'traceroute']
+    remote(host, 'cd /usr/bin && ' + ' && '.join(f'ln -sf netbox {a}' for a in applets))
+    bundle = '/etc/ssl/certs/ca-certificates.crt'
+    if remote(host, f'test -s {bundle} && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        put(host, bundle, (built_dir / 'ca-certificates.crt').read_bytes(), mode='644')
+        print(f'{bundle}: Mozilla roots from curl.se')
+    print('in /usr/bin: curl, iperf3, ' + ', '.join(applets))
+
+
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
                         "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
@@ -432,6 +455,8 @@ def main():
                         "an AArch64 machine, indite for an x86_64 one; `phone` for a phone)")
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
+    what.add_argument('--net-tools', action='store_true',
+                      help='curl, iperf3, nslookup, ping and traceroute into /usr/bin, and sftp-server for scp, for any architecture')
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
@@ -445,8 +470,10 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
-        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
+    if args.port:
+        ssh_options.extend(['-p', str(args.port)])
+    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -455,6 +482,14 @@ def main():
     if machine not in ARCHITECTURES:
         sys.exit(f'{args.host} is {machine}: no program table for it')
     use_architecture(ARCHITECTURES[machine])
+    # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
+    record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+    # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
+    replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
+    if record.strip() and not args.platform:
+        known = json.loads(record)
+        PLATFORM = known['platform']
+        WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
@@ -465,6 +500,9 @@ def main():
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
         sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
                  'ship programs to this machine one at a time')
+    if args.net_tools:
+        ship_net_tools(args.host, ARCHITECTURES[machine])
+        return
     if args.system:
         ship_system(args.host, args.system)
         return
@@ -482,11 +520,11 @@ def main():
         put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
-            print('A new launcher went with it, as the list needs one. Reboot to use it.')
+            print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = ('Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:

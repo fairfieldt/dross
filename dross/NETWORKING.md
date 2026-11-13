@@ -7,9 +7,11 @@ engine; Oscar defines service access, object lifetimes and resource policy.
 
 The service provides IPv4 and IPv6 TCP and UDP, plus a separate DNS forwarding
 resolver for A and AAAA records. Administration remains a separate future
-interface. The Linux/POSIX adapter has IPv4 TCP and UDP, answers netlink dumps of
-what the interface is, and translates descriptor, address and error conventions
-at the compatibility boundary.
+interface. The Linux/POSIX adapter has IPv4 TCP and UDP, IPv4 ICMP echo for ping
+(ping sockets for every user, raw ICMP sockets for root; see
+[ONET](netstack3/netd/ONET.md)), answers netlink dumps of what the interface is,
+and translates descriptor, address and error conventions at the compatibility
+boundary. There is no ICMPv6 echo yet, so ping6 does not work.
 
 ## Objects and authority
 

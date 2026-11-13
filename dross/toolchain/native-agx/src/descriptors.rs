@@ -46,6 +46,12 @@ impl<T> Descriptors<T> {
         self.insert(self.get(fd)?, minimum)
     }
 
+    /// Points `fd` at another value; aliases of the old one keep it. Returns the old one.
+    pub fn replace(&mut self, fd: i32, value: Arc<T>) -> Result<Arc<T>> {
+        let entry = self.entries.get_mut(&fd).ok_or(Error::BAD_FD)?;
+        Ok(std::mem::replace(entry, value))
+    }
+
     pub fn close(&mut self, fd: i32) -> Result<Closed<T>> {
         let value = self.entries.remove(&fd).ok_or(Error::BAD_FD)?;
         let last_alias = !self

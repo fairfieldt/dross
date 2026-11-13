@@ -31,7 +31,7 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'linux')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -406,12 +406,10 @@ def recipe(program, arch):
     if program == 'oscar-python':
         return Recipe([sys.executable, 'user/python/build.py', arch], {},
                       DROSS / 'target/micropython/cargo' / NATIVE_TARGET[arch] / 'release/oscar-python')
-    if program == 'oscar-quake' and arch == 'x86_64':
-        return Recipe(['sh', 'desktop/quake/build-musl.sh'], {}, DESKTOP / 'target/quake-musl/bin/oscar-quake')
-    if program == 'oscar-quake' and arch == 'aarch64':
-        # Native, on the platform's Vulkan driver module, built with Honeykrisp's (desktop/gpu/build-m2.py).
-        return Recipe([sys.executable, 'desktop/gpu/build-m2.py', '--quake'], {},
-                      DROSS / 'toolchain/target/build/aarch64-unknown-dross/release/oscar-quake')
+    if program == 'oscar-quake':
+        # Native on every architecture; it loads the platform's driver module, so it needs no Mesa build.
+        return Recipe([sys.executable, 'desktop/quake/build-native.py', '--arch', arch], {},
+                      DROSS / f'toolchain/target/build/{arch}-unknown-dross/release/oscar-quake')
     if program == 'oscar-quakegl' and arch != 'x86_64':
         # Needs MESA and MUSL from the platform builder.
         directory = 'quakegl-musl' if arch == 'riscv64' else 'quakegl-musl-aarch64'
@@ -454,7 +452,10 @@ def ship_programs(arch='x86_64'):
     another step builds it; the directory it lands in), for every program the catalog ships on that architecture; and
     {program: why} for those ship.py can't build there (it runs build scripts only for x86_64)."""
     table, unbuilt = {}, {}
-    names = set().union(*[platform(n).programs for n, spec in load()['platforms'].items() if spec['arch'] == arch])
+    catalog = load()
+    # What a platform ships with its optional inputs too (hallow's native Quake with `agx`): ship.py may send any of it.
+    inputs = {e['unless'] for spec in catalog['platforms'].values() for e in spec.get('exceptions', {}).values() if 'unless' in e}
+    names = set().union(*[platform(n, inputs, catalog).programs for n, spec in catalog['platforms'].items() if spec['arch'] == arch])
     for program in sorted(names):
         step = recipe(program, arch)
         if step is None:
@@ -465,6 +466,10 @@ def ship_programs(arch='x86_64'):
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)
+        elif (command[0] == sys.executable and '--arch' in command
+              and program not in ('oscar-quake-session', 'oscar-wgpu-service')):
+            # A script told its architecture (desktop/quake/build-native.py): ship.py runs it with its arguments.
+            table[program] = ((DROSS / command[1], *command[2:]), step.output.parent)
         elif arch != 'x86_64':
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             unbuilt[program] = f'built by {script} in the {arch} image builder; ship.py runs build scripts for x86_64 only'
@@ -534,7 +539,31 @@ def root_files(archive):
 
 def launcher_lines(modules):
     conf = modules.get('init.conf', b'').decode(errors='replace')
-    return [line for line in conf.splitlines() if line.split()[:2] in (['native', 'oscar-launcher'], ['start', 'oscar-launcher'])]
+    return [line for line in conf.splitlines()
+            if line.split()[:2] in (['native', 'oscar-launcher'], ['start', 'oscar-launcher'], ['service', 'oscar-launcher'])]
+
+
+def ship_problems(modules):
+    """What an image lacks to take tools/ship.py on the running machine: a programs folder served to the launcher, the
+    launcher as a service a shipped build replaces, SSH, and the root's /oscar and /etc/dross-platform."""
+    conf = [line.split() for line in modules.get('init.conf', b'').decode(errors='replace').splitlines() if line.strip()]
+    problems = []
+    if not any(w[:2] == ['native', 'fsd'] and any(x.startswith('%programs-root=') for x in w) for w in conf):
+        problems.append('fsd serves no programs folder (%programs-root)')
+    if not any(w[0] == 'broker' and any(x.startswith('%rules/desktop=') and 'programs:' in x for x in w) for w in conf):
+        problems.append('the desktop view has no `programs` rule')
+    if not any(w[:2] == ['service', 'oscar-launcher'] and any(x.startswith('%shipped=') for x in w) for w in conf):
+        problems.append('the launcher is not a service with a %shipped build')
+    if not any(w[0] == 'start' and any('dropbear' in x for x in w[1:2]) for w in conf):
+        problems.append('no SSH (dropbear) for ship.py')
+    root = root_files(modules.get('rootfs.tar'))
+    if 'etc/dross-platform' not in root:
+        problems.append('the root has no /etc/dross-platform')
+    if modules.get('rootfs.tar'):
+        with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as archive:
+            if not any(m.name.removeprefix('./') == 'oscar' for m in archive):
+                problems.append('the root has no /oscar')
+    return [f'ship.py: {problem}' for problem in problems]
 
 
 def check(name, modules):
@@ -572,6 +601,8 @@ def check(name, modules):
             root = root_files(modules.get('rootfs.tar'))
         if root.get(f'usr/share/dross/apps/{grant.module}') != grant.file.read_bytes():
             problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
+    if not load()['platforms'][name].get('ship-exception'):
+        problems += ship_problems(modules)
     if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
         problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.
@@ -613,7 +644,7 @@ def table():
             entry = next((e for e in shipped[n].entries if e.id == app), None)
             if entry is None:
                 exception = loaded['platforms'][n]['exceptions'][app]
-                cells.append('with `--browser`' if exception.get('unless') else 'no')
+                cells.append(f"with `--{exception['unless']}`" if exception.get('unless') else 'no')
             elif entry.substitute_for:
                 cells.append(f'{entry.program} ({entry.runs})')
             else:
