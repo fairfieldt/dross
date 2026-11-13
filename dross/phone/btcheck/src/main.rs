@@ -16,7 +16,11 @@
 //! pre-shutdown command and the power-off byte, so Android finds the chip
 //! idle. Prints timings, the UART error counters and one PASS/FAIL line that
 //! names the first failing step; a refused UART call is printed with its name
-//! and the kernel's error (the kernel prints its reason just before).
+//! and the kernel's error (the kernel prints its reason just before). Around
+//! the power bytes it looks at the line four times (before 0xC0, after 0xC0,
+//! after 0xFC, and where start-up stopped) and prints, for each, the CTS and
+//! RX levels, whether the transmitter is empty, the bytes received so far and
+//! the error counters.
 //!
 //! ```text
 //! check-timeout 10000
@@ -39,7 +43,7 @@ use qca_bt::{
     link::{Link, LinkError},
     port::{Line, Port},
     startup::{Config, Shutdown, Stage, Startup, Step},
-    vendor::POWER_ON_PULSE,
+    vendor::{POWER_OFF_PULSE, POWER_ON_PULSE},
 };
 dross_rt::main!(main);
 
@@ -95,16 +99,35 @@ fn module(boot: &Bootstrap, name: &str, key: &str) -> Result<&'static [u8], &'st
     Ok(unsafe { core::slice::from_raw_parts(at as *const u8, bytes as usize) })
 }
 
+/// One look at the line: the UART_SEND state word (CTS and RX levels,
+/// transmitter idle and FIFO empty), the bytes UART_RECV has returned so far
+/// (the RX FIFO drained first), and the UART_RECV error counters.
+#[derive(Clone, Copy)]
+struct Look {
+    state: u64,
+    bytes: u64,
+    counters: Option<u64>,
+}
+/// Where the looks are taken: just before the power-off byte; after its
+/// settle, before the line goes to 115200; at the port reopen 100 ms after
+/// the power-on byte; where start-up stopped.
+const BEFORE_OFF: usize = 0;
+const AFTER_OFF: usize = 1;
+const AFTER_ON: usize = 2;
+const STOPPED: usize = 3;
+
 /// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
-/// left, the CTS/RX levels around it, and the last refused call.
+/// left, the looks around the power bytes, every byte received, and the last
+/// refused call.
 struct Uart {
     lease: Handle,
     line: Option<Line>,
     pulse_ms: Option<u64>,
-    /// SEND state words: just before the power-on byte, at the port reopen
-    /// 100 ms after it.
-    before_pulse: Option<u64>,
-    after_pulse: Option<u64>,
+    looks: [Option<Look>; 4],
+    /// Bytes UART_RECV returned, and the first few of them.
+    rx_bytes: u64,
+    rx_first: [u8; 8],
+    rx_first_len: usize,
     /// The last call the kernel refused and its error.
     refused: Option<(&'static str, Error)>,
 }
@@ -112,7 +135,51 @@ const LINE_CALLS: [&str; 4] =
     ["UART_LINE 2400 no flow", "UART_LINE 115200 no flow", "UART_LINE 115200 flow", "UART_LINE 3200000 flow"];
 impl Uart {
     fn new(lease: Handle) -> Self {
-        Self { lease, line: None, pulse_ms: None, before_pulse: None, after_pulse: None, refused: None }
+        Self {
+            lease,
+            line: None,
+            pulse_ms: None,
+            looks: [None; 4],
+            rx_bytes: 0,
+            rx_first: [0; 8],
+            rx_first_len: 0,
+            refused: None,
+        }
+    }
+    /// Drain the RX FIFO (qca-bt discards these bytes at the port reopen in
+    /// any case), then record a look at `at`.
+    fn look(&mut self, at: usize) -> Result<(), Error> {
+        let mut scratch = [0u8; 64];
+        for _ in 0..16 {
+            if self.recv(&mut scratch)? == 0 {
+                break;
+            }
+        }
+        let state = self.state()?;
+        let counters = sys::uart_counters(self.lease).ok();
+        self.looks[at] = Some(Look { state, bytes: self.rx_bytes, counters });
+        Ok(())
+    }
+    /// One line per look taken; the first bytes received, if any.
+    fn print_looks(&self, stopped: &str) {
+        let names = ["before 0xC0", "after 0xC0", "after 0xFC", stopped];
+        for (name, look) in names.iter().zip(self.looks) {
+            let Some(l) = look else { continue };
+            let errors = match l.counters.map(counters) {
+                Some([overrun, framing, brk, _]) => format!("overrun {overrun} framing {framing} break {brk}"),
+                None => String::from("counters refused"),
+            };
+            println!(
+                "btcheck: {name}: cts {} rx {}, tx {}, {} bytes in, {errors}",
+                l.state >> 35 & 1,
+                l.state >> 34 & 1,
+                if l.state >> 32 & 3 == 3 { "empty" } else { "busy" },
+                l.bytes
+            );
+        }
+        if self.rx_first_len > 0 {
+            println!("btcheck: first bytes in: {:02x?}", &self.rx_first[..self.rx_first_len]);
+        }
     }
     /// Records the result of `call` (a refusal, or none after a success),
     /// then passes it on.
@@ -135,8 +202,9 @@ impl Port for Uart {
     type Error = Error;
     fn send(&mut self, bytes: &[u8]) -> Result<usize, Error> {
         let pulse = self.pulse_ms.is_none() && self.line == Some(Line::Init115200NoFlow) && bytes == [POWER_ON_PULSE];
-        if pulse && self.before_pulse.is_none() {
-            self.before_pulse = Some(self.state()?);
+        // The start-up's power-off byte; shutdown's comes after the looks.
+        if self.looks[BEFORE_OFF].is_none() && self.line == Some(Line::Boot2400NoFlow) && bytes == [POWER_OFF_PULSE] {
+            self.look(BEFORE_OFF)?;
         }
         let r = sys::uart_send(self.lease, bytes);
         let taken = (self.check("UART_SEND", r)? & 0xffff_ffff) as usize;
@@ -147,7 +215,12 @@ impl Port for Uart {
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         let r = sys::uart_recv(self.lease, buf);
-        self.check("UART_RECV", r)
+        let n = self.check("UART_RECV", r)?;
+        let keep = n.min(self.rx_first.len() - self.rx_first_len);
+        self.rx_first[self.rx_first_len..self.rx_first_len + keep].copy_from_slice(&buf[..keep]);
+        self.rx_first_len += keep;
+        self.rx_bytes += n as u64;
+        Ok(n)
     }
     fn set_line(&mut self, line: Line) -> Result<(), Error> {
         let state = match line {
@@ -157,6 +230,10 @@ impl Port for Uart {
             Line::Run3200000Flow => 3,
         };
         let call = LINE_CALLS[state as usize];
+        // After the power-off byte's settle, before 115200 for the power-on byte.
+        if line == Line::Init115200NoFlow && self.looks[BEFORE_OFF].is_some() && self.looks[AFTER_OFF].is_none() {
+            self.look(AFTER_OFF)?;
+        }
         // The kernel refuses a line change while a byte is still leaving;
         // give the transmitter up to 5 ms, then ask once more.
         let mut r = sys::uart_line(self.lease, state, false);
@@ -168,10 +245,11 @@ impl Port for Uart {
             r = sys::uart_line(self.lease, state, false);
         }
         self.check(call, r)?;
-        if line == Line::Init115200Flow && self.pulse_ms.is_some() && self.after_pulse.is_none() {
-            self.after_pulse = Some(self.state()?);
-        }
         self.line = Some(line);
+        // qca-bt's port reopen, 100 ms after the power-on byte.
+        if line == Line::Init115200Flow && self.pulse_ms.is_some() && self.looks[AFTER_ON].is_none() {
+            self.look(AFTER_ON)?;
+        }
         Ok(())
     }
     fn tx_empty(&mut self) -> Result<bool, Error> {
@@ -185,10 +263,6 @@ impl Port for Uart {
     fn now_ms(&mut self) -> u64 {
         now_ms()
     }
-}
-
-fn levels(word: Option<u64>) -> (u64, u64) {
-    word.map_or((9, 9), |w| (w >> 35 & 1, w >> 34 & 1))
 }
 
 /// Counters word of UART_RECV: (overrun, framing, break, parity).
@@ -420,19 +494,19 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                     E::Port(_) => "uart",
                 };
                 println!("btcheck: start-up failed at {stage}: {e:?}");
-                s.port().print_refusal();
-                if matches!(e, E::Timeout(Stage::Version)) {
-                    let u = s.port();
-                    let (b, a, n) = (levels(u.before_pulse), levels(u.after_pulse), levels(u.state().ok()));
-                    println!(
-                        "btcheck: silence after 0xFC: cts/rx before {}/{}, after {}/{}, now {}/{}",
-                        b.0, b.1, a.0, a.1, n.0, n.1
-                    );
+                let u = s.port();
+                u.print_refusal();
+                if u.look(STOPPED).is_err() {
+                    u.print_refusal();
                 }
+                u.print_looks(if matches!(e, E::Timeout(Stage::Version)) { "after the version timeout" } else { "at the failure" });
                 v.fail(stage);
                 break;
             }
         }
+    }
+    if started {
+        s.port().print_looks("");
     }
     if started && let Some(r) = s.report() {
         let t = r.timings;
