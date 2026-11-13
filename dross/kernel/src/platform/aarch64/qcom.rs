@@ -274,6 +274,12 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                         .filter(|s|(1..=32).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric())) {
                         description.push_str(&format!("qcom-serial {serial}\n"));
                     }
+                    // The A/B slot the bootloader started (androidboot.slot_suffix=_a or _b): phone-modemd checks it
+                    // against the GPT before marking that slot's boot successful.
+                    if let Some(slot)=args.split(' ').find_map(|word|word.strip_prefix("androidboot.slot_suffix="))
+                        .and_then(|s|match s {"_a"=>Some('a'),"_b"=>Some('b'),_=>None}) {
+                        description.push_str(&format!("qcom-slot {slot}\n"));
+                    }
                     let dma=if ufs_dma_admitted {crate::iommu::register_usb()} else {Err(dross_abi::Error::NotSupported)};
                     match dma {
                         Ok(group)=>{

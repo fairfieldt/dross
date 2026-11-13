@@ -399,6 +399,22 @@ fn main(boot: Handle) -> i32 {
                 li += 1;
             }
             "sleep" => sleep(words),
+            // `send CHANNEL WORD`: WORD to the program holding the channel's other end, and only if every line so far
+            // passed. The phone marks its boot slot successful this way once the shell and its disk are up.
+            "send" if words.len() == 3 => {
+                let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[1]).and_then(|(_, e)| e.pop()) else {
+                    println!("init.conf: send: no free end of channel {}", words[1]);
+                    ok = false;
+                    continue;
+                };
+                if ok {
+                    let sent = sys::channel_write(end, words[2].as_bytes(), &[]);
+                    println!("{}: {sent:?}", words.join(" "));
+                    ok &= sent.is_ok();
+                } else {
+                    println!("{}: not sent, an earlier line failed", words.join(" "));
+                }
+            }
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" | "poweroff" if words.len() <= 2 => {
                 if let Some(name) = words.get(1) {

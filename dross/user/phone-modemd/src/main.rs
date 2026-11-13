@@ -37,6 +37,16 @@ fn main(handle: Handle) -> i32 {
             storage::serve(owner.clone(), disk);
         }
     }
+    // The boot slot marked successful once init says the boot is good (`@bootgood`, and the bootloader's slot as
+    // `%boot-slot`), as Android's boot control HAL does: the bootloader stops counting the slot's retries down.
+    if let Some((_, owner)) = &ufs {
+        match (boot.handle("bootgood"), boot.value("boot-slot")) {
+            (Some(channel), Some("a")) => { let _ = storage::mark_when_good(owner.clone(), channel, 'a'); }
+            (Some(channel), Some("b")) => { let _ = storage::mark_when_good(owner.clone(), channel, 'b'); }
+            (Some(_), slot) => println!("modemd: boot slot {slot:?} unknown; it won't be marked successful"),
+            (None, _) => {}
+        }
+    }
     let modem = (!fake).then(|| Modem::new(boot, ufs));
     let keep = || -> ! {
         println!("modemd: location unavailable; the process stays for the USB console's sake");
