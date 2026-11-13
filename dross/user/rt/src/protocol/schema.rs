@@ -120,6 +120,12 @@ pub const WIFI_CONTROL_SCAN: u32 = 2;
 pub const WIFI_CONTROL_JOIN: u32 = 3;
 pub const WIFI_CONTROL_DISCONNECT: u32 = 4;
 pub const WIFI_CONTROL_SET_RADIO: u32 = 5;
+/// Management only: save a network (SSID, security, passphrase) on the device.
+pub const WIFI_CONTROL_SAVE_NETWORK: u32 = 6;
+/// Saved networks without their secrets.
+pub const WIFI_CONTROL_LIST_NETWORKS: u32 = 7;
+/// Management only: remove a saved network.
+pub const WIFI_CONTROL_FORGET_NETWORK: u32 = 8;
 pub const PROTOCOL_POWER: u32 = 0x5257504f;
 pub const MAJOR_POWER: u16 = 1;
 pub const POWER_DESCRIBE: u32 = 0;
