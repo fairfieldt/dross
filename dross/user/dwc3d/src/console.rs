@@ -1,0 +1,120 @@
+//! The console: text from a source to the host over the ACM data endpoint, once a host program has the port open. On dross the
+//! source is the kernel log (`LOG_READ`), which holds every program's lines, so any image that runs this driver carries its log
+//! to the host as well as to the screen.
+use crate::gadget::Driver;
+use crate::{Bus, layout};
+use alloc::vec::Vec;
+use dma_memory::DmaMemory;
+
+/// Up to this much per bulk transfer: one short of a buffer, so a full chunk never ends on a packet boundary.
+const CHUNK: usize = layout::FRAME_BUFFER - 1;
+
+/// Whole lines, oldest first.
+pub trait Source {
+    /// Appends the next line to `out`; false if there is none yet.
+    fn next(&mut self, out: &mut Vec<u8>) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Bytes handed to the controller for the host.
+    pub sent: u64,
+    /// Bytes the host sent, which nothing reads yet.
+    pub received: u64,
+}
+
+pub struct Console {
+    pending: Vec<u8>,
+    received: Vec<u8>,
+    pub totals: Totals,
+}
+
+impl Console {
+    pub fn new() -> Console {
+        Console { pending: Vec::new(), received: Vec::new(), totals: Totals::default() }
+    }
+
+    /// Moves what the source has and the ring has room for. True if anything moved either way.
+    pub fn poll<B: Bus, D: DmaMemory>(&mut self, driver: &mut Driver<B, D>, source: &mut impl Source) -> bool {
+        let mut moved = false;
+        while driver.receive(&mut self.received).is_some() {
+            self.totals.received += self.received.len() as u64;
+            moved = true;
+        }
+        if driver.console_open() {
+            loop {
+                while self.pending.len() < CHUNK && source.next(&mut self.pending) {}
+                if self.pending.is_empty() {
+                    break;
+                }
+                let length = self.pending.len().min(CHUNK);
+                if !driver.can_send(length) {
+                    break;
+                }
+                driver.send(&self.pending[..length]);
+                self.pending.drain(..length);
+                self.totals.sent += length as u64;
+                moved = true;
+            }
+        }
+        if moved {
+            driver.commit();
+        }
+        moved
+    }
+
+    /// Whether everything taken from the source has gone to the controller.
+    pub fn drained(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// A kernel log record ("6,SEQ,USEC,-;MESSAGE\n", Linux's /dev/kmsg format, which `LOG_READ` returns) as dmesg prints it:
+/// "[    12.345678] MESSAGE\n". Anything else passes through as it is.
+pub fn kmsg_line(record: &[u8], out: &mut Vec<u8>) {
+    let parsed = (|| {
+        let semicolon = record.iter().position(|&b| b == b';')?;
+        let mut fields = record[..semicolon].split(|&b| b == b',');
+        let (_level, _seq, usec) = (fields.next()?, fields.next()?, fields.next()?);
+        let usec: u64 = core::str::from_utf8(usec).ok()?.parse().ok()?;
+        Some((usec, &record[semicolon + 1..]))
+    })();
+    match parsed {
+        Some((usec, message)) => {
+            use core::fmt::Write;
+            struct Bytes<'a>(&'a mut Vec<u8>);
+            impl Write for Bytes<'_> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    self.0.extend_from_slice(s.as_bytes());
+                    Ok(())
+                }
+            }
+            let _ = write!(Bytes(out), "[{:5}.{:06}] ", usec / 1_000_000, usec % 1_000_000);
+            out.extend_from_slice(message);
+        }
+        None => out.extend_from_slice(record),
+    }
+    if out.last() != Some(&b'\n') {
+        out.push(b'\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_records_read_as_dmesg_lines() {
+        let mut out = Vec::new();
+        kmsg_line(b"6,41,12345678,-;dwc3d: usb: configured\n", &mut out);
+        kmsg_line(b"6,42,7,-;a;b\n", &mut out);
+        kmsg_line(b"no header", &mut out);
+        assert_eq!(out, b"[   12.345678] dwc3d: usb: configured\n[    0.000007] a;b\nno header\n");
+    }
+}
+
+impl Default for Console {
+    fn default() -> Console {
+        Console::new()
+    }
+}

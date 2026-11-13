@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Build the USB console boot image and record every linked source; no phone commands.
+
+The image takes UFS power and installs its Apps SMMU domain (UFS is never used), then dwc3d takes the
+kernel's USB power profile (7), the controller's private Apps SMMU bank for stream 0x740 and
+non-cacheable DMA memory, sets up the dwc3-qcom wrapper, attaches the DWC3, writes the handed tree's
+QUSB2 sequence and starts a high-speed CDC-ACM device (1209:0002). Once a host program opens the
+port it sends the kernel log, from the oldest record kept, as text. At --until-ms on the boot clock
+it leaves the bus and exits, and init reboots before the probe watchdog's bark. Inputs are the
+board DTBs, read from results/; outputs go to --out under target/.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
+p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB')
+p.add_argument('--out', type=Path, required=True)
+p.add_argument('--record', type=Path, required=True)
+p.add_argument('--until-ms', type=int, default=12000, help='boot-clock time at which the console stops (at most 13000)')
+a = p.parse_args()
+if not 3000 <= a.until_ms <= 13000:
+    raise SystemExit('--until-ms must leave the console time to run and stop before the 15 s bark')
+root = Path(__file__).resolve().parents[4]
+out, record = a.out.resolve(), a.record.resolve()
+if out.exists() or record.exists():
+    raise SystemExit('Fresh --out and --record required; never replace an artifact that was booted')
+sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+def describe(f):
+    try:
+        name = str(f.relative_to(root))
+    except ValueError:
+        name = str(f)
+    return {'path': name, 'bytes': f.stat().st_size, 'sha256': sha(f)}
+
+
+def deps(base):
+    rows = set()
+    for d in base.rglob('*.d'):
+        for line in d.read_text().replace('\\\n', '').splitlines():
+            if ': ' not in line or line.startswith('#'):
+                continue
+            for token in shlex.split(line.split(': ', 1)[1]):
+                f = Path(token)
+                f = f if f.is_absolute() else root / 'dross' / f
+                if f.is_file():
+                    rows.add(f.resolve())
+    return rows
+
+
+# crates.io sources are pinned by the Cargo.lock checksums recorded under metadata.
+registry = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve() / 'registry'
+
+
+def source(f):
+    return not (any(f.is_relative_to(root / b) for b in ['target', 'dross/target', 'driver/target'])
+                or f.is_relative_to(registry) or f.is_relative_to(out))
+
+
+possible = set()
+for base in [root / 'dross', root / 'driver']:
+    for directory, ds, names in os.walk(base):
+        ds[:] = [d for d in ds if d not in ['target', '.git', 'vendor', 'node_modules']]
+        for name in names:
+            f = Path(directory) / name
+            if f.suffix in ['.rs', '.S', '.s', '.ld', '.toml', '.lock', '.py', '.c', '.h', '.json', '.txt']:
+                possible.add(f.resolve())
+metadata = set()
+for f in possible:
+    for parent in f.parents:
+        if (parent / 'Cargo.toml').is_file():
+            metadata.add((parent / 'Cargo.toml').resolve())
+            break
+for f in [root / 'dross/Cargo.lock', root / 'driver/Cargo.lock', root / 'dross/.cargo/config.toml',
+          root / '.cargo/config.toml', Path.home() / '.cargo/config.toml']:
+    if f.is_file():
+        metadata.add(f.resolve())
+metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phone/enchilada_dtb.py', 'dross/phone/fdt.py',
+                                   'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
+                                   'dross/rv64/module.py', 'dross/rv64/pack.py'])
+metadata.add(Path(__file__).resolve())
+possible.update(metadata)
+before = {f: describe(f) for f in possible}
+inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+input_before = {k: describe(f) for k, f in inputs.items()}
+out.mkdir(parents=True)
+shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
+shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
+# init take_ends resolves @SOURCE=DESTINATION from init's own handles and %KEY=$VALUE from its values.
+args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
+        '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
+        '@resource/qcom-usb-dma=resource/qcom-usb-dma', '%qcom-usb-dma-group=$qcom-usb-dma-group',
+        '@resource/qcom-usb-core=resource/qcom-usb-core', '@resource/qcom-usb-qscratch=resource/qcom-usb-qscratch',
+        '@resource/qcom-usb-phy=resource/qcom-usb-phy', '%qcom-usb-phy-seq=$qcom-usb-phy-seq',
+        '@resource/system=resource/system', f'%usb-until-ms={a.until_ms}']
+# dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
+# screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
+(out / 'input.conf').write_text(f'check-timeout {a.until_ms + 1500}\nnative-check dwc3d 0 ' + ' '.join(args)
+                                + '\nsleep 500\nreboot\n')
+env = dict(os.environ, CARGO_NET_OFFLINE='true')
+commands = []
+began = time.time_ns()
+with (out / 'build.log').open('w') as log:
+    def run(cmd, cwd, **extra):
+        commands.append({'cwd': str(cwd.relative_to(root)), 'command': cmd})
+        subprocess.run(cmd, cwd=cwd, env=dict(env, **extra), stdout=log, stderr=subprocess.STDOUT, check=True)
+    run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dwc3d',
+         '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(out / 'cargo-dwc3d')], root / 'dross')
+    run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/dwc3d'),
+         str(out / 'dwc3d.elf')], root / 'dross')
+    run(['python3', 'phone/build_enchilada.py', '--stock-dtb', str(out / 'stock-input.dtb'),
+         '--mainline-dtb', str(out / 'mainline-input.dtb'), '--out', str(out), '--config', str(out / 'input.conf'),
+         '--module', 'dwc3d=' + str(out / 'dwc3d.elf'), '--probe-watchdog'], root / 'dross', CARGO_TARGET_DIR=str(out / 'cargo'))
+shutil.copyfile(out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.elf')
+graphs, unknown, changed = {}, [], []
+for label, base in [('kernel', out / 'cargo/aarch64-unknown-none-softfloat'), ('init', out / 'cargo/aarch64-unknown-none'),
+                    ('build', out / 'cargo/release'), ('dwc3d', out / 'cargo-dwc3d/aarch64-unknown-none')]:
+    rows = []
+    for f in sorted(deps(base)):
+        if not source(f):
+            continue
+        row = describe(f)
+        rows.append(row)
+        if f not in before:
+            unknown.append(row)
+        elif row != before[f]:
+            changed.append(row)
+    graphs[label] = rows
+for f in metadata:
+    if describe(f) != before[f]:
+        changed.append(describe(f))
+for k, f in inputs.items():
+    if describe(f) != input_before[k]:
+        changed.append(describe(f))
+names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
+         'native.bundle', 'dross-enchilada.img', 'build.log']
+artifacts = {n: describe(out / n) for n in names}
+git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
+x = {
+    'pass_all_linked_inputs_unchanged': not (unknown or changed),
+    'time_started_ns': began, 'time_finished_ns': time.time_ns(),
+    'base_commit': git('rev-parse', 'HEAD'), 'worktree_clean': git('status', '--porcelain') == '',
+    'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
+    'graphs': graphs, 'metadata': [before[f] for f in sorted(metadata)], 'inputs': input_before,
+    'artifacts': artifacts, 'unknown_source_inputs': unknown, 'changed_source_inputs': changed,
+    'config': (out / 'input.conf').read_text(),
+    'scope': 'UFS power and Apps SMMU domain (UFS unused); USB power profile 7 (S7A/L1/L12/BOB/L24 and SN11 votes, '
+             'GPLL0 vote, USB30_PRIM GDSC, controller reset pulse, master 200 MHz and mock UTMI 19.2 MHz, five '
+             'controller branches, ahb2phy branch, QUSB2 PHY reset pulse); private Apps SMMU bank for stream 0x740; '
+             'non-cacheable DMA memory; dwc3-qcom UTMI select and VBUS override; DWC3 attach; the handed tree\'s '
+             'QUSB2 init sequence and PLL check; Run/Stop; CDC-ACM 1209:0002 serving the kernel log once DTR is '
+             'set; off the bus at usb-until-ms; reboot. No ECM, netd, charger, Type-C or VBUS sensing.',
+}
+record.parent.mkdir(parents=True, exist_ok=True)
+record.write_text(json.dumps(x, indent=1) + '\n')
+print(json.dumps({'record': str(record), 'pass': x['pass_all_linked_inputs_unchanged'],
+                  'graphs': {k: len(v) for k, v in graphs.items()}, 'unknown': len(unknown), 'changed': len(changed),
+                  'image': artifacts['dross-enchilada.img']}, indent=1))
+if unknown or changed:
+    raise SystemExit('Linked source proof refused; do not boot this image')

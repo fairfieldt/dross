@@ -24,9 +24,9 @@ struct Stream {
     resource: u32,
     active: bool,
     halted: bool,
-    /// Lines the controller has finished, oldest first from the ring's dequeue point.
+    /// Slots the controller has finished, oldest first from the ring's dequeue point.
     finished: usize,
-    /// Which lines finished with a bus error, by line index.
+    /// Which slots finished with a bus error, by slot index.
     failed: u32,
     pending_update: bool,
 }
@@ -38,10 +38,10 @@ struct Finished {
 }
 
 impl Stream {
-    const fn new(ep: u8, base: usize, lines: usize) -> Stream {
+    const fn new(ep: u8, base: usize, slots: usize) -> Stream {
         Stream {
             ep,
-            ring: Ring::new(base, lines),
+            ring: Ring::new(base, slots),
             resource: 0,
             active: false,
             halted: false,
@@ -91,11 +91,11 @@ impl Stream {
             return;
         }
         if status & STATUS_BUSERR != 0 {
-            self.failed |= 1 << (self.ring.oldest_index() + self.finished) % self.ring.lines();
+            self.failed |= 1 << (self.ring.oldest_index() + self.finished) % self.ring.slots();
         }
         self.finished += 1;
     }
-    /// Takes the oldest finished line off the ring. An event for a TRB the controller still owns is left over from before an End
+    /// Takes the oldest finished slot off the ring. An event for a TRB the controller still owns is left over from before an End
     /// Transfer and is ignored, as Linux ignores it. Unless it reports a bus error: that may have stopped the write-back.
     fn pop<D: DmaMemory>(&mut self, dma: &D) -> Option<Finished> {
         while self.finished > 0 {
@@ -135,6 +135,8 @@ pub struct Counters {
 }
 
 pub struct Ecm {
+    /// ACM: a byte stream with no frames and no notifications.
+    serial: bool,
     rx: Stream,
     tx: Stream,
     notify: Stream,
@@ -153,11 +155,12 @@ fn send_buffer(index: usize) -> usize {
 }
 
 impl Ecm {
-    pub const fn new() -> Ecm {
+    pub const fn new(serial: bool) -> Ecm {
         Ecm {
-            rx: Stream::new(BULK_OUT, layout::RX_RING, layout::RX_LINES),
-            tx: Stream::new(BULK_IN, layout::TX_RING, layout::TX_LINES),
-            notify: Stream::new(NOTIFY_IN, layout::NOTIFY_RING, layout::NOTIFY_LINES),
+            serial,
+            rx: Stream::new(BULK_OUT, layout::RX_RING, layout::RX_SLOTS),
+            tx: Stream::new(BULK_IN, layout::TX_RING, layout::TX_SLOTS),
+            notify: Stream::new(NOTIFY_IN, layout::NOTIFY_RING, layout::NOTIFY_SLOTS),
             discarding: false,
             notifications: [None; 2],
             counters: Counters { received: 0, sent: 0, receive_errors: 0, send_errors: 0 },
@@ -180,8 +183,10 @@ impl Ecm {
             self.offer_receive_buffer(dma);
         }
         self.rx.commit(hw);
-        self.notifications = [Some(NETWORK_CONNECTION), Some(SPEED_CHANGE)];
-        self.send_notification(hw, dma);
+        if !self.serial {
+            self.notifications = [Some(NETWORK_CONNECTION), Some(SPEED_CHANGE)];
+            self.send_notification(hw, dma);
+        }
         Ok(())
     }
 
@@ -195,6 +200,11 @@ impl Ecm {
         self.close(hw)?;
         self.notifications = [None; 2];
         self.notify.stop(hw)
+    }
+
+    /// Transfers to the host it hasn't taken yet.
+    pub fn send_backlog(&self) -> usize {
+        self.tx.ring.busy()
     }
 
     pub fn is_open(&self) -> bool {
@@ -260,12 +270,12 @@ impl Ecm {
     }
 
     /// Whether a frame of this length fits on the ring now.
-    fn lines_for(length: usize) -> usize {
+    fn slots_for(length: usize) -> usize {
         if length % BULK_PACKET as usize == 0 { 2 } else { 1 }
     }
 
     pub fn can_send(&self, length: usize) -> bool {
-        self.tx.active && !self.tx.halted && self.tx.ring.free() >= Self::lines_for(length)
+        self.tx.active && !self.tx.halted && self.tx.ring.free() >= Self::slots_for(length)
     }
 
     /// Queues one frame. The caller has checked `can_send`, and calls `commit` once it has queued what it has.
@@ -298,12 +308,26 @@ impl Ecm {
         }
         let finished = self.rx.pop(dma)?;
         let length = layout::FRAME_BUFFER - finished.remaining as usize;
+        if self.serial {
+            // Bytes, not frames: a full buffer just means more follow.
+            if length != 0 && !finished.failed {
+                let buffer = receive_buffer(finished.index);
+                dma.invalidate(buffer, length);
+                out.resize(length, 0);
+                dma.read(buffer, out);
+                self.counters.received += 1;
+            } else if finished.failed {
+                self.counters.receive_errors += 1;
+            }
+            self.offer_receive_buffer(dma);
+            return Some(());
+        }
         // A full buffer has no short packet to end it, so the frame goes on into the next.
         let filled = finished.remaining == 0;
         let piece = core::mem::replace(&mut self.discarding, filled);
         if !piece && !filled && !finished.failed && (SHORTEST_FRAME..=LONGEST_FRAME).contains(&length) {
             let buffer = receive_buffer(finished.index);
-            dma.invalidate(buffer, length.next_multiple_of(crate::trb::LINE));
+            dma.invalidate(buffer, length);
             out.resize(length, 0);
             dma.read(buffer, out);
             self.counters.received += 1;
@@ -357,6 +381,6 @@ impl Ecm {
 
 impl Default for Ecm {
     fn default() -> Ecm {
-        Ecm::new()
+        Ecm::new(false)
     }
 }

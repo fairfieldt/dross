@@ -1,4 +1,4 @@
-//! The device as a host sees it: control transfers on EP0, chapter 9 requests, and the ECM function they turn on and off.
+//! The device as a host sees it: control transfers on EP0, chapter 9 requests, and the ECM or ACM function they turn on and off.
 //!
 //! A control transfer runs as Linux's `ep0.c` drives it. A SETUP TRB is always armed between transfers. A data stage starts at
 //! once rather than on XferNotReady, because a host can answer with a new SETUP and the event would never come. The status stage
@@ -8,11 +8,12 @@
 //! suspending the bus, and a replug begins with a USB reset. Both paths lead here to the same state as a first connection.
 use crate::controller::{BULK_IN, BULK_OUT, Controller, EP0_IN, EP0_OUT, Event, NOTIFY_IN};
 use crate::descriptors::{
-    ADDRESS_BULK_IN, ADDRESS_BULK_OUT, ADDRESS_NOTIFY, CONFIGURATION, CONTROL_INTERFACE, DATA_INTERFACE, EP0_PACKET, Identity,
+    ADDRESS_BULK_IN, ADDRESS_BULK_OUT, ADDRESS_NOTIFY, CONFIGURATION, CONTROL_INTERFACE, Class, DATA_INTERFACE, EP0_PACKET,
+    Identity, LINE_CODING, LINE_CODING_BYTES,
 };
 use crate::ecm::{Counters, Ecm};
 use crate::regs::*;
-use crate::trb::{self, CHN, CONTROL_DATA, CONTROL_SETUP, CONTROL_STATUS2, CONTROL_STATUS3, IOC, ISP_IMI, LINE, LST, Trb};
+use crate::trb::{self, CHN, CONTROL_DATA, CONTROL_SETUP, CONTROL_STATUS2, CONTROL_STATUS3, IOC, ISP_IMI, LST, Trb};
 use crate::{Bus, Error, layout};
 use alloc::vec::Vec;
 use dma_memory::DmaMemory;
@@ -28,6 +29,12 @@ const SET_CONFIGURATION: u8 = 9;
 const GET_INTERFACE: u8 = 10;
 const SET_INTERFACE: u8 = 11;
 const SET_ETHERNET_PACKET_FILTER: u8 = 0x43;
+/// ACM's requests, as Linux f_acm's `acm_setup` takes them (CDC PSTN 1.2 section 6.3).
+const SET_LINE_CODING: u8 = 0x20;
+const GET_LINE_CODING: u8 = 0x21;
+const SET_CONTROL_LINE_STATE: u8 = 0x22;
+/// SET_CONTROL_LINE_STATE's DTR bit: a host program has the port open.
+const DTR: u16 = 1;
 const ENDPOINT_HALT: u16 = 0;
 const DESCRIPTOR_DEVICE: u8 = 1;
 const DESCRIPTOR_CONFIGURATION: u8 = 2;
@@ -82,6 +89,20 @@ enum Reply {
     Data(usize),
 }
 
+/// What the host has done, for a screen line when nothing else reaches the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub resets: u32,
+    pub connects: u32,
+    pub suspends: u32,
+    pub setups: u32,
+    /// bmRequestType and bRequest of the last SETUP.
+    pub last_request: (u8, u8),
+    /// SET_CONFIGURATION(1)s taken.
+    pub configured: u32,
+    pub high_speed: bool,
+}
+
 pub struct Driver<B: Bus, D: DmaMemory> {
     hw: Controller<B>,
     dma: D,
@@ -100,6 +121,12 @@ pub struct Driver<B: Bus, D: DmaMemory> {
     high_speed: bool,
     suspended: bool,
     alternate: u8,
+    /// ACM: the host's line coding and DTR/RTS.
+    line_coding: [u8; LINE_CODING_BYTES],
+    control_lines: u16,
+    /// The request whose OUT data stage is running.
+    out_request: Option<Setup>,
+    stats: Stats,
 }
 
 impl<B: Bus, D: DmaMemory> Driver<B, D> {
@@ -108,11 +135,12 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
     pub fn attach(bus: B, dma: D, identity: Identity) -> Result<Driver<B, D>, Error> {
         // Linux's event buffer always starts on a page, being its own allocation. Nothing says it must; nothing has tried otherwise.
         assert!(dma.len() >= layout::BYTES && dma.device_address() % 4096 == 0);
+        let serial = identity.class == Class::Acm;
         Ok(Driver {
             hw: Controller::attach(bus)?,
             dma,
             identity,
-            ecm: Ecm::new(),
+            ecm: Ecm::new(serial),
             stage: Stage::Setup,
             state: State::Default,
             three_stage: false,
@@ -124,14 +152,20 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
             high_speed: false,
             suspended: false,
             alternate: 0,
+            line_coding: LINE_CODING,
+            control_lines: 0,
+            out_request: None,
+            stats: Stats::default(),
         })
     }
 
     pub fn start(&mut self) -> Result<(), Error> {
         self.hw.initialize(self.dma.device_address() + layout::EVENTS as u64)?;
         let counters = self.ecm.counters;
-        self.ecm = Ecm::new();
+        self.ecm = Ecm::new(self.identity.class == Class::Acm);
         self.ecm.counters = counters;
+        self.control_lines = 0;
+        self.out_request = None;
         self.state = State::Default;
         self.alternate = 0;
         self.suspended = false;
@@ -158,6 +192,31 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
 
     pub fn counters(&self) -> Counters {
         self.ecm.counters
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// ACM: configured, not suspended, and a host program has the port open (DTR). Data sent before that could be read and
+    /// dropped by a host driver with no reader, so the console holds it until then, as TinyUSB's `tud_cdc_connected` does.
+    pub fn console_open(&self) -> bool {
+        self.identity.class == Class::Acm && self.link().up && self.control_lines & DTR != 0
+    }
+
+    /// Transfers queued for the host that it hasn't read.
+    pub fn send_backlog(&self) -> usize {
+        self.ecm.send_backlog()
+    }
+
+    /// DSTS and GSNPSID, for a report.
+    pub fn core_status(&mut self) -> (u32, u32) {
+        (self.hw.status(), self.hw.identity())
+    }
+
+    /// The core's own clock, for timing what the host does.
+    pub fn now_us(&mut self) -> u64 {
+        self.hw.now_us()
     }
 
     /// Up once the host has opened the data interface, until it resets, suspends or leaves.
@@ -215,6 +274,7 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
             Event::Device { kind: DEVICE_SUSPEND, info } => {
                 if info & 0xf == LINK_U3 {
                     self.suspended = true;
+                    self.stats.suspends += 1;
                 }
                 Ok(())
             }
@@ -230,8 +290,11 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
         self.ecm.disable_all(&mut self.hw)?;
         self.state = State::Default;
         self.alternate = 0;
+        self.control_lines = 0;
+        self.out_request = None;
         if matches!(event, Event::Device { kind: DEVICE_RESET, .. }) {
             self.hw.set_address(0);
+            self.stats.resets += 1;
         }
         Ok(())
     }
@@ -239,6 +302,8 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
     /// The host has picked a speed, so EP0 can have the right packet size.
     fn connect_done(&mut self) -> Result<(), Error> {
         self.high_speed = self.hw.high_speed();
+        self.stats.connects += 1;
+        self.stats.high_speed = self.high_speed;
         self.hw.configure_ep0(EP0_OUT, EP0_PACKET, DEPCFG_ACTION_MODIFY)?;
         self.hw.configure_ep0(EP0_IN, EP0_PACKET, DEPCFG_ACTION_MODIFY)
     }
@@ -282,12 +347,46 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
 
     fn data_finished(&mut self, ep: u8, done: Trb) -> Result<(), Error> {
         self.stage = Stage::AwaitStatus;
+        let request = self.out_request.take();
         if done.status() == trb::STATUS_SETUP_PENDING {
             self.setup_pending = true;
         } else if ep == EP0_IN && done.remaining() != 0 {
             return self.stall_and_restart();
+        } else if let (EP0_OUT, Some(setup)) = (ep, request) {
+            // A short packet ends the stage early; Linux f_acm halts EP0 for a line coding of the wrong length.
+            let asked = setup.length as u32;
+            let got = asked.next_multiple_of(EP0_PACKET).saturating_sub(done.remaining());
+            if got != asked {
+                return self.stall_and_restart();
+            }
+            let mut bytes = [0; LINE_CODING_BYTES];
+            self.dma.invalidate(layout::EP0_DATA, LINE_CODING_BYTES);
+            self.dma.read(layout::EP0_DATA, &mut bytes);
+            self.line_coding = bytes;
         }
         Ok(())
+    }
+
+    /// The one request here that takes data from the host: SET_LINE_CODING, while configured, of exactly its length.
+    fn takes_out_data(&self, setup: Setup) -> bool {
+        self.identity.class == Class::Acm
+            && self.state == State::Configured
+            && (setup.request_type, setup.request) == (0x21, SET_LINE_CODING)
+            && setup.index == CONTROL_INTERFACE
+            && setup.length as usize == LINE_CODING_BYTES
+    }
+
+    /// An OUT data stage. The controller takes OUT transfers only in whole packets (Linux `__dwc3_ep0_do_control_data` adds a
+    /// bounce TRB for the rest), so the TRB is one packet long and the host's short packet ends it.
+    fn start_out_data(&mut self, setup: Setup) -> Result<(), Error> {
+        self.stage = Stage::Data;
+        self.out_request = Some(setup);
+        let size = (setup.length as u32).next_multiple_of(EP0_PACKET);
+        debug_assert!(size as usize <= layout::EP0_DATA_BYTES);
+        let pointer = self.dma.device_address() + layout::EP0_DATA as u64;
+        self.dma.invalidate(layout::EP0_TRB, 32);
+        trb::publish(&self.dma, layout::EP0_TRB, Trb { pointer, size, control: CONTROL_DATA | ISP_IMI | IOC | LST });
+        self.ep0_kick(EP0_OUT)
     }
 
     fn start_setup(&mut self) -> Result<(), Error> {
@@ -307,9 +406,9 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
         self.ep0_transfer(ep, Trb { pointer, size: 0, control: kind | ISP_IMI | IOC | LST })
     }
 
-    /// Runs one TRB on EP0. The line may hold the last write-back, which the invalidate takes in before it is overwritten.
+    /// Runs one TRB on EP0.
     fn ep0_transfer(&mut self, ep: u8, first: Trb) -> Result<(), Error> {
-        self.dma.invalidate(layout::EP0_TRB, LINE);
+        self.dma.invalidate(layout::EP0_TRB, 32);
         trb::publish(&self.dma, layout::EP0_TRB, first);
         self.ep0_kick(ep)
     }
@@ -348,13 +447,18 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
     }
 
     fn setup_received(&mut self) -> Result<(), Error> {
-        self.dma.invalidate(layout::EP0_SETUP, LINE);
+        self.dma.invalidate(layout::EP0_SETUP, 8);
         let mut bytes = [0; 8];
         self.dma.read(layout::EP0_SETUP, &mut bytes);
         let setup = Setup::parse(bytes);
+        self.stats.setups += 1;
+        self.stats.last_request = (setup.request_type, setup.request);
         self.three_stage = setup.length != 0;
         self.expect_in = self.three_stage && setup.is_in();
-        // No request here takes data from the host; Linux's f_ecm stalls the same ECM ones.
+        // Only ACM's line coding takes data from the host; Linux's f_ecm stalls the ECM ones that would.
+        if self.three_stage && !setup.is_in() && self.takes_out_data(setup) {
+            return self.start_out_data(setup);
+        }
         let reply = if self.three_stage && !setup.is_in() { Reply::Stall } else { self.request(setup)? };
         match reply {
             Reply::Stall => self.stall_and_restart(),
@@ -373,7 +477,7 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
         self.stage = Stage::Data;
         self.dma.flush(layout::EP0_DATA, length);
         let pointer = self.dma.device_address() + layout::EP0_DATA as u64;
-        self.dma.invalidate(layout::EP0_TRB, LINE);
+        self.dma.invalidate(layout::EP0_TRB, 32);
         if length < asked && length % EP0_PACKET as usize == 0 && length != 0 {
             trb::publish(&self.dma, layout::EP0_TRB + 16, Trb { pointer, size: 0, control: CONTROL_DATA | ISP_IMI | IOC | LST });
             trb::publish(&self.dma, layout::EP0_TRB, Trb { pointer, size: length as u32, control: CONTROL_DATA | ISP_IMI | CHN });
@@ -396,8 +500,10 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
         Reply::Data(length)
     }
 
-    /// What the host's request does, for the kinds of request this device answers: standard requests and ECM's packet filter.
+    /// What the host's request does, for the kinds of request this device answers: standard requests, ECM's packet filter and
+    /// ACM's line requests.
     fn request(&mut self, setup: Setup) -> Result<Reply, Error> {
+        let acm = self.identity.class == Class::Acm;
         match (setup.request_type, setup.request) {
             (0x80, GET_DESCRIPTOR) => Ok(self.get_descriptor(setup)),
             (0x80 | 0x81 | 0x82, GET_STATUS) => Ok(self.get_status(setup)),
@@ -407,6 +513,10 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
                 Ok(self.reply(setup, &[value]))
             }
             (0x00, SET_CONFIGURATION) => self.set_configuration(setup),
+            (0x81, GET_INTERFACE) if self.state == State::Configured && acm => Ok(match setup.index {
+                CONTROL_INTERFACE | DATA_INTERFACE => self.reply(setup, &[0]),
+                _ => Reply::Stall,
+            }),
             (0x81, GET_INTERFACE) if self.state == State::Configured => Ok(match setup.index {
                 CONTROL_INTERFACE => self.reply(setup, &[0]),
                 DATA_INTERFACE => self.reply(setup, &[self.alternate]),
@@ -416,8 +526,16 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
             (0x02, CLEAR_FEATURE) if setup.value == ENDPOINT_HALT => self.clear_halt(setup),
             (0x02, SET_FEATURE) if setup.value == ENDPOINT_HALT => self.set_halt(setup),
             // The filter says what the host wants forwarded, and netd is one peer on a cable: everything is.
-            (0x21, SET_ETHERNET_PACKET_FILTER) if setup.index == CONTROL_INTERFACE && self.state == State::Configured => {
+            (0x21, SET_ETHERNET_PACKET_FILTER) if !acm && setup.index == CONTROL_INTERFACE && self.state == State::Configured => {
                 Ok(Reply::Done)
+            }
+            (0x21, SET_CONTROL_LINE_STATE) if acm && setup.index == CONTROL_INTERFACE && self.state == State::Configured => {
+                self.control_lines = setup.value;
+                Ok(Reply::Done)
+            }
+            (0xa1, GET_LINE_CODING) if acm && setup.index == CONTROL_INTERFACE && self.state == State::Configured => {
+                let coding = self.line_coding;
+                Ok(self.reply(setup, &coding))
             }
             _ => Ok(Reply::Stall),
         }
@@ -497,21 +615,46 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
             (State::Address, CONFIGURATION) => {
                 // Takes back every transfer resource but EP0's.
                 self.hw.start_config(2)?;
-                self.ecm.enable_notify(&mut self.hw, &self.dma)?;
+                self.enable_function()?;
                 self.state = State::Configured;
+                self.stats.configured += 1;
                 Ok(Reply::Done)
             }
             (State::Configured, CONFIGURATION) => {
                 self.ecm.disable_all(&mut self.hw)?;
                 self.alternate = 0;
-                self.ecm.enable_notify(&mut self.hw, &self.dma)?;
+                self.enable_function()?;
+                self.stats.configured += 1;
                 Ok(Reply::Done)
             }
             _ => Ok(Reply::Stall),
         }
     }
 
+    /// ECM's data endpoints wait for alternate setting 1; ACM's have no alternate setting, so they start with the configuration.
+    fn enable_function(&mut self) -> Result<(), Error> {
+        self.control_lines = 0;
+        self.ecm.enable_notify(&mut self.hw, &self.dma)?;
+        if self.identity.class == Class::Acm {
+            self.ecm.open(&mut self.hw, &self.dma)?;
+        }
+        Ok(())
+    }
+
     fn set_interface(&mut self, setup: Setup) -> Result<Reply, Error> {
+        if self.identity.class == Class::Acm {
+            // Setting 0 again resets the host's data toggles, so the endpoints restart as Linux f_acm's `acm_set_alt` restarts
+            // them; what was queued is lost.
+            return match (setup.index, setup.value) {
+                (CONTROL_INTERFACE, 0) => Ok(Reply::Done),
+                (DATA_INTERFACE, 0) => {
+                    self.ecm.close(&mut self.hw)?;
+                    self.ecm.open(&mut self.hw, &self.dma)?;
+                    Ok(Reply::Done)
+                }
+                _ => Ok(Reply::Stall),
+            };
+        }
         match (setup.index, setup.value) {
             (CONTROL_INTERFACE, 0) => Ok(Reply::Done),
             (DATA_INTERFACE, alternate @ (0 | 1)) => {

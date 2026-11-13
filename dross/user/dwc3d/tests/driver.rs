@@ -958,56 +958,43 @@ fn it_takes_over_a_controller_the_bootloader_left_running() {
     assert_eq!(world.receive_frame().unwrap(), frame);
 }
 
-/// A full init's whole order, through `qcom`'s steps on the same fake: no core register before its clocks, no soft reset before the PHY.
+/// The driver's whole order after the kernel's power profile, through `qcom`'s steps on the same fake: the wrapper, attach, the
+/// PHY, then start, so no soft reset comes before the PHY, as Linux's `dwc3_core_init` orders them.
 #[test]
-fn a_full_init_follows_power_up_attach_phy_start() {
-    use dwc3d::qcom::{self, Clock, Rail, Reset, Soc};
+fn a_full_init_follows_wrapper_attach_phy_start() {
+    use dwc3d::qcom::{self, PhyTable};
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    struct Board {
+    /// The PHY's registers; a soft reset of the core only finishes once the PHY has its clock, which the PLL stands for.
+    struct Phy {
         hw: Rc<RefCell<fake::Fake>>,
-    }
-    impl Soc for Board {
-        fn rail_on(&mut self, _rail: Rail) -> Result<(), Error> {
-            Ok(())
-        }
-        fn vote_interconnect(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-        fn set_clock_rates(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-        fn gdsc_on(&mut self) -> Result<(), Error> {
-            Ok(())
-        }
-        fn reset(&mut self, _which: Reset, _asserted: bool) -> Result<(), Error> {
-            Ok(())
-        }
-        fn clock_on(&mut self, clock: Clock) -> Result<(), Error> {
-            match clock {
-                Clock::Master => self.hw.borrow_mut().clocks_on = true,
-                Clock::PhyCfgAhb => self.hw.borrow_mut().phy_clock = true,
-                _ => {}
-            }
-            Ok(())
-        }
-        fn hstx_trim(&mut self) -> Option<u8> {
-            None
-        }
-        fn delay_us(&mut self, _us: u32) {}
-    }
-
-    #[derive(Default)]
-    struct Registers {
         values: std::collections::BTreeMap<u32, u32>,
     }
-    impl dwc3d::Bus for Registers {
+    impl dwc3d::Bus for Phy {
         fn read(&mut self, offset: u32) -> u32 {
             *self.values.get(&offset).unwrap_or(&0)
         }
         fn write(&mut self, offset: u32, value: u32) {
+            if offset == 0x210 && value & 1 == 0 {
+                self.values.insert(qcom::PLL_STATUS, 1);
+                self.hw.borrow_mut().phy_clock = true;
+            }
             self.values.insert(offset, value);
+        }
+        fn now_us(&mut self) -> u64 {
+            0
+        }
+        fn delay_us(&mut self, _us: u32) {}
+    }
+    #[derive(Default)]
+    struct Wrapper(std::collections::BTreeMap<u32, u32>);
+    impl dwc3d::Bus for Wrapper {
+        fn read(&mut self, offset: u32) -> u32 {
+            *self.0.get(&offset).unwrap_or(&0)
+        }
+        fn write(&mut self, offset: u32, value: u32) {
+            self.0.insert(offset, value);
         }
         fn now_us(&mut self) -> u64 {
             0
@@ -1017,24 +1004,20 @@ fn a_full_init_follows_power_up_attach_phy_start() {
 
     let memory = fake::Memory::new(layout::BYTES);
     let hw = Rc::new(RefCell::new(fake::Fake::new(memory.clone())));
-    {
-        let mut hw = hw.borrow_mut();
-        hw.clocks_on = false;
-        hw.phy_clock = false;
-    }
-    let mut board = Board { hw: hw.clone() };
-    let mut qscratch = Registers::default();
-    let mut phy = Registers::default();
-    phy.values.insert(0x1a0, 1);
-    qcom::power_up(&mut board, &mut qscratch).unwrap();
+    hw.borrow_mut().phy_clock = false;
+    let table = PhyTable::parse("23@210,46@240,22@210").unwrap();
+    let mut wrapper = Wrapper::default();
+    qcom::wrapper_up(&mut wrapper);
+    assert_eq!(wrapper.0[&0x10], 1 << 20 | 1 << 28);
     let macs = dwc3d::descriptors::Macs::from_device(DEVICE_MAC).unwrap();
     let mut driver = dwc3d::gadget::Driver::attach(
         fake::FakeBus(hw.clone()),
         fake::Dma(memory.clone()),
-        dwc3d::descriptors::Identity::new(macs),
+        dwc3d::descriptors::Identity::console(macs),
     )
     .unwrap();
-    qcom::phy_up(&mut board, &mut phy).unwrap();
+    let mut phy = Phy { hw: hw.clone(), values: Default::default() };
+    assert_eq!(qcom::phy_up(&mut phy, &table), Ok(1));
     driver.start().unwrap();
     assert!(hw.borrow().running());
 }
@@ -1045,127 +1028,19 @@ fn the_fake_fails_a_core_read_with_the_clocks_off() {
     let _ = World::with(|hw| hw.clocks_on = false);
 }
 
-/// Each of these checks the fake, not the driver: take away a cache sync the driver relies on and the run must go wrong. If they
-/// passed anyway, the passing tests above wouldn't mean what they say.
+/// Each of these checks the fake, not the driver: a rule the passing tests above rely on must fail when broken. The memory is
+/// non-cacheable, so a missing cache sync has nothing to show; what remains is ownership of a fetched TRB and command timing.
 mod the_fake_notices {
     use super::*;
 
     #[test]
-    fn a_missing_flush_of_a_control_trb() {
-        let mut world = World::fresh();
-        world.memory.drop_flushes.set(Some((layout::EP0_TRB, layout::EP0_TRB + 64)));
-        assert_eq!(world.enumerate().unwrap_err(), HostError::Timeout);
-    }
-
-    #[test]
-    fn a_missing_flush_of_a_receive_trb() {
-        let mut world = World::fresh();
-        world.memory.drop_flushes.set(Some((layout::RX_RING, layout::TX_RING)));
-        world.enumerate().unwrap();
-        world.turn();
-        assert_eq!(world.send_frame(&pattern(100, 1), Ending::ZeroLengthPacket), Err(HostError::Timeout));
-    }
-
-    #[test]
-    fn a_missing_flush_of_a_send_trb() {
-        let mut world = enumerated();
-        world.memory.drop_flushes.set(Some((layout::TX_RING, layout::RX_DATA)));
-        world.netd_send(&pattern(100, 1));
-        assert_eq!(world.receive_frame(), Err(HostError::Timeout));
-    }
-
-    #[test]
-    fn a_missing_flush_of_a_descriptor_reply() {
-        let mut world = World::fresh();
-        world.reset_bus();
-        world.memory.drop_flushes.set(Some((layout::EP0_DATA, layout::EP0_DATA + 64)));
-        assert_eq!(world.get_descriptor(1, 0, 18).unwrap(), [0; 18]);
-    }
-
-    #[test]
-    fn a_missing_flush_of_a_data_buffer() {
-        let mut world = enumerated();
-        world.memory.drop_flushes.set(Some((layout::TX_DATA, layout::BYTES)));
-        let frame = pattern(600, 1);
-        world.netd_send(&frame);
-        assert_ne!(world.receive_frame().unwrap(), frame);
-    }
-
-    #[test]
-    fn a_short_flush_of_a_data_buffer() {
-        let mut world = enumerated();
-        // Everything past the first line never reaches the device.
-        world.memory.drop_flushes.set(Some((layout::TX_DATA + 64, layout::BYTES)));
-        let frame = pattern(600, 1);
-        world.netd_send(&frame);
-        assert_ne!(world.receive_frame().unwrap(), frame);
-    }
-
-    #[test]
-    #[should_panic(expected = "connect-done must set it")]
-    fn a_missing_invalidate_of_an_event() {
-        let mut world = World::fresh();
-        world.memory.drop_invalidates.set(Some((layout::EVENTS, layout::EVENT_BYTES)));
-        // Stale zeros read as nothing that matters, so EP0 never hears about connect-done.
-        let _ = world.enumerate();
-    }
-
-    #[test]
-    fn a_missing_invalidate_of_a_setup_packet() {
-        let mut world = World::fresh();
-        world.reset_bus();
-        world.memory.drop_invalidates.set(Some((layout::EP0_SETUP, layout::EP0_SETUP + 64)));
-        // An all-zero request reads as a GET_STATUS-shaped thing with nothing to answer, not the descriptor.
-        assert!(world.get_descriptor(1, 0, 18).is_err());
-    }
-
-    #[test]
-    fn a_missing_invalidate_of_a_finished_trb() {
-        // It reads its own stale copy, HWO still set, takes the event for a stale one, and the frame never arrives.
-        let mut world = enumerated();
-        world.netd_take();
-        world.memory.drop_invalidates.set(Some((layout::RX_RING, layout::TX_RING)));
-        world.send_frame(&pattern(100, 1), Ending::ZeroLengthPacket).unwrap();
-        world.turns(4);
-        assert_eq!(world.netd_frames(), Vec::<Vec<u8>>::new());
-    }
-
-    #[test]
-    fn a_missing_invalidate_of_received_data() {
-        let mut world = enumerated();
-        world.netd_take();
-        world.memory.drop_invalidates.set(Some((layout::RX_DATA, layout::TX_DATA)));
-        let frame = pattern(600, 1);
-        world.send_frame(&frame, Ending::ZeroLengthPacket).unwrap();
-        assert_ne!(world.netd_frames(), [frame]);
-    }
-
-    #[test]
-    #[should_panic(expected = "holds a TRB the device owns")]
-    fn the_cpu_writing_a_line_the_device_owns() {
+    #[should_panic(expected = "the device holds")]
+    fn the_cpu_writing_a_trb_the_device_holds() {
         use dma_memory::DmaMemory;
         let mut world = enumerated();
         world.turn();
-        // A receive buffer's TRB is with the controller, so its line is the controller's.
-        fake::Dma(world.memory.clone()).write(layout::RX_RING + 32, &[1]);
-    }
-
-    #[test]
-    #[should_panic(expected = "while the CPU holds it dirty")]
-    fn the_device_writing_a_line_the_cpu_has_dirty() {
-        use dma_memory::DmaMemory;
-        let memory = fake::Memory::new(256);
-        fake::Dma(memory.clone()).write(64, &[1]);
-        memory.device_write(70, &[2]);
-    }
-
-    #[test]
-    #[should_panic(expected = "without invalidating")]
-    fn the_cpu_overwriting_what_the_device_wrote_unread() {
-        use dma_memory::DmaMemory;
-        let memory = fake::Memory::new(256);
-        memory.device_write(70, &[2]);
-        fake::Dma(memory).write(64, &[1]);
+        // Every receive TRB is with the controller.
+        fake::Dma(world.memory.clone()).write(layout::RX_RING + 20, &[1]);
     }
 
     #[test]
@@ -1177,5 +1052,204 @@ mod the_fake_notices {
         let index = world.hw().endpoint_index(BULK_IN);
         bus.write(depcmd(BULK_IN as u8), DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_CMDACT | index << DEPCMD_PARAM_SHIFT);
         bus.write(depcmd(BULK_IN as u8), DEPCMD_CLEARSTALL | DEPCMD_CMDACT);
+    }
+}
+
+/// The ACM console against the same fake: what macOS's AppleUSBACM and Linux's cdc-acm look for, and the kernel log's way out.
+mod console {
+    use super::*;
+    use dwc3d::descriptors::{LINE_CODING, PRODUCT_CONSOLE, VENDOR};
+
+    fn configured() -> World {
+        let mut world = World::console();
+        world.enumerate_console().unwrap();
+        world.turn();
+        world
+    }
+
+    fn opened() -> World {
+        let mut world = configured();
+        world.open_console().unwrap();
+        world
+    }
+
+    #[test]
+    fn the_descriptors_are_what_applyusbacm_and_cdc_acm_match() {
+        let mut world = World::console();
+        let bytes = world.enumerate_console().unwrap();
+        let device = world.get_descriptor(1, 0, 18).unwrap();
+        assert_eq!(device[4..7], [2, 0, 0], "device class CDC, which AppleUSBCDC's composite driver matches");
+        assert_eq!(u16::from_le_bytes([device[8], device[9]]), VENDOR);
+        assert_eq!(u16::from_le_bytes([device[10], device[11]]), PRODUCT_CONSOLE);
+        let mut at = 0;
+        let mut interfaces = Vec::new();
+        let mut endpoints = Vec::new();
+        while at < bytes.len() {
+            let length = bytes[at] as usize;
+            assert!(length >= 2 && at + length <= bytes.len());
+            match bytes[at + 1] {
+                4 => interfaces.push((bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7])),
+                5 => endpoints.push((bytes[at + 2], bytes[at + 3], u16::from_le_bytes([bytes[at + 4], bytes[at + 5]]))),
+                _ => {}
+            }
+            at += length;
+        }
+        assert_eq!(at, u16::from_le_bytes([bytes[2], bytes[3]]) as usize);
+        assert_eq!(bytes[4], 2, "two interfaces");
+        assert_eq!(interfaces, [(0, 0, 1, 2, 2, 1), (1, 0, 2, 10, 0, 0)], "ACM control with AT commands; data with two endpoints");
+        assert_eq!(endpoints, [(0x82, 3, 16), (0x81, 2, 512), (0x01, 2, 512)]);
+        assert!(bytes.windows(5).any(|w| w == [5, 0x24, 0, 0x10, 0x01]), "CDC header 1.10");
+        assert!(bytes.windows(5).any(|w| w == [5, 0x24, 1, 0, 1]), "call management, data interface 1");
+        assert!(bytes.windows(4).any(|w| w == [4, 0x24, 2, 0x02]), "ACM: line requests");
+        assert!(bytes.windows(5).any(|w| w == [5, 0x24, 6, 0, 1]), "a union of control 0 and data 1");
+        // No MAC string: string 4 is ECM's.
+        assert_eq!(world.get_descriptor(3, 4, 255), Err(HostError::Stall));
+        let product = world.get_descriptor(3, 2, 255).unwrap();
+        let text: String = char::decode_utf16(product[2..].chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])))
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(text, "dross console");
+    }
+
+    #[test]
+    fn the_data_endpoints_start_with_the_configuration() {
+        let world = configured();
+        let hw = world.fake.borrow();
+        for ep in [BULK_IN, BULK_OUT, NOTIFY_IN] {
+            assert!(hw.endpoint_enabled(ep), "endpoint {ep}");
+        }
+        assert_eq!(hw.endpoint_kind(BULK_IN), Some(TYPE_BULK));
+        assert_eq!(hw.endpoint_packet(BULK_IN), Some(512));
+    }
+
+    #[test]
+    fn nothing_is_sent_until_a_host_program_opens_the_port() {
+        let mut world = configured();
+        world.log("qcom-probe-guard: armed\n");
+        world.log("usb: configured\n");
+        assert_eq!(world.read_console(), b"");
+        assert!(!world.driver.console_open());
+        world.open_console().unwrap();
+        assert!(world.driver.console_open());
+        assert_eq!(world.read_console(), b"qcom-probe-guard: armed\nusb: configured\n");
+    }
+
+    #[test]
+    fn lines_arrive_whole_and_in_order_across_transfers_and_ring_wraps() {
+        let mut world = opened();
+        let mut expected = Vec::new();
+        for index in 0..400 {
+            let line = format!("line {index:04} {}\n", "x".repeat(index * 7 % 900));
+            expected.extend_from_slice(line.as_bytes());
+            world.log(&line);
+        }
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            got.extend(world.read_console());
+            if got.len() >= expected.len() {
+                break;
+            }
+        }
+        assert_eq!(got.len(), expected.len());
+        assert!(got == expected, "the console reordered or lost bytes");
+        assert_eq!(world.console.as_ref().unwrap().0.totals.sent, expected.len() as u64);
+        assert!(world.console.as_ref().unwrap().0.drained());
+        assert_eq!(world.driver.send_backlog(), 0);
+    }
+
+    #[test]
+    fn a_whole_number_of_packets_is_never_left_waiting_for_more() {
+        // A host's read completes on a short packet or a full buffer; a transfer of 512 bytes gets a zero-length packet.
+        let mut world = opened();
+        world.log(&"y".repeat(511));
+        world.log("\n");
+        let got = world.read_console();
+        assert_eq!(got.len(), 512);
+        assert_eq!(world.driver.send_backlog(), 0);
+    }
+
+    #[test]
+    fn the_line_coding_is_kept_and_read_back() {
+        let mut world = configured();
+        assert_eq!(world.control([0xa1, 0x21, 0, 0, 0, 0, 7, 0]).unwrap(), LINE_CODING);
+        let coding = [0x00, 0x96, 0x00, 0x00, 0, 0, 8];
+        world.control_out([0x21, 0x20, 0, 0, 0, 0, 7, 0], &coding).unwrap();
+        assert_eq!(world.control([0xa1, 0x21, 0, 0, 0, 0, 7, 0]).unwrap(), coding);
+    }
+
+    #[test]
+    fn line_requests_of_the_wrong_shape_or_before_configuration_stall() {
+        let mut world = World::console();
+        world.enumerate_console().unwrap();
+        world.set_configuration(0).unwrap();
+        assert_eq!(world.control([0xa1, 0x21, 0, 0, 0, 0, 7, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0x21, 0x22, 3, 0, 0, 0, 0, 0]), Err(HostError::Stall));
+        world.set_configuration(1).unwrap();
+        // SET_LINE_CODING of six bytes, and to the data interface.
+        assert_eq!(world.control([0x21, 0x20, 0, 0, 0, 0, 6, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0x21, 0x20, 0, 0, 1, 0, 7, 0]), Err(HostError::Stall));
+        // ECM's packet filter means nothing here.
+        assert_eq!(world.control([0x21, 0x43, 0x0e, 0, 0, 0, 0, 0]), Err(HostError::Stall));
+        world.open_console().unwrap();
+        assert!(world.driver.console_open());
+    }
+
+    #[test]
+    fn a_new_setup_ends_an_out_data_stage_the_host_abandoned() {
+        let mut world = configured();
+        world.send_setup([0x21, 0x20, 0, 0, 0, 0, 7, 0]).unwrap();
+        world.turns(3);
+        // The host gives up and asks for something else.
+        assert_eq!(world.get_descriptor(1, 0, 18).unwrap().len(), 18);
+        world.open_console().unwrap();
+        world.log("after\n");
+        assert_eq!(world.read_console(), b"after\n");
+    }
+
+    #[test]
+    fn closing_the_port_holds_new_lines_until_it_opens_again() {
+        let mut world = opened();
+        world.log("one\n");
+        assert_eq!(world.read_console(), b"one\n");
+        world.control([0x21, 0x22, 0, 0, 0, 0, 0, 0]).unwrap();
+        world.log("two\n");
+        assert_eq!(world.read_console(), b"");
+        world.control([0x21, 0x22, 1, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(world.read_console(), b"two\n");
+    }
+
+    #[test]
+    fn setting_the_data_interface_again_restarts_its_endpoints_and_other_settings_stall() {
+        let mut world = opened();
+        assert_eq!(world.control([0x81, 10, 0, 0, 1, 0, 1, 0]).unwrap(), [0]);
+        let before = world.hw().endpoint_index(BULK_IN);
+        world.set_interface(1, 0).unwrap();
+        assert_ne!(world.hw().endpoint_index(BULK_IN), before);
+        assert_eq!(world.set_interface(1, 1), Err(HostError::Stall));
+        world.log("still here\n");
+        assert_eq!(world.read_console(), b"still here\n");
+    }
+
+    #[test]
+    fn a_reset_closes_the_port_until_the_host_opens_it_again() {
+        let mut world = opened();
+        world.reset_bus();
+        assert!(!world.driver.console_open());
+        world.enumerate_console().unwrap();
+        world.turn();
+        world.log("again\n");
+        assert_eq!(world.read_console(), b"");
+        world.open_console().unwrap();
+        assert_eq!(world.read_console(), b"again\n");
+        let stats = world.driver.stats();
+        assert!(stats.resets >= 3 && stats.connects >= 3 && stats.configured == 2 && stats.high_speed, "{stats:?}");
+    }
+
+    #[test]
+    fn what_the_host_types_is_counted_and_dropped() {
+        let mut world = opened();
+        world.send_frame(b"ls\r", Ending::ZeroLengthPacket).unwrap();
+        world.turns(2);
+        assert_eq!(world.console.as_ref().unwrap().0.totals.received, 3);
     }
 }
