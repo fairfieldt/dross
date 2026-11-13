@@ -1,0 +1,72 @@
+# Restarting apple-agxd on a running system
+
+The plan; none of it is built yet. How agxd meets dross/DRIVER-RESTART.md. The AGX firmware runs from the moment agxd boots its ASC until a
+full reset: there is no second boot of it (firmware.rs, "retaining epoch until full watchdog reset"). So a new
+agxd can only take over the epoch the old one started. A restart is a clean stop with a handoff.
+
+## What the epoch is
+
+Built once by `firmware::probe`, kept by the running owner:
+
+- the UAT (uat.rs): context 0's owned table pages, five VA arenas (`next`, `end`), the firmware buffers, the
+  12 I/O addresses and the publication flags;
+- the firmware object graph (bootstrap.rs `Graph`): initdata, runtime, status, globals, calibration and stats
+  buffers, 18 channels, the ring pointers (`tx_wptr`, `event_rptr`, `fwctl_wptr`) and the submission vote;
+- RTKit (apple-rtkit `Rtkit`): the AP and IOP versions, announced endpoints, the firmware's buffers (syslog,
+  crash log, ioreport) and the message queue;
+- the hardware owner's queue state (hardware.rs): firmware queues, stamp counters, notifier thresholds.
+
+Every firmware buffer is a `dma_private_buffer_create` allocation. The kernel pins each one in its
+private-DMA list until agxd reclaims it (kernel/src/physical_dma.rs), whether or not a handle is open, so the
+firmware never reads freed memory, even after a crash.
+
+## Stop
+
+On `service/stop`:
+
+1. Stop admitting. New CONNECTs and submissions fail with EAGAIN.
+2. Disconnect every client. Each realm goes through the existing quarantine path: its jobs finish (each GPU
+   job is bounded well under 2 s), then `owner_release_after_quiescence` retires its VMs and contexts through
+   FWCtl. When this is done, the firmware holds no client objects.
+3. Wait for the firmware to be idle: no job in flight, FWCtl consumed up to `fwctl_wptr`.
+4. Close the mailbox interrupt binding. The kernel masks the source.
+5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers, the
+   mailbox mapping's memory). A handoff message carries at most 64 handles. The rest go as further messages on
+   a channel whose reading end is the handoff's first handle.
+6. `stopped`, then exit, all within init's five seconds.
+
+If step 2 or 3 does not finish in time, agxd does not hand over a half-retired epoch. It keeps its custody and
+lets init end it, which is the crash case.
+
+## Start
+
+With `service/handoff`, `firmware::probe` adopts instead of booting:
+
+- preflight expects the ASC running, which today is the refusal (`asc_may_be_running`);
+- the epoch is rebuilt from the handoff, checked against the identity and firmware version it names;
+- RTKit resumes at the recorded versions, with no management handshake;
+- one FWCtl round trip (UpdateIdleTS) proves the firmware answers before any client is admitted.
+
+## Crash
+
+A crash leaves no handoff. The firmware's pages stay pinned, but no process knows the epoch, so the next run
+refuses the GPU until a full reset, as agxd does now. Desktop programs then have no GPU.
+
+## Clients
+
+The factory channel (`@agx=factory`) is init's, so it stays open. Connections made through it close at the
+stop. Clients see PeerClosed:
+
+- oscar-windowd-gpu must rebuild its renderer through the factory and repaint (to do; today it exits);
+- Vulkan programs (dross-native-vulkan) get VK_ERROR_DEVICE_LOST and exit. They are opened again by hand.
+
+## Dependencies
+
+- #2034: init gives the `hardware/apple-agx` capsule to each run (DRIVER-RESTART.md section 3).
+- agxd as a `service` line in aarch64/apple/desktop.py.
+
+## Tests
+
+- CPU: the epoch written to a handoff and read back gives the same state (FakeIo, as uat/client_tests.rs).
+- Hallow: `ship.py --restart apple-agxd` on a running session, then oscar-vkcheck and the compositor run
+  again without a reboot.
