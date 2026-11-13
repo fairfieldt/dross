@@ -132,7 +132,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
     result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
-              'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
+              'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin', 'channel watchdogend'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
@@ -146,7 +146,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (BOOT_UPDATE_CHANNELS if boot_update else []) \
         + (['channel miccheck2'] if mic_restart else [])
     power = ('service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
-             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
+             '@sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
              '@unix-power=power-menu/unix')
     if wifi:
@@ -181,7 +181,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if ('tailscale' in line and not tailscale) or 'DROSS_SOURCE_SHA=' in line:
             continue
         if line.startswith('native virtiod '):
-            result += ['service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
+            result += ['service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending '
                        '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
                        usb, smc + (' @smcradio=radio %radio-profile=$apple-smc-radio-profile' if wifi else ''),
                        'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',
