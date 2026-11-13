@@ -100,8 +100,35 @@ pub mod sys {
     // 136 is unused (it was MODEM_ATTACH on phone/gps: a second link to the modem
     // cannot be held while WLFW discovery holds the edge, and would not serve the
     // modem's file requests).
-    // 137-140 are held for phone/bluetooth's UART calls; 141-143 for the Wi-Fi
-    // path's own calls (scan, association).
+    /// (Bluetooth PowerLease WRITE,0,0,0,0,0) -> word. The OnePlus 6 Bluetooth
+    /// UART, GENI serial engine 6 of QUP wrapper 0, under this process's held
+    /// Bluetooth profile (phone/plans/bluetooth.md). Once per boot: a fixed
+    /// read-only inventory of the engine, its clock and its pins, printed;
+    /// then, for the measured hand-off only, GPIO45-48 to qup6 and the engine
+    /// attached in polled FIFO mode. Word: bits 7:0 the clock path letter,
+    /// bit 8 pins were not stock, bit 9 engine idle with UART firmware,
+    /// bit 10 inventory passed, bit 11 attached. No register, divider, rate
+    /// or pin operand.
+    pub const UART_ATTACH: u64 = 137;
+    /// (lease, state,0,0,0,0) -> divider. One fixed line state: 0 2400 baud
+    /// and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200 and
+    /// 3 3,200,000 baud with hardware flow control. The kernel sets the engine
+    /// clock (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished.
+    pub const UART_LINE: u64 = 138;
+    /// (lease, bytes, len, flush,0,0) -> word. With flush 1, first ends an
+    /// unfinished transmit (cancel, else abort; Linux's write flush). When no
+    /// transmit runs, queues up to one TX FIFO (128 bytes here) as one
+    /// transmit; never waits for the line. Word: bits 31:0 bytes taken (0
+    /// while a transmit runs, or for len 0), bit 32 transmitter idle, bit 33
+    /// TX FIFO empty, bit 34 RX level, bit 35 CTS level (as the engine sees
+    /// them), bits 39:36 the pad levels of the CTS, RTS, TX and RX pins.
+    pub const UART_SEND: u64 = 139;
+    /// (lease, out, len,0,0,0) -> count. Drains what the RX FIFO holds now, up
+    /// to len (at most 256); 0 when nothing came. With len 0, the error
+    /// counters instead: bits 15:0 overrun, 31:16 framing, 47:32 break, 55:48
+    /// parity, 62:56 cancelled transmits (saturating), bit 63 port poisoned.
+    pub const UART_RECV: u64 = 140;
+    // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 5 s, -12 dBFS, 1 kHz speaker test tone over the open APR
     /// channel (QUAT MI2S to the OnePlus 6's MAX98927 or the 6T's TFA9894 in DSP
@@ -493,6 +520,13 @@ pub mod dma {
         /// The trusted supervisor has stopped allocations and proved reset/quiescence
         /// for the entire scope. Returns bytes unpinned, not bytes physically freed.
         pub const RECLAIM_DOMAIN: u64 = 3;
+        /// Pin an existing RAM Memory handle the owner was given, whose every
+        /// 16 KiB granule is aligned and physically contiguous, and copy out one
+        /// u64 physical address per granule. RECLAIM ends the pin. The bytes stay
+        /// charged to their creator and do not count against the private budget.
+        pub const IMPORT: u64 = 4;
+        /// Largest imported Memory.
+        pub const MAX_IMPORT: u64 = 64 << 20;
         pub const GRANULE: u64 = 16 << 10;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
         /// Conservative default total across private custody scopes, independent

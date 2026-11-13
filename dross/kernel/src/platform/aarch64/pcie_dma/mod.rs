@@ -16,5 +16,5 @@ pub(crate) use native::{cold_request,cold_progress,cold_handle_closed};
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;
-pub(crate) use native::{View,present,kernel_mmio_owned,bdf_kernel_owned,owns_irq,handle_fault,process_dying};
+pub(crate) use native::{View,present,kernel_mmio_owned,bdf_kernel_owned,owns_irq,msi_scope,handle_fault,process_dying};
 pub(crate) use bootstrap::resources;

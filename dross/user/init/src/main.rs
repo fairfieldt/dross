@@ -20,6 +20,25 @@ dross_rt::main!(main);
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// init's end of unixd's native-shutdown channel (0: none), so a `sleep` can answer a reboot.
 static SHUTDOWN_LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// init's end of each broker's `events` channel: refused provider registrations arrive here.
+static BROKER_EVENTS: dross_rt::Lock<alloc::vec::Vec<Handle>> = dross_rt::Lock::new(alloc::vec::Vec::new());
+
+/// Reports every provider registration a broker refused since the last call; false if there was one. A refusal
+/// leaves that service's clients Unavailable, which surfaces only as a later timeout, so it fails the boot here.
+fn broker_registrations_ok() -> bool {
+    use dross_rt::protocol::directory::REFUSED_PROVIDER;
+    let mut ok = true;
+    BROKER_EVENTS.with(|events| for &events in events.iter() {
+        let mut buf = [0u8; 256];
+        while let Ok((n, _)) = sys::channel_read(events, &mut buf, &mut [], 0) {
+            let text = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+            let (name, reason) = text.strip_prefix(REFUSED_PROVIDER).and_then(|t| t.split_once(' ')).unwrap_or((text, ""));
+            println!("boot failure: the service broker refused provider {name}: {reason}");
+            ok = false;
+        }
+    });
+    ok
+}
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 /// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
 static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
@@ -301,6 +320,7 @@ fn main(boot: Handle) -> i32 {
                 }else{got.is_ok()};
                 ok &= accepted;
                 if words[0]=="require" && !accepted {
+                    broker_registrations_ok();
                     println!("required service was not ready; stopping this boot");
                     checked_exit(system, 1);
                 }
@@ -346,6 +366,7 @@ fn main(boot: Handle) -> i32 {
                 // observation sleep, after the graphics drain proof exists.
                 if native_graphics { ensure_graphics_drained(); }
                 reboot = true;
+                ok &= broker_registrations_ok();
                 println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
             }
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
@@ -381,6 +402,7 @@ fn main(boot: Handle) -> i32 {
     }
     terminal::startup_finished(ok);
     if !test {
+        ok &= broker_registrations_ok();
         println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
         if !reboot {
             if terminal::restart_enabled() {
@@ -407,6 +429,7 @@ fn main(boot: Handle) -> i32 {
             }
         }
     }
+    ok &= broker_registrations_ok();
     println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
     checked_exit(system, if ok { 0 } else { 1 })
 }
@@ -760,6 +783,8 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "network")) => Some((service, schema::PROTOCOL_NETWORK)),
                 Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
+                Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
+                Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {
@@ -774,6 +799,12 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
             return false;
         }
     }
+    // Refused registrations come back to init (broker_registrations_ok), not just to the broker's log.
+    let Ok((events, broker_events)) = sys::channel_create() else { return false };
+    if seed.try_handle("events", schema::PROTOCOL_DIRECTORY, unsafe { OwnedHandle::from_raw(broker_events) }).is_err() {
+        return false;
+    }
+    BROKER_EVENTS.with(|all| all.push(events));
     // The file server can be busy with a slow disk for seconds, and missing the deadline ends its registration.
     if seed.try_value("handoff-ms", &30_000u32.to_le_bytes()).is_err() {
         return false;

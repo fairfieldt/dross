@@ -192,6 +192,22 @@ fn dma_buffer(p: &Arc<Process>, incoming: &mut IncomingHandles, a: [u64; 6]) -> 
                 crate::physical_dma::reclaim_private(domain, &memory).map(|_| 0)
             }
             dma::private::RECLAIM_DOMAIN => crate::physical_dma::reclaim_private_domain(domain),
+            dma::private::IMPORT => {
+                // The owner must hold the Memory with write access: the device may write it.
+                let memory = get_obj!(p.handles.lock(), a[2] as u32, Memory, rights::READ | rights::WRITE)?;
+                if !memory.writable() || a[4] < memory.size() / dma::private::GRANULE {
+                    return Err(Error::InvalidArgs);
+                }
+                let granules = crate::physical_dma::import_private(domain, memory.clone())?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(granules.len() * 8).map_err(|_| Error::NoMemory)?;
+                granules.iter().for_each(|g| bytes.extend_from_slice(&g.to_le_bytes()));
+                if let Err(error) = copy_out(p, a[3], &bytes) {
+                    let _ = crate::physical_dma::reclaim_private(domain, &memory);
+                    return Err(error);
+                }
+                Ok(granules.len() as u64)
+            }
             _ => Err(Error::InvalidArgs),
         };
     }
@@ -1992,6 +2008,45 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let mut input=rmtfs::seal(&p,a)?;
                 let mut pending=crate::board::qcom_rmtfs::seal(&p,input.issuer,input.images)?;
                 incoming.one_guarded_consuming(Entry::new(Object::RmtfsBacking(pending.backing())),&mut input.reserved,||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        // Bluetooth UART (phone/plans/bluetooth.md, stage 3), each a bounded
+        // step under the caller's held profile 8 lease (qcom_bt_uart.rs).
+        sys::UART_ATTACH=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_bt_uart::attach(&p,&lease)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_LINE=>{
+            if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_bt_uart::line(&p,&lease,a[1])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_SEND=>{
+            if a[3]>1||a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let bytes=copy_in(&p,a[1],a[2].min(crate::board::qcom_bt_uart::SEND_MAX as u64))?;
+                crate::board::qcom_bt_uart::send(&p,&lease,&bytes,a[3]==1)
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::UART_RECV=>{
+            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                let mut buffer=[0u8;crate::board::qcom_bt_uart::RECV_MAX];
+                let want=a[2].min(buffer.len() as u64) as usize;
+                let value=crate::board::qcom_bt_uart::recv(&p,&lease,&mut buffer[..want])?;
+                if want>0{copy_out(&p,a[1],&buffer[..value as usize])?;}
+                Ok(value)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },

@@ -100,7 +100,7 @@ pub(super) fn prepare(
 ) -> Result<Mutation, PrepareFailure<Mutation>> {
     let result = (|| {
         h.live()?;
-        if h.serial.is_some() || h.engine.busy() {
+        if h.serial.is_some() || h.engine.exclusive_busy() {
             return Err(Error::Busy);
         }
         if h.changes.len() >= service::MAX_CONNECTIONS * service::MAX_CALLS {
@@ -197,7 +197,7 @@ pub(super) fn commit(h: &mut Hardware<'_>, realm: RealmId, m: &mut Mutation) -> 
     if change.started || change.done || change.error.is_some() {
         return Decision::Unknown(-5);
     }
-    if h.serial.is_some() || h.engine.busy() {
+    if h.serial.is_some() || h.engine.exclusive_busy() {
         return Decision::RejectedUnpublished(-16);
     }
     let validation = match &change.operation {
@@ -230,7 +230,7 @@ fn engine_result(
 fn bindings(h: &mut Hardware<'_>, work: &mut Bindings) -> Result<bool, Error> {
     for _ in 0..STEPS {
         if work.remove < work.plan.removals().len() {
-            if h.engine.busy() && work.unmap.is_none() {
+            if h.engine.exclusive_busy() && work.unmap.is_none() {
                 return Ok(false);
             }
             let range = work.plan.removals()[work.remove];
@@ -253,7 +253,7 @@ fn bindings(h: &mut Hardware<'_>, work: &mut Bindings) -> Result<bool, Error> {
             work.unmap = None;
             work.remove += 1;
         } else if work.add < work.plan.additions().len() {
-            if h.engine.busy() {
+            if h.engine.exclusive_busy() {
                 return Ok(false);
             }
             let addition = work.plan.additions()[work.add];
@@ -290,7 +290,7 @@ fn timestamp(
     let id = match *unmap {
         Some(id) => id,
         None => {
-            if h.engine.busy() {
+            if h.engine.exclusive_busy() {
                 return Ok(false);
             }
             let id = h.space.borrow_mut().begin_owner_unmap(alias.mapping)?;
@@ -525,7 +525,7 @@ fn advance_close(h: &mut Hardware<'_>, close: &mut Close) -> Result<bool, Error>
         if !submission::quiesce(h, close.realm)? {
             return Ok(false);
         }
-        if h.engine.busy() {
+        if h.engine.exclusive_busy() {
             return Ok(false);
         }
         close.stage = 1;
@@ -555,7 +555,7 @@ fn advance_close(h: &mut Hardware<'_>, close: &mut Close) -> Result<bool, Error>
                     continue;
                 }
                 if close.bindings.is_none() {
-                    if h.engine.busy() {
+                    if h.engine.exclusive_busy() {
                         return Ok(false);
                     }
                     let vm = match &*record.state.borrow() {

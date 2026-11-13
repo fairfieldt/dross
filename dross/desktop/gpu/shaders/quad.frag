@@ -11,7 +11,8 @@ void main() {
         packed = data.pixels[p.source.x + at.y * p.source.y + at.x];
     }
     if (mode == 3) {
-        uvec2 at = uvec2(gl_FragCoord.xy);
+        // The stipple repeats on logical pixels: scale them as the CPU does.
+        uvec2 at = uvec2(gl_FragCoord.xy) / max(p.source.w, 1u);
         if (p.source.z == 1) at = uvec2(at.y, p.target.y - 1 - at.x);
         if (at.y % 4 == 0 && at.x % 4 == (at.y % 8 / 4 * 2)) packed = 0x555d61;
     }

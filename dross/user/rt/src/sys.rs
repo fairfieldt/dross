@@ -91,6 +91,8 @@ pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLE
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemMemoryInfo {
     pub physical_free: u64,
+    /// The kernel heap's physical footprint: its segments and the tables mapping them. Segments come and go
+    /// as allocations move between them; free memory changes by exactly as much.
     pub heap_committed: u64,
     pub heap_used: u64,
     pub stack_tables: u64,
@@ -497,6 +499,39 @@ pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
     syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
 }
 
+/// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
+/// (from `resource/qcom-bt-power`): the kernel's inventory, pin routing and
+/// engine attach, once. Returns the result word (dross_abi UART_ATTACH).
+pub fn uart_attach(lease: Handle) -> Result<u64> {
+    syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+/// One fixed line state (0-3); returns the divider.
+pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
+    syscall(n::UART_LINE, [lease.0 as u64, state, 0, 0, 0, 0])
+}
+/// Queue up to one TX FIFO of bytes; returns the state word (bits 31:0 taken,
+/// 32 transmitter idle, 33 FIFO empty, 34 RX level, 35 CTS level, 39:36 pad
+/// levels of CTS, RTS, TX and RX).
+pub fn uart_send(lease: Handle, bytes: &[u8]) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0])
+}
+/// End an unfinished transmit (Linux's write flush); returns the UART_SEND
+/// state word.
+pub fn uart_flush(lease: Handle) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, 0, 0, 1, 0, 0])
+}
+/// Drain received bytes into `out`; returns how many (0 when none).
+pub fn uart_recv(lease: Handle, out: &mut [u8]) -> Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    syscall(n::UART_RECV, [lease.0 as u64, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0]).map(|n| n as usize)
+}
+/// The UART error counters word (dross_abi UART_RECV with no buffer).
+pub fn uart_counters(lease: Handle) -> Result<u64> {
+    syscall(n::UART_RECV, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
     syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
@@ -683,6 +718,12 @@ pub fn dma_private_buffer_create(resource: Handle, size: u64) -> Result<(Handle,
     let memory = syscall(n::DMA_BUFFER, [resource.0 as u64,
         dross_abi::dma::private::ALLOCATE_16K, size, &mut physical as *mut _ as u64, 0, 0])?;
     Ok((Handle(memory as u32), physical))
+}
+/// Pin a writable RAM Memory the owner was given; `granules` receives each
+/// 16 KiB granule's physical address. Returns the granule count.
+pub fn dma_private_import(resource: Handle, memory: Handle, granules: &mut [u64]) -> Result<usize> {
+    syscall(n::DMA_BUFFER, [resource.0 as u64, dross_abi::dma::private::IMPORT,
+        memory.0 as u64, granules.as_mut_ptr() as u64, granules.len() as u64, 0]).map(|n| n as usize)
 }
 /// The trusted owner must prove hardware cannot reach this backing before reclaim.
 pub fn dma_private_buffer_reclaim(resource: Handle, memory: Handle) -> Result<()> {

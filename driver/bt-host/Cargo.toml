@@ -1,0 +1,10 @@
+[package]
+name = "bt-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Bluetooth LE host: HCI codec, passive scan, LE central with an L2CAP fixed channel and an ATT client"
+
+[workspace]
+
+[dependencies]

@@ -151,7 +151,7 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check` for the GPU checks | `-- ` the arguments of `deck/build-desktop.py` |
 | `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
-| `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`, with J413's drivers and powerd; builds Mesa once per tree and fetches the trackpad firmware once | `--quake-data DIR`; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP` and its storage options) |
+| `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`, with J413's drivers and powerd; builds Mesa once per tree and fetches the trackpad firmware once | `--quake-data DIR`; `--gpu-compositor` builds `oscar-windowd-gpu` on Honeykrisp (`desktop/gpu/build-m2.py`) and composes on the GPU, through DCP's scanout with `--dcp`; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP`, its storage options, `--agx`, `--dcp [SETTINGS]`) |
 
 `--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;
 it gets the artifacts, `build.log` and `image.json`, the source and each artifact's SHA-256, which
@@ -281,6 +281,14 @@ Init's `resource/system` and `resource/ioport` slots, including alternate names 
 the capabilities named on that line; it does not add a PCI connection.
 `check-timeout MS` sets the deadline for subsequent `check` and `native-check`
 commands (default ten minutes, maximum 25 hours). A timed-out check fails the boot.
+
+Some of this has fixed capacities: a `channel NAME S` has S + 1 ends, each process's
+bootstrap is one message (64 handles, 64 KiB), and the `broker` seed holds 32 entries
+with views of at most 16 rules. `user/init/tools/init_conf_check.py` checks a
+configuration against them, reading the limits from the source; `cargo xtask image`,
+`build.sh` and every bundle packed by `rv64/pack.py` run it, so a graph that would run
+out fails the build. The broker's provider table has no fixed size, and a provider it
+refuses (out of memory, an endpoint it can't bind) is logged and fails the boot in init.
 
 ### Oscar's desktop
 

@@ -19,6 +19,29 @@ can echo an unknown ordinal; unknown-ordinal success is never accepted.
 | Join (3) | saved ProfileId u64, nonzero | Status |
 | Disconnect (4) | empty | Status |
 | SetRadio (5) | enabled u8 (0/1), reserved 3 zero bytes | Status |
+| SaveNetwork (6) | security u8 (Open=1, WPA2-personal-CCMP=2), SSID length u8, passphrase length u8, reserved u8=0, SSID[32], passphrase[128] (unused bytes zero) | ProfileId u64 |
+| ListNetworks (7) | empty | count u16, reserved 6 zero bytes, count × 48-byte entries |
+| ForgetNetwork (8) | ProfileId u64 | empty |
+
+SaveNetwork and ForgetNetwork need the management connection. Saving a network
+whose SSID is already saved replaces it (unless it is the joined one). A list
+entry is ProfileId u64, security u8, SSID length u8, reserved 6 zero bytes,
+SSID[32]; no reply ever carries a passphrase. The Wi-Fi owner keeps saved
+networks in its private store on the device (`store.rs`).
+
+Services offer this protocol through the broker as `wifi/control`; a client
+gets it with a rule `wifi/control:wifi`. `client.rs` is a blocking client,
+`server.rs` the non-blocking service loop, and `fake.rs` a backend with fixed
+networks. `wifi-fake` serves it in VMs and `wifi-control-check` exercises every
+operation:
+
+```
+channel wifiadmin
+channel wifiview
+broker @wifiadmin=admin/wifi @wifiview=view/check %rules/check=wifi/control:wifi
+native wifi-fake @wifiadmin=services
+native-check wifi-control-check 0 @wifiview=view
+```
 
 Admission, rather than a packet bit, grants either ObserveAndScan or
 ManageProfilesAndRadio. Observers may describe, read status and scan. Join,

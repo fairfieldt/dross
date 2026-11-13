@@ -184,7 +184,7 @@ impl Backend for TestBackend {
         self.log.push("prepare-create");
         let (kind, bytes) = match create {
             Create::Vm { .. } => (ObjectKind::Vm, 0),
-            Create::Bo { bytes, vm, .. } => {
+            Create::Bo { bytes, vm, .. } | Create::BoImport { bytes, vm, .. } => {
                 if let Some((_, resource)) = vm {
                     assert_eq!(resource.realm, realm);
                     assert_eq!(resource.kind, ObjectKind::Vm);

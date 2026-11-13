@@ -112,16 +112,17 @@ fn copy_damage(surface: *mut u32, width: u32, height: u32, pixels: &[u32], damag
 }
 /// Maps a surface from the window server, which sizes it for the window.
 fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Error> {
-    let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
+    // Pixels rounded to whole pages, or to whole 16 KiB granules for GPU import.
+    let pixels = width as u64 * height as u64 * 4;
     let mapped = sys::mem_size(memory).and_then(|n| {
-        if n == size {
-            sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE)
+        if n == pixels.next_multiple_of(4096) || n == pixels.next_multiple_of(16384) {
+            sys::vm_map(memory, 0, n, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).map(|at| (at, n))
         } else {
             Err(Error::InvalidArgs)
         }
     });
     match mapped {
-        Ok(at) => Ok((at, size)),
+        Ok(mapping) => Ok(mapping),
         Err(e) => {
             let _ = sys::close(memory);
             Err(e)
