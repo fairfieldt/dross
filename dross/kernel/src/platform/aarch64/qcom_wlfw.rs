@@ -195,7 +195,34 @@ impl Doorbell {
         let _ = self.notification.take_pending_bits();
         self.binding.ack();
     }
+    /// Whether the modem has rung since the last `rearm`: delivered (our
+    /// bits, or the source still masked) or pending at the distributor.
+    fn rung(&self) -> bool {
+        self.notification.pending() || self.binding.pending().unwrap_or(false)
+    }
+    /// Wait at most `POLL_WAIT_NS` for the next poll, ending as soon as the
+    /// modem rings. The FIFO stays authoritative; this only ends the wait.
+    fn wait(&self, deadline: u64) -> Result<(), Error> {
+        let start = crate::time::now_ns();
+        let wake = start.saturating_add(POLL_WAIT_NS);
+        let mut previous = start;
+        for _ in 0..1_000_000 {
+            let now = crate::time::now_ns();
+            if now < previous || now >= deadline {
+                return Err(Error::TimedOut);
+            }
+            if now >= wake || self.rung() {
+                return Ok(());
+            }
+            previous = now;
+            core::hint::spin_loop();
+        }
+        Err(Error::TimedOut)
+    }
 }
+/// The longest wait between discovery polls when nothing has moved. A poll
+/// that read or wrote a frame is followed by another at once.
+const POLL_WAIT_NS: u64 = 1_000_000;
 struct Runtime {
     protocol: FirmwareDiscovery<asset::Module, native_files::Files>,
     board: asset::Board,
@@ -667,6 +694,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             checked: Default::default(),
         };
         let polled = crate::time::now_ns();
+        let moved = inner.protocol.observed();
         let found = inner.protocol.poll(&mut edge).map_err(convert)?;
         drop(edge);
         let f = inner.protocol.firmware_observed();
@@ -808,15 +836,10 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             crate::println!("qcom-wlfw: {phase:?}");
         }
         let waited = crate::time::now_ns();
-        at(
-            "poll wait",
-            super::wait_before_poll(
-                crate::time::now_ns() / 1000 + 1000,
-                inner.deadline,
-                crate::time::now_ns,
-            )
-            .map_err(mss_error),
-        )?;
+        let after = inner.protocol.observed();
+        if (after.rx, after.tx) == (moved.rx, moved.tx) {
+            at("poll wait", inner.doorbell.wait(inner.deadline))?;
+        }
         if inner.discovered.is_none() {
             spent.2 += crate::time::now_ns().saturating_sub(waited);
         }
