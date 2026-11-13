@@ -492,6 +492,9 @@ pub const SCREENSHOT: &[u8] = b"SHOT";
 /// From the same channel: a press and release of the pointer's button at this place (i32 x, then y, in the server's own
 /// pixels), as if from the seat. A test on a machine nobody is at has no other hand. No answer.
 pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
+/// From the same channel: then a program's command (`quake`), which the launcher starts as if it were tapped on Home.
+/// A test's way to open a program on a machine nobody is at. No answer.
+pub const SCREENSHOT_OPEN: &[u8] = b"STRT";
 /// What a tray message asks for.
 enum TrayRequest {
     Icon(u32, Option<Canvas>),
@@ -1243,6 +1246,14 @@ fn run_common(
             }
         }
         let asked = screenshot.and_then(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0).ok().map(|(n, _)| (channel, n)));
+        if let (Some((_, n)), Some(channel)) = (asked, launcher)
+            && n > 4
+            && bytes[..4] == *SCREENSHOT_OPEN
+        {
+            let mut request = LAUNCHER_OPEN.to_vec();
+            request.extend_from_slice(&bytes[4..n]);
+            let _ = sys::channel_write(channel, &request, &[]);
+        }
         if let Some((_, 12)) = asked
             && bytes[..4] == *SCREENSHOT_CLICK
         {

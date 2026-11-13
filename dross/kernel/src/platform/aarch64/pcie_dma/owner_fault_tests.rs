@@ -50,7 +50,9 @@ fn setup()->(&'static Group<Controlled>,&'static Bridge,Arc<Process>){
  let(g,b,p)=setup();assert!(!b.armed.load(Ordering::Acquire));let v=View::create(g,&p,SCOPE).unwrap();assert!(b.armed.load(Ordering::Acquire));
  let token=b.aic.lock().bind(793,1,1,Some(Guard::masked_only(b.scope)),|s,on|b.enable(s,on)).unwrap();let alias=token;
  let m=tests::memory(&p.account,0x800800000,policy::GRANULE);let weak=Arc::downgrade(&m);v.map(&p,m,0,policy::GRANULE,policy::GRANULE,3).unwrap();let charge=p.account.stats()[0];p.dying.store(true,Ordering::Release);g.process_dying(&p);
- assert!(!b.armed.load(Ordering::Acquire));assert_eq!(g.engine.lock().phase(),policy::Phase::Sealed);assert!(weak.upgrade().is_some());assert_eq!(p.account.stats()[0],charge);assert_eq!(b.aic.lock().ack(alias,|_,_|panic!("late rearm")),Err(Error::AccessDenied));drop(v);assert_eq!(p.account.stats()[0],charge);
+ // Death only detaches the owner (a restart handoff may hold the View); its last handle closing seals.
+ assert!(b.armed.load(Ordering::Acquire));assert_ne!(g.engine.lock().phase(),policy::Phase::Sealed);drop(v);
+ assert!(!b.armed.load(Ordering::Acquire));assert_eq!(g.engine.lock().phase(),policy::Phase::Sealed);assert!(weak.upgrade().is_some());assert_eq!(p.account.stats()[0],charge);assert_eq!(b.aic.lock().ack(alias,|_,_|panic!("late rearm")),Err(Error::AccessDenied));
 }
 #[test]fn coupled_reentrant_fault_between_guard_and_each_initial_commit_never_reopens(){
  let(g,b,p)=setup();let _v=View::create(g,&p,SCOPE).unwrap();let count=b.calls.load(Ordering::Acquire);assert!(count>0);

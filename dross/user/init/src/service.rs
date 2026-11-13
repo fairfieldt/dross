@@ -12,7 +12,9 @@
 //!
 //! What a service is given must be something init can give twice: channel ends and duplicable grants. A
 //! move-only grant (`@!NAME=`) cannot belong to a service. The service's own peers see one channel that
-//! stays open across restarts.
+//! stays open across restarts. A hardware capsule (`@hardware/...=NAME`) is a channel holding one message that
+//! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
+//! duplicates of its handles, so the program reads it as before.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
@@ -63,6 +65,42 @@ fn stopped(stop: Handle, deadline: u64) -> Option<Handoff> {
     Some(Handoff { bytes, handles })
 }
 
+/// A hardware capsule's message, kept to give again.
+pub struct Capsule {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// None once given away because a handle in it could not be duplicated.
+    pub handles: Option<Vec<Handle>>,
+}
+impl Capsule {
+    /// The capsule's message, read from the channel the kernel filled. None if it holds none.
+    pub fn read(name: String, channel: Handle) -> Option<Self> {
+        let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, 0).ok()?;
+        let _ = sys::close(channel);
+        bytes.truncate(n);
+        Some(Self { name, bytes, handles: Some(handles[..nh].to_vec()) })
+    }
+    /// A new capsule channel for one start.
+    fn give(&mut self, service: &str) -> Option<Handle> {
+        let kept = self.handles.as_ref()?;
+        let mut copies = Vec::with_capacity(kept.len());
+        for handle in kept {
+            match sys::dup(*handle, rights::ALL) {
+                Ok(copy) => copies.push(copy),
+                Err(error) => {
+                    for copy in copies { let _ = sys::close(copy); }
+                    println!("service {service}: capsule {} cannot be given again ({error:?}); this start gets the last of it", self.name);
+                    copies = self.handles.take()?;
+                    break;
+                }
+            }
+        }
+        Handoff { bytes: self.bytes.clone(), handles: copies }.channel()
+    }
+}
+
 pub struct Service {
     pub name: String,
     /// The program in the boot image, if there is one.
@@ -70,6 +108,7 @@ pub struct Service {
     pub shipped: Option<String>,
     pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
+    pub capsules: Vec<Capsule>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
@@ -99,7 +138,7 @@ fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64)> {
 impl Service {
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
-    fn launch(&self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<(u64, u64)>)> {
+    fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<(u64, u64)>)> {
         let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path));
         let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
             if let Some(handoff) = handoff { handoff.discard(); }
@@ -119,6 +158,15 @@ impl Service {
                     boot = boot.handle(name, copy);
                 }
                 Err(error) => println!("service {}: handle {name} cannot be given again: {error:?}", self.name),
+            }
+        }
+        for capsule in &mut self.capsules {
+            match capsule.give(&self.name) {
+                Some(channel) => {
+                    given.push(channel);
+                    boot = boot.handle(&capsule.name, channel);
+                }
+                None => println!("service {}: no capsule {} for this start", self.name, capsule.name),
             }
         }
         for (key, value) in &self.values {
@@ -141,7 +189,7 @@ impl Service {
     }
 
     /// Runs the service for as long as there is a machine.
-    pub fn supervise(self) -> ! {
+    pub fn supervise(mut self) -> ! {
         let pause = sys::notify_create().expect("service pause");
         let mut starts = 0u64;
         let mut handoff = None;

@@ -55,6 +55,13 @@ def tables(arch):
         # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
         'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
     }
+    # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
+    # program it starts from then on, in place of the one in the image.
+    modules = dross / f'toolchain/target/modules/{arch}'
+    if arch == 'aarch64':
+        programs['vulkan-honeykrisp'] = (desktop / 'gpu/build-m2.py', modules)
+    else:
+        programs['vulkan-radv'] = (desktop / 'gpu/build-native.py', modules)
     core = {
         'oscar-session': (DESKTOP, native),
         'oscar-windowd': (DESKTOP, native),
@@ -431,7 +438,9 @@ def main():
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = 'Reboot to use it.' if args.program in CORE else 'Close it and open it again to use it.'
+    after = ('Reboot to use it.' if args.program in CORE else
+             'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
+             'Close it and open it again to use it.')
     if args.rollback:
         remote(args.host, f'test -e {previous} && mv {previous} {path} && sync')
         print(f'{args.program} rolled back. {after}')

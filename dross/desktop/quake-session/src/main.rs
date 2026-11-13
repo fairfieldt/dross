@@ -267,13 +267,19 @@ fn run(bootstrap: Handle) -> Result<()> {
         require(b.handles.iter().filter(|(name, _)| name == "gpu").count() == 1)?;
         boot = boot.value("gpu-backend", "vulkan");
         let mut renderer = alloc::vec::Vec::new();
-        renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+        renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
         let raw = dross_rt::protocol::gpu::connect(image(&b, "gpu")?)?;
         // SAFETY: keep the new owned slot untyped until the native renderer's
         // client verifies actual kernel Channel type and rights.
         let owner: dross_rt::owned::OwnedHandle = unsafe { dross_rt::owned::OwnedHandle::from_raw(raw) };
         boot = boot.handle("gpu", owner.as_handle().as_raw());
         renderer.push(owner);
+        // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+        if let Some(driver) = dross_rt::protocol::gpu::driver(&b)? {
+            let driver = unsafe { dross_rt::owned::OwnedHandle::from_raw(driver) };
+            boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+            renderer.push(driver);
+        }
         native_spawn::native(image(&b, "client-image")?, "oscar-quake-wgpu", boot, renderer)
     };
     #[cfg(not(target_arch = "aarch64"))]
