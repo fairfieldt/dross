@@ -51,6 +51,7 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--address', default='192.168.0.206')
+    parser.add_argument('--also', action='append', default=[], help='another address of the machine to try, as its Wi-Fi one')
     parser.add_argument('--port', type=int, default=5999)
     parser.add_argument('--runtime', type=int, default=170)
     args = parser.parse_args()
@@ -89,7 +90,8 @@ def main():
         width, height, pixels = shot('desktop')
         def slot(pixels, index):
             return b''.join(pixels[((height - 24 + y) * width + 6 + 22 * index) * 3:][:48] for y in range(16))
-        icons = [index for index in range(4) if len(slot(pixels, index).replace(FACE, b'')) >= 48 and slot(pixels, index)[:3] == FACE]
+        # Three slots: a fourth would sit under the tray's dividing line.
+        icons = [index for index in range(3) if len(slot(pixels, index).replace(FACE, b'')) >= 48 and slot(pixels, index)[:3] == FACE]
         say(f'{width}x{height}, tray icons in slots {icons}')
         if icons != [0, 1, 2]:
             say('FAIL: expected three icons (wired, Wi-Fi, battery)')
@@ -106,16 +108,37 @@ def main():
         shot('wifi-networks')
         # The joined network is the first row; its buttons are Forget and Disconnect.
         row, right_button = (60, height - 307), (250, height - 60)
+        say(f'panels done {time.monotonic() - started:.0f} s after start')
         shot('wifi-row-chosen', row)
         shot('wifi-disconnected', right_button)
         time.sleep(3)
         _, _, pixels = shot('wifi-after-disconnect')
         say('Wi-Fi icon changed on disconnect' if slot(pixels, 1) != before else 'Wi-Fi icon unchanged after the disconnect click')
-        shot('wifi-row-chosen-again', row)
-        shot('wifi-join', (270, height - 60))
-        time.sleep(12)
-        _, _, pixels = shot('wifi-after-join')
-        say('Wi-Fi icon as before after joining again' if slot(pixels, 1) == before else 'Wi-Fi icon differs after joining again')
+        # The network stays chosen, and is saved, so its button is now Join. The click is sent without waiting for a
+        # picture, and what follows is watched from outside: a join takes the radio some seconds.
+        clicked = time.monotonic()
+        try:
+            shot('wifi-join', (270, height - 60))
+        except OSError as error:
+            say(f'no picture with the join click: {error!r}')
+        joined = False
+        while time.monotonic() < clicked + 45 and capture.poll() is None:
+            for address in [args.address, *args.also]:
+                try:
+                    _, _, pixels = ask(address, args.port, timeout=4)
+                except (OSError, RuntimeError, ValueError) as error:
+                    say(f'+{time.monotonic() - clicked:.0f} s {address}: {type(error).__name__}')
+                    continue
+                same = slot(pixels, 1) == before
+                say(f'+{time.monotonic() - clicked:.0f} s {address}: answered, Wi-Fi icon {"as when joined" if same else "not joined"}')
+                if same and not joined:
+                    joined = True
+                    width, height, pixels = shot('wifi-after-join')
+            if joined:
+                break
+            time.sleep(3)
+        if not joined:
+            say('FAIL: the Wi-Fi icon did not return to joined within 45 s of the join click')
         shot('wifi-closed', wifi)
         say(f'steps done {time.monotonic() - started:.0f} s after start')
     def guarded():
