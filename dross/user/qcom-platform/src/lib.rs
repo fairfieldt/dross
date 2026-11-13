@@ -7,6 +7,7 @@
 #[cfg(feature="native-api")]
 extern crate alloc;
 pub mod adreno;
+pub mod bt;
 pub mod cmd_db;
 pub mod coordinator;
 pub mod gcc;

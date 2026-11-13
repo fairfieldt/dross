@@ -1,0 +1,8 @@
+[package]
+name = "pmi8998-battery"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Read-only PMI8998 battery state: the fixed SPMI read list and its decoding (fuel gauge and SMB2 charger)"
+
+[workspace]

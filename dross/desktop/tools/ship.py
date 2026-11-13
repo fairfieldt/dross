@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md."""
+"""Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md.
+
+The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
+at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
+fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
 import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, urllib.request
 from pathlib import Path
 
@@ -7,26 +11,83 @@ import app_catalog
 
 desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
-native = desktop / 'target/x86_64-unknown-none/release'
-musl = desktop / 'target/x86_64-unknown-linux-musl/release'
-NONE = ('--target', 'x86_64-unknown-none')
-MUSL = ('--target', 'x86_64-unknown-linux-musl')
-MUSL_ENV = {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
-            'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-# Program: what builds it and where it lands, for every app and helper in the catalog (desktop/oscar/catalog.toml). A
-# tuple is cargo's arguments, a path a program to run, and None is built elsewhere. The tray isn't in the launcher's
-# list: the launcher starts it by itself, for the taskbar's status icons.
-PROGRAMS = app_catalog.ship_programs()
-# The catalog platform whose list of programs goes to a machine.
+# The machines' architectures, by what `uname -m` says there, and the catalog platform whose list of programs
+# `--apps` sends to each unless --platform names another (a phone is `phone`).
+ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
+PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow'}
 PLATFORM = 'indite'
+# What a build needs in its environment for the architecture: the musl linker, and Zig for C in native programs.
+MUSL_ENV = {}
+# Program: what builds it and where it lands, for every app and helper the catalog (desktop/oscar/catalog.toml) ships
+# on the architecture. A tuple is cargo's arguments, a path a program to run, and None is built elsewhere. The tray
+# isn't in the launcher's list: the launcher starts it by itself, for the taskbar's status icons. `use_architecture`
+# fills these for the machine being shipped to.
+PROGRAMS = {}
 # The desktop itself: a new one runs after a reboot.
-CORE = {
-    'oscar-session': (DESKTOP, native),
-    'oscar-keyboard': (('-p', 'oscar-keyboard', '--features', 'native', '--bins', *NONE), native),
-    'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
-    'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
-}
+CORE = {}
+# What this tool can't build for an architecture yet, and why. Asking for one says so.
+UNBUILT = {}
+
+
+def tables(arch):
+    """The program table for an architecture, from the catalog: the same programs, built for its targets."""
+    none = app_catalog.NATIVE_TARGET[arch]
+    native = desktop / f'target/{none}/release'
+    NONE = ('--target', none)
+    environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
+    programs, unbuilt = app_catalog.ship_programs(arch)
+    DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
+    core = {
+        'oscar-session': (DESKTOP, native),
+        'oscar-windowd': (DESKTOP, native),
+        'oscar-keyboard': (('-p', 'oscar-keyboard', '--features', 'native', '--bins', *NONE), native),
+        'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
+        'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
+    }
+    if arch != 'x86_64':
+        unbuilt['oscar-windowd-gpu'] = 'gpu/build-musl.sh builds the Radeon window server, for x86_64'
+    return programs, core, environment, unbuilt
+
+
+def use_architecture(arch):
+    """Fills the tables for a machine's architecture, in place: other tools hold these dictionaries."""
+    global PLATFORM
+    programs, core, environment, unbuilt = tables(arch)
+    for target, source in [(PROGRAMS, programs), (CORE, core), (MUSL_ENV, environment), (UNBUILT, unbuilt)]:
+        target.clear()
+        target.update(source)
+    PLATFORM = PLATFORMS.get(arch, PLATFORM)
+
+
+def native_programs(arch):
+    """The programs of the table that are one native ELF built by cargo: what a boot image can carry for a machine with
+    no root to ship to yet. Linux programs need unixd and a root."""
+    programs, _, _, unbuilt = tables(arch)
+    return {name: recipe for name, recipe in programs.items()
+            if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
+
+
+def image_apps(arch):
+    """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
+    programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
+    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too."""
+    name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
+    listed, carried = app_catalog.image_apps(name)
+    programs = native_programs(arch)
+    missing = set(carried) - programs.keys()
+    if missing:
+        raise ValueError(f'{name} carries what cargo can\'t build here: {", ".join(sorted(missing))}')
+    shipped = app_catalog.platform(name)
+    grants = {g.module: (g.file, f'grant/{g.program}/{g.name}') for g in shipped.grants}
+    # The launcher lists the catalog's apps for this image, in this order, rather than its built-in list.
+    listing = dross / f'target/app-catalog/{name}-apps.conf'
+    listing.parent.mkdir(parents=True, exist_ok=True)
+    listing.write_bytes(app_catalog.apps_conf(name))
+    grants['apps.conf'] = (listing, 'apps')
+    environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
+    return listed, {n: programs[n] for n in carried}, grants, environment
+
+use_architecture('x86_64')
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
@@ -65,7 +126,9 @@ def built(name, build, directory, *, env=None):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                       env={**(os.environ if env is None else env), **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
+                       env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
+                                                                        if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
+                       check=True, stderr=subprocess.DEVNULL)
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
     with tempfile.NamedTemporaryFile() as stripped:
@@ -236,24 +299,42 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
+                        "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
-    parser.add_argument('--platform', default=PLATFORM, help='the catalog platform whose list of programs it sends (default %(default)s)')
+    parser.add_argument('--platform', help="the catalog platform whose list of programs --apps sends (default: hallow for "
+                        "an AArch64 machine, indite for an x86_64 one; `phone` for a phone)")
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     args = parser.parse_args()
-    PLATFORM = args.platform
-    app_catalog.platform(PLATFORM)
+    if args.platform:
+        app_catalog.platform(args.platform)
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
+    if args.key:
+        ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
     if not (args.program or args.apps or args.system or args.tools):
         parser.error('name a program, or use --apps, --system or --tools')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
         sys.exit(f'{args.host} is running {running.strip()}, not dross')
+    machine = remote(args.host, 'uname -m', capture_output=True, text=True).stdout.strip()
+    if machine not in ARCHITECTURES:
+        sys.exit(f'{args.host} is {machine}: no program table for it')
+    use_architecture(ARCHITECTURES[machine])
+    if args.platform:
+        if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
+            sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
+        PLATFORM = args.platform
+    if args.program in UNBUILT and not (args.rollback or args.remove):
+        sys.exit(f'{args.program} is not built for {ARCHITECTURES[machine]} yet: {UNBUILT[args.program]}')
+    if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
+        sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
+                 'ship programs to this machine one at a time')
     if args.system:
         ship_system(args.host, args.system)
         return

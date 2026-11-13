@@ -184,7 +184,7 @@ fn status_one_is_an_event_but_new_unconfigured_or_unknown_faults() {
     s.configure(&mut b, clock()).unwrap();
     w.borrow_mut().packets.insert((6, 2), vec![1, 0]);
     let mut p = Transport::new(FixedBus::polling(Bus(w.clone())));
-    assert_eq!(s.poll(&mut p).unwrap(), Report { frame: None, status: 1, seed: false });
+    assert_eq!(s.poll(&mut p).unwrap(), Report { max: (1079, 2279), frame: None, status: 1, seed: false });
     for status in [0x81, 0x40, 2, 6, 15] {
         let (mut s, mut b, w) = fixture();
         s.configure(&mut b, clock()).unwrap();
@@ -281,4 +281,16 @@ fn configured_ra_zero_readback_and_status_are_independent_mandatory_proofs() {
     assert_eq!(s.trace.readback0, Some(0x64));
     assert_eq!(controls(&w.borrow()), [vec![0x0d, 0xe4]]);
     assert!(!w.borrow().events.contains(&Event::Read(7, 1)));
+}
+#[test]
+fn the_6t_panel_reports_rows_past_the_6s_and_other_maxima_are_refused() {
+    // One finger at x 540, y 2330: below the 6's last row, inside the 6T's.
+    let (x, y) = (540u16, 2330u16);
+    let mut b = [0; 80];
+    b[..8].copy_from_slice(&[1, x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8, 30, 0, 0]);
+    assert_eq!(decode_s3706(&b, 1079, 2279), Err(Error::Malformed));
+    let f = decode_s3706(&b, 1079, 2339).unwrap();
+    assert_eq!((f.count, f.contacts[0].x, f.contacts[0].y), (1, x, y));
+    assert_eq!(decode_s3706(&b, 1079, 2399), Err(Error::Malformed));
+    assert_eq!(decode_s3706(&b, 1439, 2339), Err(Error::Malformed));
 }

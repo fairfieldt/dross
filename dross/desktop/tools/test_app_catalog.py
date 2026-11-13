@@ -44,14 +44,18 @@ class Catalog(unittest.TestCase):
     def test_it_loads_and_validates(self):
         catalog = app_catalog.load()
         self.assertGreaterEqual(len(catalog['apps']), 13)
-        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'hallow'})
+        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'hallow', 'phone'})
 
     def test_every_xtask_desktop_is_a_catalog_platform(self):
         source = (DROSS / 'xtask/src/main.rs').read_text()
         body = source[source.index('fn desktop_image'):]
         body = body[:body.index('\n}\n')]
         named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--full-check', '--bench', '--s3-cycles'}
-        self.assertEqual(named, set(app_catalog.load()['platforms']))
+        platforms = app_catalog.load()['platforms']
+        self.assertEqual(named, {name for name, spec in platforms.items() if not spec.get('image')})
+        for name, spec in platforms.items():
+            if spec.get('image'):
+                self.assertTrue((DROSS / spec['builder']).is_file())
 
     def test_every_platform_ships_every_app_or_says_why(self):
         catalog = app_catalog.load()
@@ -97,8 +101,10 @@ class Catalog(unittest.TestCase):
     def test_quake_is_one_engine_with_recorded_stand_ins(self):
         for name in app_catalog.load()['platforms']:
             shipped = app_catalog.platform(name)
-            quake = next(entry for entry in shipped.entries if entry.id == 'quake')
-            if quake.program != 'oscar-quake':
+            quake = next((entry for entry in shipped.entries if entry.id == 'quake'), None)
+            if quake is None:
+                self.assertIn('quake', shipped.excluded)
+            elif quake.program != 'oscar-quake':
                 self.assertEqual(quake.substitute_for, 'oscar-quake')
                 self.assertIn('quake', shipped.substitutes)
 
@@ -157,6 +163,32 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
 
     def test_no_hand_kept_launcher_list(self):
         self.assertFalse((DROSS / 'desktop/oscar/apps.conf').exists())
+
+    def test_ship_tables_by_architecture(self):
+        table, unbuilt = app_catalog.ship_programs('aarch64')
+        self.assertIn('oscar-gps', table)
+        self.assertIn('--bin', table['oscar-webb3'][0])
+        self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
+        self.assertIn('oscar-python', unbuilt)
+        self.assertNotIn('oscar-quake', table)
+        x86, _ = app_catalog.ship_programs('x86_64')
+        self.assertIn('oscar-quake', x86)
+        self.assertNotIn('oscar-quakegl', x86)
+
+    def test_phone_images_carry_native_apps_and_the_list(self):
+        import ship
+        listed, recipes, grants, environment = ship.image_apps('aarch64')
+        self.assertEqual(listed, [e.program for e in app_catalog.platform('phone').entries if e.listed])
+        self.assertIn('oscar-gps', listed)
+        self.assertNotIn('six-run', recipes)  # Six's Linux helper: the phone has no Linux root
+        self.assertEqual(grants['apps.conf'][1], 'apps')
+        self.assertEqual(grants['apps.conf'][0].read_bytes(), app_catalog.apps_conf('phone'))
+        self.assertIn('CC_aarch64_unknown_none', environment)
+
+    def test_linux_apps_need_linux(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        del catalog['platforms']['phone']['exceptions']['doom']
+        self.assertTrue(any('doom needs linux' in p for p in app_catalog.validate(catalog)))
 
     def test_ship_table_builds_before_it_takes(self):
         import ship

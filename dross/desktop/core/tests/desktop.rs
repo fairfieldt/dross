@@ -120,7 +120,7 @@ fn wire_rejects_versions_scalars_flags_and_oversize() {
         bytes[at] = before;
     }
     // A function key past F24, or none at all.
-    for code in [0x110100u32, 0x110119, 0x11fffe, 0x110000 + 0x1c] {
+    for code in [0x110100u32, 0x110119, 0x11fffe, 0x110000 + 0x1f] {
         bytes[HEADER..HEADER + 4].copy_from_slice(&code.to_le_bytes());
         assert!(Packet::decode(&bytes).is_err(), "{code:#x}");
     }
@@ -1991,6 +1991,9 @@ fn keys_text_and_composition_roundtrip() {
         }),
         Message::Input(Input::press(Key::Dead, Mods(0))),
         Message::Input(Input::press(Key::Super, Mods(Mods::SUPER))),
+        Message::Input(Input::press(Key::VolumeUp, Mods(0))),
+        Message::Input(Input::press(Key::VolumeDown, Mods(0))),
+        Message::Input(Input::press(Key::Power, Mods(0))),
         Message::Input(Input::SeatKey { usage: 0xe6, state: KeyState::Press, modifiers: 0x40 }),
         Message::Text("لا".into()),
         preedit("", None, &[]),

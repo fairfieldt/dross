@@ -355,3 +355,19 @@ fn a_serial_line_presses_the_keys_of_the_us_layout() {
         assert_eq!(typed.as_deref(), Some((byte as char).to_string().as_str()));
     }
 }
+
+#[test]
+fn the_phones_volume_and_power_keys_are_named_on_every_layout() {
+    // Keyboard page usages 0x80 and 0x81 (Volume Up and Down) and 0x66 (Power), as the phone's key worker sends them.
+    for layout in ["us", "de", "fr"] {
+        let mut k = on(layout);
+        for (usage, key) in [(0x80u8, Key::VolumeUp), (0x81, Key::VolumeDown), (0x66, Key::Power)] {
+            assert_eq!(press(&mut k, usage, 0), Typed { key, mods: Mods(0), text: None }, "{layout} {usage:02x}");
+            assert_eq!(k.key(usage, KeyState::Release, 0).key, key);
+        }
+    }
+    // The phone's keys type nothing and do not disturb a following letter.
+    let mut k = Keyboard::default();
+    press(&mut k, 0x80, 0);
+    assert_eq!(typed(&mut k, 0x04, 0), text("a"));
+}

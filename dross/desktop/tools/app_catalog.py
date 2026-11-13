@@ -25,12 +25,13 @@ DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
 # `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
-REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'folder')
+REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'location', 'microphone', 'folder')
 # Build inputs app data can come from: the player's own Quake id1 directory.
 DATA_INPUTS = ('quake-data',)
-CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone')
+CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'linux')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -66,6 +67,7 @@ class Platform:
     name: str
     arch: str
     entries: list
+    provides: tuple = ()
     excluded: dict = field(default_factory=dict)
     substitutes: dict = field(default_factory=dict)
 
@@ -74,8 +76,9 @@ class Platform:
 
     @property
     def programs(self):
-        """Every module the apps need: their programs and helpers."""
-        return {name for entry in self.entries for name in (entry.program, *entry.helpers)}
+        """Every module the apps need: their programs and helpers. A Linux helper ships only where Linux programs run."""
+        return {name for entry in self.entries for name in (entry.program, *entry.helpers)
+                if name == entry.program or name not in LINUX_CARGO or 'linux' in self.provides}
 
     @property
     def grant_files(self):
@@ -175,6 +178,8 @@ def validate(catalog):
             problems.append(f'{name}: builder {platform.get("builder")} is not a file')
         if set(platform.get('provides', [])) - set(CAPABILITIES):
             problems.append(f'{name}: provides names an unknown capability')
+        if set(platform.get('when', {})) - set(platform.get('provides', [])) or set(platform) - PLATFORM_KEYS:
+            problems.append(f'{name}: `when` names capabilities it provides, and keys are {", ".join(sorted(PLATFORM_KEYS))}')
         exceptions = platform.get('exceptions', {})
         for app, exception in exceptions.items():
             if app not in apps:
@@ -187,7 +192,9 @@ def validate(catalog):
                 problems.append(f'{name}: substitute {exception["substitute"]} is not in [substitutes]')
         # An app that needs what the platform lacks has to say why it isn't there.
         for app, spec in apps.items():
-            lacking = set(spec.get('needs', [])) - set(platform.get('provides', []))
+            runs = spec.get('on', {}).get(platform.get('arch'), {}).get('runs', spec.get('runs'))
+            needs = set(spec.get('needs', [])) | ({'linux'} if runs == 'linux' else set())
+            lacking = needs - set(platform.get('provides', []))
             if lacking and app not in exceptions:
                 problems.append(f'{name}: {app} needs {", ".join(sorted(lacking))}, which it lacks, and has no exception')
     return problems
@@ -201,7 +208,7 @@ def platform(name, inputs=(), catalog=None):
     if spec is None:
         raise ValueError(f'{name} is not a platform in {CATALOG.name}: {", ".join(catalog["platforms"])}')
     arch = spec['arch']
-    result = Platform(name, arch, [])
+    result = Platform(name, arch, [], tuple(spec.get('provides', [])))
     for app, app_spec in catalog['apps'].items():
         exception = spec.get('exceptions', {}).get(app)
         if exception and exception.get('unless') in inputs:
@@ -340,6 +347,7 @@ NATIVE_CARGO = {
     'oscar-terminal': ['-p', 'oscar-trash', '--features', 'app', '--bin', 'oscar-terminal'],
     'oscar-tray': ['-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray'],
     'oscar-native-supervisor': ['-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'],
+    'oscar-gps': ['-p', 'oscar-gps', '--features', 'app', '--bin', 'oscar-gps'],
 }
 LINUX_CARGO = {
     'oscar-term': ['-p', 'oscar-term', '--features', 'oscar-term/app', '--bin', 'oscar-term'],
@@ -434,26 +442,39 @@ def build(name, environment=None, inputs=None, run=subprocess.run):
     return paths
 
 
-def ship_programs():
-    """tools/ship.py's table for x86_64: program -> (cargo arguments, a build script, or None if another step builds
-    it; the directory it lands in)."""
-    table = {}
-    for program in sorted(platform('deck').programs | platform('indite').programs):
-        step = recipe(program, 'x86_64')
+def ship_programs(arch='x86_64'):
+    """tools/ship.py's table for a machine's architecture: program -> (cargo arguments, a build script, or None if
+    another step builds it; the directory it lands in), for every program the catalog ships on that architecture; and
+    {program: why} for those ship.py can't build there (it runs build scripts only for x86_64)."""
+    table, unbuilt = {}, {}
+    names = set().union(*[platform(n).programs for n, spec in load()['platforms'].items() if spec['arch'] == arch])
+    for program in sorted(names):
+        step = recipe(program, arch)
         if step is None:
+            unbuilt[program] = 'a build input of the image (desktop/APPS.md)'
             continue
         command = step.command
         if command[:2] == ['cargo', 'build']:
             arguments = tuple(command[command.index('--release') + 1:])
             arguments = arguments[2:] + arguments[:2]  # ship.py's order: package first, then --target
             table[program] = (arguments, step.output.parent)
+        elif arch != 'x86_64':
+            script = command[1] if command[0] in ('sh', sys.executable) else command[0]
+            unbuilt[program] = f'built by {script} in the {arch} image builder; ship.py runs build scripts for x86_64 only'
         elif program in ('oscar-quake-session', 'oscar-wgpu-service') or program == 'oscar-doom':
             table[program] = (None, step.output.parent)
         else:
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             table[program] = (DROSS / script, step.output.parent)
     # Built by another step: after the programs whose scripts make them (oscar-quake-session after oscar-quake-wgpu).
-    return dict(sorted(table.items(), key=lambda item: item[1][0] is None))
+    return dict(sorted(table.items(), key=lambda item: item[1][0] is None)), unbuilt
+
+
+def image_apps(name):
+    """For an image a builder outside `cargo xtask image` makes (`image` in the catalog, the phones): the listed apps'
+    programs in the launcher's order, and every program it carries."""
+    shipped = platform(name)
+    return [e.program for e in shipped.entries if e.listed], sorted(shipped.programs)
 
 
 # Reading images.

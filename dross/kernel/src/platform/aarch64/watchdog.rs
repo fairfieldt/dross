@@ -38,7 +38,8 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         .map_or(0, |p| {
             u64::from_be_bytes(p.value.try_into().expect("watchdog lifetime must be u64"))
         });
-    assert!(runtime <= 86400, "watchdog lifetime");
+    // u64::MAX: an open-ended session, fed until powerd ends it (launcher, power button, reboot).
+    assert!(runtime <= 86400 || runtime == u64::MAX, "watchdog lifetime");
     REGISTERS.call_once(|| crate::mem::map_mmio(base, 4096));
     super::devices::delegate_mmio_window(base, 4096);
     text.push_str(&format!("@resource/apple-watchdog\napple-watchdog-base {base}\napple-watchdog-hz {hz}\napple-watchdog-seconds {runtime}\n"));

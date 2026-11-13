@@ -64,6 +64,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-aop"
+version = "0.1.0"
+dependencies = [
+ "apple-rtkit",
+ "audiod",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-audio"
 version = "0.1.0"
 dependencies = [
@@ -227,6 +237,10 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
 ]
+
+[[package]]
+name = "bt-host"
+version = "0.1.0"
 
 [[package]]
 name = "cc"
@@ -436,6 +450,7 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
+ "pmi8998-battery",
  "ufsd",
 ]
 
@@ -532,10 +547,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "locationd"
-version = "0.1.0"
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -573,6 +584,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-bluetooth-control"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
@@ -592,6 +611,13 @@ dependencies = [
 [[package]]
 name = "oscar-ethernet"
 version = "0.1.0"
+
+[[package]]
+name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "oscar-wifi-control"
@@ -624,11 +650,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "phone-modemd"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-location-control",
+ "qcom-loc",
+ "ufsd",
+ "wcn3990",
+]
+
+[[package]]
 name = "platform-smoke"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
 ]
+
+[[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
 
 [[package]]
 name = "pmm"
@@ -714,6 +755,7 @@ name = "qcom-mss"
 version = "0.1.0"
 dependencies = [
  "qcom-mdt",
+ "sha2",
 ]
 
 [[package]]
@@ -1073,10 +1115,8 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
- "qcom-loc",
  "qcom-rmtfs",
  "sha2",
- "wcn3990",
 ]
 
 [[package]]
