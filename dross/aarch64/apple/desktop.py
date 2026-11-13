@@ -122,7 +122,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(WIFI_SERVICE)
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
-                result.append('native wifi-control-check @wificheck=view %mode=read')
+                result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -169,7 +169,8 @@ def main():
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', action='store_true', help='with --wifi: log one read of the Wi-Fi control service')
+    parser.add_argument('--wifi-check', choices=['read', 'cycle'],
+                        help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
