@@ -119,6 +119,8 @@ fn main(bootstrap: Handle) -> i32 {
                 );
                 if bridge.runs() > (*runs).max(1) {
                     println!("touch-seat: key worker started again (run {})", bridge.runs());
+                    // So the new run's first key is said too.
+                    *pressed = false;
                 }
                 *runs = bridge.runs();
                 match pumped {
