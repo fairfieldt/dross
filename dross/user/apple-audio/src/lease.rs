@@ -292,11 +292,15 @@ impl Owner {
         playback_descriptor: Handle,
         model: Handle,
         mut service: Service,
-    ) {
+        supervisor: &mut dross_rt::service::Service,
+    ) -> bool {
         use crate::feedback::{self as fb, client::Client};
         // SAFETY: init moved this channel end to this process alone.
         let model = unsafe { dross_rt::owned::Channel::from_raw(model) };
-        let say = |s: &str| dross_rt::println!("audio-lease: {s}");
+        let say = |s: &str| {
+            dross_rt::println!("audio-lease: {s}");
+            false
+        };
         // Authorities.
         let Ok(cd) = Bootstrap::read(cutoff_descriptor) else { return say("cutoff descriptor unreadable") };
         let Some(cutoff) = cd.handle("cutoff") else { return say("no cutoff") };
@@ -321,24 +325,36 @@ impl Owner {
         let (Some(dma), Some(group)) = (pd.handle("dma"), pd.value_u64("dma")) else { return say("no DMA group") };
         let epoch = match sys::audio_cutoff_claim(cutoff) {
             Ok(e) => e,
-            Err(e) => return dross_rt::println!("audio-lease: CLAIM {e:?}"),
+            Err(e) => return say(&alloc::format!("CLAIM {e:?}")),
         };
         let shutdown_pin = self.pinctrl_view + 4 * pins::SHUTDOWN_PIN as u64;
         if r(shutdown_pin, 0) & 1 != 0 {
             return say("AP88 not low");
         }
-        // DMA before ADMAC power: translation is installed while sio_adma is off.
-        let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
-            Ok(s) => s,
-            Err(e) => return dross_rt::println!("audio-lease: DART {e:?}"),
-        };
         let tx_bytes = (sp::PERIOD_BYTES * sp::PERIODS as u64) as usize;
         let rx_bytes = (sense::PERIOD_BYTES * sense::PERIODS as u64) as usize;
-        let (Ok(tx), Ok(rx)) = (
-            space.alloc_with(tx_bytes, dross_abi::dma::READ),
-            space.alloc_with(rx_bytes, dross_abi::dma::WRITE),
-        ) else {
-            return say("DMA buffers failed");
+        // DMA before ADMAC power: translation is installed while sio_adma is off. A
+        // previous run's stop hands over its SIO DART domain and both buffers, which
+        // stay mapped; otherwise this run creates them.
+        let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
+        let (space, tx, rx) = match adopted {
+            Some(parts) => {
+                say("adopted the previous run's DMA domain and buffers");
+                parts
+            }
+            None => {
+                let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
+                    Ok(s) => s,
+                    Err(e) => return say(&alloc::format!("DART {e:?}")),
+                };
+                let (Ok(tx), Ok(rx)) = (
+                    space.alloc_with(tx_bytes, dross_abi::dma::READ),
+                    space.alloc_with(rx_bytes, dross_abi::dma::WRITE),
+                ) else {
+                    return say("DMA buffers failed");
+                };
+                (space, tx, rx)
+            }
         };
         unsafe {
             core::ptr::write_bytes(tx.ptr as *mut u8, 0, tx_bytes);
@@ -348,7 +364,7 @@ impl Owner {
         civac(rx.ptr, rx_bytes as u64);
         // Power, clocks and controllers while AP88 is low.
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
-            return dross_rt::println!("audio-lease: AudioDma {e:?}");
+            return say(&alloc::format!("AudioDma {e:?}"));
         }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
         let Ok(image) = crate::nco::Image::for_j413_rate(sp::NCO_HZ) else { return say("NCO rate") };
@@ -358,12 +374,12 @@ impl Owner {
         m(n, 0, 1 << 31, 1 << 31);
         for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
             if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
-                return dross_rt::println!("audio-lease: {d:?} {e:?}");
+                return say(&alloc::format!("{d:?} {e:?}"));
             }
         }
         for c in &mut self.controllers {
             if let Err(e) = c.inspect() {
-                return dross_rt::println!("audio-lease: I2C inspect {e:?}");
+                return say(&alloc::format!("I2C inspect {e:?}"));
             }
         }
         // MCA: BE ports, speaker FE1 (TX, clock provider), sense FE2 (RXB, consumer).
@@ -435,7 +451,7 @@ impl Owner {
         // The kernel window.
         let deadline = match sys::audio_cutoff_begin(cutoff, epoch) {
             Ok(d) => d,
-            Err(e) => return dross_rt::println!("audio-lease: BEGIN {e:?}"),
+            Err(e) => return say(&alloc::format!("BEGIN {e:?}")),
         };
         let high = sys::clock();
         dross_rt::println!("audio-lease: window deadline=+{}ns", deadline - high);
@@ -536,7 +552,23 @@ impl Owner {
         let mut min_late = u64::MAX;
         let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
+        let mut stopping = false;
         loop {
+            if supervisor.stop_requested() {
+                // Init restarts or replaces this driver: silence first, then the cut.
+                say("stop requested: muting the amplifiers and cutting AP88");
+                for &(bus, address) in &AMPS {
+                    let mut delay = |ms: u64| sleep(ms);
+                    let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                        (&mut self.controllers[bus], &mut delay);
+                    let _ = codec::set_volume(&mut a, address, codec::DVC_MUTE);
+                }
+                if let Err(e) = sys::audio_cutoff_revoke(cutoff, epoch) {
+                    dross_rt::println!("audio-lease: REVOKE {e:?}; the deadline cuts AP88");
+                }
+                stopping = true;
+                break;
+            }
             let now = sys::clock();
             if r(shutdown_pin, 0) & 1 == 0 {
                 dross_rt::println!(
@@ -745,13 +777,67 @@ impl Owner {
         w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
+        // As Linux's terminate_all: stopped channels also drop their rings.
+        for ch in [sp::CHANNEL, sense::CHANNEL] {
+            w(admac + ad::chan(ch), ad::CTL, ad::CTL_RST_RINGS);
+            w(admac + ad::chan(ch), ad::CTL, 0);
+        }
         say("transport stopped; buffers and domain retained");
         // No speaker path any more: close every application endpoint so clients
         // see PeerClosed rather than a service that stops answering.
         drop(service);
-        let _retained = (space, tx, rx, client, model);
-        loop {
-            sleep(1000)
+        let _retained = (client, model);
+        // After a protection failure the speakers stay off until init asks for a stop.
+        while !stopping {
+            sleep(1000);
+            stopping = supervisor.stop_requested();
         }
+        // Let the last bursts land, then hand the still-mapped domain and buffers on.
+        sleep(5);
+        match handover::give(supervisor, &space, &tx, &rx) {
+            Ok(()) => say("stopped; DMA domain and buffers handed to the next run"),
+            Err(e) => say(&alloc::format!("stopped without a handoff: {e:?}")),
+        };
+        true
+    }
+}
+
+/// What a stopping run leaves the next: the SIO DART domain (its mappings stay live)
+/// and the two buffers, with their device addresses.
+mod handover {
+    use dross_rt::{Handle, pci::{DmaBuffer, DmaSpace}, service::{Handoff, Service}, sys};
+    use dross_abi::vm;
+    const MAGIC: &[u8; 16] = b"j413-audio-dma-1";
+    const GRANULE: u64 = 16384;
+
+    pub fn encode(next: u64, tx: (u64, u64), rx: (u64, u64)) -> [u8; 56] {
+        let mut b = [0u8; 56];
+        b[..16].copy_from_slice(MAGIC);
+        for (i, v) in [next, tx.0, tx.1, rx.0, rx.1].into_iter().enumerate() {
+            b[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+    /// (next, tx iova/len, rx iova/len), if the bytes are this driver's and the sizes match.
+    pub fn decode(b: &[u8], tx_len: u64, rx_len: u64) -> Option<(u64, (u64, u64), (u64, u64))> {
+        if b.len() != 56 || &b[..16] != MAGIC {
+            return None;
+        }
+        let v = |i: usize| u64::from_le_bytes(b[16 + 8 * i..24 + 8 * i].try_into().unwrap());
+        let (next, tx, rx) = (v(0), (v(1), v(2)), (v(3), v(4)));
+        (tx.1 == tx_len.next_multiple_of(GRANULE) && rx.1 == rx_len.next_multiple_of(GRANULE)).then_some((next, tx, rx))
+    }
+    pub fn give(s: &Service, space: &DmaSpace, tx: &DmaBuffer, rx: &DmaBuffer) -> Result<(), dross_abi::Error> {
+        let bytes = encode(space.next(), (tx.iova, tx.len as u64), (rx.iova, rx.len as u64));
+        s.stopped(&bytes, &[space.domain(), tx.mem, rx.mem])
+    }
+    pub fn adopt(h: &Handoff, tx_bytes: usize, rx_bytes: usize) -> Option<(DmaSpace, DmaBuffer, DmaBuffer)> {
+        let (next, tx, rx) = decode(&h.bytes, tx_bytes as u64, rx_bytes as u64)?;
+        let [domain, tx_mem, rx_mem] = h.handles[..] else { return None };
+        let view = |mem: Handle, (iova, len): (u64, u64)| {
+            let ptr = sys::vm_map(mem, 0, len, 0, vm::READ | vm::WRITE).ok()?;
+            Some(DmaBuffer { mem, domain, ptr, iova, len: len as usize })
+        };
+        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?))
     }
 }
