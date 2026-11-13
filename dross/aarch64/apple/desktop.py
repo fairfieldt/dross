@@ -147,7 +147,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
             if mic:
                 # The sole AOP owner. The microphones are powered only while a capture session runs.
-                owner = 'native apple-aop @hardware/apple-aop=hardware @micadmin=services'
+                # Moved (@!): the grant has one owner and cannot be duplicated.
+                owner = 'native apple-aop @!hardware/apple-aop=hardware @micadmin=services'
                 if mic_check is not None:
                     # It first measures the microphones itself; then a client does the same through the service,
                     # with the indicator state checked around it. Both log levels and a spectrum and keep no audio.

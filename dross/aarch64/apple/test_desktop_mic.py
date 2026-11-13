@@ -40,7 +40,7 @@ class Mic(unittest.TestCase):
     def test_service_starts_one_owner_with_the_broker_admin_and_both_rules(self):
         text = configure(mic=True)
         [owner] = [l for l in text.splitlines() if 'apple-aop' in l]
-        self.assertEqual(owner, 'native apple-aop @hardware/apple-aop=hardware @micadmin=services')
+        self.assertEqual(owner, 'native apple-aop @!hardware/apple-aop=hardware @micadmin=services')
         self.assertLess(text.index('native fsd '), text.index(owner))
         self.assertLess(text.index(owner), text.index('native oscar-session '))
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
@@ -51,7 +51,7 @@ class Mic(unittest.TestCase):
 
     def test_check_measures_directly_and_through_a_view_and_proves_a_plain_view_is_refused(self):
         text = configure(mic=True, mic_check=1500)
-        self.assertIn('native apple-aop @hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
+        self.assertIn('native apple-aop @!hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
         self.assertIn('native mic-service-check @miccheck=view @micdenied=denied %ms=1500\n', text)
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         self.assertIn('@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone', broker)
