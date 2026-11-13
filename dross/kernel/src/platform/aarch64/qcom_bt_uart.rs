@@ -3,7 +3,7 @@
 //! 0x898000+0x4000, wrapper 0x8c0000+0x6000), pins GPIO45 CTS, 46 RTS, 47 TX,
 //! 48 RX in function qup6. Plan: phone/plans/bluetooth.md.
 //!
-//! Power profile 7 holds only the controller votes (geni::ControllerPower with
+//! Power profile 8 holds only the controller votes (geni::ControllerPower with
 //! Engine::Uart6: MX/CX/XO, the QUP buses, GPLL0, GCC 0x5200c bits 6, 7 and
 //! 16), the words the touch and speaker profiles already send. No rail, pin,
 //! rate generator, DFS or engine register is written by this file.
@@ -11,7 +11,7 @@
 //! Admission reads only the handed FDT: the stock UART node with ABL's DTBO
 //! entry 5 applied (status "ok"), its wrapper, GCC and TLMM, the stock pin
 //! states it names, and `/vendor/bt_wcn3990`. No MMIO is read until a held
-//! profile 7 lease shows the branches running.
+//! profile 8 lease shows the branches running.
 //!
 //! UART_ATTACH at stage 2 is a read-only inventory, taken twice and compared:
 //! the SE6 clock (votes, halts, RCG CMD/CFG/M/N/D, DFS control 0x17768 and the
@@ -168,7 +168,7 @@ fn common_error(e: common::Error) -> Error {
         _ => Error::NotSupported,
     }
 }
-/// Profile 7's receipt: built only from acknowledged votes and two identical
+/// Profile 8's receipt: built only from acknowledged votes and two identical
 /// running observations; kept until reset.
 pub(super) struct ClocksHeld {
     power: ControllerPower,
@@ -410,7 +410,7 @@ fn report(s: &Snapshot, matched: bool) -> u64 {
         | if pass { PASS } else { 0 }
 }
 
-/// UART_ATTACH, stage 2: once per boot, under this process's held profile 7
+/// UART_ATTACH, stage 2: once per boot, under this process's held profile 8
 /// lease and the power registry lock. Two read-only snapshots, compared, then
 /// the report. Writes nothing.
 pub(crate) fn attach(

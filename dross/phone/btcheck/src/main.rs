@@ -1,7 +1,7 @@
 //! Bluetooth phone checker (phone/plans/bluetooth.md): one finite stage per
 //! boot, chosen in init.conf with `%btcheck-stage=N`. Built so far:
 //!
-//! Stage 2: acquire the Bluetooth power profile 7 (the wrapper 0 and engine
+//! Stage 2: acquire the Bluetooth power profile 8 (the wrapper 0 and engine
 //! 6 clock votes) from `resource/qcom-bt-power`, then UART_ATTACH, which has
 //! the kernel read and print the engine, clock and pin inventory. This
 //! program prints the verdict word and exits 0 on PASS, 1 otherwise. It writes

@@ -4,7 +4,7 @@
 The finite recovery provider and process/memory objects are model boundaries;
 actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_aop, qcom_mss_io,
 qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth cases (--dtb
-must then be a tree with stock DTBO entry 5 applied) check that profile 7
+must then be a tree with stock DTBO entry 5 applied) check that profile 8
 writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh, and
 that UART_ATTACH's stage 2 inventory writes nothing and reads no engine word
 while the SE6 branch is stopped. The native AOP mapping boundary is

@@ -1830,7 +1830,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         // Bluetooth UART, stage 2: the read-only engine 6 inventory under the
-        // caller's profile 7 lease. LINE/SEND/RECV are reserved for stage 3.
+        // caller's profile 8 lease. LINE/SEND/RECV are reserved for stage 3.
         sys::UART_ATTACH=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{

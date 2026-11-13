@@ -36,7 +36,10 @@ pub const TOUCH_COLD: u64 = 5;
 pub const ADSP: u64 = 6;
 /// Fixed Bluetooth UART controller votes only (wrapper 0 bus clocks and the
 /// SE6 clock, qcom_bt_uart.rs); no rail, pin, rate or engine authority.
-pub const BT: u64 = 7;
+/// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, because
+/// phone/usb-device takes 7, slot 5 and Profile::Usb = 5; slot 5 is unused
+/// here. Provisional: the platform coordinator assigns the numbers at merge.
+pub const BT: u64 = 8;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
@@ -269,7 +272,7 @@ struct Owner {
     bt: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 6],
+    leases: [Option<LeaseArc>; 7],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
@@ -428,7 +431,7 @@ impl Owner {
             bt,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None, None, None, None, None],
+            leases: [None, None, None, None, None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
@@ -438,7 +441,7 @@ impl Owner {
             MSS => Ok(2),
             TOUCH|TOUCH_COLD => Ok(3),
             ADSP => Ok(4),
-            BT => Ok(5),
+            BT => Ok(6),
             _ => Err(Error::NotSupported),
         }
     }
@@ -1073,7 +1076,7 @@ pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
     })
 }
 /// One fixed read-only Bluetooth UART operation (qcom_bt_uart::attach) under
-/// this process's held profile 7 lease. The registry lock serializes it with
+/// this process's held profile 8 lease. The registry lock serializes it with
 /// every power transaction. No RPMh traffic or write; a refusal of the reads
 /// does not quarantine, as nothing changed.
 pub(super) fn bt_read_only<T>(

@@ -40,7 +40,7 @@ outside the currently implemented kernel profiles.
 | `hardware/qcom-cmd-db` and `qcom-cmd-db-bytes` | Exact validated snapshot bytes; exclude backing-page padding |
 | `resource/qcom-ufs-power` | Exact kernel UFS profile authority |
 | `resource/qcom-gpu-power` | Exact kernel Adreno profile authority |
-| `resource/qcom-bt-power` | Exact kernel profile 7: Bluetooth UART (GENI engine 6) controller clock votes only; needs the stock UART and `bt_wcn3990` nodes in the handed tree |
+| `resource/qcom-bt-power` | Exact kernel profile 8: Bluetooth UART (GENI engine 6) controller clock votes only; needs the stock UART and `bt_wcn3990` nodes in the handed tree |
 | `resource/qcom-ufs-regs` | Scoped standard controller range; driver acquires kernel lease first |
 | `resource/qcom-ufs-dma` and group/granule values | Isolated apps-SMMU authority; kernel checks actual caller lease and fresh handoff state |
 

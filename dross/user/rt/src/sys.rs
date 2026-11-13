@@ -432,7 +432,7 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
 }
 
 /// Bluetooth UART, stage 2: one fixed read-only inventory of GENI engine 6
-/// under this process's held profile 7 lease (from `resource/qcom-bt-power`),
+/// under this process's held profile 8 lease (from `resource/qcom-bt-power`),
 /// printed by the kernel. Returns the verdict word: bits 7:0 the clock path
 /// letter, bit 8 pins differ from stock, bit 9 attach-ready, bit 10 PASS.
 pub fn uart_attach(lease: Handle) -> Result<u64> {
