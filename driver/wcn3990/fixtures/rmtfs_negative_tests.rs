@@ -1,0 +1,21 @@
+use super::*;
+use rmtfs_negative::{Ledger, Path};
+fn query(txn:u16,path:&[u8])->alloc::vec::Vec<u8>{let mut q=qmi::Builder::new(qmi::Kind::Request,txn,1);q.field(1,path).unwrap();q.finish()}
+fn peer()->qrtr::Address{qrtr::Address{node:0,port:8}}
+#[test]fn exact_failure_never_contains_caller_or_buffer_identity(){for txn in [0,1,0x1234,u16::MAX]{let q=query(txn,b"/boot/modem_fs1");let bytes=rmtfs_negative::unavailable(&q).unwrap();let m=qmi::Message::parse(&bytes).unwrap();assert_eq!((m.transaction,m.id),(txn,1));assert_eq!(m.status(),Err(Error::Remote{result:1,error:1}));assert_eq!(m.field(16).unwrap(),None);assert_eq!(bytes.len(),14);}}
+#[test]fn malformed_wrong_kind_unknown_id_and_unknown_fields_fail_before_retention(){
+ let valid=query(1,b"/boot/modem_fs1");let mut cases=alloc::vec![alloc::vec![],alloc::vec![0;513],query(1,b""),query(1,&[b'a';256]),query(1,b"/boot/modem\0fs1")];
+ let mut indication=valid.clone();indication[0]=4;cases.push(indication);
+ let mut other=valid.clone();other[3]=2;cases.push(other);
+ let mut truncated=valid.clone();truncated.pop();cases.push(truncated);
+ let mut duplicate=valid.clone();duplicate.extend_from_slice(&valid[7..]);let len=(duplicate.len()-7)as u16;duplicate[5..7].copy_from_slice(&len.to_le_bytes());cases.push(duplicate);
+ let mut extra=qmi::Builder::new(qmi::Kind::Request,1,1);extra.field(1,b"/boot/modem_fs1").unwrap();extra.field(2,b"x").unwrap();cases.push(extra.finish());
+ let mut missing=qmi::Builder::new(qmi::Kind::Request,1,1);missing.field(2,b"x").unwrap();cases.push(missing.finish());
+ for q in cases {let mut l=Ledger::new(0);assert!(l.receive(peer(),&q).is_err());assert!(l.drained());assert_eq!(l.last(),None);}
+}
+#[test]fn peer_and_port_are_bound_and_unknown_names_are_only_hashed(){let mut l=Ledger::new(0);let q=query(1,b"private-unknown");for p in [qrtr::Address{node:2,port:8},qrtr::Address{node:0,port:0},qrtr::Address{node:0,port:0xffff},qrtr::Address{node:0,port:qrtr::CONTROL_PORT},qrtr::Address{node:0,port:u32::MAX}]{assert_eq!(l.receive(p,&q),Err(Error::Correlation));assert_eq!(l.last(),None);}l.receive(peer(),&q).unwrap();let o=l.last().unwrap();assert_eq!(o.path,Path::Unknown);assert_ne!(o.unknown_hash,0);assert_eq!(o.path_bytes,15);assert!(!o.sent);}
+#[test]fn correlated_receipts_and_generation_prevent_replay(){let mut l=Ledger::new(0);let q=query(1,b"/boot/modem_fs1");let first=l.receive(peer(),&q).unwrap().unwrap();assert!(!l.drained());assert_eq!(l.sent(first),Err(Error::Correlation));assert_eq!(l.receive(peer(),&q).unwrap(),None);l.begin(first).unwrap();assert_eq!(l.begin(first),Err(Error::Busy));assert_eq!(l.receive(peer(),&q).unwrap(),None);assert!(!l.last().unwrap().sent);l.sent(first).unwrap();assert!(l.drained());assert!(l.last().unwrap().sent);let next=l.receive(peer(),&q).unwrap().unwrap();assert_ne!(first,next);assert_eq!(l.sent(first),Err(Error::Correlation));assert_eq!(l.begin(first).unwrap_err(),Error::Correlation);assert!(!l.drained());l.begin(next).unwrap();l.sent(next).unwrap();assert!(l.drained());}
+#[test]fn transaction_collision_limit_and_uncertainty_retain_without_replay(){let q=query(1,b"/boot/modem_fs1");let mut l=Ledger::new(0);let t=l.receive(peer(),&q).unwrap().unwrap();assert_eq!(l.receive(peer(),&query(1,b"/boot/modem_fs2")),Err(Error::Correlation));l.begin(t).unwrap();l.quarantine();assert!(!l.drained());assert_eq!(l.sent(t),Err(Error::Uncertain));assert_eq!(l.begin(t).unwrap_err(),Error::Uncertain);assert_eq!(l.receive(peer(),&q),Err(Error::Uncertain));assert!(!l.last().unwrap().sent);
+ let mut l=Ledger::new(0);for txn in 0..8{let q=query(txn,b"/boot/modem_fs1");let t=l.receive(peer(),&q).unwrap().unwrap();l.begin(t).unwrap();l.sent(t).unwrap();}assert!(l.drained());assert_eq!(l.receive(peer(),&query(9,b"/boot/modem_fs1")),Err(Error::Busy));
+ let mut l=Ledger::new(0);for _ in 0..4{let t=l.receive(peer(),&q).unwrap().unwrap();l.begin(t).unwrap();l.sent(t).unwrap();}assert_eq!(l.receive(peer(),&q),Err(Error::Busy));}
+#[test]fn an_old_receipt_cannot_mark_the_newest_observation_sent(){let mut l=Ledger::new(0);let a=l.receive(peer(),&query(1,b"/boot/modem_fs1")).unwrap().unwrap();let b=l.receive(peer(),&query(2,b"/boot/modem_fs2")).unwrap().unwrap();l.begin(a).unwrap();l.sent(a).unwrap();assert!(!l.last().unwrap().sent);l.begin(b).unwrap();l.sent(b).unwrap();assert!(l.last().unwrap().sent);}

@@ -1,0 +1,172 @@
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -178,7 +178,7 @@
+   '-Wno-write-strings',
+ ])
+ 
+-libvulkan_freedreno = shared_library(
++libvulkan_freedreno = static_library(
+   'vulkan_freedreno',
+   [libtu_files, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+   include_directories : libtu_includes,
+@@ -205,8 +205,6 @@
+   c_args : [no_override_init_args, tu_flags],
+   cpp_args : [tu_cpp_args, tu_flags],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
+-  link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+ 
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_device.h"
++#include "util/detect_os.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+@@ -64,8 +65,15 @@
+    memset(uuid, 0, VK_UUID_SIZE);
+    _mesa_blake3_init(&ctx);
+ 
++#if defined(__dross__)
++#ifndef TU_NATIVE_BUILD_ID
++#error "Native Turnip requires a source/runtime build identity"
++#endif
++   _mesa_blake3_update(&ctx, TU_NATIVE_BUILD_ID, sizeof(TU_NATIVE_BUILD_ID) - 1);
++#else
+    if (!disk_cache_get_function_identifier((void *)tu_device_get_cache_uuid, &ctx))
+       return -1;
++#endif
+ 
+    _mesa_blake3_update(&ctx, &family, sizeof(family));
+    _mesa_blake3_update(&ctx, &driver_flags, sizeof(driver_flags));
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "nir_serialize.h"
++#include "util/detect_os.h"
+ 
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+@@ -34,6 +35,13 @@
+       return;
+ 
+    const char *renderer = fd_dev_name(compiler->dev_id);
++#if defined(__dross__)
++#ifndef TU_NATIVE_BUILD_ID
++#error "Native IR3 requires the source/runtime build identity"
++#endif
++   const uint8_t *id_sha1 = (const uint8_t *)TU_NATIVE_BUILD_ID;
++   unsigned build_id_len = sizeof(TU_NATIVE_BUILD_ID) - 1;
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+    unsigned build_id_len = build_id_length(note);
+@@ -41,6 +49,8 @@
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
++
++#endif
+ 
+    blake3_hasher ctx;
+    uint8_t blake3[BLAKE3_KEY_LEN];
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -19,6 +19,7 @@
+ 
+ 
+ libtu_files = files(
++  'tu_knl_dross.cc',
+   'bvh/tu_bvh.h',
+   'bvh/tu_build_interface.h',
+   'layers/tu_rmv_layer.cc',
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1685,8 +1685,14 @@
+    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->restrict_subgroup_size_64;
+ 
+    device->level1_dcache_size = util_cache_granularity();
++#if defined(__dross__)
++   // The native owner exposes only actual private Normal-NC BOs.
++   device->has_cached_coherent_memory = false;
++   device->has_cached_non_coherent_memory = false;
++#else
+    device->has_cached_non_coherent_memory =
+       device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
++#endif
+ 
+    device->memory.type_count = 1;
+    device->memory.types[0] =
+@@ -1805,7 +1811,8 @@
+    tu_wsi_finish(device);
+ #endif
+ 
+-   close(device->local_fd);
++   if (device->local_fd != -1)
++      close(device->local_fd);
+    if (device->master_fd != -1)
+       close(device->master_fd);
+ 
+@@ -1931,8 +1938,10 @@
+       return vk_error(NULL, result);
+    }
+ 
++#if !defined(__dross__)
+    instance->vk.physical_devices.try_create_for_drm =
+       tu_physical_device_try_create;
++#endif
+    instance->vk.physical_devices.enumerate = tu_enumerate_devices;
+    instance->vk.physical_devices.destroy = tu_destroy_physical_device;
+ 
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -316,7 +316,17 @@
+ VkResult
+ tu_enumerate_devices(struct vk_instance *vk_instance)
+ {
+-#ifdef TU_HAS_KGSL
++#if defined(__dross__)
++   struct tu_instance *instance = container_of(vk_instance, struct tu_instance, vk);
++   struct tu_physical_device *device = NULL;
++   extern VkResult tu_knl_dross_load(struct tu_instance *, struct tu_physical_device **);
++   VkResult result = tu_knl_dross_load(instance, &device);
++   if (result != VK_SUCCESS) return result;
++   result = tu_physical_device_init(device, instance);
++   if (result != VK_SUCCESS) { vk_free(&instance->vk.alloc, device); return result; }
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++#elif defined(TU_HAS_KGSL)
+    struct tu_instance *instance =
+       container_of(vk_instance, struct tu_instance, vk);
+ 
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -377,6 +377,21 @@
+       .VALVE_mutable_descriptor_type = true,
+    } };
+ 
++#if defined(__dross__)
++   // The finite native transport has no import/export or presentation owner.
++   ext->KHR_external_memory_fd = false;
++   ext->KHR_external_fence_fd = false;
++   ext->KHR_external_semaphore_fd = false;
++   ext->EXT_external_memory_dma_buf = false;
++   ext->EXT_physical_device_drm = false;
++   ext->EXT_memory_budget = false;
++   ext->EXT_map_memory_placed = false;
++   ext->KHR_swapchain = false;
++   ext->KHR_display_swapchain = false;
++   ext->KHR_incremental_present = false;
++   ext->KHR_present_id = false;
++   ext->KHR_present_wait = false;
++#endif
+ #if DETECT_OS_ANDROID
+    if (vk_android_get_ugralloc() != NULL) {
+       ext->ANDROID_external_memory_android_hardware_buffer = true,

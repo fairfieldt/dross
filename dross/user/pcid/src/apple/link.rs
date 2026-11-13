@@ -165,6 +165,9 @@ pub enum Action {
     AllowAppClockGating,
     StartLtssm,
     NumberRootBus { before: u32 },
+    /// Power cycle only: clear PORT_PERST_OFF, then stop the LTSSM.
+    AssertPortReset,
+    StopLtssm,
 }
 impl Action {
     pub const fn register(self) -> Register {
@@ -173,8 +176,8 @@ impl Action {
             Self::AccessPhy | Self::FinishPhyAccess => Register::PhyControl,
             Self::RequestRef0 | Self::RequestRef1 | Self::EnablePhyRef => Register::PhyConfig,
             Self::EnablePortRef | Self::AllowRefClockGating => Register::RefClock,
-            Self::ReleasePortReset => Register::Reset,
-            Self::StartLtssm => Register::Ltssm,
+            Self::ReleasePortReset | Self::AssertPortReset => Register::Reset,
+            Self::StartLtssm | Self::StopLtssm => Register::Ltssm,
             Self::NumberRootBus { .. } => Register::RootBusNumbers,
         }
     }
@@ -190,6 +193,8 @@ impl Action {
             Self::EnablePhyRef => previous | (1 << 9) | (1 << 10),
             Self::AllowRefClockGating | Self::AllowAppClockGating => previous & !(1 << 8),
             Self::StartLtssm => 1,
+            Self::AssertPortReset => previous & !1,
+            Self::StopLtssm => 0,
             Self::NumberRootBus { .. } => (previous & 0xff000000) | ROOT_BUS_NUMBERS,
         }
     }
@@ -419,6 +424,27 @@ pub trait Hardware {
     fn assert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault>;
     fn ensure_radio_on(&mut self, deadline: u64) -> Result<RadioState, Fault>;
     fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault>;
+    /// Power cycle only; PERST is asserted and the link stopped first.
+    fn ensure_radio_off(&mut self, _deadline: u64) -> Result<RadioState, Fault> {
+        Err(Fault::Unsupported)
+    }
+}
+/// A power cycle borrows the owner's hardware for one fresh Engine per step.
+impl<H: Hardware + ?Sized> Hardware for &mut H {
+    fn now(&mut self) -> u64 { (**self).now() }
+    fn wait_until(&mut self, deadline: u64) -> Result<(), Fault> { (**self).wait_until(deadline) }
+    fn read(&mut self, register: Register) -> Result<u32, Fault> { (**self).read(register) }
+    fn route(&mut self, index: usize) -> Result<u32, Fault> { (**self).route(index) }
+    fn write(&mut self, action: Action, deadline: u64, clock: &mut ClockGuard) -> Result<(), Fault> {
+        (**self).write(action, deadline, clock)
+    }
+    fn gpio_state(&mut self, deadline: u64) -> Result<GpioState, Fault> { (**self).gpio_state(deadline) }
+    fn radio_state(&mut self, deadline: u64) -> Result<RadioState, Fault> { (**self).radio_state(deadline) }
+    fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> { (**self).ensure_pcie_on(deadline) }
+    fn assert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> { (**self).assert_reset(deadline) }
+    fn ensure_radio_on(&mut self, deadline: u64) -> Result<RadioState, Fault> { (**self).ensure_radio_on(deadline) }
+    fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> { (**self).deassert_reset(deadline) }
+    fn ensure_radio_off(&mut self, deadline: u64) -> Result<RadioState, Fault> { (**self).ensure_radio_off(deadline) }
 }
 
 pub struct Engine<H> {
@@ -476,6 +502,93 @@ impl<H: Hardware> Engine<H> {
         self.used = true;
         self.deadline = Some(deadline);
         self.run(deadline).map_err(|fault| self.failure(fault))
+    }
+    /// After a completed bring-up, power the group off: endpoint reset (AP166
+    /// PERST, then PORT_PERST_OFF clear), LTSSM stopped, rail low. The SoC
+    /// side stays: PMGR domain, app clock and refclk, RID2SID, MSI and DART.
+    /// The caller has stopped every function's DMA first.
+    pub fn power_off(&mut self, deadline: u64) -> Result<(), Failure> {
+        if self.used {
+            return Err(self.failure(Fault::Reused));
+        }
+        self.used = true;
+        self.deadline = Some(deadline);
+        self.off(deadline).map_err(|fault| self.failure(fault))
+    }
+    fn off(&mut self, deadline: u64) -> Result<(), Fault> {
+        let start = self.time(deadline)?;
+        if deadline == u64::MAX || deadline - start > MAX_RUN_NS {
+            return Err(Fault::Deadline);
+        }
+        self.retained = true;
+        self.phase = Phase::AssertReset;
+        let gpio = self.checked(deadline, |h| h.assert_reset(deadline))?;
+        if !gpio.bank_active_stable || !gpio.asserted {
+            return Err(Fault::Reset);
+        }
+        self.apply(Action::AssertPortReset, deadline)?;
+        self.apply(Action::StopLtssm, deadline)?;
+        self.phase = Phase::Radio;
+        let radio = self.checked(deadline, |h| h.ensure_radio_off(deadline))?;
+        if !radio.output || radio.high {
+            return Err(Fault::Radio);
+        }
+        self.phase = Phase::Complete;
+        Ok(())
+    }
+    /// Power the group on again after `power_off` and retrain the link, with
+    /// the cold path's reset hold, configuration wait and link proof. Returns
+    /// the link-up time. Endpoint state (BARs, COMMAND, MSI) is the caller's.
+    pub fn relink(&mut self, deadline: u64) -> Result<u64, Failure> {
+        if self.used {
+            return Err(self.failure(Fault::Reused));
+        }
+        self.used = true;
+        self.deadline = Some(deadline);
+        self.on(deadline).map_err(|fault| self.failure(fault))
+    }
+    fn on(&mut self, deadline: u64) -> Result<u64, Fault> {
+        let start = self.time(deadline)?;
+        if deadline == u64::MAX || deadline - start > MAX_RUN_NS {
+            return Err(Fault::Deadline);
+        }
+        self.retained = true;
+        self.phase = Phase::Radio;
+        // EnsureOn's precondition: the endpoint is held in reset.
+        let gpio = self.checked(deadline, |h| h.gpio_state(deadline))?;
+        if !gpio.bank_active_stable || !gpio.asserted {
+            return Err(Fault::Reset);
+        }
+        let radio = self.checked(deadline, |h| h.ensure_radio_on(deadline))?;
+        if !radio.output || !radio.high {
+            return Err(Fault::Radio);
+        }
+        self.phase = Phase::ResetHold;
+        self.pause(RESET_HOLD_NS, deadline)?;
+        self.phase = Phase::DeassertReset;
+        let gpio = self.checked(deadline, |h| h.gpio_state(deadline))?;
+        if !gpio.bank_active_stable || !gpio.asserted {
+            return Err(Fault::Reset);
+        }
+        self.apply(Action::ReleasePortReset, deadline)?;
+        let gpio = self.checked(deadline, |h| h.deassert_reset(deadline))?;
+        if !gpio.bank_active_stable || gpio.asserted {
+            return Err(Fault::Reset);
+        }
+        self.phase = Phase::ConfigWait;
+        self.pause(CONFIG_WAIT_NS, deadline)?;
+        self.phase = Phase::Ready;
+        self.poll(Register::Status, 1, 0, READY_NS, deadline)?;
+        self.phase = Phase::Training;
+        self.apply(Action::StartLtssm, deadline)?;
+        self.poll(Register::LinkStatus, 1, 4, LINK_NS, deadline)?;
+        let after = self.port(deadline)?;
+        if after.block().is_some() {
+            return Err(Fault::Hardware);
+        }
+        let finished = self.time(deadline)?;
+        self.phase = Phase::Complete;
+        Ok(finished - start)
     }
     fn failure(&self, fault: Fault) -> Failure {
         Failure {

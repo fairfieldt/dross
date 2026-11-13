@@ -1,0 +1,8 @@
+[package]
+name = "qcom-mdt"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Qualcomm signed MDT/ELF staging plans and fixed PAS13 call lifecycle"
+
+[workspace]

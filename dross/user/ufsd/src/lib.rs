@@ -10,10 +10,15 @@ pub mod block;
 pub mod gpt;
 pub mod hci;
 pub mod qcom;
+pub mod probe;
+pub mod phone_block;
 pub mod safety;
 pub mod scsi;
 pub mod ufs;
 pub mod upiu;
+
+#[cfg(any(test, all(feature = "native", target_arch = "aarch64")))]
+mod cache;
 
 #[cfg(feature = "native")]
 pub mod native;

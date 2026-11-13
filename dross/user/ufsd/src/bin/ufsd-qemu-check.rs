@@ -56,7 +56,7 @@ fn main(boot: Handle) -> i32 {
     let control = Buffer::new(&mut space, CONTROL_BYTES).expect("control");
     let window = Buffer::new(&mut space, WINDOW_BYTES).expect("window");
 
-    let mut ufs = Ufs::bring_up(Hci::new(Registers(registers)), control, window, &mut NoPlatform).expect("bring-up");
+    let mut ufs = Ufs::bring_up(Hci::new(Registers::pci(registers)), control, window, &mut NoPlatform).expect("bring-up");
     let info = ufs.device_info().expect("device descriptor");
     println!("ufsd-qemu-check: UFS {:#x}, {} logical units", info.specification, info.logical_units);
     assert_eq!(info.logical_units, 4);

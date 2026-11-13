@@ -461,6 +461,12 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     let set = dev.bus.ioctls.iter().rev().find(|(c, i)| *c == control::SET_VAR && i.starts_with(b"event_msgs\0")).unwrap();
     assert_eq!(set.1[11 + 69 / 8] & (1 << (69 % 8)), 1 << (69 % 8));
     dev.set_int(C_UP, 1).unwrap();
+    dev.set_power_save(true).unwrap();
+    assert!(dev.bus.ioctls.iter().any(|(c, i)| *c == C_SET_PM && i[..4] == PM_FAST.to_le_bytes()));
+    let ret = dev.bus.ioctls.iter().rev().find(|(c, i)| *c == control::SET_VAR && i.starts_with(b"pm2_sleep_ret\0")).unwrap();
+    assert_eq!(ret.1[14..18], 2000u32.to_le_bytes());
+    dev.set_power_save(false).unwrap();
+    assert_eq!(dev.bus.ioctls.last().map(|(c, i)| (*c, i[..4].to_vec())), Some((C_SET_PM, PM_OFF.to_le_bytes().to_vec())));
     let seen = escan(&mut dev, 1_000_000_000).unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].ssid, b"home");

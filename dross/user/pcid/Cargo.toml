@@ -51,6 +51,7 @@ bt-host = { path = "../../../driver/bt-host" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 oscar-wifi-control = { path = "../wifi-control" }
 oscar-bluetooth-control = { path = "../bluetooth-control" }
+powerd = { path = "../powerd", default-features = false }
 
 [[bin]]
 name = "apple-pcie-deny"

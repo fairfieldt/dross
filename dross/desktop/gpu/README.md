@@ -221,3 +221,35 @@ Memory imports and acknowledged restoration. Its camera image is
 host check output are archived beside it. The same boot passed a 256 KiB
 authenticated SSH upload hash and byte-for-byte download over the dock.
 These are correctness checks, not throughput measurements.
+
+## OnePlus finite native compositor
+
+AArch64 builds select exactly one static provider through `dross-native-vulkan`.
+Honeykrisp remains the default for M2; OnePlus uses `--no-default-features
+--features turnip`. Native admission and entrypoints require the actual GPU
+owner. The x86 RADV path is unchanged. This selection does not establish new
+M2 hardware acceptance.
+
+The TU path starts with a 4 KiB upload BO and grows it only after a completed,
+healthy frame. Growth updates the real storage-buffer descriptor and forces a
+full upload of the renderer-owned snapshot. Other providers keep the existing
+36 MiB upfront allocation. This permits the measured 1080×2280 image/readback
+pair inside the fixed 24 MiB TU aperture, without a new capacity option.
+
+`oscar-adreno-compositorcheck` exercises the actual OSCR wire codec and Server
+policy in one process: bounded chunked Upload requests, Present/FrameDone,
+focus, title dragging and overlapping 320×240 / 160×96 windows. The same
+Frame/Renderer used by windowd paints four states on the actual GPU. Each
+private NC readback is poisoned first; every RGB pixel is compared with the
+independent CPU compositor (at most one code value for UNORM glyph rounding;
+alpha is not compared). The final completed image is copied through the proper
+display Memory capability for a two-second visible hold. Firmware DPU scanout
+is retained and the display is never mapped for GPU DMA.
+
+Physical compositor 1 passed all four states, showed the windows, retired its
+BOs, halted CP, completed GMU slumber/reset and exited0. Authorized Android ADB
+returned automatically in 41.68 seconds. Evidence is under
+`results/oneplus-6/port-20261111/gpu-compositor-1/`. This is a finite renderer /
+protocol-policy qualification. Separate-process OSCR channels and a lasting
+windowd session are subsequent steps; the trusted 15/18-second bring-up guard
+still bounds the entire boot. No extra application receives GPU authority.

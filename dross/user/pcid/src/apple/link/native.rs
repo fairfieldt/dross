@@ -28,6 +28,8 @@ mod progress;
 mod wifi;
 #[path = "native_bluetooth.rs"]
 mod bluetooth;
+#[path = "chip_power.rs"]
+pub(super) mod chip_power;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -117,6 +119,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             matches!(
                 v.0.as_str(),
                 "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "btfirmware" | "btservices"
+                    | "power-participant"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -324,6 +327,8 @@ pub struct Seed {
     pub services: Option<OwnedHandle>,
     pub bt_firmware: Option<OwnedHandle>,
     pub bt_services: Option<OwnedHandle>,
+    /// powerd's suspend participant channel (quiesce/resume).
+    pub power: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -517,7 +522,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=12) {
+        if !matches!(seed.handle_count(), 5..=13) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -574,6 +579,11 @@ impl Seed {
             } else {
                 None
             },
+            power: if meta.handle("power-participant").is_some() {
+                Some(take(&mut seed, &meta, "power-participant")?)
+            } else {
+                None
+            },
             mode: seed_mode(&meta).unwrap(),
         };
         for c in [
@@ -586,6 +596,9 @@ impl Seed {
         }
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
+        }
+        if let Some(c) = &out.power {
+            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
         }
         if let Some(dma) = &out.dma {
             if info(dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
@@ -616,6 +629,7 @@ pub struct Native<P> {
     ethernet: Option<OwnedHandle>,
     store: Option<OwnedHandle>,
     services: Option<OwnedHandle>,
+    power: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
     bt_firmware: Option<OwnedHandle>,
@@ -647,6 +661,7 @@ impl<P: PinCtrl> Native<P> {
             services,
             bt_firmware,
             bt_services,
+            power,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -729,6 +744,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            power,
             wifi_windows,
             wifi_irq,
             bt_firmware,
@@ -905,6 +921,14 @@ impl<P: PinCtrl> Hardware for Native<P> {
     }
     fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
         self.pins.deassert_reset(deadline)
+    }
+    fn ensure_radio_off(&mut self, deadline: u64) -> Result<RadioState, Fault> {
+        let value = self.radio.ensure_off(deadline).map_err(|e| {
+            println!("apple-pcie-link: SMC EnsureOff {e:?}");
+            Fault::Transport
+        })?;
+        println!("apple-pcie-link: SMC off mode={:#x} latch={}", value.raw_mode, value.raw_level);
+        Ok(RadioState { output: value.output(), high: value.high() })
     }
 }
 impl<P: PinCtrl> ReadHost for Native<P> {

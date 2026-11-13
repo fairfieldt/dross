@@ -179,7 +179,12 @@ pub const C_SET_INFRA: u32 = 20;
 pub const C_SET_AUTH: u32 = 22;
 pub const C_SET_SSID: u32 = 26;
 pub const C_GET_REVINFO: u32 = 98;
+pub const C_GET_PM: u32 = 85;
 pub const C_SET_PM: u32 = 86;
+/// BRCMF_C_SET_PM modes.
+pub const PM_OFF: u32 = 0;
+pub const PM_MAX: u32 = 1;
+pub const PM_FAST: u32 = 2;
 pub const C_SET_WSEC: u32 = 134;
 pub const C_SET_WPA_AUTH: u32 = 165;
 pub const C_SET_SCAN_CHANNEL_TIME: u32 = 185;
@@ -979,6 +984,20 @@ impl<B: Bus> Device<B> {
     }
     pub fn set_int(&mut self, command: u32, value: u32) -> Result<()> {
         self.ioctl(0, command, &value.to_le_bytes(), 0).map(|_| ())
+    }
+    /// brcmf_cfg80211_set_power_mgmt: PM_FAST (the radio sleeps between
+    /// beacons and wakes for traffic, returning to sleep after
+    /// `pm2_sleep_ret`, which brcmfmac caps at 2 s) or PM_OFF (always awake).
+    pub fn set_power_save(&mut self, on: bool) -> Result<()> {
+        self.set_int(C_SET_PM, if on { PM_FAST } else { PM_OFF })?;
+        if on {
+            self.set_var("pm2_sleep_ret", &2000u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    pub fn power_mode(&mut self) -> Result<u32> {
+        let v = self.ioctl(0, C_GET_PM, &[0; 4], 4)?;
+        Ok(u32::from_le_bytes(v.get(..4).ok_or(Error::Truncated)?.try_into().unwrap()))
     }
     pub fn get_var_u32(&mut self, name: &str) -> Result<u32> {
         let v = self.get_var(name, &[], 4)?;

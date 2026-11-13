@@ -7,6 +7,7 @@ enum Event {
     Pcie,
     Assert,
     Radio,
+    RadioOff,
     Deassert,
     Write(Action),
     Read(Register),
@@ -150,6 +151,10 @@ impl Hardware for Model {
             Action::RequestRef0 => self.ack0 = self.now.saturating_add(self.ack_delay),
             Action::RequestRef1 => self.ack1 = self.now.saturating_add(self.ack_delay),
             Action::StartLtssm => self.link = self.now.saturating_add(self.link_delay),
+            Action::AssertPortReset => {
+                self.link = u64::MAX;
+                self.words[Register::LinkStatus as usize] = 0;
+            }
             _ => (),
         }
         // A failed store is injected after its possible effect, not before it.
@@ -196,6 +201,13 @@ impl Hardware for Model {
         if self.regress_radio {
             self.now = self.now.saturating_sub(1);
         }
+        self.check()?;
+        Ok(self.radio)
+    }
+    fn ensure_radio_off(&mut self, _: u64) -> Result<RadioState, Fault> {
+        assert!(self.gpio.asserted && self.words[Register::Reset as usize] & 1 == 0);
+        self.event(Event::RadioOff);
+        self.radio.high = false;
         self.check()?;
         Ok(self.radio)
     }
@@ -670,3 +682,51 @@ fn action_readbacks_validate_known_controls_without_assuming_status_stability() 
 mod bars;
 #[path = "bus_tests.rs"]
 mod bus;
+
+#[test]
+fn power_cycles_repeat_after_bring_up_with_cold_reset_timing() {
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    for _ in 0..3 {
+        let first = model.events.len();
+        let deadline = model.now + MAX_RUN_NS;
+        let mut off = Engine::new(&mut model);
+        off.power_off(deadline).unwrap();
+        assert_eq!(off.power_off(deadline).unwrap_err().fault, Fault::Reused);
+        let deadline = model.now + MAX_RUN_NS;
+        let took = Engine::new(&mut model).relink(deadline).unwrap();
+        assert!(took >= RESET_HOLD_NS + CONFIG_WAIT_NS + model.link_delay);
+        let cycle: Vec<_> = model.events[first..].iter().filter(|(_, e)| !matches!(e, Event::Read(_))).copied().collect();
+        let kinds: Vec<_> = cycle.iter().map(|(_, e)| *e).collect();
+        assert_eq!(kinds, [
+            Event::Assert,
+            Event::Write(Action::AssertPortReset),
+            Event::Write(Action::StopLtssm),
+            Event::RadioOff,
+            Event::Radio,
+            Event::Write(Action::ReleasePortReset),
+            Event::Deassert,
+            Event::Write(Action::StartLtssm),
+        ]);
+        let at = |event| cycle.iter().find(|(_, value)| *value == event).unwrap().0;
+        assert!(at(Event::Deassert) - at(Event::Radio) >= RESET_HOLD_NS);
+        assert!(at(Event::Write(Action::StartLtssm)) - at(Event::Deassert) >= CONFIG_WAIT_NS);
+        assert!(model.radio.high && !model.gpio.asserted);
+        assert_eq!(model.words[Register::LinkStatus as usize] & 5, 1);
+    }
+}
+
+#[test]
+fn relink_refuses_without_the_endpoint_held_in_reset() {
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    let before = model.events.len();
+    let deadline = model.now + MAX_RUN_NS;
+    let failure = Engine::new(&mut model).relink(deadline).unwrap_err();
+    assert_eq!(failure.fault, Fault::Reset);
+    assert!(!model.events[before..].iter().any(|(_, e)| matches!(e, Event::Radio | Event::Write(_))));
+}
+
+fn model_deadline() -> u64 {
+    MAX_RUN_NS
+}

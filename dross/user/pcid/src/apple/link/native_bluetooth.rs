@@ -7,7 +7,8 @@ use super::*;
 use apple_bluetooth::transport::{self, Bus, Kind};
 use bt_host::hci::PacketType;
 use oscar_bluetooth_control::{
-    BackendKind,
+    BackendKind, Power,
+    service::Backend,
     host::{HostBackend, Link, Notice},
     server::Server,
     service::Controller,
@@ -29,6 +30,7 @@ pub(super) struct Region {
     _memory: Memory,
 }
 
+#[derive(Clone, Copy)]
 struct Mapped {
     address: u64,
     size: u64,
@@ -69,6 +71,7 @@ fn part(module: &[u8], kind: u32) -> Option<&[u8]> {
     None
 }
 
+#[derive(Clone, Copy)]
 struct BluetoothBus {
     config: u64,
     bar0: Mapped,
@@ -333,6 +336,51 @@ impl Link for RingLink {
 }
 
 fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandle>) {
+    use super::chip_power::Function;
+    let chip = &super::wifi::CHIP;
+    chip.set_wanted(Function::Bluetooth, true);
+    let mut server = match services.map(Server::register) {
+        Some(Ok(server)) => {
+            println!("apple-pcie-link: Bluetooth serving bluetooth/control");
+            Some(server)
+        }
+        Some(Err(error)) => {
+            println!("apple-pcie-link: Bluetooth control service not registered: {error:?}");
+            None
+        }
+        None => None,
+    };
+    let mut controller: Option<Controller<HostBackend<RingLink>>> = None;
+    loop {
+        let generation = chip.generation();
+        session(bus, va, &loader, &mut controller, &mut server, generation);
+        // The chip is about to lose power (or the transport failed and waits for that): no more
+        // DMA from this function, then tell the power owner.
+        while chip.generation() == generation {
+            dross_rt::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: COMMAND in the owned Bluetooth ECAM page; memory decoding stays, bus mastering goes.
+        unsafe { store16(bus.config + 4, 2 | 1 << 10) };
+        let next = chip.generation();
+        chip.quiesced(Function::Bluetooth, next);
+        println!("apple-pcie-link: Bluetooth quiesced for power cycle {next}");
+        while !chip.wait_powered(next, sys::clock() + 60_000_000_000) {}
+        println!("apple-pcie-link: Bluetooth restarting after power cycle {next}");
+    }
+}
+
+/// One life of the firmware: boot it, serve until the power generation changes
+/// or the transport fails.
+fn session(
+    bus: BluetoothBus,
+    va: usize,
+    loader: &Loader,
+    controller: &mut Option<Controller<HostBackend<RingLink>>>,
+    server: &mut Option<Server>,
+    generation: u32,
+) {
+    use super::chip_power::Function;
+    let chip = &super::wifi::CHIP;
     let firmware = transport::Firmware {
         code: loader.code,
         ptb: loader.ptb,
@@ -340,7 +388,8 @@ fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandl
         bf_calibration: &loader.bf_calibration,
         address: loader.address,
     };
-    // SAFETY: the forgotten region stays mapped here and at DMA_IOVA for the device.
+    // SAFETY: the forgotten region stays mapped here and at DMA_IOVA for the device; the
+    // previous session's rings are dead once its firmware has lost power.
     let dma = unsafe { transport::Dma::new(va, DMA_IOVA, DMA_BYTES as usize) };
     let started = sys::clock();
     let mut device = match transport::Device::start(bus, dma, &firmware) {
@@ -356,19 +405,15 @@ fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandl
         return;
     }
     let backend = HostBackend::new(RingLink(device), BackendKind::AppleBcm4387, loader.address);
-    let mut controller = Controller::new(backend);
-    let mut server = match services.map(Server::register) {
-        Some(Ok(server)) => {
-            println!("apple-pcie-link: Bluetooth serving bluetooth/control");
-            Some(server)
+    let controller = match controller {
+        Some(controller) => {
+            *controller.backend() = backend;
+            controller
         }
-        Some(Err(error)) => {
-            println!("apple-pcie-link: Bluetooth control service not registered: {error:?}");
-            None
-        }
-        None => None,
+        None => controller.insert(Controller::new(backend)),
     };
-    loop {
+    let mut wanted = true;
+    while chip.generation() == generation {
         if let Err(error) = controller.backend().link().0.poll() {
             println!("apple-pcie-link: Bluetooth transport failed {error:?}");
             return;
@@ -390,7 +435,13 @@ fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandl
                 Notice::Failed(failure) => println!("apple-pcie-link: Bluetooth host failure {failure:?}"),
             }
         }
-        let served = server.as_mut().map_or(0, |s| s.poll(&mut controller).requests);
+        let served = server.as_mut().map_or(0, |s| s.poll(controller).requests);
+        // Bluetooth switched off lets the power owner cut the chip's supply when Wi-Fi is off too.
+        let on = controller.backend().power() != Power::Off;
+        if on != wanted {
+            wanted = on;
+            chip.set_wanted(Function::Bluetooth, on);
+        }
         let quick = served != 0 || controller.backend().busy();
         dross_rt::thread::sleep(Duration::from_millis(if quick { 2 } else { 20 }));
     }

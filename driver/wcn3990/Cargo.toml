@@ -1,0 +1,23 @@
+[package]
+name = "wcn3990"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Qualcomm WCN3990 QRTR/QMI control protocol"
+
+[workspace]
+
+[features]
+default = []
+native = ["dep:dross-rt", "dross-rt/runtime"]
+
+[[bin]]
+name = "wcn3990-smem-inventory"
+path = "src/smem_main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+dross-rt = { path = "../../dross/user/rt", default-features = false, optional = true }

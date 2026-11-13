@@ -1,0 +1,23 @@
+[package]
+name = "phone-adsp-power-checks"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../../user/rt" }
+
+[[bin]]
+name = "phone-adsp-powercheck"
+path = "src/power.rs"
+
+[[bin]]
+name = "phone-adsp-power-coexist-check"
+path = "src/coexist.rs"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
