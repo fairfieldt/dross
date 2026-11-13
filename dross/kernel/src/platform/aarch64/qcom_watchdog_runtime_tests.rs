@@ -612,3 +612,57 @@ fn usb_and_modem_sessions_keep_their_own_spans() {
     c.allow_usb_session(60_000_000_000).unwrap();
     assert_eq!((c.modem_span, c.usb_span), (30_000_000_000, 60_000_000_000));
 }
+
+#[test]
+fn in_normal_use_the_kernel_feeds_for_as_long_as_the_guard_is_healthy() {
+    let (mut c, m) = fixture();
+    c.kernel_feeds = true;
+    // Arming writes RESET once itself.
+    let pets = |m: &Rc<RefCell<Model>>| m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count() - 1;
+    // Not within two seconds of arming or of the last pet.
+    at(&m, 1_000_000_000);
+    c.feed(1_000_000_000).unwrap();
+    assert_eq!(pets(&m), 0);
+    // Ten minutes with no operation and no cable: a look a second, a pet every other look.
+    let mut since = 0u64;
+    for second in 2..600u64 {
+        let now = second * 1_000_000_000;
+        m.borrow_mut().words[3] = (((now - since) * 32765 / 1_000_000_000) as u32) << 1;
+        let before = pets(&m);
+        c.feed(now).unwrap();
+        if pets(&m) != before {
+            since = now;
+        }
+        // An operation's budget is always there: it never sees less than the bark less two seconds.
+        assert!(c.health(now).unwrap() > 10_000_000_000, "second {second}");
+    }
+    assert!(pets(&m) >= 290);
+    // A touch poll long after its own 60 s pet window is admitted and completes.
+    let now = 600 * 1_000_000_000;
+    m.borrow_mut().words[3] = (((now - since) * 32765 / 1_000_000_000) as u32) << 1;
+    let t = c.borrow(Kind::TouchPoll, now, TOUCH_POLL_BUDGET_NS).unwrap();
+    // The interrupt's feed lands between the caller reading the clock and completing: no fault.
+    c.feed(now + 3_000_000).unwrap();
+    c.complete(t, now + 1_000_000).unwrap();
+    assert_eq!(c.state, State::Armed);
+}
+
+#[test]
+fn a_faulted_guard_is_not_fed_and_a_probe_is_never_fed() {
+    let (mut c, m) = fixture();
+    c.kernel_feeds = true;
+    at(&m, 3_000_000_000);
+    c.state = State::Faulted;
+    assert!(c.feed(3_000_000_000).is_err());
+    assert_eq!(m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count(), 1);
+    // A changed register is a fault, as for an operation, and nothing is written after it.
+    let (mut c, m) = fixture();
+    c.kernel_feeds = true;
+    at(&m, 3_000_000_000);
+    m.borrow_mut().words[5] += 1;
+    assert!(c.feed(3_000_000_000).is_err());
+    assert_eq!(c.state, State::Faulted);
+    assert_eq!(m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count(), 1);
+    // Without the image's request the interrupt hook does nothing: the probe rule stands.
+    assert_eq!(kernel_feed_due(), u64::MAX);
+}

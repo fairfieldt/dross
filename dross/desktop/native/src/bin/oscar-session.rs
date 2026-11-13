@@ -25,7 +25,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile", "boot-epoch", "timezone",
+        "mobile", "boot-epoch", "timezone", "cutout", "wifi", "battery",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
@@ -46,6 +46,10 @@ fn main(bootstrap: Handle) -> i32 {
     // A test's channel for pictures of the screen (`oscar-screenshot`).
     if let Some(screenshot) = b.handle("screenshot") {
         wb = wb.handle("screenshot", screenshot);
+    }
+    // A platform's status service, for the touch shell's status bar.
+    if let Some(status) = b.handle("status") {
+        wb = wb.handle("status", status);
     }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {

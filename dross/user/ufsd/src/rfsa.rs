@@ -22,9 +22,35 @@ pub struct Inputs {
     wlan: Handle,
     board: Handle,
 }
+/// The three immutable firmware objects the modem start-up takes: boot modules,
+/// or copies sealed from the modem partition (`modem_load`).
+#[derive(Clone, Copy)]
+pub struct Firmware {
+    pub mba: Handle,
+    pub bundle: Handle,
+    pub wlan: Handle,
+}
+impl Firmware {
+    /// The boot modules, when the image carries them.
+    pub fn from_boot(boot: &Bootstrap) -> Option<Self> {
+        Some(Self {
+            mba: boot.handle("firmware/mba")?,
+            bundle: boot.handle("firmware/modem-bundle")?,
+            wlan: boot.handle("firmware/wlanmdsp")?,
+        })
+    }
+}
 impl Inputs {
     /// The exact publisher schema and every handle, or None.
     pub fn from_boot(boot: &Bootstrap) -> Option<Self> {
+        Self::with_firmware(boot, Firmware::from_boot(boot)?)
+    }
+    /// The grants and board data from the bootstrap, the firmware from `firmware`.
+    /// The same grants with other firmware, for firmware read after the grants were taken.
+    pub fn firmware(self, firmware: Firmware) -> Self {
+        Self { mba: firmware.mba, bundle: firmware.bundle, wlan: firmware.wlan, ..self }
+    }
+    pub fn with_firmware(boot: &Bootstrap, firmware: Firmware) -> Option<Self> {
         if boot.value_u64("qcom-rmtfs-publisher-schema") != Some(1)
             || boot.value_u64("qcom-rmtfs-snapshot-bytes") != Some(6422528)
         {
@@ -35,9 +61,9 @@ impl Inputs {
             mss_power: boot.handle("resource/qcom-mss-power")?,
             start_mss: boot.handle("resource/qcom-mss-start")?,
             discover: boot.handle("resource/qcom-wlfw-discovery")?,
-            mba: boot.handle("firmware/mba")?,
-            bundle: boot.handle("firmware/modem-bundle")?,
-            wlan: boot.handle("firmware/wlanmdsp")?,
+            mba: firmware.mba,
+            bundle: firmware.bundle,
+            wlan: firmware.wlan,
             board: boot.handle("firmware/bdwlan")?,
         })
     }

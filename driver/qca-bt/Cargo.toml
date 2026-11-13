@@ -1,0 +1,19 @@
+[package]
+name = "qca-bt"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Qualcomm WCN3990 Bluetooth start-up, H4 framing and in-band sleep, after Linux btqca.c and hci_qca.c"
+
+[workspace]
+
+[features]
+default = []
+# Fake controller and synthetic TLV files, for host tests and the source comparison.
+fake = []
+
+[[example]]
+name = "source-vectors"
+required-features = ["fake"]
+
+[dependencies]

@@ -17,6 +17,7 @@ pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;
 mod qcom_usb_power;
+pub(crate) mod qcom_bt_uart;
 mod qcom_adsp_irqs;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
@@ -76,6 +77,17 @@ pub mod pm;
 pub use devices::{physical_dma_below_4g, physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
+/// The Qualcomm watchdog in normal use: fed from the timer interrupt (`qcom_watchdog_runtime`).
+pub(crate) fn watchdog_feed(now_ns: u64) {
+    qcom_watchdog_runtime::kernel_feed(now_ns);
+}
+/// The timer deadline that feed needs, in ticks; `u64::MAX` if there is none.
+pub(crate) fn watchdog_feed_ticks() -> u64 {
+    match qcom_watchdog_runtime::kernel_feed_due() {
+        u64::MAX => u64::MAX,
+        due => crate::time::ticks_at_ns(due),
+    }
+}
 pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_watchdog_runtime::kernel_mmio_owned(base, bytes)
 }

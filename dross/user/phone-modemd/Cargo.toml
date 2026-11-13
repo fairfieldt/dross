@@ -1,0 +1,23 @@
+[package]
+name = "phone-modemd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "SDM845 modem owner: starts the modem on demand, serves its files, and runs the location service"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+oscar-location-control = { path = "../location-control" }
+qcom-loc = { path = "../../../driver/qcom-loc" }
+wcn3990 = { path = "../../../driver/wcn3990" }
+ufsd = { path = "../ufsd", optional = true }
+
+[features]
+native = ["dep:ufsd", "ufsd/native", "dross-rt/runtime", "oscar-location-control/native"]
+
+[[bin]]
+name = "phone-modemd"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

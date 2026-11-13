@@ -37,13 +37,15 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start', 'amp-probe', 'tone'],
+p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'modem-partition', 'adsp-start', 'amp-probe', 'tone',
+                                      'battery'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
                     'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
                     'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
                     'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
                     'own thread; amp-probe, that ADSP start, then the 6T TFA9894 revision read with the amplifier left '
-                    'in reset; tone, that ADSP start, then the kernel\'s fixed speaker test tone')
+                    'in reset; tone, that ADSP start, then the kernel\'s fixed speaker test tone; battery, three '
+                    'read-only samples of the PMI8998 fuel gauge and charger (driver/pmi8998-battery)')
 # The Wi-Fi gate's firmware, as capture-rfsa-image.py takes it: the board's own OTA files.
 for name in ['mba', 'bundle', 'wlan']:
     p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
@@ -53,8 +55,12 @@ p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start, amp-probe
                'adsp.b02..b13')
 a = p.parse_args()
 wifi = a.ufs_check == 'wifi-gate'
-if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan', 'board_dir']):
-    raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, and only it does')
+# modem-partition: the Wi-Fi gate's grants and board data, with the MBA, modem and wlanmdsp read from the phone's
+# own modem partition and sealed (ufsd::modem_load), never packed here.
+partition = a.ufs_check == 'modem-partition'
+if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan']) or (wifi or partition) != (a.board_dir is not None):
+    raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, modem-partition only '
+                     '--board-dir, and no other check takes them')
 if (a.ufs_check in ('adsp-start', 'amp-probe', 'tone')) != (a.adsp is not None):
     raise SystemExit('--ufs-check adsp-start, amp-probe and tone take --adsp, and only they do')
 if a.ufs_check and a.unix:
@@ -146,6 +152,7 @@ before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
 if wifi:
     inputs.update({'mba': a.mba.resolve(), 'bundle': a.bundle.resolve(), 'wlan': a.wlan.resolve()})
+if wifi or partition:
     for row in json.loads((root / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
         inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
 adsp = a.ufs_check in ('adsp-start', 'amp-probe', 'tone')
@@ -189,16 +196,20 @@ if a.ufs_check:
     # The UFS lease, and so the Apps/UFS domain, stays with the process that takes it first: dwc3d runs the check.
     args += ['@resource/qcom-ufs-regs=resource/qcom-ufs-regs', '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
              f'%ufs-check={a.ufs_check}']
-if wifi:
+if wifi or partition:
     # As capture-rfsa-image.py gives them to its checker, here to dwc3d, which runs the same flow.
     args += ['@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
              '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
              '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
              '@resource/qcom-mss-start=resource/qcom-mss-start',
-             '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/mba=firmware/mba',
-             '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp', '@module/bdwlan=firmware/bdwlan']
+             '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
+if wifi:
+    args += ['@module/mba=firmware/mba', '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp']
     for key, name in [('mba', 'mba.mbn'), ('bundle', 'modem.bundle'), ('wlan', 'wlanmdsp.mbn')]:
         shutil.copyfile(inputs[key], out / name)
+if a.ufs_check == 'battery':
+    # The three PMIC read grants the battery reads lie in (driver/pmi8998-battery GRANTS); no control grant.
+    args += [f'@resource/{n}=resource/{n}' for n in ['qcom-pmic-revid-read', 'qcom-pmic-charger-read', 'qcom-pmic-fg-read']]
 if adsp:
     # As capture-start-image.py gives them to phone-adsp-startcheck.
     args += ['@resource/qcom-adsp-power=resource/qcom-adsp-power',
@@ -252,11 +263,13 @@ with (out / 'build.log').open('w') as log:
         if sha(out / 'adsp-loads.bin') != PINNED[input_before['adsp.mdt']['sha256']]:
             raise SystemExit('LOAD bundle differs from the one pinned for this adsp.mdt')
         extra += ['--module', 'adsp-mdt=' + str(out / 'adsp.mdt'), '--module', 'adsp-loads=' + str(out / 'adsp-loads.bin')]
-    if wifi:
+    if wifi or partition:
         run(['python3', str(root / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')], root / 'dross')
+        extra += ['--module', 'bdwlan=' + str(out / 'bdwlan.bundle')]
+    if wifi:
         extra += ['--module', 'mba=' + str(out / 'mba.mbn'), '--module', 'modem=' + str(out / 'modem.bundle'),
-                  '--module', 'wlan=' + str(out / 'wlanmdsp.mbn'), '--module', 'bdwlan=' + str(out / 'bdwlan.bundle')]
+                  '--module', 'wlan=' + str(out / 'wlanmdsp.mbn')]
     if a.session_ms is not None and not a.network:
         extra += ['--usb-session-ms', str(a.session_ms)]
     if a.session_ms is not None and a.network:
@@ -308,7 +321,7 @@ for k, f in inputs.items():
 names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
          'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
         + (['tcp6-relay.elf'] if a.session_ms is not None and a.network else []) \
-        + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn', 'bdwlan.bundle'] if wifi else []) \
+        + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn'] if wifi else []) + (['bdwlan.bundle'] if wifi or partition else []) \
         + (['adsp.mdt', 'adsp-loads.bin'] if adsp else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
@@ -345,7 +358,12 @@ x = {
                 'GENI FIFO controller) and one read of the TFA9894 REVISIONNUMBER (0x03 at 0x34); GPIO69 then held '
                 'high, the amplifier in reset and never written.' if a.ufs_check == 'amp-probe' else '')
              + (' Then the kernel\'s fixed speaker test tone (ADSP_SPEAKER_TONE) on the board\'s admitted amplifier, '
-                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else ''),
+                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else '')
+             + (' Once the console is up (or 4 s after Run/Stop), dwc3d\'s console loop takes three samples a second apart '
+                'of the PMI8998 REVID, fuel gauge (BATT_SOC, BATT_INFO) and SMB2 charger (CHGR, USBIN, MISC) '
+                'registers listed in driver/pmi8998-battery READS: SPMI reads only, through the kernel\'s '
+                'qcom-pmic-revid/charger/fg read grants; no PMIC write, no gauge SRAM access.'
+                if a.ufs_check == 'battery' else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')

@@ -8,23 +8,46 @@ See [source and acceptance boundaries](../STATUS.md) for profile-specific eviden
 | Target | Native framebuffer | Scale | Compositor units | Keyboard |
 | --- | --- | --- | --- | --- |
 | OnePlus 6T portrait | 1080 × 2340 | 3 | 360 × 780 | Unified, 260 high |
+| OnePlus 6 portrait | 1080 × 2280 | 3 | 360 × 760 | Unified, 260 high |
 | OnePlus 6T landscape | 2340 × 1080 | 3 | 780 × 360 | Split, 170 high |
 | Steam Deck LCD landscape | 1280 × 800 | 1 | 1280 × 800 | Split, 320 high |
 | Steam Deck LCD portrait | 800 × 1280 | 1 | 800 × 1280 | Unified, 320 high |
 
 The 6T starts at the agreed 3× scale. The CPU compositor expands logical pixels, including glyphs, and transforms seat coordinates once. This preserves native framebuffer size; host-window zoom is independent. Glyphs are not rendered directly at physical density. The Deck uses its existing landscape scanout rotation and scale 1. Apps work with configured dimensions, not device names.
 
-The [QEMU profile](../aarch64/PHONE.md) exercises all four geometries. It emulates a virt machine, not a Snapdragon or Van Gogh. Orientation is selected at boot; live rotation, sensor policy, cutout/rounded-corner safe areas and physical density calibration are not implemented.
+The [QEMU profile](../aarch64/PHONE.md) exercises all five geometries. It emulates a virt machine, not a Snapdragon or Van Gogh. Orientation is selected at boot; live rotation, sensor policy and physical density calibration are not implemented. The safe area is the portrait one below.
+
+## Status bar and safe area
+
+In the touch shell the window server draws a status bar across the top of the screen, over every app: the time in a recessed well at the left, then Wi-Fi bars and the battery with its percentage at the right. Apps are placed below it and `work_size` excludes it, so an app must not subtract it again. A press that begins on the bar reaches nothing. On a screen under 500 units high, a phone on its side, the bar gives its room to the app while the keyboard is up. There is nothing to pull down from it and no other indicators.
+
+`%cutout=WIDTHxHEIGHT` on the session gives the camera's cutout in panel pixels, centered on the top edge. The bar is as high as the cutout, and at least 32 units, and its parts stay either side of it and 18 units clear of each edge for the panel's rounded corners. The navigation strip's buttons keep the same 18 units. `phone.py` uses 150 × 96 for the 6T's teardrop and 330 × 126 for the OnePlus 6's notch, with corners of radius 100; these are estimates from published dimensions and need measuring on the panels. A cutout on a side edge (landscape) has no layout: the profile passes none and the bar is 32 units.
+
+The values come through `oscar_desktop::status::StatusSource`, which the server asks once a frame (`Server::poll_status`) and repaints from only on a change:
+
+```rust
+pub trait StatusSource {
+    fn wall_time(&mut self) -> Option<u64>;   // seconds, as set_wall_time takes them
+    fn wifi(&mut self) -> Option<Wifi>;       // Off, or Connected(0..=4 bars)
+    fn battery(&mut self) -> Option<Battery>; // percent, charging
+}
+```
+
+`None` leaves that part out; the bar never shows a value it wasn't given. windowd's source is the boot's wall clock plus fixed `%wifi=off|0..4` and `%battery=PERCENT[+]` values, which the QEMU profile sets because it has no radio or battery. A phone replaces those two with answers from its WLAN and battery services. The time is UTC: there is no time zone setting yet.
 
 ## Mobile shell
 
 A bootstrap-provisioned input service plus `%mobile=1` selects the touch shell. One focused app fills the available screen; shared-surface apps receive normal generation-tagged `Configure` messages. Desktop dragging and resizing are disabled in this mode. Ordinary desktop sessions retain their window placement.
 
-The bottom 48 compositor units contain Home, Search and Keys. Home shows the live windows in recent stacking order; tapping a row switches without restarting or discarding documents. Pull down on Home or tap Search to open the existing launcher with its query focused. Cmd-Space and the Deck's Steam button use the same launcher. A drag that starts in the bottom navigation strip can return Home; app-content drags stay with the app. This deliberately uses visible controls before adding a larger gesture vocabulary.
+The bottom 48 compositor units contain Home, Search and Keys, each a raised button. Home has a search field, two tabs and what the tab shows. Apps is a grid of the launcher's programs, an icon tile and a name each; a tap starts the program, or brings it forward if it is running. Running lists the live windows in recent stacking order; tapping a row switches without restarting or discarding documents. Programs that don't fit one page get Back and Forward buttons under the grid. Pull down anywhere on Home, tap its field or tap Search to open the existing launcher with its query focused. The shell opens on Home and returns there when the last window closes.
+
+Home's targets are at least 44 units (132 panel pixels, about 8.5 mm on these panels): a grid cell is 112 × 104 with a 56-unit tile. With `%touch=1` the launcher's field and result rows are 44 high too. Other toolkit controls keep their desktop sizes. No pointer is drawn after a touch; one returns when a mouse or tablet moves.
+
+The launcher is the one registry. It sends its list over the private launcher channel as `APPS` plus a line for each program, `COMMAND<tab>NAME`, at start and at each opening, so Home shows exactly what a search finds; the server sends `OPEN` plus a command for a tap, and the launcher starts or activates it as it does a search result. The server holds at most 64. Icons are 16 × 16 pictures in `core/src/server_home.rs` chosen by command; a command without one gets a plain window. Cmd-Space and the Deck's Steam button use the same launcher. A drag that starts in the bottom navigation strip can return Home; app-content drags stay with the app. This deliberately uses visible controls before adding a larger gesture vocabulary.
 
 The launcher identifies a running app by its provisioned program identity, not its changing window title. Selecting that program activates its existing window. If none exists, it creates a connection and starts the program. The private launcher channel adds `ACTV` plus UTF-8 program name (reply `ACTV` plus one boolean byte) and `APPC` plus program name with the new channel capability. Existing generic/centered connections still work. Rebuild launcher and server together.
 
-Home preserves processes; it is not a suspension or process-eviction policy. The recent-window list has no card thumbnails, scrolling, close controls or split-view presentation yet. Games can use Home/Search; immersive navigation reveal, app-owned dialogs, dock/undock transitions and a universal Back contract need separate design and testing. Apple documents the familiar [pull-down search interaction](https://support.apple.com/en-us/118232); Oscar confines it to Home so it cannot consume app scrolling.
+Home preserves processes; it is not a suspension or process-eviction policy. The Running list has no card thumbnails, scrolling, close controls or split-view presentation yet, and Home has no way to arrange or hide icons. Games can use Home/Search; immersive navigation reveal, app-owned dialogs, dock/undock transitions and a universal Back contract need separate design and testing. Apple documents the familiar [pull-down search interaction](https://support.apple.com/en-us/118232); Oscar confines it to Home so it cannot consume app scrolling.
 
 ## App API
 
@@ -90,11 +113,15 @@ are unsupported; no dormant options for them are shipped.
 
 ## Integration and acceptance
 
+Every machine has the same programs. The launcher's registry and `tools/ship.py`'s table are the one list, built for the machine's architecture; a program adapts to the screen and to the services a machine has inside its own code, as the Browser's layout does by width and as GPS does when there is no receiver. A boot image for a machine with no root to ship to yet (the QEMU phone profile, the OnePlus 6 image) carries `ship.image_apps`: the table's native programs, in the launcher's order. Those that want a disk or a network start without one. The Linux programs (Terminal, Doom, Quake) and Python are not in those images: they need unixd and a root, or are built only for x86_64 by this tool.
+
+On the OnePlus 6, `phone/shell_image.py` builds an image that boots into this shell: the CPU window server on the firmware framebuffer with `%mobile=1 %scale=3 %cutout=330x126`, the keyboard, the launcher with `%touch=1`, and the USB console for whenever a host is plugged in. The image is for normal use: the hardware watchdog is not armed (`phone/WATCHDOG.md`, "Normal use"), so the phone runs with the cable out until it is reset (hold power about 12 s); `--probe MS` builds the old test image, which a USB session keeps alive. `oscar-touch-seat` (`touch-seat/`) owns the seat and must hold it for the session's life, since the window server ends when its seat closes. It writes `qcom-touchd`'s complete contact records as `TouchFrame`s and `phone-buttonsd`'s key records as `SeatKey`s, which the layout names `Key::VolumeUp`, `Key::VolumeDown` and `Key::Power`; the shell does nothing with them yet and the focused app hears them. A worker that stops has its contacts cancelled or its keys released. `oscar-phone-status` reads the PMIC's battery gauge and charger, read-only, and sends `battery=PERCENT[+]` or `battery=-` on the window server's optional `status` channel (`oscar_desktop::status::Report`); `wifi=` lines are taken the same way when something reads the radio. The shell, touch and typing ran on the phone (`results/phone-shell/oneplus6-boot-2`). The keys and the battery have not.
+
 The [phone runner](../aarch64/PHONE.md) provisions the service for both devices. Deck `build-desktop.py` builds/packages the keyboard for interactive boots and adds the trusted channel and mobile policy; its existing bounded `--check` boot/recovery path is unchanged. Generic `build.sh` and desktop `tools/ship.py` include the keyboard binary. Desktop machine profiles do not enable mobile policy automatically. `oscar/desktop-touch.conf` shows the minimal service wiring.
 
-Tests cover all four key geometries, overlapping Shift, slide/cancel/repeat, symbol coverage, protocol ownership/duplicates/staleness, composition undo, UTF-8 and grapheme deletion, Next, password state/pixels/semantics/clipboard, native terminal bytes and contact cancellation. QEMU `--check` types through the real virtio multitouch driver into real widgets, tests focus revocation while a key is held, hides/reopens the panel, searches from Home and starts/activates Notepad without duplicating it. It saves native-resolution screenshots, serial logs, binary hashes and source snapshots under `results/`.
+Tests cover the status bar's parts against both phones' cutouts and corners, Home's target sizes, paging, taps, pulls and the Running tab, the launcher's list and finger-sized rows, the Browser's phone layout ([browser/shell](browser/shell/README.md)), all four key geometries, overlapping Shift, slide/cancel/repeat, symbol coverage, protocol ownership/duplicates/staleness, composition undo, UTF-8 and grapheme deletion, Next, password state/pixels/semantics/clipboard, native terminal bytes and contact cancellation. QEMU `--check` types through the real virtio multitouch driver into real widgets, tests focus revocation while a key is held, hides/reopens the panel, searches from Home, starts/activates Notepad without duplicating it, switches to the Running tab and starts a program from its icon once. It saves native-resolution screenshots, serial logs, binary hashes and source snapshots under `results/`.
 
 Physical Deck acceptance requires its exclusive gpuq controller reservation and
 [established recovery path](../stability/HARDWARE.md). Physical OSCR3 touch/keyboard
 acceptance remains pending. The optional D700/Deck hardware-cursor candidate has a separate human
-visual gate; it is not included in the documented profiles. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, notch masks and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.
+visual gate; it is not included in the documented profiles. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, the measured cutouts and corners, real Wi-Fi and battery sources and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.
