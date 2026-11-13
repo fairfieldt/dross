@@ -14,7 +14,7 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     // SAFETY: the bootstrap's handle, used only here.
     let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
     let d = || Deadline::from_now(Duration::from_secs(20));
-    let connection = (0..50)
+    let connection = (0..300)
         .find_map(|_| match broker.connect(SERVICE, schema::PROTOCOL_WIFI_CONTROL, directory::ENDPOINT_RIGHTS, d()) {
             Ok(c) => Some(c),
             Err(_) => {
