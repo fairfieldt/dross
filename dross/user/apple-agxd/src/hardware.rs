@@ -226,6 +226,20 @@ impl<'a> Hardware<'a> {
             timings: diagnostics::Observer::default(),
         })
     }
+    /// The owner's counters and the engine's slots for the next run (RESTART.md). Only when idle.
+    pub(crate) fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
+        if self.failed.is_some() || !self.submissions.is_empty() || !self.changes.is_empty() || !self.closes.is_empty() {
+            return Err(Error::Busy);
+        }
+        out.u64(self.next).u64(self.generation.into());
+        self.engine.hand_over(out)
+    }
+    pub(crate) fn resume(&mut self, from: &mut dross_rt::service::Reader) -> Result<(), Error> {
+        let (next, generation) = (from.u64().ok_or(Error::InvalidArgs)?, from.u64().ok_or(Error::InvalidArgs)?);
+        self.next = next;
+        self.generation = u32::try_from(generation).map_err(|_| Error::InvalidArgs)?;
+        self.engine.resume(from)
+    }
     fn live(&self) -> Result<(), Error> {
         if let Some(error) = self.failed {
             return Err(error);

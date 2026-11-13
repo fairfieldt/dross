@@ -12,7 +12,9 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     owned::{Channel, OwnedHandle, Untyped},
-    println, sys,
+    println,
+    service::{Reader, Service, Writer},
+    sys,
 };
 
 /// Longest wait between passes with nothing outstanding; arriving calls end it early.
@@ -25,6 +27,9 @@ const IRQ_IDLE_NS: u64 = 50_000_000;
 const IRQ_BUSY_NS: u64 = 1_000_000;
 /// Endpoints signal bit 1 of the owner event; the mailbox interrupt bit 2.
 const MAILBOX_BIT: u64 = 2;
+/// How long a stop may take to retire every client before it gives up the handoff: init ends the process
+/// five seconds after asking (RESTART.md).
+const STOP_NS: u64 = 4_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
@@ -65,13 +70,16 @@ fn park<T>(event: Handle, custody: &T) -> ! {
     }
 }
 
+/// Serves until init asks the service to stop. Then every client is retired and the owner's own part of the
+/// handoff comes back; the epoch's part is the caller's, once the hardware no longer borrows it.
 fn run(
     hardware: Hardware<'_>,
     endpoint: Channel,
     event: Handle,
     mut terminal: Option<crate::terminal_owner::Endpoint>,
     mailbox: Option<(Handle, u32)>,
-) -> Result<(), Error> {
+    service: &Service,
+) -> Result<Writer, Error> {
     // The kernel masks the level interrupt when it fires until it is acked;
     // ack only after a pass has drained the inbox, so a message that arrives
     // meanwhile fires it again.
@@ -87,13 +95,15 @@ fn run(
         .add_factory(endpoint)
         .map_err(|_| Error::AccessDenied)?;
     println!(
-        "agx service: ready; restricted factory realm={}",
-        realm.raw()
+        "agx service: ready; restricted factory realm={} source={}",
+        realm.raw(),
+        option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
     );
     let mut previous = [None; crate::service::MAX_CONNECTIONS];
     let mut retirement_errors = [None; crate::service::MAX_CONNECTIONS];
     let mut next_retirement = 0;
     let mut next_diagnostics = 0;
+    let mut stopping: Option<u64> = None;
     loop {
         if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
             sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
@@ -178,12 +188,36 @@ fn run(
             );
             println!("agx service: broker timing {:?}", broker.timings());
         }
+        if stopping.is_none() && service.stop_requested() {
+            println!("agx service: stop requested; retiring {} realms", broker.peers_left());
+            broker.stop();
+            stopping = Some(now.saturating_add(STOP_NS));
+        }
+        if let Some(deadline) = stopping {
+            if broker.peers_left() == 0 {
+                let mut out = Writer::default();
+                match broker.backend_mut().hand_over(&mut out) {
+                    Ok(()) => {
+                        // The kernel masks the interrupt once its binding closes; the next run binds again.
+                        if let Some(binding) = irq {
+                            let _ = sys::close(binding);
+                        }
+                        return Ok(out);
+                    }
+                    Err(error) if now >= deadline => return Err(error),
+                    Err(_) => {}
+                }
+            } else if now >= deadline {
+                println!("agx service: stop: {} realms not retired in time; no handoff", broker.peers_left());
+                return Err(Error::TimedOut);
+            }
+        }
         // Endpoints wake this wait when a call arrives, and the mailbox
         // interrupt when the firmware reports progress. Without the interrupt
         // GPU completion is polled, sooner while work is outstanding. Every
         // pass remains bounded; no client endpoint or firmware wait can block
         // another one.
-        let busy = broker.has_pending_work();
+        let busy = stopping.is_some() || broker.has_pending_work();
         let wait = match (irq.is_some(), busy) {
             (true, true) => IRQ_BUSY_NS,
             (true, false) => IRQ_IDLE_NS,
@@ -197,29 +231,55 @@ fn run(
 
 pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
+    let mut service = Service::from(boot);
+    // An earlier run's epoch, if it handed one over (RESTART.md); else this run starts the firmware.
+    let handoff = service.handoff();
+    let mut from = handoff.as_ref().map(Reader::new);
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     let endpoint = factory(boot)?;
     let mailbox = boot
         .handle("mailbox-irq")
         .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
-    let report = owner::preflight(boot);
-    let mut epoch = report
-        .error
-        .is_none()
-        .then(|| firmware::probe(boot, &report));
+    let report = if from.is_some() { owner::preflight_adopted(boot) } else { owner::preflight(boot) };
+    let mut epoch = report.error.is_none().then(|| match from.as_mut() {
+        Some(from) => firmware::adopt(boot, &report, from),
+        None => firmware::probe(boot, &report),
+    });
     let result = if let Some(epoch) = epoch.as_mut() {
         epoch.identity().and_then(|identity| {
             epoch.with_ready(|space, graph, kit| {
-                let hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
-                run(hardware, endpoint, event, terminal, mailbox)
+                let mut hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
+                if let Some(from) = from.as_mut() {
+                    hardware.resume(from)?;
+                    if !from.done() {
+                        return Err(Error::InvalidArgs);
+                    }
+                    println!("agx service: resumed the epoch an earlier run handed over");
+                }
+                run(hardware, endpoint, event, terminal, mailbox, &service)
             })
         })
     } else {
         Err(report.error.unwrap_or(Error::Busy))
     };
+    // Stopped with every client retired: the epoch, then the owner's part, go to the next run.
+    if let (Ok(owner), Some(epoch)) = (&result, epoch.as_ref()) {
+        let mut out = Writer::default();
+        let sent = epoch.hand_over(&mut out).and_then(|()| {
+            out.bytes.extend_from_slice(&owner.bytes);
+            service.stopped(&out.bytes, &out.handles)
+        });
+        match sent {
+            Ok(()) => {
+                println!("agx service: stopped; epoch handed over, {} bytes, {} handles", out.bytes.len(), out.handles.len());
+                return Ok(());
+            }
+            Err(error) => println!("agx service: stopped but not handed over: {error:?}"),
+        }
+    }
     if report.asc_may_be_running {
-        println!("agx service: startup {result:?}; retaining firmware and live views until reset");
+        println!("agx service: startup {:?}; retaining firmware and live views until reset", result.as_ref().map(|_| ()));
         park(event, &(report, epoch));
     }
-    result
+    result.map(|_| ())
 }

@@ -317,6 +317,22 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 || peer.open.is_some()
         })
     }
+    /// A service stop (RESTART.md): every peer, the factory included, is lost as on a failed reply, so each
+    /// realm goes through the owner's quiescence proof before it is retired. With the factory gone, no one
+    /// new is admitted.
+    pub fn stop(&mut self) {
+        let mut realms = [None; service::MAX_CONNECTIONS];
+        for (slot, peer) in realms.iter_mut().zip(self.peers.iter()) {
+            *slot = Some(peer.connection.realm());
+        }
+        for realm in realms.into_iter().flatten() {
+            self.lose(realm, LOST);
+        }
+    }
+    /// Realms not yet retired.
+    pub fn peers_left(&self) -> usize {
+        self.peers.len()
+    }
     pub fn admitted(&self) -> usize {
         self.admission.clients()
     }

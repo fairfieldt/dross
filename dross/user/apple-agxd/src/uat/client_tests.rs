@@ -994,6 +994,7 @@ pub(super) fn ledger_uat() -> Uat {
         block_index: PhysicalIndex::default(),
         source_views: Vec::new(),
         line: 64,
+        window: CPU_WINDOW,
     };
     let mut clients = Clients::new();
     for slot in [1, 2] {

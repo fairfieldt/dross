@@ -334,8 +334,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @shot=screenshot'
                 after.append(f'native oscar-screenshot @shot=windowd @shotnet=network %port={screenshot_port}')
             if agx:
-                # The sole AGX owner; native GPU programs get renderer connections through the launcher.
-                result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
+                # The sole AGX owner; native GPU programs get renderer connections through the launcher. A service,
+                # so a new build replaces it on the running machine (user/apple-agxd/RESTART.md).
+                result.append('service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
                 if vkcheck:
                     # The renderer's correctness checks on this GPU, before any compositor uses it.
                     result.append('native-check oscar-vkcheck 0 @+agx=gpu' + driver)
