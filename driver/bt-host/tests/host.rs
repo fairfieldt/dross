@@ -968,7 +968,9 @@ fn server_requests_answered() {
     let upd = [0x12, 0x09, 0x08, 0x00, 0x06, 0x00, 0x0C, 0x00, 0x00, 0x00, 0xC8, 0x00];
     h.host.handle_acl(&acl(HANDLE, 0b10, &frame(5, &upd))).unwrap();
     assert_eq!(h.acl(), acl(HANDLE, 0b00, &frame(5, &[0x13, 0x09, 0x02, 0x00, 0x01, 0x00])));
-    assert_eq!(h.events(), []);
+    // The indication and the notification reach the caller (F §3.4.7).
+    let value = |handle| HostEvent::Notification { handle, value: vec![0xAA] };
+    assert_eq!(h.events(), [value(3), value(3)]);
 }
 
 #[test]
@@ -977,7 +979,7 @@ fn acl_dropped() {
     connected(&mut h);
     // Wrong handle, unknown channel, continuing fragment without a start, malformed header.
     h.host.handle_acl(&acl(0x41, 0b10, &frame(4, &[0x0B, 0x01]))).unwrap();
-    h.host.handle_acl(&acl(HANDLE, 0b10, &frame(6, &[0x01]))).unwrap();
+    h.host.handle_acl(&acl(HANDLE, 0b10, &frame(7, &[0x01]))).unwrap();
     assert_eq!(h.host.handle_acl(&acl(HANDLE, 0b01, &[0x01])), Err(Error::Malformed));
     assert_eq!(h.host.handle_acl(&[0x40, 0x00, 0x05]), Err(Error::Malformed));
     // A frame longer than the offered ATT_MTU.
@@ -1025,4 +1027,149 @@ fn config_bounds() {
     set_address(&mut h);
     let c = ConnectConfig { timeout_ms: 0, ..ConnectConfig::new(PEER) };
     assert_eq!(h.host.connect(h.now, c), Err(Error::InvalidParameter));
+}
+
+// ---- Pairing (Vol 3 Part H), link encryption (E §7.8.24, §7.7.8), writes and notifications ----
+
+mod pairing {
+    use super::*;
+    use bt_host::crypto::{c1, reversed, s1};
+
+    const MRAND: [u8; 16] = [0x21; 16];
+    const SRAND: [u8; 16] = [0x7E; 16];
+    const REQUEST: [u8; 7] = [0x01, 0x00, 0x00, 0x05, 16, 0x00, 0x03];
+    /// A keyboard: KeyboardOnly, bonding with MITM, 16-byte keys, distributes its LTK and identity.
+    const RESPONSE: [u8; 7] = [0x02, 0x02, 0x00, 0x05, 16, 0x00, 0x03];
+
+    fn smp_in(h: &mut H, pdu: &[u8]) {
+        let now = h.now;
+        h.host.handle_acl_at(now, &acl(HANDLE, 0b10, &frame(6, pdu))).unwrap();
+    }
+    fn smp_out(pdu: &[u8]) -> Vec<u8> {
+        acl(HANDLE, 0b00, &frame(6, pdu))
+    }
+    fn tk(passkey: u32) -> [u8; 16] {
+        let mut tk = [0u8; 16];
+        tk[12..].copy_from_slice(&passkey.to_be_bytes());
+        tk
+    }
+    /// The confirm value either side computes for `random` (H §2.2.3), in PDU byte order.
+    fn confirm(passkey: u32, random: &[u8; 16]) -> [u8; 16] {
+        reversed(c1(&tk(passkey), &reversed(*random), &reversed(RESPONSE), &reversed(REQUEST), 1, &reversed(OWN.0), 1, &reversed(PEER_WIRE)))
+    }
+    fn pdu(code: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![code];
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// Connected, pairing started, the Pairing Response answered: returns the confirm the host sent.
+    fn to_confirm(h: &mut H, passkey: u32) -> Vec<u8> {
+        connected(h);
+        h.host.pair(h.now, MRAND, passkey).unwrap();
+        assert_eq!(h.host.pair(h.now, MRAND, passkey), Err(Error::Busy));
+        // Set_Event_Mask with Encryption Change and Key Refresh added, then the Pairing Request.
+        let mask = h.cmd();
+        assert_eq!(mask[..3], [0x01, 0x0C, 8]);
+        assert_eq!(u64::from_le_bytes(mask[3..].try_into().unwrap()) & (1 << 7 | 1 << 47), 1 << 7 | 1 << 47);
+        h.ev(&cc(0x0C01, &[0x00]));
+        assert_eq!(h.acl(), smp_out(&REQUEST));
+        smp_in(h, &RESPONSE);
+        assert_eq!(h.events(), [HostEvent::Passkey(passkey % 1_000_000)]);
+        h.acl()
+    }
+
+    #[test]
+    fn a_keyboard_pairs_by_passkey_then_bonds_and_reports_keys() {
+        let mut h = H::new();
+        let sent = to_confirm(&mut h, 5_123_456);
+        assert_eq!(sent, smp_out(&pdu(0x03, &confirm(123_456, &MRAND))));
+        smp_in(&mut h, &pdu(0x03, &confirm(123_456, &SRAND)));
+        assert_eq!(h.acl(), smp_out(&pdu(0x04, &MRAND)));
+        smp_in(&mut h, &pdu(0x04, &SRAND));
+        // The short term key goes to LE_Enable_Encryption with Rand and EDIV zero.
+        let stk = reversed(s1(&tk(123_456), &reversed(SRAND), &reversed(MRAND)));
+        let mut expected = vec![0x19, 0x20, 28, 0x40, 0x00];
+        expected.extend([0; 10]);
+        expected.extend(stk);
+        assert_eq!(h.cmd(), expected);
+        h.ev(&cs(0x00, 0x2019));
+        assert!(!h.host.encrypted());
+        h.ev(&[0x08, 4, 0x00, 0x40, 0x00, 0x01]);
+        assert!(h.host.encrypted());
+        assert_eq!(h.events(), [HostEvent::Encrypted { enabled: true }]);
+        // The keyboard distributes its keys; the bond is complete with the last one.
+        smp_in(&mut h, &pdu(0x06, &[0x5A; 16]));
+        smp_in(&mut h, &pdu(0x07, &[0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8]));
+        smp_in(&mut h, &pdu(0x08, &[0x99; 16]));
+        assert_eq!(h.events(), []);
+        smp_in(&mut h, &pdu(0x09, &[0x01, 0x66, 0x55, 0x44, 0x33, 0x22, 0xC1]));
+        let events = h.events();
+        let [HostEvent::Paired(bond)] = events.as_slice() else { panic!("{events:?}") };
+        assert!(bond.authenticated);
+        assert_eq!((bond.ltk, bond.ediv, bond.rand, bond.irk), ([0x5A; 16], 0x1234, [1, 2, 3, 4, 5, 6, 7, 8], Some([0x99; 16])));
+        assert_eq!(bond.identity, Some((AddressKind::Random, Address(PEER_WIRE))));
+        h.quiet();
+
+        // A later connection is encrypted with the bond.
+        h.host.encrypt(h.now, bond).unwrap();
+        h.cmd();
+        h.ev(&cc(0x0C01, &[0x00]));
+        let mut expected = vec![0x19, 0x20, 28, 0x40, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x34, 0x12];
+        expected.extend([0x5A; 16]);
+        assert_eq!(h.cmd(), expected);
+        h.ev(&cs(0x00, 0x2019));
+        h.ev(&[0x30, 3, 0x00, 0x40, 0x00]);
+        assert_eq!(h.events(), [HostEvent::Encrypted { enabled: true }]);
+
+        // Input reports: enable notifications on a characteristic, then receive one.
+        h.host.write(h.now, 0x0010, &[0x01, 0x00]).unwrap();
+        assert_eq!(h.acl(), att_out(&[0x12, 0x10, 0x00, 0x01, 0x00]));
+        h.att_in(&[0x13]);
+        assert_eq!(h.events(), [HostEvent::Written { handle: 0x0010 }]);
+        h.att_in(&[0x1B, 0x0F, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            h.events(),
+            [HostEvent::Notification { handle: 0x000F, value: vec![0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00] }]
+        );
+    }
+
+    #[test]
+    fn a_mistyped_passkey_or_a_lost_link_ends_without_a_bond() {
+        let mut h = H::new();
+        to_confirm(&mut h, 123_456);
+        smp_in(&mut h, &pdu(0x03, &confirm(654_321, &SRAND)));
+        h.acl();
+        smp_in(&mut h, &pdu(0x04, &SRAND));
+        assert_eq!(h.acl(), smp_out(&[0x05, 0x04]));
+        assert_eq!(h.events(), [HostEvent::PairingFailed(0x04)]);
+        assert!(!h.host.encrypted());
+        // A new attempt may start, once the controller has returned the four ACL buffers (E §4.1.1).
+        h.ev(&nocp(&[(HANDLE, 4)]));
+        h.host.pair(h.now, MRAND, 1).unwrap();
+        h.cmd();
+        h.ev(&cc(0x0C01, &[0x00]));
+        h.acl();
+        h.ev(&dc(0x00, HANDLE, 0x13));
+        assert_eq!(h.events(), [HostEvent::PairingFailed(0x08), HostEvent::Disconnected { reason: 0x13 }]);
+    }
+
+    #[test]
+    fn pairing_times_out_and_a_peer_cannot_start_one() {
+        let mut h = H::new();
+        to_confirm(&mut h, 1);
+        assert_eq!(h.host.next_deadline(), Some(h.now + 30_000));
+        h.now += 30_000;
+        h.host.tick(h.now);
+        assert_eq!(h.events(), [HostEvent::PairingFailed(0x08)]);
+        // A peer's own Pairing Request is refused; its Security Request is reported.
+        smp_in(&mut h, &REQUEST);
+        assert_eq!(h.acl(), smp_out(&[0x05, 0x07]));
+        smp_in(&mut h, &[0x0B, 0x05]);
+        assert_eq!(h.events(), [HostEvent::SecurityRequested]);
+        // Not connected: nothing to pair or write.
+        let mut idle = H::new();
+        assert_eq!(idle.host.pair(0, MRAND, 1), Err(Error::NotConnected));
+        assert_eq!(idle.host.write(0, 1, &[0]), Err(Error::NotConnected));
+    }
 }

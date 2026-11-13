@@ -25,6 +25,7 @@ pub mod opcode {
     pub const READ_MULTIPLE_REQ: u8 = 0x0E;
     pub const READ_BY_GROUP_TYPE_REQ: u8 = 0x10;
     pub const WRITE_REQ: u8 = 0x12;
+    pub const WRITE_RSP: u8 = 0x13;
     pub const PREPARE_WRITE_REQ: u8 = 0x16;
     pub const EXECUTE_WRITE_REQ: u8 = 0x18;
     pub const HANDLE_VALUE_NTF: u8 = 0x1B;
