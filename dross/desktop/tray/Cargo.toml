@@ -13,6 +13,7 @@ native = ["dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
+oscar-desktop = { path = "../core" }
 oscar-wifi-control = { path = "../../user/wifi-control" }
 powerd = { path = "../../user/powerd", default-features = false }
 dross-rt = { path = "../../user/rt", default-features = false }

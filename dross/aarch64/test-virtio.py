@@ -485,13 +485,19 @@ def tray(work, accel):
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
+    # A disk for the desktop's settings, with the home directory fsd serves as the user's files.
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
-            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\n'
-            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @services=view/desktop '
-            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network\n'
-            + VIRTIOD.format(extra='@seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
+            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nchannel root\n'
+            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
-            + 'native wifi-fake @wifiadmin=services\n'
+            + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
+            'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
@@ -504,12 +510,14 @@ def tray(work, accel):
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
                                                      'tray-power-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, monitor=f'unix:{socket_path},server,nowait',
-                  arguments=['-qmp', f'unix:{qmp_path},server,nowait',
-                             '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
-                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
-                             '-netdev', f'user,id=wired,hostfwd=tcp:127.0.0.1:{port}-:5999',
-                             '-device', 'virtio-net-device,netdev=wired'])
+    def boot():
+        return Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                     arguments=['-qmp', f'unix:{qmp_path},server,nowait',
+                                '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                                '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
+                                '-netdev', f'user,id=wired,hostfwd=tcp:127.0.0.1:{port}-:5999',
+                                '-device', 'virtio-net-device,netdev=wired'])
+    guest = boot()
     shots = []
     def shot(name):
         width, height, pixels = screen(socket_path, work, 'shot')
@@ -626,6 +634,33 @@ def tray(work, accel):
         if icon(off, 1) in (icon(idle, 1), icon(joined, 1)):
             raise RuntimeError('the Wi-Fi icon does not show the radio off')
         print('ok wired follows its cable; Wi-Fi off shows on the taskbar', flush=True)
+        # The clock: a press opens the time zones, typing finds one, Enter sets it, and the clock shows it at once.
+        def clock(pixels):
+            return b''.join(pixels[((773 + y) * 1280 + 1212) * 3:][:64 * 3] for y in range(24))
+        click(qmp_path, 600, 300)
+        closed = settle('the Wi-Fi panel closing for another window', off)
+        if b'tray: time zone' in guest.output:
+            raise RuntimeError('a time zone was set before anyone chose one')
+        click(qmp_path, 1244, 784)
+        zones = settle('the time zones', closed)
+        shot('time-zones')
+        keys(list('asia') + ['slash'] + list('kol') + ['ret'])
+        guest.wait_for(b'tray: time zone Asia/Kolkata', 30)
+        kolkata = settle('the clock in another zone', zones)
+        shot('clock-in-kolkata')
+        if clock(kolkata) == clock(closed):
+            raise RuntimeError('the clock did not change with its time zone')
+        if b'tray: time zone Asia/Kolkata, until restart' in guest.output:
+            raise RuntimeError('the time zone was not saved')
+        print('ok the clock: a press lists the time zones, and the one set shows at once', flush=True)
+        guest.close()
+        shutil.copy(guest.log, work / 'serial-1.log')
+        # The next session starts in that zone: the setting is in the user's files.
+        guest = boot()
+        guest.wait_for(b'tray: time zone Asia/Kolkata', 90)
+        settle('the desktop again')
+        shot('next-session')
+        print('ok the time zone is kept for the next session', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')

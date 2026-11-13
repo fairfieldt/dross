@@ -467,3 +467,29 @@ fn the_clock_shows_local_time_with_summer_time() {
     other.set_wall_time(None);
     assert_eq!(clock(&mut s), clock(&mut other));
 }
+
+#[test]
+fn a_press_on_the_clock_is_reported_only_when_asked_and_its_panel_opens_under_it() {
+    use oscar_desktop::server::CLOCK_PRESS;
+    let mut s = Server::new(640, 480).unwrap();
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), None, "nothing listens");
+    s.set_clock_pressable(true);
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), Some(CLOCK_PRESS));
+    s.set_tray_client(2);
+    let panel = create(&mut s, 2, "Panel");
+    let (x, y, w, h) = s.window_rect(panel).unwrap();
+    assert_eq!((x + w as i32, y + h as i32), (640 - 4, 480 - 32 - 4), "against the right edge, above the taskbar");
+    // A press on an icon at the left moves the next panel back there.
+    s.set_tray_icon(1, Some(tray_icon(0xff0000))).unwrap();
+    press(&mut s, 14, 464);
+    assert_eq!(s.take_tray_press(), Some(1));
+    s.set_tray_client(3);
+    let panel = create(&mut s, 3, "Panel");
+    assert_eq!(s.window_rect(panel).unwrap().0, 4);
+    s.set_clock_pressable(false);
+    press(&mut s, 600, 464);
+    assert_eq!(s.take_tray_press(), None);
+    consistent(&mut s);
+}

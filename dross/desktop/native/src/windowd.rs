@@ -434,7 +434,7 @@ pub const LAUNCHER_TRAY: &[u8] = b"TRAY";
 pub const TRAY_ICON: &[u8] = b"ICON";
 /// With one channel endpoint: a connection for a panel, whose window opens above the tray with no taskbar button.
 pub const TRAY_CONNECT: &[u8] = b"CONN";
-/// What the tray's program hears when an icon is pressed: then the icon's number (u32).
+/// What the tray's program hears when an icon is pressed: then the icon's number (u32), or `CLOCK_PRESS` for the clock.
 pub const TRAY_PRESSED: &[u8] = b"PRES";
 /// Then the IANA name of the time zone the clock shows from now on, as the desktop's setting says.
 pub const TRAY_ZONE: &[u8] = b"ZONE";
@@ -1122,11 +1122,14 @@ fn run_common(
                             let _ = sys::close(old);
                             server.clear_tray();
                         }
+                        // The tray's program is also where the clock's time zone is chosen.
+                        server.set_clock_pressable(true);
                         // Its messages are read every time round; the bit only wakes the loop for them.
                         if sys::channel_bind(handles[0], notify, 1 << LAUNCHER_BIT).is_ok() {
                             tray = Some(handles[0]);
                         } else {
                             let _ = sys::close(handles[0]);
+                            server.set_clock_pressable(false);
                         }
                     }
                     Ok((n, 1)) if n > 4 && bytes[..4] == *LAUNCHER_CONNECT_APP => {
@@ -1235,6 +1238,7 @@ fn run_common(
                 let _ = sys::close(channel);
                 tray = None;
                 server.clear_tray();
+                server.set_clock_pressable(false);
             }
         }
         for i in 0..connections.len() {

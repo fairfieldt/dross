@@ -266,10 +266,11 @@ impl App {
         }
     }
 }
-/// The taskbar's status icons: what `oscar-tray` may ask for, of what this desktop's view of the broker holds.
+/// The taskbar's status icons: what `oscar-tray` may ask for, of what this desktop's view of the broker holds. The
+/// user's files are for the desktop's settings, such as the clock's time zone.
 const TRAY: &str = "oscar-tray";
 const TRAY_SERVICES: &[(&str, u32)] =
-    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK)];
+    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES)];
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 

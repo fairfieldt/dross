@@ -4,7 +4,7 @@
 mod text_input;
 #[path = "server_desktop.rs"]
 mod desktop;
-pub use desktop::AppIcon;
+pub use desktop::{AppIcon, CLOCK_PRESS};
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     composer::{Composed, TestComposer},
@@ -1008,7 +1008,7 @@ impl Server {
             let (screen_w, screen_h) = (self.screen.width() as i32, self.desktop_bottom() as i32);
             // A tray panel opens just above the tray.
             let centered = if self.tray_client(client) {
-                Some((4.min((screen_w - frame_w as i32).max(0)), (screen_h - frame_h as i32 - 4).max(0)))
+                Some((self.tray_panel_x(frame_w), (screen_h - frame_h as i32 - 4).max(0)))
             } else {
                 centered
             };

@@ -6,6 +6,8 @@ const CLOCK_W: u32 = 64;
 /// Tray icons are 16 pixels square, this far apart.
 const TRAY_STEP: u32 = 22;
 pub const MAX_TRAY_ICONS: usize = 8;
+/// What a press on the clock is reported as, among the tray's presses: no icon has this number.
+pub const CLOCK_PRESS: u32 = u32::MAX;
 
 /// Artwork can be supplied here later without changing either shell surface.
 #[derive(Clone, Default)]
@@ -41,6 +43,10 @@ pub(super) struct Desktop {
     pub tray_pressed: Vec<u32>,
     /// Clients whose windows are the tray's panels: above the tray, with no taskbar button.
     pub tray_clients: Vec<Client>,
+    /// Something listens for presses on the clock, to offer its settings.
+    pub clock_pressable: bool,
+    /// Where along the taskbar the last reported press was, so that its panel opens above it.
+    pub tray_anchor: i32,
 }
 fn tray_width(icons: usize) -> u32 {
     TRAY_W.max(6 + TRAY_STEP * icons as u32 + 2)
@@ -176,6 +182,15 @@ impl Server {
     /// A status icon pressed since last asked, oldest first.
     pub fn take_tray_press(&mut self) -> Option<u32> {
         (!self.desktop.tray_pressed.is_empty()).then(|| self.desktop.tray_pressed.remove(0))
+    }
+    /// Whether a press on the clock is reported, as `CLOCK_PRESS` from `take_tray_press`.
+    pub fn set_clock_pressable(&mut self, pressable: bool) {
+        self.desktop.clock_pressable = pressable;
+    }
+    /// Where a tray panel this wide opens: above the last press, inside the screen.
+    pub(super) fn tray_panel_x(&self, frame_w: u32) -> i32 {
+        let most = (self.screen.width() as i32 - frame_w as i32 - 4).max(4);
+        (self.desktop.tray_anchor - frame_w as i32 / 2).clamp(4, most).min((self.screen.width() as i32 - frame_w as i32).max(0))
     }
     /// This client's windows are the tray's panels: they open above the tray and have no taskbar button.
     pub fn set_tray_client(&mut self, client: Client) {
@@ -325,6 +340,15 @@ impl Server {
                 // A program that's behind misses presses rather than acting on a pile of old ones.
                 if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
                     self.desktop.tray_pressed.push(self.desktop.tray[index].0);
+                    self.desktop.tray_anchor = x;
+                }
+                self.down = down;
+                return true;
+            }
+            if self.desktop.clock_pressable && x >= bounds.w as i32 - CLOCK_W as i32 - 4 {
+                if self.desktop.tray_pressed.len() < MAX_TRAY_ICONS {
+                    self.desktop.tray_pressed.push(CLOCK_PRESS);
+                    self.desktop.tray_anchor = x;
                 }
                 self.down = down;
                 return true;
