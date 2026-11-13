@@ -83,7 +83,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
-             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
+             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
+             # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
+             '@unix-power=power-menu/unix')
     if wifi:
         # Wi-Fi is quiesced when the lid closes and resumed when it opens (powerd::suspend).
         power += ' @wifisuspend=participant/wifi'
