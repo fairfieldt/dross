@@ -40,6 +40,8 @@ fn main(boot: Handle) -> i32 {
         Err(error) => println!("virtiod: {name} thread: {error:?}"),
     };
     let (mut disk, mut ethernet, mut display) = (b.handle("disk"), b.handle("ethernet"), b.handle("display"));
+    // A second network device, if there is one, as a second link.
+    let mut ethernet2 = b.handle("ethernet2");
     for index in 0..count {
         let device = Device::new(mapped + index * TRANSPORT_BYTES, irq, first_irq + index as u32, dma);
         match device.id() {
@@ -49,7 +51,7 @@ fn main(boot: Handle) -> i32 {
                 }
             }
             NET => {
-                if let Some(channel) = ethernet.take() {
+                if let Some(channel) = ethernet.take().or_else(|| ethernet2.take()) {
                     spawn("net", alloc::boxed::Box::new(move || net::run(device, channel)));
                 }
             }
@@ -67,6 +69,10 @@ fn main(boot: Handle) -> i32 {
             INPUT => inputs.push(device),
             _ => {}
         }
+    }
+    // A network channel with no device to serve closes, as usbd's does, so netd goes on without that link at once.
+    for channel in [ethernet, ethernet2].into_iter().flatten() {
+        let _ = sys::close(channel);
     }
     if let Some(seat) = b.handle("seat").filter(|_| !inputs.is_empty()) {
         let (width, height) = (b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32);

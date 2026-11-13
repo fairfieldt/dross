@@ -254,8 +254,11 @@ impl Engine {
         let address = second.config.address;
         self.all_changed = true;
         if was && !up {
-            self.bindings.clear_output_on(1);
             self.link_lost(address);
+        }
+        if !up {
+            // After the resets for what it stopped, which have nowhere to go.
+            self.bindings.clear_output_on(1);
         }
         if was != up {
             self.set_routes4();

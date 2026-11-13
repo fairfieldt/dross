@@ -124,7 +124,10 @@ impl Lab {
                 link => self.host.take_ethernet_on(link),
             };
             if let Some(frame) = frame {
-                self.route(port, frame);
+                // netd drops what the stack sends to a link that is down.
+                if port == 2 || self.host.interface_on(port).unwrap().up {
+                    self.route(port, frame);
+                }
                 return true;
             }
         }

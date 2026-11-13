@@ -435,7 +435,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         // USBD closes its endpoint when an undocked Deck has no NIC. Local
         // sockets must outlive that absence; malformed OETH still fails closed.
         Err(Error::PeerClosed) => {
-            sys::log("netd: no Ethernet driver; local sockets only");
+            sys::log(if second.is_some() {
+                "netd: no Ethernet driver; local sockets until link 2 comes"
+            } else {
+                "netd: no Ethernet driver; local sockets only"
+            });
             None
         }
         Err(error) => return Err(error),
