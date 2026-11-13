@@ -23,6 +23,56 @@ pub trait DmaAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn owned(iova: u64, len: usize) -> DmaBuffer {
+        DmaBuffer { mem: dross_rt::Handle(7), domain: dross_rt::Handle(0), ptr: 0x6000_0000_0000, iova, len }
+    }
+    fn running() -> Rtkit {
+        let mut kit = Rtkit::with_allocator(0x1000, None, (0x2000_0000, 0x10_0000));
+        (kit.ap, kit.iop, kit.started) = (12, 12, (1 << 1) | (1 << 2));
+        kit.endpoints = [0x116, 0, 0, 0, 0, 0, 0, 0];
+        kit.syslog_layout = Some((0xa0, 0x80));
+        kit.buffers.push((1, 0xffff_ffae_0010_0000, 0x4000, Some(owned(0xffff_ffae_0010_0000, 0x4000))));
+        kit.buffers.push((2, 0x2000_8000, 0x1000, None));
+        kit
+    }
+    #[test]
+    fn hand_over_then_resume_keeps_versions_endpoints_syslog_and_buffers() {
+        let kit = running();
+        let mut w = dross_rt::service::Writer::default();
+        assert!(kit.hand_over(&mut w));
+        let handoff = dross_rt::service::Handoff { bytes: w.bytes, handles: w.handles };
+        let mut r = dross_rt::service::Reader::new(&handoff);
+        let mut asked = Vec::new();
+        let back = Rtkit::resume(0x3000, None, kit.sram, &mut r, |iova, len| {
+            asked.push((iova, len));
+            Some(owned(iova, len))
+        })
+        .unwrap();
+        assert!(r.done());
+        assert_eq!(asked, [(0xffff_ffae_0010_0000, 0x4000)]);
+        assert_eq!((back.mailbox, back.ap, back.iop, back.started), (0x3000, 12, 12, kit.started));
+        assert_eq!((back.endpoints, back.syslog_layout), (kit.endpoints, kit.syslog_layout));
+        let shape = |kit: &Rtkit| -> Vec<_> {
+            kit.buffers.iter().map(|(ep, address, size, b)| (*ep, *address, *size, b.as_ref().map(|b| (b.iova, b.len)))).collect()
+        };
+        assert_eq!(shape(&back), shape(&kit));
+    }
+    #[test]
+    fn hand_over_waits_for_queued_messages_and_resume_refuses_other_storage() {
+        let mut kit = running();
+        kit.messages.push_back((3, 1));
+        assert!(!kit.hand_over(&mut dross_rt::service::Writer::default()));
+        kit.messages.clear();
+        let mut w = dross_rt::service::Writer::default();
+        assert!(kit.hand_over(&mut w));
+        let handoff = dross_rt::service::Handoff { bytes: w.bytes, handles: w.handles };
+        let wrong = Rtkit::resume(0, None, kit.sram, &mut dross_rt::service::Reader::new(&handoff), |iova, len| Some(owned(iova, len * 2)));
+        assert!(wrong.is_none());
+        let missing = Rtkit::resume(0, None, kit.sram, &mut dross_rt::service::Reader::new(&handoff), |_, _| None);
+        assert!(missing.is_none());
+        let short = dross_rt::service::Handoff { bytes: handoff.bytes[..handoff.bytes.len() - 8].to_vec(), handles: Vec::new() };
+        assert!(Rtkit::resume(0, None, kit.sram, &mut dross_rt::service::Reader::new(&short), |i, l| Some(owned(i, l))).is_none());
+    }
     #[test]
     fn normal_reply_keeps_canonical_pointer_out_of_type_and_size() {
         let address = 0xffff_ffae_0010_0000;
@@ -296,6 +346,65 @@ impl Rtkit {
             syslog_layout: None,
             endpoints: [0; 8],
         }
+    }
+    /// Where this coprocessor's RTKit session stands, for a driver's restart handoff (DRIVER-RESTART.md): the
+    /// versions, the started and announced endpoints, the syslog layout and the buffers it was given. The
+    /// buffers' memory is not written: the driver hands it over its own way, and `resume` asks for it back.
+    /// False while messages are queued: hand over only between them.
+    pub fn hand_over(&self, w: &mut dross_rt::service::Writer) -> bool {
+        if !self.messages.is_empty() {
+            return false;
+        }
+        w.u64(self.ap.into()).u64(self.iop.into()).u64(self.started);
+        for word in self.endpoints {
+            w.u64(word.into());
+        }
+        let (size, count) = self.syslog_layout.unwrap_or((usize::MAX, usize::MAX));
+        w.u64(size as u64).u64(count as u64).u64(self.buffers.len() as u64);
+        for (ep, address, size, storage) in &self.buffers {
+            w.u64((*ep).into()).u64(*address).u64(*size);
+            match storage {
+                Some(buffer) => w.u64(1).u64(buffer.iova).u64(buffer.len as u64),
+                None => w.u64(0),
+            };
+        }
+        true
+    }
+    /// The RTKit session an earlier run handed over (`hand_over`), on a coprocessor that is still running:
+    /// no handshake, no endpoint started again. `storage` gives back each buffer the earlier run allocated,
+    /// from its device address and length. None if the handoff is not one this build reads.
+    pub fn resume(
+        mailbox: u64,
+        allocator: Option<Box<dyn DmaAllocator>>,
+        sram: (u64, u64),
+        r: &mut dross_rt::service::Reader,
+        mut storage: impl FnMut(u64, usize) -> Option<DmaBuffer>,
+    ) -> Option<Self> {
+        let mut kit = Self::with_allocator(mailbox, allocator, sram);
+        kit.ap = u16::try_from(r.u64()?).ok()?;
+        kit.iop = u16::try_from(r.u64()?).ok()?;
+        kit.started = r.u64()?;
+        for word in &mut kit.endpoints {
+            *word = u32::try_from(r.u64()?).ok()?;
+        }
+        let (size, count) = (r.u64()?, r.u64()?);
+        if (size, count) != (u64::MAX, u64::MAX) {
+            kit.syslog_layout = Some((usize::try_from(size).ok()?, usize::try_from(count).ok()?));
+        }
+        for _ in 0..r.u64()? {
+            let (ep, address, size) = (u8::try_from(r.u64()?).ok()?, r.u64()?, r.u64()?);
+            let owned = match r.u64()? {
+                0 => None,
+                1 => {
+                    let (iova, len) = (r.u64()?, usize::try_from(r.u64()?).ok()?);
+                    let buffer = storage(iova, len)?;
+                    (buffer.iova == iova && buffer.len == len).then_some(buffer)?.into()
+                }
+                _ => return None,
+            };
+            kit.buffers.push((ep, address, size, owned));
+        }
+        Some(kit)
     }
     /// The allocator's domain and next free device address, for a restart handoff.
     pub fn space(&self) -> Option<(dross_rt::Handle, u64)> {
