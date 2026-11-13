@@ -45,6 +45,7 @@ const CMD_RUN: u32 = 1;
 const CMD_RESET: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
 const STS_HALTED: u32 = 1;
+const STS_EVENT_INTERRUPT: u32 = 1 << 3;
 const STS_NOT_READY: u32 = 1 << 11;
 
 const PORT_CONNECTED: u32 = 1;
@@ -290,6 +291,12 @@ impl Xhci {
     }
 
     /// The next event, if the controller has posted one.
+    /// Clears the event interrupt in USBSTS and the interrupter's pending bit, in the order of Linux's xhci_irq.
+    fn rearm(&self) {
+        self.opw(USBSTS, STS_EVENT_INTERRUPT);
+        self.m.write32(self.rt + 0x20, 0b11);
+    }
+
     fn poll_event(&mut self) -> Option<Trb> {
         if let Some((last, longest)) = &mut self.attach_gap {
             let now = sys::clock();
@@ -336,8 +343,8 @@ impl Xhci {
                 return None;
             }
             if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
-            // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
-            self.m.write32(self.rt + 0x20, 0b11);
+            // Clear what is pending, then wait for the next interrupt (or poll every 10 ms).
+            self.rearm();
             let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
@@ -1441,7 +1448,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
             network.poll(&x);
             x.network = Some(network);
         }
-        x.m.write32(x.rt + 0x20, 0b11);
+        x.rearm();
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
         let _ = x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100)));
@@ -1498,8 +1505,7 @@ impl Native {
             self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.repeat();}
-        self.x.opw(USBSTS,8);
-        self.x.m.write32(self.x.rt+0x20,3);
+        self.x.rearm();
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
