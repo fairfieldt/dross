@@ -27,6 +27,9 @@ struct Hardware {
     status_time: Option<u64>,
     ack_time: Option<u64>,
     receive_time: Option<u64>,
+    /// 16-bit register addresses: reads are five TX words, writes four.
+    wide: bool,
+    wide_values: Vec<(u16, u8)>,
 }
 impl Fake {
     fn new() -> Self {
@@ -52,6 +55,8 @@ impl Fake {
             status_time: None,
             ack_time: None,
             receive_time: None,
+            wide: false,
+            wide_values: Vec::new(),
         })))
     }
     fn tx(&self) -> Vec<u32> {
@@ -78,13 +83,14 @@ impl Registers for Fake {
             i2c::SLAVE_ADDRESS_CONTROL => h.slave_address_control,
             i2c::XFSTA => 0,
             i2c::STATUS => {
-                if h.tx.len() == 4 {
+                let (read, write) = if h.wide { (5, 4) } else { (4, 3) };
+                if h.tx.len() == read {
                     if let Some(now) = h.status_time.take() {
                         h.now = now;
                     }
                 }
-                let written = h.tx.len() == 3 && h.tx[2] & (i2c::STOP | i2c::READ) == i2c::STOP;
-                if (h.tx.len() == 4 || written) && h.waits >= h.delay {
+                let written = h.tx.len() == write && h.tx[write - 1] & (i2c::STOP | i2c::READ) == i2c::STOP;
+                if (h.tx.len() == read || written) && h.waits >= h.delay {
                     if let Some(status) = h.completion {
                         h.status = status;
                     }
@@ -126,18 +132,25 @@ impl Registers for Fake {
                     }
                 }
                 h.status = (h.status & !value) | i2c::TX_EMPTY;
-                if value == i2c::ENDED && h.tx.len() == 3 {
+                if value == i2c::ENDED && h.tx.len() == if h.wide { 4 } else { 3 } {
                     h.tx.clear();
                 }
             }
             i2c::TX => {
                 h.tx.push(value);
-                if h.tx.len() == 3 && value & (i2c::STOP | i2c::READ) == i2c::STOP {
+                let (read, write) = if h.wide { (5, 4) } else { (4, 3) };
+                if h.tx.len() == write && value & (i2c::STOP | i2c::READ) == i2c::STOP {
                     h.waits = 0;
                     h.status = i2c::BUSY;
                     return Ok(());
                 }
-                if h.tx.len() == 4 {
+                if h.wide && h.tx.len() == read {
+                    let register = (h.tx[1] << 8 | h.tx[2]) as u16;
+                    let Some(&(_, v)) = h.wide_values.iter().find(|(r, _)| *r == register) else { return Err(()) };
+                    h.received.push_back(v as u32);
+                    h.waits = 0;
+                    h.status = i2c::BUSY;
+                } else if !h.wide && h.tx.len() == read {
                     let i = match h.tx[1] {
                         0 => 0,
                         0x7f => 1,
@@ -565,4 +578,44 @@ fn a_nacked_write_poisons_the_bus() {
     fake.0.borrow_mut().completion = Some(i2c::ENDED | (1 << 21));
     assert_eq!(c.write_byte(0x38, 1, 1).unwrap_err().kind, Kind::Nack);
     assert!(c.poisoned());
+}
+
+#[test]
+fn sixteen_bit_registers_send_the_high_byte_first() {
+    let fake = Fake::new();
+    fake.0.borrow_mut().wide = true;
+    fake.0.borrow_mut().wide_values = std::vec![(0x73fe, 0xa1)];
+    let mut c = ready(Bus::I2c3, fake.clone());
+    let a = (jack::ADDRESS as u32) << 1;
+    assert_eq!(c.read_byte16(jack::ADDRESS, 0x73fe).unwrap(), 0xa1);
+    assert_eq!(fake.tx(), [0x100 | a, 0x73, 0xfe, 0x101 | a, 0x601]);
+    fake.0.borrow_mut().writes.clear();
+    c.write_byte16(jack::ADDRESS, 0x1234, 0x56).unwrap();
+    assert_eq!(fake.tx(), [0x100 | a, 0x12, 0x34, 0x200 | 0x56]);
+    assert!(!c.poisoned());
+}
+#[test]
+fn only_i2c3_reaches_the_headphone_codec() {
+    assert!(Bus::I2c3.admits(jack::ADDRESS) && !Bus::I2c1.admits(jack::ADDRESS));
+    let fake = Fake::new();
+    let mut c = ready(Bus::I2c1, fake.clone());
+    assert_eq!(c.read_byte16(jack::ADDRESS, 0).unwrap_err().kind, Kind::Address);
+    assert!(fake.tx().is_empty());
+}
+#[test]
+fn cs42l84_is_identified_by_its_packed_device_id_and_revision() {
+    assert_eq!(jack::device_id([0x42, 0xa8, 0x40]), jack::CHIP_ID);
+    let fake = Fake::new();
+    fake.0.borrow_mut().wide = true;
+    fake.0.borrow_mut().wide_values = std::vec![(0, 0x42), (1, 0xa8), (2, 0x4b), (0x73fe, 0xa1)];
+    let mut c = ready(Bus::I2c3, fake.clone());
+    assert_eq!(jack::identify(&mut c), Ok(jack::Identity { devid: 0x42a84, revision: 0xa1 }));
+    let a = (jack::ADDRESS as u32) << 1;
+    let writes: Vec<_> = fake.tx().chunks(5).map(|w| w[0] == 0x100 | a && w[3] == 0x101 | a).collect();
+    assert_eq!(writes, [true; 4]);
+    let fake = Fake::new();
+    fake.0.borrow_mut().wide = true;
+    fake.0.borrow_mut().wide_values = std::vec![(0, 0x42), (1, 0xa5), (2, 0x40)];
+    let mut c = ready(Bus::I2c3, fake);
+    assert_eq!(jack::identify(&mut c), Err(jack::Error::WrongChip(0x42a54)));
 }

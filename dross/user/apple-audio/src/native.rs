@@ -353,6 +353,14 @@ impl Owner {
                 );
                 continue;
             }
+            if bus == Bus::I2c3 {
+                // Read-only, and first: a NACK poisons the bus for the amplifiers after it.
+                let result = crate::jack::identify(&mut self.controllers[index]);
+                dross_rt::println!("audio: {bus:?} headphone codec {:#04x} identity {result:x?}", crate::jack::ADDRESS);
+                if self.controllers[index].poisoned() {
+                    continue;
+                }
+            }
             for address in bus.addresses() {
                 let result = probe::codec(&mut self.controllers[index], address);
                 dross_rt::println!(

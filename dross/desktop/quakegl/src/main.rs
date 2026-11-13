@@ -1,11 +1,11 @@
 //! QuakeSpasm in an Oscar window. The engine is unchanged: it renders with desktop OpenGL through Mesa, and calls SDL 2
 //! for everything else. `platform/gl.c` gives it a context and copies each frame to the window's native Memory.
-//! Bootstrap: `window`, and values `width` and `height`. The argument `-basedir` says where the player's data is.
-#[path = "../../quake/src/bin/oscar-quake/platform.rs"]
-mod platform;
-// The same SDL audio as oscar-quake: the engine's platform/sdl.c calls it, and an `audio` stream from the launcher gives sound.
+//! Bootstrap: `window`, and values `width` and `height`; `audio`, a stream from the launcher, gives it sound. The
+//! argument `-basedir` says where the player's data is.
 #[path = "../../quake/src/bin/oscar-quake/audio.rs"]
 mod audio;
+#[path = "../../quake/src/bin/oscar-quake/platform.rs"]
+mod platform;
 
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::Window;
