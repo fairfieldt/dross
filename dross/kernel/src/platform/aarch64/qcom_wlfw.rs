@@ -963,6 +963,13 @@ pub(crate) use modem::{open as qrtr_open, receive as qrtr_receive, send as qrtr_
 #[path = "qcom_rfsa_buffer.rs"]
 pub(crate) mod rfsa;
 
+/// One file request's window: begin, the payload copy (a read's data is written into the shared memory and read back,
+/// in 64 KiB pieces with an ownership check before and after each), end. Linux rmtfs has no such window; the modem's own
+/// timeout is the only one there.
+const FILE_REQUEST_NS: u64 = 250_000_000;
+/// Requests that use at least this much of their window say how much, so the margin is measured, not guessed.
+const FILE_REQUEST_REPORT_NS: u64 = 10_000_000;
+
 /// The file service sees only Uncertain; say which shared-memory access failed, why, and how much of the request's
 /// 250 ms was left.
 fn shared_failure(op: &str, offset: usize, bytes: usize, deadline: u64, error: Error) -> wlan::Error {
@@ -974,7 +981,7 @@ impl wlan::file_service::Memory for Scoped<'_> {
     fn begin(&mut self) -> wlan::Result<()> {
         self.check()?;
         let deadline = crate::time::now_ns()
-            .saturating_add(250_000_000)
+            .saturating_add(FILE_REQUEST_NS)
             .min(self.deadline);
         self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
@@ -1004,8 +1011,14 @@ impl wlan::file_service::Memory for Scoped<'_> {
     }
     fn end(&mut self) -> wlan::Result<()> {
         let deadline = self.file_deadline.take().ok_or(wlan::Error::Uncertain)?;
-        self.rfsa
+        let result = self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
-            .map_err(|e| shared_failure("end", 0, 0, deadline, e))
+            .map_err(|e| shared_failure("end", 0, 0, deadline, e));
+        // Used = window - what is left; an upper bound only when the discovery deadline clipped the window.
+        let used = FILE_REQUEST_NS.saturating_sub(deadline.saturating_sub(crate::time::now_ns()));
+        if used >= FILE_REQUEST_REPORT_NS {
+            crate::println!("qcom-wlfw: file request used {} us of {} us", used / 1000, FILE_REQUEST_NS / 1000);
+        }
+        result
     }
 }
