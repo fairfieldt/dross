@@ -96,7 +96,21 @@ pub mod sys {
     /// setup: no MSA ranges, no firmware, no handshake. MODEM_SERVE, QRTR_OPEN,
     /// QRTR_SEND and QRTR_RECV are called on the link this returns.
     pub const MODEM_ATTACH: u64 = 136;
-    // 137-143 are held for the Wi-Fi path's own calls (scan, association).
+    /// (Bluetooth PowerLease WRITE,0,0,0,0,0). The OnePlus 6 Bluetooth UART,
+    /// GENI serial engine 6 of QUP wrapper 0, under this process's held
+    /// Bluetooth clock profile. Stage 2 (phone/plans/bluetooth.md): one fixed
+    /// read-only inventory of the engine, its clock generator and its pins,
+    /// printed on the console; returns the verdict word. No register, divider,
+    /// rate or pin operand. Numbers 137-140 are provisional.
+    pub const UART_ATTACH: u64 = 137;
+    /// Reserved: one line state from a fixed list (baud and flow control).
+    /// Refused with NotSupported until stage 3.
+    pub const UART_LINE: u64 = 138;
+    /// Reserved: bounded transmit on an attached UART. NotSupported until stage 3.
+    pub const UART_SEND: u64 = 139;
+    /// Reserved: drain received bytes of an attached UART. NotSupported until stage 3.
+    pub const UART_RECV: u64 = 140;
+    // 141-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 0.5 s, -30 dBFS, 1 kHz speaker test tone over the open APR
     /// channel (OnePlus 6 MAX98927 on QUAT MI2S, lowest gains), then everything
