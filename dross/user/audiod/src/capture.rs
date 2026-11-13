@@ -308,9 +308,11 @@ pub mod server {
     }
     impl Server {
         /// Registers both names on the broker admin connection `admin`, which this takes.
-        pub fn register(admin: Handle, channels: usize) -> Result<Self, Error> {
-            // SAFETY: init moved this channel end to this process alone.
-            let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
+        /// `resumed`: an earlier run of this program registered on the same connection (an init `service`).
+        pub fn register(admin: Handle, channels: usize, resumed: bool) -> Result<Self, Error> {
+            // SAFETY: init gave this channel end to this process alone.
+            let admin = unsafe { OwnedHandle::from_raw(admin) };
+            let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
             let mut providers = Vec::new();
             for (name, kind) in [("microphone", Endpoint::Capture), ("microphone/state", Endpoint::Monitor)] {
                 let (ours, theirs) = Channel::pair()?;

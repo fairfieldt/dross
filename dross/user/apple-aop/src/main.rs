@@ -21,7 +21,9 @@ use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
     pci::{DmaBuffer, DmaSpace},
-    println, sys,
+    println,
+    service::Service,
+    sys,
 };
 dross_rt::main!(main);
 
@@ -404,10 +406,14 @@ impl Aop {
 }
 
 /// Serves capture for the machine's life: the microphones are on exactly while a session captures.
-fn serve(aop: &mut Aop, service: &mut Server) -> ! {
+/// Returns when init asks this run to stop.
+fn serve(aop: &mut Aop, service: &mut Server, supervisor: &Service) {
     let mut samples = Vec::new();
     let mut failed = false;
     loop {
+        if supervisor.stop_requested() {
+            return;
+        }
         service.poll();
         let wanted = service.captures.capturing() > 0;
         if wanted && !aop.streaming {
@@ -537,7 +543,9 @@ fn run(boot: &Bootstrap) -> Result<()> {
     println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
     aop.configure()?;
     println!("aop: microphones configured, off");
-    if boot.value("mode") == Some("check") {
+    let supervisor = Service::from(boot);
+    // The checks run once a boot, not again after each restart.
+    if boot.value("mode") == Some("check") && supervisor.start() <= 1 {
         let ms = boot.value_u64("ms").unwrap_or(2000).min(5000);
         let mut meter = level::Meter::new();
         let start = sys::clock();
@@ -568,23 +576,32 @@ fn run(boot: &Bootstrap) -> Result<()> {
     }
     match boot.handle("services") {
         Some(admin) => {
-            let mut service = Server::register(admin, audio::CHANNELS).map_err(|e| alloc::format!("register: {e:?}"))?;
-            println!("mic: capture service registered");
-            serve(&mut aop, &mut service)
+            let mut service = Server::register(admin, audio::CHANNELS, supervisor.start() > 1).map_err(|e| alloc::format!("register: {e:?}"))?;
+            println!("mic: capture service registered (start {})", supervisor.start());
+            serve(&mut aop, &mut service, &supervisor);
         }
-        None => loop {
-            aop.work()?;
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
-        },
+        None => {
+            while !supervisor.stop_requested() {
+                aop.work()?;
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+            }
+        }
     }
+    // Init asked this run to stop: leave the AOP halted, as the next run expects to find it.
+    let start = sys::clock();
+    aop.shutdown(asc)?;
+    println!("aop: stopped for a restart in {} ms", (sys::clock() - start) / 1_000_000);
+    Ok(())
 }
 
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("AOP bootstrap");
-    if let Err(error) = run(&boot) {
-        println!("aop: stopped: {error}");
+    match run(&boot) {
+        // A clean stop: exit, and init starts the next run with the same grants.
+        Ok(()) => return 0,
+        Err(error) => println!("aop: stopped: {error}"),
     }
-    // The grants stay with this process: nothing else may restart the AOP in this boot.
+    // A failure keeps the grants with this process: the AOP's state is unknown, and nothing else may start it.
     loop {
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
     }

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
+from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
 from firmware import FIRMWARE_SHA256
 
 
@@ -89,7 +89,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
-        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
+        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else []) \
+        + (['channel miccheck2'] if mic_restart else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
@@ -170,6 +171,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if mic_check is not None:
                 line += (' @miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone'
                          ' @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network')
+            if mic_restart:
+                line += ' @miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone'
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
@@ -191,7 +194,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if mic:
                 # The sole AOP owner. The microphones are powered only while a capture session runs.
                 # Moved (@!): the grant has one owner and cannot be duplicated.
-                owner = 'native apple-aop @!hardware/apple-aop=hardware @micadmin=services'
+                owner = 'service apple-aop @hardware/apple-aop=hardware @micadmin=services'
                 if mic_check is not None:
                     # It first measures the microphones itself; then a client does the same through the service,
                     # with the indicator state checked around it. Both log levels and a spectrum and keep no audio.
@@ -199,6 +202,13 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(owner)
                 if mic_check is not None:
                     result.append(f'native mic-service-check @miccheck=view @micdenied=denied %ms={mic_check}')
+                    if mic_restart:
+                        # Then a restart as ship.py --restart does it: the same build shipped, init stops the
+                        # running owner and starts the shipped one, and a second client measures again.
+                        result += ['check /bin/busybox 0 sleep 16', 'check /bin/busybox 0 mkdir -p /tmp/services',
+                                   f'check /bin/busybox 0 cp /{PREFIX}apple-aop /tmp/services/apple-aop',
+                                   'check /bin/busybox 0 sleep 8',
+                                   f'native mic-service-check @miccheck2=view %ms={mic_check}']
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        # With Wi-Fi, also on its address: wired SSH is slow and lossy once Wi-Fi is up

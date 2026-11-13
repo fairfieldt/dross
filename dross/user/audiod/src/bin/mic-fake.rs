@@ -29,7 +29,7 @@ fn main(boot: Handle) -> i32 {
         println!("mic-fake: no services connection");
         return 1;
     };
-    let Ok(mut server) = Server::register(services, CHANNELS) else {
+    let Ok(mut server) = Server::register(services, CHANNELS, false) else {
         println!("mic-fake: register failed");
         return 1;
     };
