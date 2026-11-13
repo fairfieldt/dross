@@ -173,6 +173,37 @@ impl Service {
     pub fn active(&self) -> bool {
         !self.endpoints.is_empty()
     }
+    /// The streams applications opened through the factory, for the next run of
+    /// this driver: their clients keep the same channel across a restart.
+    /// Queued audio is dropped. Init-wired endpoints are init's to give again.
+    fn take_opened(&mut self) -> alloc::vec::Vec<Handle> {
+        let mut taken = alloc::vec::Vec::new();
+        let mut i = 0;
+        while i < self.endpoints.len() {
+            if self.endpoints[i].2 >= 1 << 32 {
+                let (channel, _, key) = self.endpoints.remove(i);
+                self.mixer.close(key);
+                taken.push(channel.into_raw());
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+    /// Streams and the system volume a previous run handed over.
+    fn adopt(&mut self, volume: audiod::stream::Volume, streams: &[Handle]) {
+        self.mixer.volume = volume;
+        for &h in streams {
+            let key = self.next_key;
+            if self.mixer.open(key).is_ok() {
+                self.next_key += 1;
+                // SAFETY: the previous run moved this stream's server end to this process.
+                self.endpoints.push((unsafe { dross_rt::owned::Channel::from_raw(h) }, audiod::stream::Endpoint::Stream, key));
+            } else {
+                let _ = sys::close(h);
+            }
+        }
+    }
     /// Answer every waiting request without blocking.
     pub fn poll(&mut self) {
         use audiod::stream::{self as st, Endpoint, Request};
@@ -342,9 +373,13 @@ impl Owner {
         // stay mapped; otherwise this run creates them.
         let adopted = supervisor.handoff().and_then(|h| handover::adopt(&h, tx_bytes, rx_bytes));
         let (space, tx, rx) = match adopted {
-            Some(parts) => {
-                say("adopted the previous run's DMA domain and buffers");
-                parts
+            Some((space, tx, rx, volume, streams)) => {
+                service.adopt(volume, &streams);
+                dross_rt::println!(
+                    "audio-lease: adopted the previous run's DMA domain and buffers, {} streams, volume {volume:?}",
+                    streams.len()
+                );
+                (space, tx, rx)
             }
             None => {
                 let mut space = match dross_rt::pci::DmaSpace::platform(dma, group, 16384) {
@@ -811,18 +846,20 @@ impl Owner {
             w(admac + ad::chan(ch), ad::CTL, 0);
         }
         say("transport stopped; buffers and domain retained");
-        // No speaker path any more: close every application endpoint so clients
-        // see PeerClosed rather than a service that stops answering.
-        drop(service);
         let _retained = (client, model);
-        // After a protection failure the speakers stay off until init asks for a stop.
+        // A stop hands the applications' streams to the next run. After a protection
+        // failure there is no speaker path: close them so clients see PeerClosed rather
+        // than a service that stops answering, and wait for init to ask for a stop.
+        let streams = if stopping { service.take_opened() } else { alloc::vec::Vec::new() };
+        let volume = service.mixer.volume;
+        drop(service);
         while !stopping {
             sleep(1000);
             stopping = supervisor.stop_requested();
         }
         // Let the last bursts land, then hand the still-mapped domain and buffers on.
         sleep(5);
-        match handover::give(supervisor, &space, &tx, &rx) {
+        match handover::give(supervisor, &space, &tx, &rx, volume, &streams) {
             Ok(()) => say("stopped; DMA domain and buffers handed to the next run"),
             Err(e) => say(&alloc::format!("stopped without a handoff: {e:?}")),
         };
@@ -834,38 +871,57 @@ impl Owner {
 /// and the two buffers, with their device addresses.
 mod handover {
     use dross_rt::{Handle, pci::{DmaBuffer, DmaSpace}, service::{Handoff, Service}, sys};
+    use audiod::stream::Volume;
     use dross_abi::vm;
-    const MAGIC: &[u8; 16] = b"j413-audio-dma-1";
+    extern crate alloc;
+    const MAGIC: &[u8; 16] = b"j413-audio-dma-2";
     const GRANULE: u64 = 16384;
 
-    pub fn encode(next: u64, tx: (u64, u64), rx: (u64, u64)) -> [u8; 56] {
-        let mut b = [0u8; 56];
+    pub fn encode(next: u64, tx: (u64, u64), rx: (u64, u64), volume: Volume) -> [u8; 58] {
+        let mut b = [0u8; 58];
         b[..16].copy_from_slice(MAGIC);
         for (i, v) in [next, tx.0, tx.1, rx.0, rx.1].into_iter().enumerate() {
             b[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
         }
+        b[56] = volume.level;
+        b[57] = volume.muted as u8;
         b
     }
     /// (next, tx iova/len, rx iova/len), if the bytes are this driver's and the sizes match.
-    pub fn decode(b: &[u8], tx_len: u64, rx_len: u64) -> Option<(u64, (u64, u64), (u64, u64))> {
-        if b.len() != 56 || &b[..16] != MAGIC {
+    pub fn decode(b: &[u8], tx_len: u64, rx_len: u64) -> Option<(u64, (u64, u64), (u64, u64), Volume)> {
+        if b.len() != 58 || &b[..16] != MAGIC || b[56] > 100 || b[57] > 1 {
             return None;
         }
+        let volume = Volume { level: b[56], muted: b[57] == 1 };
         let v = |i: usize| u64::from_le_bytes(b[16 + 8 * i..24 + 8 * i].try_into().unwrap());
         let (next, tx, rx) = (v(0), (v(1), v(2)), (v(3), v(4)));
-        (tx.1 == tx_len.next_multiple_of(GRANULE) && rx.1 == rx_len.next_multiple_of(GRANULE)).then_some((next, tx, rx))
+        (tx.1 == tx_len.next_multiple_of(GRANULE) && rx.1 == rx_len.next_multiple_of(GRANULE)).then_some((next, tx, rx, volume))
     }
-    pub fn give(s: &Service, space: &DmaSpace, tx: &DmaBuffer, rx: &DmaBuffer) -> Result<(), dross_abi::Error> {
-        let bytes = encode(space.next(), (tx.iova, tx.len as u64), (rx.iova, rx.len as u64));
-        s.stopped(&bytes, &[space.domain(), tx.mem, rx.mem])
+    pub fn give(
+        s: &Service,
+        space: &DmaSpace,
+        tx: &DmaBuffer,
+        rx: &DmaBuffer,
+        volume: Volume,
+        streams: &[Handle],
+    ) -> Result<(), dross_abi::Error> {
+        let bytes = encode(space.next(), (tx.iova, tx.len as u64), (rx.iova, rx.len as u64), volume);
+        let mut handles = alloc::vec![space.domain(), tx.mem, rx.mem];
+        handles.extend_from_slice(streams);
+        s.stopped(&bytes, &handles)
     }
-    pub fn adopt(h: &Handoff, tx_bytes: usize, rx_bytes: usize) -> Option<(DmaSpace, DmaBuffer, DmaBuffer)> {
-        let (next, tx, rx) = decode(&h.bytes, tx_bytes as u64, rx_bytes as u64)?;
-        let [domain, tx_mem, rx_mem] = h.handles[..] else { return None };
+    /// The domain and buffers, then the system volume and the applications' streams.
+    pub fn adopt(
+        h: &Handoff,
+        tx_bytes: usize,
+        rx_bytes: usize,
+    ) -> Option<(DmaSpace, DmaBuffer, DmaBuffer, Volume, alloc::vec::Vec<Handle>)> {
+        let (next, tx, rx, volume) = decode(&h.bytes, tx_bytes as u64, rx_bytes as u64)?;
+        let [domain, tx_mem, rx_mem, ref streams @ ..] = h.handles[..] else { return None };
         let view = |mem: Handle, (iova, len): (u64, u64)| {
             let ptr = sys::vm_map(mem, 0, len, 0, vm::READ | vm::WRITE).ok()?;
             Some(DmaBuffer { mem, domain, ptr, iova, len: len as usize })
         };
-        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?))
+        Some((DmaSpace::adopt(domain, GRANULE, next).ok()?, view(tx_mem, tx)?, view(rx_mem, rx)?, volume, streams.to_vec()))
     }
 }
