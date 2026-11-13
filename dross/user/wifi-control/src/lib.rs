@@ -7,6 +7,9 @@ pub mod profile;
 pub mod service;
 pub mod wire;
 pub mod store;
+pub mod client;
+pub mod server;
+pub mod fake;
 
 use alloc::vec::Vec;
 
