@@ -9,7 +9,11 @@
 //! both functions, starts Wi-Fi's firmware and publishes `powered`; the others
 //! wait in `wait_powered` and then restart their firmware.
 use core::sync::atomic::{AtomicU32, Ordering};
-use dross_rt::sys;
+use dross_rt::{sync::Mutex, sys};
+
+/// Re-applies a function's link-level setup (BARs, COMMAND, RID2SID, root
+/// window) after a power cycle: `(config, port, root)` page addresses; false on failure.
+pub type Restore = fn(config: u64, port: u64, root: u64) -> bool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Function {
@@ -31,13 +35,31 @@ pub struct ChipPower {
     quiesced: AtomicU32,
     /// The generation whose power-on has finished, or 0 while off.
     powered: AtomicU32,
+    /// Bluetooth's setup and its writable config page, once it has started.
+    restore: Mutex<Option<(Restore, u64)>>,
 }
 
 // The Bluetooth thread (m2/bluetooth) uses the function side.
 #[allow(dead_code)]
 impl ChipPower {
     pub const fn new() -> Self {
-        Self { wanted: AtomicU32::new(0), generation: AtomicU32::new(1), quiesced: AtomicU32::new(0), powered: AtomicU32::new(1) }
+        Self {
+            wanted: AtomicU32::new(0),
+            generation: AtomicU32::new(1),
+            quiesced: AtomicU32::new(0),
+            powered: AtomicU32::new(1),
+            restore: Mutex::new(None),
+        }
+    }
+    /// After its first set-up: what the owner calls to set the function up
+    /// again after a power cycle, before Wi-Fi's firmware starts.
+    pub fn on_restore(&self, restore: Restore, config: u64) {
+        *self.restore.lock() = Some((restore, config));
+    }
+    /// Owner: run the registered set-ups. False if one failed.
+    pub fn restore(&self, port: u64, root: u64) -> bool {
+        let registered = *self.restore.lock();
+        registered.is_none_or(|(restore, config)| restore(config, port, root))
     }
     pub fn set_wanted(&self, function: Function, on: bool) {
         if on {

@@ -472,6 +472,10 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         }
         // SAFETY: the owned Wi-Fi ECAM page; memory decode and bus mastering.
         unsafe { command_store(self.config + 4, 6) };
+        // Bluetooth's set-up after Wi-Fi's, so the root window covers both.
+        if !CHIP.restore(self.port, self.root) {
+            println!("apple-pcie-link: Wi-Fi power on: Bluetooth set-up failed");
+        }
         // The chip was off: nothing reads the region, and the driver starts from zero.
         // SAFETY: the owned DMA mapping, DMA_BYTES long.
         unsafe { core::ptr::write_bytes(self.dma as *mut u8, 0, DMA_BYTES as usize) };
