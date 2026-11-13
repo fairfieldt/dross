@@ -18,24 +18,36 @@ fn main(handle: Handle) -> i32 {
     use oscar_location_control::{fake::Fake, server::Server, service::Controller};
     use phone_modemd::modem::Modem;
     let Ok(boot) = Bootstrap::read(handle) else { return 1 };
-    let Some(services) = boot.handle("services") else {
+    let services = boot.handle("services");
+    let fake = boot.value("backend") == Some("fake");
+    // The UFS lease and Apps/UFS domain before anything that can wait or fail: the USB console's bank goes beside
+    // that domain, and dwc3d waits for it only a few seconds. Should the service not come up, the process stays,
+    // and the domain with it.
+    let modem = (!fake).then(|| Modem::new(boot));
+    let keep = || -> ! {
+        println!("modemd: location unavailable; the process stays for the USB console's sake");
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    };
+    let Some(services) = services else {
         println!("modemd: no services grant");
-        return 1;
+        return if fake { 1 } else { keep() };
     };
     // SAFETY: the bootstrap handed this process the handle; nothing else owns it.
     let Ok(mut server) = Server::register(unsafe { OwnedHandle::from_raw(services) }) else {
         println!("modemd: location/control not registered");
-        return 1;
+        return if fake { 1 } else { keep() };
     };
-    if boot.value("backend") == Some("fake") {
+    let Some(modem) = modem else {
         println!("modemd: serving the fake location backend");
         let mut controller = Controller::new(Fake::new(8_000_000_000, Some(40_000_000_000)));
         loop {
             server.poll(&mut controller);
             thread::sleep(Duration::from_nanos(20_000_000));
         }
-    }
-    let mut controller = Controller::new(Modem::new(boot));
+    };
+    let mut controller = Controller::new(modem);
     loop {
         server.poll(&mut controller);
         let busy = controller.backend().pump(sys::clock());
