@@ -31,6 +31,10 @@ pub(super) struct Desktop {
     pub selected: usize,
     pub modifier: u8,
     pub minute: Option<u64>,
+    /// Seconds on the OS wall clock, in UTC, as last told.
+    pub seconds: Option<u64>,
+    /// Where the clock is read. None shows UTC.
+    pub zone: Option<crate::timezone::Zone>,
     pub icons: Vec<(Client, AppIcon)>,
     /// Status icons by number, in that order from the left. Only what a machine has is here.
     pub tray: Vec<(u32, alloc::sync::Arc<Canvas>)>,
@@ -189,9 +193,21 @@ impl Server {
             .saturating_sub(if self.text_seat.mobile { 0 } else { TASKBAR_H })
     }
 
-    /// Seconds on the OS wall clock. None means the platform has no valid wall clock.
+    /// The time zone the taskbar's clock shows, by its IANA name, summer time included. False, changing nothing, for
+    /// a name that isn't one. Until this is called the clock shows UTC.
+    pub fn set_time_zone(&mut self, name: &str) -> bool {
+        let Some(zone) = crate::timezone::zone(name) else { return false };
+        self.desktop.zone = Some(zone);
+        self.set_wall_time(self.desktop.seconds);
+        true
+    }
+    /// Seconds on the OS wall clock, in UTC. None means the platform has no valid wall clock.
     pub fn set_wall_time(&mut self, seconds: Option<u64>) {
-        let minute = seconds.map(|s| s / 60);
+        self.desktop.seconds = seconds;
+        let minute = seconds.map(|s| {
+            let offset = self.desktop.zone.map_or(0, |zone| zone.offset_at(s as i64));
+            (s as i64 + offset as i64).div_euclid(60).rem_euclid(24 * 60) as u64
+        });
         if self.desktop.minute != minute {
             self.desktop.minute = minute;
             self.damage_desktop();

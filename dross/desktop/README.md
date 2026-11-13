@@ -46,7 +46,7 @@ external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
 
 The desktop taskbar uses the existing theme, has a tray of status icons on the left, and shows the OS wall clock
-in UTC on the right (or `--:--` when unavailable). Mobile profiles keep their existing navigation. Shared windows
+on the right in local time (or `--:--` when unavailable): `core/src/timezone.rs` holds each zone's current rule, summer time included, the default is America/Los_Angeles, and `%timezone=` on `oscar-session` names another. Mobile profiles keep their existing navigation. Shared windows
 that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
 trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
 

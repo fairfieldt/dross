@@ -1,5 +1,5 @@
 use crate::{idle, read};
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
@@ -436,6 +436,8 @@ pub const TRAY_ICON: &[u8] = b"ICON";
 pub const TRAY_CONNECT: &[u8] = b"CONN";
 /// What the tray's program hears when an icon is pressed: then the icon's number (u32).
 pub const TRAY_PRESSED: &[u8] = b"PRES";
+/// Then the IANA name of the time zone the clock shows from now on, as the desktop's setting says.
+pub const TRAY_ZONE: &[u8] = b"ZONE";
 const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
 /// What the holder of the optional `screenshot` channel sends for a picture of the screen, and what the answer starts
 /// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
@@ -447,12 +449,14 @@ pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
 /// What a tray message asks for.
 enum TrayRequest {
     Icon(u32, Option<Canvas>),
+    Zone(String),
     Connect,
 }
 /// Anything else is not what the tray's program sends, and ends its channel.
 fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
     match (bytes.len(), handles) {
         (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
+        (5..=68, 0) if bytes[..4] == *TRAY_ZONE => Some(TrayRequest::Zone(String::from(core::str::from_utf8(&bytes[4..]).ok()?))),
         (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
             let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
             let icon = if bytes.len() == 8 {
@@ -1033,6 +1037,10 @@ fn run_common(
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
     }
+    // `timezone`, an IANA name, until the desktop's own setting says another.
+    if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
+        server.set_time_zone(oscar_desktop::timezone::DEFAULT);
+    }
     let screenshot = b.handle("screenshot");
     if let Some(channel) = screenshot {
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
@@ -1196,6 +1204,10 @@ fn run_common(
                     Ok((n, count)) => match tray_request(&bytes[..n], count) {
                         Some(TrayRequest::Icon(id, icon)) => {
                             let _ = server.set_tray_icon(id, icon);
+                        }
+                        Some(TrayRequest::Zone(name)) => {
+                            // A name this build doesn't know leaves the clock as it was.
+                            let _ = server.set_time_zone(&name);
                         }
                         Some(TrayRequest::Connect) => {
                             let id = next_connection;
@@ -1582,6 +1594,10 @@ mod seat_tests {
         assert!(tray_request(TRAY_CONNECT, 0).is_none());
         assert!(tray_request(b"", 0).is_none());
         assert!(tray_request(TRAY_PRESSED, 0).is_none());
+        assert!(matches!(tray_request(b"ZONEEurope/London", 0), Some(TrayRequest::Zone(name)) if name == "Europe/London"));
+        assert!(tray_request(b"ZONE", 0).is_none());
+        assert!(tray_request(b"ZONE\xff", 0).is_none());
+        assert!(tray_request(b"ZONEEurope/London", 1).is_none());
     }
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {

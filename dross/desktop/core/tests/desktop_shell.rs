@@ -429,3 +429,41 @@ fn tray_panels_open_above_the_tray_without_a_taskbar_button() {
     let later = create(&mut s, 2, "Later");
     assert_ne!(s.window_rect(later).unwrap().0, 4);
 }
+
+#[test]
+fn the_clock_shows_local_time_with_summer_time() {
+    let mut s = Server::new(640, 480).unwrap();
+    let clock = |s: &mut Server| {
+        let mut canvas = Canvas::new(640, 480).unwrap();
+        s.paint_reference(&mut canvas);
+        canvas.pixels()[(480 - 27) * 640 + 572..(480 - 3) * 640].to_vec()
+    };
+    // 2026-11-13 01:59 UTC, the moment a run on hallow showed 01:59 at 17:59 in California.
+    let moment = 1_794_535_140;
+    s.set_wall_time(Some(moment));
+    let utc = clock(&mut s);
+    assert!(s.set_time_zone("America/Los_Angeles"));
+    let pacific = clock(&mut s);
+    assert_ne!(utc, pacific);
+    consistent(&mut s);
+    // 17:59 Pacific standard time is the same reading as 17:59 UTC.
+    let mut other = Server::new(640, 480).unwrap();
+    other.set_wall_time(Some(moment - 8 * 3600));
+    assert_eq!(clock(&mut other), pacific);
+    // In July the same zone is seven hours behind.
+    let july = 1_782_907_140; // 2026-07-01 11:59 UTC
+    s.set_wall_time(Some(july));
+    other.set_wall_time(Some(july - 7 * 3600));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    // A name that isn't a zone changes nothing; a new zone applies at once, without waiting for the next minute.
+    assert!(!s.set_time_zone("Mars/Olympus"));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    assert!(s.set_time_zone("Asia/Kolkata"));
+    other.set_wall_time(Some(july + 5 * 3600 + 1800));
+    assert_eq!(clock(&mut s), clock(&mut other));
+    consistent(&mut s);
+    // No wall clock, no time, whatever the zone.
+    s.set_wall_time(None);
+    other.set_wall_time(None);
+    assert_eq!(clock(&mut s), clock(&mut other));
+}
