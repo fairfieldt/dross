@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::addr::{Address, AddressKind, Peer};
 use crate::att::{self, AttributeData, ErrorResponse, Uuid};
+use crate::discovery::{Device, Table};
 use crate::hci::{
     self, BufferSize, Command, ConnectionParameters, Event, LeBufferSize, LeConnectionComplete, LocalVersion,
     PacketType, ScanParameters, status,
@@ -84,6 +85,34 @@ impl ScanConfig {
     }
 }
 
+/// Device discovery: an active LE scan, then a BR/EDR inquiry. Either part may be left out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveryConfig {
+    /// LE_Scan_Interval and LE_Scan_Window, 0.625 ms units.
+    pub interval: u16,
+    pub window: u16,
+    /// Length of the LE scan, up to [`MAX_TIMEOUT_MS`]; 0 for none.
+    pub le_ms: u32,
+    /// Send scan requests, so names in scan responses are seen. Uses the random address if one is
+    /// set, else the public one.
+    pub active: bool,
+    /// Inquiry_Length in 1.28 s units, up to 0x30; 0 for no inquiry.
+    pub inquiry_length: u8,
+}
+
+impl DiscoveryConfig {
+    /// 5 s of active LE scanning, then a 5.12 s inquiry.
+    pub fn new() -> Self {
+        DiscoveryConfig { interval: 0x0060, window: 0x0030, le_ms: 5000, active: true, inquiry_length: 4 }
+    }
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A connection as central to one peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectConfig {
@@ -124,6 +153,15 @@ pub enum Step {
     Read,
     Disconnect,
     DisconnectionComplete,
+    DiscoveryEventMask,
+    DiscoveryScanParameters,
+    DiscoveryScanEnable,
+    DiscoveryScanning,
+    DiscoveryScanDisable,
+    InquiryMode,
+    Inquiry,
+    Inquiring,
+    InquiryCancel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,6 +217,12 @@ pub enum HostEvent {
     Ready(ControllerInfo),
     RandomAddressSet,
     ScanComplete(ScanSummary),
+    /// Device discovery ended. `dropped` counts devices beyond [`crate::discovery::MAX_DEVICES`]. A
+    /// part the controller refused is reported by a [`HostEvent::Failed`] before this.
+    DiscoveryComplete {
+        devices: Vec<Device>,
+        dropped: u32,
+    },
     Connected(Connection),
     /// The ATT_MTU now in use.
     MtuExchanged {
@@ -249,6 +293,7 @@ enum Phase {
     Ready,
     SetAddress,
     Scan(ScanPhase),
+    Discover(DiscoverPhase),
     Connect(ConnectPhase),
     Connected,
     /// `None` until Disconnect's Command Status, then the deadline for Disconnection Complete.
@@ -262,6 +307,22 @@ enum ScanPhase {
     Enable,
     Running { until: Millis },
     Disable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiscoverPhase {
+    /// A command of the sequence is outstanding.
+    Command,
+    LeRunning { until: Millis },
+    /// Inquiry accepted; Inquiry Complete or the deadline ends it.
+    Inquiring { deadline: Millis },
+}
+
+struct DiscoverRun {
+    config: DiscoveryConfig,
+    table: Table,
+    /// Reports are taken from LE scan enable to disable, and from Inquiry to its end.
+    listening: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -327,6 +388,7 @@ pub struct Host {
     random_address: Option<Address>,
     pending_address: Option<Address>,
     scan: Option<ScanRun>,
+    discover: Option<DiscoverRun>,
     connect: Option<ConnectRun>,
     link: Option<Link>,
     acl_out: Vec<Vec<u8>>,
@@ -348,6 +410,7 @@ impl Host {
             random_address: None,
             pending_address: None,
             scan: None,
+            discover: None,
             connect: None,
             link: None,
             acl_out: Vec::new(),
@@ -449,6 +512,100 @@ impl Host {
         Ok(())
     }
 
+    /// Finds nearby devices: an LE scan for [`DiscoveryConfig::le_ms`], then an inquiry. Ends in
+    /// [`HostEvent::DiscoveryComplete`]. Connects to nothing.
+    pub fn start_discovery(&mut self, now: Millis, config: DiscoveryConfig) -> Result<(), Error> {
+        self.require_ready()?;
+        if config.le_ms > MAX_TIMEOUT_MS || config.inquiry_length > 0x30 || (config.le_ms == 0 && config.inquiry_length == 0)
+        {
+            return Err(Error::InvalidParameter);
+        }
+        if config.le_ms != 0 {
+            self.discovery_scan_parameters(&config).validate()?;
+        }
+        self.discover = Some(DiscoverRun { config, table: Table::default(), listening: false });
+        self.phase = Phase::Discover(DiscoverPhase::Command);
+        self.queue(now, Step::DiscoveryEventMask, Command::SetEventMask(hci::DISCOVERY_EVENT_MASK));
+        Ok(())
+    }
+
+    fn discovery_scan_parameters(&self, config: &DiscoveryConfig) -> Command {
+        let own_address = if self.random_address.is_some() { AddressKind::Random } else { AddressKind::Public };
+        let p = ScanParameters { interval: config.interval, window: config.window, own_address };
+        if config.active { Command::LeSetActiveScanParameters(p) } else { Command::LeSetScanParameters(p) }
+    }
+
+    /// The inquiry part, or the end if there is none.
+    fn discovery_inquiry(&mut self, now: Millis) {
+        match self.discover.as_ref().map(|d| d.config.inquiry_length) {
+            Some(0) | None => self.discovery_finish(),
+            Some(_) => self.queue(now, Step::InquiryMode, Command::WriteInquiryMode(2)),
+        }
+    }
+
+    fn discovery_finish(&mut self) {
+        self.phase = Phase::Ready;
+        if let Some(run) = self.discover.take() {
+            let dropped = run.table.dropped;
+            self.events.push(HostEvent::DiscoveryComplete { devices: run.table.finish(), dropped });
+        }
+    }
+
+    fn discovery_result(&mut self, now: Millis, step: Step, r: Result<&[u8], FailureKind>) {
+        if !matches!(self.phase, Phase::Discover(_)) {
+            return;
+        }
+        let Some(config) = self.discover.as_ref().map(|d| d.config) else { return };
+        let listen = |host: &mut Self, on: bool| {
+            if let Some(d) = host.discover.as_mut() {
+                d.listening = on;
+            }
+        };
+        match (step, r) {
+            (Step::DiscoveryEventMask, Ok(_)) if config.le_ms != 0 => {
+                let cmd = self.discovery_scan_parameters(&config);
+                self.queue(now, Step::DiscoveryScanParameters, cmd);
+            }
+            (Step::DiscoveryEventMask, Ok(_)) => self.discovery_inquiry(now),
+            (Step::DiscoveryScanParameters, Ok(_)) => {
+                // Reports can arrive before the command's own completion.
+                listen(self, true);
+                self.queue(now, Step::DiscoveryScanEnable, Command::LeSetScanEnable(true));
+            }
+            (Step::DiscoveryScanEnable, Ok(_)) => {
+                self.phase = Phase::Discover(DiscoverPhase::LeRunning { until: now.saturating_add(config.le_ms as u64) });
+            }
+            (Step::DiscoveryScanDisable, Ok(_)) => {
+                listen(self, false);
+                self.discovery_inquiry(now);
+            }
+            // Still scanning, as far as anyone knows.
+            (Step::DiscoveryScanDisable, Err(k)) => self.broken(step, k),
+            (Step::InquiryMode, Ok(_)) => {
+                listen(self, true);
+                self.queue(now, Step::Inquiry, Command::Inquiry { length: config.inquiry_length });
+            }
+            (Step::Inquiry, Ok(_)) => {
+                // Inquiry_Length x 1.28 s, and time for Inquiry Complete to arrive.
+                let deadline = now.saturating_add(config.inquiry_length as u64 * 1280 + 2000);
+                self.phase = Phase::Discover(DiscoverPhase::Inquiring { deadline });
+            }
+            // Any status: an error means the inquiry had already ended.
+            (Step::InquiryCancel, _) => self.discovery_finish(),
+            // A refused LE part still leaves the inquiry; a refused inquiry leaves what LE found.
+            (Step::DiscoveryScanParameters | Step::DiscoveryScanEnable, Err(k)) => {
+                listen(self, false);
+                self.fail(step, k);
+                self.discovery_inquiry(now);
+            }
+            (_, Err(k)) => {
+                self.fail(step, k);
+                self.discovery_finish();
+            }
+            _ => {}
+        }
+    }
+
     /// Connects as central to the peer with own address type random; needs
     /// [`Host::set_random_address`] first. Ends in [`HostEvent::Connected`] or a failure at
     /// [`Step::ConnectionComplete`] (status, or timeout after LE_Create_Connection_Cancel).
@@ -546,6 +703,8 @@ impl Host {
         }
         match self.phase {
             Phase::Scan(ScanPhase::Running { until }) => add(until),
+            Phase::Discover(DiscoverPhase::LeRunning { until }) => add(until),
+            Phase::Discover(DiscoverPhase::Inquiring { deadline }) => add(deadline),
             Phase::Connect(ConnectPhase::Waiting) => {
                 if let Some(c) = &self.connect {
                     add(c.deadline)
@@ -576,6 +735,14 @@ impl Host {
             Phase::Scan(ScanPhase::Running { until }) if now >= until => {
                 self.phase = Phase::Scan(ScanPhase::Disable);
                 self.queue(now, Step::ScanDisable, Command::LeSetScanEnable(false));
+            }
+            Phase::Discover(DiscoverPhase::LeRunning { until }) if now >= until => {
+                self.phase = Phase::Discover(DiscoverPhase::Command);
+                self.queue(now, Step::DiscoveryScanDisable, Command::LeSetScanEnable(false));
+            }
+            Phase::Discover(DiscoverPhase::Inquiring { deadline }) if now >= deadline => {
+                self.phase = Phase::Discover(DiscoverPhase::Command);
+                self.queue(now, Step::InquiryCancel, Command::InquiryCancel);
             }
             Phase::Connect(ConnectPhase::Waiting) if self.connect.as_ref().is_some_and(|c| now >= c.deadline) => {
                 self.phase = Phase::Connect(ConnectPhase::Cancel);
@@ -678,10 +845,33 @@ impl Host {
                 }
             }
             Event::LeConnectionComplete(c) => self.on_connection_complete(now, c),
-            Event::LeAdvertisingReport(reports) => match self.scan_stats() {
-                Some(s) => s.add(&reports),
-                None => self.counters.unexpected_events += 1,
-            },
+            Event::LeAdvertisingReport(reports) => {
+                if let Some(d) = self.discover.as_mut().filter(|d| d.listening) {
+                    d.table.add_le(&reports);
+                } else if let Some(s) = self.scan_stats() {
+                    s.add(&reports);
+                } else {
+                    self.counters.unexpected_events += 1;
+                }
+            }
+            Event::Other { code: hci::event_code::INQUIRY_COMPLETE, .. }
+                if matches!(self.phase, Phase::Discover(DiscoverPhase::Inquiring { .. })) =>
+            {
+                self.discovery_finish()
+            }
+            Event::Other {
+                code:
+                    code @ (hci::event_code::INQUIRY_RESULT
+                    | hci::event_code::INQUIRY_RESULT_WITH_RSSI
+                    | hci::event_code::EXTENDED_INQUIRY_RESULT),
+                params,
+            } if self.discover.as_ref().is_some_and(|d| d.listening) => {
+                if let Some(d) = self.discover.as_mut()
+                    && !d.table.add_inquiry(code, params)
+                {
+                    self.counters.malformed_events += 1;
+                }
+            }
             Event::Vendor(p) => self.events.push(HostEvent::Vendor(p.to_vec())),
             Event::LeMeta { .. } | Event::Other { .. } => self.counters.unexpected_events += 1,
         }
@@ -738,6 +928,7 @@ impl Host {
     fn clear(&mut self) {
         self.cmds.clear();
         self.scan = None;
+        self.discover = None;
         self.connect = None;
         self.link = None;
         self.acl_out.clear();
@@ -785,6 +976,8 @@ impl Host {
         }
         match self.phase {
             Phase::Scan(_) => Step::Scanning,
+            Phase::Discover(DiscoverPhase::Inquiring { .. }) => Step::Inquiring,
+            Phase::Discover(_) => Step::DiscoveryScanning,
             Phase::Connect(_) => Step::ConnectionComplete,
             Phase::Connected => self.link.as_ref().and_then(|l| l.att).map_or(Step::Connected, |a| a.step),
             Phase::Disconnecting(_) => Step::DisconnectionComplete,
@@ -843,6 +1036,13 @@ impl Host {
                     self.broken(step, k);
                 }
             }
+            Step::DiscoveryEventMask
+            | Step::DiscoveryScanParameters
+            | Step::DiscoveryScanEnable
+            | Step::DiscoveryScanDisable
+            | Step::InquiryMode
+            | Step::Inquiry
+            | Step::InquiryCancel => self.discovery_result(now, step, r),
             Step::SetRandomAddress => {
                 let address = self.pending_address.take();
                 self.phase = Phase::Ready;
