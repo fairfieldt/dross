@@ -22,6 +22,8 @@ mod cache;
 
 #[cfg(feature = "native")]
 pub mod native;
+#[cfg(all(feature = "native", target_arch = "aarch64"))]
+pub mod inventory;
 
 #[cfg(test)]
 mod fake;

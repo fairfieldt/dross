@@ -5,7 +5,12 @@
 //! With no `ethernet` channel it is the console: an ACM serial port carrying the kernel log, until the boot clock reaches
 //! `usb-until-ms`, then it takes itself off the bus and exits. Every step names itself on the screen before it runs, and a
 //! failure names the step.
-use crate::console::{Console, Source, kmsg_line};
+//!
+//! `%ufs-check=nv-inventory` (with the UFS grants and `resource/qcom-ufs-regs`) runs ufsd's LUN5 GPT report in this
+//! process once the console is up, on the Apps/UFS domain installed here, so its lines reach the host even if it fails.
+//! Another process cannot do it: the UFS lease, and with it that domain, stays with the process that first took it.
+use crate::console::{Console, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
 use crate::gadget::Driver;
 use crate::oeth::{Channel, ChannelError, Front};
@@ -37,6 +42,18 @@ const STEP_MS: u64 = 500;
 struct Region {
     base: u64,
     length: u64,
+}
+
+/// The UFS lease and Apps/UFS domain kept for a side check. Never dropped: the domain must outlive any DMA it was given.
+struct Ufs {
+    _lease: Handle,
+    space: DmaSpace,
+}
+
+/// A side check left the UFS controller possibly owning DMA memory: the process must stay until reset.
+static RETAIN: AtomicBool = AtomicBool::new(false);
+pub fn retain_until_reset() -> bool {
+    RETAIN.load(Ordering::Acquire)
 }
 
 impl Region {
@@ -161,32 +178,6 @@ fn milliseconds() -> u64 {
     sys::clock() / 1_000_000
 }
 
-/// How long to wait for another process's Apps/UFS domain, such as a UFS checker started beside the console.
-const BANK_WAIT_MS: u64 = 5000;
-
-/// The controller's private bank. It goes beside the Apps/UFS domain, and the kernel answers Busy until that domain is
-/// installed. When another process installs it (this one was given no UFS grants), ask again for a bounded time.
-fn usb_bank(usb_dma: Handle, group: u64, wait: bool) -> Result<DmaSpace, Error> {
-    let until = milliseconds() + if wait { BANK_WAIT_MS } else { 0 };
-    let mut said = false;
-    loop {
-        match DmaSpace::platform(usb_dma, group, 4096) {
-            Ok(space) => return Ok(space),
-            Err(dross_rt::abi::Error::Busy) if milliseconds() < until => {
-                if !said {
-                    println!("usb: waiting for the Apps/UFS domain");
-                    said = true;
-                }
-                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
-            }
-            Err(error) => {
-                println!("usb: SMMU bank {error:?}");
-                return Err(Error::Power("USB SMMU bank"));
-            }
-        }
-    }
-}
-
 /// Names the step, runs it, and on failure says which step and why.
 fn step<T>(name: &str, result: Result<T, Error>) -> Result<T, Error> {
     result.inspect_err(|error| println!("usb: FAIL at {name}: {error:?}"))
@@ -197,14 +188,25 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
 }
 
 /// Everything up to Run/Stop: leases, SMMU bank, memory, wrapper, attach and PHY.
-fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma>, Error> {
+fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDma>, Option<Ufs>), Error> {
     let table = step(
         "PHY sequence",
         boot.value("qcom-usb-phy-seq").and_then(PhyTable::parse).ok_or(Error::Power("qcom-usb-phy-seq")),
     )?;
     // The Apps/UFS domain first, if this process is the one to install it: the USB bank goes beside it.
-    let ufs_here = boot.handle("resource/qcom-ufs-power").is_some();
+    let mut ufs = None;
     if let (Some(power), Some(dma), Some(group)) =
+        (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
+        && boot.value("ufs-check").is_some()
+    {
+        // Kept, with its domain, for the side check after Run/Stop.
+        let lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
+        let space = step(
+            "Apps SMMU domain",
+            DmaSpace::platform(dma, group, 4096).map_err(|_| Error::Power("Apps SMMU domain")),
+        )?;
+        ufs = Some(Ufs { _lease: lease, space });
+    } else if let (Some(power), Some(dma), Some(group)) =
         (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
     {
         let _lease = step("UFS power", sys::platform_power_acquire(power).map_err(|_| Error::Power("UFS power")))?;
@@ -226,7 +228,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", usb_bank(usb_dma, group, !ufs_here))?;
+    let mut space = step("USB SMMU bank", DmaSpace::platform(usb_dma, group, 4096).map_err(|_| Error::Power("USB SMMU bank")))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);
@@ -237,7 +239,29 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
     let pll = step("PHY", qcom::phy_up(&mut phy, &table))?;
     let (dsts, id) = driver.core_status();
     println!("usb: lease ok id={id:08x} dsts={dsts:08x} pll={pll:x} tune1={:02x}", table.tune1().unwrap_or(0));
-    Ok(driver)
+    Ok((driver, ufs))
+}
+
+/// The side check named by `ufs-check`, on the domain this process installed. It blocks the console for its length
+/// (bounded by ufsd's own request and whole-operation limits); its lines wait in the kernel log and go out after it.
+fn side_check(boot: &Bootstrap, ufs: &mut Ufs, started: u64) {
+    let name = boot.value("ufs-check").unwrap_or("");
+    println!("usb: UFS check {name} begins t={}ms", milliseconds() - started);
+    if name != "nv-inventory" {
+        println!("usb: UFS check {name}: unknown; nothing run");
+        return;
+    }
+    let outcome = match ufsd::native::Registers::sdm845(boot) {
+        Ok(registers) => ufsd::inventory::lun5(registers, &mut ufs.space),
+        Err(error) => {
+            println!("usb: UFS check: power/MMIO refused {error:?}");
+            ufsd::inventory::Outcome::Incomplete
+        }
+    };
+    if outcome == ufsd::inventory::Outcome::Retain {
+        RETAIN.store(true, Ordering::Release);
+    }
+    println!("usb: UFS check {name} ends {outcome:?} t={}ms", milliseconds() - started);
 }
 
 /// The console when given `resource/system`, the network when given an `ethernet` channel, both in one composite device
@@ -258,7 +282,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     // Until the kernel has taken a first session step, the boot's own 13 s is all there is.
     let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
-    let mut driver = bring_up(boot, identity)?;
+    let (mut driver, mut ufs) = bring_up(boot, identity)?;
+    let mut side_checked = ufs.is_none();
     // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
     let mut log = system.map(|system| KernelLog { system, cursor: 0, record: alloc::vec![0; 16 << 10] });
     let mut console = Console::new();
@@ -334,6 +359,15 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
                     opened = true;
                     println!("usb: host opened the console t={}ms", milliseconds() - started);
                 }
+                if side_check_due(side_checked, true, opened, milliseconds() - started) {
+                    side_checked = true;
+                    if !opened {
+                        println!("usb: no host after {SIDE_CHECK_FALLBACK_MS} ms; the UFS check runs anyway");
+                    }
+                    if let Some(ufs) = ufs.as_mut() {
+                        side_check(boot, ufs, started);
+                    }
+                }
                 if network.is_some() && linked != driver.link().up {
                     linked = !linked;
                     println!("usb: network link {} t={}ms", if linked { "up" } else { "down" }, milliseconds() - started);
@@ -352,6 +386,8 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
             Err(error) => break Err(error),
         }
     };
+    // The domain outlives this process's DMA: never close it here (the USB bank's space is kept the same way).
+    core::mem::forget(ufs);
     let net = driver.counters_of(Class::Ecm).unwrap_or_default();
     let net_line = alloc::format!(
         "frames from the host {} ({} bad), to the host {} ({} lost)",
