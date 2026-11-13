@@ -138,11 +138,13 @@ def configuration(board, probe_ms, bluetooth=False):
         # The sensor after the screen is up, as the window check ordered them.
         'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
         f'%session-ms={session_ms}',
-        # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps.
-        'native phone-buttonsd @keys=keys ' + ' '.join(f'@{name}={name}' for name in KEYS)
+        # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps. It and
+        # the battery reader are init services (DRIVER-RESTART.md): ship.py --restart NAME replaces either on the
+        # running phone, and init starts either again if it exits.
+        'service phone-buttonsd @keys=keys ' + ' '.join(f'@{name}={name}' for name in KEYS)
         + f' %session-ms={session_ms} %guard-steps=0',
         'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
-        'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
+        'service oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
         # The shell is up by here whatever the network does. Then SSH, for a host on the cable.
         'wait netready 5000',
         'native tcp6-relay @tcp6=network %port=22',
