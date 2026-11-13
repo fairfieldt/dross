@@ -116,7 +116,10 @@ fn main(handle: Handle) -> i32 {
     // A GPS image (capture-rfsa-image.py --gps-seconds) talks to the location
     // service on the same session instead of starting WLAN.
     if let Some(ms) = boot.value_u64("gps-serve-ms") {
-        let code = gps::run(session, ms);
+        // %gps-epoch-s=$boot-epoch and %gps-time-unc-ms: inject UTC once the
+        // session runs, as the image's pack time plus uptime.
+        let time = boot.value_u64("gps-epoch-s").zip(boot.value_u64("gps-time-unc-ms"));
+        let code = gps::run(session, ms, time);
         println!("RMTFS GPS {code} elapsed_ns={}", sys::clock().saturating_sub(start));
         return code;
     }
@@ -151,12 +154,13 @@ mod gps {
     use qcom_loc::{
         ids,
         messages::Event,
+        nmea::{self, Sentence, Talker},
         session::{Client, Config, Output, Report, Step},
     };
     use wcn3990::qrtr::{Address, Packet, Server};
 
     /// The longest exchange an image may ask for; the boot has 60 s from modem start.
-    const SERVE_MAX_MS: u64 = 20_000;
+    const SERVE_MAX_MS: u64 = 25_000;
     const STEP_NS: u64 = 20_000_000;
     const STATUS_EVERY_NS: u64 = 3_000_000_000;
     const PAGE: u64 = 4096;
@@ -184,6 +188,72 @@ mod gps {
         unknown: u32,
         undecoded: u32,
         failed: bool,
+        /// From the NMEA stream, for this status period: satellites in view per
+        /// constellation (GP, GL, GA, GB), the distinct satellites with a C/N0,
+        /// the strongest C/N0, and the most satellites a GSA said were used.
+        in_view: [u8; 4],
+        heard: Vec<(u8, u16, u8)>,
+        used: u8,
+        /// The same over the whole run.
+        in_view_max: u8,
+        heard_max: usize,
+        snr_nmea_max: u8,
+        used_max: u8,
+        modem_time: bool,
+        injected: Option<bool>,
+    }
+
+    fn talker(t: Talker) -> Option<u8> {
+        Some(match t {
+            Talker::Gp => 0,
+            Talker::Gl => 1,
+            Talker::Ga => 2,
+            Talker::Gb => 3,
+            _ => return None,
+        })
+    }
+
+    /// Satellites, signal and the modem's time of day from one NMEA message.
+    /// Positions in GGA/RMC are never read.
+    fn sentences(text: &str, seen: &mut Seen, t: u64) {
+        for line in nmea::lines(text) {
+            match nmea::parse(line) {
+                Ok(Sentence::Gsv(who, g)) => {
+                    let Some(i) = talker(who) else { continue };
+                    seen.in_view[i as usize] = g.in_view;
+                    for sat in &g.satellites[..usize::from(g.count).min(4)] {
+                        if let Some(snr) = sat.snr_dbhz.filter(|s| *s > 0) {
+                            match seen.heard.iter_mut().find(|h| h.0 == i && h.1 == sat.prn) {
+                                Some(h) => h.2 = h.2.max(snr),
+                                None => seen.heard.push((i, sat.prn, snr)),
+                            }
+                            seen.snr_nmea_max = seen.snr_nmea_max.max(snr);
+                        }
+                    }
+                    let total: u8 = seen.in_view.iter().fold(0u8, |a, b| a.saturating_add(*b));
+                    seen.in_view_max = seen.in_view_max.max(total);
+                    seen.heard_max = seen.heard_max.max(seen.heard.len());
+                }
+                Ok(Sentence::Gsa(_, a)) => {
+                    seen.used = seen.used.max(a.used_count);
+                    seen.used_max = seen.used_max.max(a.used_count);
+                }
+                Ok(Sentence::Rmc(_, r)) if !seen.modem_time => {
+                    if let Some(time) = r.time {
+                        seen.modem_time = true;
+                        println!(
+                            "gps: modem time {:02}:{:02}:{:02} valid={} date={} t={t}ms",
+                            time.hour,
+                            time.minute,
+                            time.second,
+                            r.valid,
+                            r.date.is_some()
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     struct Port {
@@ -241,6 +311,10 @@ mod gps {
                     seen.failed = true;
                 }
                 Report::Restarted => println!("gps: service restarted t={t}ms"),
+                Report::Injected { id, result } => {
+                    println!("gps: injected {id:#06x} {result:?} t={t}ms");
+                    seen.injected = Some(result.is_ok());
+                }
                 Report::Undecoded(u) => {
                     if seen.undecoded == 0 {
                         println!("gps: undecoded id={:?} len={} {:?}", u.id, u.length, u.error);
@@ -278,6 +352,7 @@ mod gps {
                             seen.first_nmea = Some(kind);
                         }
                         seen.nmea += 1;
+                        sentences(text, seen, t);
                     }
                     Event::Engine(state) => {
                         seen.engine = Some(state);
@@ -352,8 +427,8 @@ mod gps {
         sys::modem_serve(session, STEP_NS).inspect_err(|e| println!("gps: serve {e:?}"))
     }
 
-    pub fn run(session: Handle, ms: u64) -> i32 {
-        match exchange(session, ms) {
+    pub fn run(session: Handle, ms: u64, time: Option<(u64, u64)>) -> i32 {
+        match exchange(session, ms, time) {
             Ok(code) => code,
             Err(e) => {
                 println!("gps: FAIL {e:?}");
@@ -362,7 +437,7 @@ mod gps {
         }
     }
 
-    fn exchange(session: Handle, ms: u64) -> Result<i32, Error> {
+    fn exchange(session: Handle, ms: u64, time: Option<(u64, u64)>) -> Result<i32, Error> {
         if ms == 0 || ms > SERVE_MAX_MS {
             return Err(Error::InvalidArgs);
         }
@@ -397,18 +472,38 @@ mod gps {
             drain(&port, &mut client, &mut seen, started)?;
             let out = client.tick(clock_ms()).map_err(|_| Error::InvalidArgs)?;
             handle(&port, out, &mut seen, started)?;
+            if let Some((epoch_s, unc_ms)) = time
+                && seen.injected.is_none()
+                && client.step() == Step::Running
+                && !client.busy()
+            {
+                // Wall time is the pack time plus time since the kernel started.
+                let utc_ms = epoch_s.saturating_mul(1000).saturating_add(sys::clock() / 1_000_000);
+                let unc = u32::try_from(unc_ms).unwrap_or(u32::MAX);
+                println!("gps: injecting time unc={}s", unc / 1000);
+                seen.injected = Some(false);
+                match client.inject_time(utc_ms, unc, clock_ms()) {
+                    Ok(out) => handle(&port, out, &mut seen, started)?,
+                    Err(e) => println!("gps: time not injected {e:?}"),
+                }
+            }
             if sys::clock() >= status_at {
                 status_at += STATUS_EVERY_NS;
                 println!(
-                    "gps: t={}s {:?} sv={}/{} max={:.0}dBHz nmea={} pos={}",
+                    "gps: t={}s {:?} view={} heard={} max={}dBHz used={} sv={}/{} nmea={} pos={}",
                     sys::clock().saturating_sub(started) / 1_000_000_000,
                     client.step(),
+                    seen.in_view.iter().map(|v| *v as u32).sum::<u32>(),
+                    seen.heard.len(),
+                    seen.heard.iter().map(|h| h.2).max().unwrap_or(0),
+                    seen.used,
                     seen.sv_tracked,
                     seen.sv_last,
-                    seen.snr_max,
                     seen.nmea,
                     seen.positions
                 );
+                seen.heard.clear();
+                seen.used = 0;
             }
             thread::sleep(Duration::from_nanos(5_000_000));
         }
@@ -433,6 +528,15 @@ mod gps {
             seen.lock,
             seen.engine,
             seen.fix
+        );
+        println!(
+            "gps: nmea view<={} heard<={} max={}dBHz used<={} time={} injected={:?}",
+            seen.in_view_max,
+            seen.heard_max,
+            seen.snr_nmea_max,
+            seen.used_max,
+            seen.modem_time,
+            seen.injected
         );
         println!(
             "gps: sv={}/{} max={:.0}dBHz reports={} nmea={} first={:?} pos={} status={:?} undecoded={} asks={:?}",

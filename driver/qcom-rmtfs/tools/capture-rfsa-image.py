@@ -6,12 +6,17 @@ p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.ad
 for name in ['mba','bundle','wlan','stock','mainline']:p.add_argument('--'+name,type=Path,required=True)
 # Directory of the vendor bdwlan.* files named in driver/wcn3990/BOARD-DATA.json.
 p.add_argument('--board-dir',type=Path,required=True)
-# A GPS image: after discovery, the location service's first exchange for N s
-# (1-15) instead of WLAN start; modem serve steps may pet for N+2 s. Absent: the
-# Wi-Fi gate image, unchanged.
+# A GPS image: after discovery, the location service's exchange for N s (1-25)
+# instead of WLAN start; modem serve steps may pet for N+2 s, which keeps the
+# worst case (a hang at the last pet, then the 18 s bite) under 60 s from modem
+# start. Absent: the Wi-Fi gate image, unchanged.
 p.add_argument('--gps-seconds',type=int)
+# With --gps-seconds: inject UTC as pack time plus uptime, with this uncertainty.
+# The image must then be booted within that long of the build.
+p.add_argument('--gps-time-unc-seconds',type=int)
 a=p.parse_args()
-if a.gps_seconds is not None and not 1<=a.gps_seconds<=15:p.error('--gps-seconds must be 1-15')
+if a.gps_seconds is not None and not 1<=a.gps_seconds<=25:p.error('--gps-seconds must be 1-25')
+if a.gps_time_unc_seconds is not None and(a.gps_seconds is None or not 1<=a.gps_time_unc_seconds<=86400):p.error('--gps-time-unc-seconds needs --gps-seconds and 1-86400')
 r=Path(__file__).resolve().parents[3];out=a.out.resolve();record=a.record.resolve()
 if out.exists()or record.exists():raise SystemExit('Fresh output/record required; never replace accepted artifacts')
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
@@ -54,7 +59,8 @@ input_before={k:describe(f)for k,f in inputs.items()};out.mkdir(parents=True)
 for key,name in [('mba','mba.mbn'),('bundle','modem.bundle'),('wlan','wlanmdsp.mbn'),('stock','stock-input.dtb'),('mainline','mainline-input.dtb')]:shutil.copyfile(inputs[key],out/name)
 args=['@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher','%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema','%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes','@resource/qcom-ufs-power=resource/qcom-ufs-power','@resource/qcom-ufs-regs=resource/qcom-ufs-regs','@resource/qcom-ufs-dma=resource/qcom-ufs-dma','%qcom-ufs-dma-group=$qcom-ufs-dma-group','%qcom-ufs-dma-granule=$qcom-ufs-dma-granule','@resource/qcom-mss-power=resource/qcom-mss-power','@resource/qcom-mss-start=resource/qcom-mss-start','@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery','@module/mba=firmware/mba','@module/modem=firmware/modem-bundle','@module/wlan=firmware/wlanmdsp','@module/bdwlan=firmware/bdwlan']
 gps=[] if a.gps_seconds is None else ['%gps-serve-ms='+str(a.gps_seconds*1000)]
-(out/'input.conf').write_text(('check-timeout 25000' if a.gps_seconds is None else 'check-timeout 40000')+'\nnative-check rfsa 0 '+' '.join(args+gps)+'\nsleep 5000\nreboot\n')
+if a.gps_time_unc_seconds is not None:gps+=['%gps-epoch-s=$boot-epoch','%gps-time-unc-ms='+str(a.gps_time_unc_seconds*1000)]
+(out/'input.conf').write_text(('check-timeout 25000' if a.gps_seconds is None else 'check-timeout 45000')+'\nnative-check rfsa 0 '+' '.join(args+gps)+'\nsleep 5000\nreboot\n')
 env=dict(os.environ,CARGO_NET_OFFLINE='true',CARGO_TARGET_DIR=str(out/'cargo'));commands=[];began=time.time_ns()
 with(out/'build.log').open('w')as log:
  def run(cmd):commands.append(cmd);subprocess.run(cmd,cwd=r/'dross',env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
