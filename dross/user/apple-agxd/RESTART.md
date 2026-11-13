@@ -20,6 +20,17 @@ Every firmware buffer is a `dma_private_buffer_create` allocation. The kernel pi
 private-DMA list until agxd reclaims it (kernel/src/physical_dma.rs), whether or not a handle is open, so the
 firmware never reads freed memory, even after a crash.
 
+## CPU addresses and handles
+
+Block CPU addresses are copied everywhere: Buffers, the graph, RTKit's `DmaBuffer`s, queue infos. So agxd maps
+every firmware block (`NativeMemory::allocate`) into a fixed window of its own address space, at the next free
+address there, instead of wherever `vm_map` puts it. The next run maps each handed-over block at the same
+address; `vm_map` with an address maps exactly there and never replaces a range. Every recorded CPU address
+stays valid, and nothing in the handoff needs rewriting. If any address is taken, the adoption fails.
+
+A Block's memory handle is used only to reclaim it and for RTKit's `DmaBuffer`. Handles get new numbers in
+the next run, so NativeMemory keeps them by physical address and the copies are looked up there.
+
 ## Stop
 
 On `service/stop`:
