@@ -1,4 +1,4 @@
-//! Linux-compat windowd adapter using native OSCR channels and Vulkan/RADV.
+//! Linux-compat windowd adapter using native OSCR channels and the platform's Vulkan driver.
 //! A supplied scanout capability imports native staging memory and page-flips;
 //! otherwise completed graphics copy to the firmware framebuffer.
 #[cfg(not(target_os = "dross"))]
@@ -13,9 +13,7 @@ fn main() {
         dross_c_runtime::link();
         dross_rt::sys::log("windowd: C runtime initialized\n");
     }
-    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
-    let b = dross_native_mesa::take_bootstrap().expect("windowd bootstrap");
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     let b = dross_native_vulkan::take_bootstrap().expect("windowd bootstrap");
     #[cfg(not(target_os = "dross"))]
     let b = {
@@ -23,8 +21,6 @@ fn main() {
         let _ = sys::close(Handle(1));
         b
     };
-    #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
-    dross_native_mesa::initialize(&b).expect("native compositor GPU connection");
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     {
         dross_rt::sys::log("windowd: bootstrap received\n");
@@ -34,7 +30,7 @@ fn main() {
         assert!(b.handle("power").is_none(), "TU runtime power handoff is not qualified");
         assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
     }
-    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    #[cfg(target_os = "dross")]
     dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
     let width = b
         .value_u64("width")

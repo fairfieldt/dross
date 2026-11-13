@@ -36,6 +36,8 @@ fn main() {
                 "--dross-arch=aarch64",
                 "-O2",
                 "-fno-lto",
+                // Also linked into the Honeykrisp driver module.
+                "-fPIC",
                 "-D_GNU_SOURCE",
                 "-Wall",
                 "-Wextra",

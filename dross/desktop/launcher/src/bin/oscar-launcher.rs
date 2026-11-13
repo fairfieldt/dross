@@ -64,6 +64,8 @@ struct Entry {
     helper: Option<&'static str>,
     /// It gets its own playback stream, when the launcher has the audio service.
     audio: bool,
+    /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
+    folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
@@ -84,11 +86,13 @@ const ENTRIES: &[Entry] = &[
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
         services: &[], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
         services: &[LOCATION], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "terminal",
@@ -100,6 +104,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "notepad",
@@ -111,6 +116,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "six",
@@ -122,6 +128,7 @@ const ENTRIES: &[Entry] = &[
         services: &[SOURCE],
         helper: Some("six-run"),
         audio: false,
+        folder: None,
     },
     Entry {
         command: "scrawl",
@@ -133,6 +140,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "oscar chat",
@@ -144,6 +152,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "doom",
@@ -155,17 +164,21 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
+    // vkQuake, native, on the Vulkan driver module the platform grants, with the player's data, saves and settings in
+    // the folder Quake of their files: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
         name: m::quake,
         size: (960, 600),
-        environment: Environment::Linux,
-        gpu: false,
+        environment: Environment::Native,
+        gpu: true,
         services: &[],
         helper: None,
         audio: true,
+        folder: Some("Quake"),
     },
     Entry {
         command: "quake-wgpu",
@@ -177,6 +190,7 @@ const ENTRIES: &[Entry] = &[
         services: &[ASSETS, DATAGRAM],
         helper: None,
         audio: false,
+        folder: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -190,6 +204,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: true,
+        folder: None,
     },
     Entry {
         command: "lichess",
@@ -201,6 +216,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "webb3",
@@ -212,6 +228,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES, NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "python",
@@ -223,6 +240,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "controls",
@@ -234,6 +252,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -248,6 +267,7 @@ struct App {
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
     audio: bool,
+    folder: Option<String>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -261,6 +281,7 @@ impl App {
             services: entry.services.to_vec(),
             helper: entry.helper,
             audio: entry.audio,
+            folder: entry.folder.map(String::from),
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -293,6 +314,7 @@ impl App {
                 .collect(),
             helper,
             audio: line.reach.contains(&Reach::Audio),
+            folder: line.folder,
         }
     }
 }
@@ -521,6 +543,23 @@ impl Desktop<'_> {
         Some(memory)
     }
 
+    /// The Vulkan driver module for a GPU program it starts, without write access: one shipped as
+    /// `bin/VERSION/NAME`, where `vulkan-driver` names it (`vulkan-honeykrisp`), so a new driver applies to the
+    /// next program started, otherwise its own granted one. None if it has neither.
+    fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let b = self.b;
+        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+            .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
+            && let Some(memory) = self.shipped(name)
+        {
+            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let _ = sys::close(memory);
+            println!("launcher: the shipped {name}");
+            return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
+        }
+        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
     /// A file from the `programs` service, if it's there.
     fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
         let until = || Deadline::from_now(Duration::from_secs(35));
@@ -690,7 +729,10 @@ impl Desktop<'_> {
         }
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
+            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
+            }
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -779,6 +821,36 @@ impl Desktop<'_> {
 
     /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
     /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    /// `folder`, at the root of the user's files, made if it isn't there, as a directory capability for one program:
+    /// writable where the user's files are. None without a files service, or where it can't be made or opened.
+    fn user_folder(&mut self, folder: &str) -> Option<OwnedHandle> {
+        if !oscar_launcher::folder_name(folder) {
+            return None;
+        }
+        let broker = self.services.as_mut()?;
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let opened = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                // On a read-only disk only an existing folder can be opened, and only for reading.
+                match root.create_directory(folder, until) {
+                    Ok(()) | Err(FileError::Exists) => {}
+                    Err(error) => println!("launcher: folder {folder}: {error:?}"),
+                }
+                root.open_directory_endpoint(folder, true, until)
+                    .or_else(|_| root.open_directory_endpoint(folder, false, until))
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match opened {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                println!("launcher: folder {folder}: {error}");
+                None
+            }
+        }
+    }
+
     fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
@@ -875,6 +947,11 @@ impl Desktop<'_> {
             let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                owners.push(driver);
+            }
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
@@ -957,7 +1034,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -965,6 +1042,21 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                renderer.push(driver);
+            }
+        }
+        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
+        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
+        if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
+            boot = boot.handle("files", directory.as_handle().as_raw());
+            if graphics.native_agx {
+                renderer.push(directory);
+            } else {
+                let _ = directory.into_raw();
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;

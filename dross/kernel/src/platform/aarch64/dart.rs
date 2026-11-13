@@ -368,9 +368,13 @@ impl Domain {
         LegacyDomain::new_platform(device).map(|d|Self(DomainKind::Legacy(d)))
     }
     pub fn retained_pcie(&self)->bool{matches!(self.0,DomainKind::Pcie(_))}
-    pub fn authorize(&self,p:&crate::process::Process)->Result<(),Error>{match &self.0{DomainKind::Legacy(_)=>Ok(()),DomainKind::Pcie(v)=>v.authorize(p)}}
+    /// A PCIe View handed to `p` by a driver's earlier run passes to it (owner.rs `adopt`).
+    fn adopt(&self,p:&crate::process::Process){
+        if let DomainKind::Pcie(v)=&self.0{let current=crate::sched::current_process();if core::ptr::eq(Arc::as_ptr(&current),p){v.adopt(&current)}}
+    }
+    pub fn authorize(&self,p:&crate::process::Process)->Result<(),Error>{self.adopt(p);match &self.0{DomainKind::Legacy(_)=>Ok(()),DomainKind::Pcie(v)=>v.authorize(p)}}
     pub fn attach(&self,bdf:u16)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.attach(bdf),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
-    pub fn map_for(&self,p:&crate::process::Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.map(m,o,l,i,f),DomainKind::Pcie(v)=>v.map(p,m,o,l,i,f)}}
+    pub fn map_for(&self,p:&crate::process::Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{self.adopt(p);match &self.0{DomainKind::Legacy(d)=>d.map(m,o,l,i,f),DomainKind::Pcie(v)=>v.map(p,m,o,l,i,f)}}
     pub fn unmap(&self,i:u64,l:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.unmap(i,l),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
     pub fn close_for(&self,p:&crate::process::Process){if let DomainKind::Pcie(v)=&self.0{v.close_for(p)}}
 }

@@ -20,7 +20,13 @@ sys.path.insert(0, str(ROOT / 'aarch64'))
 import guest
 
 # Run 1 exits early and init waits five seconds before run 2; ship only once run 2 runs the built-in program.
-CONF = '''service service-check %exit-first=1
+# A capsule written by another program stands in for a kernel hardware capsule; each start must read it whole.
+# The wait also ends init's early pass, so the service line runs after the capsule is written.
+CONF = '''channel hardware/check
+channel done
+native service-check %write-capsule=1 @hardware/check=capsule @done=done
+wait done 10000
+service service-check %exit-first=1 @hardware/check=capsule
 sleep 8000
 check /bin/busybox 0 sh /ship-service-check.sh
 sleep 9000
@@ -54,7 +60,11 @@ def main():
         machine.close()
     log = machine.output.decode(errors='replace')
     needed = [
+        'service-check: capsule written Ok(())',
         'service-check: start 1, no handoff',
+        'service-check: start 1, capsule "capsule" with 1 handles, page intact',
+        'service-check: start 2, capsule "capsule" with 1 handles, page intact',
+        'service-check: start 3, capsule "capsule" with 1 handles, page intact',
         'service-check: exiting on my own',
         'service service-check: exited with 3',
         'service-check: start 2, no handoff',

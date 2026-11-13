@@ -3,7 +3,8 @@
 //! `nc MACHINE PORT < /dev/null > screen.ppm`. A connection that first sends the line `click X Y` has the pointer's button
 //! pressed and released there, in the picture's own pixels, and gets its picture a moment later: a test's hand on a
 //! machine nobody is at. `tap X Y` does the same and answers only `ok`, and `crop X Y W H` gives only that part of the
-//! screen: both for a network too slow for whole pictures.
+//! screen: both for a network too slow for whole pictures. `open COMMAND` has the launcher start that program, as a tap on
+//! Home would (`echo open quake | nc MACHINE PORT`), and answers `ok`.
 //! Bootstrap: `windowd`, the session's `screenshot` channel; `network`, a listen
 //! grant from the network service (`native/listen`); value `port`. Only test graphs start it.
 #![no_std]
@@ -19,7 +20,7 @@ use dross_rt::{
     protocol::network::{Endpoint, Network, TcpStream, listener_rights, stream_rights},
     sys,
 };
-use oscar_desktop_native::windowd::{SCREENSHOT, SCREENSHOT_CLICK};
+use oscar_desktop_native::windowd::{SCREENSHOT, SCREENSHOT_CLICK, SCREENSHOT_OPEN};
 
 fn soon(seconds: u64) -> Deadline {
     Deadline::from_now(Duration::from_secs(seconds))
@@ -76,6 +77,8 @@ enum Asked {
     /// A press at this place, and whether a picture follows.
     Click(i32, i32, bool),
     Crop(usize, usize, usize, usize),
+    /// A program's command, for the launcher.
+    Open(alloc::string::String),
 }
 /// `click X Y`, `tap X Y` or `crop X Y W H`, if that's what the connection says first. One that says nothing is only
 /// asking for a picture.
@@ -89,6 +92,12 @@ fn asked(stream: &mut TcpStream) -> Option<Asked> {
     match word {
         "click" => Some(Asked::Click(number()?, number()?, true)),
         "tap" => Some(Asked::Click(number()?, number()?, false)),
+        "open" => {
+            let command = words.next()?;
+            (command.len() <= 32 && command.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .then(|| alloc::string::String::from(command))
+                .map(Asked::Open)
+        }
         "crop" => {
             let mut part = || number().and_then(|n| usize::try_from(n).ok());
             Some(Asked::Crop(part()?, part()?, part()?, part()?))
@@ -99,6 +108,15 @@ fn asked(stream: &mut TcpStream) -> Option<Asked> {
 
 fn send(stream: &mut TcpStream, windowd: Handle) -> bool {
     let asked = asked(stream);
+    if let Some(Asked::Open(command)) = &asked {
+        let mut request = SCREENSHOT_OPEN.to_vec();
+        request.extend_from_slice(command.as_bytes());
+        let _ = sys::channel_write(windowd, &request, &[]);
+        println!("screenshot: open {command}");
+        let sent = stream.write_all(b"ok\n", soon(5)).is_ok();
+        let _ = stream.shutdown_send(soon(5));
+        return sent;
+    }
     let crop = match asked {
         Some(Asked::Crop(x, y, w, h)) => Some((x, y, w, h)),
         _ => None,

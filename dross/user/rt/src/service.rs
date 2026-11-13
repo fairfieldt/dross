@@ -77,3 +77,59 @@ impl Service {
         sys::channel_write(stop, &message, handles)
     }
 }
+
+/// A handoff built in order: numbers, byte strings and handles. `Reader` takes them back in the same order.
+#[derive(Default)]
+pub struct Writer {
+    pub bytes: Vec<u8>,
+    pub handles: Vec<Handle>,
+}
+impl Writer {
+    pub fn u64(&mut self, value: u64) -> &mut Self {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+    pub fn bytes(&mut self, data: &[u8]) -> &mut Self {
+        self.u64(data.len() as u64);
+        self.bytes.extend_from_slice(data);
+        self
+    }
+    /// The handle goes with the handoff; it must carry TRANSFER.
+    pub fn handle(&mut self, handle: Handle) -> &mut Self {
+        self.handles.push(handle);
+        self
+    }
+}
+
+/// Reads a `Writer`'s handoff back. None at any short or missing field: a handoff from another build.
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    handles: &'a [Handle],
+    at: usize,
+    handle: usize,
+}
+impl<'a> Reader<'a> {
+    pub fn new(handoff: &'a Handoff) -> Self {
+        Self { bytes: &handoff.bytes, handles: &handoff.handles, at: 0, handle: 0 }
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        let value = u64::from_le_bytes(self.bytes.get(self.at..self.at + 8)?.try_into().unwrap());
+        self.at += 8;
+        Some(value)
+    }
+    pub fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.u64()?).ok()?;
+        let data = self.bytes.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(data)
+    }
+    pub fn handle(&mut self) -> Option<Handle> {
+        let handle = *self.handles.get(self.handle)?;
+        self.handle += 1;
+        Some(handle)
+    }
+    /// True once every field and handle has been read.
+    pub fn done(&self) -> bool {
+        self.at == self.bytes.len() && self.handle == self.handles.len()
+    }
+}

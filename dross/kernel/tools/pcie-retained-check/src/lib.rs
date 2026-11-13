@@ -37,7 +37,8 @@ pub static OVERLAP:spin::Mutex<Option<(u64,u64)>>=spin::Mutex::new(None);
 pub mod mem{pub fn overlaps_ram(pa:u64,len:u64)->bool{crate::OVERLAP.lock().is_some_and(|(base,size)|pa<base+size&&pa+len>base)}}
 #[path="../../../src/resource.rs"]pub mod resource;
 #[path="../../../src/object.rs"]pub mod object;
-pub mod memory{pub struct Memory;impl Memory{pub fn writable(&self)->bool{false}}}
+pub mod memory{pub struct Memory;impl Memory{pub fn writable(&self)->bool{false}pub fn is_normal_noncached(&self)->bool{false}}}
+#[cfg(not(test))]pub(crate) mod irq{pub struct Interrupt;}
 pub mod timer{pub struct Timer;}
 pub mod events{#[derive(Clone)]pub struct HandleLease;impl HandleLease{pub fn new()->Self{Self}}pub struct EventQueue;}
 pub mod control{pub struct Execution;}
@@ -72,4 +73,4 @@ include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 }
 #[cfg(test)]pub fn allocation_count(f:impl FnOnce())->usize{allocation_probe::count(f)}
 
-#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_progress,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}}
+#[cfg(test)]pub mod platform{pub(crate) use crate::tests::cold_bridge_tests::control_tests::{pcie_cold_deny_request,pcie_cold_deny_progress,pcie_cold_deny_handle_closed};pub fn audio_cutoff_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry)->Result<(),dross_abi::Error>{Ok(())}pub fn sio_admac_deny_handle_closed(_:&alloc::sync::Arc<crate::Process>,_:u32,_:&crate::object::Entry){}pub fn pmgr_handle_closed(_:&crate::Process,_:u32,_:&crate::object::Entry){}}

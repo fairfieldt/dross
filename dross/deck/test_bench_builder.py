@@ -100,6 +100,7 @@ class BenchBuilder(unittest.TestCase):
             put(root / 'desktop/target/quake-musl/bin/oscar-quake', b'quake')
             for name in ['gpud', 'oscar-windowd-gpu']:
                 put(root / 'toolchain/target/build/x86_64-unknown-dross/release' / name)
+            put(root / 'toolchain/target/modules/x86_64/vulkan-radv')
             for name in desktop.FONTS:
                 put(root / 'desktop/fonts' / name)
             put(root / 'desktop/oscar/apps.conf')
