@@ -56,6 +56,11 @@ fn put64(at: *mut u8, offset: usize, value: u64) {
 }
 
 impl Sim {
+    /// On hardware an access to the ISP's registers with its inner power domains off never returns.
+    fn powered(&self, block: Block) {
+        let on = (0..POWER_SETS as u64).all(|i| self.registers.get(&(Block::Power, i * 8)).is_some_and(|w| w >> 4 & 0xf == 0xf));
+        assert!(block == Block::Power || on, "touched {block:?} with the ISP's power domains off");
+    }
     fn new() -> Self {
         Self { next_iova: HEAP_TOP, sensor: 0x558, ..Self::default() }
     }
@@ -216,12 +221,14 @@ impl Sim {
 
 impl Hw for Sim {
     fn read(&mut self, block: Block, offset: u64) -> u32 {
+        self.powered(block);
         match (block, offset) {
             (Block::Control, STATUS) => if self.running || self.never_wfi { 0 } else { 2 },
             _ => self.registers.get(&(block, offset)).copied().unwrap_or(0),
         }
     }
     fn write(&mut self, block: Block, offset: u64, value: u32) {
+        self.powered(block);
         match (block, offset) {
             (Block::Power, at) => {
                 let actual = if self.stuck_power == Some(at) { 0 } else { value & 0xf };
@@ -303,7 +310,7 @@ fn calibration() -> Option<Vec<u8>> {
 }
 
 fn off(engine: &mut Engine<Sim>) {
-    assert!(!engine.running());
+    assert!(!engine.running() && !engine.hw.running);
     assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers[&(Block::Power, i * 8)] & 0xff == 0), "a power domain is on");
     assert!(engine.hw.frames.is_empty() && engine.frames.is_empty());
     assert_eq!(engine.hw.frame_maps, engine.hw.frame_unmaps);
@@ -418,7 +425,7 @@ fn an_unknown_sensor_a_stuck_power_domain_and_a_busy_coprocessor_are_refused() {
     let mut engine = Engine::new(sim, HEAP_TOP, 14, None);
     assert!(engine.session_start(&IMX558[0]).unwrap_err().starts_with("ISP power domain 3 stayed at"));
     engine.session_stop().unwrap();
-    assert!(!engine.running() && engine.hw.commands.is_empty());
+    assert!(!engine.hw.running && engine.hw.commands.is_empty());
 
     let mut sim = Sim::new();
     sim.never_wfi = true;
@@ -434,5 +441,7 @@ fn an_ipc_buffer_away_from_the_heap_top_is_refused_before_the_firmware_starts() 
     sim.next_iova = HEAP_TOP + 0x4000;
     let mut engine = Engine::new(sim, HEAP_TOP, 14, None);
     assert!(engine.session_start(&IMX558[0]).unwrap_err().starts_with("IPC buffer at 0x1004000"));
-    assert!(!engine.running());
+    assert!(!engine.hw.running);
+    engine.session_stop().unwrap();
+    off(&mut engine);
 }

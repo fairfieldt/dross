@@ -239,9 +239,6 @@ mod driver {
             pause, frames: Vec::new() };
         let mut engine = Engine::new(machine, heap_top, boot.value_u64("platform").unwrap_or(0) as u32, calibration);
         engine.firmware_log = boot.value("firmware-log") == Some("1");
-        if engine.running() {
-            return (1, String::from("isp: coprocessor already running; refusing to take it over"));
-        }
         let mut camera = Camera(engine);
         let Some(services) = boot.handle("services") else {
             let count = boot.value_u64("frames").unwrap_or(4).clamp(1, 600) as usize;

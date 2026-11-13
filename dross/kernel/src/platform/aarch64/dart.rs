@@ -132,9 +132,12 @@ impl LegacyDomain {
                             if crate::platform::ticks() >= until { return Err(Error::TimedOut); }
                             core::hint::spin_loop();
                         }
-                        crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
                     }
-                    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 { return Err(Error::Busy); }
+                    crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
+                    // The coprocessor's own registers are not read here: they answer only once the driver has
+                    // raised the ISP's inner power domains, and a read before that never returns
+                    // (results/apple-m2/m2-camera/run-3). The driver checks that it is stopped then.
+                    let _ = control;
                 }
             }
             let isp = matches!(group.master, Master::Isp { .. });

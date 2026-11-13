@@ -114,6 +114,9 @@ pub struct Engine<H: Hw> {
     calibration_iova: u64,
     /// The preset being streamed.
     pub streaming: Option<Preset>,
+    /// The ISP's inner power domains are up: only then do the coprocessor's registers answer. Touching
+    /// them before never returns on hardware.
+    powered: bool,
     booted: bool,
     identified: bool,
     /// Frames finished in this session.
@@ -126,11 +129,12 @@ impl<H: Hw> Engine<H> {
     pub fn new(hw: H, heap_top: u64, platform: u32, calibration: Option<Vec<u8>>) -> Self {
         Self { hw, heap_top, platform, surfaces: Vec::new(), ipc: None, channels: Vec::new(), command_iova: 0, command_at: 0,
             firmware_log: false, log_lines: 0, meta: Vec::new(), frames: Vec::new(), failed: None, calibration, calibration_iova: 0,
-            streaming: None, booted: false, identified: false, sequence: 0, sessions: 0 }
+            streaming: None, powered: false, booted: false, identified: false, sequence: 0, sessions: 0 }
     }
 
+    /// The coprocessor is running. Known only while the ISP is powered; otherwise it cannot be.
     pub fn running(&mut self) -> bool {
-        self.hw.read(Block::Control, CONTROL) & RUN != 0
+        self.powered && self.hw.read(Block::Control, CONTROL) & RUN != 0
     }
 
     /// One PMGR power-state word: request active or off, as Linux's apple_pmgr_ps_set does.
@@ -522,6 +526,8 @@ impl<H: Hw> Engine<H> {
         self.sessions += 1;
         self.sequence = 0;
         self.power_on()?;
+        self.powered = true;
+        if self.running() { return Err(String::from("coprocessor already running; refusing to take it over")); }
         self.boot()?;
         let booted = self.hw.clock();
         self.identify()?;
@@ -580,10 +586,13 @@ impl<H: Hw> Engine<H> {
                 .and_then(|()| self.wait_gpio(0, MAGIC_READY, "firmware suspend"));
             result = result.and(suspended);
         }
-        self.hw.write(Block::Mbox, MBOX_ENABLE, 0);
-        self.hw.write(Block::Control, CONTROL, 0);
+        if self.powered {
+            self.hw.write(Block::Mbox, MBOX_ENABLE, 0);
+            self.hw.write(Block::Control, CONTROL, 0);
+        }
         let running = self.running();
         let off = self.power_off();
+        self.powered = false;
         self.booted = false;
         self.channels.clear();
         self.failed = None;
