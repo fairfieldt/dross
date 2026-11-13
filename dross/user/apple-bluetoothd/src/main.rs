@@ -36,6 +36,8 @@ use oscar_bluetooth_control::{
 dross_rt::main!(main);
 
 const IDENTITY: u32 = 0x5f71_14e4;
+/// The log reader takes a snapshot about every second.
+const STEP_PAUSE_MS: u64 = 2200;
 const WINDOWS: [(&str, u64, u64); 3] =
     [("btcfg", 0x690101000, 0x1000), ("btbar2", 0x6c2000000, 0x1000000), ("btbar0", 0x6c3000000, 0x100000)];
 
@@ -50,6 +52,14 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     }
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
+/// Announces a bring-up step and waits long enough for the wired log reader to record it, so a
+/// stall or reset in the step still leaves its name (results/apple-m2/bluetooth/run-3 ended with
+/// nothing after the function reset).
+fn step(what: &str) {
+    println!("apple-bluetoothd: step {what}");
+    dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+}
+
 fn send(owner: Handle, operation: u32, argument: u32) -> bool {
     sys::channel_write(owner, &owner::message(operation, argument), &[]).is_ok()
 }
@@ -176,6 +186,9 @@ impl Bus for BluetoothBus {
     fn log(&mut self, args: core::fmt::Arguments<'_>) {
         println!("{args}");
     }
+    fn step(&mut self, what: &str) {
+        step(what);
+    }
 }
 
 /// Halfword configuration store, so adjacent write-one-to-clear status is untouched.
@@ -214,6 +227,7 @@ fn configure(config: u64) -> Result<(), Error> {
         println!("apple-bluetoothd: identity {:#x}", io::read32(config));
         return Err(Error::NotFound);
     }
+    step("function reset");
     // pci_reset_function: a function-level reset where the device offers one.
     let mut at = io::read32(config + 0x34) & 0xfc;
     let mut hops = 0;
@@ -235,11 +249,13 @@ fn configure(config: u64) -> Result<(), Error> {
     if io::read32(config) != IDENTITY {
         return Err(Error::NotFound);
     }
+    step("size and place BARs");
     let bar0_size = place_bar(config, 0x10, BAR0_BUS, WINDOWS[2].2)?;
     let bar2_size = place_bar(config, 0x18, BAR2_BUS, WINDOWS[1].2)?;
     if bar0_size < 0x8000 || bar2_size < 0x400000 {
         return Err(Error::NotSupported);
     }
+    step("enable memory decoding and bus mastering");
     // Memory decoding and bus mastering, INTx off: completions are polled.
     // SAFETY: COMMAND in the owned Bluetooth ECAM page.
     unsafe { store16(config + 4, 6 | 1 << 10) };

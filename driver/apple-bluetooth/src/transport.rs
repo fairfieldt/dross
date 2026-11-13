@@ -23,6 +23,11 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// Announce the next step before touching the chip. An owner may pause
+    /// here so a log reader records the step before it runs.
+    fn step(&mut self, what: &str) {
+        self.log(format_args!("bluetooth: step {what}"));
+    }
 }
 macro_rules! log {
     ($bus:expr, $($arg:tt)*) => { $bus.log(format_args!($($arg)*)) };
@@ -304,6 +309,7 @@ impl<B: Bus> Device<B> {
         dma.put(context, &c);
 
         // `bcm4377_init_cfg`.
+        bus.step("vendor configuration windows");
         bus.cfg_write32(CFG_BAR0_WINDOW1, BAR0_WINDOW1);
         bus.cfg_write32(CFG_BAR0_WINDOW2, BAR0_WINDOW2);
         bus.cfg_write32(CFG_BAR0_CORE2_WINDOW1, BAR0_CORE2_WINDOW1);
@@ -313,14 +319,12 @@ impl<B: Bus> Device<B> {
         bus.cfg_write32(CFG_SUBSYSTEM_CTRL, (control & !(1 << 19)) | 1 << 16);
         let after = bus.cfg_read32(CFG_SUBSYSTEM_CTRL);
         log!(bus, "bluetooth: subsystem control {control:#x} -> {after:#x}");
-        // Bring-up diagnostics (results/apple-m2/bluetooth/run-2: the first BAR2 read took an
-        // external abort 0.7 ms after these writes). Give the chip time, and record its state.
-        bus.sleep_us(100_000);
+        // Bring-up diagnostics: the function's configuration as the first BAR access finds it.
         let words: Vec<u32> = (0..0x100u16).step_by(4).map(|at| bus.cfg_read32(at)).collect();
         for (n, row) in words.chunks(8).enumerate() {
             log!(bus, "bluetooth: config {:#04x}: {row:08x?}", n * 32);
         }
-
+        bus.step("read OTP through BAR0");
         let mut raw = [0u8; otp::SIZE];
         for (i, b) in raw.iter_mut().enumerate() {
             *b = bus.bar0_read8(OTP_OFFSET + i as u32);
@@ -335,11 +339,6 @@ impl<B: Bus> Device<B> {
         log!(bus, "bluetooth: OTP stepping={} vendor={}", identity.stepping, identity.vendor);
 
         let mut device = Self { bus, dma, state, xfer, completion, received: VecDeque::new(), identity, stray: 0 };
-        // The chip sleeps when idle and then answers nothing; this register wakes it
-        // (`bcm4377_enqueue` writes it before every message).
-        device.bus.bar0_write32(BAR0_SLEEP_CONTROL, SLEEP_AWAKE);
-        device.bus.sleep_us(50_000);
-        log!(device.bus, "bluetooth: wake written; reading bootstage");
         device.boot(firmware.code)?;
         device.setup_rti(context)?;
         device.open()?;
@@ -356,7 +355,10 @@ impl<B: Bus> Device<B> {
 
     /// `bcm4377_boot`: hand the firmware to the chip's loader by DMA address.
     fn boot(&mut self, code: &[u8]) -> Result<()> {
+        self.bus.step("read bootstage through BAR2");
         let (bootstage, rti) = self.stage();
+        log!(self.bus, "bluetooth: bootstage {bootstage} RTI status {rti}");
+        self.bus.step("hand the firmware to the loader");
         if bootstage != 0 {
             return Err(Error::State("bootstage before firmware", bootstage));
         }
@@ -418,6 +420,7 @@ impl<B: Bus> Device<B> {
 
     /// `bcm4377_setup_rti`: publish the context; the control ring is live in state 2.
     fn setup_rti(&mut self, context: usize) -> Result<()> {
+        self.bus.step("RTI state 1");
         self.bus.bar0_write32(BAR0_RTI_CONTROL, 1);
         self.wait_rti(1, "RTI state 1")?;
         self.bus.bar2_write32(BAR2_RTI_WINDOW_LO, 0);
