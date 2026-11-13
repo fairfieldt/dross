@@ -3,6 +3,8 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+#[cfg(not(feature = "apple-restart-qualification"))]
+mod retained_log;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
@@ -519,6 +521,9 @@ pub mod power {
     #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn off(ok: bool) -> ! {
         say(ok);
+        if !ok {
+            super::retained_log::save();
+        }
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
             psci(SYSTEM_OFF, 0, 0, 0);
             cpu::halt_forever()
@@ -627,6 +632,15 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
             crate::dma_noncached::publish(base);
         }
     }
+    #[cfg(not(feature = "apple-restart-qualification"))]
+    retained_log::admit(&fdt, &board, |va, pa, bytes| {
+        let mapper = map::Mapper { offset: IMAGE_OFFSET.load(Ordering::Relaxed) };
+        let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
+        // SAFETY: the boot CPU alone, before paging::init; a window of its own.
+        let mapped = unsafe { mapper.map(root, va, pa, bytes, ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN) };
+        unsafe { asm!("dsb sy", "isb") };
+        mapped
+    });
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
@@ -637,6 +651,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     #[cfg(feature="apple-urgent-low-qualification")]
     audio_cutoff::urgent::admit(&fdt);
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
+    #[cfg(not(feature = "apple-restart-qualification"))]
+    retained_log::report();
     let mpidr: u64;
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr);

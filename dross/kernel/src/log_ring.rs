@@ -78,6 +78,35 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
     None
 }
 
+/// The newest whole records, up to `out.len()` bytes, oldest first; the length written. For a machine about to stop:
+/// a ring left locked by a CPU that will never let go is read anyway.
+pub(crate) fn tail(out: &mut [u8]) -> usize {
+    let r = match RING.try_lock() {
+        Some(r) => r,
+        None => {
+            // SAFETY: only on the way to a reset or power off, after which nothing uses the ring.
+            unsafe { RING.force_unlock() };
+            RING.lock()
+        }
+    };
+    let kept = (r.written.min(RING_BYTES as u64) as usize).min(out.len());
+    let mut at = r.written - kept as u64;
+    // Start at a record: past the first newline, unless that is the ring's very start.
+    if at != 0 {
+        while at < r.written && r.buf[(at % RING_BYTES as u64) as usize] != b'\n' {
+            at += 1;
+        }
+        at += 1;
+    }
+    let mut n = 0;
+    while at < r.written {
+        out[n] = r.buf[(at % RING_BYTES as u64) as usize];
+        n += 1;
+        at += 1;
+    }
+    n
+}
+
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs
 /// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US`. A program that
 /// logs can't hold its CPU with interrupts off for as long as a slow UART takes, and an idle CPU writing lines stops

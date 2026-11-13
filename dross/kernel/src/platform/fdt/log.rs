@@ -64,6 +64,8 @@ pub fn emergency(a: fmt::Arguments) {
             let _ = writeln!(Serial { screen: None }, "{}", a);
         }
     }
+    // In the ring too, so the line is kept for the next boot where the board can (a phone's ramoops region).
+    if let Some(mut ring) = crate::log_ring::RING.try_lock() { ring.record(crate::time::now_ns()/1000,a); }
 }
 /// Qualification-only: bounded text, no queued-log drain or waiting for a lock.
 /// A fault while reporting reaches the early recursive-fault retained halt.
