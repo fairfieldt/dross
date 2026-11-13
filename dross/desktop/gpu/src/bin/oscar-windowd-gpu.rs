@@ -28,12 +28,17 @@ fn main() {
     let bus = b.value_u64("gpu-bus").and_then(|v| u32::try_from(v).ok());
     let clockwise = match b.value("rotation") { None => false, Some("90") => true, _ => panic!("unsupported output rotation") };
     assert!(!clockwise || b.handle("scanout").is_some(), "rotated output requires scanout");
-    let (logical_width, logical_height) = if clockwise { (height, width) } else { (width, height) };
+    // A high-density panel composes logical pixels replicated `scale` times, as the CPU compositor does.
+    let scale = b.value_u64("scale").unwrap_or(1);
+    assert!((1..=4).contains(&scale) && (!clockwise || scale == 1)
+        && (width as u64).is_multiple_of(scale) && (height as u64).is_multiple_of(scale), "unsupported output scale");
+    let scale = scale as u32;
+    let (logical_width, logical_height) = if clockwise { (height, width) } else { (width / scale, height / scale) };
     if b.handle("power").is_some() {
         std::process::exit(power::run(b, width, height, bus, clockwise));
     }
     let renderer = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }
-        else { Renderer::new(width, height, bus, None) };
+        else { Renderer::new_scaled(logical_width, logical_height, scale, bus, None) };
     let mut renderer = match renderer {
         Ok(r) => r,
         Err(e) => {

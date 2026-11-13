@@ -385,28 +385,37 @@ pub struct Renderer {
     external_host: bool,
     output_pitch: u32,
     clockwise: bool,
+    /// Output pixels per logical pixel in each direction (integer replication).
+    scale: u32,
     upload_state: UploadState,
 }
 impl Renderer {
     /// library is only a loader location (e.g. MoltenVK for host correctness tests).
     /// On Oscar, None uses the Vulkan loader and gpud's normal DRM shim.
     pub fn new(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>) -> Result<Self> {
-        Self::create(width, height, bus, library, false)
+        Self::create(width, height, bus, library, false, 1)
+    }
+    /// Logical `width` x `height` frames on an output `scale` times larger in
+    /// each direction, each logical pixel replicated as the CPU compositor does.
+    pub fn new_scaled(width: u32, height: u32, scale: u32, bus: Option<u32>, library: Option<&Path>) -> Result<Self> {
+        Self::create(width, height, bus, library, false, scale)
     }
     /// Clockwise quarter-turn into a portrait panel, preserving logical window
     /// coordinates. Rasterization, clipping and the final copy remain on GPU.
     pub fn new_rotated(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>) -> Result<Self> {
-        Self::create(width, height, bus, library, true)
+        Self::create(width, height, bus, library, true, 1)
     }
     fn output_dimensions(&self) -> (u32, u32) {
-        if self.clockwise { (self.height, self.width) } else { (self.width, self.height) }
+        let (width, height) = if self.clockwise { (self.height, self.width) } else { (self.width, self.height) };
+        (width * self.scale, height * self.scale)
     }
-    fn create(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>, clockwise: bool) -> Result<Self> {
+    fn create(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>, clockwise: bool, scale: u32) -> Result<Self> {
         ensure!(
             width > 0
                 && height > 0
-                && width <= 4096
-                && height <= 4096,
+                && (1..=4).contains(&scale)
+                && width * scale <= 4096
+                && height * scale <= 4096,
             "invalid target dimensions"
         );
         // SAFETY: ash owns the dynamic library for the instance's whole lifetime.
@@ -550,8 +559,9 @@ impl Renderer {
             imported_alignment: 0,
             physical_device: pdev,
             external_host,
-            output_pitch: if clockwise { height } else { width },
+            output_pitch: if clockwise { height } else { width * scale },
             clockwise,
+            scale,
             upload_state: UploadState::default(),
         };
         r.initialize(pdev, qfi)?;
@@ -1155,22 +1165,25 @@ impl Renderer {
                     Rect::new(self.height as i32 - draw.clip.y - draw.clip.h as i32,
                         draw.clip.x, draw.clip.h, draw.clip.w)
                 } else { draw.clip };
+                // Clips are logical; the output is `scale` times larger.
+                let scale = self.scale as i32;
                 d.cmd_set_scissor(
                     self.cb,
                     0,
                     &[vk::Rect2D {
                         offset: vk::Offset2D {
-                            x: clip.x,
-                            y: clip.y,
+                            x: clip.x * scale,
+                            y: clip.y * scale,
                         },
                         extent: vk::Extent2D {
-                            width: clip.w,
-                            height: clip.h,
+                            width: clip.w * self.scale,
+                            height: clip.h * self.scale,
                         },
                     }],
                 );
                 let mut push = draw.push;
                 push[10] = u32::from(self.clockwise);
+                push[11] = self.scale;
                 let bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 48);
                 d.cmd_push_constants(
                     self.cb,

@@ -885,10 +885,14 @@ fn run_common(
     };
     // The CPU compositor uses logical surfaces and integer replication for a high-density panel.
     // Explicit logical geometry belongs to the caller (e.g. a GPU compositor's panel rotation).
-    let scale = if logical.is_some() {
-        1
-    } else {
-        b.value_u64("scale").unwrap_or(1)
+    // With explicit logical geometry, input still arrives in panel pixels: scale it
+    // by the exact integer ratio if there is one (a scaled GPU compositor), else 1.
+    let scale = match logical {
+        Some((w, h)) if w != 0 && h != 0 && width % w == 0 && height % h == 0 && width / w == height / h => {
+            (width / w) as u64
+        }
+        Some(_) => 1,
+        None => b.value_u64("scale").unwrap_or(1),
     };
     if !(1..=4).contains(&scale)
         || !(width as u64).is_multiple_of(scale)
