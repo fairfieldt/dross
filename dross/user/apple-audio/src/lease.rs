@@ -609,6 +609,8 @@ impl Owner {
         // The smallest lateness of a capture's detection behind its nominal end, per log window.
         let mut min_late = u64::MAX;
         let mut unmuted = false;
+        // Muted because the model limits the speakers (logged once per hold).
+        let mut held = false;
         let watch_until = |d: u64| d + 60_000_000;
         let mut stopping = false;
         // A failure of timing rather than of the speakers (a late decision, a refused
@@ -716,10 +718,13 @@ impl Owner {
                 let republished = client.publish_one(&mut fifo, sys::clock());
                 k += 1;
                 let attenuation = decision.as_ref().map(|d| d.0.attenuation_mb);
+                let limits = attenuation.as_ref().ok().copied();
                 let sensed = stats.as_ref().is_some_and(live);
                 let faulted = latch_values.iter().any(|l| l.faulted());
                 let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
-                let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
+                // Sound only while the model limits nothing: it starts limiting at 120 °C
+                // estimated coil or magnet temperature, 20 °C below t_limit (PROTECTION.md).
+                let may_unmute = attenuation.as_ref().is_ok_and(|a| a.iter().all(|&limit| limit >= 0));
                 let routine = if serving { k % QUIET_EVERY == 0 } else { k % LOG_EVERY == 0 || k == TONE_PERIODS + 1 };
                 let verbose = k <= 4 || routine;
                 if serving && routine {
@@ -825,9 +830,27 @@ impl Owner {
                         }
                     }
                 }
-                if !unmuted && !may_unmute {
-                    say("model does not yet admit the test volume; staying muted");
+                if unmuted && !may_unmute {
+                    // The model asks for attenuation: mute until it clears. Renewal goes on.
+                    for &(bus, address) in &AMPS {
+                        let mut delay = |ms: u64| sleep(ms);
+                        let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                            (&mut self.controllers[bus], &mut delay);
+                        if codec::set_volume(&mut a, address, codec::DVC_MUTE).is_err() {
+                            renewing = false;
+                        }
+                    }
+                    dvc = codec::DVC_MUTE;
+                    unmuted = false;
+                    held = true;
+                    dross_rt::println!("audio-lease: period {k} model limits {limits:?} mB; muted until they clear");
+                } else if !unmuted && !may_unmute {
+                    if !held {
+                        say("the model limits the speakers; staying muted until it doesn't");
+                        held = true;
+                    }
                 } else if !unmuted {
+                    held = false;
                     // Test boots: a low-level tone in every TX period. Service
                     // boots: the mixer fills each span from here on.
                     if serving {
