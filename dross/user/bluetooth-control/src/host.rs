@@ -29,8 +29,16 @@ pub trait Link {
 pub enum Notice {
     /// HCI start-up finished: versions and buffers as the controller reports them.
     Ready(bt_host::host::ControllerInfo),
-    /// A discovery ended with this many LE and BR/EDR devices.
-    Discovered { le: usize, classic: usize },
+    /// A discovery ended with this many LE and BR/EDR devices. `reports` counts its LE
+    /// advertising reports, `rssi` their signal strength in bt-host's 5 dB bins, and
+    /// `rssi_unavailable` the reports without one (see `bt_host::HostEvent::DiscoveryComplete`).
+    Discovered {
+        le: usize,
+        classic: usize,
+        reports: u32,
+        rssi: bt_host::RssiHistogram,
+        rssi_unavailable: u32,
+    },
     Failed(bt_host::Failure),
 }
 
@@ -173,11 +181,12 @@ impl<L: Link> HostBackend<L> {
                         }
                     }
                 }
-                HostEvent::DiscoveryComplete { devices, .. } => {
+                HostEvent::DiscoveryComplete { devices, reports, rssi, rssi_unavailable, .. } => {
                     self.found = devices.iter().take(MAX_DISCOVERED).map(device).collect();
                     self.state = DiscoveryState::Complete;
                     let classic = self.found.iter().filter(|d| d.id.transport == Transport::Classic).count();
-                    self.notices.push(Notice::Discovered { le: self.found.len() - classic, classic });
+                    let le = self.found.len() - classic;
+                    self.notices.push(Notice::Discovered { le, classic, reports, rssi, rssi_unavailable });
                 }
                 HostEvent::Failed(failure) => {
                     if self.host.state() == State::Broken {
@@ -402,7 +411,12 @@ mod tests {
         assert_eq!((keys.name.as_str(), keys.appearance, keys.rssi), ("Keys", 0x03C1, Some(-56)));
         assert_eq!(keys.flags, flag::CONNECTABLE | flag::INPUT);
         assert_eq!((page.entries[2].id.transport, page.entries[2].class), (Transport::Classic, 0x5A020C));
-        assert_eq!(c.backend().notices(), [Notice::Discovered { le: 2, classic: 1 }]);
+        // Two advertising reports, both at -56 dBm (0xC8); the inquiry result is not a report.
+        let [Notice::Discovered { le: 2, classic: 1, reports: 2, rssi, rssi_unavailable: 0 }] = c.backend().notices()[..]
+        else {
+            panic!("one Discovered notice")
+        };
+        assert_eq!((rssi.count(), rssi.min, rssi.median(), rssi.max), (2, Some(-56), Some(-56), Some(-56)));
         // What the host cannot do yet is refused, not pretended.
         assert_eq!(c.handle(Authority::Manage, Request::Pair(keys.id), now), Err(Error::Unsupported));
 
@@ -443,7 +457,11 @@ mod tests {
         let page = discover(&mut c, 1, now).unwrap();
         assert_eq!((page.state, page.entries.len()), (DiscoveryState::Complete, 2));
         assert!(page.entries.iter().all(|d| d.id.transport == Transport::Le));
-        assert_eq!(c.backend().notices(), [Notice::Discovered { le: 2, classic: 0 }]);
+        let [Notice::Discovered { le: 2, classic: 0, reports: 2, rssi, rssi_unavailable: 0 }] = c.backend().notices()[..]
+        else {
+            panic!("one Discovered notice")
+        };
+        assert_eq!(rssi.bins[bt_host::RssiHistogram::bin_of(-56)], 2);
         // Event mask, scan parameters, enable, disable; nothing else.
         assert_eq!(c.backend().link().commands[start..], [0x0C01, 0x200B, 0x200C, 0x200C]);
         assert_eq!(c.backend().link().scan_type, Some(0));

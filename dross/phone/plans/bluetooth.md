@@ -655,8 +655,12 @@ active scan and an inquiry). Through the service: power on (bt-host's start-up, 
 address from the kernel's entropy), one Discover of 5 s, SetPower(false); then the stage 3
 shutdown. The link passes only start-up, event-mask, random-address and passive-scan commands;
 anything else fails the run. It prints advertising reports, distinct devices and RSSI
-min/median/max over the devices (each at its strongest); zero reports fails. The known-peer check
-is not built: the image holds no peer address.
+min/median/max over the reports; zero reports fails. From bt-discover-3 the counts are
+discovery's own (bt-host's `DiscoveryComplete`, passed on by `Notice::Discovered`): reports taken
+from scan enable to disable, and an RSSI histogram of 5 dB bins from -100 to -20 dBm with one bin
+below and one above, exact minimum and maximum, the median as its bin's lower edge (not below
+the minimum). bt-discover-1 and -2 counted reports at the link and took RSSI per device. The
+known-peer check is not built: the image holds no peer address.
 
 ### Stage 7: connect and read (5 boots). First transmission; needs the user's go-ahead
 

@@ -89,10 +89,98 @@ impl Device {
     }
 }
 
+/// Lower edge of the first 5 dB bin of [`RssiHistogram`], dBm.
+pub const RSSI_BIN_LOW: i8 = -100;
+/// Upper edge of the last 5 dB bin (exclusive), dBm.
+pub const RSSI_BIN_HIGH: i8 = -20;
+/// Width of each bin between [`RSSI_BIN_LOW`] and [`RSSI_BIN_HIGH`], dB.
+pub const RSSI_BIN_DB: i8 = 5;
+/// 16 bins of 5 dB, one below and one above them.
+pub const RSSI_BINS: usize = 18;
+
+/// RSSI over advertising reports, in fixed bins, with the exact minimum and maximum.
+///
+/// `bins[0]` counts -127 to -101 dBm, `bins[1]` to `bins[16]` count -100 to -96, -95 to -91,
+/// ..., -25 to -21 dBm (bin `i` holds `-105 + 5 i` to `-101 + 5 i`), and `bins[17]` counts -20 to
+/// +20 dBm. Only values in the range HCI allows (-127 to +20 dBm, Vol 4 Part E §7.7.65.2) are
+/// added; 127 (not available) and anything else outside it are counted by the caller instead.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RssiHistogram {
+    pub bins: [u32; RSSI_BINS],
+    /// Weakest and strongest values added; `None` while empty.
+    pub min: Option<i8>,
+    pub max: Option<i8>,
+}
+
+impl RssiHistogram {
+    /// False, and nothing counted, for a value outside -127 to +20 dBm.
+    pub fn add(&mut self, rssi: i8) -> bool {
+        if !(-127..=20).contains(&rssi) {
+            return false;
+        }
+        let bin = &mut self.bins[Self::bin_of(rssi)];
+        *bin = bin.saturating_add(1);
+        self.min = Some(self.min.map_or(rssi, |m| m.min(rssi)));
+        self.max = Some(self.max.map_or(rssi, |m| m.max(rssi)));
+        true
+    }
+
+    /// The bin a value in -127 to +20 dBm falls in.
+    pub fn bin_of(rssi: i8) -> usize {
+        if rssi < RSSI_BIN_LOW {
+            0
+        } else if rssi >= RSSI_BIN_HIGH {
+            RSSI_BINS - 1
+        } else {
+            1 + ((rssi - RSSI_BIN_LOW) / RSSI_BIN_DB) as usize
+        }
+    }
+
+    /// The values bin `i` holds, both ends included.
+    pub fn bin_range(i: usize) -> (i8, i8) {
+        match i {
+            0 => (-127, RSSI_BIN_LOW - 1),
+            _ if i >= RSSI_BINS - 1 => (RSSI_BIN_HIGH, 20),
+            _ => {
+                let low = RSSI_BIN_LOW + (i as i8 - 1) * RSSI_BIN_DB;
+                (low, low + RSSI_BIN_DB - 1)
+            }
+        }
+    }
+
+    /// Values added.
+    pub fn count(&self) -> u32 {
+        self.bins.iter().fold(0u32, |n, &c| n.saturating_add(c))
+    }
+
+    /// The bin holding the median: the lower middle value when the count is even.
+    pub fn median_bin(&self) -> Option<usize> {
+        let target = self.count().checked_sub(1)? / 2;
+        let mut seen = 0u32;
+        self.bins.iter().position(|&c| {
+            seen = seen.saturating_add(c);
+            seen > target
+        })
+    }
+
+    /// The median to 5 dB: the lower edge of its bin, raised to the minimum where that is higher
+    /// (always for the bin below -100 dBm). Never outside `min..=max`.
+    pub fn median(&self) -> Option<i8> {
+        let low = Self::bin_range(self.median_bin()?).0;
+        Some(low.max(self.min?))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Table {
     devices: Vec<Device>,
     pub(crate) dropped: u32,
+    /// LE advertising reports taken, including those of devices beyond [`MAX_DEVICES`].
+    pub(crate) reports: u32,
+    /// RSSI over those reports that carried one.
+    pub(crate) rssi: RssiHistogram,
+    /// Reports whose RSSI was 127 (not available) or out of range.
+    pub(crate) rssi_unavailable: u32,
 }
 
 impl Table {
@@ -134,6 +222,10 @@ impl Table {
 
     pub(crate) fn add_le(&mut self, reports: &AdvertisingReports<'_>) {
         for r in reports.iter() {
+            self.reports = self.reports.saturating_add(1);
+            if !self.rssi.add(r.rssi) {
+                self.rssi_unavailable = self.rssi_unavailable.saturating_add(1);
+            }
             if let Some(device) = self.entry(Transport::Le, r.address_type, r.address) {
                 device.connectable |= r.event_type <= 1;
                 Self::signal(device, r.rssi);
@@ -253,6 +345,84 @@ mod tests {
             let _ = t.entry(Transport::Le, 0, [b[0], b[1], 0, 0, 0, 0]);
         }
         assert_eq!(t.dropped, 300 - MAX_DEVICES as u32);
+        assert_eq!(t.finish().len(), MAX_DEVICES);
+    }
+
+    /// One LE Advertising Report event: (address, RSSI) per report, no data.
+    fn reports(t: &mut Table, list: &[([u8; 6], i8)]) {
+        let mut p = vec![0x3E, 0, 0x02, list.len() as u8];
+        for (address, rssi) in list {
+            p.extend_from_slice(&[0, 1]);
+            p.extend_from_slice(address);
+            p.extend_from_slice(&[0, *rssi as u8]);
+        }
+        p[1] = (p.len() - 2) as u8;
+        match crate::hci::Event::parse(&p) {
+            Ok(crate::hci::Event::LeAdvertisingReport(r)) => t.add_le(&r),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rssi_bins_cover_the_range_without_gaps() {
+        assert_eq!(RSSI_BINS, 2 + ((RSSI_BIN_HIGH - RSSI_BIN_LOW) / RSSI_BIN_DB) as usize);
+        let mut next = -127i16;
+        for i in 0..RSSI_BINS {
+            let (low, high) = RssiHistogram::bin_range(i);
+            assert_eq!(low as i16, next, "bin {i}");
+            for v in low..=high {
+                assert_eq!(RssiHistogram::bin_of(v), i, "{v} dBm");
+            }
+            next = high as i16 + 1;
+        }
+        assert_eq!(next, 21);
+        assert_eq!(RssiHistogram::bin_range(1), (-100, -96));
+        assert_eq!(RssiHistogram::bin_range(16), (-25, -21));
+        let mut h = RssiHistogram::default();
+        for v in [127, 21, -128] {
+            assert!(!h.add(v));
+        }
+        assert_eq!((h.count(), h.min, h.max, h.median()), (0, None, None, None));
+    }
+
+    #[test]
+    fn the_median_is_its_bins_lower_edge_within_min_and_max() {
+        let of = |values: &[i8]| {
+            let mut h = RssiHistogram::default();
+            values.iter().for_each(|&v| assert!(h.add(v)));
+            (h.min, h.median(), h.max)
+        };
+        // -47 is in -50 to -46.
+        assert_eq!(of(&[-70, -47, -40]), (Some(-70), Some(-50), Some(-40)));
+        // Even count: the lower middle value, -88, in -90 to -86.
+        assert_eq!(of(&[-55, -88, -90, -70]), (Some(-90), Some(-90), Some(-55)));
+        // Raised to the minimum: one value, and the bin below -100 dBm.
+        assert_eq!(of(&[-47]), (Some(-47), Some(-47), Some(-47)));
+        assert_eq!(of(&[-120, -110, -30]), (Some(-120), Some(-120), Some(-30)));
+        assert_eq!(of(&[-10, 5, 20]), (Some(-10), Some(-10), Some(20)));
+    }
+
+    #[test]
+    fn the_table_counts_every_report_and_its_rssi() {
+        let mut t = Table::default();
+        let (a, b, c) = ([1, 0, 0, 0, 0, 0xC0], [2, 0, 0, 0, 0, 0xC0], [3, 0, 0, 0, 0, 0xC0]);
+        reports(&mut t, &[(a, -40), (b, -70)]);
+        reports(&mut t, &[(a, -47)]);
+        // 127: not available.
+        reports(&mut t, &[(c, 127)]);
+        assert_eq!((t.reports, t.rssi_unavailable, t.rssi.count()), (4, 1, 3));
+        assert_eq!((t.rssi.min, t.rssi.median(), t.rssi.max), (Some(-70), Some(-50), Some(-40)));
+        assert_eq!(t.rssi.bins[RssiHistogram::bin_of(-47)], 1);
+
+        // Reports of devices the full table drops are still counted.
+        let mut t = Table::default();
+        for n in 0..MAX_DEVICES as u16 {
+            let b = n.to_le_bytes();
+            let _ = t.entry(Transport::Le, 1, [b[0], b[1], 9, 9, 9, 0xC0]);
+        }
+        reports(&mut t, &[([7; 6], -99), ([8; 6], 127)]);
+        assert_eq!((t.dropped, t.reports, t.rssi_unavailable, t.rssi.count()), (2, 2, 1, 1));
+        assert_eq!(t.rssi.bins[1], 1);
         assert_eq!(t.finish().len(), MAX_DEVICES);
     }
 }

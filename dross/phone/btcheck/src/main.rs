@@ -42,7 +42,8 @@
 //! then the same shutdown. Receive only: no scan request, inquiry,
 //! advertising or connection; any other command is refused and fails the run.
 //! It prints the counts only (advertising reports, distinct devices, RSSI
-//! min/median/max over the devices), never an address, name or advertising
+//! min/median/max over the reports with the median to 5 dB, reports without
+//! RSSI), as discovery counts them, never an address, name or advertising
 //! data, and ends with `stage 4 PASS` or `stage 4 FAIL at STEP`. With a
 //! `services` handle (a broker admin connection) it also serves
 //! `bluetooth/control` while it runs. init.conf as stage 3's with

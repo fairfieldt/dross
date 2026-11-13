@@ -3,7 +3,7 @@
 
 use bt_host::hci::PacketType;
 use bt_host::host::{Config, DiscoveryConfig, Failure, FailureKind, Host, HostEvent, State, Step};
-use bt_host::{Address, Device, Error, Transport};
+use bt_host::{Address, Error, RssiHistogram, Transport};
 
 const T0: u64 = 50_000;
 
@@ -95,9 +95,12 @@ impl H {
         self.host.tick(self.now);
     }
 
-    fn done(&mut self) -> (Vec<Device>, u32) {
-        match self.events().as_slice() {
-            [HostEvent::DiscoveryComplete { devices, dropped }] => (devices.clone(), *dropped),
+    /// Reports, RSSI and reports without RSSI of the DiscoveryComplete [`H::events`] holds last.
+    fn counts(events: &[HostEvent]) -> (u32, RssiHistogram, u32) {
+        match events.last() {
+            Some(HostEvent::DiscoveryComplete { reports, rssi, rssi_unavailable, .. }) => {
+                (*reports, *rssi, *rssi_unavailable)
+            }
             other => panic!("expected DiscoveryComplete, got {other:?}"),
         }
     }
@@ -149,7 +152,15 @@ fn le_scan_then_inquiry_lists_devices_with_names() {
     assert_eq!(h.host.counters().malformed_events, 1);
     h.ev(&[0x01, 1, 0x00]);
 
-    let (devices, dropped) = h.done();
+    let events = h.events();
+    // Four advertising reports between scan enable and disable; inquiry results are not reports.
+    let (reports, rssi, unavailable) = H::counts(&events);
+    assert_eq!((reports, unavailable, rssi.count()), (4, 0, 4));
+    // -90, -88, -70, -55: the lower middle, -88, is in the bin from -90 to -86.
+    assert_eq!((rssi.min, rssi.median(), rssi.max), (Some(-90), Some(-90), Some(-55)));
+    assert_eq!(rssi.bins[RssiHistogram::bin_of(-90)], 2);
+    let [HostEvent::DiscoveryComplete { devices, dropped, .. }] = events.as_slice() else { panic!("{events:?}") };
+    let (devices, dropped) = (devices.clone(), *dropped);
     assert_eq!(dropped, 0);
     assert_eq!(h.host.state(), State::Ready);
     assert_eq!(devices.len(), 4);
@@ -187,7 +198,10 @@ fn an_inquiry_that_never_completes_is_cancelled() {
     assert_eq!(h.cmd(), [0x02, 0x04, 0]);
     // Command Disallowed: the inquiry had ended; the result is the same.
     h.ev(&cc(0x0402, &[0x0C]));
-    let (devices, _) = h.done();
+    let events = h.events();
+    // No LE part: no report, and the inquiry's RSSI 127 is not a report's.
+    assert_eq!(H::counts(&events), (0, RssiHistogram::default(), 0));
+    let [HostEvent::DiscoveryComplete { devices, .. }] = events.as_slice() else { panic!("{events:?}") };
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].rssi, None);
 }
@@ -237,7 +251,16 @@ fn a_refused_le_scan_still_runs_the_inquiry() {
     h.ev(&cs(0x0C, 0x0401));
     let events = h.events();
     assert_eq!(events[0], HostEvent::Failed(Failure { step: Step::Inquiry, kind: FailureKind::Status(0x0C) }));
-    assert_eq!(events[1], HostEvent::DiscoveryComplete { devices: vec![], dropped: 0 });
+    assert_eq!(
+        events[1],
+        HostEvent::DiscoveryComplete {
+            devices: vec![],
+            dropped: 0,
+            reports: 0,
+            rssi: RssiHistogram::default(),
+            rssi_unavailable: 0
+        }
+    );
 }
 
 #[test]

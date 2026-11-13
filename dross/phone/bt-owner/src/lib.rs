@@ -15,16 +15,17 @@
 //!
 //! Privacy (plan section 5): discovery holds nearby devices' addresses and names in memory, in
 //! the backend and in the pages read here. Nothing of them is printed or kept: the output is
-//! counts and signal strength only, as bt-host's `ScanSummary` gives them. [`Summary`] holds no
-//! address, name or advertising data, and the device list is cleared by the power-off.
+//! counts and signal strength only, from the discovery's own counts (bt-host's
+//! `DiscoveryComplete`, passed on in bluetooth-control's `Notice::Discovered`) and the number of
+//! devices in the pages. [`Summary`] holds no address, name or advertising data, and the device
+//! list is cleared by the power-off.
 #![no_std]
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
 use bt_host::{
-    DiscoveryConfig,
-    hci::{Event, PacketType as HciType, op},
-    host::Rssi,
+    DiscoveryConfig, RssiHistogram,
+    hci::{PacketType as HciType, op},
 };
 use oscar_bluetooth_control::{
     BackendKind, DiscoverRequest, DiscoveryState, MAX_DISCOVERED, Power, Transport,
@@ -82,9 +83,6 @@ pub struct LinkCounts {
     pub first_refused: Option<u16>,
     /// Packets dropped because the link's queue was full.
     pub queue_full: u32,
-    /// Reports in LE Advertising Report events, and those events.
-    pub advertising_reports: u32,
-    pub advertising_events: u32,
     /// LE_Set_Random_Address was sent.
     pub random_address_sent: bool,
     /// The random source failed at least once.
@@ -94,8 +92,7 @@ pub struct LinkCounts {
 }
 
 /// bluetooth-control's [`host::Link`] over the qca-bt link: packets without H4 type bytes, in-band
-/// sleep inside. Refuses every packet but the receive-only commands, and counts advertising
-/// reports as they pass. `random` fills its buffer from the kernel's entropy and says whether it
+/// sleep inside. Refuses every packet but the receive-only commands. `random` fills its buffer from the kernel's entropy and says whether it
 /// could.
 pub struct PhoneLink<'a, P: Port, R: FnMut(&mut [u8]) -> bool> {
     link: &'a mut Link<P>,
@@ -163,13 +160,7 @@ where
     fn recv(&mut self) -> Option<(HciType, Vec<u8>)> {
         while self.counts.error.is_none() {
             match self.link.recv() {
-                Ok(Some((PacketType::Event, bytes))) => {
-                    if let Ok(Event::LeAdvertisingReport(r)) = Event::parse(&bytes) {
-                        self.counts.advertising_events += 1;
-                        self.counts.advertising_reports += r.count() as u32;
-                    }
-                    return Some((HciType::Event, bytes));
-                }
+                Ok(Some((PacketType::Event, bytes))) => return Some((HciType::Event, bytes)),
                 Ok(Some((PacketType::Acl, bytes))) => return Some((HciType::Acl, bytes)),
                 // Nothing else is for the host.
                 Ok(Some(_)) => {}
@@ -197,16 +188,16 @@ where
 pub struct Summary {
     /// From the Discover request to the state Complete.
     pub elapsed_ms: u64,
-    /// LE advertising reports received while it ran.
+    /// LE advertising reports the discovery took (scan enable to disable).
     pub reports: u32,
     /// Distinct LE devices (address type and address), as discovery keeps them.
     pub devices: u32,
     /// The discovery's table was full; more devices were not counted.
     pub capped: bool,
-    /// Over the devices, each at the strongest signal it was heard with. The median is the lower
-    /// middle value when the count is even, as in bt-host's `ScanSummary`.
-    pub rssi: Option<Rssi>,
-    /// Devices heard without a usable RSSI.
+    /// RSSI over the reports, in bt-host's bins: exact minimum and maximum, the median to 5 dB
+    /// (the lower middle report when the count is even).
+    pub rssi: RssiHistogram,
+    /// Reports without a usable RSSI.
     pub no_rssi: u32,
     /// BR/EDR devices: must be 0, as no inquiry runs.
     pub classic: u32,
@@ -217,21 +208,14 @@ impl Summary {
         let devices = if self.capped { format!("at least {}", self.devices) } else { format!("{}", self.devices) };
         let mut s =
             format!("scan {} ms, passive: {} advertising reports, {devices} devices", self.elapsed_ms, self.reports);
-        if let Some(r) = self.rssi {
-            s.push_str(&format!(", RSSI min/median/max {}/{}/{} dBm", r.min, r.median, r.max));
+        if let (Some(min), Some(median), Some(max)) = (self.rssi.min, self.rssi.median(), self.rssi.max) {
+            s.push_str(&format!(", RSSI per report min/median/max {min}/{median}/{max} dBm (median to 5 dB)"));
         }
         if self.no_rssi > 0 {
             s.push_str(&format!(", {} without RSSI", self.no_rssi));
         }
         s
     }
-}
-
-fn rssi_of(mut values: Vec<i8>) -> Option<Rssi> {
-    values.sort_unstable();
-    let min = *values.first()?;
-    let max = *values.last()?;
-    Some(Rssi { min, median: values[(values.len() - 1) / 2], max })
 }
 
 /// The caller's side of the loop.
@@ -310,7 +294,9 @@ where
                 }
                 // The power-off's start-up.
                 Notice::Ready(_) => {}
-                Notice::Discovered { le, classic } => discovered = Some((le, classic)),
+                Notice::Discovered { le, classic, reports, rssi, rssi_unavailable } => {
+                    discovered = Some((le, classic, reports, rssi, rssi_unavailable))
+                }
                 // A failed link is reported below with its error.
                 Notice::Failed(f) => {
                     if !c.backend().link().failed() {
@@ -377,11 +363,15 @@ where
                         out.failed = Some("discover");
                         break;
                     };
-                    let reports = c.backend().link().counts.advertising_reports;
-                    let summary = Summary { elapsed_ms: (now - since) / MS, reports, ..summary };
+                    let Some((le, classic, reports, rssi, no_rssi)) = discovered else {
+                        env.line("no discovery notice");
+                        out.failed = Some("scan");
+                        break;
+                    };
+                    let summary = Summary { elapsed_ms: (now - since) / MS, reports, rssi, no_rssi, ..summary };
                     env.line(&summary.line());
-                    if discovered.is_none_or(|(le, classic)| le != summary.devices as usize || classic != 0) {
-                        env.line(&format!("discovery notice differs: {discovered:?}"));
+                    if le != summary.devices as usize || classic != 0 {
+                        env.line(&format!("discovery notice differs: {le} LE, {classic} BR/EDR devices"));
                         out.failed.get_or_insert("scan");
                     } else if summary.classic != 0 {
                         out.failed.get_or_insert("scan");
@@ -430,10 +420,9 @@ where
     out
 }
 
-/// Reads every page of `generation` and keeps only counts and signal strengths.
+/// Reads every page of `generation` and keeps only the number of devices.
 fn summarise<B: Backend>(c: &mut Controller<B>, generation: u64, now: u64) -> Option<Summary> {
-    let mut rssi = Vec::new();
-    let (mut devices, mut classic, mut no_rssi) = (0u32, 0u32, 0u32);
+    let (mut devices, mut classic) = (0u32, 0u32);
     let mut cursor = 0;
     loop {
         let request = Request::Discover(DiscoverRequest { generation, cursor });
@@ -441,12 +430,8 @@ fn summarise<B: Backend>(c: &mut Controller<B>, generation: u64, now: u64) -> Op
         for d in &page.entries {
             if d.id.transport == Transport::Classic {
                 classic += 1;
-                continue;
-            }
-            devices += 1;
-            match d.rssi {
-                Some(v) => rssi.push(v),
-                None => no_rssi += 1,
+            } else {
+                devices += 1;
             }
         }
         match page.next_cursor {
@@ -459,8 +444,8 @@ fn summarise<B: Backend>(c: &mut Controller<B>, generation: u64, now: u64) -> Op
         reports: 0,
         devices,
         capped: (devices + classic) as usize >= MAX_DISCOVERED,
-        rssi: rssi_of(rssi),
-        no_rssi,
+        rssi: RssiHistogram::default(),
+        no_rssi: 0,
         classic,
     })
 }

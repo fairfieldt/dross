@@ -53,7 +53,7 @@ fn answer(opcode: u16, params: &[u8], room: bool) -> Vec<(u8, Vec<u8>)> {
             vec![
                 complete(opcode, &[0]),
                 reports(&[(0, 1, A, &name, -40), (3, 0, B, &[], -70)]),
-                reports(&[(0, 1, A, &name, -50)]),
+                reports(&[(0, 1, A, &name, -47)]),
                 // 127: RSSI not available.
                 reports(&[(2, 1, C, &[2, 0x01, 0x06], 127)]),
             ]
@@ -161,10 +161,9 @@ fn start_up_passive_scan_counts_power_off_and_shutdown() {
     assert_eq!(draws, 1);
     let s = out.summary.unwrap();
     assert_eq!((s.reports, s.devices, s.classic, s.no_rssi, s.capped), (4, 3, 0, 1, false));
-    // Each device at its strongest: A -40, B -70; C has none. Lower median of two is the first.
-    assert_eq!(s.rssi, Some(Rssi { min: -70, median: -70, max: -40 }));
+    // Per report: -40, -70, -47; C's has none. The median, -47, is in the bin from -50 to -46.
+    assert_eq!((s.rssi.count(), s.rssi.min, s.rssi.median(), s.rssi.max), (3, Some(-70), Some(-50), Some(-40)));
     assert!((5000..5100).contains(&s.elapsed_ms), "{}", s.elapsed_ms);
-    assert_eq!(out.link.advertising_events, 3);
     assert_eq!((out.link.refused, out.link.queue_full, out.link.error.as_deref()), (0, 0, None));
     assert!(out.link.random_address_sent && !out.link.random_failed);
 
@@ -175,7 +174,7 @@ fn start_up_passive_scan_counts_power_off_and_shutdown() {
     assert_eq!(
         lines[3],
         std::format!(
-            "scan {} ms, passive: 4 advertising reports, 3 devices, RSSI min/median/max -70/-70/-40 dBm, 1 without RSSI",
+            "scan {} ms, passive: 4 advertising reports, 3 devices, RSSI per report min/median/max -70/-50/-40 dBm (median to 5 dB), 1 without RSSI",
             s.elapsed_ms
         )
     );
@@ -219,7 +218,7 @@ fn no_report_fails_the_run_but_still_powers_off() {
     assert_eq!(out.failed, Some("no advertising report"));
     assert!(out.powered_off);
     let s = out.summary.unwrap();
-    assert_eq!((s.reports, s.devices, s.rssi), (0, 0, None));
+    assert_eq!((s.reports, s.devices, s.rssi, s.no_rssi), (0, 0, RssiHistogram::default(), 0));
     assert!(env.lines[3].ends_with("passive: 0 advertising reports, 0 devices"), "{}", env.lines[3]);
     let (report, _) = shutdown(link);
     assert!(report.pulse_sent);
