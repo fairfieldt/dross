@@ -43,10 +43,12 @@ pub enum Reach {
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
+    /// Its own playback stream from the shared audio service, passed as `audio`.
+    Audio,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, any together, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -72,6 +74,7 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
             "datagram" => Reach::Datagram,
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
+            "audio" => Reach::Audio,
             _ => return None,
         };
         if reach.contains(&one) {
