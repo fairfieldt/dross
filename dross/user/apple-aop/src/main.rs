@@ -47,6 +47,7 @@ struct Endpoint {
     rx: Option<afk::Ring>,
     tx: Option<afk::Ring>,
     started: bool,
+    stopped: bool,
 }
 impl Endpoint {
     fn shared(&self) -> Option<Shared> {
@@ -91,14 +92,18 @@ impl Aop {
         match afk::opcode(message) {
             afk::OP_INIT => self.rt.send(ep, afk::INIT_ACK),
             afk::OP_GET_BUF => {
-                if self.endpoints[index].buffer.is_some() {
+                if self.endpoints[index].rx.is_some() || self.endpoints[index].tx.is_some() {
                     fail!("endpoint {ep:#x} asked for a second buffer")
                 }
                 let size = afk::buffer_size(message);
                 if size == 0 || size > 1 << 20 {
                     fail!("endpoint {ep:#x} asked for {size} bytes")
                 }
-                let buffer = self.rt.allocate(size, dma::READ | dma::WRITE);
+                // After a stop and start the firmware asks again: the buffer it had serves, if it is big enough.
+                let buffer = match self.endpoints[index].buffer.take() {
+                    Some(old) if old.len >= size => old,
+                    _ => self.rt.allocate(size, dma::READ | dma::WRITE),
+                };
                 // SAFETY: the new mapping, `len` bytes long.
                 unsafe { core::ptr::write_bytes(buffer.ptr as *mut u8, 0, buffer.len) };
                 io::dma_release();
@@ -119,7 +124,8 @@ impl Aop {
                 }
             }
             afk::OP_START_ACK => self.endpoints[index].started = true,
-            afk::OP_INIT_UNK | afk::OP_SHUTDOWN_ACK => {}
+            afk::OP_SHUTDOWN_ACK => self.endpoints[index].stopped = true,
+            afk::OP_INIT_UNK => {}
             afk::OP_RECV => {
                 let endpoint = &self.endpoints[index];
                 let (Some(shared), Some(ring)) = (endpoint.shared(), endpoint.rx) else {
@@ -228,6 +234,52 @@ impl Aop {
             }
             pause();
         }
+    }
+    /// Stops the AOP as iBoot left it: microphones off, every endpoint shut down, RTKit asleep, the
+    /// processor halted. After this `boot` starts it again, in this process or the next owner's.
+    fn shutdown(&mut self, asc: u64) -> Result<()> {
+        if self.streaming {
+            self.stop();
+        }
+        for index in 0..afk::ENDPOINTS {
+            let ep = afk::FIRST_ENDPOINT + index;
+            if !self.endpoints[index as usize].started {
+                continue;
+            }
+            self.rt.send(ep, afk::SHUTDOWN);
+            let until = sys::after_ms(500);
+            while !self.endpoints[index as usize].stopped {
+                if sys::clock() >= until {
+                    fail!("endpoint {ep:#x} did not shut down")
+                }
+                self.work()?;
+                pause();
+            }
+        }
+        // The AP side quiesced, then the AOP asleep (Linux apple_rtkit_shutdown).
+        for (kind, state, name) in [(0xbu64, 0x10u16, "AP"), (6, 0x01, "AOP")] {
+            self.rt.send(0, (kind << 52) | state as u64);
+            let until = sys::after_ms(1000);
+            while (if kind == 6 { self.rt.iop } else { self.rt.ap }) != state {
+                if sys::clock() >= until {
+                    fail!("RTKit did not take the {name} power state {state:#x}")
+                }
+                self.rt.work();
+                pause();
+            }
+        }
+        w(asc, 0x44, r(asc, 0x44) & !0x10);
+        if r(asc, 0x44) & 0x10 != 0 {
+            fail!("the AOP did not halt")
+        }
+        for endpoint in &mut self.endpoints {
+            (endpoint.rx, endpoint.tx, endpoint.started, endpoint.stopped) = (None, None, false, false);
+        }
+        self.audio = None;
+        self.services.clear();
+        self.reply = None;
+        self.rt.restarted();
+        Ok(())
     }
     fn configure(&mut self) -> Result<()> {
         for (name, device) in [("pdm0", audio::PDM0), ("hpai", audio::HPAI), ("lpai", audio::LPAI)] {
@@ -467,7 +519,7 @@ fn run(boot: &Bootstrap) -> Result<()> {
     rt.syslog = verbose;
     let mut aop = Aop {
         rt,
-        endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false }).collect(),
+        endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false, stopped: false }).collect(),
         audio: None,
         services: Vec::new(),
         seq: 0,
@@ -493,6 +545,26 @@ fn run(boot: &Bootstrap) -> Result<()> {
         report(&meter, (sys::clock() - start) / 1_000_000);
         result?;
         println!("mic: capture check passed; microphones off");
+        if boot.value_u64("restart-check") == Some(1) {
+            // What a driver restart does, without leaving the process: a clean stop, then a cold start.
+            let start = sys::clock();
+            aop.shutdown(asc)?;
+            let stopped = sys::clock();
+            aop.boot(asc)?;
+            aop.configure()?;
+            println!(
+                "aop: stopped in {} ms and started again in {} ms, {} services",
+                (stopped - start) / 1_000_000,
+                (sys::clock() - stopped) / 1_000_000,
+                aop.services.len()
+            );
+            let mut meter = level::Meter::new();
+            let start = sys::clock();
+            let result = aop.capture(ms, &mut meter);
+            report(&meter, (sys::clock() - start) / 1_000_000);
+            result?;
+            println!("mic: capture after restart passed; microphones off");
+        }
     }
     match boot.handle("services") {
         Some(admin) => {

@@ -76,7 +76,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None):
+                  mic=False, mic_check=None, mic_restart=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -193,7 +193,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 if mic_check is not None:
                     # It first measures the microphones itself; then a client does the same through the service,
                     # with the indicator state checked around it. Both log levels and a spectrum and keep no audio.
-                    owner += f' %mode=check %ms={mic_check} %verbose=1'
+                    owner += f' %mode=check %ms={mic_check} %verbose=1' + (' %restart-check=1' if mic_restart else '')
                 result.append(owner)
                 if mic_check is not None:
                     result.append(f'native mic-service-check @miccheck=view @micdenied=denied %ms={mic_check}')
@@ -287,6 +287,8 @@ def main():
     parser.add_argument('--mic', action='store_true',
                         help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
                              'whose apps.conf line has microphone reach')
+    parser.add_argument('--mic-restart-check', action='store_true',
+                        help='with --mic-check: also stop the always-on processor cleanly, start it again and measure once more')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
@@ -300,6 +302,8 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if (args.windowd_gpu or args.vkcheck) and not args.agx:
         parser.error('--windowd-gpu and --vkcheck need --agx: they render through the AGX owner.')
+    if args.mic_restart_check and args.mic_check is None:
+        parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
     if args.gateway not in args.address.network:
@@ -417,7 +421,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check))
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

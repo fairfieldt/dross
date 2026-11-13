@@ -53,6 +53,8 @@ class Mic(unittest.TestCase):
         text = configure(mic=True, mic_check=1500)
         self.assertIn('native apple-aop @!hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
         self.assertIn('native mic-service-check @miccheck=view @micdenied=denied %ms=1500\n', text)
+        self.assertNotIn('restart-check', text)
+        self.assertIn(' %verbose=1 %restart-check=1\n', configure(mic=True, mic_check=1500, mic_restart=True))
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         self.assertIn('@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone', broker)
         self.assertIn('@micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network', broker)
