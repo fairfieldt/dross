@@ -122,7 +122,9 @@ needs = ["vulkan"]
 uses = { gpu = "renders on the CPU through lavapipe", audio = "plays silent" }
 data = { pak = "the player's id1/pak0.pak, from --quake-data" }
 # On AArch64 the same engine is a native program on dross-native-vulkan (Honeykrisp), with the pak files granted
-# read-only as grant/oscar-quake/quake/id1/PAK (task #2056).
+# read-only as grant/oscar-quake/quake/id1/PAK (task #2056). x86 runs it as a Linux program on RADV through gpud until
+# the native build (static RADV, dross-native-mesa) replaces it there too; then `runs` becomes native for all and this
+# line goes.
 on.aarch64 = { runs = "native", reach = ["gpu", "audio"] }
 
 [apps.quake-wgpu]
