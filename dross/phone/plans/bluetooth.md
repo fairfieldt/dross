@@ -115,11 +115,12 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | Fact | Value | Source | Status |
 |---|---|---|---|
 | Controller | WCN3990 Bluetooth, stock node `/vendor/bt_wcn3990`, `compatible = "qca,wcn3990"` | Live Android tree lists the node and its 17 properties: `results/oneplus-6/port-20261111/android-dload-node-search.log:36-53`; values in overlay entry 5; R11 `sdm845-mtp.dtsi:23-42` | verified |
-| Enable or reset GPIO | None. The live node has no `qca,bt-reset-gpio`; mainline has no `enable-gpios` | same log; `mainline-input.dtb`; v6.12 binding `qualcomm-bluetooth.yaml:139-147` | verified |
+| Enable or reset GPIO | None, for Bluetooth or the whole chip. The live node's 17 properties are supplies, voltages and currents only (no `*-gpio`, `pinctrl`, `clocks` or `qca,bt-chip-pwd`); R11 `bluetooth-power.c` drives `qca,bt-reset-gpio` only when the node has one (`:566-570`, `:319-331`, `:226-257`), and `qca,bt-chip-pwd` is a regulator, also absent (`:602-606`). Stock `qcom,icnss` names two GPIOs, both SMP2P inputs from the modem (`gpio-force-fatal-error`, `gpio-early-crash-ind` on `smp2pgpio-wlan-1-in`; R11 `icnss.c:1279-1330`), no WLAN enable. Linux master's WCN3990 power sequencer: "There are no separate BT and WLAN enablement pins", only vddio, the regulators and an optional clock (`pwrseq-qcom-wcn.c:120-131`, `:296-305`); the enchilada/fajita `wcn3990-pmu` node's `swctrl-gpios` is PM8998 GPIO3 set as an input with pull-down (`sdm845-oneplus-common.dtsi` at master `7e1392a4`, `wcn3990-pmu` and `sw_ctrl_default`), a signal from the chip, which `hci_qca.c` only reads for a debug line | same log; overlay `entry-09.dts:3115-3133`; `stock-input.dtb` `qcom,icnss@18800000`; v6.12 binding `qualcomm-bluetooth.yaml:139-147`; `bt-stage3-5-sources.log` | verified |
 | How it is switched on | Byte `0xFC` on TX at 115200 baud with flow control off, after a `0xC0` at 2400 baud; rails alone do not start it | v6.12 `hci_qca.c` `qca_send_power_pulse` (comment at 1388-1397), `qca_wcn3990_init`; `btqca.h` `QCA_WCN3990_POWERON_PULSE` | verified in Linux; unconfirmed on the phone |
 | UART | Engine 6, wrapper 0: `0x00898000+0x4000`; wrapper `0x008c0000+0x6000` | Stock overlaid tree `qcom,qup_uart@0x898000`, `status = "ok"`; v6.12 `sdm845.dtsi:1659-1673` | verified |
 | Interrupt | GIC SPI 607 (INTID 639); stock also names TLMM GPIO48 as a wake interrupt | same nodes | verified |
-| Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX, GPIO48 RX, function `qup6` | v6.12 `sdm845.dtsi:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` | verified |
+| Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX (SoC output), GPIO48 RX (SoC input), function `qup6` = function 1 on all four; the role comes with the pin, not with the function value | v6.12 `sdm845.dtsi:3085-3095` (`qup_uart6_tx` gpio47, `qup_uart6_rx` gpio48), `:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` (`qupv3_se6_tx` gpio47); R11 `pinctrl-sdm845-v2.c:1492-1495`, v6.12 `pinctrl-sdm845.c:1161-1164` | verified |
+| GENI IO set-up | Dross's attach makes every `geni_se_init` write that is not DMA: IRQ clears, `GENI_CGC_CTRL` `|= 0x7f`, `SE_DMA_GENERAL_CFG` `|= 0xf`, `GENI_OUTPUT_CTRL` = `0x7f` (output enables), `GENI_FORCE_DEFAULT`, watermarks, IRQ enables (v6.12 `qcom-geni-se.c:203-275`; R11 `qcom-geni-se.c:251-318` makes the same writes without the IRQ clears). Not done: the DMA IRQ clears and DMA routes in `SE_IRQ_EN`. `SE_UART_IO_MACRO_CTRL` (`0x240`, pin swap) is written by Linux only for swapped boards (`qcom_geni_serial.c:1161-1172`); Dross reads it from bt-stage3-5. Two differences remain in the read command: v6.12's path for this port (SE DMA) and R11 start the read with `UART_PARAM_RFR_OPEN` (`qcom_geni_serial.c:843`; R11 `msm_geni_serial.c:1103-1110`, "keep RFR in always ready state"), while the FIFO path, Dross's, passes 0 (`:793`; v6.1 `:648`, the driver Bluetooth used before SE DMA); and v6.1 and R11 stop the read before each line change and start it again after (v6.1 `:1026`, `:1122`; R11 `msm_geni_serial.c:1969`, `:2067-2068`), while Dross starts it once at attach, when the S clock is still off (stage 2: `sclk=0`) | sources above, `bt-stage3-5-sources.log` | verified in source; RTS level measured from bt-stage3-5 |
 | Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified |
 | Pin state at hand-off (stage 2) | Not routed to `qup6`. GPIO45, 46 and 48: CTL `0x1` (function 0, pull-down, 2 mA); GPIO47: CTL `0x3` (function 0, pull-up, 2 mA). The kernel must write all four | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
 | Pin register pages | GPIO45-48 are in the EAST tile: `0x0352d000`, `0x0352e000`, `0x0352f000`, `0x03530000` | R11 `pinctrl-sdm845-v2.c:28-31`, `:1492-1495`; same rule as the tested GPIO88 page | derived |
@@ -353,6 +354,24 @@ output came up (not proven: the RX pin has no pull), but the chip never answered
 bt-stage3-4 changes one thing: `rfclka2` is voted (section 10, first response). btcheck now looks at the line four times (before and after each power byte, and where
 start-up stopped): CTS/RX, transmitter empty, bytes received and error counters.
 
+Result, bt-stage3-4 (`bt-stage3-boot-4`): rails 9/9 and `rfclka2` 1/1 acknowledged; both power bytes
+sent; no version event in 1 s. CTS 0 throughout; RX 0 before 0xC0 and after it, 1 from 0xFC on; TX
+empty, 0 bytes in, no UART error. So `rfclka2` changed nothing visible.
+
+Image bt-stage3-5 (sources checked: `results/oneplus-6/bluetooth-20261112/bt-stage3-5-sources.log`;
+no enable line exists, section 4; the GENI IO set-up already matches `geni_se_init`, section 4):
+- RTS asserted during the settles, as v6.12: qca-bt selects 115200 with flow as soon as each power
+  byte has left (`hci_qca.c:1408-1409`).
+- The start-up waits up to 3 s for each reply (Linux 10 s).
+- UART_SEND reports the pad levels of GPIO45-48 (TLMM "in" bit, which reads the pad whatever the
+  function); UART_ATTACH prints `SE_UART_IO_MACRO_CTRL`. btcheck prints them in five looks (before
+  0xC0, after its settle with flow on, as soon as 0xFC has left, at the reopen, at the stop), counts
+  TX-pin-low samples while 0xC0 and 0xFC leave (with the time each took), and samples RX (engine
+  and pin), the RTS pin and CTS during the version wait.
+The bt-stage3-1 loopback transmit at 115200 with flow never finished: in loopback CTS comes from
+the engine's own RTS, so RTS may not have been asserted in the flow line state. The RTS pin level
+under flow is the first thing to read in bt-stage3-5.
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -456,7 +475,7 @@ data, and the frame is checked for that before it is kept.
 | Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time. Stage 2: DFS off, so the kernel programs the 102.4 MHz row itself (path c); the rate is read back after the write |
 | Engine 6 has no UART firmware at hand-off | Stage 2 protocol field is not 2 | Direct read | Stop and replan (engine firmware loading from `qupfw`) |
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
-| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; loopback already proved the UART | In order, one change per boot: add `rfclka2` (word already in `wlan.rs`; bt-stage3-4), then RTS asserted during the settles as v6.12 does, then S5A 2040 mV (stock's value), then the 2400-baud byte timing |
+| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5). Then by what bt-stage3-5 shows: RTS pin high under flow: start the read with `UART_PARAM_RFR_OPEN` and restart it after each line change, as R11; TX pin never low during 0xC0: the pin path (function, IO macro); RX moved but no byte: the receive path; otherwise S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
 | Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
