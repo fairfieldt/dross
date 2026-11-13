@@ -37,12 +37,27 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
+p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate'],
+               help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
+                    'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
+                    'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread')
+# The Wi-Fi gate's firmware, as capture-rfsa-image.py takes it: the board's own OTA files.
+for name in ['mba', 'bundle', 'wlan']:
+    p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
+                   'wlanmdsp.mbn')
+p.add_argument('--board-dir', type=Path, help='with --ufs-check wifi-gate: the bdwlan.* files of BOARD-DATA.json')
 a = p.parse_args()
+wifi = a.ufs_check == 'wifi-gate'
+if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan', 'board_dir']):
+    raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, and only it does')
+if a.ufs_check and a.unix:
+    raise SystemExit('--ufs-check runs beside the plain console, not --unix')
 if a.network and not a.unix:
     raise SystemExit('--network needs --unix')
 if a.session_ms is not None:
-    if not a.network or not 10_000 <= a.session_ms <= 600_000:
-        raise SystemExit('--session-ms needs --network and 10000..600000 ms')
+    # A console-only session (--ufs-check) is fed by the host's frames on the link alone, with no network function.
+    if not (a.network or a.ufs_check) or not 10_000 <= a.session_ms <= 600_000:
+        raise SystemExit('--session-ms needs --network or --ufs-check, and 10000..600000 ms')
     # dwc3d's SESSION_TAIL_MS: the last pet is up to 2 s before the span ends and the bark 15 s after it.
     a.until_ms = a.session_ms + 11_000
 elif not 3000 <= a.until_ms <= 13000:
@@ -121,6 +136,10 @@ metadata.update(git_files)
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+if wifi:
+    inputs.update({'mba': a.mba.resolve(), 'bundle': a.bundle.resolve(), 'wlan': a.wlan.resolve()})
+    for row in json.loads((root / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
+        inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
 unix = a.unix.resolve() if a.unix else None
 if unix:
     if unix != (root / 'dross/unix/target/aarch64').resolve():
@@ -150,6 +169,20 @@ args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-
         '@resource/system=resource/system', f'%usb-until-ms={a.until_ms}']
 if a.session_ms is not None:
     args.append(f'%usb-session-ms={a.session_ms}')
+if a.ufs_check:
+    # The UFS lease, and so the Apps/UFS domain, stays with the process that takes it first: dwc3d runs the check.
+    args += ['@resource/qcom-ufs-regs=resource/qcom-ufs-regs', '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule',
+             f'%ufs-check={a.ufs_check}']
+if wifi:
+    # As capture-rfsa-image.py gives them to its checker, here to dwc3d, which runs the same flow.
+    args += ['@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher',
+             '%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema',
+             '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
+             '@resource/qcom-mss-start=resource/qcom-mss-start',
+             '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/mba=firmware/mba',
+             '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp', '@module/bdwlan=firmware/bdwlan']
+    for key, name in [('mba', 'mba.mbn'), ('bundle', 'modem.bundle'), ('wlan', 'wlanmdsp.mbn')]:
+        shutil.copyfile(inputs[key], out / name)
 # dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
 # screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
 if unix:
@@ -190,7 +223,14 @@ with (out / 'build.log').open('w') as log:
     run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/dwc3d'),
          str(out / 'dwc3d.elf')], root / 'dross')
     extra = []
-    if a.session_ms is not None:
+    if wifi:
+        run(['python3', str(root / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
+             '--out', str(out / 'bdwlan.bundle')], root / 'dross')
+        extra += ['--module', 'mba=' + str(out / 'mba.mbn'), '--module', 'modem=' + str(out / 'modem.bundle'),
+                  '--module', 'wlan=' + str(out / 'wlanmdsp.mbn'), '--module', 'bdwlan=' + str(out / 'bdwlan.bundle')]
+    if a.session_ms is not None and not a.network:
+        extra += ['--usb-session-ms', str(a.session_ms)]
+    if a.session_ms is not None and a.network:
         run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'tcp6-relay',
              '--bin', 'tcp6-relay', '--target-dir', str(out / 'cargo-dwc3d')], root / 'dross')
         run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/tcp6-relay'),
@@ -238,10 +278,12 @@ for k, f in inputs.items():
         changed.append(describe(f))
 names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
          'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
-        + (['tcp6-relay.elf'] if a.session_ms is not None else [])
+        + (['tcp6-relay.elf'] if a.session_ms is not None and a.network else []) \
+        + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn', 'bdwlan.bundle'] if wifi else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
+    'ufs_check': a.ufs_check,
     'pass_all_linked_inputs_unchanged': not (unknown or changed),
     'time_started_ns': began, 'time_finished_ns': time.time_ns(),
     'base_commit': git('rev-parse', 'HEAD'), 'worktree_clean': git('status', '--porcelain') == '',

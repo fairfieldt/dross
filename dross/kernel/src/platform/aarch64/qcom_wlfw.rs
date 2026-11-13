@@ -395,9 +395,44 @@ struct Scoped<'a> {
     process: &'a Arc<Process>,
     rfsa: &'a rfsa::Buffer,
     file_deadline: Option<u64>,
+    timing: FileTiming,
+    /// When ownership was last fully checked (guard, modem power and its AOP mailbox, modem watchdog, SMP2P).
+    checked: core::cell::Cell<u64>,
+}
+/// A full ownership check cost 1.55 ms on the 6T (results/oneplus-6t/port-20261112/console-10.log), and edge and
+/// file operations made one or more each: a 2 MiB read made 128. Between full checks no more than this passes; every
+/// access still checks identity, epoch and its deadline, and a file request always checks fully at its begin and end.
+const RECHECK_NS: u64 = 20_000_000;
+/// Where one file request's time goes, measured on the phone (fajita-wifi-2 and the 6's in-dwc3d gate used 152 ms of
+/// a 250 ms window on the first 2 MiB read with nothing to say where).
+#[derive(Default)]
+struct FileTiming {
+    begun: u64,
+    /// One full ownership check: the begin's, and its parts (guard, modem power, modem watchdog).
+    check: u64,
+    parts: [u64; 3],
+    /// The service's steps, in order: (name, time since the previous mark or the begin).
+    steps: [(&'static str, u64); 4],
+    count: usize,
+    last: u64,
+    writes: (u32, u64),
+    reads: (u32, u64),
 }
 impl Scoped<'_> {
+    /// Whether the next access should check fully: none yet, or the last is RECHECK_NS old.
+    fn due(&self) -> bool {
+        let last = self.checked.get();
+        last == 0 || crate::time::now_ns().saturating_sub(last) >= RECHECK_NS
+    }
     fn check(&self) -> wlan::Result<()> {
+        if !self.due() {
+            return if crate::time::now_ns() < self.deadline { Ok(()) } else { Err(wlan::Error::Uncertain) };
+        }
+        self.check_fully()?;
+        self.checked.set(crate::time::now_ns());
+        Ok(())
+    }
+    fn check_fully(&self) -> wlan::Result<()> {
         self.guard
             .verify_deadline(crate::time::now_ns(), self.deadline)
             .map_err(|e| {
@@ -594,6 +629,9 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     runtime.protocol.begin().map_err(convert)?;
     let mut phase = runtime.protocol.state();
     let mut stage = Stage::Register;
+    // TFTP requests and finished transfers seen so far: the modem's fetches (wlanmdsp.mbn among them) fill most of
+    // the time between the first file request and the WLFW service.
+    let mut tftp_seen = (0u32, 0u32);
     for _ in 0..1_000_000 {
         session.check_process(&session.process)?;
         at(
@@ -619,9 +657,19 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             process: &session.process,
             rfsa: &inner.rfsa,
             file_deadline: None,
+            timing: Default::default(),
+            checked: Default::default(),
         };
         let found = inner.protocol.poll(&mut edge).map_err(convert)?;
         drop(edge);
+        let f = inner.protocol.firmware_observed();
+        if (f.requests, f.finished) != tftp_seen {
+            tftp_seen = (f.requests, f.finished);
+            crate::println!(
+                "qcom-wlfw: tftp requests={} refused={} finished={} sent={} bytes",
+                f.requests, f.rejected, f.finished, f.sent_bytes
+            );
+        }
         if inner.discovered.is_none() {
             if let Some(server) = found {
                 crate::println!(
@@ -963,27 +1011,83 @@ pub(crate) use modem::{open as qrtr_open, receive as qrtr_receive, send as qrtr_
 #[path = "qcom_rfsa_buffer.rs"]
 pub(crate) mod rfsa;
 
+/// One file request's window: begin, the payload copy (a read's data is written into the shared memory and read back,
+/// in 64 KiB pieces with an ownership check before and after each), end. Linux rmtfs has no such window; the modem's own
+/// timeout is the only one there. Here the WLFW guard bounds the whole run, and this bounds one request inside it. The
+/// first 2 MiB read used 152 ms of the old 250 ms on the OnePlus 6 (and overran it once on the 6T): 1 s keeps over six
+/// times that, and the per-step line below says where the time goes.
+const FILE_REQUEST_NS: u64 = 1_000_000_000;
+/// Requests that use at least this much of their window say how much, so the margin is measured, not guessed.
+const FILE_REQUEST_REPORT_NS: u64 = 10_000_000;
+
+/// The file service sees only Uncertain; say which shared-memory access failed, why, and how much of the request's
+/// window was left.
+fn shared_failure(op: &str, offset: usize, bytes: usize, deadline: u64, error: Error) -> wlan::Error {
+    let left = deadline.saturating_sub(crate::time::now_ns()) / 1000;
+    crate::println!("qcom-wlfw: shared {op} offset={offset:#x} bytes={bytes:#x} {error:?}; {left} us of the request left");
+    wlan::Error::Uncertain
+}
 impl wlan::file_service::Memory for Scoped<'_> {
     fn begin(&mut self) -> wlan::Result<()> {
         self.check()?;
         let deadline = crate::time::now_ns()
-            .saturating_add(250_000_000)
+            .saturating_add(FILE_REQUEST_NS)
             .min(self.deadline);
+        // The parts of one full check, timed once per request for the report line: guard, modem power (with its
+        // AOP mailbox), modem watchdog; the whole check below adds SMP2P and repeats the guard.
+        let t0 = crate::time::now_ns();
+        let _ = self.guard.verify_deadline(t0, deadline);
+        let t1 = crate::time::now_ns();
+        let _ = self.owned.power.verify_mss_owner(self.process);
+        let t2 = crate::time::now_ns();
+        let _ = self.owned.watchdog.verify_quiet();
+        let t3 = crate::time::now_ns();
+        let begun = crate::time::now_ns();
         self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
-            .map_err(|_| wlan::Error::Uncertain)?;
+            .map_err(|e| shared_failure("begin", 0, 0, deadline, e))?;
+        let checked = crate::time::now_ns();
+        self.checked.set(checked);
+        self.timing = FileTiming {
+            begun,
+            check: checked - begun,
+            parts: [t1 - t0, t2 - t1, t3 - t2],
+            last: checked,
+            ..Default::default()
+        };
         self.file_deadline = Some(deadline);
         Ok(())
     }
+    fn mark(&mut self, step: &'static str) {
+        let now = crate::time::now_ns();
+        let t = &mut self.timing;
+        if t.count < t.steps.len() {
+            t.steps[t.count] = (step, now.saturating_sub(t.last));
+            t.count += 1;
+        }
+        t.last = now;
+    }
     fn read(&mut self, offset: usize, out: &mut [u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
-        self.rfsa
-            .read_owned(self.owned, self.process, self.guard, deadline, offset, out)
-            .map_err(|_| wlan::Error::Uncertain)
+        let n = out.len();
+        let at = crate::time::now_ns();
+        let full = self.due();
+        let result = self.rfsa
+            .read_owned(self.owned, self.process, self.guard, deadline, offset, out, full)
+            .map_err(|e| shared_failure("read", offset, n, deadline, e));
+        let now = crate::time::now_ns();
+        if full && result.is_ok() {
+            self.checked.set(now);
+        }
+        self.timing.reads = (self.timing.reads.0 + 1, self.timing.reads.1 + (now - at));
+        self.timing.last = now;
+        result
     }
     fn write(&mut self, offset: usize, bytes: &[u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
-        self.rfsa
+        let at = crate::time::now_ns();
+        let full = self.due();
+        let result = self.rfsa
             .write_owned(
                 self.owned,
                 self.process,
@@ -991,13 +1095,38 @@ impl wlan::file_service::Memory for Scoped<'_> {
                 deadline,
                 offset,
                 bytes,
+                full,
             )
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| shared_failure("write", offset, bytes.len(), deadline, e));
+        let now = crate::time::now_ns();
+        if full && result.is_ok() {
+            self.checked.set(now);
+        }
+        self.timing.writes = (self.timing.writes.0 + 1, self.timing.writes.1 + (now - at));
+        self.timing.last = now;
+        result
     }
     fn end(&mut self) -> wlan::Result<()> {
         let deadline = self.file_deadline.take().ok_or(wlan::Error::Uncertain)?;
-        self.rfsa
+        let result = self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| shared_failure("end", 0, 0, deadline, e));
+        if result.is_ok() {
+            self.checked.set(crate::time::now_ns());
+        }
+        let t = &self.timing;
+        let used = crate::time::now_ns().saturating_sub(t.begun);
+        if used >= FILE_REQUEST_REPORT_NS {
+            let mut steps = alloc::string::String::new();
+            for (name, ns) in &t.steps[..t.count] {
+                steps.push_str(&alloc::format!(" {name} {}", ns / 1000));
+            }
+            crate::println!(
+                "qcom-wlfw: file request used {} us of {} us:{steps}; shared writes {} in {} us, readbacks {} in {} us; one check {} us (guard {} power {} modem-watchdog {})",
+                used / 1000, FILE_REQUEST_NS / 1000, t.writes.0, t.writes.1 / 1000, t.reads.0, t.reads.1 / 1000, t.check / 1000,
+                t.parts[0] / 1000, t.parts[1] / 1000, t.parts[2] / 1000
+            );
+        }
+        result
     }
 }

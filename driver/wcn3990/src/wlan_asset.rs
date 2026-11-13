@@ -1,5 +1,6 @@
 //! Exact public OOS11.1.2.2 WLAN user-PD input. No staging address or auth claim.
-//! SHA source/provenance: WLAN-PREREQUISITES.md and TFTP123-PROPOSAL.md.
+//! SHA source/provenance: WLAN-PREREQUISITES.md and TFTP123-PROPOSAL.md. The OnePlus 6T's own image is a second exact
+//! input of the same length, from its 11.1.2.2 OTA modem partition (results/oneplus-6t/port-20261112/wifi-inputs/).
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 pub const LOGICAL_BYTES: u64 = 3035876;
@@ -7,6 +8,11 @@ pub const MODULE_BYTES: u64 = 3039232;
 pub const SHA256: [u8; 32] = [
     0x6c, 0x14, 0x90, 0xcd, 0x0a, 0xf1, 0x90, 0xf6, 0x16, 0x22, 0xff, 0xba, 0x6a, 0x74, 0x06, 0x0f, 0xb8, 0x1b, 0x7d,
     0xaf, 0xbe, 0x02, 0x2d, 0x87, 0xe0, 0xfc, 0x3b, 0xb3, 0x0a, 0x50, 0x62, 0x65,
+];
+/// The OnePlus 6T 11.1.2.2 OTA's `image/wlanmdsp.mbn` (modem partition SHA-256 da4617ef...).
+pub const FAJITA_SHA256: [u8; 32] = [
+    0x0f, 0x81, 0x80, 0x02, 0x62, 0xf5, 0x34, 0xdc, 0x9e, 0xf7, 0xe9, 0xd2, 0x82, 0x32, 0xce, 0x3e, 0x96, 0x19, 0xd8,
+    0x42, 0x4f, 0x8e, 0x47, 0x47, 0xd8, 0x18, 0xca, 0xbb, 0xe0, 0x3d, 0xc6, 0x3a,
 ];
 /// # Safety
 /// The source owns/pins its actual bytes, readable without device effects, and
@@ -52,7 +58,7 @@ impl<S: ImmutableSource> Verified<S> {
             offset += n as u64;
         }
         let digest: [u8; 32] = hash.finalize().into();
-        if digest != SHA256 {
+        if digest != SHA256 && digest != FAJITA_SHA256 {
             return Err(Error::Correlation);
         }
         Ok(Self { source })
