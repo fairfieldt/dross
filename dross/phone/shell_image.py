@@ -18,6 +18,7 @@ run in this checkout. The image's own key for root is --out/phone-client:
 To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
 Holding power for about 12 s resets it when it answers neither.
 
+Normal-use images of a board with pinned GPU firmware take the GPU route (--cpu leaves it out).
 --gpu FIRMWARE_DIR --gpu-windowd ELF adds the GPU route: the session starts the native Turnip window server
 (oscar-windowd-gpu, built for aarch64-unknown-dross against a Turnip SDK from driver/adreno630/tools/build-turnip.py)
 with the GPU owner grants and the board's firmware from gpu-firmware.json: the GMU and SQE images both phones share
@@ -206,6 +207,8 @@ def main():
                    help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
     p.add_argument('--gpu', type=Path, metavar='FIRMWARE_DIR',
                    help="the GPU route: a directory with this phone's a630_gmu.bin, a630_sqe.fw and a630_zap.elf")
+    p.add_argument('--cpu', action='store_true',
+                   help='a normal-use image without the GPU route, for a board whose GPU firmware is pinned')
     p.add_argument('--gpu-windowd', type=Path, metavar='ELF',
                    help='with --gpu: oscar-windowd-gpu built with the Turnip SDK (feature turnip), compacted by '
                         'rv64/module.py')
@@ -225,6 +228,8 @@ def main():
               if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if (a.gpu is None) != (a.gpu_windowd is None):
         p.error('--gpu and --gpu-windowd go together')
+    if a.cpu and a.gpu:
+        p.error('--cpu is the image without --gpu')
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
         p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
     out, record = a.out.resolve(), a.record.resolve()
@@ -244,6 +249,11 @@ def main():
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
+    # Normal use takes the GPU route on a board with pinned GPU firmware; the session falls back to the CPU window
+    # server by itself if the GPU does not start. A probe image takes it only when asked.
+    if a.probe is None and board in GPU_FIRMWARE['zap'] and not (a.gpu or a.cpu):
+        p.error(f'{board} has pinned GPU firmware (gpu-firmware.json): normal use takes the GPU route; give --gpu and '
+                '--gpu-windowd, or --cpu for an image without it')
     firmware = gpu_firmware(board, a.gpu) if a.gpu else []
     if a.gpu:
         inputs['oscar-windowd-gpu'] = a.gpu_windowd.resolve()
