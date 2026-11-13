@@ -12,7 +12,10 @@ use core::panic::PanicInfo;
 
 const FRAMEBUFFER: usize = 0x9d40_0000;
 const WIDTH: usize = 1080;
+#[cfg(not(feature = "enchilada"))]
 const HEIGHT: usize = 2340;
+#[cfg(feature = "enchilada")]
+const HEIGHT: usize = 2280;
 const STRIDE: usize = 4320;
 // a8r8g8b8: B, G, R, A in memory.
 const BACKGROUND: u32 = 0xff00_6080;

@@ -1633,6 +1633,12 @@ impl Uat {
         }
         Ok(cpu)
     }
+    /// Orders earlier CPU stores before the GPU is told about new work. The GPU
+    /// is coherent with CPU caches; no cache maintenance.
+    pub(crate) fn barrier(&mut self) {
+        self.tables.memory.barrier();
+    }
+
     pub(crate) fn publish_backing(
         &mut self,
         id: BackingId,

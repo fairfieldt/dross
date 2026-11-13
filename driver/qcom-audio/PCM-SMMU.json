@@ -1,0 +1,31 @@
+{
+  "scope": "Separate narrow SID0x1821 Apps-SMMU PCM ownership contract; proposal only, no backend registration or predicate change.",
+  "exact_handed_metadata": {
+    "node": "/soc/qcom,msm-audio-ion compatibleqcom,msm-audio-ion; qcom,smmu-version2; smmu-enabled present; exactly iommus=[actualAppsPhandle,0x1821,0]",
+    "sid_encoding": "qcom,smmu-sid-mask is a64-bit property0x000000000000000f; it encodes (SID&15)<<32 for AVS addresses. It is not the stream-match mask. Actual stream mask is0, never0xf or SID1800..1bff.",
+    "smmu": "actual referenced qcom,qsmmu-v500 /soc/apps-smmu@0x15000000, base15000000+80000; compatible/geometry/VMID8/NS public bank scope revalidated live. No tcu-base/secure alias/TTBR guess.",
+    "tbu": "ADSP TBU child@0x150dd000 advertises SID1800+400. This corroborates the exact1821 consumer, not authority over its entire range; never program TBU/SCR/global reset.",
+    "source": "Pinned R11 dsp/msm_audio_ion.c: of_parse_phandle_with_args then sid&u64mask shifted by MSM_AUDIO_SMMU_SID_OFFSET32; allocation ORs sid bits into DMA address. q6asm map/write populate upper address from that encoded mapping. No raw physical fallback.",
+    "static_fixture_limit": "Existing85e72... stock-merged.dtb fixture/old public SMR inventory is source evidence only. Production must inspect actual ABL-handed tree and current namespace; no static phandle assumption."
+  },
+  "ownership": {
+    "master_receipt": "Must be actual kernel-owned same-Process ADSP power/lifecycle epoch with source-qualified master quiescence at attach. Graphics confirms current InitImage/MemSetup/LOAD do NOT provide a reset-held receipt. Numeric Initialized is not sufficient.",
+    "candidate_quiescence_route": "After actual129 startup, separately qualify correct-context owned PAS1 shutdown success with real SCM receipt; prove it halts ADSP DMA before namespace installation. Root owns that qualification. If stopped-state restart is later needed, define and review a new single controlled epoch with retained domain before release; never silently retry/rearm a failed startup or extend watchdog.",
+    "current_block": "No presently implemented audio scope/master-quiescent receipt. DMA attach and tone must remain unavailable until concrete proof exists; no new operation in this contract.",
+    "namespace": "Existing production Apps Group/Clean ledger is expressly fixed UFS100/f, privateCB3 and UFS120 owner. Do not pass it to audio, flush618 again, retarget itsSMR5 or invent an unused VMID. Adreno backend is a different SMMU. First audio-specific cohort should have no active native UFS domain; actual stopped/quiescent ADSP plus reviewed Apps namespace owner required.",
+    "readonly_next_scope": "Under actual ADSP power/lifecycle guard, permit only same source-qualified public Apps two-pass ID/sCR0/SMR/S2CR/NS CBAR/CBA2R/SCTLR inventory to establish exact1821 overlaps/free route and VMID0 states. Read-only scope requires root approval before integration. Old UFS5 showed SMR0display880,1displayc80,2a0/f,3c0/f,4e0/f,5UFS100/f,6/7invalid,8..75fault defaults; this does not establish present audio ownership or authorize mutation.",
+    "future_mutation_rules": "Refuse any overlapping foreign stream, enabled foreign VMID0 or unknown context namespace. Explicit source-qualified one-shot clean receipt before Domain allocation/install/Drop cleanup, old bank attributes intact, then private CB configuration+strict readbacks and stream bind only while fresh actual master quiescence and finite guard remain valid. Preserve display/UFS/foreign SMR/CB/VMID; no global invalidation/reset, SCM wait-safe import, stale TTBR, bypass or identity fallback.",
+    "coexistence_later": "If UFS must coexist, require a real kernel Apps namespace coordinator which owns the single initial Clean receipt and retains every admitted private context/table/master. Extending current fixed UFS class or copying a receipt is not that implementation; no cleanup-TLBI before clean and no retry after uncertain issued maintenance."
+  },
+  "fixed_pcm_backing": {
+    "bytes": 20480,
+    "valid_payload": 19200,
+    "kind": "owned private contiguous Normal-NC Memory only, kernel-proven, retained by actual domain+DSP transaction; no borrowed firmware/Device/display/view/COW/pager; zero full allocation before tone copy",
+    "iova": "real exact audio domain returned nonzero4K-aligned IOVA, end<=4GiB; source AVS upperword1. Never accept a caller PA/IOVA tuple as authority.",
+    "permissions": "DSP read-only mapping for fixed playback; CPU no EXECUTE, no user physical query/export, no broad writable audio DMA domain capability. Page tables/ASID/VMID/TLBSYNC/fault IRQ ownership under actual kernel scope.",
+    "lifetime": "private map accepted only with actual nonzero ASM map response correlated to current session/epoch/token. Retain through exact WRITE_DONE plus RENDERED_EOS, explicit mute/close/AFE stop/clockoff/unmap ACK. Terminal unknown status pins everything until reviewed reset/shutdown, never synthetic clean/drop."
+  },
+  "guard": "Borrow Graphics' current actual ADSP lifecycle operation guard. One active ticket, no nested provider borrow, pet/renewal or deadline extension. Planner2s is clipped to actual remaining lifecycle budget, not a new watchdog.",
+  "evidence": ["audio/speaker-pcm-memory-reference-1.json", "ufs-scsi-5/observations.json", "storage/smmu-namespace-reference.json", "storage/smmu-disabled-referenced-vmid0-proposal.json", "committed production smmu.rs/smmu_handoff.rs actual fixed UFS gates"],
+  "hardware_operations": 0
+}

@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! SDM845 APR/AFE wire protocol and OnePlus6 MAX98927 transport foundations.
+//! No constructor maps hardware, enables a clock/rail, boots ADSP or plays audio.
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+pub mod adsp;
+pub mod adsp_apr;
+pub mod adsp_glink;
+pub mod adsp_load;
+pub mod adsp_smp2p;
+pub mod afe;
+pub mod apr;
+pub mod apr_transport;
+pub mod inventory;
+pub mod max98927;
+pub mod native;
+pub mod pas_prepare;
+pub mod power;
+pub mod q6core;
+pub mod speaker_bus;
+pub mod speaker_power;
+pub mod tone;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Unsupported,
+    Busy,
+    Malformed,
+    Timeout,
+    Poisoned,
+    Transport(qcom_geni::Error),
+    Dsp(u32),
+    Active,
+    Readback,
+}
+pub type Result<T> = core::result::Result<T, Error>;
+impl From<qcom_geni::Error> for Error {
+    fn from(value: qcom_geni::Error) -> Self {
+        Self::Transport(value)
+    }
+}
+#[cfg(test)]
+mod tests;

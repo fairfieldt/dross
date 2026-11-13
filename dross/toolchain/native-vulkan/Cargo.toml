@@ -1,0 +1,25 @@
+[package]
+name = "dross-native-vulkan"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[workspace]
+
+[features]
+default = ["honeykrisp"]
+honeykrisp = ["dep:dross-native-honeykrisp"]
+turnip = ["dep:dross-native-turnip", "dep:dross-c-runtime"]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+dross-rt = { path = "../../user/rt", default-features = false }
+
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+dross-native-honeykrisp = { path = "../native-honeykrisp", optional = true }
+dross-native-turnip = { path = "../native-turnip", optional = true }
+dross-c-runtime = { path = "../c-runtime", optional = true }
+dross-host = { path = "../host" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

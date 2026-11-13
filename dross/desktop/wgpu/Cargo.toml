@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+default = ["honeykrisp"]
+honeykrisp = ["dep:dross-native-honeykrisp", "dross-native-vulkan/honeykrisp"]
+turnip = ["dross-native-vulkan/turnip"]
+
 [dependencies]
 anyhow = "1"
 pollster = "0.4"
@@ -22,9 +27,35 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan"] }
 [target.'cfg(all(target_os = "dross", target_arch = "x86_64"))'.dependencies]
 dross-native-mesa = { path = "../../toolchain/native-mesa" }
 [target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
-dross-native-honeykrisp = { path = "../../toolchain/native-honeykrisp" }
+dross-native-vulkan = { path = "../../toolchain/native-vulkan", default-features = false }
+dross-native-honeykrisp = { path = "../../toolchain/native-honeykrisp", optional = true }
 [target.'cfg(all(target_os = "dross", not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 oscar-wgpu-client = { path = "../wgpu-remote/client" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
+
+[[bin]]
+name = "oscar-wgpu-agxcopycheck"
+path = "src/bin/oscar-wgpu-agxcopycheck.rs"
+required-features = ["honeykrisp"]
+
+[[bin]]
+name = "oscar-wgpu-agxdiscover"
+path = "src/bin/oscar-wgpu-agxdiscover.rs"
+required-features = ["honeykrisp"]
+
+[[bin]]
+name = "oscar-wgpu-agxfilecheck"
+path = "src/bin/oscar-wgpu-agxfilecheck.rs"
+required-features = ["honeykrisp"]
+
+[[bin]]
+name = "oscar-wgpu-agxguard"
+path = "src/bin/oscar-wgpu-agxguard.rs"
+required-features = ["honeykrisp"]
+
+[[bin]]
+name = "oscar-wgpu-adrenocheck"
+path = "src/bin/oscar-wgpu-adrenocheck.rs"
+required-features = ["turnip"]

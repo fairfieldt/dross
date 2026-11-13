@@ -1,0 +1,218 @@
+[
+  {
+    "path": "drivers/net/wireless/ath/ath10k/qmi.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi.c",
+    "bytes": 29301,
+    "sha256": "504403d7634ed967a96200a5ba76e334bb56d3f9a2a9b302275f0474194d2d1f"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.c",
+    "bytes": 62495,
+    "sha256": "5ab309ea0ad364715074ec1afb682ac73c0bd20c4350ae82e078257cfbc18a64"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.h",
+    "bytes": 18979,
+    "sha256": "de9e334dcd0585b094e6f365ec08598224f36bd42e3eacbd1ced8e3892cb8324"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/snoc.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/snoc.c",
+    "bytes": 46473,
+    "sha256": "d34ba63b831ddf8d5e50c7e77483dadce1597f09ec15f170e39c8de4e7a54369"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/snoc.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/snoc.h",
+    "bytes": 2023,
+    "sha256": "a90f3aa6da91736f08ca5541d62042894d372b5b54af15a91f935e02c43563c6"
+  },
+  {
+    "path": "drivers/rpmsg/qcom_glink_native.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/rpmsg/qcom_glink_native.c",
+    "bytes": 50971,
+    "sha256": "0238242a1620174c083aceefa45f165913214ae3be84476e45e5caed47239466"
+  },
+  {
+    "path": "drivers/rpmsg/qcom_glink_smem.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/rpmsg/qcom_glink_smem.c",
+    "bytes": 8778,
+    "sha256": "ed1f6b0c4ce66a9161fe699fd446f60d8e9863dd4596ddf084cb9422a66b2acb"
+  },
+  {
+    "path": "drivers/soc/qcom/qmi_encdec.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/qmi_encdec.c",
+    "bytes": 24582,
+    "sha256": "bb2d15fbe02506701b2f0ec1b3621ec7c13400260a1fcc527186f23ec5e1c9cf"
+  },
+  {
+    "path": "include/linux/soc/qcom/qmi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/soc/qcom/qmi.h",
+    "bytes": 8038,
+    "sha256": "688f94ee0c076edd5dad6a6d3d5f988fda10d8b12922df711252ad9844566854"
+  },
+  {
+    "path": "include/uapi/linux/qrtr.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/uapi/linux/qrtr.h",
+    "bytes": 878,
+    "sha256": "b3f919d3f58984e4895dab7e753aaed2d4069c030b81b8e8bd743d603ade3957"
+  },
+  {
+    "path": "net/qrtr/af_qrtr.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/net/qrtr/af_qrtr.c",
+    "bytes": 31037,
+    "sha256": "13c230074182a50690103bfceb71a84ede0dc21fad9c33bbbfea16a8a37a49e1"
+  },
+  {
+    "path": "net/qrtr/ns.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/net/qrtr/ns.c",
+    "bytes": 18710,
+    "sha256": "c57b3cb3e3e2b29a2672de5a848453f4db8ad0bca9b402d73d8e374fb365ecd7"
+  },
+  {
+    "path": "drivers/soc/qcom/smem.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/smem.c",
+    "bytes": 33883,
+    "sha256": "0736029ee4505f23cf13d5f9b6d3e407eb1ed07f1a806cc8f24a7a4b18da2b75"
+  },
+  {
+    "path": "net/qrtr/smd.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/net/qrtr/smd.c",
+    "bytes": 2335,
+    "sha256": "47e959455b8b988e30f41c8d91182b61dd31d2fdf46f39025e7a3bd297835219"
+  },
+  {
+    "path": "drivers/rpmsg/qcom_glink_native.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/rpmsg/qcom_glink_native.h",
+    "bytes": 1101,
+    "sha256": "9f599891c3acb4f389d4775b9ca9aedac0d7a1fe8471178f692688c9337a075c"
+  },
+  {
+    "path": "net/qrtr/qrtr.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/net/qrtr/qrtr.h",
+    "bytes": 916,
+    "sha256": "d2cd532bde3a6dcc6dc60e45247f76ca6e3ee2e0da435bb11c75daf8b482b6bd"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/ce.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/ce.c",
+    "bytes": 55908,
+    "sha256": "cd9d3d1777c7451a72733102cec085dd71cfe2a8b3fc538630c03e00bc368ed1"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/ce.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/ce.h",
+    "bytes": 13090,
+    "sha256": "53dfddb64dd54b61add0b14d36bc7fad016c3fc4ab63b8bff5f7b25fc93538b1"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/hw.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/hw.c",
+    "bytes": 32335,
+    "sha256": "9354d3016be2c159e278e2e75fcd554760154314d105021ff7115ff1380d985a"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/hw.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/hw.h",
+    "bytes": 39467,
+    "sha256": "47758ba92a73199a33b937d530c05da8b0deb07e45e547dee1c928821c978b97"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htc.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htc.h",
+    "bytes": 10983,
+    "sha256": "e2dc499ce2865b16456d436dc55db38da93282778d8cc86d03ed07a3c37c1963"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/qmi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi.h",
+    "bytes": 2759,
+    "sha256": "05b17d8878b5ceecce44a725d089f8e58e2336767e43951801328f669d326674"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi-tlv.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi-tlv.c",
+    "bytes": 137517,
+    "sha256": "a20ff9d1aeb80de4ac51b377d92fb82c4b79d9332132e68c24bbfc4b1a7701de"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi-tlv.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi-tlv.h",
+    "bytes": 90234,
+    "sha256": "16c6b984177dd8c0f80dbc4df52597a6def435d8892fb55381091bdb88a258c9"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi.h",
+    "bytes": 220288,
+    "sha256": "aec89c498957311433a714169454eeb06daf0629177dd690b2db6e89056b9a68"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htc.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htc.c",
+    "bytes": 34500,
+    "sha256": "d7462b3082007f9a59c804d4b9449e3be9506bdd5b89cadf5b188882496dd98a"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi.c",
+    "bytes": 322088,
+    "sha256": "b2b13a573616ed850bb0839542a92a3686d821d7bc3e1b8bc933ee503c6dbf87"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/core.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/core.h",
+    "bytes": 32990,
+    "sha256": "ac81cfca4f82da8b3c1dde91b2e740345cb56f5784223950ef032edddf69bc66"
+  },
+  {
+    "path": "drivers/net/wireless/ath/regd_common.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/regd_common.h",
+    "bytes": 14468,
+    "sha256": "95eca0ec1ab9e7ea248b4b9cc4ad3081cc9f61eb036e7faa9959acb49b356941"
+  },
+  {
+    "path": "drivers/net/wireless/ath/regd.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/regd.h",
+    "bytes": 6559,
+    "sha256": "17ddca22d3e35d396cc6dc9005f364157dc34937d609156c80c48d37c7afc73f"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath.h",
+    "bytes": 9498,
+    "sha256": "9d33ccc09e7ffdf980ccc93acafd6af304960d4e36bba491058e94e9994dd511"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htt.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htt.c",
+    "bytes": 15548,
+    "sha256": "aaeaa40bd765bbe94b8371bcd91720317fd0955d73fa32d06f3af1e0c17f29c0"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htt_tx.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htt_tx.c",
+    "bytes": 50039,
+    "sha256": "7831a798744536b02ebb5125a97d60bf33bbfe619c0bb9883aed154c5700d2fd"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/rx_desc.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/rx_desc.h",
+    "bytes": 42688,
+    "sha256": "fa3d9957d11ea1b48c54e40646c0b003228fad72009871b2f7e3f32d497a418e"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htt.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htt.h",
+    "bytes": 75373,
+    "sha256": "0cbb9326399ac9685f2a863edfcd5e4ed3ee58885dfdb5053f536386311220f7"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/core.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/core.c",
+    "bytes": 99920,
+    "sha256": "6cf462da5cbb5e4615414e6231912749199c1cb5b18f77a5989520564715be21"
+  }
+]

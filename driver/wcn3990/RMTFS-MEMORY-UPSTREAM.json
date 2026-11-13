@@ -1,0 +1,56 @@
+[
+  {
+    "path": "Documentation/devicetree/bindings/uio/msm_sharedmem.txt",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/Documentation/devicetree/bindings/uio/msm_sharedmem.txt",
+    "bytes": 1011,
+    "sha256": "1180a956f16af49d00589afe2f5210430025aa5223387fddaeace46ebcaec5b9"
+  },
+  {
+    "path": "drivers/uio/msm_sharedmem/msm_sharedmem.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/uio/msm_sharedmem/msm_sharedmem.c",
+    "bytes": 6709,
+    "sha256": "3e6455a758ebdbb0ef7974f45d8f696c6b87ab1219eaaa12133c7e408f3be392"
+  },
+  {
+    "path": "drivers/uio/msm_sharedmem/sharedmem_qmi.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/uio/msm_sharedmem/sharedmem_qmi.c",
+    "bytes": 11857,
+    "sha256": "a2d4f455f05c6c9265ee19cdc4cceb683848674418acee084f6fa1feaf2e4dd4"
+  },
+  {
+    "path": "drivers/uio/msm_sharedmem/sharedmem_qmi.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/uio/msm_sharedmem/sharedmem_qmi.h",
+    "bytes": 914,
+    "sha256": "bed90d3cae3a1bbe900245dfe6bf30fca7fb47c34f350ed836df955bf9e5dc27"
+  },
+  {
+    "path": "drivers/uio/msm_sharedmem/remote_filesystem_access_v01.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/uio/msm_sharedmem/remote_filesystem_access_v01.c",
+    "bytes": 2206,
+    "sha256": "f7f4f964b05c18b7bb27024d624212af67938d9e7edc5e96a98355a0f348827f"
+  },
+  {
+    "path": "drivers/uio/msm_sharedmem/remote_filesystem_access_v01.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/uio/msm_sharedmem/remote_filesystem_access_v01.h",
+    "bytes": 1291,
+    "sha256": "4964400d9046a1e1ea9806422b257dbb5fc43185234033d7df5ff6ae6e0563b1"
+  },
+  {
+    "path": "drivers/soc/qcom/qmi_interface.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/qmi_interface.c",
+    "bytes": 65549,
+    "sha256": "b06b27a18d690992f6bfb1f505efb983ba9fc9eb6f1d02cde00a94fa82410e43"
+  },
+  {
+    "path": "include/soc/qcom/msm_qmi_interface.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/msm_qmi_interface.h",
+    "bytes": 16033,
+    "sha256": "5ffdd9d7ec6b68102406cc11c59b8729de359f5d7ddfbb1ce93bee0f98e019ad"
+  },
+  {
+    "path": "include/soc/qcom/secure_buffer.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/secure_buffer.h",
+    "bytes": 2695,
+    "sha256": "03c84443a7e64f534b45134af2de1cea80dd5a01b9d8e9c7e411d6e8470a5f14"
+  }
+]

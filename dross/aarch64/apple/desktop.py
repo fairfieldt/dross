@@ -64,7 +64,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None):
     lines = base.replace('channel seat\n', 'channel seat 3\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -72,7 +72,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
               'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
-        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
+        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel shot', 'channel shotnet'] if screenshot_port else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
     # One apple-usbd watches both USB-C port controllers and tells each port's owner about its cable, which sets
@@ -99,6 +100,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
             '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
             '%width=$display-width', '%height=$display-height']
+    after = []
     for line in lines:
         if 'tailscale' in line or 'DROSS_SOURCE_SHA=' in line:
             continue
@@ -135,6 +137,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+            if screenshot_port:
+                line += ' @shotnet=native/listen'
             if wifi:
                 line += WIFI_NETD_LINK
         if line.startswith('native oscar-session '):
@@ -159,6 +163,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @module/oscar-windowd-gpu=module/oscar-windowd-gpu @+agx=gpu %windowd=native'
                 if dcp is not None:
                     line += ' @scanout=scanout'
+            if screenshot_port:
+                # A test's pictures of the screen, and its clicks: `nc ADDRESS PORT < /dev/null > screen.ppm` from the wired network.
+                line += ' @shot=screenshot'
+                after.append(f'native oscar-screenshot @shot=windowd @shotnet=network %port={screenshot_port}')
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
@@ -178,6 +186,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if wifi:
                 line += ' @wifiui=wifi'
         result.append(line)
+        result += after
+        after.clear()
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 3 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
@@ -207,10 +217,11 @@ def main():
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', choices=['read', 'cycle'],
+    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" line')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -284,6 +295,12 @@ def main():
         target = directory / 'oscar-windowd-gpu'
         target.write_bytes(compact(payload))
         modules['oscar-windowd-gpu'] = target
+    if args.screenshot_port:
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
+                        '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
+        target = directory / 'oscar-screenshot'
+        target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/oscar-screenshot').read_bytes()))
+        modules['oscar-screenshot'] = target
     if args.wifi:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
@@ -305,7 +322,7 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu)))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

@@ -4,7 +4,7 @@ use oscar_wgpu::Renderer;
 fn main() -> Result<()> {
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     let bootstrap = {
-        let boot = dross_native_honeykrisp::take_bootstrap()
+        let boot = dross_native_vulkan::take_bootstrap()
             .ok_or_else(|| anyhow::anyhow!("missing native bootstrap"))?;
         oscar_wgpu::native::initialize(&boot)?;
         Some(boot)

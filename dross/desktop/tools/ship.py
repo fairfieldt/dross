@@ -30,6 +30,8 @@ PROGRAMS = {
     'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
     'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
+    # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
+    'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
 }
 # The desktop itself: a new one runs after a reboot.
 CORE = {
