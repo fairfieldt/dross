@@ -587,10 +587,10 @@ def tray(work, accel):
         click(qmp_path, *BATTERY)
         reopened = settle('the battery panel again', closed)
         with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
-            client.sendall(b'click %d %d\n' % BATTERY)
+            client.sendall(b'tap %d %d\n' % BATTERY)
             client.shutdown(socket.SHUT_WR)
-            while client.recv(1 << 20):
-                pass
+            if client.recv(16) != b'ok\n':
+                raise RuntimeError('oscar-screenshot did not acknowledge a tap')
         closed = settle('the battery panel closing on a remote click', reopened)
         print('ok oscar-screenshot: the guest\'s own picture matches the display, and its click closes a panel', flush=True)
         # Wired: its panel, then the cable out and back.

@@ -2,7 +2,8 @@
 //! it. Each TCP connection to `port` is sent one binary PPM of the screen as the window server composes it, then closed:
 //! `nc MACHINE PORT < /dev/null > screen.ppm`. A connection that first sends the line `click X Y` has the pointer's button
 //! pressed and released there, in the picture's own pixels, and gets its picture a moment later: a test's hand on a
-//! machine nobody is at. Bootstrap: `windowd`, the session's `screenshot` channel; `network`, a listen
+//! machine nobody is at. `tap X Y` does the same and answers only `ok`, for a network too slow to wait on a picture.
+//! Bootstrap: `windowd`, the session's `screenshot` channel; `network`, a listen
 //! grant from the network service (`native/listen`); value `port`. Only test graphs start it.
 #![no_std]
 #![no_main]
@@ -65,26 +66,34 @@ fn picture(windowd: Handle) -> Option<Vec<u8>> {
     image
 }
 
-/// `click X Y`, if that's what the connection says first. One that says nothing is only asking for a picture.
-fn click(stream: &mut TcpStream) -> Option<(i32, i32)> {
+/// `click X Y` or `tap X Y`, if that's what the connection says first, and whether a picture follows. One that says
+/// nothing is only asking for a picture.
+fn click(stream: &mut TcpStream) -> Option<(i32, i32, bool)> {
     use dross_rt::protocol::network::ReadResult;
     let Ok(ReadResult::Data(data)) = stream.read_wait(64, Deadline::from_now(Duration::from_millis(700))) else { return None };
     let line = core::str::from_utf8(data.bytes()).ok()?;
     let mut words = line.split_whitespace();
-    if words.next()? != "click" {
-        return None;
-    }
-    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+    let picture = match words.next()? {
+        "click" => true,
+        "tap" => false,
+        _ => return None,
+    };
+    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?, picture))
 }
 
 fn send(stream: &mut TcpStream, windowd: Handle) -> bool {
-    if let Some((x, y)) = click(stream) {
+    if let Some((x, y, picture)) = click(stream) {
         let mut request = [0; 12];
         request[..4].copy_from_slice(SCREENSHOT_CLICK);
         request[4..8].copy_from_slice(&x.to_le_bytes());
         request[8..].copy_from_slice(&y.to_le_bytes());
         let _ = sys::channel_write(windowd, &request, &[]);
         println!("screenshot: click {x} {y}");
+        if !picture {
+            let sent = stream.write_all(b"ok\n", soon(5)).is_ok();
+            let _ = stream.shutdown_send(soon(5));
+            return sent;
+        }
         // Long enough for a window to open and draw.
         dross_rt::thread::sleep(Duration::from_millis(1500));
     }

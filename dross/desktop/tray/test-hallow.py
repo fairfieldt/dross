@@ -37,6 +37,14 @@ def ask(address, port, click=None, timeout=20):
     return int(width), int(height), pixels
 
 
+def tap(address, port, at, timeout=15):
+    """A click with no picture back. True once the machine says it's done."""
+    with socket.create_connection((address, port), timeout=timeout) as client:
+        client.sendall(b'tap %d %d\n' % at)
+        client.shutdown(socket.SHUT_WR)
+        return client.recv(16).startswith(b'ok')
+
+
 def png(path, width, height, pixels):
     rows = b''.join(b'\0' + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
     def chunk(kind, data):
@@ -51,9 +59,8 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--address', default='192.168.0.206')
-    parser.add_argument('--also', action='append', default=[], help='another address of the machine to try, as its Wi-Fi one')
     parser.add_argument('--port', type=int, default=5999)
-    parser.add_argument('--runtime', type=int, default=170)
+    parser.add_argument('--runtime', type=int, default=240)
     args = parser.parse_args()
     out = args.out.resolve()
     capture = subprocess.Popen([sys.executable, str(ROOT / 'aarch64/apple/capture-network.py'), '--ticket', str(args.ticket),
@@ -68,11 +75,34 @@ def main():
         shots = out / 'screens'
         count = 0
         def shot(name, click=None):
+            """A picture after an optional click. The click is sent once; the picture is asked for until it comes, as
+            the wired network here can be slow or away for a while."""
             nonlocal count
-            width, height, pixels = ask(args.address, args.port, click)
+            if click:
+                for attempt in range(6):
+                    try:
+                        if tap(args.address, args.port, click):
+                            break
+                    except OSError as error:
+                        # Not connected or not answered: it may or may not have been applied, which the picture shows.
+                        say(f'{name}: tap {type(error).__name__}')
+                        if not isinstance(error, (ConnectionRefusedError, socket.timeout)) and attempt:
+                            break
+                        time.sleep(3)
+                time.sleep(1.5)
+            for attempt in range(8):
+                try:
+                    width, height, pixels = ask(args.address, args.port, timeout=60)
+                    break
+                except (OSError, RuntimeError, ValueError) as error:
+                    say(f'{name}: picture {type(error).__name__}')
+                    time.sleep(4)
+            else:
+                raise RuntimeError(f'no picture for {name}')
             count += 1
             shots.mkdir(parents=True, exist_ok=True)
             png(shots / f'{count:02}-{name}.png', width, height, pixels)
+            say(f'{name} at {time.monotonic() - started:.0f} s')
             return width, height, pixels
         # The desktop is up once the screenshot service answers.
         while True:
@@ -98,10 +128,6 @@ def main():
         at = lambda index: (14 + 22 * index, height - 16)
         wired, wifi, battery = at(0), at(1), at(2)
         before = slot(pixels, 1)
-        shot('battery-panel', battery)
-        shot('battery-closed', battery)
-        shot('network-panel', wired)
-        shot('network-closed', wired)
         shot('wifi-panel', wifi)
         # The scan takes a few seconds on a real radio.
         time.sleep(8)
@@ -116,30 +142,15 @@ def main():
         say('Wi-Fi icon changed on disconnect' if slot(pixels, 1) != before else 'Wi-Fi icon unchanged after the disconnect click')
         # The network stays chosen, and is saved, so its button is now Join. The click is sent without waiting for a
         # picture, and what follows is watched from outside: a join takes the radio some seconds.
-        clicked = time.monotonic()
-        try:
-            shot('wifi-join', (270, height - 60))
-        except OSError as error:
-            say(f'no picture with the join click: {error!r}')
-        joined = False
-        while time.monotonic() < clicked + 45 and capture.poll() is None:
-            for address in [args.address, *args.also]:
-                try:
-                    _, _, pixels = ask(address, args.port, timeout=4)
-                except (OSError, RuntimeError, ValueError) as error:
-                    say(f'+{time.monotonic() - clicked:.0f} s {address}: {type(error).__name__}')
-                    continue
-                same = slot(pixels, 1) == before
-                say(f'+{time.monotonic() - clicked:.0f} s {address}: answered, Wi-Fi icon {"as when joined" if same else "not joined"}')
-                if same and not joined:
-                    joined = True
-                    width, height, pixels = shot('wifi-after-join')
-            if joined:
-                break
-            time.sleep(3)
-        if not joined:
-            say('FAIL: the Wi-Fi icon did not return to joined within 45 s of the join click')
+        shot('wifi-join', (270, height - 60))
+        time.sleep(12)
+        _, _, pixels = shot('wifi-after-join')
+        say('Wi-Fi icon as when joined, after joining again' if slot(pixels, 1) == before else 'FAIL: Wi-Fi icon not as when joined, 12 s after the join click')
         shot('wifi-closed', wifi)
+        shot('battery-panel', battery)
+        shot('battery-closed', battery)
+        shot('network-panel', wired)
+        shot('network-closed', wired)
         say(f'steps done {time.monotonic() - started:.0f} s after start')
     def guarded():
         try:
