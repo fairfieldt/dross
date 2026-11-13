@@ -8,6 +8,7 @@
 //! `%target` is an echo server (IPv4:port) off both networks; `%wired` and `%wifi` are the addresses DHCP gives each.
 //! Without `%wired`, there is no wired link at all, and the steps are: wifi-only (a connection and a lookup by the
 //! second link), wifi-down (it stopped with its link) and then, with Wi-Fi back, PASS.
+//! With `%listen=PORT` it only echoes, one connection at a time, for a harness that connects in to each address.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -19,7 +20,7 @@ use dross_rt::{
     Handle,
     deadline::{Deadline, Duration},
     protocol::{
-        network::{self, Address, Endpoint, Network, ReadResult, TcpStream, stream_rights as sr},
+        network::{self, Address, Endpoint, Network, ReadResult, TcpStream, listener_rights as lr, stream_rights as sr},
         resolver::{self, QueryType, Resolver},
     },
     sys,
@@ -117,9 +118,43 @@ fn second_only(net: &mut Network, dns: &mut Resolver, target: Endpoint, wifi: [u
     echo(&mut c, 2)?;
     lookup(dns, name)
 }
+/// Echoes whatever each connection sends until it ends, for ever.
+fn listen(net: &mut Network, port: u16) -> Result<(), String> {
+    let mut listener = net
+        .listen_tcp(Endpoint::v4([0; 4], port), lr::ALL, sr::ALL, 4, soon(5))
+        .map_err(|e| format!("listen {e:?}"))?;
+    log(&format!("listening on {port}"));
+    loop {
+        let mut stream = match listener.accept_wait(sr::ALL, Deadline::from_now(Duration::from_secs(3600))) {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("accept {e:?}"));
+                continue;
+            }
+        };
+        loop {
+            match stream.read_wait(network::MAX_INLINE, soon(30)) {
+                Ok(ReadResult::Data(d)) => {
+                    if let Err(e) = stream.write_all(d.bytes(), soon(30)) {
+                        log(&format!("echo write {:?}", e.error));
+                        break;
+                    }
+                }
+                Ok(ReadResult::Eof) => break,
+                Err(e) => {
+                    log(&format!("echo read {e:?}"));
+                    break;
+                }
+            }
+        }
+    }
+}
 fn run(boot: Handle) -> Result<(), String> {
     let mut seed = seed::Seed::read(boot).map_err(|e| format!("seed {e:?}"))?;
     let mut net = Network::new(seed.take("network").ok_or("no network")?).map_err(|e| format!("network {e:?}"))?;
+    if let Some(port) = seed.value("listen") {
+        return listen(&mut net, port.parse().map_err(|_| "bad %listen")?);
+    }
     let mut dns = Resolver::new(seed.take("resolver").ok_or("no resolver")?).map_err(|e| format!("resolver {e:?}"))?;
     let (host, port) = seed.value("target").and_then(|t| t.split_once(':')).ok_or("no %target")?;
     let target = Endpoint::v4(ipv4(host)?, port.parse().map_err(|_| "bad port")?);

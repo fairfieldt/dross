@@ -15,6 +15,8 @@ pub struct Ethernet {
     arp: crate::ethernet_diag::Witness,
     stats: Stats,
     announce: crate::announce::Announcer,
+    /// This link's IPv4 address, as of its last service, for the foreign-address counters.
+    own: [u8; 4],
 }
 /// Five-second traffic counters, logged while there is traffic or a stall.
 #[derive(Default)]
@@ -24,6 +26,18 @@ struct Stats {
     tx: u64,
     dropped: u64,
     blocked: u64,
+    /// IPv4 or ARP sent from an address that isn't this link's, as when replies leave by the wrong link.
+    foreign_tx: u64,
+    /// IPv4 sent to this link's MAC for an address that isn't this link's: a peer has the wrong MAC for it.
+    foreign_rx: u64,
+}
+/// The sender address of an IPv4 or ARP frame, and its destination address for IPv4.
+fn addresses(frame: &[u8]) -> Option<([u8; 4], Option<[u8; 4]>)> {
+    match frame.get(12..14)? {
+        [8, 0] => Some((frame.get(26..30)?.try_into().ok()?, Some(frame.get(30..34)?.try_into().ok()?))),
+        [8, 6] => Some((frame.get(28..32)?.try_into().ok()?, None)),
+        _ => None,
+    }
 }
 const REPORT_NS: u64 = 5_000_000_000;
 impl Ethernet {
@@ -56,6 +70,7 @@ impl Ethernet {
             arp: crate::ethernet_diag::Witness::default(),
             stats: Stats::default(),
             announce: crate::announce::Announcer::default(),
+            own: [0; 4],
         })
     }
     /// Sends a frame that isn't the stack's. Dropped if the queue is full: its sender retransmits.
@@ -91,6 +106,12 @@ impl Ethernet {
                                 }
                             }
                             self.stats.rx += 1;
+                            if self.own != [0; 4]
+                                && frame[..6] == self.info.mac
+                                && addresses(frame).is_some_and(|(_, to)| to.is_some_and(|t| t != self.own))
+                            {
+                                self.stats.foreign_rx += 1;
+                            }
                             self.arp.request(frame, now);
                             if let Some(arp) = self.arp.rx(frame) {
                                 sys::log(&alloc::format!(
@@ -159,6 +180,7 @@ impl Ethernet {
         self.flush()?;
         more |= filled && self.tx.len() < MAX_TX;
         let interface = engine.interface_on(self.link);
+        self.own = interface.map_or([0; 4], |i| i.address);
         self.announce.observe(
             self.info.link.up && interface.is_some_and(|i| i.up),
             interface.map_or([0; 4], |i| i.address),
@@ -195,6 +217,11 @@ impl Ethernet {
             ) {
                 Ok(()) => {
                     self.stats.tx += 1;
+                    if self.own != [0; 4]
+                        && addresses(frame).is_some_and(|(from, _)| from != self.own && from != [0; 4])
+                    {
+                        self.stats.foreign_tx += 1;
+                    }
                     if let Some(reply) = self.arp.reply(frame, sys::clock())
                         && (reply.first || reply.latency_ns > 100_000_000)
                     {
@@ -230,8 +257,9 @@ impl Ethernet {
         if now.saturating_sub(s.since) >= REPORT_NS {
             if s.rx + s.tx + s.dropped + s.blocked != 0 {
                 sys::log(&alloc::format!(
-                    "netd: NIC {} ms: rx {} tx {} dropped {} blocked {}",
-                    now.saturating_sub(s.since) / 1_000_000, s.rx, s.tx, s.dropped, s.blocked
+                    "netd: NIC {:02x?} {} ms: rx {} tx {} dropped {} blocked {} foreign tx {} rx {}",
+                    self.info.mac, now.saturating_sub(s.since) / 1_000_000, s.rx, s.tx, s.dropped, s.blocked,
+                    s.foreign_tx, s.foreign_rx
                 ));
             }
             *s = Stats { since: now, ..Stats::default() };
