@@ -84,6 +84,15 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     let Some(region) = bus.reg().and_then(|mut r| r.next()) else { return; };
     let (base, size) = (region.starting_address as u64, region.size.unwrap_or(0) as u64);
     if base % 4096 != 0 || size == 0 || size % 4096 != 0 || crate::mem::overlaps_ram(base, size) { return; }
+    // The loader used this bus for the same controllers. Its registers only answer while its domain is on.
+    let powered = cell(&bus, "power-domains").and_then(|domain| fdt.all_nodes().filter(|n| compatible(n, "apple,pmgr")).find_map(|pmgr| {
+        let word = pmgr.children().find(|n| cell(n, "phandle") == Some(domain))?;
+        Some(pmgr.reg()?.next()?.starting_address as u64 + word.reg()?.next()?.starting_address as u64)
+    })).is_some_and(|word| dross_abi::io::read32(crate::mem::map_mmio(word, 4)) >> 4 & 15 == 15);
+    if !powered {
+        crate::println!("typec: the port controllers' bus is not powered; USB keeps the loader's cable state");
+        return;
+    }
     let mut body = format!("base {base}\nsize {size}\n@mmio\n");
     let mut ports = 0;
     for controller in bus.children().filter(|c| compatible(c, "apple,cd321x")) {
