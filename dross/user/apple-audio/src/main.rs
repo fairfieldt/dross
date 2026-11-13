@@ -18,6 +18,7 @@ fn main(handle: Handle) -> i32 {
                             .filter_map(|(name, h)| match name.as_str() {
                                 n if n.starts_with("stream") => Some((*h, Endpoint::Stream)),
                                 "control" => Some((*h, Endpoint::Control)),
+                                "factory" => Some((*h, Endpoint::Factory)),
                                 _ => None,
                             })
                             .collect();

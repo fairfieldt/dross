@@ -147,6 +147,7 @@ pub struct Service {
     endpoints: alloc::vec::Vec<(dross_rt::owned::Channel, audiod::stream::Endpoint, u64)>,
     pub mixer: audiod::stream::Mixer,
     pub writes: u64,
+    next_key: u64,
 }
 impl Service {
     pub fn new(handles: alloc::vec::Vec<(Handle, audiod::stream::Endpoint)>) -> Self {
@@ -162,7 +163,8 @@ impl Service {
                 (unsafe { dross_rt::owned::Channel::from_raw(h) }, kind, key as u64)
             })
             .collect();
-        Self { endpoints, mixer, writes: 0 }
+        let next_key = 1 << 32;
+        Self { endpoints, mixer, writes: 0, next_key }
     }
     pub fn active(&self) -> bool {
         !self.endpoints.is_empty()
@@ -171,6 +173,7 @@ impl Service {
     pub fn poll(&mut self) {
         use audiod::stream::{self as st, Endpoint, Request};
         let mut closed = alloc::vec::Vec::new();
+        let mut opened = alloc::vec::Vec::new();
         for (i, (channel, kind, key)) in self.endpoints.iter().enumerate() {
             loop {
                 let now = sys::clock();
@@ -183,6 +186,7 @@ impl Service {
                     Err(_) => break,
                 };
                 let request = Request::check(message.bytes(), message.handle_count(), *kind, now);
+                let mut handed = None;
                 let (status, id) = match request {
                     Err(e) => (e as i32, 0),
                     Ok(r) => {
@@ -207,6 +211,21 @@ impl Service {
                                 closed.push(i);
                                 0
                             }
+                            st::STREAM_OPEN => {
+                                let key = self.next_key;
+                                match self.mixer.open(key).and_then(|()| dross_rt::owned::Channel::pair()) {
+                                    Ok((server, client)) => {
+                                        self.next_key += 1;
+                                        opened.push((server, Endpoint::Stream, key));
+                                        handed = Some(client);
+                                        0
+                                    }
+                                    Err(e) => {
+                                        self.mixer.close(key);
+                                        e as i32
+                                    }
+                                }
+                            }
                             _ => 0,
                         };
                         (status, r.id)
@@ -214,11 +233,15 @@ impl Service {
                 };
                 let queued = if *kind == Endpoint::Stream { self.mixer.queued(*key).unwrap_or(0) as u32 } else { 0 };
                 let reply = st::reply(id, status, queued, self.mixer.volume);
-                if let Ok(m) = dross_rt::owned::Message::try_from_bytes(&reply) {
+                if let Ok(mut m) = dross_rt::owned::Message::try_from_bytes(&reply) {
+                    if let Some(client) = handed {
+                        let _ = m.try_push_handle(client.into_untyped());
+                    }
                     let _ = channel.try_send(m);
                 }
             }
         }
+        self.endpoints.extend(opened);
         for i in closed.into_iter().rev() {
             let (_, _, key) = self.endpoints.remove(i);
             self.mixer.close(key);
