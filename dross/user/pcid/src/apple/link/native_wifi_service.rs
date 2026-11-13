@@ -225,12 +225,70 @@ pub(super) fn provision<B: Backend>(controller: &mut Controller<B>, networks: &[
     }
 }
 
+/// Longest wait between rounds: bounds the control service's latency, which is polled.
+const ROUND_NS: u64 = 50_000_000;
+
+/// What the service sleeps on between rounds: the Wi-Fi MSI and netd's frames on OETH.
+pub(super) struct Wake {
+    events: Option<dross_rt::events::Events>,
+    notification: Option<OwnedHandle>,
+    irq: Option<OwnedHandle>,
+    pub interrupts: u64,
+}
+impl Wake {
+    /// Binds the MSI if granted; without it (or if binding fails) the service polls every 2 ms.
+    pub fn new(resource: Option<OwnedHandle>, oeth: Option<&OwnedHandle>) -> Self {
+        let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
+        let Some(resource) = resource else { return wake };
+        let bound = (|| -> sys::Result<()> {
+            let mut events = dross_rt::events::Events::new(4)?;
+            // SAFETY: a new notification this owner keeps.
+            let notification = unsafe { OwnedHandle::from_raw(sys::notify_create()?) };
+            let irq = sys::irq_bind(resource.as_handle().as_raw(), super::WIFI_IRQ, notification.as_handle().as_raw(), 1, 0)?;
+            // SAFETY: the binding just returned.
+            wake.irq = Some(unsafe { OwnedHandle::from_raw(irq) });
+            events.watch(notification.as_handle(), dross_abi::event::PENDING, 1)?;
+            if let Some(oeth) = oeth {
+                events.watch(oeth.as_handle(), dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED, 2)?;
+            }
+            wake.events = Some(events);
+            wake.notification = Some(notification);
+            Ok(())
+        })();
+        match bound {
+            Ok(()) => println!("apple-pcie-link: Wi-Fi interrupt bound (AIC {})", super::WIFI_IRQ),
+            Err(e) => {
+                println!("apple-pcie-link: Wi-Fi interrupt not bound: {e:?}; polling");
+                wake.irq = None;
+            }
+        }
+        wake
+    }
+    pub fn bound(&self) -> bool {
+        self.events.is_some()
+    }
+    /// Unmasks the interrupt, then sleeps until it fires, a frame arrives or `timeout_ns` passes.
+    fn wait(&mut self, timeout_ns: u64) {
+        let (Some(events), Some(irq), Some(notification)) = (self.events.as_mut(), &self.irq, &self.notification) else {
+            dross_rt::thread::sleep(Duration::from_millis(2));
+            return;
+        };
+        // The device's state was drained before this; an MSI from now on is delivered.
+        let _ = sys::irq_ack(irq.as_handle().as_raw());
+        let _ = events.wait(Deadline::from_now(Duration::from_nanos(timeout_ns)));
+        if sys::notify_wait(notification.as_handle().as_raw(), sys::clock()).is_ok() {
+            self.interrupts += 1;
+        }
+    }
+}
+
 /// Run the service until the machine stops.
 pub(super) fn run<B: Bus>(
     mut controller: Controller<AppleBackend<B>>,
     mut store: Store,
     mut server: Option<Server>,
     oeth: Option<OwnedHandle>,
+    mut wake: Wake,
 ) -> ! {
     use oscar_ethernet::{Link as OLink, Packet, decode, encode};
     let raw = oeth.as_ref().map(|c| c.as_handle().as_raw());
@@ -253,6 +311,9 @@ pub(super) fn run<B: Bus>(
             }
         }
         let backend = controller.backend_mut();
+        if wake.bound() {
+            backend.device.acknowledge_interrupt();
+        }
         let _ = backend.device.poll();
         backend.follow_events();
         // Automatic joining and reconnection to the strongest saved network.
@@ -331,11 +392,12 @@ pub(super) fn run<B: Bus>(
         if sys::clock() - report > 30_000_000_000 {
             report = sys::clock();
             backend.device.console();
-            println!("apple-pcie-link: Wi-Fi {} rx={rx} tx={tx} tx_errors={}",
-                if backend.joined.is_some() { "connected" } else { "disconnected" }, backend.device.tx_status_errors);
+            println!("apple-pcie-link: Wi-Fi {} rx={rx} tx={tx} tx_errors={} interrupts={}",
+                if backend.joined.is_some() { "connected" } else { "disconnected" }, backend.device.tx_status_errors,
+                wake.interrupts);
         }
         if !busy {
-            dross_rt::thread::sleep(Duration::from_millis(2));
+            wake.wait(ROUND_NS);
         }
     }
 }

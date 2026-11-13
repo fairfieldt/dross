@@ -774,6 +774,21 @@ impl<B: Bus> Device<B> {
         Ok(())
     }
 
+    /// brcmf_pcie_intr_enable: the firmware's D2H doorbells raise the
+    /// function's interrupt (core rev 64+ bits; no FN0 bits there).
+    pub fn enable_interrupts(&mut self) {
+        self.pcie_write(MAILBOXMASK, 0xffff);
+    }
+    /// Clear doorbell status before draining the rings, so that a doorbell
+    /// rung while they drain interrupts again. Returns the bits seen.
+    pub fn acknowledge_interrupt(&mut self) -> u32 {
+        let status = self.bus.reg_read32(PCIE_ENUM + MAILBOXINT);
+        if status != 0 && status != u32::MAX {
+            self.pcie_write(MAILBOXINT, status);
+        }
+        status
+    }
+
     /// Drain all completion rings once. Returns the number of items handled.
     pub fn poll(&mut self) -> Result<usize> {
         let mut handled = 0;

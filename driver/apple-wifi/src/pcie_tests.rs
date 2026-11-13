@@ -193,6 +193,8 @@ impl Fake {
     }
     fn doorbell(&mut self) {
         assert!(self.running, "doorbell before firmware start");
+        // Completions follow: the firmware rings D2H0 doorbell 0.
+        *self.pcie.entry(MAILBOXINT).or_insert(0) |= 1;
         for ring in 0..2u32 {
             let (base, depth, size) = self.ring(ring);
             loop {
@@ -338,6 +340,8 @@ impl Bus for Fake {
     fn reg_write32(&mut self, offset: u32, value: u32) {
         if offset >= PCIE_ENUM {
             let reg = offset - PCIE_ENUM;
+            // MAILBOXINT is write-one-to-clear.
+            let value = if reg == MAILBOXINT { self.pcie.get(&reg).copied().unwrap_or(0) & !value } else { value };
             self.pcie.insert(reg, value);
             if reg == H2D_MAILBOX_0_64 {
                 self.doorbell();
@@ -434,7 +438,13 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(flag(&clm[0].1), 0x1002);
     assert_eq!(flag(&clm[1].1), 0x1000);
     assert_eq!(flag(&clm[2].1), 0x1004);
+    dev.enable_interrupts();
+    assert_eq!(dev.bus.pcie[&MAILBOXMASK], 0xffff);
+    dev.acknowledge_interrupt();
     dev.enable_events(&[69]).unwrap();
+    // The ioctl's completion rang the doorbell; acknowledging clears it.
+    assert_eq!(dev.acknowledge_interrupt(), 1);
+    assert_eq!(dev.acknowledge_interrupt(), 0);
     let set = dev.bus.ioctls.iter().rev().find(|(c, i)| *c == control::SET_VAR && i.starts_with(b"event_msgs\0")).unwrap();
     assert_eq!(set.1[11 + 69 / 8] & (1 << (69 % 8)), 1 << (69 % 8));
     dev.set_int(C_UP, 1).unwrap();

@@ -105,9 +105,15 @@ pub struct Interrupt { token:Token }
 impl Interrupt {
     pub fn bind(source: u32, cpu: u32, notification: Arc<Notification>, bits: u64) -> Result<Self, Error> {
         if source >= controller().sources || bits == 0 { return Err(Error::InvalidArgs); }
-        if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
         // AICv2 chooses the receiving AP CPU; it cannot honor an explicit affinity like GICv3.
         if cpu != 0 { return Err(Error::NotSupported); }
+        // A granted PCIe MSI vector binds under the PCIe fault scope: masked until the first ACK, and a
+        // fault or lost owner masks it and stops rearming. Other kernel-owned sources stay refused.
+        if let Some(scope) = crate::iommu::pcie_msi_scope(source) {
+            let token=BINDINGS.lock().bind(source,notification,bits,Some(Guard::rearmable(scope)),enable)?;
+            return Ok(Self {token});
+        }
+        if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
         let token=BINDINGS.lock().bind(source,notification,bits,None,enable)?;
         Ok(Self {token})
     }
