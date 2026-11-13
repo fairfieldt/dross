@@ -251,7 +251,7 @@ fn what_a_post_is_and_how_it_was_made_is_said_at_the_end() {
     assert!(line(json!({ "distinguished": "moderator" })).ends_with(" · Pinned"));
     // NSFW is the red word, which plain text can't say.
     let nsfw = listing(vec![said(json!({ "over18": true }))], group("rust"));
-    assert_eq!(bench.color_of(&nsfw, 0, 0, "NSFW"), Some(bench.theme.red));
+    assert_eq!(bench.color_of(&nsfw, 0, 0, "NSFW"), Some(rows::RED));
 
     for (hint, word, media) in [
         (

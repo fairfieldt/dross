@@ -23,6 +23,10 @@ use oscar_ui::{
     widgets::{ListRow, Mark, RichLine},
 };
 
+/// The one red Rag draws in (2.9): NSFW, and a vote that is down. The theme has no red,
+/// and it reads on the face and the paper both, which is what both lists are drawn on.
+pub const RED: u32 = 0x9b2c2c;
+
 /// What's in every row, besides the state: the marks, the time, the words, the colors.
 pub struct Ctx<'a> {
     pub read: &'a Read,
@@ -118,7 +122,7 @@ fn detail(post: &Post, list: &List, ctx: &Ctx) -> RichLine {
         parts.push((intl.format(&crate::m::pinned()), muted));
     }
     if post.over18 {
-        parts.push((intl.format(&crate::m::nsfw()), Some(ctx.theme.red)));
+        parts.push((intl.format(&crate::m::nsfw()), Some(RED)));
     }
     // What kind of thing it is, for the ones a row can't show otherwise (1.5).
     let kind = match post.kind {
