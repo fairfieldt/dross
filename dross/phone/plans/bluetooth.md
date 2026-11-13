@@ -439,6 +439,66 @@ timeout it sends the version query at 3.2 Mbaud and, unanswered, at 115200, and 
 answers. `%bt-baud=115200` stops after the version ("baud stage skipped"; diagnostics only, the
 patch would take 19 s at 115200). No kernel change; the write list is bt-stage3-6's.
 
+Result, bt-stage3-8 (`bt-stage3-boot-8`): FAIL at the baud switch, controller silent. Version as in
+bt-stage3-7. 3.2 Mbaud came 11903 us after the baud command's send (about 11.5 ms after it left);
+no byte from the command on and no new error (framing 1 before and after the change, the one the
+2400-baud `0xC0` gave). The version query then went unanswered at 3.2 Mbaud and at 115200, with no
+byte and no error. At the failure CTS ready, RX high, pins cts/rts/tx/rx `0011` (RTS ready).
+
+Checked for bt-stage3-9 (v6.12; R11; fetched with `target/phone-bt/fetch-ref9.sh`):
+- The command is written raw: `qca_set_baudrate` queues the five bytes `01 48 FC 01 11` (type
+  byte included) straight on `qca->txq` and calls `hci_uart_tx_wakeup`, outside `__hci_cmd_sync`
+  and `qca_enqueue`, so no IBS byte can precede it; it waits for the queue, then
+  `serdev_device_wait_until_sent` (100 ms bound), then `usleep_range(1000, 10000)` for WCN399x
+  (`hci_qca.c:1321-1365`, `:1278-1283`, `:879-908`; `hci_serdev.c:57-86`).
+- `hci_uart_set_flow_control(hu, true)` turns flow control off and clears RTS (serdev:
+  `set_flow_control(!enable)`, `set_rts(!enable)`, `hci_ldisc.c:308-319`; `serdev-ttyport.c:181-193`;
+  `qcom_geni_serial.c:229-244` writes manual RFR not ready); `false` turns both back on.
+  `qca_set_speed` for WCN3990: flow off, `QCA_DROP_VENDOR_EVENT` set, the command, the host rate
+  (`serdev_device_set_baudrate`, one `set_termios`), flow on (a second `set_termios`, then RTS),
+  then up to 100 ms for the completion (`hci_qca.c:1464-1550`). `qca_check_speeds` only requires
+  an init or operating speed for WCN399x (`:1440-1462`).
+- The reply is required: `qca_recv_event` drops every event while the flag is set and completes on
+  a vendor event, whenever it comes, before or after the host's rate change (`:1192-1215`). No
+  completion in 100 ms is `-ETIMEDOUT`; `qca_setup` then powers the chip off and retries, up to
+  three times (`:1536-1545`, `:1940-1943`, `:1990-2003`, `MAX_INIT_RETRIES` `:65`).
+- Next is the patch download (`qca_uart_setup`, `btqca.c:733`): no second version query and
+  no WCN3990-specific step after the switch. IBS stays disabled until setup succeeds, but the
+  controller's wake indications are answered all along (`device_want_to_wakeup`, `:738-787`).
+- `usleep_range` is an hrtimer programmed for its upper end; it ends earlier only if another
+  interrupt runs the timer queue after the lower end (`kernel/time/timer.c:2802-2814`,
+  `hrtimer.c:527`, `:1752`). On an idle CPU Linux therefore waits close to 10 ms.
+- The port: v6.12 runs this UART in SE DMA mode (`qcom_geni_uart_pops`, `qcom_geni_serial.c:1620-1625`)
+  and its `set_termios` changes the clock and words with the read running (`:1270-1394`); R11 stops
+  the read, sets the clock, writes the words, writes manual RFR 0 under CRTSCTS and restarts the
+  read, with no delay after the clock change (`msm_geni_serial.c:1938-2073`, `:1179-1243`,
+  `:1096-1144`).
+
+Differences found and changed for bt-stage3-9: Dross did not read the UART between the command and
+the line change, and the line change's stop of the read dropped a stale last word from the RX FIFO
+and cleared the error status without counting it. So a reply or garbage arriving in the wait left
+no trace in bt-stage3-8, and could not end the wait as it would in Linux. Now qca-bt reads during
+the wait (a vendor event there completes it), the kernel keeps the FIFO's bytes across a line
+change and counts the errors it clears, and the kernel stops the read before reprogramming the RCG
+(R11's order) and prints the RCG line after the change.
+
+Root-cause candidates after bt-stage3-8, most likely first: (1) the controller's reply came during
+the wait, at 3.2 Mbaud or 115200, and was lost unseen (above); it does not explain the unanswered
+probes. (2) Our 3.2 Mbaud link is wrong in one or both directions: never measured on the phone;
+explains the bt-stage3-7 garbage and the unanswered 3.2 Mbaud probe if the controller did switch.
+(3) The controller stalls when its reply is held too long (2 ms gave bytes, 11.9 ms none, then
+silence at both rates). (4) The 11.9 ms wait, outside Linux's window by the line change.
+
+Image bt-stage3-9 (`bt-stage3-image-9.json`): the wait is `%bt-baud-wait-us` (1000-10000, default
+10000, Linux's probable value; 2000 is bt-stage3-7's) measured on the microsecond clock from the
+transmitter empty. btcheck prints the RTS pin when the command has left; samples RTS, RX pin and
+CTS at every receive poll in the wait and after the change, as runs of RTS levels with their start
+times; times UART_LINE; keeps up to 128 bytes from the command on with the first byte's time from
+the change; prints the error deltas from the command to the change and from the change to the end;
+on a baud timeout reads 100 ms more, then sends the version query at 3.2 Mbaud and at 115200 and
+prints both. `%bt-loopback=1` (off) also times 96 bytes through the internal loopback at 115200 and
+3.2 Mbaud (8333 and 300 us expected), which measures candidate (2) without the chip.
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -544,7 +604,7 @@ data, and the frame is checked for that before it is kept.
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
 | Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5; RTS pin still high), the read started with `UART_PARAM_RFR_OPEN` and restarted after each line change (bt-stage3-6). Then by what bt-stage3-6 shows: RTS pin still high under flow: one boot with manual RFR ready (`0x80000001`, `UART_MANUAL_RFR_EN | UART_RFR_READY`, v6.12 `qcom_geni_serial.c:64-66`) in the version wait, which separates the engine's automatic RFR from the pin path (GPIO46 function and pull, IO macro); RTS low but no byte (RX never low): S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
-| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 waits 10 ms and prints the bytes, then probes both rates if still unanswered |
+| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 (11.9 ms): no byte, no answer at either rate after; bt-stage3-9 reads during the wait, keeps bytes across the line change, traces RTS, and the wait is `%bt-baud-wait-us` |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
 | Rail word conflict with Wi-Fi | Ledger refuses the profile at boot | Kernel prints which word | One agreed L25A value (decision below) |
 | Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |
