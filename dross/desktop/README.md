@@ -289,7 +289,7 @@ The boot image holds only the kernel and what reaches the disk and the network. 
 ```sh
 tools/ship.py oscar-scrawl             # builds it and copies it over SSH
 tools/ship.py oscar-scrawl --rollback  # back to the one before
-tools/ship.py --apps                   # the list of programs, oscar/apps.conf
+tools/ship.py --apps                   # the list of programs, from oscar/catalog.toml
 tools/ship.py --system indite          # all of the desktop: programs, fonts, configuration
 tools/boot-image.py indite OUT         # the boot image, for what's left
 tools/ship.py --tools                  # what linux/selfhost/fetch.py's tars hold that the disk lacks, replacing nothing; listed in /oscar/tools-added.txt
@@ -306,8 +306,9 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
-A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. Its line says what it reaches
-through the broker: `files`, `source` (where code is, for an editor), `network`, `linux` (a helper that starts Linux programs), any of them together as `files,network`, or `-`. A change to the window protocol
+A new program needs an entry in `oscar/catalog.toml` and a recipe in `tools/app_catalog.py`, and no new launcher: every platform's
+image and `tools/ship.py` take it from there ([APPS.md](APPS.md)). Its `reach` says what it reaches through the broker: `files`,
+`source` (where code is, for an editor), `network`, `linux` (a helper that starts Linux programs), any of them together, or none. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
 
 A root with Rust on it (`../linux/selfhost`) can build a program on the machine, in the terminal, and ship it to itself:

@@ -152,6 +152,8 @@ def plan(suite):
     ]
     # init.conf capacities (channel ends, bootstrap messages, broker seed) checked at build time, not on hardware.
     steps.append(('host-init-conf', [sys.executable, 'user/init/tools/test_init_conf_check.py']))
+    # One app catalog for every platform: builders take their apps from it and images are checked against it.
+    steps.append(('host-app-catalog', [sys.executable, 'desktop/tools/test_app_catalog.py']))
     for script in ['check.py', 'check_network.py', 'check_network_extensions.py']:
         steps.append(('codec-' + Path(script).stem, [sys.executable, 'protocol/tests/' + script]))
     if suite == 'host':

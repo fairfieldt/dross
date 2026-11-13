@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -27,7 +28,6 @@ def main():
     files = {
         'README.md': HERE / 'README.md',
         'LICENSE': REPO / 'LICENSE',
-        'oscar/apps.conf': DESKTOP / 'oscar/apps.conf',
         'oscar/fonts/NotoSans-Regular.ttf': DESKTOP / 'fonts/NotoSans-Regular.ttf',
         'oscar/fonts/texgyretermes-regular.otf': DESKTOP / 'fonts/texgyretermes-regular.otf',
         'licenses/OFL.txt': DESKTOP / 'fonts/OFL.txt',
@@ -47,6 +47,12 @@ def main():
             binary = temporary / name
             subprocess.run([objcopy, '--strip-all', native / name, binary], check=True)
             files[f'oscar/bin/3/{name}'] = binary
+        # The Mac Pro's list of programs, from the catalog.
+        sys.path.insert(0, str(DESKTOP / 'tools'))
+        import app_catalog
+        apps = temporary / 'apps.conf'
+        apps.write_bytes(app_catalog.apps_conf('indite'))
+        files['oscar/apps.conf'] = apps
         manifest = temporary / 'manifest.json'
         manifest.write_text(json.dumps({'source': source, 'target': 'x86_64-unknown-none',
             'protocol': 3, 'sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest()

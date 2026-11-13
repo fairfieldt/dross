@@ -2220,7 +2220,57 @@ def keyboard():
     print('keyboard: ok')
 
 
+def catalog(image_dir, platform):
+    """An x86 desktop image's own launcher, list and programs (`cargo xtask image deck|indite` output), under the CPU
+    window server: the launcher must list exactly the catalog's apps for the platform (desktop/APPS.md)."""
+    sys.path.insert(0, str(desktop / 'tools'))
+    import app_catalog
+    destination = desktop / f'target/catalog-qemu-{platform}'
+    shutil.rmtree(destination, ignore_errors=True)
+    (destination / 'from-image').mkdir(parents=True)
+    run(desktop / 'fonts/fetch.sh')
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    entries = app_catalog.image_entries(image_dir)
+    shipped = app_catalog.platform(platform, {'browser'} if 'oscar-browser-window' in entries else ())
+    modules = [(n, desktop / 'target/x86_64-unknown-none/release' / n) for n in ['oscar-windowd', 'oscar-session']]
+    for name in sorted(shipped.programs | {'oscar-launcher', 'apps.conf'}):
+        (destination / 'from-image' / name).write_bytes(entries[name])
+        modules.append((name, destination / 'from-image' / name))
+    modules += [(name, desktop / 'fonts' / name) for name in FONTS]
+    grants = ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs))
+    fonts = ' '.join(f'@module/{n}=file/{n}' for n in FONTS)
+    conf = destination / 'init.conf'
+    conf.write_text('channel launch\nchannel seat\n'
+                    'native usbd @seat=seat %width=$display-width %height=$display-height\n'
+                    'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher '
+                    '%app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format\n'
+                    f'native oscar-launcher @launch=windowd @module/apps.conf=apps {grants} {fonts}\n'
+                    'sleep 60000\nreboot\n')
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    os.environ.setdefault('TIMEOUT', '90')
+    log, status = boot_and_type(destination, None, ['meta_l-spc', 'pause', 'pause', 'shot-launcher'], ready='launcher: lists')
+    if (destination / 'launcher.ppm').exists():
+        to_png(destination / 'launcher.ppm', destination / 'launcher.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'panic' in line:
+            print(line[:200])
+    problems = app_catalog.check_log(platform, text, {'browser'} if 'oscar-browser-window' in entries else ())
+    print('status', status, 'screenshot', destination / 'launcher.png')
+    if problems:
+        raise SystemExit('; '.join(problems))
+    print(f'catalog: the {platform} image\'s launcher listed the catalog\'s apps under {ACCEL}')
+
+
 def main():
+    if '--catalog' in sys.argv:
+        at = sys.argv.index('--catalog')
+        return catalog(Path(sys.argv[at + 1]), sys.argv[at + 2])
     if '--keyboard' in sys.argv:
         return keyboard()
     if '--six' in sys.argv:

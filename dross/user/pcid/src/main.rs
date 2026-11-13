@@ -368,6 +368,19 @@ impl Pcid {
                 self.functions[i].irqs.push(irq);
                 Ok((0, Vec::new()))
             }
+            op::RELEASE_ALL => {
+                let result = (|| {
+                    if sent.len() != 1 { return Err(Error::InvalidArgs); }
+                    // Any exit status: a run that crashed is the usual reason to release.
+                    sys::process_wait(sent[0], sys::clock())?;
+                    let owned = self.functions.iter().filter(|f| f.owner == Some(client)).count() as u64;
+                    self.release(client);
+                    if self.functions.iter().any(|f| f.owner == Some(client)) { return Err(Error::Busy); }
+                    Ok((op::RELEASED | owned, Vec::new()))
+                })();
+                for &handle in sent { let _ = sys::close(handle); }
+                result
+            }
             op::RELEASE => {
                 let result = (|| {
                     let i = self.owned(r.bdf, client)?;
