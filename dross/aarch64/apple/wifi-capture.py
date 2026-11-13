@@ -114,6 +114,9 @@ def main():
     text = stream.read_bytes().decode(errors='replace') if stream.exists() else ''
     text = redact(text)
     (out / 'stream.log').write_text(text)
+    # The raw stream can hold the firmware console's echo of the passphrase.
+    if stream.exists():
+        stream.unlink()
     snaps = re.findall(r'=== SNAPSHOT (\d+)\n([0-9.]+)[^\n]*\n(.*?)\n=== END \1\n', text, re.S)
     if snaps:
         (out / 'kmsg.log').write_text(snaps[-1][2] + '\n')
