@@ -615,6 +615,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-loc"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
+]
+
+[[package]]
 name = "qcom-mdt"
 version = "0.1.0"
 
@@ -967,8 +974,10 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
+ "qcom-loc",
  "qcom-rmtfs",
  "sha2",
+ "wcn3990",
 ]
 
 [[package]]

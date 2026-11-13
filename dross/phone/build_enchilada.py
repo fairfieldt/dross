@@ -24,6 +24,9 @@ def main():
                    help='Add an already prepared boot module; repeat for multiple modules')
     p.add_argument('--probe-watchdog', action='store_true',
                    help='Arm the qualified fixed watchdog for this finite probe boot')
+    p.add_argument('--modem-session-seconds', type=int, metavar='N',
+                   help='Let completed modem serve steps pet the probe watchdog for N s '
+                        '(1-60; needs --probe-watchdog)')
     a = p.parse_args()
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
@@ -50,6 +53,12 @@ def main():
         if chosen is None:
             p.error('adapted board tree has no /chosen node')
         chosen.set('dross,native-probe-watchdog', b'')
+    if a.modem_session_seconds is not None:
+        # The kernel allows up to 30 min; a phone boot here is kept to 60 s from
+        # modem start, and the watchdog still bites 18 s after the last pet.
+        if not a.probe_watchdog or not 1 <= a.modem_session_seconds <= 60:
+            p.error('--modem-session-seconds needs --probe-watchdog and 1-60')
+        chosen.set('dross,modem-session-ms', (a.modem_session_seconds * 1000).to_bytes(4, 'big'))
     (out / 'dross-enchilada.dtb').write_bytes(tree.pack())
 
     def run(*args, env=None):

@@ -6,7 +6,13 @@ p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.ad
 for name in ['mba','bundle','wlan','stock','mainline']:p.add_argument('--'+name,type=Path,required=True)
 # Directory of the vendor bdwlan.* files named in driver/wcn3990/BOARD-DATA.json.
 p.add_argument('--board-dir',type=Path,required=True)
-a=p.parse_args();r=Path(__file__).resolve().parents[3];out=a.out.resolve();record=a.record.resolve()
+# A GPS image: after discovery, the location service's first exchange for N s
+# (1-15) instead of WLAN start; modem serve steps may pet for N+2 s. Absent: the
+# Wi-Fi gate image, unchanged.
+p.add_argument('--gps-seconds',type=int)
+a=p.parse_args()
+if a.gps_seconds is not None and not 1<=a.gps_seconds<=15:p.error('--gps-seconds must be 1-15')
+r=Path(__file__).resolve().parents[3];out=a.out.resolve();record=a.record.resolve()
 if out.exists()or record.exists():raise SystemExit('Fresh output/record required; never replace accepted artifacts')
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 def describe(p):
@@ -47,14 +53,15 @@ input_before={k:describe(f)for k,f in inputs.items()};out.mkdir(parents=True)
 # These three inputs are official public firmware, not the private NV snapshot.
 for key,name in [('mba','mba.mbn'),('bundle','modem.bundle'),('wlan','wlanmdsp.mbn'),('stock','stock-input.dtb'),('mainline','mainline-input.dtb')]:shutil.copyfile(inputs[key],out/name)
 args=['@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher','%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema','%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes','@resource/qcom-ufs-power=resource/qcom-ufs-power','@resource/qcom-ufs-regs=resource/qcom-ufs-regs','@resource/qcom-ufs-dma=resource/qcom-ufs-dma','%qcom-ufs-dma-group=$qcom-ufs-dma-group','%qcom-ufs-dma-granule=$qcom-ufs-dma-granule','@resource/qcom-mss-power=resource/qcom-mss-power','@resource/qcom-mss-start=resource/qcom-mss-start','@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery','@module/mba=firmware/mba','@module/modem=firmware/modem-bundle','@module/wlan=firmware/wlanmdsp','@module/bdwlan=firmware/bdwlan']
-(out/'input.conf').write_text('check-timeout 25000\nnative-check rfsa 0 '+' '.join(args)+'\nsleep 5000\nreboot\n')
+gps=[] if a.gps_seconds is None else ['%gps-serve-ms='+str(a.gps_seconds*1000)]
+(out/'input.conf').write_text(('check-timeout 25000' if a.gps_seconds is None else 'check-timeout 40000')+'\nnative-check rfsa 0 '+' '.join(args+gps)+'\nsleep 5000\nreboot\n')
 env=dict(os.environ,CARGO_NET_OFFLINE='true',CARGO_TARGET_DIR=str(out/'cargo'));commands=[];began=time.time_ns()
 with(out/'build.log').open('w')as log:
  def run(cmd):commands.append(cmd);subprocess.run(cmd,cwd=r/'dross',env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
  run(['cargo','build','--locked','--release','--target','aarch64-unknown-none','-p','ufsd','--features','native','--bin','ufsd-sdm845-rmtfs-wlfw-check'])
  run(['python3',str(r/'driver/wcn3990/tools/pack-board-data.py'),'--source',str(a.board_dir.resolve()),'--out',str(out/'bdwlan.bundle')])
  run(['python3','rv64/module.py',str(out/'cargo/aarch64-unknown-none/release/ufsd-sdm845-rmtfs-wlfw-check'),str(out/'rfsa-check.elf')])
- run(['python3','phone/build_enchilada.py','--stock-dtb',str(out/'stock-input.dtb'),'--mainline-dtb',str(out/'mainline-input.dtb'),'--out',str(out),'--config',str(out/'input.conf'),'--module','rfsa='+str(out/'rfsa-check.elf'),'--module','mba='+str(out/'mba.mbn'),'--module','modem='+str(out/'modem.bundle'),'--module','wlan='+str(out/'wlanmdsp.mbn'),'--module','bdwlan='+str(out/'bdwlan.bundle'),'--probe-watchdog'])
+ run(['python3','phone/build_enchilada.py','--stock-dtb',str(out/'stock-input.dtb'),'--mainline-dtb',str(out/'mainline-input.dtb'),'--out',str(out),'--config',str(out/'input.conf'),'--module','rfsa='+str(out/'rfsa-check.elf'),'--module','mba='+str(out/'mba.mbn'),'--module','modem='+str(out/'modem.bundle'),'--module','wlan='+str(out/'wlanmdsp.mbn'),'--module','bdwlan='+str(out/'bdwlan.bundle'),'--probe-watchdog']+([] if a.gps_seconds is None else ['--modem-session-seconds',str(a.gps_seconds+2)]))
 shutil.copyfile(out/'cargo/aarch64-unknown-none-softfloat/release/dross',out/'kernel.elf')
 graphs={};unknown=[];changed=[]
 for label,base in [('kernel',out/'cargo/aarch64-unknown-none-softfloat'),('init-checker',out/'cargo/aarch64-unknown-none'),('build',out/'cargo/release')]:
