@@ -16,6 +16,7 @@ s=$(date +%s)
 bounded $UP --hostname=indite-oscar
 echo TAILNET-UP-TOOK $(( $(date +%s) - s ))s
 $TS ip -4
+[ -f /etc/tailnet-tun ] && echo TAILNET-TUN $($TS status --json | grep '"TUN"') && cat /etc/resolv.conf
 sees() { $TS status 2>/dev/null | grep -q sbx-peer; }
 await sees && echo TAILNET-CLIENT-SEES-PEER
 $TS status
