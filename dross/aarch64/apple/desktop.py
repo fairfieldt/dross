@@ -73,7 +73,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False,
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   quake=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
@@ -129,6 +129,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             continue
         if line == 'reboot':
             line = 'reboot powersystem'
+            if observe:
+                # init keeps the network and the log up through a final sleep, then restarts:
+                # capture-network.py's capture at the runtime mark still finds the machine.
+                result.append(line)
+                line = f'sleep {observe * 1000}'
         if line.startswith('native fsd '):
             line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
                                                           f'%partition=2 %files-root={writable_root or "/"} %source-root={writable_root or "/"}')
@@ -239,6 +244,8 @@ def main():
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
+                        help='keep the network and log up this long after the session ends, before the restart')
     parser.add_argument('--vkcheck', type=Path, metavar='FILE',
                         help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
     parser.add_argument('--quake', type=Path, metavar='FILE',
@@ -379,7 +386,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), quake=quake))
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, quake=quake))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
