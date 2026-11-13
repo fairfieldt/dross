@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from guest import Guest, NATIVE, ROOT, UNIX, VIRTIOD
@@ -178,7 +179,6 @@ NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
 def echo_server():
     """A TCP echo server on this host's tailnet address, which the guest reaches through QEMU's NAT."""
     import socketserver
-    import threading
     address = '127.0.0.1'
     if shutil.which('tailscale'):
         address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
@@ -288,6 +288,85 @@ def wifi_only(work, accel):
     finally:
         guest.close()
         server.shutdown()
+
+
+def same_subnet(work, accel):
+    """Both links on one subnet, as wired and Wi-Fi on a home network: two user networks with the same 10.0.2.0/24.
+    Wired is static (10.0.2.206), the second link takes 10.0.2.15 by DHCP once it comes up. The host pulls 3 MB through
+    each address, before the second link joins and for a minute after, and every transfer must finish quickly.
+    (A QEMU hub joining both NICs to one network stalls even with a separate netd per NIC: it holds every port's
+    traffic while any one NIC is behind, so it can't stand for a switch here.)"""
+    ports = []
+    for _ in range(2):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            ports.append(probe.getsockname()[1])
+    wired_port, wifi_port = ports
+    monitor = work / 'monitor.sock'
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/network '
+              '%ip=10.0.2.206 %prefix=24 %gateway=10.0.2.2 %dhcp2=1\n'
+              'wait netready 60000\n'
+              'native two-link-check @network=network %listen=7\n'
+              'sleep 3000000\nreboot\n')
+    # A switch keeps unicast to its own port: a reply that left by the wrong link reaches a network with no such
+    # connection, and its pull fails.
+    networks = ['-netdev', f'user,id=wired,hostfwd=tcp:127.0.0.1:{wired_port}-10.0.2.206:7',
+                '-netdev', f'user,id=wifi,hostfwd=tcp:127.0.0.1:{wifi_port}-10.0.2.15:7']
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=[*networks,
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    payload = os.urandom(3 << 20)
+
+    def pull(port, what):
+        started = time.monotonic()
+        with socket.create_connection(('127.0.0.1', port), timeout=30) as s:
+            s.settimeout(30)
+            back = bytearray()
+            sender = threading.Thread(target=s.sendall, args=(payload,), daemon=True)
+            sender.start()
+            while len(back) < len(payload):
+                try:
+                    chunk = s.recv(1 << 20)
+                except TimeoutError:
+                    raise RuntimeError(f'{what}: stalled after {len(back)} of {len(payload)} bytes, '
+                                       f'{time.monotonic() - started:.1f} s in; see {guest.log}') from None
+                if not chunk:
+                    raise RuntimeError(f'{what}: connection ended after {len(back)} bytes; see {guest.log}')
+                back += chunk
+            sender.join()
+        seconds = time.monotonic() - started
+        if back != payload:
+            raise RuntimeError(f'{what}: echo differs')
+        return seconds
+
+    times = {'wired before': [], 'wired after': [], 'second after': []}
+    try:
+        deadline = time.monotonic() + 10
+        while not monitor.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        monitor_command(monitor, 'set_link wifi off')
+        guest.wait_for(b'two-link-check: listening on 7', 120)
+        for _ in range(3):
+            times['wired before'].append(pull(wired_port, 'wired before the second link'))
+        monitor_command(monitor, 'set_link wifi on')
+        guest.wait_for(b'DHCP bound 10.0.2.15/24', 60)
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            times['wired after'].append(pull(wired_port, 'wired with the second link up'))
+            times['second after'].append(pull(wifi_port, 'the second link'))
+        guest.check()
+    finally:
+        guest.close()
+    summary = {k: f'{len(v)} pulls, {min(v):.2f}-{max(v):.2f} s' for k, v in times.items() if v}
+    print(f'ok same subnet: {summary}', flush=True)
+    (work / 'times.json').write_text(json.dumps(times))
+    slow = max(times['wired before'])
+    if max(times['wired after'] + times['second after']) > max(5 * slow, 3):
+        raise RuntimeError(f'transfers slowed with both links on one subnet: {times}')
 
 
 def monitor_command(path, line):
@@ -980,7 +1059,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
