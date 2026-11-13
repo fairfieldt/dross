@@ -57,7 +57,6 @@ These still read data another way, under `[transitional]` in the catalog. The li
 
 | What | How it reads data now |
 | --- | --- |
-| Quake | `%quake`: `/root/quake` in the RAM root, `/data/quake` on x86. Task #2056 moves it to `Quake/`. |
 | Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
 | Doom | The IWAD at `/freedoom1.wad` in the Linux root |
 | Scrawl | Its word list as boot-image Memory |
@@ -89,7 +88,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--browser` | no |
+| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |

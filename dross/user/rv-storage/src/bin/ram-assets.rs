@@ -13,7 +13,7 @@ use dross_rt::{
     owned::{Channel, OwnedHandle},
     println, sys,
 };
-use rv_storage::assets::Assets;
+use rv_storage::assets::{Assets, Serve};
 
 dross_rt::main!(main);
 
@@ -80,11 +80,14 @@ fn main(boot: Handle) -> i32 {
         Ok(channel) => channel,
         Err(_) => return 1,
     };
-    let mut assets = match Assets::start(
+    // `%serve=files`: the image is the user's files, read-only (an image with no disk); otherwise a program's assets.
+    let serve = if b.value("serve") == Some("files") { Serve::Files } else { Serve::Assets };
+    let mut assets = match Assets::serve(
         image.as_handle().as_raw(),
         fsd.as_handle().as_raw(),
         admin,
         b.value("boot-epoch").unwrap_or("0"),
+        serve,
     ) {
         Ok(assets) => assets,
         Err(failure) => {
