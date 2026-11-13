@@ -19,6 +19,19 @@ whose needs a platform lacks, or that a platform doesn't ship for any other reas
 with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
 until the reason is gone. Remove the exception when the reason is gone.
 
+## Checking a booted image
+
+The launcher logs the list it loads (`launcher: lists ...`), and what it leaves out for want of a GPU (`launcher: hides
+quake-wgpu (no GPU)`). `tools/app_catalog.py check-log PLATFORM LOG` compares that with the catalog; it accepts a hidden
+app only if the app needs a GPU.
+
+- AArch64, under HVF on an ARM Mac: `aarch64/run-desktop.py --headless DIR/image`, then `check-log aarch64` on its
+  `serial.log`.
+- x86, under KVM: `desktop/ui-native/test-qemu.py --catalog DIR deck` (or `indite`) boots a `cargo xtask image` output's
+  own launcher, list and programs on the CPU window server and runs the check.
+- RISC-V, under QEMU on voyage (never TCG on a Mac): build with `cargo xtask image five --test`, boot
+  `target/rv64-gl/desktop-test-bundle` with the image's `kernel.Image`, then `check-log five`.
+
 ## App data
 
 Apps get their data only through Dross's file service, as the launcher grants it. Each app's data is a folder of its own
