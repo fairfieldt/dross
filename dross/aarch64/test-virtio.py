@@ -968,32 +968,33 @@ def shell_open(work, accel):
 
 
 def layout(work, accel):
-    """Hallow's USB disk moving to the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
-    hallow's own fsd words (desktop/oscar/platforms/hallow.toml). Inode numbers and contents, read on the host with
-    debugfs before and after, show each folder renamed and nothing copied, the Wi-Fi store too (hidden from Linux).
-    A second boot moves nothing. A disk with one move that can't be made (NEW there already) and one that isn't a
-    folder (a link) moves nothing at all, and the log says why."""
+    """Hallow's USB disk getting the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
+    hallow's own fsd words (desktop/oscar/platforms/hallow.toml): links at the shared names, nothing moved. The Linux side
+    reads and writes the user's files through /disk/home; on the host (debugfs) the files keep their inodes in
+    /dross-m2. Then an older image's fsd (DROSS_OLD_FSD, built from the installed system's commit) boots the same disk
+    with its own roots: it serves the files the new one wrote, the saved Wi-Fi and /.tailscale are there. A disk where a
+    shared name is a plain file changes nothing and says the files were left in place."""
     sys.path.insert(0, str(ROOT / 'desktop/tools'))
     import desktop_graph
+    old_fsd = Path(os.environ['DROSS_OLD_FSD'])
     words = desktop_graph.platform_data('hallow')['base']['fsd'].split()
-    move = next(word for word in words if word.startswith('%move='))
+    link = next(word for word in words if word.startswith('%link='))
     sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 
     def debugfs(image, request, write=False):
-        result = subprocess.run([str(sbin / 'debugfs'), *(['-w'] if write else []), '-R', request, str(image)],
-                                capture_output=True)
-        return result.stdout
+        return subprocess.run([str(sbin / 'debugfs'), *(['-w'] if write else []), '-R', request, str(image)],
+                              capture_output=True).stdout
 
     def inode(image, path):
         found = re.search(rb'Inode: (\d+)', debugfs(image, f'stat {path}'))
         return int(found[1]) if found else None
 
     files = {'home/notes.txt': b'the user\'s own notes\n', 'home/Quake/id1/pak0.pak': os.urandom(1 << 20),
-             'home/.dross-boot/bootstrap.state': b'state\n', 'oscar/bin/3/oscar-notepad': os.urandom(4096),
+             'oscar/bin/3/oscar-notepad': os.urandom(4096),
              'oscar/apps.conf': b'notepad oscar-notepad native 640x480 files Notepad\n',
-             'log/kernel.1.log': b'6,1,0,-;the boot before\n', 'wifi/networks': b'saved network\n'}
+             'wifi/networks': b'saved network\n', 'keys/device.pub': b'key\n'}
 
-    def hallow_disk(name, extra=()):
+    def hallow_disk(name):
         tree = work / f'{name}-tree'
         for path, data in files.items():
             target = tree / 'dross-m2' / path
@@ -1001,71 +1002,87 @@ def layout(work, accel):
             target.write_bytes(data)
         (tree / '.tailscale').mkdir(parents=True)
         (tree / '.tailscale/tailscaled.state').write_text('{}')
-        for path in extra:
-            (tree / path).mkdir(parents=True)
         image = work / f'{name}.img'
         subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(tree)], check=True,
                        stdout=subprocess.DEVNULL)
         return image
 
-    def boot(image, phase, checks=''):
-        conf = ('channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-                + f'native fsd @disk=block @root=service %writable=1 %files-root=/home %programs-root=/oscar {move} '
-                  '%wifi-root=/wifi\n' + checks + 'reboot\n')
-        guest = Guest(work, conf, disk=image, accel=accel)
+    def boot(image, phase, fsd, checks='', modules=(), stops=False):
+        # With the broker, fsd registers each root it serves (files, programs, wifi) before it says it is ready.
+        conf = ('channel disk\nchannel fsadmin\nchannel fsready\nchannel services\nmount root /disk\n'
+                'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,programs:files,wifi:files\n'
+                + VIRTIOD.format(extra='@disk=disk') + fsd + ' @fsadmin=services @fsready=ready\n'
+                'require fsready 60000 7265616479\n' + checks + 'reboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel, modules=[('serviced', NATIVE / 'serviced'), *modules])
         try:
             guest.finish(120)
+        except RuntimeError:
+            # A boot that should stop (fsd finds no /home) ends in a failed shutdown; any other is a failure.
+            if not stops or b'required service was not ready; stopping this boot' not in guest.output:
+                raise
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
         return bytes(guest.output)
 
+    def need(output, phase, lines):
+        for line in lines:
+            if line not in output:
+                raise RuntimeError(f'{phase}: no {line!r}; see {work / (phase + ".log")}')
+
+    new = f'native fsd @disk=block @root=service %writable=1 %files-root=/home %programs-root=/oscar {link} %wifi-root=/wifi'
     image = hallow_disk('hallow')
-    folders = ['home', 'oscar', 'log', 'wifi']
-    before = {path: inode(image, f'/dross-m2/{path}') for path in [*folders, *files]}
-    output = boot(image, 'move', 'check /bin/busybox 0 cmp /disk/home/notes.txt /disk/home/notes.txt\n'
-                                 'check /bin/busybox 0 test -f /disk/oscar/bin/3/oscar-notepad\n'
-                                 'check /bin/busybox 0 test -f /disk/log/kernel.1.log\n'
-                                 'check /bin/busybox 0 test ! -e /disk/dross-m2/home\n')
-    for folder in folders:
-        if f'fsd: layout: renamed /dross-m2/{folder} to /{folder}'.encode() not in output:
-            raise RuntimeError(f'move: {folder} was not renamed; see {work / "move.log"}')
-    if b'unexpected' in output:
-        raise RuntimeError(f'move: unexpected; see {work / "move.log"}')
-    after = {path: inode(image, f'/{path}') for path in [*folders, *files]}
-    if before != after or None in after.values():
-        raise RuntimeError(f'move: inode numbers changed: {before} -> {after}')
+    before = {path: inode(image, f'/dross-m2/{path}') for path in files}
+    output = boot(image, 'link', new, 'check /bin/busybox 0 test -L /disk/home\n'
+                                      'check /bin/busybox 0 cmp /disk/home/notes.txt /disk/dross-m2/home/notes.txt\n'
+                                      'check /bin/busybox 0 test -f /disk/oscar/bin/3/oscar-notepad\n'
+                                      'check /bin/busybox 0 cp /etc/os-release /disk/home/written-by-new.txt\n')
+    need(output, 'link', [b'layout: /home now leads to /dross-m2/home', b'layout: /oscar now leads to /dross-m2/oscar',
+                          b'layout: /wifi now leads to /dross-m2/wifi', b'layout: /home is served from /dross-m2/home',
+                          b'layout: /wifi is served from /dross-m2/wifi'])
+    if b'unexpected' in output or before != {path: inode(image, f'/dross-m2/{path}') for path in files}:
+        raise RuntimeError(f'link: something moved; see {work / "link.log"}')
+    if b'dross-m2/home' not in debugfs(image, 'stat /home') or inode(image, '/dross-m2/home/written-by-new.txt') is None:
+        raise RuntimeError('link: /home is no link to dross-m2/home, or the new file is elsewhere')
     for path, data in files.items():
-        if debugfs(image, f'cat /{path}') != data:
-            raise RuntimeError(f'move: /{path} differs')
-    if inode(image, '/dross-m2/home') is not None or inode(image, '/.tailscale/tailscaled.state') is None:
-        raise RuntimeError('move: the old folders remain, or .tailscale moved')
+        if debugfs(image, f'cat /dross-m2/{path}') != data:
+            raise RuntimeError(f'link: /dross-m2/{path} differs')
     result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError('e2fsck: ' + result.stdout + result.stderr)
-    print('ok layout: each folder renamed (same inodes and contents), the Wi-Fi store too; e2fsck clean', flush=True)
+    print('ok layout: links at /home, /oscar and /wifi; nothing moved (same inodes); written through /disk/home; e2fsck clean',
+          flush=True)
 
-    output = boot(image, 'again')
-    if b'fsd: layout:' in output:
-        raise RuntimeError(f'again: the layout step did something; see {work / "again.log"}')
-    print('ok layout: a second boot moves nothing', flush=True)
+    old = ('native fsd-old @disk=block @root=service %writable=1 %files-root=/dross-m2/home %programs-root=/dross-m2/oscar '
+           '%wifi-root=/dross-m2/wifi')
+    output = boot(image, 'rollback', old, 'check /bin/busybox 0 cmp /etc/os-release /disk/dross-m2/home/written-by-new.txt\n'
+                                          'check /bin/busybox 0 test -f /disk/dross-m2/oscar/bin/3/oscar-notepad\n'
+                                          'check /bin/busybox 0 test -f /disk/.tailscale/tailscaled.state\n',
+                  modules=[('fsd-old', old_fsd)])
+    if b'require fsready 60000 7265616479: Ok("ready")' not in output or \
+            debugfs(image, 'cat /dross-m2/wifi/networks') != files['wifi/networks']:
+        raise RuntimeError(f'rollback: the old fsd did not serve its roots; see {work / "rollback.log"}')
+    print('ok layout: the installed system\'s fsd serves the same disk: the new files, its programs, the saved Wi-Fi '
+          'and /.tailscale', flush=True)
 
-    image = hallow_disk('conflict', extra=['oscar'])
-    debugfs(image, 'rm /dross-m2/log/kernel.1.log', write=True)
-    debugfs(image, 'rmdir /dross-m2/log', write=True)
-    debugfs(image, 'symlink /dross-m2/log /dross-m2/home', write=True)
-    # fsd needs its files root to start; it is there, so /dross-m2/home can't move either.
-    debugfs(image, 'mkdir /home', write=True)
-    before = {path: inode(image, f'/dross-m2/{path}') for path in ['home', 'oscar', 'log', 'wifi']}
-    output = boot(image, 'conflict')
-    for line in [b'fsd: layout: /dross-m2/home and /home both exist', b'fsd: layout: /dross-m2/oscar and /oscar both exist',
-                 b'fsd: layout: /dross-m2/log is not a directory',
-                 b'fsd: layout: 3 unexpected; nothing moved, everything is where it was']:
-        if line not in output:
-            raise RuntimeError(f'conflict: no {line!r}; see {work / "conflict.log"}')
-    if b'renamed' in output or before != {path: inode(image, f'/dross-m2/{path}') for path in before}:
-        raise RuntimeError(f'conflict: something moved; see {work / "conflict.log"}')
-    print('ok layout: with a folder already there and a link, nothing moves and the log says why', flush=True)
+    output = boot(image, 'again', new)
+    if b'now leads to' in output or b'unexpected' in output:
+        raise RuntimeError(f'again: the layout step changed something; see {work / "again.log"}')
+    print('ok layout: a second boot changes nothing', flush=True)
+
+    image = hallow_disk('conflict')
+    (work / 'plain').write_bytes(b'not a folder\n')
+    debugfs(image, f'write {work / "plain"} /oscar', write=True)
+    before = {path: inode(image, f'/dross-m2/{path}') for path in files}
+    # Without /home, fsd can't serve the user's files: this boot stops, and rollback boots the image before.
+    output = boot(image, 'conflict', new, stops=True)
+    need(output, 'conflict', [b'layout: /oscar is there and is neither a folder nor a link',
+                              b'layout: 1 unexpected; nothing changed, files left in place under /dross-m2'])
+    if b'now leads to' in output or inode(image, '/home') is not None or \
+            before != {path: inode(image, f'/dross-m2/{path}') for path in files}:
+        raise RuntimeError(f'conflict: something changed; see {work / "conflict.log"}')
+    print('ok layout: with a plain file at a shared name, nothing changes, the log says the files were left in place, '
+          'and the boot stops', flush=True)
 
 
 def main():

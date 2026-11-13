@@ -340,7 +340,7 @@ class Ship(unittest.TestCase):
         conf = desktop_graph.init_conf('aarch64', source_sha='a' * 40, fonts='@/f=file/f')
         lines = conf.splitlines()
         logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
-        self.assertFalse([line for line in lines if '%move=' in line])
+        self.assertFalse([line for line in lines if '%link=' in line])
         self.assertLess(lines.index(desktop_graph.READY), logd)
         self.assertEqual([e for e in init_conf_check.check(conf) if 'logd' in e], [])
 

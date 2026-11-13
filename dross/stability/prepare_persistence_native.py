@@ -24,8 +24,8 @@ def configuration(phase,run):
         lines.append(line)
     return '\n'.join(lines)+'\n'
 
-# Hallow's disk moves into the shared layout first, as its desktop does (desktop/oscar/platforms/hallow.toml).
-MOVE = next(w for w in __import__('tomllib').loads((Path(__file__).resolve().parents[1] / 'desktop/oscar/platforms/hallow.toml').read_text())['base']['fsd'].split() if w.startswith('%move='))
+# Hallow's disk gets the shared layout's links first, as its desktop does (desktop/oscar/platforms/hallow.toml).
+MOVE = next(w for w in __import__('tomllib').loads((Path(__file__).resolve().parents[1] / 'desktop/oscar/platforms/hallow.toml').read_text())['base']['fsd'].split() if w.startswith('%link='))
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)

@@ -88,9 +88,9 @@ class BootUpdate(unittest.TestCase):
     def test_without_it_the_internal_disk_is_unowned(self):
         self.assertNotIn('apple-ans', configure())
 
-    def test_fsd_moves_the_old_usb_layout_before_serving(self):
+    def test_fsd_links_the_old_usb_layout_before_serving(self):
         fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
-        self.assertIn('%move=/dross-m2/home:/home,/dross-m2/oscar:/oscar,/dross-m2/log:/log,/dross-m2/wifi:/wifi', fsd)
+        self.assertIn('%link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi', fsd)
         self.assertIn('%files-root=/home', fsd)
         wifi = next(line for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')).split()
         self.assertIn('%wifi-root=/wifi', wifi)

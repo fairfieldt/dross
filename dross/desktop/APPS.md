@@ -75,10 +75,12 @@ Every data disk has the same folders at its root, which the Linux side sees at `
 | `.tailscale/` | tailscaled's state |
 | `wifi/` | The saved Wi-Fi network, hidden from Linux programs (fsd's `%wifi-root`) |
 
-A disk laid out before this (hallow's USB disk kept them under `dross-m2/`) has them moved by fsd's
-`%move=OLD:NEW,...` before anything is served: by rename only, every move checked first, and nothing moved if anything is
-unexpected. The kernel log says what moved, or why nothing did (`fsd: layout: ...`). `aarch64/test-virtio.py layout`
-runs it on a copy of hallow's folders.
+A disk laid out before this keeps its folders where they are, because older images it can still boot (an installed
+system, a rollback slot) read them there. fsd's `%link=NEW:OLD,...` makes each shared name a link to the old folder,
+and fsd serves a root given by such a link from the folder it leads to. Hallow's USB disk is one: `/home` leads to
+`dross-m2/home`, and likewise `oscar` and `wifi`. Every link is checked first; if anything is unexpected nothing
+changes, and the kernel log says `fsd: layout: ... files left in place under /dross-m2`. `aarch64/test-virtio.py
+layout` runs it on a copy of hallow's folders, then boots the installed system's fsd on the result.
 
 ## What each platform ships
 

@@ -123,8 +123,8 @@ fn owner(b: &Bootstrap) {
         .handle("ready", report)
         .value("writable", if phase == "seed" { "1" } else { "0" })
         .value("files-root", b.value("files-root").unwrap_or("/home"));
-    // `move`: a disk in an older layout moves into the shared one first (fsd %move, desktop/APPS.md).
-    for name in ["partition", "uuid", "epoch", "move"] {
+    // `link`: a disk in an older layout gets the shared one's links first (fsd %link, desktop/APPS.md).
+    for name in ["partition", "uuid", "epoch", "link"] {
         if let Some(v) = b.value(name) {
             seed = seed.value(name, v);
         }

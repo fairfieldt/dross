@@ -34,9 +34,9 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-# The USB disk kept the user's files, the programs folder, the log and the Wi-Fi store under /dross-m2 before every
-# data disk had one layout: fsd moves them (by rename) before it serves anything. Remove once hallow's disk has moved.
-fsd = "%partition=2{uuid} %move=/dross-m2/home:/home,/dross-m2/oscar:/oscar,/dross-m2/log:/log,/dross-m2/wifi:/wifi"
+# The USB disk keeps the user's files, the programs folder and the Wi-Fi store under /dross-m2, where the images it
+# can still boot (the installed one, previous.bin) read them: fsd links the shared names to them. Nothing moves.
+fsd = "%partition=2{uuid} %link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
