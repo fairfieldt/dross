@@ -49,6 +49,12 @@ fn output(value: u64, body: &[u8]) -> Result<Message, Error> {
     Ok(m)
 }
 pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
+    if m.handle_count() == 1 && m.bytes().starts_with(b"ONET\x04\0\0\0") {
+        return crate::links::admit_tun(d, m);
+    }
+    if m.handle_count() == 1 && m.bytes() == b"ONET\x05\0\0\0" {
+        return crate::links::admit_config(d, m);
+    }
     let kind = match m.bytes() {
         b"ONET\x01\0\0\0" => Phase::New,
         b"ONET\x02\0\0\0" => Phase::DatagramNew,
