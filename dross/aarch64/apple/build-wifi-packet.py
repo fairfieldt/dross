@@ -31,6 +31,7 @@ FLAGS = '-C link-arg=-zmax-page-size=4096'
 WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
             '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
 WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
+BLUETOOTH_BROKER = 'broker @btadmin=admin/bluetooth @btview=view/btcheck %rules/btcheck=bluetooth/control:bluetooth'
 CHECKS = {
     'http': 'native wifi-http-check @wifiview=view @wifiresolver=resolver',
     # 1 KiB to time the handshake, then three 10 MB downloads (speed.cloudflare.com refuses over 10 MiB).
@@ -153,7 +154,11 @@ def main():
     if a.bluetooth:
         blob, bluetooth = load('bluetooth_firmware_module', HERE / 'bluetooth_firmware.py').module(a.bluetooth_firmware)
         (modules / 'bluetooth-4387.bin').write_bytes(blob)
-        owner += ' @module/bluetooth-4387.bin=btfirmware'
+        owner += ' @module/bluetooth-4387.bin=btfirmware @btadmin=btservices'
+        run(common + ['--target-dir', actors, '-p', 'oscar-bluetooth-control', '--features', 'native',
+                      '--bin', 'bluetooth-control-check'], extra={'RUSTFLAGS': FLAGS})
+        (modules / 'bluetooth-control-check').write_bytes(
+            compact((actors / 'aarch64-unknown-none/release/bluetooth-control-check').read_bytes()))
     lines = [owner if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
     if lines.count(owner) != 1:
         raise SystemExit('recipe has no apple-pcie-link line')
@@ -163,6 +168,12 @@ def main():
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, WIFI_BROKER)
         at = lines.index(owner)
         lines[at + 1:at + 1] = [WIFI_NET, CHECKS[a.check]]
+    if a.bluetooth:
+        # The Bluetooth control service through its own broker, and one read of it: describe, status, a
+        # discovery (device list in the log) and the paired devices. Nothing is paired or connected.
+        lines = ['channel btadmin', 'channel btview', *lines]
+        lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, BLUETOOTH_BROKER)
+        lines.insert(lines.index(owner) + 1, 'native bluetooth-control-check @btview=view %mode=read')
     # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime). When the session
     # ends, init restarts through powerd and the SMC: back at m1n1 in about 27 s instead of a watchdog reset.
     lines = [l.replace('%seconds=0', '%seconds=$apple-watchdog-seconds') if l.startswith('native apple-watchdog ') else l
@@ -182,6 +193,7 @@ def main():
         selected['tls-roots.pem'] = TLS_ROOTS
     if a.bluetooth:
         selected['bluetooth-4387.bin'] = modules / 'bluetooth-4387.bin'
+        selected['bluetooth-control-check'] = modules / 'bluetooth-control-check'
     selected['init.conf'] = out / 'init.conf'
     packer = load('wifi_pack', ROOT / 'dross/rv64/pack.py')
     packer.pack(out / 'desktop.bundle', sorted(selected.items()), include_entropy=False)

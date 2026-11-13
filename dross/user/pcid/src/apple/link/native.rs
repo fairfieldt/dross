@@ -116,7 +116,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "btfirmware"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "btfirmware" | "btservices"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -323,6 +323,7 @@ pub struct Seed {
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
     pub bt_firmware: Option<OwnedHandle>,
+    pub bt_services: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -516,7 +517,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=11) {
+        if !matches!(seed.handle_count(), 5..=12) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -568,6 +569,11 @@ impl Seed {
             } else {
                 None
             },
+            bt_services: if meta.handle("btservices").is_some() {
+                Some(take(&mut seed, &meta, "btservices")?)
+            } else {
+                None
+            },
             mode: seed_mode(&meta).unwrap(),
         };
         for c in [
@@ -613,6 +619,7 @@ pub struct Native<P> {
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
     bt_firmware: Option<OwnedHandle>,
+    bt_services: Option<OwnedHandle>,
     bt_windows: Vec<OwnedHandle>,
     /// Loader Bluetooth address and calibration from the device tree, if present.
     bt_address: Option<[u8; 6]>,
@@ -639,6 +646,7 @@ impl<P: PinCtrl> Native<P> {
             store,
             services,
             bt_firmware,
+            bt_services,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -724,6 +732,7 @@ impl<P: PinCtrl> Native<P> {
             wifi_windows,
             wifi_irq,
             bt_firmware,
+            bt_services,
             bt_windows,
             bt_address: meta.value("bt-addr").and_then(unhex).and_then(|v| v.try_into().ok()),
             bt_cal: meta.value("bt-cal").and_then(unhex),

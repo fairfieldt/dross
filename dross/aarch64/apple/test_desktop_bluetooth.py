@@ -28,18 +28,42 @@ reboot
 '''
 
 
-def owner(**options):
-    text = desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
+def configure(**options):
+    return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
                                  ipaddress.IPv4Address('192.168.0.1'), 'terminal', **options)
-    [found] = [l for l in text.splitlines() if l.startswith('native apple-pcie-link ')]
+
+
+def line(text, prefix):
+    [found] = [l for l in text.splitlines() if l.startswith(prefix)]
     return found
+
+
+def owner(**options):
+    return line(configure(**options), 'native apple-pcie-link ')
 
 
 class Bluetooth(unittest.TestCase):
     def test_owner_gets_the_firmware_only_with_bluetooth(self):
         self.assertNotIn('btfirmware', owner(wifi=True))
         with_bluetooth = owner(wifi=True, bluetooth=True)
-        self.assertEqual(with_bluetooth, owner(wifi=True) + ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware')
+        self.assertEqual(with_bluetooth, owner(wifi=True)
+                         + ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware @btadmin=btservices')
+
+    def test_service_reaches_the_launcher_and_the_check_through_the_broker(self):
+        plain = configure(wifi=True)
+        self.assertNotIn('bluetooth', plain)
+        text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
+        for channel in ('btadmin', 'btui', 'btcheck'):
+            self.assertIn(f'channel {channel}\n', text)
+        broker = line(text, 'broker ')
+        for word in ('@btadmin=admin/bluetooth', '@btui=view/btui', '%rules/btui=bluetooth/control:bluetooth',
+                     '@btcheck=view/btcheck', '%rules/btcheck=bluetooth/control:bluetooth'):
+            self.assertIn(word, broker.split())
+        self.assertIn('@btui=bluetooth', line(text, 'native oscar-launcher ').split())
+        lines = text.splitlines()
+        self.assertEqual(lines.index('native bluetooth-control-check @btcheck=view %mode=read'),
+                         lines.index(line(text, 'native apple-pcie-link ')) + 1)
+        self.assertNotIn('btcheck', configure(wifi=True, bluetooth=True))
 
     def test_module_holds_exactly_one_bin_and_one_ptb(self):
         with tempfile.TemporaryDirectory() as d:

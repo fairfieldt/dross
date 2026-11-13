@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod client;
 pub mod fake;
+pub mod host;
 pub mod server;
 pub mod service;
 pub mod wire;

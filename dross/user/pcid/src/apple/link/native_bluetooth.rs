@@ -5,10 +5,12 @@
 //! and the shared host (`bt-host`) on their own thread.
 use super::*;
 use apple_bluetooth::transport::{self, Bus, Kind};
-use bt_host::{
-    Address, Host, HostEvent, ScanConfig, Transport,
-    hci::PacketType,
-    host::{Config, DiscoveryConfig, State},
+use bt_host::hci::PacketType;
+use oscar_bluetooth_control::{
+    BackendKind,
+    host::{HostBackend, Link, Notice},
+    server::Server,
+    service::Controller,
 };
 
 /// Rings, buffers and the firmware image, mapped for the device here.
@@ -20,7 +22,6 @@ const BAR0_BUS: u32 = 0xc300_0000;
 /// Root port memory base/limit covering c0000000..c30fffff.
 const ROOT_MEMORY: u32 = 0xc300_c000;
 const IDENTITY: u32 = 0x5f71_14e4;
-const SCAN_MS: u32 = 5000;
 
 /// The DMA region, mapped before any endpoint may master the bus.
 pub(super) struct Region {
@@ -278,10 +279,16 @@ impl<P: PinCtrl> Native<P> {
             "apple-pcie-link: Bluetooth firmware code={} ptb={} calibration={} beamforming={} address={}",
             code.len(), ptb.len(), loader.calibration.len(), loader.bf_calibration.len(), loader.address.is_some()
         );
-        dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || run(bus, va, loader))?;
+        let services = self.bt_services.take().map(Shared);
+        dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || run(bus, va, loader, services.map(|s| s.0)))?;
         Ok(())
     }
 }
+
+/// A handle moved to the Bluetooth thread, its only user from then on.
+struct Shared(OwnedHandle);
+// SAFETY: a kernel handle is usable from any thread of the process.
+unsafe impl Send for Shared {}
 
 struct Loader {
     code: &'static [u8],
@@ -291,7 +298,29 @@ struct Loader {
     address: Option<[u8; 6]>,
 }
 
-fn run(bus: BluetoothBus, va: usize, loader: Loader) {
+/// The transport as the shared host's HCI link.
+struct RingLink(transport::Device<BluetoothBus>);
+impl Link for RingLink {
+    fn send(&mut self, kind: PacketType, packet: &[u8]) -> bool {
+        let kind = if kind == PacketType::Acl { Kind::Acl } else { Kind::Command };
+        self.0.send(kind, packet).is_ok()
+    }
+    fn recv(&mut self) -> Option<(PacketType, Vec<u8>)> {
+        loop {
+            let packet = self.0.recv()?;
+            match packet.kind {
+                Kind::Event => return Some((PacketType::Event, packet.data)),
+                Kind::Acl => return Some((PacketType::Acl, packet.data)),
+                _ => {}
+            }
+        }
+    }
+    fn random(&mut self, out: &mut [u8]) {
+        let _ = sys::random(out);
+    }
+}
+
+fn run(bus: BluetoothBus, va: usize, loader: Loader, services: Option<OwnedHandle>) {
     let firmware = transport::Firmware {
         code: loader.code,
         ptb: loader.ptb,
@@ -314,90 +343,43 @@ fn run(bus: BluetoothBus, va: usize, loader: Loader) {
         println!("apple-pcie-link: Bluetooth set-up failed {error:?}");
         return;
     }
-    let mut host = Host::new(Config::default()).expect("default Bluetooth host configuration");
-    let now = || sys::clock() / 1_000_000;
-    let _ = host.start(now());
-    let mut scanned = false;
+    let backend = HostBackend::new(RingLink(device), BackendKind::AppleBcm4387, loader.address);
+    let mut controller = Controller::new(backend);
+    let mut server = match services.map(Server::register) {
+        Some(Ok(server)) => {
+            println!("apple-pcie-link: Bluetooth serving bluetooth/control");
+            Some(server)
+        }
+        Some(Err(error)) => {
+            println!("apple-pcie-link: Bluetooth control service not registered: {error:?}");
+            None
+        }
+        None => None,
+    };
     loop {
-        if let Err(error) = device.poll() {
+        if let Err(error) = controller.backend().link().0.poll() {
             println!("apple-pcie-link: Bluetooth transport failed {error:?}");
             return;
         }
-        while let Some(packet) = device.recv() {
-            let kind = match packet.kind {
-                Kind::Event => PacketType::Event,
-                Kind::Acl => PacketType::Acl,
-                _ => continue,
-            };
-            if let Err(error) = host.handle_packet(now(), kind, &packet.data) {
-                println!("apple-pcie-link: Bluetooth packet refused {error:?}");
+        controller.backend().poll(sys::clock());
+        for notice in controller.backend().notices() {
+            match notice {
+                Notice::Ready(info) => println!(
+                    "apple-pcie-link: Bluetooth HCI ready: version={} revision={:#x} LMP={} company={:#x} subversion={:#x} ACL {}x{} LE ACL {}x{} public_address={}",
+                    info.version.hci_version, info.version.hci_subversion, info.version.lmp_version,
+                    info.version.company_id, info.version.lmp_subversion, info.buffer.acl_packets,
+                    info.buffer.acl_length, info.le_buffer.acl_packets, info.le_buffer.acl_length,
+                    info.public_address_set
+                ),
+                // Counts only: the device list goes to control clients, not the log.
+                Notice::Discovered { le, classic } => {
+                    println!("apple-pcie-link: Bluetooth discovery: {le} LE and {classic} BR/EDR devices")
+                }
+                Notice::Failed(failure) => println!("apple-pcie-link: Bluetooth host failure {failure:?}"),
             }
         }
-        host.tick(now());
-        while let Some(out) = host.poll_transmit() {
-            let kind = if out.kind == PacketType::Acl { Kind::Acl } else { Kind::Command };
-            if let Err(error) = device.send(kind, &out.bytes) {
-                println!("apple-pcie-link: Bluetooth send failed {error:?}");
-            }
-        }
-        while let Some(event) = host.poll_event() {
-            match event {
-                HostEvent::Ready(info) => {
-                    println!(
-                        "apple-pcie-link: Bluetooth HCI ready: version={} revision={:#x} LMP={} company={:#x} subversion={:#x} ACL {}x{} LE ACL {}x{} public_address={}",
-                        info.version.hci_version, info.version.hci_subversion, info.version.lmp_version,
-                        info.version.company_id, info.version.lmp_subversion, info.buffer.acl_packets,
-                        info.buffer.acl_length, info.le_buffer.acl_packets, info.le_buffer.acl_length,
-                        info.public_address_set
-                    );
-                    let mut random = [0u8; 6];
-                    let _ = sys::random(&mut random);
-                    if let Some(address) = Address::random_static(random) {
-                        let _ = host.set_random_address(now(), address);
-                    }
-                }
-                HostEvent::RandomAddressSet if !scanned => {
-                    scanned = true;
-                    let mut key = [0u8; 16];
-                    let _ = sys::random(&mut key);
-                    if let Err(error) = host.start_scan(now(), ScanConfig::new(SCAN_MS, None, key)) {
-                        println!("apple-pcie-link: Bluetooth scan not started {error:?}");
-                    }
-                }
-                HostEvent::ScanComplete(summary) => {
-                    println!(
-                        "apple-pcie-link: Bluetooth LE passive scan: reports={} advertisers={} rssi={:?} rejected={} in {} ms",
-                        summary.reports, summary.distinct, summary.rssi.map(|r| (r.min, r.median, r.max)),
-                        summary.rejected_events, summary.elapsed_ms
-                    );
-                    // Then the device list: an active LE scan and a BR/EDR inquiry. Nothing is connected.
-                    if let Err(error) = host.start_discovery(now(), DiscoveryConfig::new()) {
-                        println!("apple-pcie-link: Bluetooth discovery not started {error:?}");
-                    }
-                }
-                HostEvent::DiscoveryComplete { devices, dropped } => {
-                    let count = |t: Transport| devices.iter().filter(|d| d.transport == t).count();
-                    println!(
-                        "apple-pcie-link: Bluetooth discovery: {} LE and {} BR/EDR devices, {} named, {} input, {dropped} dropped",
-                        count(Transport::Le), count(Transport::Classic),
-                        devices.iter().filter(|d| d.name.is_some()).count(),
-                        devices.iter().filter(|d| d.is_input()).count()
-                    );
-                    for d in &devices {
-                        let a = d.address.0;
-                        println!(
-                            "apple-pcie-link: Bluetooth device {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} type={} rssi={:?} connectable={} input={} appearance={:x?} class={:x?} name={:?}",
-                            if d.transport == Transport::Le { "LE" } else { "BR/EDR" },
-                            a[5], a[4], a[3], a[2], a[1], a[0], d.address_type, d.rssi, d.connectable, d.is_input(),
-                            d.appearance, d.class_of_device, d.name
-                        );
-                    }
-                }
-                HostEvent::Failed(failure) => println!("apple-pcie-link: Bluetooth host failure {failure:?}"),
-                _ => {}
-            }
-        }
-        let idle = host.state() == State::Ready && scanned;
-        dross_rt::thread::sleep(Duration::from_millis(if idle { 20 } else { 2 }));
+        let served = server.as_mut().map_or(0, |s| s.poll(&mut controller).requests);
+        let quick = served != 0 || controller.backend().busy();
+        dross_rt::thread::sleep(Duration::from_millis(if quick { 2 } else { 20 }));
     }
 }

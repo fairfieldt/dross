@@ -58,7 +58,10 @@ WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=har
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
                 '@wifiethernet=ethernet @wifistore=store @wifiadmin=services')
 # Bluetooth is the same chip's second PCIe function, so the Wi-Fi owner runs it when given its firmware.
-BLUETOOTH_FIRMWARE = ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware'
+BLUETOOTH_FIRMWARE = ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware @btadmin=btservices'
+# It serves the shared Bluetooth control API; the launcher's view of it is `bluetooth`.
+BLUETOOTH_CHANNELS = ['channel btadmin', 'channel btui']
+BLUETOOTH_BROKER = ' @btadmin=admin/bluetooth @btui=view/btui %rules/btui=bluetooth/control:bluetooth'
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
 # The private store, the Wi-Fi control service, and the launcher's own view of that service.
@@ -66,7 +69,8 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, bluetooth=False):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, bluetooth=False,
+                  bluetooth_check=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -74,7 +78,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
               'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
-        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
+        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (BLUETOOTH_CHANNELS if bluetooth else []) + (['channel btcheck'] if bluetooth_check else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
@@ -126,6 +131,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line += WIFI_BROKER
             if wifi_check:
                 line += ' @wificheck=view/wificheck %rules/wificheck=wifi/control:wifi'
+            if bluetooth:
+                line += BLUETOOTH_BROKER
+            if bluetooth_check:
+                line += ' @btcheck=view/btcheck %rules/btcheck=bluetooth/control:bluetooth'
         if line.startswith('native unix-netd '):
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
@@ -138,6 +147,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
+            if bluetooth_check:
+                # Reads the service once: describe, status, a discovery and the paired devices.
+                result.append('native bluetooth-control-check @btcheck=view %mode=read')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -172,6 +184,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += f' %browser-url={browser_url}'
             if wifi:
                 line += ' @wifiui=wifi'
+            if bluetooth:
+                line += ' @btui=bluetooth'
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
@@ -207,6 +221,8 @@ def main():
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
     parser.add_argument('--bluetooth', action='store_true', help='with --wifi: bring up Bluetooth on the same chip')
+    parser.add_argument('--bluetooth-check', action='store_true',
+                        help='with --bluetooth: log one read of the Bluetooth control service, with a discovery')
     parser.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'),
                         help='directory with the BCM4387 Hokkaido Bluetooth firmware files (macOS keeps them here)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
@@ -218,6 +234,8 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if args.bluetooth and not args.wifi:
         parser.error('--bluetooth needs --wifi: the Wi-Fi owner runs both functions of the chip.')
+    if args.bluetooth_check and not args.bluetooth:
+        parser.error('--bluetooth-check needs --bluetooth.')
     if args.windowd_gpu and not args.agx:
         parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
     if args.gateway not in args.address.network:
@@ -273,6 +291,10 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+        if args.bluetooth_check:
+            subprocess.run(build + ['-p', 'oscar-bluetooth-control', '--features', 'native', '--bin', 'bluetooth-control-check'],
+                           cwd=ROOT, check=True)
+            services.append('bluetooth-control-check')
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
@@ -313,7 +335,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.bluetooth))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.bluetooth,
+                                  args.bluetooth_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

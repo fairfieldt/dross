@@ -562,6 +562,7 @@ dependencies = [
 name = "oscar-bluetooth-control"
 version = "0.1.0"
 dependencies = [
+ "bt-host",
  "dross-rt",
 ]
 
@@ -605,6 +606,7 @@ dependencies = [
  "bt-host",
  "dross-abi",
  "dross-rt",
+ "oscar-bluetooth-control",
  "oscar-ethernet",
  "oscar-wifi-control",
 ]

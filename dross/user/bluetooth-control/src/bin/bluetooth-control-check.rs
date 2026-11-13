@@ -77,6 +77,15 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
         devices.iter().filter(|d| !d.name.is_empty()).count(),
         devices.iter().filter(|d| d.flags & flag::INPUT != 0).count()
     );
+    for device in &devices {
+        let a = device.id.address;
+        println!(
+            "bluetooth-control-check: device {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} type={} rssi={:?} flags={:#x} appearance={:#x} class={:#x} name={:?}",
+            if device.id.transport == Transport::Le { "LE" } else { "BR/EDR" },
+            a[5], a[4], a[3], a[2], a[1], a[0], device.id.address_type, device.rssi, device.flags,
+            device.appearance, device.class, device.name
+        );
+    }
     let paired = c.devices(d()).map_err(|_| "list")?;
     println!("bluetooth-control-check: {} paired devices", paired.len());
     if b.value("mode") == Some("read") {
