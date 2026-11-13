@@ -114,33 +114,7 @@ void *mmap(void *hint, size_t bytes, int prot, int flags, int fd, off_t offset)
 }
 int munmap(void *address, size_t bytes) { return result(dross_agx_unmap((uintptr_t)address, bytes)); }
 
-/* No ambient filesystem or auxiliary executable authority accompanies the GPU. */
-int unlink(const char *path) { (void)path; errno = EACCES; return -1; }
-FILE *fopen(const char *path, const char *mode) { (void)path; (void)mode; errno = EACCES; return NULL; }
-DIR *opendir(const char *path) { (void)path; errno = EACCES; return NULL; }
-int closedir(DIR *directory) { (void)directory; errno = EBADF; return -1; }
-
-/* Mesa's shader cache is built for its get/put callbacks only (no cache directory),
- * so its file-cache code is linked but never runs. These fail if it ever does. */
-FILE *fdopen(int fd, const char *mode) { (void)fd; (void)mode; errno = ENOSYS; return NULL; }
-int ftruncate(int fd, off_t length) { (void)fd; (void)length; errno = ENOSYS; return -1; }
-int mkdir(const char *path, mode_t mode) { (void)path; (void)mode; errno = EACCES; return -1; }
-ssize_t read(int fd, void *buffer, size_t bytes) { (void)fd; (void)buffer; (void)bytes; errno = ENOSYS; return -1; }
-ssize_t write(int fd, const void *buffer, size_t bytes) { (void)fd; (void)buffer; (void)bytes; errno = ENOSYS; return -1; }
-int dirfd(DIR *directory) { (void)directory; errno = EBADF; return -1; }
-int fileno(FILE *stream) { (void)stream; errno = EBADF; return -1; }
-int flock(int fd, int operation) { (void)fd; (void)operation; errno = ENOSYS; return -1; }
-int fstatat(int fd, const char *path, struct stat *out, int flags)
-{ (void)fd; (void)path; (void)out; (void)flags; errno = ENOSYS; return -1; }
-int getpwuid_r(uid_t uid, struct passwd *entry, char *buffer, size_t bytes, struct passwd **out)
-{ (void)uid; (void)entry; (void)buffer; (void)bytes; *out = NULL; return ENOENT; }
-uid_t getuid(void) { return 0; }
-struct dirent *readdir(DIR *directory) { (void)directory; errno = EBADF; return NULL; }
-int rename(const char *from, const char *to) { (void)from; (void)to; errno = EACCES; return -1; }
-void rewind(FILE *stream) { (void)stream; }
-void rewinddir(DIR *directory) { (void)directory; }
-int rmdir(const char *path) { (void)path; errno = EACCES; return -1; }
-int utime(const char *path, const struct utimbuf *times) { (void)path; (void)times; errno = EACCES; return -1; }
+/* The filesystem stubs Mesa links but must not use: ../native-gpu/files.c. */
 
 static char *render_name(int fd)
 {

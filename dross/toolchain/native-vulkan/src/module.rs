@@ -28,7 +28,7 @@ fn admit(boot: &Bootstrap) -> Result<Driver, String> {
     let loaded = load(memory);
     let _ = sys::close(memory);
     let module = loaded.map_err(|e| format!("{VULKAN_DRIVER}: {e}"))?.module;
-    if module.abi != ABI || (module.size as usize) < size_of::<ModuleV1>() || module.kind != KIND_VULKAN {
+    if module.abi != ABI || (module.size as usize) < dross_driver_module::MINIMUM_SIZE || module.kind != KIND_VULKAN {
         return Err(format!("{VULKAN_DRIVER}: not a Vulkan driver module of this version"));
     }
     if module.host_abi != HOST_ABI {
@@ -96,6 +96,31 @@ pub unsafe fn get_device_proc_addr(
     let f = unsafe { (driver.module.get_device_proc_addr)(ash::vk::Handle::as_raw(device) as *mut _, name) };
     // SAFETY: a null or a Vulkan procedure address, as the driver's vkGetDeviceProcAddr returns.
     unsafe { std::mem::transmute::<*const core::ffi::c_void, ash::vk::PFN_vkVoidFunction>(f) }
+}
+
+/// The driver's timing of its calls to its GPU service: `(operation, count, total_ns, max_ns)`, empty if the
+/// module keeps none.
+pub fn call_timings() -> Vec<(String, u64, u64, u64)> {
+    let Ok(driver) = driver() else { return Vec::new() };
+    if (driver.module.size as usize) < size_of::<ModuleV1>() {
+        return Vec::new();
+    }
+    let Some(diagnostics) = driver.module.diagnostics else { return Vec::new() };
+    let mut buffer = vec![0u8; 4096];
+    let length = unsafe { diagnostics(buffer.as_mut_ptr(), buffer.len()) };
+    if length > buffer.len() {
+        buffer.resize(length, 0);
+        let again = unsafe { diagnostics(buffer.as_mut_ptr(), buffer.len()) };
+        buffer.truncate(again.min(length));
+    } else {
+        buffer.truncate(length);
+    }
+    String::from_utf8_lossy(&buffer).lines().filter_map(|line| {
+        let mut words = line.split(' ');
+        let op = words.next()?.to_owned();
+        let mut number = || words.next()?.parse::<u64>().ok();
+        Some((op, number()?, number()?, number()?))
+    }).collect()
 }
 
 pub fn shutdown() {

@@ -51,7 +51,14 @@ pub struct ModuleV1 {
     /// Optional: for programs that end their use of the GPU before exiting, after every Vulkan object is
     /// destroyed. Null when the driver has nothing to do.
     pub shutdown: Option<unsafe extern "C" fn()>,
+    /// Optional, and absent from tables smaller than `size_of::<ModuleV1>()`: the driver's own timing of its
+    /// calls to its GPU service, as lines of `OPERATION COUNT TOTAL_NS MAX_NS`. Writes at most `capacity` bytes
+    /// to `out` and returns the whole length.
+    pub diagnostics: Option<unsafe extern "C" fn(out: *mut u8, capacity: usize) -> usize>,
 }
+
+/// The smallest table a program accepts: one without the optional fields after `shutdown`.
+pub const MINIMUM_SIZE: usize = core::mem::offset_of!(ModuleV1, diagnostics);
 
 // SAFETY: the table is immutable; its pointers refer to immutable data and functions.
 unsafe impl Sync for ModuleV1 {}

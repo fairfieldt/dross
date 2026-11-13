@@ -78,7 +78,7 @@ fn main() {
     let context = Rc::new(match mode.as_str() {
         "--software" | "--profile-denied" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),
         "--hardware" => {
-            dross_native_honeykrisp::initialize(&boot).expect("delegated GPU admission");
+            dross_native_vulkan::initialize(&boot).expect("delegated GPU admission");
             context::NativeRenderingContext::hardware(PhysicalSize::new(128, 96))
         }
         _ => panic!("explicit --software or --hardware required"),

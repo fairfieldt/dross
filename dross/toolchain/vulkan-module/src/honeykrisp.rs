@@ -4,6 +4,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &CStr = c"honeykrisp";
 pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
+pub const DIAGNOSTICS: Option<unsafe extern "C" fn(*mut u8, usize) -> usize> = Some(diagnostics);
+
+/// native-agx's timing of each agxd call: `OPERATION COUNT TOTAL_NS MAX_NS` lines.
+unsafe extern "C" fn diagnostics(out: *mut u8, capacity: usize) -> usize {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for (op, count, total, max) in dross_native_agx::timing::snapshot() {
+        let _ = writeln!(text, "{op:?} {count} {total} {max}");
+    }
+    let n = text.len().min(capacity);
+    if n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, n) };
+    }
+    text.len()
+}
 
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 

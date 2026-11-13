@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const NAME: &CStr = c"probe";
 pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
+pub const DIAGNOSTICS: Option<unsafe extern "C" fn(*mut u8, usize) -> usize> = None;
 
 static CONSTRUCTED: AtomicU32 = AtomicU32::new(0);
 extern "C" fn construct() {
