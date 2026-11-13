@@ -48,7 +48,7 @@ class Bluetooth(unittest.TestCase):
         # The Wi-Fi owner gets only the channel; the firmware and the service belong to Bluetooth's own process.
         self.assertEqual(owner(wifi=True, bluetooth=True), owner(wifi=True) + ' @btowner=bluetooth')
         text = configure(wifi=True, bluetooth=True)
-        daemon = line(text, 'native apple-bluetoothd ')
+        daemon = line(text, 'service apple-bluetoothd ')
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
                                               '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',

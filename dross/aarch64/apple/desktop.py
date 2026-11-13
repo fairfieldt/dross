@@ -62,11 +62,12 @@ WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=har
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
                 '@wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant')
 # Bluetooth is the same chip's second PCIe function, driven by its own process so that a fault there
-# cannot stop Wi-Fi. It asks the Wi-Fi owner, over `btowner`, for what only the owner may do (the DMA
+# cannot stop Wi-Fi. init runs it as a `service`: it restarts it with the same grants, and replaces it with
+# a new build shipped to /tmp/services/apple-bluetoothd. It asks the Wi-Fi owner, over `btowner`, for what only the owner may do (the DMA
 # mapping, the root port, chip power), and serves the shared Bluetooth control API; the launcher's view
 # of that is `bluetooth`.
 BLUETOOTH_OWNER = ' @btowner=bluetooth'
-BLUETOOTH_SERVICE = ('native apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
+BLUETOOTH_SERVICE = ('service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
                      '@resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner '
                      '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services')
 BLUETOOTH_CHANNELS = ['channel btowner', 'channel btadmin', 'channel btui']

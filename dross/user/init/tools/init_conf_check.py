@@ -24,7 +24,7 @@ DROSS = Path(__file__).resolve().parents[3]
 IMPLICIT_HANDLES = 3
 # A `%name=$value` takes a platform value at boot; assume this many bytes for the message-size estimate.
 PLATFORM_VALUE_BYTES = 128
-LAUNCH = ('start', 'native', 'check', 'native-check')
+LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 
 
 def limits():

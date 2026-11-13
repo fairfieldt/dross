@@ -70,31 +70,27 @@ fn receive(owner: Handle, deadline: u64) -> Result<(u32, u32), Error> {
     }
     owner::parse(&bytes[..n]).ok_or(Error::InvalidArgs)
 }
-/// init's `service/stop` channel, if init runs this as a `service`.
-static STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// This run as init's `service`, set once at start.
+static mut SERVICE: Option<dross_rt::service::Service> = None;
 /// The function's ECAM page, so a stop can turn bus mastering off from anywhere.
 static CONFIG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// If init has asked this service to stop: leave the function with bus mastering off, so the next
-/// instance (a new build, shipped to the running system) finds it quiet, and exit.
+/// If init has asked this service to stop (a new build shipped, or a restart): leave the function with
+/// bus mastering off, so the next run finds it quiet, and exit. The next run resets the function and
+/// boots the firmware again; the DMA region stays mapped with the PCIe owner, so no handoff is needed.
 fn stop_if_asked() {
-    let channel = STOP.load(core::sync::atomic::Ordering::Relaxed);
-    if channel == 0 {
+    // SAFETY: written once in `run` before any caller, then only read on this one thread.
+    let service = unsafe { (*core::ptr::addr_of!(SERVICE)).as_ref() };
+    if !service.is_some_and(|s| s.stop_requested()) {
         return;
     }
-    let mut bytes = [0u8; 8];
-    let mut handles = [Handle(0); 1];
-    if let Ok((n, _)) = sys::channel_read(Handle(channel), &mut bytes, &mut handles, 0) {
-        if &bytes[..n] == b"stop" {
-            let config = CONFIG.load(core::sync::atomic::Ordering::Relaxed);
-            if config != 0 {
-                // SAFETY: COMMAND in the owned ECAM page; memory decoding stays, bus mastering goes.
-                unsafe { store16(config + 4, 2 | 1 << 10) };
-            }
-            println!("apple-bluetoothd: stopping for a restart; bus mastering off");
-            sys::exit(0);
-        }
+    let config = CONFIG.load(core::sync::atomic::Ordering::Relaxed);
+    if config != 0 {
+        // SAFETY: COMMAND in the owned ECAM page; memory decoding stays, bus mastering goes.
+        unsafe { store16(config + 4, 2 | 1 << 10) };
     }
+    println!("apple-bluetoothd: stopping for a restart; bus mastering off");
+    sys::exit(0);
 }
 
 /// The next message from the owner, answering a stop request while it waits.
@@ -436,10 +432,11 @@ impl Loader {
 
 fn run(b: &Bootstrap) -> Result<(), Error> {
     let owner = b.handle("owner").ok_or(Error::NotFound)?;
-    if let Some(stop) = b.handle("service/stop") {
-        STOP.store(stop.0, core::sync::atomic::Ordering::Relaxed);
-    }
-    println!("apple-bluetoothd: start {}", b.value("service-start").unwrap_or("1"));
+    let service = dross_rt::service::Service::from(b);
+    let start = service.start();
+    println!("apple-bluetoothd: run {start}{}", if service.supervised() { " as a service" } else { "" });
+    // SAFETY: the one write, before any reader.
+    unsafe { *core::ptr::addr_of_mut!(SERVICE) = Some(service) };
     // The firmware module, mapped for the life of the process.
     // SAFETY: init passes the module as a Memory handle we now own.
     let memory = unsafe { Memory::from_raw(b.handle("firmware").ok_or(Error::NotFound)?) };
@@ -505,7 +502,12 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     send(owner, owner::WANTED, 1);
     let mut server = match b.handle("services") {
         // SAFETY: the bootstrap's handle, used only here.
-        Some(services) => match Server::register(unsafe { OwnedHandle::from_raw(services) }) {
+        // A later run takes up the name its first run registered on the same admin connection.
+        Some(services) => match if start > 1 {
+            Server::resume(unsafe { OwnedHandle::from_raw(services) })
+        } else {
+            Server::register(unsafe { OwnedHandle::from_raw(services) })
+        } {
             Ok(server) => {
                 println!("apple-bluetoothd: serving bluetooth/control");
                 Some(server)

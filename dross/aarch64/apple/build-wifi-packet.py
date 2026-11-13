@@ -31,7 +31,7 @@ FLAGS = '-C link-arg=-zmax-page-size=4096'
 WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
             '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
 WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
-BLUETOOTH_SERVICE = ('native apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
+BLUETOOTH_SERVICE = ('service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
                      '@resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner '
                      '@module/bluetooth-4387.bin=firmware @btadmin=services')
 BLUETOOTH_BROKER = 'broker @btadmin=admin/bluetooth @btview=view/btcheck %rules/btcheck=bluetooth/control:bluetooth'
