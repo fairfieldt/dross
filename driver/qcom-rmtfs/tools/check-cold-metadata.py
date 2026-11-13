@@ -31,7 +31,7 @@ for key in ['compatible','qcom,msm-id','qcom,board-id']:
 for key in ['compatible','reg']:
  for label,value in [('missing',None),('empty',b''),('short',b'\0'*4),('wrong',b'\x55'*8)]:variants.append(('ufs-'+key+'-'+label,'/soc/ufshc@1d84000',key,value,False,False))
 variants.append(('root-multi','/','compatible',b'other\0qcom,sdm845\0',False,True));variants.append(('ufs-missing','missing',None,None,False,False))
-for board in [(1,0),(7,0),(9,0),(8,1),(0,8),(0xffffffff,0),(0,0,8,0)]:
+for board in [(1,0),(7,0),(9,0),(8,1),(0,8),(0xffffffff,0),(0,0,8,0),(8,0,18801,41)]:
  variants.append(('board-'+('-'.join(map(str,board))),'/','qcom,board-id',b''.join(v.to_bytes(4,'big')for v in board),False,False))
 # The unchanged source fixture itself must be exact preloader0/0.
 assert fdt.parse(source).find('/').props['qcom,board-id']==bytes(8)

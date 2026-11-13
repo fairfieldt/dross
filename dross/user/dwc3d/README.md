@@ -37,8 +37,8 @@ resets, sets the rates and turns the branches on. Then `native.rs`:
 3. creates the controller's private Apps SMMU bank for stream 0x740 (the kernel requires the lease and a halted core) and one
    Normal non-cacheable allocation for everything the controller reads or writes, so there is no cache maintenance to get wrong;
 4. selects UTMI as the pipe clock and forces VBUS valid in the wrapper, as Linux does for this peripheral-only port;
-5. attaches, writes the handed tree's `qcom,qusb-phy-init-seq` (the kernel admits only the two stock sequences), checks the PLL,
-   and sets Run/Stop.
+5. attaches, writes the handed tree's `qcom,qusb-phy-init-seq` (the kernel admits only the three stock sequences: base,
+   enchilada and fajita), checks the PLL, and sets Run/Stop.
 
 Without VBUS sensing an unplug raises no disconnect event: it looks like a suspend, and a replug starts with a USB reset.
 

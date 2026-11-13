@@ -14,6 +14,13 @@ console result; Android and authorized ADB returned automatically. See
 The 6T (`fajita`) has not been physically tested by this task. ABL simulation
 checks image layout, not hardware operation.
 
+`build_enchilada.py` also builds for the 6T: give it the mainline fajita tree
+as `--mainline-dtb` and the same stock v2.1 tree, which both phones' 11.1.2.2
+`boot.img` append. The mainline tree names the board; the output is
+`dross-fajita.img`. Only the scanout height (2340) and, in the kernel, the
+6T DTBO's QUSB2 tuning differ. Inputs and the board comparison are in
+`results/oneplus-6t/port-20261112/`.
+
 ## Host setup (Pinkerton)
 
 Build on Pinkerton and use its USB connection to the phone. On macOS:

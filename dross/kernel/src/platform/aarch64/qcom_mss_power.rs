@@ -22,6 +22,14 @@ fn common(e: qcom_platform::Error) -> Error {
 }
 /// Pure source/FDT admission, no MMIO. Called before any profile can write.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
+    // The 6T's ABL writes board-id 8/0/18801/41 (results/oneplus-6t/port-20261112/console-1.log). The tested 6T runs
+    // OxygenOS 10.3.12, whose stock tree puts the MBA at 0x96500000; this owner's fixed MBA is 11.1.2.2's 0x96600000
+    // (results/oneplus-6t/port-20261112/firmware-diff/). No MSS power or start there until that is settled.
+    let board = tree.find_node("/").and_then(|n| n.property("qcom,board-id")).map(|p| p.value);
+    if board == Some(&[0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0x49, 0x71, 0, 0, 0, 0x29][..]) {
+        crate::println!("qcom-mss-power: refused: OnePlus 6T board-id 8/0/18801/41; its 10.3.12 MBA layout is not this owner's");
+        return Err(Error::NotSupported);
+    }
     let resources = qcom_mss_io::admit(tree)?;
     let mut slot = RESOURCES.lock();
     if slot.is_some() {

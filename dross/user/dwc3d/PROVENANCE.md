@@ -17,5 +17,6 @@ Read for the hardware's behaviour; no code is copied.
 | `arch/arm64/boot/dts/qcom/enchilada.dtsi`, `enchilada-pvt-v2.1-overlay.dts` | | The OnePlus PHY tuning |
 | Stock tree | `results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb` | `ssusb@a600000`, `dwc3@a600000`, `qusb@88e2000` |
 | Stock overlay | `results/oneplus-6t/firmware/extracted/11.1.2.2/dtbo/entry-09.dts:5185-5190` | The overlay's `qcom,qusb-phy-init-seq` |
+| Stock fajita overlay | `results/oneplus-6t/firmware/extracted/11.1.2.2/dtbo/entry-21.dts:5296-5304` | The 6T's `qcom,qusb-phy-init-seq` |
 | CDC 1.2, PSTN 1.2 | usb.org | Functional descriptors, line coding layout |
 | macOS 27.0.1 driver match tables | `results/oneplus-6t/usb/macos-drivers.txt`; `AppleUSBACM.kext` Info.plist on Pinkerton | What macOS binds |

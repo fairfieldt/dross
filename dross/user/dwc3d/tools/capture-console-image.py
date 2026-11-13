@@ -20,12 +20,13 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
-p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB')
+p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada or fajita DTB; it names the board')
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 p.add_argument('--until-ms', type=int, default=12000, help='boot-clock time at which the console stops (at most 13000)')
@@ -127,6 +128,9 @@ input_before = {k: describe(f) for k, f in inputs.items()}
 out.mkdir(parents=True)
 shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
 shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
+sys.path.insert(0, str(root / 'dross/phone'))
+import enchilada_dtb, fdt  # noqa: E401,E402
+board = enchilada_dtb.board(fdt.parse((out / 'mainline-input.dtb').read_bytes()))
 # init take_ends resolves @SOURCE=DESTINATION from init's own handles and %KEY=$VALUE from its values.
 args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-dma=resource/qcom-ufs-dma',
         '%qcom-ufs-dma-group=$qcom-ufs-dma-group', '@resource/qcom-usb-power=resource/qcom-usb-power',
@@ -221,8 +225,8 @@ for f in metadata:
 for k, f in inputs.items():
     if describe(f) != input_before[k]:
         changed.append(describe(f))
-names = ['kernel.elf', 'dross.Image', 'init.elf', 'dross-enchilada.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
-         'native.bundle', 'dross-enchilada.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
+names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
+         'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
         + (['tcp6-relay.elf'] if a.session_ms is not None else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
@@ -233,7 +237,7 @@ x = {
     'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
     'graphs': graphs, 'metadata': [before[f] for f in sorted(metadata)], 'inputs': input_before,
     'artifacts': artifacts, 'unknown_source_inputs': unknown, 'changed_source_inputs': changed,
-    'config': (out / 'input.conf').read_text(),
+    'board': board, 'config': (out / 'input.conf').read_text(),
     'unix_packages': json.loads((unix / 'build-manifest.json').read_text())['packages'] if unix else None,
     'scope': 'UFS power and Apps SMMU domain (UFS unused); USB power profile 7 (S7A/L1/L12/BOB/L24 and SN11 votes, '
              'GPLL0 vote, USB30_PRIM GDSC, controller reset pulse, master 200 MHz and mock UTMI 19.2 MHz, five '
@@ -255,6 +259,6 @@ record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
 print(json.dumps({'record': str(record), 'pass': x['pass_all_linked_inputs_unchanged'],
                   'graphs': {k: len(v) for k, v in graphs.items()}, 'unknown': len(unknown), 'changed': len(changed),
-                  'image': artifacts['dross-enchilada.img']}, indent=1))
+                  'board': board, 'image': artifacts[f'dross-{board}.img']}, indent=1))
 if unknown or changed:
     raise SystemExit('Linked source proof refused; do not boot this image')
