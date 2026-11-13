@@ -216,6 +216,25 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
     boot.handle(name).ok_or(Error::Power(name))
 }
 
+/// How long the USB bank waits for the Apps/UFS domain when another process (phone-modemd in the shell) installs it.
+const UFS_DOMAIN_WAIT_MS: u64 = 5_000;
+
+/// The USB bank, which the kernel refuses (Busy) until the Apps/UFS domain it sits beside is installed. When this
+/// process did not install that domain, retry for a bounded time while its owner starts.
+fn usb_bank(dma: Handle, group: u64) -> Result<DmaSpace, Error> {
+    let mut waited = 0;
+    loop {
+        match DmaSpace::platform(dma, group, 4096) {
+            Ok(space) => return Ok(space),
+            Err(dross_rt::Error::Busy) if waited < UFS_DOMAIN_WAIT_MS => {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+                waited += 50;
+            }
+            Err(_) => return Err(Error::Power("USB SMMU bank")),
+        }
+    }
+}
+
 /// Everything up to Run/Stop: leases, SMMU bank, memory, wrapper, attach and PHY.
 fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDma>, Option<Ufs>), Error> {
     let table = step(
@@ -257,7 +276,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", DmaSpace::platform(usb_dma, group, 4096).map_err(|_| Error::Power("USB SMMU bank")))?;
+    let mut space = step("USB SMMU bank", usb_bank(usb_dma, group))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);
@@ -296,7 +315,7 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
     }
     if name == "modem-partition" {
         modem_partition(boot, slot, started);
-        return;
+        return None;
     }
     if name != "nv-inventory" {
         println!("usb: UFS check {name}: unknown; nothing run");
