@@ -11,5 +11,6 @@ fake = []
 
 [dev-dependencies]
 qcom-tlmm = { path = "../qcom-tlmm" }
+pmi8998-battery = { path = "../pmi8998-battery" }
 
 [workspace]

@@ -34,3 +34,6 @@ wired_address = {{Address {$address}}}
 zone_title = {{Time zone}}
 zones = {{Time zones}}
 zone_set = {{Set}}
+volume_title = {{Volume}}
+volume_level = {{Volume}}
+volume_mute = {{Mute}}

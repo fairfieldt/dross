@@ -304,12 +304,6 @@ pub(super) fn start(
     let power = stage("power owner", power::mss_lease_for(process))?;
     stage("power recheck", power.verify_mss_owner(process))?;
     let resources = stage("power resources", power::mss_resources(process, &power))?;
-    if USED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(Error::Busy);
-    }
     if !mba.is_immutable()
         || mba.writable()
         || !bundle.is_immutable()
@@ -333,6 +327,14 @@ pub(super) fn start(
         .map_err(convert)?;
     drop(bundle_bytes);
     drop(mba_bytes);
+    // The boot's only start is taken here, after every check of the inputs: a
+    // call with bad handles or malformed firmware must not use it up.
+    if USED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(Error::Busy);
+    }
     let metadata = Arc::new(stage(
         "private metadata",
         Memory::dma_noncached(firmware.metadata_allocation_bytes()),

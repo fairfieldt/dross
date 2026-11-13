@@ -7,5 +7,6 @@ pub mod icons;
 pub mod model;
 pub mod panel;
 pub mod settings;
+pub mod volume;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));

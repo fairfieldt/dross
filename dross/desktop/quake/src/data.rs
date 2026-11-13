@@ -5,7 +5,8 @@ use std::path::Path;
 pub const DEFAULT_DIRECTORY: &str = "/root/quake";
 
 /// The engine's arguments, given this program's and the window's size, and the data directory.
-pub fn engine_arguments(argv: &[String], width: u32, height: u32) -> (Vec<String>, String) {
+/// `sound`: the program has an audio stream; otherwise the engine runs with `-nosound`.
+pub fn engine_arguments(argv: &[String], width: u32, height: u32, sound: bool) -> (Vec<String>, String) {
     let mut directory = DEFAULT_DIRECTORY.to_string();
     let mut arguments = vec![argv.first().cloned().unwrap_or_else(|| "oscar-quake".to_string())];
     let mut rest = argv.iter().skip(1);
@@ -21,9 +22,11 @@ pub fn engine_arguments(argv: &[String], width: u32, height: u32) -> (Vec<String
     let size = [width.to_string(), height.to_string()];
     let [width, height] = size;
     arguments.extend(
-        ["-basedir", &directory, "-width", &width, "-height", &height, "-window", "-nosound", "-noudp"]
-            .map(str::to_string),
+        ["-basedir", &directory, "-width", &width, "-height", &height, "-window", "-noudp"].map(str::to_string),
     );
+    if !sound {
+        arguments.push(String::from("-nosound"));
+    }
     (arguments, directory)
 }
 
@@ -75,17 +78,17 @@ mod tests {
 
     #[test]
     fn data_directory_comes_from_the_arguments() {
-        let (engine, directory) = engine_arguments(&arguments(&["quake", "-basedir", "/disk/q"]), 960, 600);
+        let (engine, directory) = engine_arguments(&arguments(&["quake", "-basedir", "/disk/q"]), 960, 600, false);
         assert_eq!(directory, "/disk/q");
         assert_eq!(
             engine,
-            arguments(&["quake", "-basedir", "/disk/q", "-width", "960", "-height", "600", "-window", "-nosound", "-noudp"])
+            arguments(&["quake", "-basedir", "/disk/q", "-width", "960", "-height", "600", "-window", "-noudp", "-nosound"])
         );
     }
 
     #[test]
     fn data_directory_has_a_default_and_other_arguments_pass_through() {
-        let (engine, directory) = engine_arguments(&arguments(&["quake", "+map", "start"]), 640, 400);
+        let (engine, directory) = engine_arguments(&arguments(&["quake", "+map", "start"]), 640, 400, true);
         assert_eq!(directory, DEFAULT_DIRECTORY);
         assert_eq!(&engine[..3], &arguments(&["quake", "+map", "start"])[..]);
         assert_eq!(engine[3..5], arguments(&["-basedir", DEFAULT_DIRECTORY])[..]);

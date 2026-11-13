@@ -16,6 +16,7 @@ camera = {{Camera}}
 lichess = {{Lichess}}
 
 browser = {{Browser}}
+gps = {{GPS}}
 
 restart = {{Restart}}
 shut-down = {{Shut Down}}

@@ -16,6 +16,9 @@ pub enum Profile {
     Touch = 3,
     Adsp = 4,
     Usb = 5,
+    /// Bluetooth UART engine 6 controller votes (phone/plans/bluetooth.md).
+    /// 6, after Usb = 5.
+    Bluetooth = 6,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -46,7 +49,7 @@ pub struct Coordinator<R: Registers> {
     io: ManuallyDrop<R>,
     rsc: Rsc,
     epoch: u64,
-    states: [State; 6],
+    states: [State; 7],
     poisoned: bool,
     attempted: bool,
 }
@@ -62,7 +65,7 @@ impl<R: Registers> Coordinator<R> {
             io: ManuallyDrop::new(io),
             rsc,
             epoch,
-            states: [State::Prepared; 6],
+            states: [State::Prepared; 7],
             poisoned: false,
             attempted: false,
         })

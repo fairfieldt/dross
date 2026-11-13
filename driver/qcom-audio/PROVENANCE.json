@@ -222,6 +222,42 @@
     "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/pinctrl/qcom/pinctrl-sdm845-v2.c",
     "bytes": 50878,
     "sha256": "c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324"
+   },
+   {
+    "path": "sound/soc/codecs/tfa98xx.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa98xx.c",
+    "bytes": 87162,
+    "sha256": "3db41a4390111df4e96d3f892f75415325627a26d635f60c7f87e8e8cdfcd884"
+   },
+   {
+    "path": "sound/soc/codecs/tfa_init.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa_init.c",
+    "bytes": 55655,
+    "sha256": "c8999a3dbba75cc287894ae18f557c896534e6df9a7bcaf33ae12a8f384445c4"
+   },
+   {
+    "path": "sound/soc/codecs/tfa_dsp.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa_dsp.c",
+    "bytes": 107056,
+    "sha256": "f3cf4c656b4b9c8fe947b902048f8977e0607c3d990ee289fe14920031943c3d"
+   },
+   {
+    "path": "sound/soc/codecs/tfa_container.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa_container.c",
+    "bytes": 65329,
+    "sha256": "d694281a8ca3b20e94840619940b09e3fa7d9946cb67cb7bac84444d348fa682"
+   },
+   {
+    "path": "sound/soc/codecs/tfa98xx_parameters.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa98xx_parameters.h",
+    "bytes": 18538,
+    "sha256": "8bf0212ee7d161e7145ca80e7e4a3d4b6eb7574886386ea350c4711ba61fe43a"
+   },
+   {
+    "path": "sound/soc/codecs/tfa9894_tfafieldnames.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/sound/soc/codecs/tfa9894_tfafieldnames.h",
+    "bytes": 99832,
+    "sha256": "cba3fe37d36869f9c3789268017703fe13613e71fd500bc1eadb34198cf57b18"
    }
   ]
  }

@@ -1,15 +1,17 @@
 //! AArch64 platform DMA dispatch. DART IDs remain unchanged; SMMU IDs use bit63.
+//!
+//! What both IOMMUs do (Domain, present, owns_irq, ...) is defined here and dispatches by ID. Everything else is
+//! one IOMMU's own API: every public DART item is exported from this module as it is, so a new DART-only function
+//! (an ASC or ISP registration, a PCIe scope) needs no forwarding line here. Call it as `iommu::NAME`, or
+//! `iommu::dart::NAME` to say which side it is. Items defined in this file take precedence over the DART export.
+//! The SMMU side stays an explicit list, for the Qualcomm callers.
 #[path = "dart.rs"]
-mod dart;
+pub mod dart;
 #[path = "smmu.rs"]
-mod smmu;
+pub mod smmu;
 use crate::memory::Memory;
 use alloc::sync::Arc;
-pub use dart::{find_adopted, register, register_admac, register_adopted_asc, register_asc, register_isp};
-pub(crate) use dart::{
-    pcie_available, pcie_msi_scope, pcie_process_dying, pcie_reserved_exclusive, pcie_resources, reserve_pcie,
-    reserve_sio, sio_available,
-};
+pub use dart::*;
 use dross_abi::Error;
 pub use smmu::{
     Domain as SmmuDomain, PlatformPowerProfile, UfsScope, apps_inventory_report, apps_stream_matches, register_adreno,

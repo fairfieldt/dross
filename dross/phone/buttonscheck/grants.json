@@ -7,7 +7,8 @@
     "irq-keys": "buttonscheck",
     "irq-slider": "buttonscheck",
     "vibra": "indicatorcheck",
-    "inventory": "pmiccheck"
+    "inventory": "pmiccheck",
+    "buttonsd-selftest": "buttonsd"
   },
   "grants": {
     "unattended": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"],
@@ -17,6 +18,9 @@
     "irq-keys": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-spmi-irq", "resource/qcom-tlmm-irq"],
     "irq-slider": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-spmi-irq", "resource/qcom-tlmm-irq"],
     "vibra": ["resource/qcom-vibra-control", "resource/qcom-pmic-haptics-read"],
-    "inventory": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "resource/qcom-pmic-haptics-read", "resource/qcom-pmic-lpg-read", "resource/qcom-pmic-triled-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"]
-  }
+    "inventory": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "resource/qcom-pmic-haptics-read", "resource/qcom-pmic-lpg-read", "resource/qcom-pmic-triled-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"],
+    "buttonsd-selftest": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-tlmm-irq"]
+  },
+  "timeout_ms": {"keys": 55000, "slider": 55000, "irq-keys": 55000, "irq-slider": 55000, "buttonsd-selftest": 55000},
+  "values": {"buttonsd-selftest": {"session-ms": "45000"}}
 }

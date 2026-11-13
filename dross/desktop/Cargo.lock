@@ -70,6 +70,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "audiod"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1466,9 +1473,11 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-intl",
+ "oscar-keyboard",
  "oscar-msgc",
  "oscar-text",
  "oscar-ui",
+ "png",
 ]
 
 [[package]]
@@ -1586,6 +1595,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-gps"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-location-control",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-http"
 version = "0.1.0"
 dependencies = [
@@ -1632,6 +1655,7 @@ dependencies = [
 name = "oscar-launcher"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
@@ -1660,6 +1684,13 @@ dependencies = [
  "oscar-ui",
  "oscar-ui-native",
  "serde_json",
+]
+
+[[package]]
+name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]
@@ -1693,7 +1724,9 @@ name = "oscar-quake"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "miniz_oxide 0.8.9",
  "oscar-desktop",
@@ -1711,7 +1744,9 @@ dependencies = [
 name = "oscar-quakegl"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
@@ -1804,6 +1839,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-touch-seat"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "phone-buttons-bridge",
+ "pmi8998-battery",
+ "qcom-platform",
+]
+
+[[package]]
 name = "oscar-trash"
 version = "0.1.0"
 dependencies = [
@@ -1824,6 +1871,7 @@ dependencies = [
 name = "oscar-tray"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
@@ -2065,6 +2113,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phone-buttons-bridge"
+version = "0.1.0"
+dependencies = [
+ "oscar-desktop",
+ "qcom-buttons",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2081,6 +2137,10 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
 
 [[package]]
 name = "png"
@@ -2191,6 +2251,10 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qcom-buttons"
+version = "0.1.0"
 
 [[package]]
 name = "qcom-platform"

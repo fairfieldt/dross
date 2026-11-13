@@ -22,7 +22,9 @@ fn feed_until(at: u64, hz: u64, wake: Handle, deadline: u64) {
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("Apple watchdog bootstrap");
     let seconds = b.value_u64("seconds").expect("watchdog session lifetime");
-    assert!(seconds <= 86400, "watchdog lifetime");
+    // u64::MAX is an open-ended session: fed until powerd ends it. A hang still stops the feeding, and the timer resets.
+    let open = seconds == u64::MAX;
+    assert!(seconds <= 86400 || open, "watchdog lifetime");
     let done = b.handle("done").expect("init session completion channel");
     let wake = sys::notify_create().unwrap();
     if seconds == 0 {
@@ -40,8 +42,12 @@ fn main(boot: Handle) -> i32 {
     let memory = sys::mem_physical(b.handle("resource/mmio").unwrap(), base, 4096)
         .expect("primary watchdog authority");
     let at = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
-    let deadline = sys::after_ms(seconds * 1000);
-    println!("watchdog: interactive session for {seconds} seconds, 60-second recovery timer");
+    let deadline = if open { u64::MAX } else { sys::after_ms(seconds * 1000) };
+    if open {
+        println!("watchdog: open-ended session, 60-second recovery timer");
+    } else {
+        println!("watchdog: interactive session for {seconds} seconds, 60-second recovery timer");
+    }
     feed_until(at, hz, wake, deadline);
     println!("watchdog: session ended; requesting clean shutdown");
     sys::channel_write(done, b"done", &[]).expect("init shutdown request");

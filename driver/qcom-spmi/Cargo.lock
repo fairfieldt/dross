@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-spmi"
 version = "0.1.0"
 dependencies = [
+ "pmi8998-battery",
  "qcom-tlmm",
 ]
 

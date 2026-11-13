@@ -1,0 +1,20 @@
+[
+  {
+    "path": "drivers/bluetooth/btqca.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/bluetooth/btqca.c",
+    "bytes": 23315,
+    "sha256": "28022994d47c5e4a27b4f8118e9cd900c15daacccd90448541c9c6cfc1c28afa"
+  },
+  {
+    "path": "drivers/bluetooth/btqca.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/bluetooth/btqca.h",
+    "bytes": 4484,
+    "sha256": "9e30a8e8c4e67a4e7e414e46b2b86455de3a3bae93cfd5d0d0a8fb62a7d3f79f"
+  },
+  {
+    "path": "drivers/bluetooth/hci_qca.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/bluetooth/hci_qca.c",
+    "bytes": 70072,
+    "sha256": "8f99dabbab0a0165671b1f9a99d61beacd763a8e2503de151179951803f5a166"
+  }
+]

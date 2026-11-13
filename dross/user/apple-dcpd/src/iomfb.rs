@@ -6,8 +6,7 @@
 use super::{Dcp, Result, Shared};
 use alloc::{boxed::Box, vec, vec::Vec};
 use apple_dcp::{
-    afk::Shared as _,
-    dict,
+    Shared as _, dict,
     iomfb::{self, Context, Event, Method, Rpc, Surface, callback, request},
 };
 use dross_abi::dma;
@@ -45,6 +44,7 @@ pub struct Iomfb {
     started: bool,
     powered: bool,
     mode_set: Option<u32>,
+    mode_state: Option<u32>,
     swap: Option<Box<[u8; iomfb::SWAP_SUBMIT]>>,
     submitted: Option<u32>,
     failed: Option<&'static str>,
@@ -109,6 +109,7 @@ impl Iomfb {
             started: false,
             powered: false,
             mode_set: None,
+            mode_state: None,
             swap: None,
             submitted: None,
             failed: None,
@@ -150,7 +151,7 @@ impl Iomfb {
             4,
         )?;
         // The firmware gives a mode set about 8 s, as Asahi notes.
-        this.wait(dcp, 8500, |s| s.mode_set.is_some(), "IOMFB mode set")?;
+        this.wait(dcp, 8500, |s| s.mode_state.is_some(), "IOMFB mode set")?;
         println!(
             "dcp: IOMFB mode set in {} ms, status {:#x}",
             (sys::clock() - start) / 1_000_000,
@@ -311,7 +312,19 @@ impl Iomfb {
                 Ok(())
             }
             Method::SetDigitalOutMode => {
+                // The firmware's verdict is not documented anywhere we have; read the state back.
                 self.mode_set = Some(word(0));
+                self.call(
+                    dcp,
+                    Method::GetDigitalOutState,
+                    &request::DIGITAL_OUT_STATE,
+                    request::DIGITAL_OUT_STATE_OUT,
+                )
+            }
+            Method::GetDigitalOutState => {
+                let (state, status) = request::digital_out_state(&out);
+                println!("dcp: IOMFB digital out state {state:#x}, status {status:#x}");
+                self.mode_state = Some(state);
                 Ok(())
             }
             Method::SwapStart => {
