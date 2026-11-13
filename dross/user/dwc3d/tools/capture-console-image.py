@@ -109,12 +109,15 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
 # apple-pmgr's build script embeds the commit, and pcid links it: the checkout's HEAD and branch ref files are inputs.
+# They name the commit rather than hold source, so they are checked for change but not against the Unix binaries' age.
+git_files = set()
 branch = subprocess.run(['git', '-C', str(root), 'symbolic-ref', '-q', 'HEAD'], capture_output=True, text=True).stdout.strip()
 for name in ['HEAD'] + ([branch] if branch else []):
     f = Path(subprocess.run(['git', '-C', str(root), 'rev-parse', '--path-format=absolute', '--git-path', name],
                             capture_output=True, text=True, check=True).stdout.strip())
     if f.is_file():
-        metadata.add(f.resolve())
+        git_files.add(f.resolve())
+metadata.update(git_files)
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
@@ -223,7 +226,8 @@ for label, base in bases:
     # what this record lists (a rebase can do that), so it is refused too.
     binary = {'unixd': inputs.get('unixd'), 'unix-netd': inputs.get('unix-netd')}.get(label)
     if binary is not None:
-        newer = [row for row in rows if (root / row['path']).stat().st_mtime > binary.stat().st_mtime]
+        newer = [row for row in rows if (root / row['path']).resolve() not in git_files
+                 and (root / row['path']).stat().st_mtime > binary.stat().st_mtime]
         for row in newer:
             changed.append(dict(row, stale_binary=label))
 for f in metadata:
