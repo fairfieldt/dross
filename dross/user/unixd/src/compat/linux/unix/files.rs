@@ -572,7 +572,11 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             } else {
                 (at(p, a[0] as i32, a[1])?, at(p, a[2] as i32, a[3])?)
             };
-            vfs::rename(p, &old, &new)
+            let renamed = vfs::rename(p, &old, &new)?;
+            if vfs::normalize(&new) == "/etc/resolv.conf" || vfs::normalize(&old) == "/etc/resolv.conf" {
+                super::links::resolver_changed(p);
+            }
+            Ok(renamed)
         }
         88 | 266 => {
             let target = read_cstr(p, a[0], 4096)?;

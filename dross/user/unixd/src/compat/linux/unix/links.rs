@@ -340,6 +340,80 @@ pub fn links_from_netd() -> Result<Vec<Link>, Errno> {
 /// Forgets the routes of a link that has gone, as the kernel does.
 pub fn link_gone(name: &[u8; 16]) {
     ROUTES.lock().retain(|route| route.name != *name);
+    RESOLVING.lock().retain(|link| link != name);
+}
+
+/// The added links netd has been told to resolve names through (ONET 5 opcode 8).
+static RESOLVING: Mutex<Vec<[u8; 16]>> = Mutex::new(Vec::new());
+
+/// What `/etc/resolv.conf` says: its IPv4 name servers and its search domains.
+pub fn resolv_conf(text: &str) -> (Vec<[u8; 4]>, Vec<&str>) {
+    let mut servers = Vec::new();
+    let mut domains = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("nameserver") => {
+                let parts: Vec<u8> = words.next().unwrap_or("").split('.').filter_map(|p| p.parse().ok()).collect();
+                if let Ok(address) = <[u8; 4]>::try_from(parts.as_slice()) {
+                    servers.push(address);
+                }
+            }
+            // The last search line counts, as for the C library.
+            Some("search" | "domain") => domains = words.map(|d| d.trim_end_matches('.')).filter(|d| !d.is_empty()).collect(),
+            _ => {}
+        }
+    }
+    (servers, domains)
+}
+
+/// `/etc/resolv.conf` was replaced. When a program such as tailscaled points it at a name server routed through a link it
+/// added (MagicDNS at 100.100.100.100 through tailscale0), netd's resolver sends that link's search domains there too, so
+/// native programs find the same names (opcode 8). A link that no longer has one is cleared.
+pub fn resolver_changed(p: &Arc<Process>) {
+    let text = super::files::open(p, "/etc/resolv.conf", 0, 0)
+        .and_then(|file| file.read(p, 16 * 1024, Some(0)))
+        .unwrap_or_default();
+    let text = core::str::from_utf8(&text).unwrap_or("");
+    let (servers, domains) = resolv_conf(text);
+    let routes = ROUTES.lock().clone();
+    let mut wanted: Vec<([u8; 16], [u8; 4])> = Vec::new();
+    for server in servers {
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&server);
+        let best = routes
+            .iter()
+            .filter(|r| r.destination.contains(&bytes, 4))
+            .max_by_key(|r| r.destination.prefix);
+        if let Some(route) = best {
+            if !wanted.iter().any(|(name, _)| *name == route.name) {
+                wanted.push((route.name, server));
+            }
+        }
+    }
+    let before = core::mem::take(&mut *RESOLVING.lock());
+    for name in before.iter().filter(|name| !wanted.iter().any(|(w, _)| w == *name)) {
+        let mut payload = name.to_vec();
+        payload.extend_from_slice(&Address::v4([0; 4], 32).wire());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        let _ = Netd.status(8, &payload);
+    }
+    for (name, server) in wanted {
+        let mut payload = name.to_vec();
+        payload.extend_from_slice(&Address::v4(server, 32).wire());
+        payload.extend_from_slice(&(domains.len() as u32).to_le_bytes());
+        for domain in &domains {
+            payload.extend_from_slice(domain.as_bytes());
+            payload.push(0);
+        }
+        match Netd.status(8, &payload) {
+            Ok(()) => RESOLVING.lock().push(name),
+            Err(e) => {
+                let end = name.iter().position(|&b| b == 0).unwrap_or(16);
+                crate::println!("unixd: resolver for {}: errno {}", core::str::from_utf8(&name[..end]).unwrap_or("?"), e)
+            }
+        }
+    }
 }
 
 fn root(p: &Process) -> bool {

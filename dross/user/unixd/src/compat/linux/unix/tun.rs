@@ -104,6 +104,8 @@ impl Tun {
                 let flags = u16::from_le_bytes([ifreq[16], ifreq[17]]);
                 let end = ifreq[..16].iter().position(|&b| b == 0).unwrap_or(16);
                 self.attach(&ifreq[..end], flags)?;
+                // The name it got, as "tun%d" becomes "tun0".
+                write_user(p, arg, &self.attached()?.name)?;
                 Ok(0)
             }
             TUNGETIFF => {
