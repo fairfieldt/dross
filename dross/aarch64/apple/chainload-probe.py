@@ -26,6 +26,24 @@ def main():
     elf = a.tools / 'vendor/m1n1/build/m1n1.elf'
     nm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-nm'
     symbols = {w[2]: int(w[0], 16) for w in (l.split() for l in subprocess.check_output([nm, '--defined-only', elf], text=True).splitlines()) if len(w) == 3}
+    # m1n1.bin starts at a non-zero ELF address, so a symbol's value is not its offset from the load base: find the
+    # function's own bytes in the binary instead.
+    import struct
+    image, binary = elf.read_bytes(), (a.tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
+
+    def offset(name):
+        va = symbols[name]
+        phoff, = struct.unpack_from('<Q', image, 0x20)
+        size, count = struct.unpack_from('<HH', image, 0x36)
+        for k in range(count):
+            kind, _, off, start, _, filesz, _, _ = struct.unpack_from('<IIQQQQQQ', image, phoff + k * size)
+            if kind == 1 and start <= va < start + filesz:
+                code = image[off + va - start:off + va - start + 64]
+                at = binary.find(code)
+                if at < 0 or binary.find(code, at + 1) >= 0:
+                    raise SystemExit(f'{name} not found once in m1n1.bin')
+                return at
+        raise SystemExit(f'{name} not in a loaded segment')
     sys.path.insert(0, str(a.tools / 'vendor/m1n1/proxyclient'))
     os.environ['M1N1DEVICE'] = a.port
     from m1n1.proxy import UartInterface, M1N1Proxy
@@ -43,7 +61,7 @@ def main():
     iface.dev.timeout = 900
     started = time.monotonic()
     try:
-        result = proxy.call(base + symbols['rust_load_image'], text, out, out + 8)
+        result = proxy.call(base + offset('rust_load_image'), text, out, out + 8)
     finally:
         elapsed = time.monotonic() - started
         proxy.nvme_shutdown()
