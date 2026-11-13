@@ -139,6 +139,8 @@ pub enum Slot {
     InFlight,
     Reading(u8),
     Reported,
+    /// The owner copied this period out; the span may carry a new descriptor.
+    Released,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retained {
@@ -155,15 +157,18 @@ pub struct Receipt {
     pub report: Report,
 }
 
-/// Finite, ordered, one-shot batch. The real owner must retain allocation,
-/// domain, MMIO and PMGR handles independently; this scalar ledger cannot pin
-/// them. No return value, including four receipts, permits unmap or reclaim.
+/// Ordered custody ring over four spans. Ordinals are monotonic; ordinal n
+/// uses span n mod 4. A span is republished only after its previous period was
+/// reported and then explicitly released, in order, by the owner that copied it
+/// out. The real owner must retain allocation, domain, MMIO and PMGR handles
+/// independently; no return value permits unmap or reclaim.
 pub struct Batch {
     epoch: u64,
     layout: Layout,
     slots: [Slot; PERIODS],
     published: usize,
     reported: usize,
+    released: usize,
     retained: Option<Retained>,
 }
 impl Batch {
@@ -177,6 +182,7 @@ impl Batch {
             slots: [Slot::Fresh; PERIODS],
             published: 0,
             reported: 0,
+            released: 0,
             retained: None,
         })
     }
@@ -213,10 +219,11 @@ impl Batch {
     /// first possibly-partial write. Busy before any store is safe to retry.
     pub fn publish_one(&mut self, io: &mut impl Fifo) -> Result<usize, Error> {
         self.healthy()?;
-        if self.published == PERIODS {
+        let index = self.published % PERIODS;
+        if !matches!(self.slots[index], Slot::Fresh | Slot::Released) {
             return Err(Error::Exhausted);
         }
-        let index = self.published;
+        let ordinal = self.published;
         let ring = match io
             .descriptor_ring()
             .map_err(|_| Error::Io)
@@ -247,14 +254,15 @@ impl Batch {
         {
             return self.retain(reason, index, 4, [0; 4]);
         }
-        Ok(index)
+        Ok(ordinal)
     }
     /// At most two state reads and four consuming reads. FIFO order associates
     /// the oldest report with the oldest descriptor; no descriptor ID/repeat or
     /// automatic reuse is admitted. A report is raw observation, not valid I/V.
     pub fn read_one(&mut self, io: &mut impl Fifo) -> Result<Option<Receipt>, Error> {
         self.healthy()?;
-        let index = self.reported;
+        let ordinal = self.reported;
+        let index = ordinal % PERIODS;
         let ring = match io
             .report_ring()
             .map_err(|_| Error::Io)
@@ -266,8 +274,8 @@ impl Batch {
         if ring.occupied == 0 {
             return Ok(None);
         }
-        if ring.occupied as usize > self.published - index
-            || index >= self.published
+        if ring.occupied as usize > self.published - ordinal
+            || ordinal >= self.published
             || self.slots[index] != Slot::InFlight
         {
             return self.retain(Error::NoSubmission, index, 0, [0; 4]);
@@ -294,10 +302,22 @@ impl Batch {
         self.reported += 1;
         Ok(Some(Receipt {
             epoch: self.epoch,
-            ordinal: index,
+            ordinal,
             span: self.layout.spans[index],
             report: Report::from_words(words),
         }))
+    }
+    /// The owner has copied period `ordinal` out of its span: the oldest
+    /// reported, unreleased period only. The span may then be republished.
+    pub fn release(&mut self, ordinal: usize) -> Result<(), Error> {
+        self.healthy()?;
+        let index = ordinal % PERIODS;
+        if ordinal != self.released || ordinal >= self.reported || self.slots[index] != Slot::Reported {
+            return Err(Error::NoSubmission);
+        }
+        self.slots[index] = Slot::Released;
+        self.released += 1;
+        Ok(())
     }
     /// Owner loss, deadline, DART/IRQ/PMGR/clock uncertainty is sticky. The
     /// caller still performs its independent cutoff; this does not touch AP88.

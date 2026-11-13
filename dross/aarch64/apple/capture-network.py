@@ -112,7 +112,7 @@ def main():
             offsets = {12, 24, 36, 48}
             if args.smc_session:
                 # The guest restarts through the SMC at --runtime; m1n1 is back about 13 s later.
-                offsets = {o for o in offsets if o + 2 <= args.runtime}
+                offsets = {o for o in offsets if o + 2 <= args.runtime} | {args.runtime - 8}
             elif args.runtime:
                 offsets.update([args.runtime, args.runtime + 30, args.runtime + 60])
             if args.runtime > 60:
