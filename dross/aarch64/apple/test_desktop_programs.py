@@ -47,6 +47,12 @@ class Programs(unittest.TestCase):
         self.assertNotIn('programs', text)
         self.assertNotIn('/dross-m2/oscar', text)
 
+    def test_a_writable_disk_keeps_the_kernel_log(self):
+        lines = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/dross-m2/log')
+        self.assertLess(lines.index('require fsready 60000 7265616479'), logd)
+        self.assertNotIn('logd', configure())
+
 
 if __name__ == '__main__':
     unittest.main()

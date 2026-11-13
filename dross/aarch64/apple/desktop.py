@@ -46,6 +46,8 @@ def dcp_service(settings):
 # Wi-Fi: PMGR and pinctrl own power and reset for the PCIe Wi-Fi group, the SMC its radio rail; apple-pcie-link
 # brings up the BCM4387 and joins a network saved in fsd's private `wifi` directory (never in the bundle).
 WIFI_ROOT = '/dross-m2/wifi'
+# The kernel log of this boot and the three before it, on the writable disk (unix/probe/logd.c).
+LOG_ROOT = '/dross-m2/log'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
 PROGRAMS_ROOT = '/dross-m2/oscar'
@@ -142,7 +144,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             continue
         if line.startswith('require fsready ') and writable_root:
             # Where ship.py's programs land; created before the launcher first looks.
-            result += [line, f'check /bin/busybox 0 mkdir -p /disk{PROGRAMS_ROOT}/bin/{PROTOCOL_VERSION}']
+            result += [line, f'check /bin/busybox 0 mkdir -p /disk{PROGRAMS_ROOT}/bin/{PROTOCOL_VERSION}',
+                       f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}']
             continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
@@ -480,12 +483,13 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
-    # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
-    helper = out / 'kmsg'
-    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
-                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    # A nonblocking snapshot is also usable from SSH after windowd owns the screen; logd keeps the log on the disk.
+    for tool in ['kmsg', 'logd']:
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / f'unix/probe/{tool}.c'), '-o', str(out / tool)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
-        archive.add(helper, arcname='usr/bin/kmsg')
+        for tool in ['kmsg', 'logd']:
+            archive.add(out / tool, arcname=f'usr/bin/{tool}')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
