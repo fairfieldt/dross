@@ -578,6 +578,10 @@ impl Owner {
                     renewing = false;
                     continue;
                 }
+                // Sleep the bulk of a long wait; spin only the last millisecond.
+                if early > 2_000_000 {
+                    sleep((early - 1_000_000) / 1_000_000);
+                }
                 while sys::clock() < nominal_end {
                     core::hint::spin_loop();
                 }
@@ -712,7 +716,9 @@ impl Owner {
                     renewing = false;
                 }
             }
-            spin(200_000);
+            // A period is 85 ms and the deadline follows each capture by 246 ms, so a 1 ms sleep
+            // between polls costs no margin and leaves the CPU idle for a session of hours.
+            sleep(1);
         }
         match sys::audio_cutoff_query(cutoff, epoch) {
             Ok(s) => dross_rt::println!(
