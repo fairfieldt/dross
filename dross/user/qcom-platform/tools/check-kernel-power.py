@@ -34,7 +34,7 @@ use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
 pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
 pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
-pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}}
+pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}pub fn delay_us(us:u64){crate::model().lock().unwrap().time+=us*1000;}}
 pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}}
 #[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,time:u64,fail_arc:bool}
 static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
@@ -84,7 +84,10 @@ pub mod platform{
    fn verify_deadline(&self,_:u64,_:u64)->Result<(),Error>{Err(Error::NotSupported)}
    fn complete_after_healthy_publication(&mut self)->Result<(),Error>{Err(Error::NotSupported)}
   }
-  impl Guard{pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}
+  impl Guard{pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}
+   pub fn complete_without_progress(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}
+  pub fn borrow_usb_session()->Result<Guard,Error>{Err(Error::NotSupported)}
+  pub fn allow_usb_session(_:u64)->Result<(),Error>{Err(Error::NotSupported)}
   pub fn borrow_touch_discover()->Result<Guard,Error>{Err(Error::NotSupported)}
   pub fn borrow_touch_session(_:u64)->Result<Guard,Error>{Err(Error::NotSupported)}
  }
@@ -201,6 +204,8 @@ fn adsp_database()->Vec<u8> {
   assert!(p::require_usb_owner(&process).is_err(),"not ready before publication");
   pending.complete_after_install().unwrap();
   p::require_usb_owner(&process).unwrap();assert!(p::require_usb_owner(&other).is_err());
+  // A session step needs the lease before anything else; this model has no watchdog session to borrow.
+  assert!(p::usb_session_step(&other).is_err());assert_eq!(p::usb_session_step(&process),Err(Error::NotSupported));
   assert!(p::authorize_mmio(&process,0x0a600000,0xd000,true).is_ok());assert!(p::authorize_mmio(&other,0x0a600000,0x1000,false).is_err());
   let writes=model().lock().unwrap().writes.clone();
   let gcc:Vec<(u64,u32)>=writes.iter().copied().filter(|(a,_)|(0x100000..0x200000).contains(a)).collect();

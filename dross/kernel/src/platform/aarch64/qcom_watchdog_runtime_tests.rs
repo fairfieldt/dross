@@ -508,3 +508,79 @@ fn modem_pets_stop_at_the_session_cap_counted_from_the_first_step() {
     assert!(c.armed_at < span + 3_000_000_000, "pets stop at the cap");
     assert!(now < span + 3_000_000_000 + 16_000_000_000, "the boot still ends under the watchdog");
 }
+
+fn usb_step(c: &mut Core<Rc<RefCell<Model>>>, now: u64, live: bool) -> Result<(), Error> {
+    let t = c.borrow_usb_session(now)?;
+    if live { c.complete(t, now + 1_000_000) } else { c.complete_without_progress(t, now + 1_000_000) }
+}
+#[test]
+fn a_usb_session_is_allowed_once_up_to_ten_minutes_and_not_before() {
+    let (mut c, m) = fixture();
+    assert_eq!(c.borrow_usb_session(1_000_000_000), Err(Error::NotSupported));
+    assert_eq!(c.allow_usb_session(0), Err(Error::InvalidArgs));
+    assert_eq!(USB_SESSION_MAX_NS, 600_000_000_000);
+    assert_eq!(c.allow_usb_session(USB_SESSION_MAX_NS + 1), Err(Error::InvalidArgs));
+    c.allow_usb_session(USB_SESSION_MAX_NS).unwrap();
+    assert_eq!(c.allow_usb_session(60_000_000_000), Err(Error::InvalidArgs));
+    at(&m, 1_000_000_000);
+    assert!(c.borrow_usb_session(1_000_000_000).is_ok());
+    // One kind at a time: a step in flight excludes any other borrow.
+    assert_eq!(c.borrow(Kind::Pas, 1_000_000_000, PAS_BUDGET_NS), Err(Error::Busy));
+}
+#[test]
+fn usb_steps_pet_only_when_the_host_frames_move() {
+    let (mut c, m) = fixture();
+    c.allow_usb_session(120_000_000_000).unwrap();
+    let armed = resets(&m);
+    at(&m, 1_000_000_000);
+    usb_step(&mut c, 1_000_000_000, true).unwrap();
+    assert_eq!(resets(&m), armed, "no pet in the first two seconds");
+    at(&m, 3_000_000_000);
+    usb_step(&mut c, 3_000_000_000, false).unwrap();
+    assert_eq!(resets(&m), armed, "frames not moving: no pet");
+    assert!(c.active.is_none() && c.state == State::Armed, "custody returned all the same");
+    at(&m, 3_100_000_000);
+    usb_step(&mut c, 3_100_000_000, true).unwrap();
+    assert_eq!(resets(&m), armed + 1);
+    assert_eq!(c.armed_at, 3_101_000_000);
+}
+#[test]
+fn a_host_that_stops_ends_the_boot_under_the_watchdog() {
+    let (mut c, m) = fixture();
+    c.allow_usb_session(300_000_000_000).unwrap();
+    let mut now = 3_000_000_000;
+    // Frames for 20 s, then the cable is pulled: steps go on, nothing pets.
+    while now < 60_000_000_000 {
+        ticks(&m, now - c.armed_at);
+        if usb_step(&mut c, now, now < 20_000_000_000).is_err() {
+            break;
+        }
+        now += 500_000_000;
+    }
+    assert!(c.armed_at < 20_000_000_000, "the last pet came while frames moved");
+    assert!(now <= c.armed_at + 15_000_000_000, "steps stop being admitted before the bark");
+}
+#[test]
+fn usb_pets_stop_at_the_session_span_counted_from_the_first_step() {
+    let (mut c, m) = fixture();
+    let span = 20_000_000_000;
+    c.allow_usb_session(span).unwrap();
+    let mut now = 3_000_000_000;
+    while now < 90_000_000_000 {
+        ticks(&m, now - c.armed_at);
+        if usb_step(&mut c, now, true).is_err() {
+            break;
+        }
+        now += 2_500_000_000;
+    }
+    assert!(c.armed_at >= span, "the session petted for its whole length");
+    assert!(c.armed_at < span + 3_000_000_000, "pets stop at the span");
+    assert!(now < span + 3_000_000_000 + 16_000_000_000, "the boot still ends under the watchdog");
+}
+#[test]
+fn usb_and_modem_sessions_keep_their_own_spans() {
+    let (mut c, _m) = fixture();
+    c.allow_modem_service(30_000_000_000).unwrap();
+    c.allow_usb_session(60_000_000_000).unwrap();
+    assert_eq!((c.modem_span, c.usb_span), (30_000_000_000, 60_000_000_000));
+}

@@ -1788,6 +1788,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::USB_SESSION_STEP => {
+            if a.iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            #[cfg(target_arch = "aarch64")]
+            { crate::board::qcom_power::usb_session_step(&p) }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
         sys::ADSP_SPEAKER_TONE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{

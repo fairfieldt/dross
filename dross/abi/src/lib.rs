@@ -95,6 +95,12 @@ pub mod sys {
     /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
+    /// (0,0,0,0,0,0) -> live | DSTS << 32. One step of a USB session, by the process holding the USB power lease, after a
+    /// completed poll pass. The kernel reads the controller's DSTS itself and feeds the probe watchdog only if the core runs,
+    /// the link is on and the host's start-of-frame number moves, within the session span the image's `/chosen`
+    /// `dross,usb-session-ms` allowed (at most 10 min). ShouldWait while another guarded operation is in flight;
+    /// NotSupported without a session. No operand: nothing a caller says can count as progress.
+    pub const USB_SESSION_STEP: u64 = 145;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

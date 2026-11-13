@@ -834,6 +834,17 @@ pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
 pub fn require_usb_owner(process: &Arc<Process>) -> Result<(), Error> {
     require(process, USB).map(|_| ())
 }
+/// One USB session step for the USB lease holder: a finite borrow of the probe
+/// watchdog that pets, under the shared rule, only if the kernel itself sees the
+/// host's frames moving (`qcom_usb_power::link_live`).
+pub fn usb_session_step(process: &Arc<Process>) -> Result<u64, Error> {
+    require_usb_owner(process)?;
+    let mut guard = super::qcom_watchdog_runtime::borrow_usb_session()
+        .map_err(|e| if e == Error::Busy { Error::ShouldWait } else { e })?;
+    let (live, dsts) = super::qcom_usb_power::link_live();
+    if live { guard.complete_after_healthy_operation()? } else { guard.complete_without_progress()? }
+    Ok(live as u64 | (dsts as u64) << 32)
+}
 pub fn require_gpu_owner(process: &Arc<Process>) -> Result<(), Error> {
     gpu_lease_for(process).map(|_| ())
 }

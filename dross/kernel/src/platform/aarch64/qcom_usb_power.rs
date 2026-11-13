@@ -35,6 +35,9 @@ pub(super) enum Tuning {
     Overlay,
 }
 static ADMITTED: Mutex<Option<Tuning>> = Mutex::new(None);
+/// The image's `/chosen` `dross,usb-session-ms`, if it asks for a USB session.
+static SESSION_MS: Mutex<Option<u32>> = Mutex::new(None);
+const DSTS: u64 = 0x0a60_c70c;
 
 fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, values: &[u32]) -> bool {
     n.property(name).is_some_and(|p| {
@@ -91,6 +94,11 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<Tuning, Error> {
         return Err(Error::Busy);
     }
     *admitted = Some(tuning);
+    *SESSION_MS.lock() = tree
+        .find_node("/chosen")
+        .and_then(|c| c.property("dross,usb-session-ms"))
+        .and_then(|p| <[u8; 4]>::try_from(p.value).ok())
+        .map(u32::from_be_bytes);
     Ok(tuning)
 }
 
@@ -115,6 +123,20 @@ pub(super) fn phy_sequence() -> Option<String> {
 }
 
 /// The driver's windows: mapping any of them needs the USB lease, read or write, as a read with the clocks off can hang the bus.
+/// Whether the host is driving the bus now, read by the kernel from DSTS (Linux core.h): the core running (DEVCTRLHLT
+/// clear), the link on (USBLNKST, bits 21:18, 0 = ON at high speed) and the start-of-frame number (bits 16:3) different
+/// 300 us later, which only a host's SOFs advance: one every 125 us. Only the USB lease holder asks, so the block is clocked.
+pub(super) fn link_live() -> (bool, u32) {
+    let at = crate::mem::map_mmio(DSTS & !0xfff, 4096) + (DSTS & 0xfff);
+    let first = dross_abi::io::read32(at);
+    crate::time::delay_us(300);
+    let second = dross_abi::io::read32(at);
+    let running = second & (1 << 22) == 0;
+    let on = second >> 18 & 0xf == 0;
+    let frames = (first >> 3 & 0x3fff) != (second >> 3 & 0x3fff);
+    (running && on && frames, second)
+}
+
 pub(super) fn window(physical: u64, bytes: u64) -> bool {
     let end = physical.saturating_add(bytes);
     admitted() && [CORE, QSCRATCH, PHY].iter().any(|&(base, size)| physical < base + size && end > base)
@@ -174,5 +196,12 @@ pub(super) fn acquire<R: Registers>(io: &mut R, rsc: &mut Rsc, db: &Database<'_>
     })?;
     verify_guard(guard)?;
     report("after", &observed.after);
+    if let Some(ms) = *SESSION_MS.lock() {
+        // Asked for once, here, with the value the image carries; the runtime refuses it above its 10 min cap.
+        match super::qcom_watchdog_runtime::allow_usb_session(ms as u64 * 1_000_000) {
+            Ok(()) => crate::println!("qcom-usb: session of {ms} ms allowed: pets only while host frames move"),
+            Err(e) => crate::println!("qcom-usb: session of {ms} ms refused {e:?}"),
+        }
+    }
     Ok(UsbHeld { acknowledged: rsc.completed() - initial })
 }

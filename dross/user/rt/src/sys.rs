@@ -376,6 +376,11 @@ pub fn authenticate_zap(authority: Handle, immutable_elf: Handle) -> Result<()> 
 }
 
 /// Acquire this process's fixed platform profile; no user-supplied power-ready flag or raw operation.
+/// One USB session step (`USB_SESSION_STEP`): Ok((live, DSTS)).
+pub fn usb_session_step() -> Result<(bool, u32)> {
+    syscall(n::USB_SESSION_STEP, [0; 6]).map(|v| (v & 1 != 0, (v >> 32) as u32))
+}
+
 pub fn platform_power_acquire(authority: Handle) -> Result<Handle> {
     syscall(n::PLATFORM_POWER_ACQUIRE, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
