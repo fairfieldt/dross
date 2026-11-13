@@ -48,7 +48,7 @@ def pack(output, modules, *, include_entropy=True):
 
 
 def check_init_conf(entries):
-    """An init.conf packed here must fit init's fixed capacities (user/init/tools/init_conf_check.py)."""
+    """An init.conf packed here must fit init's fixed capacities and line order (user/init/tools/init_conf_check.py)."""
     import importlib.util
     path = Path(__file__).resolve().parents[1] / 'user/init/tools/init_conf_check.py'
     spec = importlib.util.spec_from_file_location('init_conf_check', path)
@@ -58,7 +58,7 @@ def check_init_conf(entries):
         if name == 'init.conf':
             errors = checker.check(data.decode(errors='replace'))
             if errors:
-                raise ValueError('init.conf exceeds a fixed capacity:\n  ' + '\n  '.join(errors))
+                raise ValueError('init.conf fails user/init/tools/init_conf_check.py:\n  ' + '\n  '.join(errors))
 
 
 def encode(entries, *, check_capacity=True):

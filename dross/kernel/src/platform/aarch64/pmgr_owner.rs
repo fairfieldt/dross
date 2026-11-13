@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One bootstrap-issued writable PMGR page, one permanent Process/slot and
-//! one nondelegable Memory derivation. No PMGR MMIO is performed by this ledger.
+//! One bootstrap-issued writable PMGR page, one live Process/slot at a time
+//! and one nondelegable Memory derivation per claim. When the owner exits or
+//! closes its slot, a later holder of the grant may claim the page again (a
+//! restarted owner service). No PMGR MMIO is performed by this ledger.
 use crate::{
     memory::Memory,
     object::{Entry, Object},
@@ -97,7 +99,10 @@ impl Ledger {
             return Err(Error::AccessDenied);
         }
         let mut slot = self.owner.lock();
-        if slot.is_some() {
+        // A dead claim's mappings went with its address space; sessions bound
+        // to its Writer see it not live and fail closed. Each claim leaks one
+        // small Writer, which those sessions may still reference.
+        if slot.is_some_and(|w| w.live()) {
             return Err(Error::Busy);
         }
         // No Memory or source-capability transfer/duplicate can escape this

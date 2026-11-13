@@ -30,9 +30,10 @@ impl Session {
     pub fn connected(&self) -> bool {
         self.channel.is_some()
     }
-    pub fn poll<R: Registers>(&mut self, engine: &mut Engine<R>) {
+    /// Answers one queued request, if there is one. True if it read a message (or lost the peer).
+    pub fn poll<R: Registers>(&mut self, engine: &mut Engine<R>) -> bool {
         let Some(channel) = self.channel else {
-            return;
+            return false;
         };
         let mut bytes = [0; wire::REQUEST_BYTES];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -45,12 +46,12 @@ impl Session {
                 Request::decode(&bytes[..length], count, sys::clock())
                     .filter(|r| r.id > self.last_id)
             }
-            Err(Error::TimedOut | Error::ShouldWait) => return,
+            Err(Error::TimedOut | Error::ShouldWait) => return false,
             Err(_) => None,
         };
         let Some(request) = request else {
             self.disconnect();
-            return;
+            return true;
         };
         self.last_id = request.id;
         let result = if !self.authority.permits(request.domain, request.operation) {
@@ -81,6 +82,7 @@ impl Session {
         if sys::channel_write(channel, &result.encode(request), &[]).is_err() {
             self.disconnect();
         }
+        true
     }
     fn disconnect(&mut self) {
         if let Some(channel) = self.channel.take() {

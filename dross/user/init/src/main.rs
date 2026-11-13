@@ -66,7 +66,7 @@ fn main(boot: Handle) -> i32 {
     let conf = b.handle("module/init.conf").map(read_module).unwrap_or_default();
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
-    let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
+    let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check" | "service")).collect();
     terminal_observed::initialize(&b, &conf);
     if terminal_observed::refused() {
         sys::log("observed-held: exact graph refused before owner launch; custody retained");
@@ -88,6 +88,11 @@ fn main(boot: Handle) -> i32 {
     // gives powerd that channel (`@unix-power=power-menu/unix`): unixd holds the other end as `power-request`.
     let unix_power = (b.handle("module/unixd").is_some() && conf.contains("@unix-power="))
         .then(|| sys::channel_create().expect("unix power request channel"));
+    // A Linux program that opens a reach's device node (`/dev/microphone`) asks the user's session through
+    // `unix-grants`, when init.conf gives the launcher that channel (`@unix-grants=shell-grants`): unixd holds
+    // the other end as `grant-request` (dross_rt::shell_grant).
+    let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
+        .then(|| sys::channel_create().expect("unix grant request channel"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -104,6 +109,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = unix_power {
             seed = seed.handle("power-request", theirs);
         }
+        if let Some((_, theirs)) = unix_grants {
+            seed = seed.handle("grant-request", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -118,6 +126,9 @@ fn main(boot: Handle) -> i32 {
     let mut channels: Channels = alloc::vec::Vec::new();
     if let Some((ours, _)) = unix_power {
         channels.push(("unix-power", alloc::vec![ours]));
+    }
+    if let Some((ours, _)) = unix_grants {
+        channels.push(("unix-grants", alloc::vec![ours]));
     }
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -226,9 +237,9 @@ fn main(boot: Handle) -> i32 {
             ok &= start(&mut b, &mut channels, words, ends[li].take());
         }
         if words[0] == "service" {
-            ok &= start_service(&mut b, &mut channels, words);
+            ok &= start_service(&mut b, &mut channels, words, ends[li].take());
         }
-        li += matches!(words[0], "start" | "native" | "check" | "native-check") as usize;
+        li += matches!(words[0], "start" | "native" | "check" | "native-check" | "service") as usize;
     }
 
     if let Some(img) = b.handle("module/selftest") {
@@ -363,7 +374,10 @@ fn main(boot: Handle) -> i32 {
                 ok &= start(&mut b, &mut channels, words, ends[li].take());
                 li += 1;
             }
-            "service" if i > early => ok &= start_service(&mut b, &mut channels, words),
+            "service" if i > early => {
+                ok &= start_service(&mut b, &mut channels, words, ends[li].take());
+                li += 1;
+            }
             "sleep" => sleep(words),
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" | "poweroff" if words.len() <= 2 => {
@@ -388,8 +402,7 @@ fn main(boot: Handle) -> i32 {
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
-            "start" | "native" => li += 1,
-            "service" => {}
+            "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
                 li += 1;
@@ -588,7 +601,8 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
 }
 
 /// A `service` line: a native program init starts again whenever it exits (service.rs).
-fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
+/// `pci`: its pcid connection, which init keeps so the runs share it, and releases between them (service.rs).
+fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let mut args = take_ends(b, channels, &words[1..]);
     if !args.moves.get_mut().is_empty() {
         println!("init.conf: service {}: a move-only grant cannot be given to a program that restarts", words.get(1).unwrap_or(&""));
@@ -599,6 +613,8 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> 
         return false;
     };
     let shipped = args.values.iter().position(|(key, _)| key == "shipped").map(|at| args.values.remove(at).1);
+    let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
+        .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
@@ -624,7 +640,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> 
             }
         }
     }
-    service::start(service::Service { name, built_in, shipped, system, handles, capsules,
+    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
         values: core::mem::take(&mut args.values), cpu })
 }
 
@@ -693,7 +709,7 @@ fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
                 channels.push((words[1], alloc::vec![b, a]));
             }
             Some("start" | "native") => ok &= start(b, channels, &words, None),
-            Some("service") => ok &= start_service(b, channels, &words),
+            Some("service") => ok &= start_service(b, channels, &words, None),
             Some("wait") => ok &= wait(channels, &words),
             Some("sleep") => sleep(&words),
             _ => {
@@ -843,6 +859,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
                 Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
                 Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
+                Some((service, "camera")) => Some((service, schema::PROTOCOL_CAMERA)),
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 _ => None,

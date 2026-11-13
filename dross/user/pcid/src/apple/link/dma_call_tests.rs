@@ -23,6 +23,7 @@ struct Model {
     events: Rc<RefCell<Vec<Event>>>,
     fail: Option<Event>,
     bad_info: Option<Event>,
+    domain_rights: u64,
 }
 impl Model {
     fn event(&mut self, event: Event) -> Result<(), Error> {
@@ -60,7 +61,7 @@ impl Calls for Model {
         Ok(Token(Event::DropDomain, self.events.clone()))
     }
     fn domain_info(&mut self, _: &Token) -> Result<[u64; 6], Error> {
-        self.info(Event::DomainInfo, [0, 0xb, 0, 0, 0, 0])
+        self.info(Event::DomainInfo, [0, self.domain_rights, 0, 0, 0, 0])
     }
     fn map(&mut self, _: &Token, _: &Token) -> Result<(), Error> {
         self.event(Event::Map)
@@ -77,10 +78,21 @@ fn caller(
             events: events.clone(),
             fail,
             bad_info,
+            domain_rights: 0xb,
         },
     )
     .unwrap();
     (c, events)
+}
+#[test]
+fn a_domain_may_also_carry_transfer_and_nothing_else() {
+    // Kernel d7b8458a: the retained PCIe domain carries TRANSFER for a restart handoff.
+    for (rights, ok) in [(0xb, true), (0xb | 0x10, true), (0xb | 0x10 | 0x4, false), (0x3, false)] {
+        let (mut c, _) = caller(None, None);
+        c.calls.domain_rights = rights;
+        c.prepare().unwrap();
+        assert_eq!(c.create().is_ok(), ok, "rights {rights:#x}");
+    }
 }
 #[test]
 fn exact_order_and_owned_custody_survive_success_and_accidental_rust_drop() {

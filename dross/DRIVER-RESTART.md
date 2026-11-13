@@ -23,7 +23,17 @@ A driver or service that must be replaceable runs from an init `service` line (u
 - When the process exits, for any reason, init starts it again with the same grants; a run that ends within
   five seconds of starting waits five seconds first.
 - A new build replaces the running one when it appears at `/tmp/services/NAME` (or `%shipped=PATH`). Init looks
-  every three seconds; when the file differs from what runs, it asks the program to stop and starts the file.
+  every three seconds; when the file differs from what runs (its exact length or SHA-256), it asks the program to
+  stop and starts the file.
+- At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
+  only to be replaced. So a line whose `%shipped` path is on a disk goes after the `require`/`wait` that the disk's
+  server signals; otherwise the path is missing when the line runs. user/init/tools/init_conf_check.py enforces
+  it, and every bundle is packed through it (rv64/pack.py): a path under a `mount` must follow that disk's ready
+  line, one on no mount (the root, or a link onto a disk) must follow every disk's and any `root` line, and
+  /tmp is never on a disk.
+- The built-in is the fallback. A shipped file that is not a 64-bit ELF executable for this machine never
+  replaces a running build. A shipped build that does not start, or exits with an error within five seconds of
+  starting, gives way to the built-in, which runs until a different build is shipped.
 - Each run gets `service/stop`, `service-start` (1, 2, ...) and, after a handoff, `service/handoff`.
 
 ### 2. Stop: quiesce, optionally hand over, exit
@@ -39,11 +49,16 @@ The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
   init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
   handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
   pinned, so the device can keep using them.
-- Then it exits. Init allows five seconds from the stop request; after that it terminates the process.
+- A handoff may carry up to 16384 handles (CHANNEL_DEPTH x MSG_HANDLES). Beyond one message's 64,
+  `Service::stopped` sends them on a channel of their own and `Service::handoff` gathers them back; init passes
+  the first message on unchanged.
+- Then it exits. Init allows five seconds from the stop request (`%stop-ms=MS` on the line, up to a minute);
+  after that it terminates the process.
 - A crash is a stop without a handoff. The kernel must make that safe on its own (section 3).
 
 Test: user/service-check/test-vm.py (AArch64 QEMU under HVF) covers a crash restart, a shipped build replacing
-a running one, and a handoff of bytes and a page of memory.
+a running one, a handoff of bytes and a page of memory, a capsule given to every start, a build shipped before
+boot running from the first start, and a shipped build that fails at once giving way to the built-in.
 
 ### 3. Grants: what the kernel guarantees between runs
 
@@ -73,15 +88,18 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   - *M2 PCIe DMA view.* Its single handle carries TRANSFER. Its owner's death detaches the lease instead of closing it; the first live process
     that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
     last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
-  - *x86 PCI.* pcid owns domains and MSI. A `service` with a pcid connection keeps it in init; after the run
-    exits, init asks pcid to release that process's functions (bus mastering and MSI off with read-back, domain
-    closed), as gpud-dev and sdhcid's owner do today, then starts the next run.
+  - *x86 PCI.* pcid owns domains and MSI. A `service` line gets a pcid connection like a `native` line, but
+    init keeps it and gives each run a duplicate as `pci`. After a run exits without a handoff, init sends pcid
+    `RELEASE_ALL` with the exited process: pcid turns off bus mastering and MSI, reads them back, and closes the
+    domains of every function that connection owns, then init starts the next run. A function that won't read
+    back off stays quarantined, and init logs it. After a handoff, ownership stays as the run left it.
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must
     quiesce the device. A crash cannot be proven safe; such a device is reset by the next run before it enables
     DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).
-- **Hardware capsules** (`@hardware/apple-*`): today a capsule is a one-message channel that its first reader
-  consumes. Init must read each capsule once and keep the handles, as it already does for the
-  `hardware/apple-platform` expansion, so it can give them again.
+- **Hardware capsules** (`@hardware/apple-*`): a capsule is a one-message channel that its first reader
+  consumes. On a `service` line init reads it once and gives every start a new channel with the same bytes and
+  duplicates of its handles (handles without DUPLICATE go to one start only, logged). The capsule channel
+  itself must carry DUPLICATE, set where the kernel issues it, as apple-audio's and apple-aop's are.
 - **Authority bound to a process.** Several kernel owners bind to the first process by identity and keep it
   until reset: the M2 PMGR page, the Qualcomm power leases and their `*_used` once-per-boot flags, the
   PCIe DMA view, the Adreno ZAP slot, the slider "armed" flags. Under this contract such authority belongs to
@@ -143,7 +161,7 @@ its own `service`.
 | apple-aop (microphones) | `@!hardware/apple-aop` (move-only) | AOP started by us, AFK rings | broker `microphone` | move-only; refuses a running AOP | #2053 |
 | apple-ans + nvmed (internal SSD) | coprocessor, NVMe, SART windows, physical DMA | SART entries (16), pinned buffers | fsd block | SART entries not revoked; restart after sleep never run | #2030 |
 | apple-pcie-link %mode=wifi (BCM4387) | `apple-pcie-link`, `apple-pcie-dma` capsules | firmware we load, fixed-IOVA DMA region, MSI/RID2SID | netd link 2 (never re-attaches), `wifi/control`, Bluetooth bridge | PCIe DMA view one use per boot; capsule consumed | #2023 |
-| apple-bluetoothd (m2/bluetooth) | `hardware/apple-bluetooth`, owner channel | DMA region mapped by the Wi-Fi owner | broker `bluetooth/control` | capsule consumed; single-use owner channel | #2051 |
+| apple-bluetoothd (m2/bluetooth) | duplicable `resource/apple-bluetooth-*` grants, init-wired owner channel | DMA region lent by apple-pcie-link (MAP on each start) | broker `bluetooth/control`, re-registered with `Client::resumed` | converted on m2/bluetooth 0f7b0992: `service` line, stop = bus mastering off, next run resets the function and boots firmware again; not yet run on hallow | #2051 |
 | apple-smc | mailbox, SRAM, SPMI windows | iBoot's running SMC, endpoint 0x20 | powerd, apple-mtp, Wi-Fi radio rail | re-waking a started endpoint never run; critical path for restart and power | #2025 |
 | apple-usbd | USB MMIO, IRQ, USB DART group | xHCI rings | **SSH link**, `/disk`, USB input | group stays busy; carries the link | #2050 |
 | apple-mtp (keyboard, trackpad) | ASC, mailbox, FIFO, DART, IRQ | coprocessor started by us, HID firmware | seat | "no retained-session contract"; group stays busy | #2034 after the reference |

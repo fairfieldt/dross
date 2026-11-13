@@ -1,5 +1,6 @@
 //! Private DRM open-file lifetime over one already admitted renderer channel.
-//! No new owner connection, factory capability or implicit VM sharing is used.
+//! No implicit VM sharing is used. A new owner connection is made only when the
+//! owner restarted (apple-agxd RESTART.md) and the program holds a factory.
 use crate::{
     Error, Result,
     client::{Connection, Transport},
@@ -448,15 +449,20 @@ impl<T: Transport> Drop for Operation<T> {
 
 /// The caller serializes only these short table operations. Final retirement
 /// always runs after releasing that mutex, through the returned File token.
+/// A fresh connection to a restarted owner, through the factory the program was given.
+pub(crate) type Reconnect<T> = Box<dyn FnMut() -> Result<Connection<T>> + Send>;
+
 pub(crate) struct Files<T: Transport> {
     descriptors: Descriptors<File<T>>,
     anchor: Option<i32>,
+    reconnect: Option<Reconnect<T>>,
 }
 impl<T: Transport> Default for Files<T> {
     fn default() -> Self {
         Self {
             descriptors: Descriptors::default(),
             anchor: None,
+            reconnect: None,
         }
     }
 }
@@ -471,8 +477,22 @@ impl<T: Transport> Files<T> {
         self.anchor = Some(fd);
         Ok(fd)
     }
+    /// Without this, the anchor's connection is the program's for life.
+    pub fn set_reconnect(&mut self, reconnect: Reconnect<T>) {
+        self.reconnect = Some(reconnect);
+    }
     pub fn open(&mut self, source: i32) -> Result<i32> {
-        let file = self.descriptors.get(source)?;
+        let mut file = self.descriptors.get(source)?;
+        if let (Err(error), Some(reconnect)) = (file.available(), self.reconnect.as_mut()) {
+            if self.anchor != Some(source) || file.connection.live().is_ok() {
+                return Err(error);
+            }
+            // The owner is gone, and every object of the old connection with it: files opened on it fail as a
+            // lost device. A new open, as for a new device, gets a fresh connection, which the anchor keeps.
+            let fresh = Arc::new(File::new(Arc::new(reconnect()?), true));
+            self.descriptors.replace(source, fresh.clone())?;
+            file = fresh;
+        }
         file.available()?;
         self.descriptors
             .insert(Arc::new(File::new(file.connection.clone(), false)), 0)

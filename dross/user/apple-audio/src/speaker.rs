@@ -186,6 +186,7 @@ pub mod admac {
         0x8000 + ch as u64 * 0x200
     }
     pub const CTL: u64 = 0x0;
+    pub const CTL_RST_RINGS: u32 = 1;
     pub const INTSTATUS1: u64 = 0x14;
     pub const INTMASK1: u64 = 0x24;
     pub const BUS_WIDTH: u64 = 0x40;

@@ -139,7 +139,7 @@ fn is_linux(p: &Process) -> bool {
     p.linux.is_some()
 }
 /// A program's name for /proc: the last part of what it was started as, as Linux keeps it, 15 bytes.
-pub(super) fn comm(p: &Process) -> String {
+pub(crate) fn comm(p: &Process) -> String {
     if let Some(name) = p
         .first_thread()
         .map(|thread| *thread.linux_name.lock())

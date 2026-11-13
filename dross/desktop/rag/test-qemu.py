@@ -108,14 +108,23 @@ def modules():
     return built
 
 
-def monitor(path, line):
+def monitor(path, line, prompts=2):
+    """One line to the QEMU monitor, and what it said back. `prompts` is how many
+    prompts to wait for: a command that stops the machine answers once and then the
+    socket is gone, so waiting for the next one is waiting for nothing."""
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(10)
         client.connect(str(path))
         client.sendall(line.encode() + b'\n')
+        if not prompts:
+            return b''
         reply = b''
-        while reply.count(b'(qemu)') < 2:
-            reply += client.recv(4096)
+        while reply.count(b'(qemu)') < prompts:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        return reply
 
 
 def screen(path, out, name):
@@ -217,10 +226,19 @@ def main():
         print('the guest asked:', flush=True)
         for line in server.requests:
             print(f'  {line}', flush=True)
+        # Wait for the answer to have been read and drawn: a screen taken while the list
+        # still says "Loading…" says nothing about the rows it would have shown (1.5).
+        drawn = time.monotonic() + 30
+        while b'listing 200' not in guest.log.read_bytes():
+            guest.check()
+            if time.monotonic() > drawn:
+                raise RuntimeError('the listing was never read; see the guest log')
+            time.sleep(.2)
+        time.sleep(1)
         screen(socket_path, out, 'ready')
         if args.keys:
             keys(socket_path, out)
-        monitor(socket_path, 'quit')
+        monitor(socket_path, 'quit', prompts=0)
         guest.child.wait(timeout=10)
         code = 0
         print('the last 30 lines of the guest log:', flush=True)

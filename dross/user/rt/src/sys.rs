@@ -615,6 +615,13 @@ pub fn unix_mount(system: Handle, service: Handle, path: &str) -> Result<()> {
 pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
     syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
 }
+/// `unix_image` and the file's exact length (the memory is whole pages). None: the Unix server did not say.
+pub fn unix_image_len(system: Handle, path: &str) -> Result<(Handle, Option<u64>)> {
+    let mut length = 0u64;
+    let handle = syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64,
+        &mut length as *mut u64 as u64, 0, 0]).map(|h| Handle(h as u32))?;
+    Ok((handle, (length != u64::MAX).then_some(length)))
+}
 
 /// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.
 pub fn mem_create_paged(size: u64, pager: Handle, id: u64) -> Result<Handle> {
