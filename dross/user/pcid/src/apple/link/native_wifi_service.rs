@@ -184,8 +184,9 @@ pub(super) struct Store {
     broker: Option<directory::Client>,
 }
 impl Store {
-    pub fn new(view: Option<OwnedHandle>) -> Self {
-        Self { broker: view.map(directory::Client::new) }
+    /// `resumed`: a later run of the service on the same view, whose request IDs continue.
+    pub fn new(view: Option<OwnedHandle>, resumed: bool) -> Self {
+        Self { broker: view.map(if resumed { directory::Client::resumed } else { directory::Client::new }) }
     }
     fn directory(&mut self) -> Result<Directory, alloc::string::String> {
         let broker = self.broker.as_mut().ok_or("no store")?;
@@ -260,7 +261,7 @@ pub(super) struct Wake {
 }
 impl Wake {
     /// Binds the MSI if granted; without it (or if binding fails) the service polls every 2 ms.
-    pub fn new(resource: Option<OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
+    pub fn new(resource: Option<&OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
         let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
         let Some(resource) = resource else { return wake };
         let bound = (|| -> sys::Result<()> {
@@ -312,6 +313,9 @@ impl Wake {
 /// and drops the rail; on retrains the link, restores the functions and
 /// starts the firmware again.
 pub(super) trait Chip<B: Bus> {
+    /// Init asked this run to stop (DRIVER-RESTART.md): power the chip off,
+    /// hand the SoC side to the next run on `stop`, and exit.
+    fn retire(&mut self, device: Option<pcie::Device<B>>, stop: Handle) -> !;
     /// Another function (Bluetooth) needs the chip powered.
     fn shared(&self) -> bool;
     fn power_off(&mut self, device: pcie::Device<B>) -> Result<(), alloc::string::String>;
@@ -403,6 +407,7 @@ pub(super) fn run<B: Bus>(
     mut wake: Wake,
     mut power: Option<OwnedHandle>,
     mut chip: impl Chip<B>,
+    stop: Option<OwnedHandle>,
 ) -> ! {
     let mut suspended = false;
     // Set when powering on failed; cleared by the next radio off.
@@ -427,6 +432,16 @@ pub(super) fn run<B: Bus>(
                     Ok(()) => println!("apple-pcie-link: Wi-Fi saved networks written"),
                     Err(e) => println!("apple-pcie-link: Wi-Fi saved networks not written: {e}"),
                 }
+            }
+        }
+        // Init's stop request: quiesce and hand over (four bytes, as dross_rt::service reads it).
+        if let Some(stop) = &stop {
+            if matches!(sys::channel_read(stop.as_handle().as_raw(), &mut [0u8; 8], &mut [], 0), Ok((4, 0))) {
+                println!("apple-pcie-link: Wi-Fi stop requested");
+                let backend = controller.backend_mut();
+                let device = backend.device.take();
+                backend.joined = None;
+                chip.retire(device, stop.as_handle().as_raw());
             }
         }
         if let Some(channel) = &power {
