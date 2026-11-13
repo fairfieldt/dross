@@ -28,6 +28,7 @@ pub mod platform {
         use dross_abi::Error;
         pub(crate) const UFS: u64 = 0; pub(crate) const GPU: u64 = 1; pub(crate) const MSS: u64 = 2;
         pub(crate) const TOUCH: u64 = 3; pub(crate) const TOUCH_COLD: u64 = 4; pub(crate) const ADSP: u64 = 5;
+        pub(crate) const USB: u64 = 7;
         pub(crate) unsafe trait OperationGuard { fn deadline(&self) -> u64; fn verify_deadline(&self, n: u64, d: u64) -> Result<(), Error>; fn complete_after_healthy_publication(&mut self) -> Result<(), Error>; }
         pub(crate) unsafe fn install_operation_guard_provider(_: fn(u64) -> Result<alloc::boxed::Box<dyn OperationGuard>, Error>) -> Result<(), Error> { Ok(()) }
     }
