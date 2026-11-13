@@ -337,6 +337,8 @@ impl Server {
     pub fn show_home(&mut self, out: &mut Vec<Delivery>) {
         self.dismiss_popup(out);
         self.text_seat.home = true;
+        // Home opens where a person expects it: the first page of programs.
+        self.text_seat.shell.page = 0;
         self.set_focus(None, out);
         self.add_damage(self.screen.bounds());
     }

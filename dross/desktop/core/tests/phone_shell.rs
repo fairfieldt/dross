@@ -233,6 +233,12 @@ fn more_programs_than_fit_page_with_visible_buttons() {
         assert_eq!(s.take_home_open(), None);
     }
     tap(&mut s, back);
+    // Coming back to Home from a program starts at the first page again.
+    tap(&mut s, forward);
+    window(&mut s, 1, "App");
+    s.show_home(&mut Vec::new());
+    tap(&mut s, layout.cell(0));
+    assert_eq!(s.take_home_open().as_deref(), Some("app0"));
     let mut expected = Canvas::new(780, 360).unwrap();
     s.paint_reference(&mut expected);
     assert_eq!(s.render().pixels(), expected.pixels());
