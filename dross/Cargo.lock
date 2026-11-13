@@ -308,6 +308,8 @@ dependencies = [
  "qcom-mss",
  "qcom-platform",
  "qcom-rmtfs",
+ "qcom-spmi",
+ "qcom-tlmm",
  "rand_chacha",
  "rand_core",
  "spin",
@@ -452,6 +454,10 @@ checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
 dependencies = [
  "spinning_top",
 ]
+
+[[package]]
+name = "locationd"
+version = "0.1.0"
 
 [[package]]
 name = "lock_api"
@@ -611,6 +617,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-loc"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
+]
+
+[[package]]
 name = "qcom-mdt"
 version = "0.1.0"
 
@@ -635,6 +648,14 @@ version = "0.1.0"
 dependencies = [
  "wcn3990",
 ]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-tlmm"
+version = "0.1.0"
 
 [[package]]
 name = "quote"
@@ -905,6 +926,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp6-relay"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,8 +991,10 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
+ "qcom-loc",
  "qcom-rmtfs",
  "sha2",
+ "wcn3990",
 ]
 
 [[package]]

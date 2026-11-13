@@ -9,7 +9,7 @@ pub use dart::{register, register_asc};
 use dross_abi::Error;
 pub use smmu::{
     Domain as SmmuDomain, PlatformPowerProfile, UfsScope, apps_inventory_report, apps_stream_matches, register_adreno,
-    register_adsp_audio, register_ufs, register_wlan,
+    register_adsp_audio, register_ufs, register_usb, register_wlan,
 };
 const SMMU: u64 = 1 << 63;
 pub fn platform_power_profile(group: u64) -> Result<Option<PlatformPowerProfile>, Error> {

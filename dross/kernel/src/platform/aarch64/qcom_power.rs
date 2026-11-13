@@ -34,12 +34,14 @@ pub const TOUCH: u64 = 4;
 pub const TOUCH_COLD: u64 = 5;
 /// Fixed ADSP load-state/proxy/bandwidth hold only, never PAS or DSP startup.
 pub const ADSP: u64 = 6;
+/// Fixed USB device-mode rails, bus vote, power domain, resets, rates and branches
+/// (qcom_platform::usb); the controller, wrapper and PHY pages are the holder's.
+pub const USB: u64 = 7;
 /// Fixed Bluetooth power (qcom_platform::bt::BtPower): wrapper 0 bus clocks
 /// and the SE6 clock, then L7A/L17A/L25A with Wi-Fi's words. The pins, the SE6
 /// rate and engine 6 are written only by qcom_bt_uart.rs under this lease.
-/// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, because
-/// phone/usb-device takes 7, slot 5 and Profile::Usb = 5; slot 5 is unused
-/// here. Provisional: the platform coordinator assigns the numbers at merge.
+/// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, after USB's 7,
+/// slot 5 and Profile::Usb = 5.
 pub const BT: u64 = 8;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
@@ -79,6 +81,7 @@ struct Registration {
     touch: bool,
     touch_cold: bool,
     adsp: bool,
+    usb: bool,
     bt: bool,
 }
 struct Registry {
@@ -109,6 +112,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         touch: false,
         touch_cold: false,
         adsp: false,
+        usb: false,
         bt: false,
     });
     ADMITTED.store(true, Ordering::Release);
@@ -166,6 +170,23 @@ pub(super) fn register_optional_adsp(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     registration.adsp=true;Ok(())
 }
 
+/// Optional fixed USB device-mode admission: exact stock nodes and a policy that
+/// merges with every profile already admitted. Reads no MMIO; a refusal leaves
+/// the others unchanged.
+pub(super) fn register_optional_usb(tree:&fdt::Fdt<'_>)->Result<super::qcom_usb_power::Tuning,Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let registration=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.usb{return Err(Error::Busy);}
+    let mut bytes=vec![0;registration.bytes as usize];registration.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (mut ledger,_,_,_,_,_,_)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,registration.adsp)?;
+    let plan=common::usb::UsbPower::prepare(&db).map_err(common_error)?;
+    ledger.register_profile(|candidate|plan.register_boot_policy(&db,candidate)).map_err(common_error)?;
+    let tuning=super::qcom_usb_power::register(tree)?;
+    registration.usb=true;Ok(tuning)
+}
+
 /// Optional fixed Bluetooth power (controller votes and the three shared
 /// WCN3990 rails), merged last as its own transactional profile: a refusal
 /// drops only it. Reads no MMIO.
@@ -203,9 +224,10 @@ impl KernelRegisters {
             Block::Gcc => {
                 let page = offset & !4095;
                 // 0x17000: GENI SE4 (speaker amplifier) branches and RCG, read only.
+                // 0x5000, 0xf000, 0x12000, 0x6a000, 0x7d000: USB (qcom_platform::usb).
                 if ![
-                    0, 0x17000, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000,
-                    0x8a000, 0x8c000,
+                    0, 0x5000, 0xf000, 0x12000, 0x17000, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x6a000,
+                    0x71000, 0x77000, 0x7d000, 0x82000, 0x8a000, 0x8c000,
                 ]
                 .contains(&page)
                     || write && (page == 0 || page == 0x17000 || page == 0x18000)
@@ -270,6 +292,7 @@ struct Owner {
     speaker: bool,
     /// They were sent once, under the ADSP lease.
     speaker_held: bool,
+    usb: bool,
     /// The Bluetooth UART controller votes are in the frozen ledger.
     bt: bool,
     host: UfsController,
@@ -283,6 +306,7 @@ enum Receipt {
     Touch(Held<super::qcom_geni_power::ControllerHeld>),
     TouchCold(Held<super::qcom_touch::SensorHeld>),
     Adsp(Held<super::qcom_adsp_power::AdspHeld>),
+    Usb(Held<super::qcom_usb_power::UsbHeld>),
     Bt(Held<super::qcom_bt_uart::BtHeld>),
 }
 pub struct Lease {
@@ -389,7 +413,7 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, touch, adsp, wlan, speaker, bt, ledger) = {
+        let (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, ledger) = {
             let (mut ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
             // The speaker amplifier's controller votes join last, as their own
             // transactional profile: a refusal drops only them, never the ADSP.
@@ -397,10 +421,15 @@ impl Owner {
                 && qcom_audio::speaker_power::SpeakerPower::prepare(&db)
                     .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
                     .is_ok();
+            // USB device mode, its own transactional profile, after everything else.
+            let usb = r.usb
+                && common::usb::UsbPower::prepare(&db)
+                    .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
+                    .is_ok();
             // The Bluetooth profile joins last, as its own transactional profile;
             // its words equal touch's/speaker's (clocks) and Wi-Fi's (rails).
             let bt = r.bt && bt_policy(&db, &mut ledger).is_ok();
-            (ufs, gpu, mss, touch, adsp, wlan, speaker, bt, ledger)
+            (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -430,6 +459,7 @@ impl Owner {
             adsp,
             speaker,
             speaker_held: false,
+            usb,
             bt,
             host: UfsController,
             stopper: Stopper::new(),
@@ -443,6 +473,7 @@ impl Owner {
             MSS => Ok(2),
             TOUCH|TOUCH_COLD => Ok(3),
             ADSP => Ok(4),
+            USB => Ok(5),
             BT => Ok(6),
             _ => Err(Error::NotSupported),
         }
@@ -454,6 +485,7 @@ impl Owner {
             MSS => Ok(Profile::Wcn3990),
             TOUCH|TOUCH_COLD => Ok(Profile::Touch),
             ADSP => Ok(Profile::Adsp),
+            USB => Ok(Profile::Usb),
             BT => Ok(Profile::Bluetooth),
             _ => Err(Error::NotSupported),
         }
@@ -481,7 +513,8 @@ impl Owner {
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::Bt(held),BT)=>held.receipt().verify_held()?,
             (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
-            (Receipt::Touch(_)|Receipt::TouchCold(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
+            (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
+            (Receipt::Touch(_)|Receipt::TouchCold(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_)|Receipt::Bt(_),_)=>return Err(Error::WrongType),
             _=>{},
         }
         Ok(())
@@ -591,6 +624,16 @@ impl Owner {
                         .map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
                 Receipt::Adsp(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            USB => {
+                if !self.usb {return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: fixed source-qualified adapter under the sole RSC/ledger
+                // writer and the actual finite guard; no controller register is read.
+                let held=unsafe{self.coordinator.acquire(Profile::Usb,|io,rsc|{
+                    super::qcom_usb_power::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Usb(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             BT => {
                 if !self.bt{return Err(Error::NotSupported);}
@@ -720,13 +763,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD || authority.base == ADSP || authority.base == BT {
+    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD || authority.base == ADSP || authority.base == USB || authority.base == BT {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,BT=>owner.bt,_=>owner.touch_cold})
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,BT=>r.bt,_=>r.touch_cold}));
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,BT=>owner.bt,_=>owner.touch_cold})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,BT=>r.bt,_=>r.touch_cold}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -834,6 +877,22 @@ pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
         _ => Err(Error::AccessDenied),
     }
 }
+/// The caller holds the live USB lease, so the controller's power domain, clocks
+/// and rails are on and its pages may be mapped and its SMMU bank installed.
+pub fn require_usb_owner(process: &Arc<Process>) -> Result<(), Error> {
+    require(process, USB).map(|_| ())
+}
+/// One USB session step for the USB lease holder: a finite borrow of the probe
+/// watchdog that pets, under the shared rule, only if the kernel itself sees the
+/// host's frames moving (`qcom_usb_power::link_live`).
+pub fn usb_session_step(process: &Arc<Process>) -> Result<u64, Error> {
+    require_usb_owner(process)?;
+    let mut guard = super::qcom_watchdog_runtime::borrow_usb_session()
+        .map_err(|e| if e == Error::Busy { Error::ShouldWait } else { e })?;
+    let (live, dsts) = super::qcom_usb_power::link_live();
+    if live { guard.complete_after_healthy_operation()? } else { guard.complete_without_progress()? }
+    Ok(live as u64 | (dsts as u64) << 32)
+}
 pub fn require_gpu_owner(process: &Arc<Process>) -> Result<(), Error> {
     gpu_lease_for(process).map(|_| ())
 }
@@ -887,6 +946,12 @@ pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
         (0x171000, 4096),
         (0x177000, 4096),
         (0x182000, 4096),
+        // USB: power domain, resets, rates and branches; cfg_noc and ahb2phy branches; PHY reset.
+        (0x105000, 4096),
+        (0x10f000, 4096),
+        (0x112000, 4096),
+        (0x16a000, 4096),
+        (0x17d000, 4096),
         (0x18a000, 4096),
         (0x18c000, 4096),
         (0x179e0000, 0x4000),
@@ -930,7 +995,14 @@ pub fn authorize_mmio(
     bytes: u64,
     writable: bool,
 ) -> Result<(), Error> {
-    if !writable || !ADMITTED.load(Ordering::Acquire) {
+    if !ADMITTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // An unclocked USB register read can hang the bus: no mapping at all without the lease.
+    if super::qcom_usb_power::window(physical, bytes) {
+        require_usb_owner(process)?;
+    }
+    if !writable {
         return Ok(());
     }
     let end = physical.checked_add(bytes).ok_or(Error::OutOfRange)?;

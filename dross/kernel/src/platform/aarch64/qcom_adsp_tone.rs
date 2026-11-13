@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One short, quiet speaker test tone over the apr_audio_svc channel that
+//! One 5 s, -12 dBFS speaker test tone over the apr_audio_svc channel that
 //! core_state left open, inside the same ADSP lifecycle window.
 //!
 //! 1. Apps SMMU: a private bank for the ADSP's ASM stream 0x1821 (smmu_wlan.rs
 //!    rules, beside the installed Apps/UFS domain of this process), one NC
 //!    buffer with the whole tone, mapped read-only at IOVA 0x10000000; the
 //!    ADSP sees it at 0x1_10000000 (q6asm-dai.c: address | (sid & 0xf) << 32).
-//! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted at the lowest
-//!    gains, then the QUAT MI2S RX pads go to qua_mi2s.
+//! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted (speaker +3 dB,
+//!    digital -2 dB), then the QUAT MI2S RX pads go to qua_mi2s.
 //! 3. qcom_audio::tone's APR sequence (Linux q6dsp order): clock, AFE port,
-//!    ASM map/open, ADM open/route, format, run, amplifier on, five 100 ms
+//!    ASM map/open, ADM open/route, format, run, amplifier on, fifty 100 ms
 //!    writes, EOS, amplifier off and reset low, then close everything.
 //! 4. Pads back to their boot values. The ADSP keeps running for the reboot.
 //!
-//! Bounds: 6 s at most and ending 3 s before the lifecycle guard, so init's
-//! final sleep and reboot still come before the watchdog. Every exit path,
+//! Bounds: 6.5 s at most and ending 3 s before the lifecycle guard, so init's
+//! final sleep and reboot still come before the watchdog; with less than 6 s
+//! left nothing starts. Every exit path,
 //! including a dead APR channel or an ADSP crash, turns the amplifier off over
 //! I2C (read back) and holds its reset low. Nothing is ever recorded or
 //! captured: no TX port, no codec, no amplifier feedback.
@@ -24,9 +25,12 @@ use dross_abi::dma;
 use qcom_audio::tone::{self, Action, Stage as ToneStage, Tone};
 use super::super::qcom_speaker_amp as speaker;
 
-const TONE_BUDGET_NS: u64 = 6_000_000_000;
+// tone-3 (results/oneplus-6/port-20261111/tone-3): 67 ms to RUN, then 534 ms
+// for 500 ms of tone; 5 s of tone needs about 5.5 s and starts with about
+// 9.6 s of the lifecycle left.
+const TONE_BUDGET_NS: u64 = 6_500_000_000;
 const TONE_END_MARGIN_NS: u64 = 3_000_000_000;
-const TONE_MIN_NS: u64 = 2_500_000_000;
+const TONE_MIN_NS: u64 = 6_000_000_000;
 const TONE_POLL_NS: u64 = 250_000;
 const TONE_HEALTH_NS: u64 = 10_000_000;
 const TONE_MAX_POLLS: u32 = 40_000;
@@ -117,11 +121,16 @@ impl RunningSession {
         })?);
         let memory = Arc::new(Memory::dma_noncached(tone::MAPPING_BYTES as u64)?);
         let _pinned = ManuallyDrop::new(memory.clone());
+        // 940 KiB of tone, written 16 KiB at a time.
+        const CHUNK: usize = 16 * 1024;
         let mut pcm = Vec::new();
-        pcm.try_reserve_exact(tone::MAPPING_BYTES).map_err(|_| Error::NoMemory)?;
-        pcm.resize(tone::MAPPING_BYTES, 0);
-        tone::fill_pcm(&mut pcm).map_err(kernel)?;
-        memory.write(0, &pcm)?;
+        pcm.try_reserve_exact(CHUNK).map_err(|_| Error::NoMemory)?;
+        pcm.resize(CHUNK, 0);
+        for offset in (0..tone::MAPPING_BYTES).step_by(CHUNK) {
+            let piece = &mut pcm[..CHUNK.min(tone::MAPPING_BYTES - offset)];
+            tone::pcm_at(offset, piece).map_err(kernel)?;
+            memory.write(offset as u64, piece)?;
+        }
         drop(pcm);
         domain.map(memory.clone(), 0, tone::MAPPING_BYTES as u64, u64::from(tone::IOVA), dma::READ).inspect_err(|e| {
             crate::println!("qcom-tone: FAIL PCM map {e:?}; {}", Faults(&domain));
@@ -147,7 +156,7 @@ impl RunningSession {
             }
         };
         crate::println!(
-            "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -16 dB, no feedback",
+            "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -2 dB, no feedback",
             prepared.revision
         );
         if let Err(e) = speaker::i2s_pads(true, &check) {
@@ -156,7 +165,6 @@ impl RunningSession {
             crate::println!("qcom-tone: FAIL QUAT MI2S pads {e:?}; amp off: {off}; nothing played");
             return Err(e);
         }
-
         // 3. The APR sequence.
         let mut t = Tone::new(FIRST_TOKEN).map_err(kernel)?;
         let mut cause: Option<(&'static str, Error)> = None;
@@ -329,7 +337,8 @@ impl RunningSession {
         }
         if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
-                "qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms"
+                "qcom-tone: PASS {} ms 1 kHz at -12 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
+                tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
             );
             return Ok(());
         }

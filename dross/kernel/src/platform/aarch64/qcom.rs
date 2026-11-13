@@ -240,6 +240,31 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 },
                 Err(error)=>crate::println!("qcom-adsp-power: optional metadata/policy refused {error:?}"),
             }
+            // USB device mode: the power profile, the driver's three windows (mapped
+            // only under the lease), the handed tree's PHY sequence and, beside the
+            // Apps/UFS group, the controller's private SMMU bank.
+            match super::qcom_power::register_optional_usb(fdt) {
+                Ok(tuning)=>{
+                    use super::qcom_usb_power::{CORE,PHY,QSCRATCH};
+                    power_authority(&mut description,&mut grants,"qcom-usb-power",super::qcom_power::USB);
+                    for (name,(base,size)) in [("qcom-usb-core",CORE),("qcom-usb-qscratch",QSCRATCH),("qcom-usb-phy",PHY)] {
+                        physical(&mut description,&mut grants,name,base,size);
+                    }
+                    if let Some(sequence)=super::qcom_usb_power::phy_sequence() {
+                        description.push_str(&format!("qcom-usb-phy-seq {sequence}\n"));
+                    }
+                    let dma=if ufs_dma_admitted {crate::iommu::register_usb()} else {Err(dross_abi::Error::NotSupported)};
+                    match dma {
+                        Ok(group)=>{
+                            description.push_str(&format!("@resource/qcom-usb-dma\nqcom-usb-dma-group {group}\nqcom-usb-dma-granule 4096\n"));
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:group,size:1}))));
+                        },
+                        Err(error)=>crate::println!("qcom-usb: no SMMU group {error:?}"),
+                    }
+                    crate::println!("qcom-usb: admitted, PHY tuning {tuning:?}");
+                },
+                Err(error)=>crate::println!("qcom-usb: metadata/policy refused {error:?}"),
+            }
             match super::qcom_power::register_optional_bt(fdt) {
                 Ok(())=>power_authority(&mut description,&mut grants,"qcom-bt-power",super::qcom_power::BT),
                 Err(error)=>crate::println!("qcom-bt-uart: optional metadata/policy refused {error:?}"),
@@ -277,10 +302,39 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
+    // PMIC reads, controls, their two interrupt lines and the slider and hall pin pages, only in a finite probe boot.
+    // One table (driver/qcom-spmi/src/grants.rs) names every one of them and the rights it carries; the image builders
+    // and host tests read the same table, and every row must be duplicable because init forwards handles with `dup`.
+    if super::qcom_pmic::register(fdt).is_ok() {
+        use qcom_spmi::grants::{self, Kind as G};
+        let pinctrl = fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]));
+        let bits = |r: u8| {
+            (if r & grants::READ != 0 { rights::READ } else { 0 }) | (if r & grants::WRITE != 0 { rights::WRITE } else { 0 })
+                | (if r & grants::TRANSFER != 0 { rights::TRANSFER } else { 0 }) | (if r & grants::DUPLICATE != 0 { rights::DUPLICATE } else { 0 })
+                | (if r & grants::MAP != 0 { rights::MAP } else { 0 })
+        };
+        for row in grants::GRANTS {
+            let resource = |kind, base, size| Object::Resource(Arc::new(Resource { kind, base, size }));
+            let object = match row.kind {
+                G::PmicRead { slave, first, len } => resource(Kind::PmicRead, (slave as u64) << 16 | first as u64, len as u64),
+                G::Control { profile } => resource(Kind::PmicControl, profile, 1),
+                G::Irq { intid } => resource(Kind::Irq, intid, 1),
+                G::PinPage { page, .. } => {
+                    if !pinctrl { continue; }
+                    super::devices::delegate_mmio_window(page, 4096);
+                    Object::Memory(Arc::new(Memory::device(page, 4096)))
+                }
+            };
+            description.push_str(&format!("@{}\n", row.name));
+            grants.push(Entry::with_rights(object, bits(row.rights)));
+        }
+    }
     if let Err(error) = super::qcom_watchdog_runtime::arm_if_requested(fdt) {
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
         super::power::psci_reset();
     }
+    // The message carries at most MSG_HANDLES handles and init reads that many; a grant past it would be silently missing.
+    crate::println!("qcom: bootstrap handles {}/{}",grants.len(),dross_abi::MSG_HANDLES);
     let (producer,consumer)=ChannelEnd::pair();
     producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
     text.push_str("@hardware/qcom-platform\n");

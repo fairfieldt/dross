@@ -88,6 +88,25 @@ fn a_server_on_the_modems_own_node_zero_is_kept() {
     assert_eq!(router.stray(), 0, "nothing above is traffic to be walked past");
 }
 
+/// The first boot that printed these counts - gps-gate-2 - showed that all 24
+/// of its strays were kind 6, a client-withdrawal broadcast, and that nothing
+/// else was left. Routine traffic and unknown traffic cannot share one number,
+/// or the number stops meaning "look at this".
+#[test]
+fn a_client_withdrawal_broadcast_is_expected_and_not_a_stray() {
+    let mut router = Router::new(HOST).unwrap();
+    router.begin().unwrap();
+    for _ in 0..24 {
+        let bytes = control(MODEM, 6, [6, 1, 0, 0, 0]);
+        let routed = router.route(&bytes).unwrap();
+        assert_eq!(routed.event, Event::None);
+        assert!(routed.transmit.is_empty(), "a record about someone else's client earns no reply from us");
+    }
+    assert_eq!(router.del_client(), 24);
+    assert_eq!(router.stray(), 0, "a kind that is known is not a kind that cannot be named");
+    assert!(router.last_stray().is_none());
+}
+
 /// HELLO answered, and the modem's services announced. Returns a router with the
 /// location service and the Wi-Fi service known, and nothing else done.
 fn joined() -> Router {

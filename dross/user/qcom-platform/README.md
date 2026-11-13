@@ -43,6 +43,10 @@ outside the currently implemented kernel profiles.
 | `resource/qcom-bt-power` | Exact kernel profile 8: Bluetooth UART (GENI engine 6) controller clock votes and the L7A/L17A/L25A words Wi-Fi votes (`src/bt.rs`); the lease authorizes UART_ATTACH/LINE/SEND/RECV; needs the stock UART and `bt_wcn3990` nodes in the handed tree |
 | `resource/qcom-ufs-regs` | Scoped standard controller range; driver acquires kernel lease first |
 | `resource/qcom-ufs-dma` and group/granule values | Isolated apps-SMMU authority; kernel checks actual caller lease and fresh handoff state |
+| `resource/qcom-usb-power` | Kernel USB device-mode profile 7 (`usb.rs`): rails, SN11, GDSC, resets, rates, branches |
+| `resource/qcom-usb-core`, `-qscratch`, `-phy` | DWC3, wrapper and QUSB2 pages; the kernel maps them only for the USB lease holder |
+| `resource/qcom-usb-dma` and group value | The DWC3's private Apps SMMU bank (stream 0x740); lease holder and a halted core only |
+| `qcom-usb-phy-seq` | The handed tree's QUSB2 init sequence, one of the two stock ones |
 
 Physical inventory established command DB0x85fe0000+3520, RSCv1.1/config80008104,
 UFS CAP1587031f/VER210/HCE1/HCS10f, transferRUN1 with empty doorbells, and

@@ -14,6 +14,7 @@ mod qcom_adsp_power;
 pub(crate) mod qcom_adsp_prepare;
 pub(crate) mod qcom_adsp_start;
 mod qcom_speaker_amp;
+mod qcom_usb_power;
 pub(crate) mod qcom_bt_uart;
 mod qcom_adsp_irqs;
 mod qcom_mss_assign;
@@ -26,6 +27,7 @@ pub(crate) fn adsp_inventory_acquire(authority: &crate::resource::Resource) -> R
 pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
     qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
 }
+pub(crate) mod qcom_pmic;
 mod qcom_mss_staging;
 mod qcom_mss_session;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;

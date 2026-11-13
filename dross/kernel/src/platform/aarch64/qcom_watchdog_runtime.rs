@@ -32,6 +32,8 @@ const WLFW_DISCOVERY_BUDGET_NS: u64 = 10_000_000_000;
 const WLFW_DISCOVERY_MIN_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
+/// One step of a bounded wait for a key press; same shape and pet window as a touch poll.
+const KEY_WAIT_BUDGET_NS: u64 = 1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
 // A person needs far more than the 18 s bite to answer an on-screen prompt, and
 // a modem location session runs for minutes. WATCHDOG.md allows only the owner
@@ -61,6 +63,14 @@ const MODEM_SERVE_BUDGET_NS: u64 = 1_000_000_000;
 /// refused above it, so a mistaken build cannot run the phone's modem for an
 /// hour with the watchdog fed.
 pub(super) const MODEM_SESSION_MAX_NS: u64 = 1_800_000_000_000;
+/// One step of a USB session: the kernel reads the controller's DSTS and pets
+/// only if the core runs, the link is on and the host's start-of-frame number
+/// moves (`qcom_usb_power::link_live`). The step takes well under a millisecond;
+/// the budget is the modem step's.
+const USB_SESSION_BUDGET_NS: u64 = 1_000_000_000;
+/// A USB session may be asked for at most this long (10 min, the coordinator's
+/// cap until the user raises it). The image's `/chosen` value is refused above it.
+pub(super) const USB_SESSION_MAX_NS: u64 = 600_000_000_000;
 // Counter ticks a fresh reset may show beyond the time since the pet.
 const PET_SLACK_TICKS: u64 = 64;
 // WLAN start-up after FW_READY (copy engines, HTC, WMI) needs more than what is
@@ -88,8 +98,10 @@ enum Kind {
     TouchDiscover,
     TouchConfigure,
     TouchPoll,
+    KeyWait,
     WlanStart,
     ModemServe,
+    UsbSession,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -122,6 +134,9 @@ struct Core<R> {
     /// serve step ran. Zero and `None` mean no session was ever allowed.
     modem_span: u64,
     modem_origin: Option<u64>,
+    /// The same for a USB session.
+    usb_span: u64,
+    usb_origin: Option<u64>,
     last_now: u64,
     last_counter: u32,
     epoch: u64,
@@ -164,6 +179,8 @@ impl<R: Registers> Core<R> {
             pet_span: 0,
             modem_span: 0,
             modem_origin: None,
+            usb_span: 0,
+            usb_origin: None,
             last_now: now,
             last_counter: snapshot.counter(),
             epoch,
@@ -257,17 +274,19 @@ impl<R: Registers> Core<R> {
         // must never pet, has not begun - a modem serve step for the session
         // length from its own first step, and nothing else at all.
         let (after, span) = match kind {
-            Kind::TouchPoll => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
+            Kind::TouchPoll | Kind::KeyWait => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
             Kind::WlfwDiscovery => {
                 (0, if self.wlan_start_used { 0 } else { TOUCH_PET_SPAN_NS })
             }
             Kind::ModemServe => (PET_AFTER_NS, self.modem_span),
+            Kind::UsbSession => (PET_AFTER_NS, self.usb_span),
             _ => (0, 0),
         };
         self.pet_after = after;
         self.pet_span = span;
         self.pet_origin = match kind {
             Kind::ModemServe => *self.modem_origin.get_or_insert(now),
+            Kind::UsbSession => *self.usb_origin.get_or_insert(now),
             _ => self.origin,
         };
         Ok(ticket)
@@ -315,6 +334,25 @@ impl<R: Registers> Core<R> {
         }
         let remaining = self.health(now)?;
         self.reserve(Kind::ModemServe, now, MODEM_SERVE_BUDGET_NS, remaining)
+    }
+    /// A USB session's length, asked for once when the USB lease is taken, from
+    /// the value the image carries. As for the modem: never twice, never above the cap.
+    fn allow_usb_session(&mut self, span_ns: u64) -> Result<(), Error> {
+        if span_ns == 0 || span_ns > USB_SESSION_MAX_NS || self.usb_span != 0 || self.usb_origin.is_some() {
+            return Err(Error::InvalidArgs);
+        }
+        self.usb_span = span_ns;
+        Ok(())
+    }
+    fn borrow_usb_session(&mut self, now: u64) -> Result<Ticket, Error> {
+        if self.usb_span == 0 || !self.ready {
+            return Err(Error::NotSupported);
+        }
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        self.reserve(Kind::UsbSession, now, USB_SESSION_BUDGET_NS, remaining)
     }
     fn borrow(&mut self, kind: Kind, now: u64, budget: u64) -> Result<Ticket, Error> {
         if !self.ready {
@@ -427,6 +465,13 @@ impl<R: Registers> Core<R> {
         Ok(())
     }
     fn complete(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        self.finish(ticket, now, true)
+    }
+    /// `complete` for a step whose progress test failed: custody returns, nothing pets.
+    fn complete_without_progress(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        self.finish(ticket, now, false)
+    }
+    fn finish(&mut self, ticket: Ticket, now: u64, progressed: bool) -> Result<(), Error> {
         if self.active != Some(ticket) || ticket.epoch != self.epoch {
             return self.fail(Error::AccessDenied);
         }
@@ -438,7 +483,9 @@ impl<R: Registers> Core<R> {
         // no ENABLE write or disarm. Only the kind in flight may pet, and only
         // under the one rule in `pet_now`; a kind with no pet window returns
         // without touching the hardware.
-        self.pet_now(now)?;
+        if progressed {
+            self.pet_now(now)?;
+        }
         self.active = None;
         Ok(())
     }
@@ -537,6 +584,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
     let Some(admission) = admit(fdt)? else {
         return Ok(false);
     };
+    let modem_session = modem_session_ms(fdt)?;
     {
         let mut slot = BOOT.lock();
         if !matches!(*slot, Slot::Empty) {
@@ -632,7 +680,24 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
     })
     .map_err(|_| "finite guard activation")?;
     crate::println!("qcom-probe-guard: armed fixed15/18; only completed touch polls pet, for 60 s");
+    if let Some(ms) = modem_session {
+        with_core(|core| core.allow_modem_service(ms * 1_000_000)).map_err(|_| "modem session admission")?;
+        crate::println!("qcom-probe-guard: modem serve steps may pet for {} s", ms / 1000);
+    }
     Ok(true)
+}
+/// `dross,modem-session-ms` in /chosen (one u32): how long completed modem serve
+/// steps may pet, from the first step. Absent means MODEM_SERVE is refused.
+fn modem_session_ms(fdt: &fdt::Fdt<'_>) -> Result<Option<u64>, &'static str> {
+    let Some(property) = fdt.find_node("/chosen").and_then(|c| c.property("dross,modem-session-ms")) else {
+        return Ok(None);
+    };
+    let value: [u8; 4] = property.value.try_into().map_err(|_| "malformed modem session length")?;
+    let ms = u64::from(u32::from_be_bytes(value));
+    if ms == 0 || ms * 1_000_000 > MODEM_SESSION_MAX_NS {
+        return Err("modem session length out of range");
+    }
+    Ok(Some(ms))
 }
 fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T, Error> {
     let mut slot = BOOT.lock();
@@ -677,6 +742,12 @@ impl FiniteGuard {
         self.completed = true;
         Ok(())
     }
+    /// Healthy completion of a step that proved no progress: no pet.
+    pub(super) fn complete_without_progress(&mut self) -> Result<(), Error> {
+        with_core(|core| core.complete_without_progress(self.ticket, crate::time::now_ns()))?;
+        self.completed = true;
+        Ok(())
+    }
 }
 impl Drop for FiniteGuard {
     fn drop(&mut self) {
@@ -697,6 +768,7 @@ fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGu
         super::qcom_power::TOUCH,
         super::qcom_power::TOUCH_COLD,
         super::qcom_power::ADSP,
+        super::qcom_power::USB,
         super::qcom_power::BT,
     ].contains(&profile) {
         return Err(Error::InvalidArgs);
@@ -777,6 +849,11 @@ pub(super) fn borrow_wlan_start() -> Result<FiniteGuard, Error> {
 pub(super) fn borrow_rmtfs_snapshot()->Result<FiniteGuard,Error>{
     with_core(|c|c.borrow_rmtfs_snapshot(crate::time::now_ns())).map(|ticket|FiniteGuard{ticket,completed:false})
 }
+/// One step of waiting for a key. Pets like a touch poll: not in the first two seconds, only inside the 60 s
+/// from arming, only after the previous pet's reset is proven. No other kind of wait may pet.
+pub(super) fn borrow_key_wait() -> Result<FiniteGuard, Error> {
+    borrow(Kind::KeyWait, KEY_WAIT_BUDGET_NS)
+}
 pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
     borrow(Kind::AdspInventory, ADSP_INVENTORY_BUDGET_NS)
 }
@@ -797,6 +874,23 @@ pub(super) fn allow_modem_service(span_ns: u64) -> Result<(), Error> {
 /// the phone resets within about 24 s, which is the measured stall-to-blank time.
 pub(super) fn borrow_modem_service() -> Result<FiniteGuard, Error> {
     with_core(|core| core.borrow_modem_service(crate::time::now_ns()))
+        .map(|ticket| FiniteGuard { ticket, completed: false })
+}
+
+/// Allow a USB session of `span_ns` for this boot, asked for once when the USB
+/// lease is taken, from the image's `/chosen` value; refused above
+/// [`USB_SESSION_MAX_NS`].
+pub(super) fn allow_usb_session(span_ns: u64) -> Result<(), Error> {
+    with_core(|core| core.allow_usb_session(span_ns))
+}
+
+/// One bounded USB session step. The caller reads the controller and completes
+/// with `complete_after_healthy_operation` only when the host's frames are
+/// proven to be moving, otherwise `complete_without_progress`. The steps pet for
+/// `span_ns` from the first of them and stop after it; if the host goes away,
+/// the cable is pulled or the holder dies, they stop and the phone resets.
+pub(super) fn borrow_usb_session() -> Result<FiniteGuard, Error> {
+    with_core(|core| core.borrow_usb_session(crate::time::now_ns()))
         .map(|ticket| FiniteGuard { ticket, completed: false })
 }
 

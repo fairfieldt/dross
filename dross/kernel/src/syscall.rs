@@ -1788,6 +1788,29 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::USB_SESSION_STEP => {
+            if a.iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            #[cfg(target_arch = "aarch64")]
+            { crate::board::qcom_power::usb_session_step(&p) }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
+        sys::PMIC=>{
+            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::READ)?;
+                crate::board::qcom_pmic::call(&authority,a[1],a[2],a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::PMIC_CONTROL=>{
+            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+                crate::board::qcom_pmic::control(&authority,a[1],a[2],a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
         sys::ADSP_SPEAKER_TONE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
@@ -1891,6 +1914,57 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}
         },
+        // Modem serve step and QRTR client ports on the WLFW session (abi 132-135).
+        sys::MODEM_SERVE | sys::QRTR_OPEN => {
+            if a[2..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let session=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                if n==sys::MODEM_SERVE {
+                    crate::board::qcom_wlfw::modem_serve(&session,&p,a[1])
+                } else {
+                    crate::board::qcom_wlfw::qrtr_open(&session,&p,a[1])
+                }
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_SEND => {
+            if a[4..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,request)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let request=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
+                    (session,request)
+                };
+                crate::board::qcom_wlfw::qrtr_send(&session,&p,a[1],&request,a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::QRTR_RECV => {
+            if a[3..].iter().any(|&n| n != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(target_arch="aarch64")]
+            {
+                let (session,out)={
+                    let t=p.handles.lock();
+                    let session=get_obj!(t,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,WlfwSession,rights::WRITE)?;
+                    let out=get_obj!(t,u32::try_from(a[2]).map_err(|_|Error::BadHandle)?,Memory,rights::WRITE)?;
+                    (session,out)
+                };
+                crate::board::qcom_wlfw::qrtr_receive(&session,&p,a[1],&out)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::WLFW_DISCOVER => {
             let mut inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]
@@ -1970,6 +2044,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 match crate::iommu::platform_power_profile(a[1])? {
                     Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
                     Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
                 return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));

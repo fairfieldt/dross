@@ -211,6 +211,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::RmtfsPublisher => 16,
                         Kind::AdspPrepare => 17,
                         Kind::AdspStart => 18,
+                        Kind::PmicRead => 19,
+                        Kind::PmicControl => 20,
                     },
                 ),
                 _ => (0, 0, 0),

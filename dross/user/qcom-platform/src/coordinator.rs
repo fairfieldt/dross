@@ -15,8 +15,9 @@ pub enum Profile {
     Wcn3990 = 2,
     Touch = 3,
     Adsp = 4,
+    Usb = 5,
     /// Bluetooth UART engine 6 controller votes (phone/plans/bluetooth.md).
-    /// 6, after phone/usb-device's Usb = 5 (state 5 is unused on this branch).
+    /// 6, after Usb = 5.
     Bluetooth = 6,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

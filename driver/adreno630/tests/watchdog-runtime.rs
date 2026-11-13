@@ -79,6 +79,7 @@ mod qcom_power {
     pub const TOUCH: u64 = 4;
     pub const TOUCH_COLD: u64 = 5;
     pub const ADSP: u64 = 6;
+    pub const USB: u64 = 7;
     pub const BT: u64 = 8;
     pub unsafe trait OperationGuard: Send {
         fn deadline(&self) -> u64;

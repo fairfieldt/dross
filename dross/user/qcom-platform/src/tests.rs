@@ -28,6 +28,8 @@ pub(crate) fn database() -> Vec<u8> {
                 ("ldoa17", &[]),
                 ("ldoa25", &[]),
                 ("rfclka2", &[]),
+                ("ldoa12", &[]),
+                ("ldoa24", &[]),
             ],
         ),
         (
@@ -107,6 +109,8 @@ impl Registers for Bus {
             return Err(Error::Mapping);
         }
         self.writes.push((b, o, v));
+        // An RCG's update bit clears once the new configuration has taken (usb.rs).
+        let v = if b == Block::Gcc && (o == usb::MASTER_RCG || o == usb::MOCK_UTMI_RCG) { v & !1 } else { v };
         self.registers.insert((b as u8, o), v);
         if b == Block::Rsc && o == 0xd08 {
             self.registers.insert((1, 0xd04), 0);

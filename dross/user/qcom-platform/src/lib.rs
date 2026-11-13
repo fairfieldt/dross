@@ -22,6 +22,7 @@ pub mod native;
 pub mod rpmh;
 pub mod ufs_handoff;
 pub mod ufs;
+pub mod usb;
 pub mod wlan;
 #[cfg(feature = "native-api")]
 pub mod touch_ipc;

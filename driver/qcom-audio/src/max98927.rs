@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Actual stock MAX98927L register transport: 16-bit BE address, 8-bit value.
 //! `Amplifier`: identity, inherited enable-state reads and muted serial setup.
-//! The tone functions below: the fixed R11 setup table at the lowest gains,
-//! then enable and disable for one short test tone. No DSM or calibration.
+//! The tone functions below: the fixed R11 setup table with the speaker gain
+//! 12 dB under R11, then enable and disable for one short test tone. No DSM or calibration.
 //! The reset GPIO belongs to the kernel's pad owner, not to this module.
 use crate::{Error, Result};
 use core::mem::ManuallyDrop;
@@ -125,8 +125,10 @@ impl<I: I2c, P> Amplifier<I, P> {
 /// values except: the amplifier's PCM transmit (V/I feedback on SD0) stays
 /// disabled and high-Z and the V/I measurement is off, so nothing is captured;
 /// speaker gain is code 1 (+3 dB, R11 "Speaker Volume" lowest non-mute) instead
-/// of 5 (+15 dB) and digital gain code 0 (-16 dB, R11 "Digital Gain" lowest)
-/// instead of 0x38. The flag marks values read back and compared.
+/// of 5 (+15 dB). Digital gain is R11's 0x38 (-2 dB; Linux max98927_probe
+/// writes the same): the listening test tone-listen-1 used code 0 (-16 dB)
+/// with -20 dBFS samples (36 dB under digital full scale into the lowest
+/// speaker gain, 26 dB under R11's gains) and nobody heard it. The flag marks values read back and compared.
 pub const TONE_SETUP: [(u16, u8, bool); 51] = [
     // reg_channel_map[0], mono
     (0x0041, 0x01, false), // Boost_Control_3
@@ -170,7 +172,7 @@ pub const TONE_SETUP: [(u16, u8, bool); 51] = [
     (0x001d, 0xff, true),  // PCM_Tx_HiZ_Control_B
     (0x003e, 0x00, true),  // Measurement_enables (R11 0x03): V/I sense off
     (0x0035, 0x00, true),  // PDM_Rx_Enable
-    (0x0036, 0x00, true),  // AMP_volume_control (R11 0x38): -16 dB
+    (0x0036, 0x38, true),  // AMP_volume_control: -2 dB, as R11
     (0x0037, 0x33, false), // AMP_DSP_Config
     (0x0039, 0x01, false), // DRE_Control
     (0x003c, 0x01, true),  // Speaker_Gain (R11 0x05): +3 dB
@@ -192,13 +194,24 @@ pub const TONE_SERIAL: [(u16, u8, u8); 5] =
     [(0x0020, 0xfc, 0x40), (0x0021, 0x03, 0x00), (0x0022, 0x0f, 0x02), (0x0023, 0x0f, 0x08), (0x0024, 0xff, 0x88)];
 pub const SPEAKER_GAIN: u16 = 0x003c;
 pub const DIGITAL_GAIN: u16 = 0x0036;
+/// OUTPUT CAP, until speaker protection (the board's DSM profile) exists:
+/// these two codes are the loudest the amplifier may be set to, with the
+/// tone's PEAK (-12 dBFS, tone::MAX_PEAK) as the loudest signal. `write` and
+/// the kernel's bus fence refuse anything above them, and TONE_SETUP is checked
+/// against them at compile time. Raising any of the three needs a new
+/// measurement under results/oneplus-6/port-20261111/audio/: tone-diag-1/reading.md
+/// (the user heard 5 s at -12 dBFS with these codes; tone-listen-1 at -20 dBFS
+/// with digital code 0 was not heard) and audio2-source-comparison-1.json
+/// (digital 0x38 is Linux max98927_probe and R11 reg_common_map; speaker +3 dB
+/// instead of their +15 dB on purpose).
 pub const SPEAKER_GAIN_CODE: u8 = 0x01;
-pub const DIGITAL_GAIN_CODE: u8 = 0x00;
+pub const DIGITAL_GAIN_CODE: u8 = 0x38;
 
 /// Whether `(register, value)` is a write the tone path makes. The kernel's
 /// bus fence refuses every other three-byte write.
 pub fn tone_write_allowed(register: u16, value: u8) -> bool {
-    TONE_SETUP.iter().any(|&(r, v, _)| (r, v) == (register, value))
+    within_cap(register, value)
+        && TONE_SETUP.iter().any(|&(r, v, _)| (r, v) == (register, value))
         || (register, value) == BROWNOUT_ENABLES
         || TONE_SERIAL.iter().any(|&(r, m, v)| r == register && value & m == v)
         || ([AMPLIFIER, GLOBAL].contains(&register) && value & !1 == 0)
@@ -219,7 +232,25 @@ fn read(bus: &mut impl I2c, register: u16) -> Result<u8> {
     bus.write_read(ADDRESS, &register.to_be_bytes(), &mut value)?;
     Ok(value[0])
 }
+/// Whether a write of `value` to `register` stays inside the output cap.
+pub const fn within_cap(register: u16, value: u8) -> bool {
+    match register {
+        SPEAKER_GAIN => value <= SPEAKER_GAIN_CODE,
+        DIGITAL_GAIN => value <= DIGITAL_GAIN_CODE,
+        _ => true,
+    }
+}
+const _: () = {
+    let mut i = 0;
+    while i < TONE_SETUP.len() {
+        assert!(within_cap(TONE_SETUP[i].0, TONE_SETUP[i].1));
+        i += 1;
+    }
+};
 fn write(bus: &mut impl I2c, register: u16, value: u8) -> Result<()> {
+    if !within_cap(register, value) {
+        return Err(Error::Invalid);
+    }
     let [hi, lo] = register.to_be_bytes();
     bus.write(ADDRESS, &[hi, lo, value])?;
     Ok(())
@@ -227,7 +258,7 @@ fn write(bus: &mut impl I2c, register: u16, value: u8) -> Result<()> {
 fn both_disabled(bus: &mut impl I2c) -> Result<bool> {
     Ok(read(bus, GLOBAL)? & 1 == 0 && read(bus, AMPLIFIER)? & 1 == 0)
 }
-fn gains_lowest(bus: &mut impl I2c) -> Result<()> {
+fn gains_expected(bus: &mut impl I2c) -> Result<()> {
     if read(bus, SPEAKER_GAIN)? & 7 != SPEAKER_GAIN_CODE || read(bus, DIGITAL_GAIN)? & 0x7f != DIGITAL_GAIN_CODE {
         return Err(Error::Readback);
     }
@@ -258,32 +289,32 @@ pub fn prepare_tone(bus: &mut impl I2c) -> Result<u8> {
             return Err(Error::Readback);
         }
     }
-    gains_lowest(bus)?;
+    gains_expected(bus)?;
     if !both_disabled(bus)? {
         return Err(Error::Active);
     }
     Ok(revision)
 }
 /// R11 max98927_stream_mute(unmute), mono, after checking the gains are
-/// still the lowest codes: SPK_EN then GLOBAL_EN by regmap_update_bits. R11
+/// still the tone codes: SPK_EN then GLOBAL_EN by regmap_update_bits. R11
 /// and Linux use a cached regmap in which neither register is volatile, so
 /// each is read at most once, before its write, and never right after the
 /// amplifier powers up; this does the same. `enabled` checks afterwards.
 pub fn enable(bus: &mut impl I2c) -> Result<()> {
-    gains_lowest(bus)?;
+    gains_expected(bus)?;
     for register in [AMPLIFIER, GLOBAL] {
         let old = read(bus, register)?;
         write(bus, register, old | 1)?;
     }
     Ok(())
 }
-/// Both enables set and the gains still the lowest codes, read back after
+/// Both enables set and the gains still the tone codes, read back after
 /// the caller's power-up wait.
 pub fn enabled(bus: &mut impl I2c) -> Result<()> {
     if read(bus, GLOBAL)? & 1 != 1 || read(bus, AMPLIFIER)? & 1 != 1 {
         return Err(Error::Readback);
     }
-    gains_lowest(bus)
+    gains_expected(bus)
 }
 /// Interrupt_Raw_1..3.
 pub fn raw_status(bus: &mut impl I2c) -> Result<[u8; 3]> {
@@ -343,4 +374,33 @@ pub fn disable(bus: &mut impl I2c) -> Result<()> {
         return Err(Error::Active);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    #[derive(Default)]
+    struct Log(Vec<Vec<u8>>);
+    impl I2c for Log {
+        fn write(&mut self, _: u8, bytes: &[u8]) -> qcom_geni::Result<()> {
+            self.0.push(bytes.to_vec());
+            Ok(())
+        }
+        fn write_read(&mut self, _: u8, _: &[u8], _: &mut [u8]) -> qcom_geni::Result<()> {
+            Ok(())
+        }
+    }
+    /// The output cap is enforced at the register write itself, not only by the
+    /// kernel's fence: results/oneplus-6/port-20261111/audio/tone-diag-1/reading.md.
+    #[test]
+    fn write_refuses_gains_above_the_cap() {
+        let mut bus = Log::default();
+        assert_eq!(write(&mut bus, DIGITAL_GAIN, 0x39), Err(Error::Invalid));
+        assert_eq!(write(&mut bus, DIGITAL_GAIN, 0x7f), Err(Error::Invalid));
+        assert_eq!(write(&mut bus, SPEAKER_GAIN, 0x05), Err(Error::Invalid));
+        assert!(bus.0.is_empty());
+        write(&mut bus, DIGITAL_GAIN, 0x38).unwrap();
+        write(&mut bus, SPEAKER_GAIN, 0x01).unwrap();
+        assert_eq!(bus.0, [vec![0x00, 0x36, 0x38], vec![0x00, 0x3c, 0x01]]);
+    }
 }

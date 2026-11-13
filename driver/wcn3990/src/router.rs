@@ -186,6 +186,14 @@ pub struct Router {
     last_stray: Option<Stray>,
     /// Datagrams aimed at a port we do not hold, which the caller routes itself.
     refused: u64,
+    /// Name-service records that say a client went away, kind 6. The modem
+    /// broadcasts these for every client on the link, including ones that were
+    /// never ours, and there is nothing to route. The first boot that printed
+    /// the counts - results/oneplus-6/port-20261111/gps-gate-2 - showed 24 of
+    /// 24 strays were exactly this: kind 6, n=20, control to control. A count
+    /// of what is expected has to be kept apart from a count of what is not, so
+    /// `stray` is now only kinds this router cannot name.
+    del_client: u64,
     /// A partial or unknown publication: the session is over until reset.
     faulted: bool,
 }
@@ -206,15 +214,18 @@ impl Router {
             stray: 0,
             last_stray: None,
             refused: 0,
+            del_client: 0,
             faulted: false,
         })
     }
     pub fn link(&self) -> Link {
         self.link
     }
-    /// Well-formed frames this router ignored. A long run that reports a large
-    /// number is seeing traffic it does not understand, which is worth knowing
-    /// before a session is called healthy.
+    /// Well-formed frames whose record kind this router cannot name. A long run
+    /// that reports a large number is seeing traffic it does not understand,
+    /// which is worth knowing before a session is called healthy. Traffic that
+    /// is understood and simply not ours is counted elsewhere, so that a
+    /// non-zero `stray` always means "look at this".
     pub fn stray(&self) -> u64 {
         self.stray
     }
@@ -234,6 +245,11 @@ impl Router {
     /// so the count is the only trace that a frame was aimed somewhere else.
     pub fn refused(&self) -> u64 {
         self.refused
+    }
+    /// Client-withdrawal broadcasts, which are expected traffic and are not
+    /// counted as stray. See the field.
+    pub fn del_client(&self) -> u64 {
+        self.del_client
     }
     pub fn node(&self) -> Option<u32> {
         self.node
@@ -526,6 +542,15 @@ impl Router {
                     out.event = Event::Withdrawal(*first);
                 }
             }
+            // A client went away: a name-service record about a peer that holds
+            // no port we know, so there is nothing to route, and one arrives for
+            // every client on the link whether it was ours or not. Kept apart
+            // from `stray` because this is what a working link does, and a
+            // number that counts routine traffic cannot point at the traffic
+            // that is not routine. See the field for the boot that showed it.
+            6 => {
+                self.del_client += 1;
+            }
             _ => {
                 self.left_alone(packet);
             }
@@ -599,6 +624,7 @@ impl Router {
         self.stray = 0;
         self.last_stray = None;
         self.refused = 0;
+        self.del_client = 0;
         self.faulted = false;
     }
     /// A partial or unknown publication. Nothing may be sent until a reset.
