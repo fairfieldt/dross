@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod otp;
+pub mod owner;
 pub mod transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

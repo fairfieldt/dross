@@ -47,10 +47,8 @@ apple-pinctrl = { path = "../apple-pinctrl", default-features = false }
 apple-smc = { path = "../apple-smc", default-features = false }
 apple-wifi = { path = "../../../driver/apple-wifi" }
 apple-bluetooth = { path = "../../../driver/apple-bluetooth" }
-bt-host = { path = "../../../driver/bt-host" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 oscar-wifi-control = { path = "../wifi-control" }
-oscar-bluetooth-control = { path = "../bluetooth-control" }
 powerd = { path = "../powerd", default-features = false }
 
 [[bin]]

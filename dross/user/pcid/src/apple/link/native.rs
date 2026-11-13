@@ -118,7 +118,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "btfirmware" | "btservices"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services" | "bluetooth"
                     | "power-participant"
             )
         })
@@ -132,21 +132,11 @@ const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), (
 /// The Wi-Fi function's MSI: AIC source of the first PCIe MSI vector.
 const WIFI_IRQ: u32 = 793;
 /// Handles in the link capsule: the cold-link pages, the Wi-Fi windows and the Wi-Fi interrupt.
-const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1 + BT_WINDOWS.len();
-/// Bluetooth's writable ECAM page and room for its two BARs, after the Wi-Fi interrupt.
-const BT_WINDOWS: [(&str, u64, u64); 3] =
-    [("btcfg", 0x690101000, 0x1000), ("btbar2", 0x6c2000000, 0x1000000), ("btbar0", 0x6c3000000, 0x100000)];
-/// Per-device values the loader may or may not supply.
-const OPTIONAL_VALUES: [&str; 5] = ["wifi-mac", "wifi-cal", "bt-addr", "bt-cal", "bt-bf-cal"];
+const LINK_HANDLES: usize = link::WINDOWS.len() + WIFI_WINDOWS.len() + 1;
 fn link_descriptor(meta: &Bootstrap) -> bool {
     meta.handles.len() == LINK_HANDLES
-        && meta.values.len() - meta.values.iter().filter(|(n, _)| OPTIONAL_VALUES.contains(&n.as_str())).count()
-            == 19 + 2 * WIFI_WINDOWS.len() + 1 + 2 * BT_WINDOWS.len()
-        && BT_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
-            meta.handles[link::WINDOWS.len() + WIFI_WINDOWS.len() + 1 + i].0 == *name
-                && meta.value_u64(&format!("{name}-base")) == Some(*base)
-                && meta.value_u64(&format!("{name}-size")) == Some(*size)
-        })
+        && meta.values.len() - meta.values.iter().filter(|(n, _)| n == "wifi-mac" || n == "wifi-cal").count()
+            == 19 + 2 * WIFI_WINDOWS.len() + 1
         && meta.handles[link::WINDOWS.len() + WIFI_WINDOWS.len()].0 == "wifi-irq"
         && meta.value_u64("wifi-irq") == Some(WIFI_IRQ as u64)
         && WIFI_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
@@ -325,8 +315,8 @@ pub struct Seed {
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
-    pub bt_firmware: Option<OwnedHandle>,
-    pub bt_services: Option<OwnedHandle>,
+    /// The channel to the Bluetooth process (`apple_bluetooth::owner`).
+    pub bluetooth: Option<OwnedHandle>,
     /// powerd's suspend participant channel (quiesce/resume).
     pub power: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
@@ -522,7 +512,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=13) {
+        if !matches!(seed.handle_count(), 5..=12) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -569,13 +559,8 @@ impl Seed {
             } else {
                 None
             },
-            bt_firmware: if meta.handle("btfirmware").is_some() {
-                Some(take(&mut seed, &meta, "btfirmware")?)
-            } else {
-                None
-            },
-            bt_services: if meta.handle("btservices").is_some() {
-                Some(take(&mut seed, &meta, "btservices")?)
+            bluetooth: if meta.handle("bluetooth").is_some() {
+                Some(take(&mut seed, &meta, "bluetooth")?)
             } else {
                 None
             },
@@ -632,13 +617,7 @@ pub struct Native<P> {
     power: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
-    bt_firmware: Option<OwnedHandle>,
-    bt_services: Option<OwnedHandle>,
-    bt_windows: Vec<OwnedHandle>,
-    /// Loader Bluetooth address and calibration from the device tree, if present.
-    bt_address: Option<[u8; 6]>,
-    bt_cal: Option<Vec<u8>>,
-    bt_bf_cal: Option<Vec<u8>>,
+    bluetooth: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
     wifi_cal: Option<Vec<u8>>,
@@ -659,8 +638,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
-            bt_firmware,
-            bt_services,
+            bluetooth,
             power,
             mode,
         } = seed;
@@ -716,10 +694,6 @@ impl<P: PinCtrl> Native<P> {
             wifi_windows.push(take(&mut message, &meta, name)?);
         }
         let wifi_irq = Some(take(&mut message, &meta, "wifi-irq")?);
-        let mut bt_windows = Vec::new();
-        for (name, _, _) in BT_WINDOWS {
-            bt_windows.push(take(&mut message, &meta, name)?);
-        }
         println!(
             "apple-pcie-link: radio PWREN DT binding={} power domains={}; pinned J413 source profile, no synthesized DT binding",
             meta.value_u64("radio-power-dtb-binding").unwrap(),
@@ -747,12 +721,7 @@ impl<P: PinCtrl> Native<P> {
             power,
             wifi_windows,
             wifi_irq,
-            bt_firmware,
-            bt_services,
-            bt_windows,
-            bt_address: meta.value("bt-addr").and_then(unhex).and_then(|v| v.try_into().ok()),
-            bt_cal: meta.value("bt-cal").and_then(unhex),
-            bt_bf_cal: meta.value("bt-bf-cal").and_then(unhex),
+            bluetooth,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {

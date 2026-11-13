@@ -57,10 +57,14 @@ WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @
 WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
                 '@wifiethernet=ethernet @wifistore=store @wifiadmin=services')
-# Bluetooth is the same chip's second PCIe function, so the Wi-Fi owner runs it when given its firmware.
-BLUETOOTH_FIRMWARE = ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware @btadmin=btservices'
-# It serves the shared Bluetooth control API; the launcher's view of it is `bluetooth`.
-BLUETOOTH_CHANNELS = ['channel btadmin', 'channel btui']
+# Bluetooth is the same chip's second PCIe function, driven by its own process so that a fault there
+# cannot stop Wi-Fi. It asks the Wi-Fi owner, over `btowner`, for what only the owner may do (the DMA
+# mapping, the root port, chip power), and serves the shared Bluetooth control API; the launcher's view
+# of that is `bluetooth`.
+BLUETOOTH_OWNER = ' @btowner=bluetooth'
+BLUETOOTH_SERVICE = ('native apple-bluetoothd @hardware/apple-bluetooth=hardware @btowner=owner '
+                     '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services')
+BLUETOOTH_CHANNELS = ['channel btowner', 'channel btadmin', 'channel btui']
 BLUETOOTH_BROKER = ' @btadmin=admin/bluetooth @btui=view/btui %rules/btui=bluetooth/control:bluetooth'
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
@@ -147,7 +151,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += WIFI_NETD_LINK
         if line.startswith('native oscar-session '):
             if wifi:
-                result.append(WIFI_SERVICE + (BLUETOOTH_FIRMWARE if bluetooth else ''))
+                if bluetooth:
+                    # First, so its DMA region is waiting when the owner starts.
+                    result.append(BLUETOOTH_SERVICE)
+                result.append(WIFI_SERVICE + (BLUETOOTH_OWNER if bluetooth else ''))
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
                 result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
@@ -302,6 +309,9 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+        if args.bluetooth:
+            subprocess.run(build + ['-p', 'apple-bluetoothd'], cwd=ROOT, check=True)
+            services.append('apple-bluetoothd')
         if args.bluetooth_check:
             subprocess.run(build + ['-p', 'oscar-bluetooth-control', '--features', 'native', '--bin', 'bluetooth-control-check'],
                            cwd=ROOT, check=True)

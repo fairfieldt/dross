@@ -31,20 +31,33 @@ cargo check --lib --target aarch64-unknown-none --target-dir ../../target/apple-
 
 ## On hallow
 
-The hardware owner is `apple-pcie-link %mode=wifi` given a `btfirmware` module
-(`dross/user/pcid/src/apple/link/native_bluetooth.rs`). It maps a 2 MiB DMA
-region at IOVA `0x400000` before either function may master the bus, and once
-Wi-Fi's firmware is up it resets the Bluetooth function, places BAR2 at bus
-`0xc2000000` and BAR0 at `0xc3000000`, raises the root port's memory limit to
-cover them, routes requester 01:00.1 to DART stream 0 and starts a thread that
-runs this transport, `bt-host` and the `bluetooth/control` service. Wi-Fi does
-not depend on any of it: a Bluetooth failure is logged and Wi-Fi carries on.
+Bluetooth runs in its own process, `apple-bluetoothd`
+(`dross/user/apple-bluetoothd`), so a fault on its BARs ends that process only
+and Wi-Fi, on the same chip, carries on. The kernel gives it its own capsule
+(`hardware/apple-bluetooth`): the function's ECAM page, room for its BARs, and
+the loader's address and calibration from the device tree's `bluetooth@0,1`
+node.
+
+The DART domain, the root port and the chip's power belong to the Wi-Fi owner,
+`apple-pcie-link %mode=wifi`. The two talk over one channel (`src/owner.rs`):
+
+1. `apple-bluetoothd` allocates a 2 MiB DMA region and sends its handle. The
+   owner maps it at IOVA `0x400000` before either function may master the bus,
+   and keeps the handle, so the region outlives the Bluetooth process.
+2. Once Wi-Fi's firmware is up, the owner raises the root port's memory limit
+   to cover Bluetooth's BARs, routes requester 01:00.1 to DART stream 0 and
+   says go.
+3. `apple-bluetoothd` resets its function, places BAR2 at bus `0xc2000000` and
+   BAR0 at `0xc3000000`, and runs this transport, `bt-host` and the
+   `bluetooth/control` service.
+4. Before the chip loses power the owner asks it to stop; it turns bus
+   mastering off and answers, and starts again from the firmware boot when the
+   owner says power is back.
 
 Firmware comes from macOS's own files and stays out of git.
 `dross/aarch64/apple/bluetooth_firmware.py` packs the Hokkaido (J413), stepping
 C2, USI pair from `/usr/share/firmware/bluetooth` and records their hashes in
-the image manifest. The device address and both calibration blobs come from
-the device tree's `bluetooth@0,1` node, which m1n1 fills in.
+the image manifest.
 
 ```sh
 cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \

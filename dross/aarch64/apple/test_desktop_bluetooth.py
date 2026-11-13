@@ -44,16 +44,22 @@ def owner(**options):
 
 class Bluetooth(unittest.TestCase):
     def test_owner_gets_the_firmware_only_with_bluetooth(self):
-        self.assertNotIn('btfirmware', owner(wifi=True))
-        with_bluetooth = owner(wifi=True, bluetooth=True)
-        self.assertEqual(with_bluetooth, owner(wifi=True)
-                         + ' @/usr/lib/dross/firmware/bluetooth-4387.bin=btfirmware @btadmin=btservices')
+        self.assertNotIn('bluetooth', owner(wifi=True))
+        # The Wi-Fi owner gets only the channel; the firmware and the service belong to Bluetooth's own process.
+        self.assertEqual(owner(wifi=True, bluetooth=True), owner(wifi=True) + ' @btowner=bluetooth')
+        text = configure(wifi=True, bluetooth=True)
+        daemon = line(text, 'native apple-bluetoothd ')
+        self.assertEqual(daemon.split()[2:], ['@hardware/apple-bluetooth=hardware', '@btowner=owner',
+                                              '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware', '@btadmin=services'])
+        lines = text.splitlines()
+        self.assertEqual(lines.index(daemon) + 1, lines.index(line(text, 'native apple-pcie-link ')))
 
     def test_service_reaches_the_launcher_and_the_check_through_the_broker(self):
         plain = configure(wifi=True)
         self.assertNotIn('bluetooth', plain)
+        self.assertNotIn('channel bt', plain)
         text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
-        for channel in ('btadmin', 'btui', 'btcheck'):
+        for channel in ('btowner', 'btadmin', 'btui', 'btcheck'):
             self.assertIn(f'channel {channel}\n', text)
         broker = line(text, 'broker ')
         for word in ('@btadmin=admin/bluetooth', '@btui=view/btui', '%rules/btui=bluetooth/control:bluetooth',

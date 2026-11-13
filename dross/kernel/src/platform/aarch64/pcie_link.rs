@@ -83,8 +83,36 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: 793, size: 1 })),
         rights::READ | rights::WRITE | rights::TRANSFER,
     ));
-    // Bluetooth (01:00.1): its ECAM page writable for the Bluetooth driver (the cold-link sequence keeps its
-    // own read-only view), and room for its BARs above the Wi-Fi ones (bus c2000000 and c3000000).
+    // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
+    // calibration for the firmware, hex-encoded.
+    if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/wifi@0,0") {
+        for (property, name) in [("local-mac-address", "wifi-mac"), ("brcm,cal-blob", "wifi-cal")] {
+            if let Some(value) = node.property(property).map(|p| p.value).filter(|v| !v.is_empty() && v.len() <= 8192) {
+                description.push_str(name);
+                description.push(' ');
+                for b in value {
+                    description.push_str(&format!("{b:02x}"));
+                }
+                description.push('\n');
+            }
+        }
+    }
+    let (producer, consumer) = ChannelEnd::pair();
+    producer
+        .write(Message::new(description.into_bytes(), grants))
+        .unwrap_or_else(|_| panic!("Apple PCIe link bootstrap descriptor"));
+    text.push_str("@hardware/apple-pcie-link\n");
+    handles.push(Entry::new(Object::Channel(consumer)));
+    bluetooth(tree, text, handles);
+}
+
+/// The Bluetooth function (01:00.1) for its own driver process: its ECAM page writable (the cold-link
+/// sequence keeps its own read-only view), room for its BARs above Wi-Fi's (bus c2000000 and
+/// c3000000), and the loader's address and calibration (m1n1 dt_set_bluetooth). The DART domain, the
+/// root port and the chip's power stay with the link owner.
+fn bluetooth(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let mut description = String::new();
+    let mut grants = Vec::new();
     for (name, base, size, posted) in [
         ("btcfg", 0x690101000u64, 0x1000u64, false),
         ("btbar2", 0x6c2000000, 0x1000000, true),
@@ -101,21 +129,6 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
             rights::READ | rights::WRITE | rights::TRANSFER,
         ));
     }
-    // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
-    // calibration for the firmware, hex-encoded.
-    if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/wifi@0,0") {
-        for (property, name) in [("local-mac-address", "wifi-mac"), ("brcm,cal-blob", "wifi-cal")] {
-            if let Some(value) = node.property(property).map(|p| p.value).filter(|v| !v.is_empty() && v.len() <= 8192) {
-                description.push_str(name);
-                description.push(' ');
-                for b in value {
-                    description.push_str(&format!("{b:02x}"));
-                }
-                description.push('\n');
-            }
-        }
-    }
-    // The loader's Bluetooth data (m1n1 dt_set_bluetooth): address and calibration.
     if let Some(node) = tree.find_node("/soc/pcie@690000000/pci@0,0/bluetooth@0,1") {
         for (property, name) in [
             ("local-bd-address", "bt-addr"),
@@ -135,7 +148,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     let (producer, consumer) = ChannelEnd::pair();
     producer
         .write(Message::new(description.into_bytes(), grants))
-        .unwrap_or_else(|_| panic!("Apple PCIe link bootstrap descriptor"));
-    text.push_str("@hardware/apple-pcie-link\n");
+        .unwrap_or_else(|_| panic!("Apple Bluetooth bootstrap descriptor"));
+    text.push_str("@hardware/apple-bluetooth\n");
     handles.push(Entry::new(Object::Channel(consumer)));
 }
