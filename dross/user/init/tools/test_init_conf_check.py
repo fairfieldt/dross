@@ -84,6 +84,22 @@ class Capacities(unittest.TestCase):
         for line in ('service apple-dcpd\n', 'service apple-dcpd %shipped=/tmp/services/dcp\n'):
             self.assertEqual(checker.check(HALLOW.replace(ready, line + ready)), [])
 
+    def test_a_unix_service_on_a_disk_comes_after_the_disk_is_ready(self):
+        # logd's directory is on the data disk: started before fsd is ready, its first start finds no disk.
+        line = 'service /usr/bin/logd %unix=1 /disk/dross-m2/log\n'
+        ready = 'require fsready 60000 7265616479\n'
+        errors = checker.check(HALLOW.replace(ready, line + ready))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn('argument /disk/dross-m2/log may be on the disk mounted at /disk', errors[0])
+        self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
+        # Without %unix=1 the arguments are not a Unix program's, and init passes them to no one.
+        self.assertEqual(checker.check(HALLOW.replace(ready, line.replace(' %unix=1', '') + ready)), [])
+
+    def test_unix_is_a_service_value(self):
+        self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))
+        self.assertIn('%unix=yes', ' '.join(checker.check('service x %unix=yes\n')))
+        self.assertEqual(checker.check('service /usr/bin/x %unix=1 /tmp/x\n'), [])
+
     def test_a_service_shipped_on_the_root_comes_after_the_root_moves(self):
         conf = 'channel r\nchannel ready\nroot r ready\nnative fsd @r=service @ready=ready\n'
         line = 'service x %shipped=/srv/x\n'
