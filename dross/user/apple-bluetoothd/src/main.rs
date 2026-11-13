@@ -333,8 +333,8 @@ fn session(
                     info.public_address_set
                 ),
                 // Counts only: the device list goes to control clients, not the log.
-                Notice::Discovered { le, classic } => {
-                    println!("apple-bluetoothd: discovery: {le} LE and {classic} BR/EDR devices")
+                Notice::Discovered { le, classic, reports, .. } => {
+                    println!("apple-bluetoothd: discovery: {le} LE and {classic} BR/EDR devices from {reports} reports")
                 }
                 Notice::Failed(failure) => println!("apple-bluetoothd: host failure {failure:?}"),
             }

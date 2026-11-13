@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::addr::{Address, AddressKind, Peer};
 use crate::att::{self, AttributeData, ErrorResponse, Uuid};
-use crate::discovery::{Device, Table};
+use crate::discovery::{Device, RssiHistogram, Table};
 use crate::hci::{
     self, BufferSize, Command, ConnectionParameters, Event, LeBufferSize, LeConnectionComplete, LocalVersion,
     PacketType, ScanParameters, status,
@@ -222,6 +222,12 @@ pub enum HostEvent {
     DiscoveryComplete {
         devices: Vec<Device>,
         dropped: u32,
+        /// LE advertising reports taken (scan enable to disable), dropped devices' included.
+        reports: u32,
+        /// RSSI over those reports that carried one.
+        rssi: RssiHistogram,
+        /// Those reports whose RSSI was 127 (not available) or out of range.
+        rssi_unavailable: u32,
     },
     Connected(Connection),
     /// The ATT_MTU now in use.
@@ -546,8 +552,15 @@ impl Host {
     fn discovery_finish(&mut self) {
         self.phase = Phase::Ready;
         if let Some(run) = self.discover.take() {
-            let dropped = run.table.dropped;
-            self.events.push(HostEvent::DiscoveryComplete { devices: run.table.finish(), dropped });
+            let (dropped, reports, rssi, rssi_unavailable) =
+                (run.table.dropped, run.table.reports, run.table.rssi, run.table.rssi_unavailable);
+            self.events.push(HostEvent::DiscoveryComplete {
+                devices: run.table.finish(),
+                dropped,
+                reports,
+                rssi,
+                rssi_unavailable,
+            });
         }
     }
 

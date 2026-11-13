@@ -30,7 +30,7 @@ pub mod smp;
 mod siphash;
 
 pub use addr::{Address, AddressKind, Peer};
-pub use discovery::{Device, Transport};
+pub use discovery::{Device, RssiHistogram, Transport};
 pub use host::{Config, DiscoveryConfig, ConnectConfig, Failure, FailureKind, Host, HostEvent, ScanConfig, ScanSummary, Step};
 
 /// Errors of the codec and of calls into the host.

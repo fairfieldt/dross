@@ -390,6 +390,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qca-bt"
+version = "0.1.0"
+
+[[package]]
 name = "qcom-audio"
 version = "0.1.0"
 dependencies = [
@@ -405,6 +409,7 @@ name = "qcom-geni"
 version = "0.1.0"
 dependencies = [
  "oscar-desktop",
+ "qca-bt",
 ]
 
 [[package]]
