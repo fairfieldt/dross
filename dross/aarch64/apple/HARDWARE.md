@@ -580,14 +580,23 @@ under the run's primary results.
   (level 100 → woofer I/V RMS ~169/195, 46 → ~18/20, about −20 dB; mute → noise
   floor). The user heard the tone on the speakers. Evidence:
   `audio/continuous-native-2/`, `audio/service-native-2/`.
+- [x] An application with sound under the model, for a desktop session of
+  hours. In a daily-driver run, QuakeGL streams through the launcher's audio
+  factory (1,679+ writes). Sense RMS rises from an idle 6–9 to 51–114 at DVC
+  −20 dB and system volume 50, and every period renews. The speaker owner
+  sleeps between polls. The NCO is trimmed 4.4 ppm slow, so capture stamps lag
+  the hardware by a measured 2.3 ppm and never lead it. At that rate renewal
+  lasts about 19 hours, where the fast clock stopped it after about 6. Evidence:
+  `audio/quake-daily-b869dfc6/acceptance.json`
+  (run `daily-driver/hallow-b869dfc6-test-1/`).
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
 - [ ] Internal microphone capture and the AOP/processing path.
-- [ ] Continuous playback/capture, mixing, cancellation, latency and application
-  integration. Current native audio has a finite-clip bring-up protocol.
+- [ ] Capture, cancellation and latency. Playback, mixing and application
+  streams are done (above).
 
 Speaker protection is part of the hardware contract. Asahi's
 [audio documentation](https://asahilinux.org/docs/sw/audio-userspace/)
