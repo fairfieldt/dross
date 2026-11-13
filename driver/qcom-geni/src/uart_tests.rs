@@ -11,6 +11,14 @@ use std::{
 /// 32-bit words, main TX and secondary RX commands, latched IRQ status, a
 /// level TX watermark, stale flush of a partial RX word, CTS/RTS and loopback.
 /// One `pause` is one time step: up to `step_words` words move each way.
+///
+/// RTS (the engine's RFR output): manual when SE_UART_MANUAL_RFR bit 31 is
+/// set; otherwise ready only while a read started with UART_PARAM_RFR_OPEN
+/// runs and the RX FIFO is below the RFR watermark. A read started with
+/// parameter 0 never makes it ready: what bt-stage3-5 measured on the phone
+/// (RTS pin high in every sample, manual RFR 0, read started with 0). The
+/// watermark part is this fake's reading of geni_se_init's RFR watermark,
+/// unconfirmed on hardware.
 struct Fake {
     registers: BTreeMap<u32, u32>,
     writes: Vec<(u32, u32)>,
@@ -21,6 +29,8 @@ struct Fake {
     tx_active: bool,
     tx_left: usize,
     rx_active: bool,
+    /// The running read was started with UART_PARAM_RFR_OPEN.
+    rx_rfr_open: bool,
     wire: Vec<u8>,
     incoming: VecDeque<u8>,
     rx_fifo: VecDeque<(u32, usize)>,
@@ -33,6 +43,8 @@ struct Fake {
     /// Under internal loopback CTS never reads ready: the phone's bt-stage3-1
     /// transmitter that never finished (its cause is not known).
     loop_cts_stuck: bool,
+    /// The far end of the wire, called after each step.
+    peer: Option<Box<dyn FnMut(&mut Fake)>>,
 }
 impl Fake {
     fn ready(depth: usize) -> Self {
@@ -50,6 +62,7 @@ impl Fake {
             tx_active: false,
             tx_left: 0,
             rx_active: false,
+            rx_rfr_open: false,
             wire: Vec::new(),
             incoming: VecDeque::new(),
             rx_fifo: VecDeque::new(),
@@ -60,6 +73,7 @@ impl Fake {
             cancel_ack: true,
             abort_ack: true,
             loop_cts_stuck: false,
+            peer: None,
         }
     }
     fn get(&self, o: u32) -> u32 {
@@ -72,10 +86,15 @@ impl Fake {
     fn loopback(&self) -> bool {
         self.get(reg::LOOPBACK) == LOOPBACK_ALL
     }
-    /// The engine's RTS output: manual, or automatic below the RFR watermark.
+    /// The engine's RTS output: manual, or automatic while an RFR_OPEN read
+    /// runs and the RX FIFO is below the RFR watermark.
     fn rts_ready(&self) -> bool {
         let manual = self.get(reg::MANUAL_RFR);
-        if manual & 1 << 31 != 0 { manual & 2 == 0 } else { self.rx_fifo.len() < self.get(reg::RX_RFR) as usize }
+        if manual & 1 << 31 != 0 {
+            manual & 2 == 0
+        } else {
+            self.rx_active && self.rx_rfr_open && self.rx_fifo.len() < self.get(reg::RX_RFR) as usize
+        }
     }
     fn cts_ready(&self) -> bool {
         if self.loopback() { !self.loop_cts_stuck && self.rts_ready() } else { self.cts_ready }
@@ -126,6 +145,10 @@ impl Fake {
             self.raise(reg::S_IRQ_STATUS, 1 << 27);
         }
         self.update();
+        if let Some(mut peer) = self.peer.take() {
+            peer(self);
+            self.peer = Some(peer);
+        }
     }
     fn push_word(&mut self) {
         let mut word = [0; 4];
@@ -176,8 +199,13 @@ impl Registers for Io {
                 f.tx_left = f.get(reg::TX_TRANS_LEN) as usize;
             }
             reg::S_COMMAND => {
-                assert_eq!(v, 1 << 27);
+                // UART_START_READ (opcode 1, bits 31:27); parameter 0 or
+                // UART_PARAM_RFR_OPEN; never over a running read.
+                assert_eq!(v >> 27, 1, "{v:#x}");
+                assert!(v & 0x07ff_ffff == 0 || v & 0x07ff_ffff == PARAM_RFR_OPEN, "{v:#x}");
+                assert!(!f.rx_active, "a read started over a running one");
                 f.rx_active = true;
+                f.rx_rfr_open = v & PARAM_RFR_OPEN != 0;
             }
             reg::TX_FIFO => {
                 if f.tx_fifo.len() == f.tx_depth {
@@ -231,7 +259,7 @@ fn port(depth: usize, line: LineState) -> (Port<Io>, Rc<RefCell<Fake>>) {
     let f = Rc::new(RefCell::new(Fake::ready(depth)));
     let mut p = Port::attach(Io(f.clone()), 10).unwrap();
     let hz = if line == LineState::Run3200000Flow { FAST } else { SLOW };
-    p.set_line(line, hz, Oversampling::X32).unwrap();
+    p.set_line(line, hz, Oversampling::X32, 10).unwrap();
     f.borrow_mut().writes.clear();
     (p, f)
 }
@@ -341,7 +369,7 @@ fn attach_stops_a_read_left_running_and_discards_its_last_words() {
     Port::attach(Io(f.clone()), 10).unwrap();
     assert_eq!(writes_to(&f, reg::S_COMMAND_CTRL), [4]);
     assert!(f.borrow().rx_fifo.is_empty());
-    assert_eq!(writes_to(&f, reg::S_COMMAND), [1 << 27]);
+    assert_eq!(writes_to(&f, reg::S_COMMAND), [1 << 27 | 1 << 7]);
     // A read that ignores both cancel and abort keeps the engine refused.
     let mut fake = Fake::ready(16);
     fake.rx_active = true;
@@ -397,7 +425,7 @@ fn line_states_set_8n1_divider_and_flow_control_bits_as_linux() {
         (LineState::Run3200000Flow, FAST, false, 0, 1),
     ] {
         f.borrow_mut().writes.clear();
-        p.set_line(line, hz, Oversampling::X32).unwrap();
+        p.set_line(line, hz, Oversampling::X32, 10).unwrap();
         let r = |o| f.borrow().get(o);
         assert_eq!(r(reg::TX_TRANS_CFG), 0x40 | if cts_masked { 2 } else { 0 }, "{line:?}");
         assert_eq!(r(reg::MANUAL_RFR), rfr);
@@ -405,14 +433,24 @@ fn line_states_set_8n1_divider_and_flow_control_bits_as_linux() {
         assert_eq!((r(reg::TX_WORD_LEN), r(reg::RX_WORD_LEN), r(reg::TX_STOP_BIT_LEN)), (8, 8, 0));
         assert_eq!((r(reg::CLOCK), r(reg::S_CLOCK)), (divider << 4 | 1, divider << 4 | 1));
         assert_eq!(p.line(), Some(line));
-        // RTS raised before flow control goes on; dropped after it goes off.
+        // The read stopped first (cancel), then the line words, manual RFR
+        // (hci_ldisc.c:316-319 order: set_termios, then set_rts), and the
+        // read started again with RFR_OPEN, its RX enables back on.
         let w = &f.borrow().writes;
-        let rfr_at = w.iter().position(|x| x.0 == reg::MANUAL_RFR).unwrap();
-        let trans_at = w.iter().position(|x| x.0 == reg::TX_TRANS_CFG).unwrap();
-        assert_eq!(rfr_at < trans_at, line.flow());
+        let at = |o: u32, v: Option<u32>| w.iter().position(|x| x.0 == o && v.is_none_or(|v| x.1 == v)).unwrap();
+        let cancel = at(reg::S_COMMAND_CTRL, Some(4));
+        let trans = at(reg::TX_TRANS_CFG, None);
+        let clock = at(reg::S_CLOCK, None);
+        let rfr = at(reg::MANUAL_RFR, None);
+        let start = at(reg::S_COMMAND, Some(1 << 27 | 1 << 7));
+        assert!(cancel < trans && clock < rfr && rfr < start, "{line:?} {w:x?}");
+        assert_eq!(writes_to(&f, reg::S_COMMAND).len(), 1);
+        assert!(w[start..].iter().any(|x| x.0 == reg::S_IRQ_ENABLE && x.1 & 3 << 26 == 3 << 26));
+        assert!(w[start..].iter().any(|x| x.0 == reg::IRQ_ENABLE && x.1 & 3 << 26 == 3 << 26));
+        assert!(f.borrow().rx_active);
         assert!(writes_to(&f, reg::CLK_SELECT).is_empty());
     }
-    assert_eq!(p.set_line(LineState::Run3200000Flow, SLOW, Oversampling::X32), Err(Error::Unsupported));
+    assert_eq!(p.set_line(LineState::Run3200000Flow, SLOW, Oversampling::X32, 10), Err(Error::Unsupported));
     assert_eq!(p.line(), Some(LineState::Run3200000Flow));
 }
 
@@ -483,7 +521,7 @@ fn send_bound_is_exact_then_the_command_is_cancelled() {
     assert_eq!(p.send(&[2], 3), Err(Error::Busy));
     assert_eq!(f.borrow().writes.len(), n);
     assert_eq!(p.wait_tx_idle(4), Err(Error::Timeout));
-    assert_eq!(p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32), Err(Error::Busy));
+    assert_eq!(p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10), Err(Error::Busy));
 }
 
 #[test]
@@ -510,7 +548,7 @@ fn send_refuses_bad_requests_and_an_illegal_command_fails() {
     let f = Rc::new(RefCell::new(Fake::ready(16)));
     let mut p = Port::attach(Io(f.clone()), 10).unwrap();
     assert_eq!(p.send(&[1], 5), Err(Error::BadRequest)); // no line state yet
-    p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32).unwrap();
+    p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
     assert_eq!(p.send(&[], 5), Err(Error::BadRequest));
     assert_eq!(p.send(&[0; MAX_SEND + 1], 5), Err(Error::BadRequest));
     assert_eq!(p.receive(&mut [], 5), Err(Error::BadRequest));
@@ -640,7 +678,7 @@ fn internal_loopback_echoes_and_with_flow_stalls_tx_when_the_reader_pauses() {
     let (mut p, f) = port(16, LineState::Run3200000Flow);
     p.set_loopback(true).unwrap();
     assert_eq!(f.borrow().get(reg::LOOPBACK), 3);
-    p.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32).unwrap();
+    p.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32, 10).unwrap();
     assert_eq!(writes_to(&f, reg::LOOPBACK), [3, 3]);
     let data: Vec<u8> = (0..60).map(|i| i as u8 ^ 0x5a).collect();
     p.send(&data, 10).unwrap();
@@ -674,11 +712,11 @@ fn a_loopback_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
     let (mut p, f) = port(32, LineState::Init115200Flow);
     f.borrow_mut().loop_cts_stuck = true;
     p.set_loopback(true).unwrap();
-    p.set_line(LineState::Init115200Flow, SLOW, Oversampling::X32).unwrap();
+    p.set_line(LineState::Init115200Flow, SLOW, Oversampling::X32, 10).unwrap();
     p.send(&[0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96], 10).unwrap();
     assert_eq!(p.receive(&mut [0; 8], 20), Ok(0));
     assert_eq!(p.wait_tx_idle(20), Err(Error::Timeout));
-    assert_eq!(p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32), Err(Error::Busy));
+    assert_eq!(p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32, 10), Err(Error::Busy));
     // The flush cancels the command once; its two words stay in the FIFO.
     assert_eq!(p.flush_tx(10), Ok(true));
     assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4]);
@@ -690,7 +728,7 @@ fn a_loopback_transmit_that_never_finishes_is_flushed_and_the_port_goes_on() {
     assert_eq!(f.borrow().writes.len(), n);
     // Loopback off, start-up's 2400 line, and the power-off byte goes alone.
     p.set_loopback(false).unwrap();
-    p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32).unwrap();
+    p.set_line(LineState::Boot2400NoFlow, SLOW, Oversampling::X32, 10).unwrap();
     p.send(&[0xc0], 10).unwrap();
     p.wait_tx_idle(20).unwrap();
     assert_eq!(f.borrow().wire, [0xc0]);
@@ -714,3 +752,93 @@ fn a_flush_the_engine_ignores_poisons_the_port() {
     assert_eq!(p.flush_tx(5), Err(Error::Poisoned));
     assert_eq!(writes_to(&f, reg::COMMAND_CTRL), [4, 2]);
 }
+
+/// bt-stage3-5: with the read started with parameter 0, RTS sat not ready for
+/// the whole version wait. The read now starts with RFR_OPEN at attach and
+/// again after each line change, so RTS reads ready whenever flow is on; a
+/// no-flow line holds it not ready (manual RFR) although the read runs.
+#[test]
+fn rts_reads_ready_after_attach_and_each_flow_line_change() {
+    let f = Rc::new(RefCell::new(Fake::ready(32)));
+    let mut p = Port::attach(Io(f.clone()), 10).unwrap();
+    assert!(f.borrow().rx_active && f.borrow().rts_ready(), "ready after attach (manual RFR 0 at hand-off)");
+    // Start-up's order: 2400 no flow, 115200 flow, 115200 no flow, 115200
+    // flow twice, 115200 no flow, 3.2 M flow; then 2400 no flow at shutdown.
+    use LineState::*;
+    for line in [
+        Boot2400NoFlow,
+        Init115200Flow,
+        Init115200NoFlow,
+        Init115200Flow,
+        Init115200Flow,
+        Init115200NoFlow,
+        Run3200000Flow,
+        Boot2400NoFlow,
+    ] {
+        let hz = if line == Run3200000Flow { FAST } else { SLOW };
+        p.set_line(line, hz, Oversampling::X32, 10).unwrap();
+        let f = f.borrow();
+        assert!(f.rx_active && f.rx_rfr_open, "{line:?}: read running with RFR_OPEN");
+        assert_eq!(f.rts_ready(), line.flow(), "{line:?}");
+    }
+    // Bytes the peer holds for our RTS arrive once flow is on.
+    f.borrow_mut().incoming.extend([1, 2, 3]);
+    for _ in 0..4 {
+        f.borrow_mut().step();
+    }
+    assert!(f.borrow().rx_fifo.is_empty(), "held while RTS is not ready");
+    p.set_line(Init115200Flow, SLOW, Oversampling::X32, 10).unwrap();
+    assert_eq!(receive_all(&mut p, 3, 10), [1, 2, 3]);
+}
+
+#[test]
+fn a_read_started_without_rfr_open_never_makes_rts_ready() {
+    // The engine as bt-stage3-5 left it: manual RFR 0 (automatic), a read
+    // started with parameter 0, room in the RX FIFO.
+    let mut fake = Fake::ready(32);
+    fake.registers.insert(reg::RX_RFR, 30);
+    fake.rx_active = true;
+    assert!(!fake.rts_ready());
+    fake.rx_rfr_open = true;
+    assert!(fake.rts_ready());
+    // Manual not-ready overrides it.
+    fake.registers.insert(reg::MANUAL_RFR, 1 << 31 | 2);
+    assert!(!fake.rts_ready());
+}
+
+#[test]
+fn received_words_survive_a_line_change_and_a_stale_last_word_is_discarded() {
+    // Whole words without RX_LAST stay in the FIFO across the stop and are
+    // read after it; a stale-flushed last word is dropped, as stop_rx_fifo.
+    let (mut p, f) = port(16, LineState::Init115200Flow);
+    f.borrow_mut().rx_fifo.extend([(0x0403_0201, 4), (0x0807_0605, 4)]);
+    p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
+    assert_eq!(receive_all(&mut p, 8, 0), [1, 2, 3, 4, 5, 6, 7, 8]);
+    let (mut p, f) = port(16, LineState::Init115200Flow);
+    f.borrow_mut().rx_fifo.extend([(0x0403_0201, 4), (0x05, 1)]);
+    f.borrow_mut().raise(reg::S_IRQ_STATUS, 1 << 27);
+    p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
+    assert!(f.borrow().rx_fifo.is_empty());
+    assert_eq!(p.receive(&mut [0; 8], 0), Ok(0));
+}
+
+#[test]
+fn a_read_that_ignores_cancel_and_abort_poisons_the_port_at_a_line_change() {
+    let (mut p, f) = port(16, LineState::Init115200Flow);
+    {
+        let mut f = f.borrow_mut();
+        f.cancel_ack = false;
+        f.abort_ack = false;
+    }
+    assert_eq!(p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 5), Err(Error::Poisoned));
+    assert!(p.poisoned());
+    assert_eq!(writes_to(&f, reg::S_COMMAND_CTRL), [4, 2]);
+    // Neither the line words nor a second read were written; two bounded waits.
+    assert!(writes_to(&f, reg::TX_TRANS_CFG).is_empty() && writes_to(&f, reg::S_COMMAND).is_empty());
+    assert!(f.borrow().pauses <= 10);
+    assert_eq!(p.line(), Some(LineState::Init115200Flow));
+    assert_eq!(p.set_line(LineState::Init115200Flow, SLOW, Oversampling::X32, 5), Err(Error::Poisoned));
+}
+
+#[path = "uart_bt_tests.rs"]
+mod bt;

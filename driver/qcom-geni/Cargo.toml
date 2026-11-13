@@ -6,3 +6,7 @@ license = "GPL-2.0-only"
 
 [dependencies]
 oscar-desktop = { path = "../../dross/desktop/core" }
+
+[dev-dependencies]
+# Fake WCN3990 for the start-up over the fake engine (src/uart_bt_tests.rs).
+qca-bt = { path = "../qca-bt", features = ["fake"] }

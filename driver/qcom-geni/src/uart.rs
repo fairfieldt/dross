@@ -57,6 +57,16 @@ pub const QUP_SE_VERSION_2_5: u32 = 0x2005_0000;
 pub const FIFO_DEPTHS: core::ops::RangeInclusive<u8> = 4..=63;
 
 const CMD_START: u32 = 1 << 27; // UART_START_TX (main), UART_START_READ (secondary)
+/// UART_PARAM_RFR_OPEN, "keep RFR in always ready state" (R11 msm_geni_serial.c:99,
+/// :1103-1110; v6.12 qcom_geni_serial.c:73, :843). Without it the engine never
+/// drives RFR (our RTS) ready while the read runs: bt-stage3-5 read the RTS pin
+/// high (not ready) in all 207383 samples of the version wait, with manual RFR
+/// 0 (automatic) and a read started with parameter 0.
+pub const PARAM_RFR_OPEN: u32 = 1 << 7;
+/// SE_GENI_S_CMD0 for the read: geni_se_setup_s_cmd(UART_START_READ,
+/// UART_PARAM_RFR_OPEN), opcode in bits 31:27, parameters in 26:0 (geni-se.h
+/// S_OPCODE_SHFT/S_PARAMS_MSK :162-164, :359-367; R11 qcom-geni-se.c:465-473).
+pub const START_READ: u32 = CMD_START | PARAM_RFR_OPEN;
 const CTRL_ABORT: u32 = 1 << 1;
 const CTRL_CANCEL: u32 = 1 << 2;
 const DONE: u32 = 1;
@@ -219,7 +229,9 @@ impl LineState {
         }
     }
     /// Flow on: CTS honoured and RTS automatic (termios CRTSCTS plus
-    /// TIOCM_RTS). Off: CTS ignored and RTS forced not-ready, as
+    /// TIOCM_RTS): ready while the read runs, started with RFR_OPEN, and
+    /// (presumably; geni_se_init's RFR watermark) while the RX FIFO is below
+    /// depth - 2 words. Off: CTS ignored and RTS forced not-ready, as
     /// hci_uart_set_flow_control(hu, true) leaves the port.
     pub const fn flow(self) -> bool {
         matches!(self, Self::Init115200Flow | Self::Run3200000Flow)
@@ -345,7 +357,8 @@ impl<R: Registers> Port<R> {
     /// or GSI events on, an unexpected FIFO geometry, an active transmit
     /// command or a non-empty TX FIFO. Then as Linux port_setup + startup:
     /// stop a running read (bounded by `polls`), stale count, packing,
-    /// geni_se_init(UART_RX_WM, depth - 2), FIFO mode, start the read.
+    /// geni_se_init(UART_RX_WM, depth - 2), FIFO mode, start the read with
+    /// RFR_OPEN. Manual RFR is left as handed over until the first set_line.
     pub fn attach(mut io: R, polls: u32) -> Result<Self> {
         let found = inventory(&io)?;
         check_handoff(&found)?;
@@ -396,9 +409,11 @@ impl<R: Registers> Port<R> {
         io.write32(reg::S_IRQ_ENABLE, s | S_COMMON | RX_WM | RX_LAST)?;
         // M and S routes only; the platform keeps the GIC source masked.
         io.write32(reg::SE_IRQ_ENABLE, 1 << 2 | 1 << 3)?;
-        // geni_se_setup_s_cmd(UART_START_READ, 0); its read-modify-write
-        // masks all 32 bits (opcode 31:27, params 26:0).
-        io.write32(reg::S_COMMAND, CMD_START)?;
+        // geni_se_setup_s_cmd(UART_START_READ, UART_PARAM_RFR_OPEN), as R11
+        // start_rx_sequencer (:1103-1110) and v6.12 start_rx_dma (:843), the
+        // path Linux takes for this port; its read-modify-write masks all 32
+        // bits (opcode 31:27, params 26:0). The RX IRQ enables are already on.
+        io.write32(reg::S_COMMAND, START_READ)?;
         Ok(Self { io, state })
     }
     pub fn into_parts(self) -> (R, PortState) {
@@ -416,11 +431,18 @@ impl<R: Registers> Port<R> {
     pub fn line(&self) -> Option<LineState> {
         self.state.line
     }
-    /// qcom_geni_serial_set_termios for 8N1 plus set_mctrl's RTS. Refused
-    /// while a transmit command runs, so a baud change never cuts a byte.
-    pub fn set_line(&mut self, state: LineState, engine_hz: u32, oversampling: Oversampling) -> Result<()> {
+    /// qcom_geni_serial_set_termios for 8N1 plus set_mctrl's RTS, inside a
+    /// stop and restart of the read as R11 set_termios (msm_geni_serial.c:1969
+    /// stop_rx, :2067-2068 start_rx; v6.1 qcom_geni_serial.c:1026, :1122): the
+    /// read is stopped (stop_rx_fifo's cancel, else abort, each bounded by
+    /// `polls`), the line words and manual RFR written, and the read started
+    /// again with RFR_OPEN. Refused while a transmit command runs, so a baud
+    /// change never cuts a byte. A read that neither cancel nor abort ends
+    /// poisons the port. Bytes still in the RX FIFO stay there, except that a
+    /// stale-flushed last word is discarded, as stop_rx_fifo (:775-779).
+    pub fn set_line(&mut self, state: LineState, engine_hz: u32, oversampling: Oversampling, polls: u32) -> Result<()> {
         let config = line_config(state, engine_hz, oversampling)?;
-        self.engine().set_line(state, config)
+        self.engine().set_line(state, config, polls)
     }
     /// SE_UART_LOOPBACK_CFG: RX from TX and CTS from RTS inside the engine.
     /// Linux applies TIOCM_LOOP at the next set_termios; set_line rewrites it.
@@ -502,15 +524,15 @@ impl<R: Registers> Engine<'_, R> {
     fn ready(&self) -> Result<()> {
         if self.state.poisoned { Err(Error::Poisoned) } else { Ok(()) }
     }
-    fn set_line(&mut self, line: LineState, config: LineConfig) -> Result<()> {
+    fn set_line(&mut self, line: LineState, config: LineConfig, polls: u32) -> Result<()> {
         self.ready()?;
         if self.io.read32(reg::STATUS)? & 1 != 0 {
             return Err(Error::Busy);
         }
-        // hci_uart_set_flow_control: RTS is raised before flow control goes
-        // on, and dropped after it goes off.
-        if line.flow() {
-            self.io.write32(reg::MANUAL_RFR, config.manual_rfr)?;
+        // R11 set_termios: stop_rx first (:1969).
+        if self.stop_rx(polls).is_err() {
+            self.state.poisoned = true;
+            return Err(Error::Poisoned);
         }
         let tx_trans = self.io.read32(reg::TX_TRANS_CFG)?;
         let tx_parity = self.io.read32(reg::TX_PARITY_CFG)?;
@@ -531,11 +553,29 @@ impl<R: Registers> Engine<'_, R> {
         ] {
             self.io.write32(offset, value)?;
         }
-        if !line.flow() {
-            self.io.write32(reg::MANUAL_RFR, config.manual_rfr)?;
-        }
+        // Manual RFR after the line words, as hci_qca's serdev path orders
+        // them (hci_ldisc.c:316-319: set_flow_control, i.e. set_termios, then
+        // set_rts): with flow 0, automatic (R11 set_termios :2054-2056 and
+        // set_mctrl :479-486 both write 0); without flow manual not-ready
+        // (set_mctrl :479-481). Linux restarts the read inside set_termios
+        // and writes manual not-ready just after, so RTS can read ready for
+        // a moment between the two; here the read starts last, so RTS never
+        // reads ready in a no-flow line state. Manual not-ready overrides
+        // RFR_OPEN: RTS stays not ready while the read runs.
+        self.io.write32(reg::MANUAL_RFR, config.manual_rfr)?;
+        self.start_rx()?;
         self.state.line = Some(line);
         Ok(())
+    }
+    /// qcom_geni_serial_start_rx_fifo (:785-802) with R11's parameter
+    /// (start_rx_sequencer :1103-1123): the read with RFR_OPEN, then the RX
+    /// watermark and last-word enables stop_rx cleared.
+    fn start_rx(&mut self) -> Result<()> {
+        self.io.write32(reg::S_COMMAND, START_READ)?;
+        let s = self.io.read32(reg::S_IRQ_ENABLE)?;
+        self.io.write32(reg::S_IRQ_ENABLE, s | RX_WM | RX_LAST)?;
+        let m = self.io.read32(reg::IRQ_ENABLE)?;
+        self.io.write32(reg::IRQ_ENABLE, m | RX_WM | RX_LAST)
     }
     fn wait_tx_idle(&mut self, polls: u32) -> Result<TxState> {
         self.ready()?;
@@ -669,7 +709,10 @@ impl<R: Registers> Engine<'_, R> {
         self.io.write32(reg::IRQ_CLEAR, CANCELLED)?;
         Ok(acked && self.io.read32(reg::STATUS)? & 1 == 0)
     }
-    /// qcom_geni_serial_stop_rx_fifo, then abort_rx if still active.
+    /// qcom_geni_serial_stop_rx_fifo (:751-783): RX enables off, S cancel
+    /// (S_CMD_CTRL 4) and its S_CMD_CANCEL status, the status cleared, then
+    /// qcom_geni_serial_abort_rx (:332-341: S_CMD_CTRL 2, done/abort cleared,
+    /// FORCE_DEFAULT) if the read is still active. Each wait bounded by `polls`.
     fn stop_rx(&mut self, polls: u32) -> Result<()> {
         let s = self.io.read32(reg::S_IRQ_ENABLE)?;
         self.io.write32(reg::S_IRQ_ENABLE, s & !(RX_WM | RX_LAST))?;
