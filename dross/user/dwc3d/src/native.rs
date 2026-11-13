@@ -338,6 +338,7 @@ fn modem_partition(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
             return;
         }
     };
+    let Some(authority) = boot.handle("resource/qcom-mss-start") else { return };
     let (Ok(reader), Ok(registers)) = (Registers::sdm845(boot), Registers::sdm845(boot)) else {
         println!("usb: UFS check modem-partition: power/MMIO refused; nothing run");
         return;
@@ -348,7 +349,7 @@ fn modem_partition(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
         move || {
             let mut space = space;
             let read_at = milliseconds();
-            match modem_load::load(reader, &mut space) {
+            match modem_load::load(authority, reader, &mut space) {
                 Ok(firmware) => {
                     println!("usb: modem-partition: firmware read and sealed in {} ms", milliseconds() - read_at);
                     CHECKING.store(true, Ordering::Release);

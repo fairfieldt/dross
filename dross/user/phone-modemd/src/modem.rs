@@ -52,7 +52,7 @@ fn bring_up(boot: Bootstrap) -> Option<Handle> {
     let mut space = sdm845_dma(&boot).ok()?;
     let firmware = match Firmware::from_boot(&boot) {
         Some(firmware) => firmware,
-        None => match modem_load::load(Registers::sdm845(&boot).ok()?, &mut space) {
+        None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, &mut space) {
             Ok(firmware) => firmware,
             Err(e) => {
                 println!("modemd: firmware from the modem partition: {e}");

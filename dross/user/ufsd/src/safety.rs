@@ -77,7 +77,7 @@ const PARTITION_FORBIDDEN_PREFIXES: &[&str] = &["fw_"];
 /// may read LUN 4's GPT once and then only `modem_<active slot>`, through a
 /// probe that has no write, unmap, format or other data-changing command at all.
 /// It is not a served view: `choose` and `Disk` still refuse LUN 4 and `modem`.
-pub const MODEM_FIRMWARE_EXCEPTION: (u8, &str) = (crate::probe::FIRMWARE_LUN, "modem");
+pub const MODEM_FIRMWARE_EXCEPTION: (u8, &str) = (4, "modem");
 
 /// Lower case without an A/B slot suffix.
 fn normal(name: &str) -> String {

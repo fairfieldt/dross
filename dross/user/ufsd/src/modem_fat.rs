@@ -36,6 +36,18 @@ pub struct Entry {
     directory: bool,
 }
 
+struct Layout {
+    kind: Kind,
+    sector: u64,
+    cluster: u64,
+    fat_at: u64,
+    root_at: u64,
+    root_bytes: u64,
+    data_at: u64,
+    clusters: u32,
+    root_cluster: u32,
+}
+
 pub struct Fat<B: Bytes> {
     bytes: B,
     kind: Kind,
@@ -70,8 +82,7 @@ pub fn short_name(name: &str) -> Option<[u8; 11]> {
 }
 
 impl<B: Bytes> Fat<B> {
-    /// `size` is the partition's length in bytes.
-    pub fn open(mut bytes: B, size: u64) -> Result<Self> {
+    fn layout(bytes: &mut B, size: u64) -> Result<Layout> {
         let mut boot = [0u8; 512];
         bytes.read(0, &mut boot)?;
         let sector = le16(&boot, 11);
@@ -107,8 +118,7 @@ impl<B: Bytes> Fat<B> {
         if fat_sectors * sector < (clusters + 2) * width {
             return Err(FatError::Format);
         }
-        Ok(Self {
-            bytes,
+        Ok(Layout {
             kind,
             sector,
             cluster: per_cluster * sector,
@@ -119,6 +129,26 @@ impl<B: Bytes> Fat<B> {
             clusters: clusters as u32,
             root_cluster: if kind == Kind::Fat32 { le32(&boot, 44) as u32 } else { 0 },
         })
+    }
+
+    /// `size` is the partition's length in bytes. On a refusal the reader comes
+    /// back with the error, so its owner can finish it.
+    pub fn open(mut bytes: B, size: u64) -> core::result::Result<Self, (FatError, B)> {
+        match Self::layout(&mut bytes, size) {
+            Ok(l) => Ok(Self {
+                bytes,
+                kind: l.kind,
+                sector: l.sector,
+                cluster: l.cluster,
+                fat_at: l.fat_at,
+                root_at: l.root_at,
+                root_bytes: l.root_bytes,
+                data_at: l.data_at,
+                clusters: l.clusters,
+                root_cluster: l.root_cluster,
+            }),
+            Err(e) => Err((e, bytes)),
+        }
     }
 
     fn next(&mut self, cluster: u32) -> Result<Option<u32>> {
@@ -286,7 +316,12 @@ pub fn bundle_parts(mut present: impl FnMut(&str) -> bool) -> Vec<(u16, String)>
 /// active bit is 50. Exactly one may be set.
 pub fn active_slot(partitions: &[(String, u64)]) -> Option<char> {
     const ACTIVE: u64 = 1 << 50;
-    let flag = |name: &str| partitions.iter().find(|(n, _)| n == name).map(|(_, a)| a & ACTIVE != 0);
+    // Exactly one entry of each name: a duplicate is refused, not resolved.
+    let flag = |name: &str| {
+        let mut named = partitions.iter().filter(|(n, _)| n == name);
+        let (_, attributes) = named.next()?;
+        named.next().is_none().then_some(attributes & ACTIVE != 0)
+    };
     match (flag("boot_a")?, flag("boot_b")?) {
         (true, false) => Some('a'),
         (false, true) => Some('b'),
@@ -400,7 +435,7 @@ mod tests {
         let b00 = data(2, 3 * CLUSTER + 5);
         let img = volume(&[("modem.mdt", mdt.clone()), ("modem.b00", b00.clone()), ("mba.mbn", data(3, CLUSTER))]);
         let n = img.len() as u64;
-        let mut fat = Fat::open(Image(img), n).unwrap();
+        let mut fat = Fat::open(Image(img), n).map_err(|e| e.0).unwrap();
         assert_eq!(read_all(&mut fat, &["image", "modem.mdt"]).unwrap(), mdt);
         assert_eq!(read_all(&mut fat, &["IMAGE", "MODEM.B00"]).unwrap(), b00);
         assert_eq!(fat.find(&["image", "wlanmdsp.mbn"]), Err(FatError::NotFound));
@@ -422,7 +457,7 @@ mod tests {
         let fat_at = SECTOR;
         let first = 3 + 40000usize.div_ceil(CLUSTER) - 1; // the chain runs backwards to 3
         cut[fat_at + 2 * first..fat_at + 2 * first + 2].copy_from_slice(&0u16.to_le_bytes());
-        let mut fat = Fat::open(Image(cut), n).unwrap();
+        let mut fat = Fat::open(Image(cut), n).map_err(|e| e.0).unwrap();
         assert!(read_all(&mut fat, &["image", "modem.mdt"]).is_err());
     }
 
@@ -462,6 +497,9 @@ mod tests {
         assert_eq!(active_slot(&p(0, 1 << 50 | 1 << 54)), Some('b'));
         assert_eq!(active_slot(&p(1 << 50, 1 << 50)), None);
         assert_eq!(active_slot(&p(0, 0)), None);
+        let mut twice = p(1 << 50, 0);
+        twice.push((String::from("boot_a"), 0));
+        assert_eq!(active_slot(&twice), None, "a duplicated boot_a is refused, not resolved");
     }
 
     /// The 6T's own modem partition image from the 11.1.2.2 OTA:
@@ -475,7 +513,7 @@ mod tests {
         // The OTA image stops after its last used sector; the volume (and the
         // phone's partition) is 30720 sectors of 4096 bytes.
         let n = 30720 * 4096;
-        let mut fat = Fat::open(Image(img), n).unwrap();
+        let mut fat = Fat::open(Image(img), n).map_err(|e| e.0).unwrap();
         let hex = |b: &[u8]| Sha256::digest(b).iter().map(|x| alloc::format!("{x:02x}")).collect::<String>();
         assert_eq!(hex(&read_all(&mut fat, &["image", "mba.mbn"]).unwrap()), "ba3cecbd9c41857f9e9685e4aa20a251eba9f789fc8103994da8c5284029914c");
         assert_eq!(hex(&read_all(&mut fat, &["image", "wlanmdsp.mbn"]).unwrap()), "0f81800262f534dc9ef7e9d28232ce3e9619d8424f8e4747d818cabbe03dc63a");

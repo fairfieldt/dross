@@ -39,22 +39,22 @@ impl Staged {
         Ok(())
     }
     /// Seal the first `length` bytes and let the staging copy go.
-    fn seal(self, length: u64, name: &str) -> Result<Handle, &'static str> {
-        let sealed = sys::mem_seal_firmware(self.memory, length);
+    fn seal(self, authority: Handle, length: u64, name: &str) -> Result<Handle, &'static str> {
+        let sealed = sys::mem_seal_firmware(authority, self.memory, length);
         let _ = sys::vm_unmap(self.at, self.size);
         let _ = sys::close(self.memory);
         sealed.inspect_err(|e| println!("modem firmware: {name} not sealed {e:?}")).map_err(|_| "seal")
     }
 }
 
-fn file<B: crate::modem_fat::Bytes>(fat: &mut Fat<B>, name: &str) -> Result<Handle, &'static str> {
+fn file<B: crate::modem_fat::Bytes>(authority: Handle, fat: &mut Fat<B>, name: &str) -> Result<Handle, &'static str> {
     let entry = fat.find(&["image", name]).map_err(|_| "file missing")?;
     let mut staged = Staged::new(entry.size as u64)?;
     fat.read(&entry, &mut |at, bytes| staged.write(at, bytes)).map_err(|_| "file read")?;
-    staged.seal(entry.size as u64, name)
+    staged.seal(authority, entry.size as u64, name)
 }
 
-fn bundle<B: crate::modem_fat::Bytes>(fat: &mut Fat<B>) -> Result<Handle, &'static str> {
+fn bundle<B: crate::modem_fat::Bytes>(authority: Handle, fat: &mut Fat<B>) -> Result<Handle, &'static str> {
     let names = bundle_parts(|name| fat.find(&["image", name]).is_ok());
     let mut entries = Vec::new();
     for (id, name) in &names {
@@ -70,12 +70,15 @@ fn bundle<B: crate::modem_fat::Bytes>(fat: &mut Fat<B>) -> Result<Handle, &'stat
         fat.read(entry, &mut |at, bytes| staged.write(offset + at, bytes)).map_err(|_| "bundle read")?;
         offset += entry.size as u64;
     }
-    staged.seal(total, "modem bundle")
+    staged.seal(authority, total, "modem bundle")
 }
 
-/// Read and seal the three files. `registers` and `space` are the caller's UFS
-/// lease's; the probe is finished before this returns, whatever happened.
-pub fn load(registers: Registers, space: &mut DmaSpace) -> Result<Firmware, &'static str> {
+/// Read and seal the three files. `authority` is the modem-start authority the
+/// kernel's seal takes; `registers` and `space` are the caller's UFS lease's.
+/// Every path that opened the partition finishes its probe before returning:
+/// `ModemFirmware::open` on its own refusals, here on a refused volume or a
+/// failed file. A probe that cannot be stopped keeps its DMA memory.
+pub fn load(authority: Handle, registers: Registers, space: &mut DmaSpace) -> Result<Firmware, &'static str> {
     let control = Buffer::new(space, CONTROL_BYTES).map_err(|_| "control buffer")?;
     let started = sys::clock();
     let reader = ModemFirmware::open(Hci::new(registers), control).map_err(|e| {
@@ -84,9 +87,19 @@ pub fn load(registers: Registers, space: &mut DmaSpace) -> Result<Firmware, &'st
     })?;
     let slot = reader.slot();
     let size = reader.len();
-    let mut fat = Fat::open(reader, size).map_err(|_| "not a FAT volume")?;
+    let mut fat = match Fat::open(reader, size) {
+        Ok(fat) => fat,
+        Err((_, reader)) => {
+            let _ = reader.finish();
+            return Err("not a FAT volume");
+        }
+    };
     let result = (|| {
-        Ok(Firmware { mba: file(&mut fat, "mba.mbn")?, wlan: file(&mut fat, "wlanmdsp.mbn")?, bundle: bundle(&mut fat)? })
+        Ok(Firmware {
+            mba: file(authority, &mut fat, "mba.mbn")?,
+            wlan: file(authority, &mut fat, "wlanmdsp.mbn")?,
+            bundle: bundle(authority, &mut fat)?,
+        })
     })();
     if let Err(e) = fat.into_bytes().finish() {
         println!("modem firmware: probe did not stop cleanly {e:?}");

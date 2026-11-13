@@ -6,9 +6,10 @@
 //! still hold its own memory writable and change it during or after the call;
 //! nothing it does reaches the copy, and what is accepted is what was hashed.
 //! A copy is accepted only if its length and SHA-256 are one of the six files
-//! the two phones' modem partitions hold (OxygenOS 11.1.2.2), and each of them
-//! at most once per boot: the modem starts once, and a 60 MB copy is not
-//! something to let a caller repeat.
+//! the two phones' modem partitions hold (OxygenOS 11.1.2.2). There is no
+//! once-per-boot rule: the caller pays for its copy, sealing needs the
+//! modem-start authority, and MSS_START keeps its own once-per-boot rule, so a
+//! load that failed half way can simply be repeated.
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 
@@ -67,71 +68,27 @@ pub trait Copy {
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
 }
 
-/// Which pins this boot has sealed.
-#[derive(Debug, Default)]
-pub struct Ledger {
-    sealed: u8,
-}
-
-fn bit(pin: Pin) -> u8 {
-    1 << pin as u8
-}
-
-impl Ledger {
-    pub const fn new() -> Self {
-        Self { sealed: 0 }
-    }
-    pub fn sealed(&self, pin: Pin) -> bool {
-        self.sealed & bit(pin) != 0
-    }
-
-    /// Whether `length` could still be sealed: `Range` when no pin has it,
-    /// `State` when every pin of that length is sealed already. Cheap; the
-    /// caller holds its lock only for this and for `claim`.
-    pub fn check(&self, length: u64) -> Result<()> {
-        check_in(&PINS, self, length)
-    }
-
-    /// Record `pin` as sealed for this boot; `State` if it already is.
-    pub fn claim(&mut self, pin: Pin) -> Result<()> {
-        if self.sealed(pin) {
-            return Err(Error::State);
-        }
-        self.sealed |= bit(pin);
-        Ok(())
-    }
-
-    /// `check`, `identify` and `claim` in one call, for a caller with no
-    /// concurrency to care about.
-    pub fn seal(&mut self, length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
-        self.check(length)?;
-        let pin = identify(length, source, copy)?;
-        self.claim(pin)?;
-        Ok(pin)
-    }
-}
-
-fn check_in(pins: &[(Pin, u64, [u8; 32])], ledger: &Ledger, length: u64) -> Result<()> {
-    let mut candidates = pins.iter().filter(|(_, n, _)| *n == length).peekable();
-    if candidates.peek().is_none() {
-        return Err(Error::Range);
-    }
-    if candidates.all(|(pin, _, _)| ledger.sealed(*pin)) {
-        return Err(Error::State);
-    }
-    Ok(())
+/// Whether some pin has this length, before anything is allocated or copied.
+pub fn pinned_length(length: u64) -> bool {
+    PINS.iter().any(|(_, n, _)| *n == length)
 }
 
 /// Copy `length` bytes from `source` into `copy`, then hash the copy - never
-/// the caller's memory - and name the pin it is. `Range`: no pin has this
-/// length. `Format`: the copy is not a pinned file. Takes no ledger: the copy
-/// is the caller's alone, so this runs without any lock, and what it names is
-/// exactly what the copy holds. On any error the copy must be discarded.
-pub fn identify(length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
-    identify_in(&PINS, length, source, copy)
+/// the caller's memory - and name the pin it is. `pause` runs after every
+/// chunk, so the kernel can open a preemption window in a 60 MB copy and hash.
+/// `Range`: no pin has this length. `Format`: the copy is not a pinned file.
+/// On any error the copy must be discarded.
+pub fn identify(length: u64, source: &mut impl Source, copy: &mut impl Copy, pause: &mut dyn FnMut()) -> Result<Pin> {
+    identify_in(&PINS, length, source, copy, pause)
 }
 
-fn identify_in(pins: &[(Pin, u64, [u8; 32])], length: u64, source: &mut impl Source, copy: &mut impl Copy) -> Result<Pin> {
+fn identify_in(
+    pins: &[(Pin, u64, [u8; 32])],
+    length: u64,
+    source: &mut impl Source,
+    copy: &mut impl Copy,
+    pause: &mut dyn FnMut(),
+) -> Result<Pin> {
     if !pins.iter().any(|(_, n, _)| *n == length) {
         return Err(Error::Range);
     }
@@ -142,6 +99,7 @@ fn identify_in(pins: &[(Pin, u64, [u8; 32])], length: u64, source: &mut impl Sou
         source.read(at, &mut buffer[..n])?;
         copy.write(at, &buffer[..n])?;
         at += n as u64;
+        pause();
     }
     let mut hash = Sha256::new();
     let mut at = 0u64;
@@ -150,6 +108,7 @@ fn identify_in(pins: &[(Pin, u64, [u8; 32])], length: u64, source: &mut impl Sou
         copy.read(at, &mut buffer[..n])?;
         hash.update(&buffer[..n]);
         at += n as u64;
+        pause();
     }
     let digest: [u8; 32] = hash.finalize().into();
     pins.iter().find(|(_, n, d)| *n == length && *d == digest).map(|(pin, _, _)| *pin).ok_or(Error::Format)
@@ -160,9 +119,14 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    /// A pin made for the tests: the real files are not in the tree.
-    fn test_pins() -> Vec<u8> {
-        Vec::from(&b"not a firmware file"[..])
+    /// The real files are not in the tree: the rule runs over a table that pins
+    /// one made-up file, and `PINS` itself is checked separately.
+    fn file() -> Vec<u8> {
+        (0..(2 * CHUNK + 77)).map(|i| (i as u8).wrapping_mul(13)).collect()
+    }
+    fn table() -> [(Pin, u64, [u8; 32]); 1] {
+        let f = file();
+        [(Pin::EnchiladaMba, f.len() as u64, Sha256::digest(&f).into())]
     }
 
     struct Bytes(Vec<u8>);
@@ -188,9 +152,8 @@ mod tests {
             Ok(())
         }
     }
-
-    /// A caller holding its memory writable elsewhere, changing it as soon as
-    /// each piece has been read.
+    /// A caller holding its memory writable elsewhere, changing each piece as
+    /// soon as it has been read.
     struct Changing(Vec<u8>);
     impl Source for Changing {
         fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
@@ -201,113 +164,62 @@ mod tests {
         }
     }
 
-    /// The real files are not in the tree, so the rule runs over a table that
-    /// pins one made-up file; `PINS` itself is checked separately.
-    fn seal_with(
-        pins: &[(Pin, u64, [u8; 32])],
-        ledger: &mut Ledger,
-        length: u64,
-        source: &mut impl Source,
-        copy: &mut impl Copy,
-    ) -> Result<Pin> {
-        check_in(pins, ledger, length)?;
-        let pin = identify_in(pins, length, source, copy)?;
-        ledger.claim(pin)?;
-        Ok(pin)
-    }
-
-    fn table() -> [(Pin, u64, [u8; 32]); 1] {
-        let file = test_pins();
-        [(Pin::EnchiladaMba, file.len() as u64, Sha256::digest(&file).into())]
+    fn seal(source: &mut impl Source, length: u64, copy: &mut Bytes) -> Result<Pin> {
+        identify_in(&table(), length, source, copy, &mut || {})
     }
 
     #[test]
-    fn a_pinned_file_is_sealed_once() {
-        let file = test_pins();
-        let mut ledger = Ledger::new();
+    fn a_pinned_file_is_kept_byte_for_byte() {
+        let f = file();
         let mut copy = Bytes(Vec::new());
-        let pin = seal_with(&table(), &mut ledger, file.len() as u64, &mut Bytes(file.clone()), &mut copy);
-        assert_eq!(pin, Ok(Pin::EnchiladaMba));
-        assert_eq!(copy.0, file);
-        let again = seal_with(&table(), &mut ledger, file.len() as u64, &mut Bytes(file.clone()), &mut Bytes(Vec::new()));
-        assert_eq!(again, Err(Error::State), "a double seal is refused");
-    }
-
-    #[test]
-    fn nothing_before_the_claim_uses_the_file_up() {
-        // The kernel hands out the handle and claims last (one_guarded). A
-        // failure between identify and claim - no output slot, as on the first
-        // phone runs, or a handle table gone - leaves the file sealable.
-        let file = test_pins();
-        let n = file.len() as u64;
-        let mut ledger = Ledger::new();
-        check_in(&table(), &ledger, n).unwrap();
-        let pin = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
-        // ...the handle could not be installed: no claim.
-        assert!(!ledger.sealed(pin));
-        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
-        let again = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
-        assert_eq!(ledger.claim(again), Ok(()));
-        assert_eq!(check_in(&table(), &ledger, n), Err(Error::State));
-    }
-
-    #[test]
-    fn two_seals_of_one_file_racing_outside_the_lock_claim_it_once() {
-        // Both pass the check, both copy and hash without the ledger, and only
-        // the first claim is kept: the second caller discards its copy.
-        let file = test_pins();
-        let n = file.len() as u64;
-        let mut ledger = Ledger::new();
-        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
-        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
-        let first = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
-        let second = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
-        assert_eq!(ledger.claim(first), Ok(()));
-        assert_eq!(ledger.claim(second), Err(Error::State));
-        assert_eq!(check_in(&table(), &ledger, n), Err(Error::State));
+        assert_eq!(seal(&mut Bytes(f.clone()), f.len() as u64, &mut copy), Ok(Pin::EnchiladaMba));
+        assert_eq!(copy.0, f);
     }
 
     #[test]
     fn a_changed_byte_or_a_wrong_length_is_refused() {
-        let mut file = test_pins();
-        file[3] ^= 1;
-        let mut ledger = Ledger::new();
-        let n = file.len() as u64;
-        assert_eq!(seal_with(&table(), &mut ledger, n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())), Err(Error::Format));
-        assert_eq!(seal_with(&table(), &mut ledger, n + 1, &mut Bytes(file), &mut Bytes(Vec::new())), Err(Error::Range));
-        assert!(!ledger.sealed(Pin::EnchiladaMba), "a refusal seals nothing");
+        let mut f = file();
+        f[CHUNK + 3] ^= 1;
+        let n = f.len() as u64;
+        assert_eq!(seal(&mut Bytes(f.clone()), n, &mut Bytes(Vec::new())), Err(Error::Format));
+        assert_eq!(seal(&mut Bytes(f), n - 1, &mut Bytes(Vec::new())), Err(Error::Range));
     }
 
     #[test]
     fn a_writable_alias_changing_the_source_cannot_change_what_is_kept() {
-        let file = test_pins();
-        let mut source = Changing(file.clone());
+        let f = file();
+        let mut source = Changing(f.clone());
         let mut copy = Bytes(Vec::new());
-        let mut ledger = Ledger::new();
-        assert_eq!(seal_with(&table(), &mut ledger, file.len() as u64, &mut source, &mut copy), Ok(Pin::EnchiladaMba));
-        assert_ne!(source.0, file, "the caller changed its own memory");
-        assert_eq!(copy.0, file, "the kept copy is what was hashed");
+        assert_eq!(seal(&mut source, f.len() as u64, &mut copy), Ok(Pin::EnchiladaMba));
+        assert_ne!(source.0, f, "the caller changed its own memory");
+        assert_eq!(copy.0, f, "the kept copy is what was hashed");
     }
 
     #[test]
-    fn the_real_ledger_refuses_lengths_no_pin_has_and_unpinned_contents() {
-        let mut ledger = Ledger::new();
-        let file = test_pins();
-        assert_eq!(ledger.seal(file.len() as u64, &mut Bytes(file), &mut Bytes(Vec::new())), Err(Error::Range));
-        // The MBA's length with other contents: copied, hashed, refused.
+    fn sealing_again_after_a_failed_load_works() {
+        // No once-per-boot rule: a load that failed half way is repeated.
+        let f = file();
+        for _ in 0..2 {
+            assert_eq!(seal(&mut Bytes(f.clone()), f.len() as u64, &mut Bytes(Vec::new())), Ok(Pin::EnchiladaMba));
+        }
+    }
+
+    #[test]
+    fn the_copy_and_the_hash_pause_after_every_chunk() {
+        let f = file();
+        let mut pauses = 0;
+        identify_in(&table(), f.len() as u64, &mut Bytes(f.clone()), &mut Bytes(Vec::new()), &mut || pauses += 1)
+            .unwrap();
+        assert_eq!(pauses, 2 * f.len().div_ceil(CHUNK));
+    }
+
+    #[test]
+    fn the_real_rule_refuses_lengths_no_pin_has_and_unpinned_contents() {
+        let f = file();
+        assert!(!pinned_length(f.len() as u64));
+        assert_eq!(identify(f.len() as u64, &mut Bytes(f), &mut Bytes(Vec::new()), &mut || {}), Err(Error::Range));
         let other = alloc::vec![0x5au8; 242_400];
-        let mut copy = Bytes(Vec::new());
-        assert_eq!(ledger.seal(242_400, &mut Bytes(other.clone()), &mut copy), Err(Error::Format));
-        assert_eq!(copy.0, other);
-        assert!(PINS.iter().all(|(p, _, _)| !ledger.sealed(*p)));
-    }
-
-    #[test]
-    fn the_real_ledger_refuses_a_second_seal_of_both_files_of_one_length() {
-        let mut ledger = Ledger::new();
-        ledger.sealed = bit(Pin::EnchiladaMba) | bit(Pin::FajitaMba);
-        let other = alloc::vec![0u8; 242_400];
-        assert_eq!(ledger.seal(242_400, &mut Bytes(other), &mut Bytes(Vec::new())), Err(Error::State));
+        assert_eq!(identify(242_400, &mut Bytes(other), &mut Bytes(Vec::new()), &mut || {}), Err(Error::Format));
     }
 
     #[test]

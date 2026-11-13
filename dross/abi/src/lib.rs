@@ -97,15 +97,17 @@ pub mod sys {
     /// A response to the port's outstanding request is never dropped; the oldest
     /// indication is when the queue is full. The sender is the port's service.
     pub const QRTR_RECV: u64 = 135;
-    /// (source Memory READ, length,0,0,0,0) -> Memory (READ|MAP|DUPLICATE|TRANSFER).
-    /// Copy the first `length` bytes of ordinary RAM Memory into fresh frames and
-    /// keep the copy only if its length and SHA-256 are a pinned modem firmware
-    /// file (MBA, modem bundle or wlanmdsp of the OnePlus 6 or 6T, OxygenOS
-    /// 11.1.2.2; `qcom_mss::seal::PINS`). The copy is hashed, not the source, so a
-    /// writable alias of the source changes nothing; the result can never be
-    /// written and is accepted where a boot module is (MSS_START, WLFW_DISCOVER).
-    /// Each file once per boot: Busy after. AccessDenied: not a pinned file.
-    /// InvalidArgs: no pin has this length, or the source is not RAM.
+    /// (fixed MssStart authority WRITE, source Memory READ, length,0,0,0) -> Memory (READ|MAP|DUPLICATE|TRANSFER).
+    /// Copy the first `length` bytes of ordinary RAM Memory into fresh frames
+    /// charged to the caller and keep the copy only if its length and SHA-256 are
+    /// a pinned modem firmware file (MBA, modem bundle or wlanmdsp of the OnePlus
+    /// 6 or 6T, OxygenOS 11.1.2.2; `qcom_mss::seal::PINS`). The copy is hashed,
+    /// not the source, so a writable alias of the source changes nothing; the
+    /// result can never be written and is accepted where a boot module is
+    /// (MSS_START, WLFW_DISCOVER). Only the holder of the modem-start authority
+    /// may seal; it may seal again (MSS_START is once per boot by itself).
+    /// AccessDenied: not a pinned file. InvalidArgs: no pin has this length, or
+    /// the source is not RAM.
     pub const MEM_SEAL_FIRMWARE: u64 = 136;
     /// (Bluetooth PowerLease WRITE,0,0,0,0,0) -> word. The OnePlus 6 Bluetooth
     /// UART, GENI serial engine 6 of QUP wrapper 0, under this process's held

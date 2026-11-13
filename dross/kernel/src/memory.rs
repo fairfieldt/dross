@@ -11,9 +11,6 @@ use dross_abi::Error;
 
 use crate::mem;
 
-/// Which pinned firmware files MEM_SEAL_FIRMWARE has handed out this boot. A leaf lock: held only to check or claim.
-#[cfg(target_arch = "aarch64")]
-static LEDGER: spin::Mutex<qcom_mss::seal::Ledger> = spin::Mutex::new(qcom_mss::seal::Ledger::new());
 
 #[path = "memory/retirement.rs"]
 mod retirement;
@@ -1600,11 +1597,10 @@ impl Memory {
         Ok(())
     }
 
-    /// MEM_SEAL_FIRMWARE, first half: copy `length` bytes of `source` into fresh frames charged to `account`, hash the
-    /// copy and keep it only if it is a pinned firmware file not yet claimed this boot (`qcom_mss::seal`). The caller
-    /// may hold `source` writable; nothing reaches the copy. The result is never writable and its tail page is zero,
-    /// as a boot module's is. The pin is not claimed here: the syscall claims it with `claim_firmware` only once the
-    /// handle exists, so a failure before that leaves the file sealable again.
+    /// MEM_SEAL_FIRMWARE: copy `length` bytes of `source` into fresh frames charged to `account`, hash the copy and
+    /// keep it only if it is a pinned firmware file (`qcom_mss::seal`). The caller may hold `source` writable; nothing
+    /// reaches the copy. The result is never writable and its tail page is zero, as a boot module's is. A preemption
+    /// window opens after every 64 KiB of copying and hashing: a bundle is 60 MB and its hash is in software.
     #[cfg(target_arch = "aarch64")]
     pub fn seal_firmware(source: &Memory, length: u64, account: Arc<Account>) -> Result<(Memory, qcom_mss::seal::Pin), Error> {
         use qcom_mss::seal;
@@ -1623,37 +1619,20 @@ impl Memory {
                 self.0.read(offset, out).map_err(|_| qcom_mss::Error::Range)
             }
         }
-        if length == 0 || length > source.size() || !source.is_ram() || source.is_immutable() {
+        if length == 0 || length > source.size() || !source.is_ram() || source.is_immutable() || !seal::pinned_length(length) {
             return Err(Error::InvalidArgs);
         }
-        if !seal::PINS.iter().any(|(_, n, _)| *n == length) {
-            return Err(Error::InvalidArgs);
-        }
-        let refused = |e| match e {
-            qcom_mss::Error::State => Error::Busy,
-            qcom_mss::Error::Format => Error::AccessDenied,
-            _ => Error::InvalidArgs,
-        };
-        // The lock covers only the ledger: a cheap check first, the claim last.
-        LEDGER.lock().check(length).map_err(refused)?;
         let mut copy = Self::anonymous_preemptible(length.next_multiple_of(PAGE), false, false, account)?;
-        // Copy and hash without any lock: the copy is fresh and only this call holds it, and what is hashed is the
-        // copy, so nothing the caller does to `source` meanwhile can make the kept bytes differ from the pinned ones.
-        let pin = seal::identify(length, &mut From(source), &mut Into(&copy)).map_err(refused)?;
+        // What is hashed is the copy, which only this call holds, so nothing done to `source` meanwhile can make the
+        // kept bytes differ from the pinned ones.
+        let pin = seal::identify(length, &mut From(source), &mut Into(&copy), &mut crate::sched::preemption_window)
+            .map_err(|e| if e == qcom_mss::Error::Format { Error::AccessDenied } else { Error::InvalidArgs })?;
         let Kind::Pages(frames) = core::mem::replace(&mut copy.kind, Kind::Sealed(Vec::new())) else {
             unreachable!("anonymous memory is owned pages");
         };
         copy.kind = Kind::Sealed(frames);
         copy.writable = false;
         Ok((copy, pin))
-    }
-
-    /// MEM_SEAL_FIRMWARE, last step: record `pin` as sealed this boot, Busy if a concurrent seal of the same file got
-    /// there first. Called with the new handle installed and the handle table locked, which removes the handle again
-    /// if this fails (`IncomingHandles::one_guarded`).
-    #[cfg(target_arch = "aarch64")]
-    pub fn claim_firmware(pin: qcom_mss::seal::Pin) -> Result<(), Error> {
-        LEDGER.lock().claim(pin).map_err(|_| Error::Busy)
     }
 
     /// A boot module: read-only, its frames stay where the loader put them.
