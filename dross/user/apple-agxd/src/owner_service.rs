@@ -95,8 +95,9 @@ fn run(
         .add_factory(endpoint)
         .map_err(|_| Error::AccessDenied)?;
     println!(
-        "agx service: ready; restricted factory realm={}",
-        realm.raw()
+        "agx service: ready; restricted factory realm={} source={}",
+        realm.raw(),
+        option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
     );
     let mut previous = [None; crate::service::MAX_CONNECTIONS];
     let mut retirement_errors = [None; crate::service::MAX_CONNECTIONS];
