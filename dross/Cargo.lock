@@ -116,6 +116,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "oscar-camera",
 ]
 
 [[package]]

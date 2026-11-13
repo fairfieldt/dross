@@ -61,6 +61,12 @@ impl Server {
         self.stream.is_some()
     }
 
+    /// The backend turned the camera off by itself (its hardware failed): no client is streaming now.
+    /// That client's next FRAME or STOP is answered BadState.
+    pub fn stopped(&mut self) {
+        self.stream = None;
+    }
+
     fn end_stream<B: Backend>(&mut self, backend: &mut B) {
         if self.stream.take().is_some() { backend.stop(); }
     }

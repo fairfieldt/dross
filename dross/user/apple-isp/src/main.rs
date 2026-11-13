@@ -2,18 +2,19 @@
 //! apple-isp: the M2 Air's built-in camera, behind its ISP coprocessor.
 //!
 //! iBoot loads the ISP firmware and m1n1 reserves its heap; the kernel maps both in the ISP's DARTs when this
-//! program takes the DMA group, and raises isp_sys. This program raises the ISP's own power domains, boots the
-//! firmware through its three GPIO handshakes, answers its memory requests, configures the sensor and exchanges
-//! frame buffers. When it finishes, the sensor channel is stopped, the firmware suspended, the coprocessor
-//! stopped and the ISP's power domains turned off.
+//! program takes the DMA group, and raises isp_sys. The camera is off until a client starts it. A session
+//! raises the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its
+//! memory requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor
+//! channel, suspends the firmware, stops the coprocessor and turns the ISP's power domains off; the frame
+//! buffers a client was given are unmapped from the device, so nothing writes them afterwards.
 //! Sequence and layouts follow Asahi Linux's apple-isp driver (asahi-wip, copyright 2023 Eileen Yoon and The
 //! Asahi Linux Contributors) and m1n1 cf37927d proxyclient/m1n1/fw/isp.
 //!
-//! `%frames=N` captures N frames (default 4), logging each frame's statistics, never its content.
-//! `%preset=N` picks the output size: 0 is 1920x1080, 1 is 1280x720, 2 is 640x480.
+//! With a `services` handle (a broker admin connection) it serves `camera` and `camera/status`
+//! (user/camera/PROTOCOL.md). Without one it runs `%sessions=N` sessions (default 1) of `%frames=N` frames
+//! (default 4) in `%preset=N`, logging each frame's statistics, never its content, and exits.
 //! A `calibration` handle is the sensor's calibration file (aarch64/apple/camera_calibration.py); without it the
-//! firmware runs uncalibrated.
-//! `%firmware-log=1` copies the firmware's own log lines to the system log.
+//! firmware runs uncalibrated. `%firmware-log=1` copies the firmware's own log lines to the system log.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
@@ -27,11 +28,12 @@ mod driver {
     use apple_isp::{
         ACK, BOOTARGS_BYTES, BUFFER_ACK, BUFFER_COMMAND, BUFFER_RENDER, BootArgs, Buffer, CHANNEL_DESCRIPTION_BYTES,
         Channel, ChannelKind, Command, IMX558, IMX558_VERSION, IPC_BYTES, MAGIC_READY, MAGIC_REQUEST, MESSAGE_BYTES,
-        META_BYTES, POOL_BUFFERS, SETFILE_BYTES, POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, command, decode_buffers,
-        encode_buffers, get16, get32, report_pending, statistics,
+        META_BYTES, POOL_BUFFERS, POOL_META, POOL_META_CAPTURE, POOL_RENDERED, Preset, SETFILE_BYTES, command,
+        decode_buffers, encode_buffers, get16, get32, report_pending, statistics,
     };
-    use dross_abi::{io, vm};
-    use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::{DmaBuffer, DmaSpace}, println, sys};
+    use dross_abi::{dma, io, rights, vm};
+    use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::OwnedHandle, pci::{DmaBuffer, DmaSpace}, println, sys};
+    use oscar_camera::{FrameInfo, Mode, server::{Backend, Server}};
 
     // Coprocessor block offsets (Linux isp-regs.h), each within one of the three pages mapped below.
     const FABRIC: [u64; 4] = [0x738, 0x798, 0x7f8, 0x858];
@@ -51,6 +53,10 @@ mod driver {
     const POWER_SETS: usize = 13;
     const COMMAND_MS: u64 = 3_000;
     const FRAME_BUFFERS: usize = 4;
+    /// Frame buffers are mapped for the device at fixed addresses above everything the bump allocator
+    /// hands out, so each session can map fresh memory there and unmap it when it ends.
+    const FRAME_IOVA: u64 = 0x0800_0000;
+    const FRAME_SLOT: u64 = 0x0040_0000;
 
     struct Registers {
         low: u64,
@@ -62,22 +68,40 @@ mod driver {
         power: u64,
     }
 
-    struct Frame {
+    /// Memory mapped for the firmware. `free` buffers are kept for the next session's request of that size.
+    struct Surface {
         buffer: DmaBuffer,
-        submitted: bool,
+        free: bool,
     }
 
-    /// A finished frame: which buffer, and when it came back.
-    struct Done {
-        index: usize,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Owner {
+        /// Not with the firmware: to be submitted.
+        Idle,
+        Firmware,
+        /// Finished, waiting to be taken.
+        Ready,
+        Client,
+    }
+    /// One session's frame buffer: fresh memory, mapped for the device only while the session lasts.
+    struct Frame {
+        memory: Handle,
         at: u64,
+        iova: u64,
+        bytes: u64,
+        owner: Owner,
+        sequence: u64,
+        timestamp: u64,
     }
 
     struct Isp {
         r: Registers,
         space: DmaSpace,
-        /// Every buffer mapped for the firmware, for translating the device addresses it sends.
-        surfaces: Vec<DmaBuffer>,
+        domain: Handle,
+        heap_top: u64,
+        platform: u32,
+        surfaces: Vec<Surface>,
+        ipc: DmaBuffer,
         channels: Vec<(Channel, u64)>,
         command_iova: u64,
         command_at: u64,
@@ -86,10 +110,15 @@ mod driver {
         log_lines: u32,
         meta: Vec<(u64, bool)>,
         frames: Vec<Frame>,
-        done: Vec<Done>,
         failed: Option<String>,
         calibration: Option<Vec<u8>>,
         calibration_iova: u64,
+        /// The preset being streamed.
+        streaming: Option<Preset>,
+        booted: bool,
+        identified: bool,
+        sequence: u64,
+        sessions: u32,
     }
 
     fn map(boot: &Bootstrap, name: &str, offset: u64, bytes: u64) -> Result<u64, Error> {
@@ -134,15 +163,24 @@ mod driver {
             }
         }
 
+        /// Zeroed memory mapped for the firmware: a buffer of that size left from an earlier session, or new.
         fn allocate(&mut self, bytes: usize) -> Result<DmaBuffer, String> {
+            let size = bytes.next_multiple_of(16384);
+            if let Some(surface) = self.surfaces.iter_mut().find(|s| s.free && s.buffer.len == size) {
+                surface.free = false;
+                surface.buffer.slice().fill(0);
+                return Ok(surface.buffer.view());
+            }
             let buffer = self.space.alloc(bytes).map_err(|e| format!("DMA buffer of {bytes:#x} bytes: {e:?}"))?;
-            self.surfaces.push(buffer.view());
+            if buffer.iova + buffer.len as u64 > FRAME_IOVA { return Err(String::from("firmware memory reached the frame buffers")); }
+            self.surfaces.push(Surface { buffer: buffer.view(), free: false });
             Ok(buffer)
         }
 
-        /// The CPU address of `bytes` at a device address the firmware named, if it lies in one buffer.
+        /// The CPU address of `bytes` at a device address the firmware named, if it lies in one live buffer.
         fn translate(&self, iova: u64, bytes: usize) -> Option<u64> {
-            self.surfaces.iter().find(|s| iova >= s.iova && iova - s.iova + bytes as u64 <= s.len as u64)
+            self.surfaces.iter().map(|s| &s.buffer).chain(core::iter::once(&self.ipc))
+                .find(|s| iova >= s.iova && iova - s.iova + bytes as u64 <= s.len as u64)
                 .map(|s| s.ptr + (iova - s.iova))
         }
 
@@ -191,14 +229,16 @@ mod driver {
         }
 
         /// The firmware asks for memory by size (first word zero) or returns it. Returned memory stays
-        /// mapped: the firmware keeps using some of it, as Linux found.
+        /// mapped until the session ends: the firmware keeps using some of it, as Linux found.
         fn shared_malloc(&mut self, request: [u64; 3]) -> [u64; 3] {
             if request[0] != 0 { return [request[0] | ACK, 0, 0]; }
             match self.allocate(request[1] as usize) {
                 Ok(buffer) => {
-                    let kind = request[2].to_be_bytes();
-                    let name = core::str::from_utf8(&kind).unwrap_or("?").trim_start_matches('\0');
-                    println!("isp: firmware memory {:#x}+{:#x} for {name}", buffer.iova, buffer.len);
+                    if self.sessions <= 1 {
+                        let kind = request[2].to_be_bytes();
+                        let name = core::str::from_utf8(&kind).unwrap_or("?").trim_start_matches('\0');
+                        println!("isp: firmware memory {:#x}+{:#x} for {name}", buffer.iova, buffer.len);
+                    }
                     [buffer.iova | ACK, 0, 0]
                 }
                 Err(line) => {
@@ -233,9 +273,13 @@ mod driver {
                         let iova = buffer.iovas[0] as u32;
                         if buffer.pool == POOL_META {
                             if let Some(meta) = self.meta.iter_mut().find(|m| m.0 as u32 == iova) { meta.1 = false; }
-                        } else if let Some(index) = self.frames.iter().position(|f| f.buffer.iova as u32 == iova) {
-                            self.frames[index].submitted = false;
-                            if request[2] == BUFFER_RENDER { self.done.push(Done { index, at: now }); }
+                        } else if let Some(frame) = self.frames.iter_mut().find(|f| f.iova as u32 == iova && f.owner == Owner::Firmware) {
+                            if request[2] == BUFFER_RENDER {
+                                self.sequence += 1;
+                                (frame.owner, frame.sequence, frame.timestamp) = (Owner::Ready, self.sequence, now);
+                            } else {
+                                frame.owner = Owner::Idle;
+                            }
                         }
                     }
                 }
@@ -271,7 +315,7 @@ mod driver {
             let io_channel = self.channel("IO");
             let what = format!("command {:#06x}", command.opcode());
             let answer = self.send(io_channel, [self.command_iova, bytes as u64, reply as u64], &what)?;
-            if answer[1] != bytes as u64 || answer[2] != reply as u64 {
+            if self.sessions <= 1 && (answer[1] != bytes as u64 || answer[2] != reply as u64) {
                 println!("isp: {what} answered [{:#x}, {:#x}]", answer[1], answer[2]);
             }
             let mut out = alloc::vec![0; reply];
@@ -280,17 +324,16 @@ mod driver {
             Ok(out)
         }
 
-        /// Hands the firmware every metadata and frame buffer it does not hold.
+        /// Hands the firmware every metadata and frame buffer nobody holds.
         fn submit(&mut self, preset: &Preset) -> Result<(), String> {
             let mut buffers = Vec::new();
             for meta in self.meta.iter_mut().filter(|m| !m.1) {
                 buffers.push(Buffer { pool: POOL_META, planes: 1, iovas: [meta.0, 0, 0, 0] });
                 meta.1 = true;
             }
-            for frame in self.frames.iter_mut().filter(|f| !f.submitted) {
-                let iova = frame.buffer.iova;
-                buffers.push(Buffer { pool: POOL_RENDERED, planes: 2, iovas: [iova, iova + preset.luma_bytes() as u64, 0, 0] });
-                frame.submitted = true;
+            for frame in self.frames.iter_mut().filter(|f| f.owner == Owner::Idle) {
+                buffers.push(Buffer { pool: POOL_RENDERED, planes: 2, iovas: [frame.iova, frame.iova + preset.luma_bytes() as u64, 0, 0] });
+                frame.owner = Owner::Firmware;
             }
             if buffers.is_empty() { return Ok(()); }
             // SAFETY: the command area has room for the pool's sixteen metadata buffers and the frame buffers.
@@ -332,28 +375,30 @@ mod driver {
             }
         }
 
-        fn boot(&mut self, heap_top: u64, platform: u32) -> Result<(), String> {
+        fn boot(&mut self) -> Result<(), String> {
+            let verbose = self.sessions <= 1;
             write(self.r.gpio + GPIO_CLOCK, 1);
             self.reset()?;
             for index in 0..8 { write(self.r.gpio + index * 4, 0); }
             write(self.r.mbox + MBOX_ENABLE, 0);
             write(self.r.control + CONTROL, 0);
             write(self.r.control + CONTROL, RUN);
+            self.booted = true;
             self.wait_gpio(7, MAGIC_READY, "firmware start")?;
             let base = self.r.gpio;
             let gpio = move |index: u64| io::read32(base + index * 4);
             let (count, offset, extra_bytes) = (gpio(0) as usize, gpio(1) as u64, gpio(3) as usize);
-            println!("isp: firmware started: {count} channels, arguments at +{offset:#x}, wants {extra_bytes:#x} bytes");
+            if verbose { println!("isp: firmware started: {count} channels, arguments at +{offset:#x}, wants {extra_bytes:#x} bytes"); }
             if count == 0 || count > 16 || offset as usize + 0x40 + BOOTARGS_BYTES + 0x40 + 0x800 > IPC_BYTES
-                || extra_bytes == 0 || extra_bytes > 256 << 20 {
+                || extra_bytes == 0 || extra_bytes > 96 << 20 {
                 return Err(String::from("unexpected firmware boot parameters"));
             }
-            let ipc = self.allocate(IPC_BYTES)?;
-            if ipc.iova != heap_top { return Err(format!("IPC buffer at {:#x}, not the heap top {heap_top:#x}", ipc.iova)); }
+            let ipc = self.ipc.view();
+            ipc.slice().fill(0);
             let extra = self.allocate(extra_bytes)?;
             let at = ipc.iova + offset + 0x40;
-            let arguments = BootArgs { ipc_iova: ipc.iova, ipc_bytes: ipc.len as u32, shared_base: heap_top,
-                extra_iova: extra.iova, extra_bytes: extra.len as u64, platform, at }.encode();
+            let arguments = BootArgs { ipc_iova: ipc.iova, ipc_bytes: ipc.len as u32, shared_base: self.heap_top,
+                extra_iova: extra.iova, extra_bytes: extra.len as u64, platform: self.platform, at }.encode();
             ipc.slice()[(offset + 0x40) as usize..][..BOOTARGS_BYTES].copy_from_slice(&arguments);
             self.command_iova = at + BOOTARGS_BYTES as u64 + 0x40;
             self.command_at = ipc.ptr + (self.command_iova - ipc.iova);
@@ -371,8 +416,10 @@ mod driver {
                 let channel = Channel::parse(entry).ok_or_else(|| format!("channel {index}: unreadable description"))?;
                 let ring = self.translate(channel.iova, channel.bytes())
                     .ok_or_else(|| format!("channel {}: ring at {:#x} is outside the IPC buffer", channel.name, channel.iova))?;
-                println!("isp: channel {} {:?}, {} slots at {:#x}, doorbell {:#x}", channel.name, channel.kind,
-                    channel.slots, channel.iova, channel.doorbell);
+                if verbose {
+                    println!("isp: channel {} {:?}, {} slots at {:#x}, doorbell {:#x}", channel.name, channel.kind,
+                        channel.slots, channel.iova, channel.doorbell);
+                }
                 // Command rings start acknowledged, so the firmware sees nothing to do.
                 if channel.kind == ChannelKind::Command {
                     for slot in 0..channel.slots as usize {
@@ -402,35 +449,38 @@ mod driver {
         }
 
         /// The sensor on channel 0, as the firmware reports it.
-        fn identify(&mut self) -> Result<u32, String> {
+        fn identify(&mut self) -> Result<(), String> {
             let config = self.command(command::config_get())?;
             let channels = get32(&config, 0xc);
-            println!("isp: firmware reports {channels} sensor channels, timestamp frequency {}", get32(&config, 8));
             if channels == 0 { return Err(String::from("no sensor channel")); }
             let info = self.command(command::info_get(0))?;
             let (version, presets) = (get32(&info, 0x20), get32(&info, 0x60));
-            let serial = &info[0x9e..0xb2];
-            let serial = core::str::from_utf8(&serial[..serial.iter().position(|&b| b == 0).unwrap_or(serial.len())]).unwrap_or("?");
-            println!("isp: sensor {version:#x}, module {serial}, {presets} configurations");
-            for preset in 0..presets.min(16) {
-                let c = self.command(command::camera_config_get(0, preset))?;
-                println!("isp: configuration {preset}: sensor {}x{}, output {}x{}", get16(&c, 0x10), get16(&c, 0x12),
-                    get16(&c, 0x14), get16(&c, 0x16));
+            if !self.identified {
+                let serial = &info[0x9e..0xb2];
+                let serial = core::str::from_utf8(&serial[..serial.iter().position(|&b| b == 0).unwrap_or(serial.len())]).unwrap_or("?");
+                println!("isp: {channels} sensor channels, timestamp frequency {}; sensor {version:#x}, module {serial}, {presets} configurations",
+                    get32(&config, 8));
+                for preset in 0..presets.min(16) {
+                    let c = self.command(command::camera_config_get(0, preset))?;
+                    println!("isp: configuration {preset}: sensor {}x{}, output {}x{}", get16(&c, 0x10), get16(&c, 0x12),
+                        get16(&c, 0x14), get16(&c, 0x16));
+                }
             }
-            Ok(version)
+            if version != IMX558_VERSION { return Err(format!("sensor {version:#x} is not the IMX558 this driver configures")); }
+            self.identified = true;
+            Ok(())
         }
 
         fn configure(&mut self, preset: &Preset) -> Result<(), String> {
             let (x, y, width, height) = preset.crop;
             self.command(command::flicker_sensor_set(0))?;
             if let Some(file) = self.calibration.as_ref().filter(|_| self.calibration_iova == 0).cloned() {
-                let buffer = self.allocate(SETFILE_BYTES)?;
+                let buffer = self.space.alloc(SETFILE_BYTES).map_err(|e| format!("calibration buffer: {e:?}"))?;
                 buffer.slice()[..file.len()].copy_from_slice(&file);
                 self.calibration_iova = buffer.iova;
             }
             if let Some(bytes) = self.calibration.as_ref().map(|file| file.len() as u32) {
                 self.command(command::set_file_load(0, self.calibration_iova, bytes))?;
-                println!("isp: calibration file of {bytes} bytes loaded");
             }
             let steps = [
                 command::sbs_enable(0, true), command::camera_config_select(0, preset.config),
@@ -446,77 +496,184 @@ mod driver {
             Ok(())
         }
 
-        /// Streams until `count` frames have come back, logging statistics of each.
-        fn capture(&mut self, preset: &Preset, count: usize) -> Result<String, String> {
-            if self.meta.is_empty() {
-                for _ in 0..POOL_BUFFERS {
-                    let iova = self.allocate(META_BYTES as usize)?.iova;
-                    self.meta.push((iova, false));
-                }
-                for _ in 0..FRAME_BUFFERS {
-                    let buffer = self.allocate(preset.frame_bytes())?;
-                    self.frames.push(Frame { buffer, submitted: false });
-                }
-            }
-            self.configure(preset)?;
-            self.submit(preset)?;
-            let started = sys::clock();
-            self.command(command::channel_start(0))?;
-            let (mut seen, mut first, mut last) = (0, 0, 0);
-            let until = sys::after_ms(5_000 + count as u64 * 100);
-            let result = loop {
-                self.service();
-                if let Some(line) = self.failed.take() { break Err(line); }
-                let done: Vec<Done> = self.done.drain(..).collect();
-                for frame in done {
-                    seen += 1;
-                    if seen == 1 { first = frame.at; }
-                    let since = (frame.at - if seen == 1 { started } else { last }) / 1_000;
-                    last = frame.at;
-                    if seen <= count {
-                        let pixels = &self.frames[frame.index].buffer.slice()[..preset.frame_bytes()];
-                        let s = statistics(pixels, preset, 4).unwrap();
-                        println!("isp: frame {seen}: {}x{} NV12, +{since} us, luma mean {} min {} max {} levels {} step {}.{:02}, Cb {} Cr {}",
-                            preset.width, preset.height, s.luma_mean, s.luma_min, s.luma_max, s.luma_levels,
-                            s.luma_step / 100, s.luma_step % 100, s.cb_mean, s.cr_mean);
+        /// Fresh, zeroed frame memory, mapped for the device at the session's fixed addresses.
+        fn map_frames(&mut self, preset: &Preset) -> Result<(), String> {
+            let bytes = (preset.frame_bytes() as u64).next_multiple_of(16384);
+            if bytes > FRAME_SLOT { return Err(String::from("frame larger than its device-address slot")); }
+            for index in 0..FRAME_BUFFERS {
+                let iova = FRAME_IOVA + index as u64 * FRAME_SLOT;
+                let memory = sys::mem_create(bytes, vm::CONTIGUOUS).map_err(|e| format!("frame memory: {e:?}"))?;
+                let mapped = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)
+                    .and_then(|at| sys::dma_map(self.domain, memory, 0, bytes, iova, dma::READ | dma::WRITE).map(|()| at).inspect_err(|_| { let _ = sys::vm_unmap(at, bytes); }));
+                match mapped {
+                    Ok(at) => self.frames.push(Frame { memory, at, iova, bytes, owner: Owner::Idle, sequence: 0, timestamp: 0 }),
+                    Err(error) => {
+                        let _ = sys::close(memory);
+                        return Err(format!("frame buffer {index}: {error:?}"));
                     }
                 }
-                if seen >= count {
-                    let rate = if seen > 1 { (seen as u64 - 1) * 1_000_000_000_000 / (last - first).max(1) } else { 0 };
-                    break Ok(format!("{seen} frames of {}x{}, first after {} ms, {}.{:03} frames/s", preset.width, preset.height,
-                        (first - started) / 1_000_000, rate / 1000, rate % 1000));
-                }
-                if sys::clock() >= until { break Err(format!("{seen} of {count} frames before the deadline")); }
-                if let Err(line) = self.submit(preset) { break Err(line); }
-                self.sleep(1);
-            };
-            let stopped = self.command(command::channel_stop(0)).and_then(|_| self.command(command::buffer_return(0)));
-            self.done.clear();
-            match (result, stopped) {
-                (Ok(line), Ok(_)) => Ok(line),
-                (Ok(_), Err(line)) => Err(format!("sensor stop: {line}")),
-                (Err(line), _) => Err(line),
             }
+            Ok(())
         }
 
-        /// Suspends the firmware, stops the coprocessor and turns the ISP's power domains off.
-        fn shutdown(&mut self, booted: bool) -> Result<(), String> {
+        /// Takes the session's frame memory away from the device. Only after the coprocessor has stopped.
+        fn unmap_frames(&mut self) -> bool {
+            let mut clean = true;
+            for frame in self.frames.drain(..) {
+                clean &= sys::dma_unmap(self.domain, frame.iova, frame.bytes).is_ok();
+                let _ = sys::vm_unmap(frame.at, frame.bytes);
+                let _ = sys::close(frame.memory);
+            }
+            clean
+        }
+
+        /// Turns the camera on and starts the sensor channel.
+        fn session_start(&mut self, preset: &Preset) -> Result<(), String> {
+            let started = sys::clock();
+            self.sessions += 1;
+            self.sequence = 0;
+            self.power_on()?;
+            self.boot()?;
+            let booted = sys::clock();
+            self.identify()?;
+            if self.meta.is_empty() {
+                for _ in 0..POOL_BUFFERS {
+                    let iova = self.space.alloc(META_BYTES as usize).map_err(|e| format!("metadata buffer: {e:?}"))?.iova;
+                    self.meta.push((iova, false));
+                }
+            }
+            self.map_frames(preset)?;
+            self.configure(preset)?;
+            self.submit(preset)?;
+            self.command(command::channel_start(0))?;
+            self.streaming = Some(*preset);
+            println!("isp: session {}: streaming {}x{}; firmware up in {} ms, sensor started after {} ms{}", self.sessions,
+                preset.width, preset.height, (booted - started) / 1_000_000, (sys::clock() - started) / 1_000_000,
+                if self.calibration.is_some() { ", calibrated" } else { ", uncalibrated" });
+            Ok(())
+        }
+
+        /// Answers the firmware and gives it back every buffer nobody holds. Keeps only the newest finished frame.
+        fn pump(&mut self) -> Result<(), String> {
+            let Some(preset) = self.streaming else { return Ok(()) };
+            self.service();
+            if let Some(line) = self.failed.take() { return Err(line); }
+            let newest = self.frames.iter().filter(|f| f.owner == Owner::Ready).map(|f| f.sequence).max();
+            for frame in self.frames.iter_mut().filter(|f| f.owner == Owner::Ready && Some(f.sequence) != newest) {
+                frame.owner = Owner::Idle;
+            }
+            self.submit(&preset)
+        }
+
+        /// Stops the sensor, suspends the firmware, stops the coprocessor, turns the ISP's power domains off
+        /// and unmaps the session's frame memory.
+        fn session_stop(&mut self) -> Result<(), String> {
             let mut result = Ok(());
-            if booted {
+            if self.streaming.take().is_some() {
+                result = self.command(command::channel_stop(0)).and_then(|_| self.command(command::buffer_return(0))).map(|_| ());
+            }
+            if self.booted && !self.channels.is_empty() {
                 write(self.r.gpio, MAGIC_REQUEST);
-                result = self.command(command::suspend()).map(|_| ())
+                let suspended = self.command(command::suspend()).map(|_| ())
                     .and_then(|()| self.wait_gpio(0, MAGIC_READY, "firmware suspend"));
+                result = result.and(suspended);
             }
             write(self.r.mbox + MBOX_ENABLE, 0);
             write(self.r.control + CONTROL, 0);
             let running = io::read32(self.r.control + CONTROL) & RUN != 0;
             let off = self.power_off();
+            self.booted = false;
+            self.channels.clear();
+            for meta in &mut self.meta { meta.1 = false; }
+            for surface in &mut self.surfaces { surface.free = true; }
+            // A coprocessor that may still run keeps its frame memory: nothing else may reuse those pages.
+            let unmapped = if running { self.frames.clear(); false } else { self.unmap_frames() };
             match result {
                 Ok(()) if running => Err(String::from("coprocessor still running")),
                 Ok(()) if !off => Err(String::from("an ISP power domain stayed on")),
+                Ok(()) if !unmapped => Err(String::from("frame memory stayed mapped for the device")),
                 other => other,
             }
         }
+    }
+
+    impl Backend for Isp {
+        fn modes(&self) -> Vec<Mode> {
+            IMX558.iter().map(|p| Mode::nv12(p.width, p.height, p.stride(), 30_000)).collect()
+        }
+        fn start(&mut self, mode: usize) -> oscar_camera::Result<Vec<Handle>> {
+            let preset = *IMX558.get(mode).ok_or(oscar_camera::Error::Malformed)?;
+            if self.streaming.is_some() { return Err(oscar_camera::Error::BadState); }
+            let shared = self.session_start(&preset).and_then(|()| {
+                let mut shared = Vec::new();
+                for frame in &self.frames {
+                    match sys::dup(frame.memory, rights::READ | rights::MAP | rights::TRANSFER) {
+                        Ok(copy) => shared.push(copy),
+                        Err(error) => {
+                            for handle in shared { let _ = sys::close(handle); }
+                            return Err(format!("sharing a frame buffer: {error:?}"));
+                        }
+                    }
+                }
+                Ok(shared)
+            });
+            shared.map_err(|line| {
+                println!("isp: session {} did not start: {line}", self.sessions);
+                if let Err(line) = self.session_stop() { println!("isp: camera off: {line}"); }
+                oscar_camera::Error::Unavailable
+            })
+        }
+        fn take(&mut self) -> Option<FrameInfo> {
+            let (index, frame) = self.frames.iter_mut().enumerate().filter(|(_, f)| f.owner == Owner::Ready).max_by_key(|(_, f)| f.sequence)?;
+            frame.owner = Owner::Client;
+            Some(FrameInfo { buffer: index as u32, sequence: frame.sequence, timestamp: frame.timestamp })
+        }
+        fn release(&mut self, buffer: u32) {
+            if let Some(frame) = self.frames.get_mut(buffer as usize).filter(|f| f.owner == Owner::Client) { frame.owner = Owner::Idle; }
+        }
+        fn stop(&mut self) {
+            let (session, frames) = (self.sessions, self.sequence);
+            match self.session_stop() {
+                Ok(()) => println!("isp: session {session}: {frames} frames captured; camera off"),
+                Err(line) => println!("isp: session {session}: {frames} frames captured; camera off with an error: {line}"),
+            }
+        }
+    }
+
+    /// One session without a client: `count` frames, their statistics logged.
+    fn capture(isp: &mut Isp, mode: usize, count: usize) -> Result<String, String> {
+        let preset = IMX558[mode];
+        let started = sys::clock();
+        isp.start(mode).map_err(|_| String::from("the camera did not start"))?.into_iter().for_each(|handle| { let _ = sys::close(handle); });
+        let (mut seen, mut first, mut last) = (0, 0, 0);
+        let until = sys::after_ms(5_000 + count as u64 * 100);
+        let result = loop {
+            if let Err(line) = isp.pump() { break Err(line); }
+            if let Some(info) = isp.take() {
+                seen += 1;
+                if seen == 1 { first = info.timestamp; }
+                let since = (info.timestamp - if seen == 1 { started } else { last }) / 1_000;
+                last = info.timestamp;
+                let frame = &isp.frames[info.buffer as usize];
+                // SAFETY: the session's own mapping of the whole frame; the firmware does not hold this buffer.
+                let pixels = unsafe { core::slice::from_raw_parts(frame.at as *const u8, preset.frame_bytes()) };
+                let s = statistics(pixels, &preset, 4).unwrap();
+                if seen <= 12 || seen == count {
+                    println!("isp: frame {seen}: sequence {}, +{since} us, luma mean {} min {} max {} levels {} step {}.{:02}, Cb {} Cr {}",
+                        info.sequence, s.luma_mean, s.luma_min, s.luma_max, s.luma_levels, s.luma_step / 100, s.luma_step % 100, s.cb_mean, s.cr_mean);
+                }
+                isp.release(info.buffer);
+                if seen >= count {
+                    let rate = if seen > 1 { (seen as u64 - 1) * 1_000_000_000_000 / (last - first).max(1) } else { 0 };
+                    break Ok(format!("{seen} frames of {}x{}, first after {} ms, {}.{:03} frames/s taken", preset.width, preset.height,
+                        (first - started) / 1_000_000, rate / 1000, rate % 1000));
+                }
+            }
+            if sys::clock() >= until { break Err(format!("{seen} of {count} frames before the deadline")); }
+            isp.sleep(1);
+        };
+        isp.stop();
+        result
     }
 
     fn run(boot: &Bootstrap) -> (i32, String) {
@@ -525,10 +682,8 @@ mod driver {
             return (1, String::from("isp: no DMA group or firmware memory from the kernel"));
         };
         let words = |name: &str| boot.value_u64(name).unwrap_or(u64::MAX);
-        let preset = match IMX558.get(boot.value_u64("preset").unwrap_or(0) as usize) {
-            Some(preset) => *preset,
-            None => return (1, String::from("isp: no such preset")),
-        };
+        let mode = boot.value_u64("preset").unwrap_or(0) as usize;
+        if mode >= IMX558.len() { return (1, String::from("isp: no such preset")); }
         // The sensor's calibration: big-endian magic 0x19210106 for the IMX558's first revision.
         let calibration = boot.handle("calibration").and_then(|handle| {
             let size = sys::mem_size(handle).ok().filter(|&size| (32..=SETFILE_BYTES as u64).contains(&size))?;
@@ -538,9 +693,8 @@ mod driver {
             (bytes[..4] == 0x1921_0106u32.to_be_bytes()).then_some(bytes)
         });
         if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
-        let count = boot.value_u64("frames").unwrap_or(4).clamp(1, 600) as usize;
         // Taking the group raises isp_sys and maps the firmware: the registers below need that power.
-        let space = match DmaSpace::platform_at(authority, device, 16384, heap_top) {
+        let mut space = match DmaSpace::platform_at(authority, device, 16384, heap_top) {
             Ok(space) => space,
             Err(error) => return fail("DMA group", error),
         };
@@ -554,29 +708,49 @@ mod driver {
             Ok(pause) => pause,
             Err(error) => return fail("notification", error),
         };
-        let mut isp = Isp { r, space, surfaces: Vec::new(), channels: Vec::new(), command_iova: 0, command_at: 0, pause,
-            firmware_log: boot.value("firmware-log") == Some("1"), log_lines: 0, meta: Vec::new(), frames: Vec::new(),
-            done: Vec::new(), failed: None, calibration, calibration_iova: 0 };
-        if io::read32(isp.r.control + CONTROL) & RUN != 0 {
+        if io::read32(r.control + CONTROL) & RUN != 0 {
             return (1, String::from("isp: coprocessor already running; refusing to take it over"));
         }
-        let platform = boot.value_u64("platform").unwrap_or(0) as u32;
-        let mut booted = false;
-        let result = isp.power_on().and_then(|()| {
-            let started = sys::clock();
-            isp.boot(heap_top, platform)?;
-            booted = true;
-            println!("isp: firmware running after {} ms", (sys::clock() - started) / 1_000_000);
-            let version = isp.identify()?;
-            if version != IMX558_VERSION { return Err(format!("sensor {version:#x} is not the IMX558 this driver configures")); }
-            isp.capture(&preset, count)
-        });
-        let stopped = isp.shutdown(booted);
-        match (result, stopped) {
-            (Ok(line), Ok(())) => (0, format!("isp: {line}; camera off")),
-            (Ok(line), Err(stop)) => (1, format!("isp: {line}; shutdown failed: {stop}")),
-            (Err(line), Ok(())) => (1, format!("isp: {line}; camera off")),
-            (Err(line), Err(stop)) => (1, format!("isp: {line}; shutdown failed: {stop}")),
+        // The IPC buffer is the first allocation, so it sits at the top of the firmware's own heap. It also
+        // carries the domain handle the frame buffers are mapped through.
+        let ipc = match space.alloc(IPC_BYTES) {
+            Ok(ipc) if ipc.iova == heap_top => ipc,
+            Ok(ipc) => return (1, format!("isp: IPC buffer at {:#x}, not the heap top {heap_top:#x}", ipc.iova)),
+            Err(error) => return fail("IPC buffer", error),
+        };
+        let mut isp = Isp { r, space, domain: ipc.domain, heap_top, platform: boot.value_u64("platform").unwrap_or(0) as u32,
+            surfaces: Vec::new(), ipc, channels: Vec::new(), command_iova: 0, command_at: 0, pause,
+            firmware_log: boot.value("firmware-log") == Some("1"), log_lines: 0, meta: Vec::new(), frames: Vec::new(),
+            failed: None, calibration, calibration_iova: 0, streaming: None, booted: false, identified: false, sequence: 0, sessions: 0 };
+        let Some(services) = boot.handle("services") else {
+            let count = boot.value_u64("frames").unwrap_or(4).clamp(1, 600) as usize;
+            let mut lines = Vec::new();
+            let mut code = 0;
+            for _ in 0..boot.value_u64("sessions").unwrap_or(1).clamp(1, 16) {
+                match capture(&mut isp, mode, count) {
+                    Ok(line) => lines.push(line),
+                    Err(line) => { code = 1; lines.push(line); break; }
+                }
+            }
+            return (code, format!("isp: {}", lines.join("; ")));
+        };
+        // SAFETY: the bootstrap's handle, used only here.
+        let mut server = match Server::register(unsafe { OwnedHandle::from_raw(services) }) {
+            Ok(server) => server,
+            Err(error) => return (1, format!("isp: could not register the camera service: {error:?}")),
+        };
+        println!("isp: camera service ready; the camera is off until a client starts it");
+        loop {
+            server.poll(&mut isp);
+            if isp.streaming.is_some() {
+                if let Err(line) = isp.pump() {
+                    // The firmware stopped answering: turn the camera off and say so to the client and the indicator.
+                    println!("isp: session {} failed: {line}", isp.sessions);
+                    isp.stop();
+                    server.stopped();
+                }
+            }
+            isp.sleep(if isp.streaming.is_some() { 1 } else { 20 });
         }
     }
 

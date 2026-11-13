@@ -46,8 +46,14 @@ def dcp_service(settings):
 CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
 
 
+# The camera owner registers `camera` and `camera/status`; desktop programs reach them through the
+# launcher's view, which hands `camera` only to programs listed with camera reach.
+CAMERA_RULES = 'camera:camera,camera/status:camera'
+
+
 def camera_service(settings):
-    """The built-in camera's ISP driver with its kernel resources; `settings` are extra %key=value options."""
+    """The built-in camera's ISP driver with its kernel resources; `settings` are extra %key=value options.
+    With `@camadmin=services` among them it serves the camera; without, it runs a capture test and exits."""
     registers = ' '.join(f'@resource/apple-isp-{n}={n} %{n}-base=$apple-isp-{n}-base %{n}-size=$apple-isp-{n}-size'
                          for n in ('coproc', 'words', 'power'))
     return (f'native apple-isp {registers} @resource/apple-isp-dma=dma %device=$apple-isp-dma '
@@ -76,7 +82,8 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, camera=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, camera=False, camera_test=None,
+                  camera_check=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -84,7 +91,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
               'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
-        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else [])
+        + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel camadmin'] if camera else []) + (['channel camcheck', 'channel camdenied'] if camera_check is not None else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
@@ -132,6 +140,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
             # such as the tray's battery icon find it through their view.
             line = line.replace('%rules/desktop=', '%rules/desktop=power:power,') + ' @poweradmin=admin/power'
+        if camera and line.startswith('broker '):
+            line = line.replace('%rules/desktop=', f'%rules/desktop={CAMERA_RULES},') + ' @camadmin=admin/camera'
+            if camera_check is not None:
+                line += f' @camcheck=view/camcheck %rules/camcheck={CAMERA_RULES} @camdenied=view/camdenied %rules/camdenied=camera/status:camera'
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
@@ -158,8 +170,13 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                     result += [dcp_service(dcp) + ' @scanout=scanout @dcpready=ready', 'require dcpready 30000 7265616479']
                 else:
                     result.append(dcp_service(dcp))
-            if camera is not None:
-                result.append(camera_service(camera))
+            if camera:
+                result.append(camera_service('@camadmin=services'))
+            elif camera_test is not None:
+                result.append(camera_service(camera_test))
+            if camera_check is not None:
+                # One client with camera authority and one view without: streams, then checks the camera went off.
+                result.append(f'native camera-check @camcheck=view @camdenied=denied {camera_check}'.rstrip())
             line += ' %offset=$display-offset %scale=2'
             if windowd_gpu:
                 # oscar-windowd-gpu composes on the AGX through its own renderer connection.
@@ -213,9 +230,13 @@ def main():
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
-    parser.add_argument('--camera', nargs='?', const='', metavar='SETTINGS',
-                        help='start the built-in camera driver (apple-isp); SETTINGS are its %%key=value options, '
-                             'e.g. "%%frames=8 %%preset=0"')
+    parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
+    parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
+                        help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
+                             'e.g. "%%frames=60 %%mode=0"')
+    parser.add_argument('--camera-test', metavar='SETTINGS',
+                        help='instead of --camera: the driver captures by itself, logs frame statistics and exits; '
+                             'SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2 %%firmware-log=1"')
     parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
                         help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
@@ -232,6 +253,8 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if args.windowd_gpu and not args.agx:
         parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
+    if args.camera and args.camera_test is not None or args.camera_check is not None and not args.camera:
+        parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -268,7 +291,7 @@ def main():
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
                 + (['apple-pmgr'] if args.wifi else []) + (['apple-dcpd'] if args.dcp is not None else [])
-                + (['apple-isp'] if args.camera is not None else []))
+                + (['apple-isp'] if args.camera or args.camera_test is not None else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -302,7 +325,13 @@ def main():
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
     camera_record = None
-    if args.camera is not None:
+    if args.camera_check is not None:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--config', 'profile.release.debug=0',
+                        '-p', 'oscar-camera', '--features', 'native', '--bin', 'camera-check'], cwd=ROOT, check=True)
+        target = directory / 'camera-check'
+        target.write_bytes(compact((native / 'camera-check').read_bytes()))
+        modules['camera-check'] = target
+    if args.camera or args.camera_test is not None:
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration
         camera_calibration, camera_record = calibration(args.camera_daemon)
@@ -316,7 +345,7 @@ def main():
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
         archive.addfile(entry, io.BytesIO(resolv))
-        if args.camera is not None:
+        if camera_record:
             entry = tarfile.TarInfo(CAMERA_CALIBRATION[1:])
             entry.mode, entry.size = 0o444, len(camera_calibration)
             archive.addfile(entry, io.BytesIO(camera_calibration))
@@ -327,7 +356,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.camera))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.camera, args.camera_test,
+                                  args.camera_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -346,7 +376,8 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp, 'camera': args.camera, 'camera_calibration': camera_record,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url, 'dcp': args.dcp, 'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
+        'camera_calibration': camera_record,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
