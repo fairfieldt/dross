@@ -68,6 +68,26 @@ impl<C: Connector> Pool<C> {
         self.idle.len()
     }
 
+    /// Another way of asking the same place, with connections of its own. A program that
+    /// asks several things at once gives each of its threads one of these.
+    ///
+    /// What is kept is what that thread finished cleanly; nothing is handed between them.
+    /// Handing them over would mean a lock held across the wait for an answer, which is
+    /// the one thing that would put the requests back in each other's way — and a
+    /// server that closes every answer, as qoi does today, has nothing to hand over
+    /// anyway.
+    pub fn share(&self) -> Self
+    where
+        C: Clone,
+    {
+        Self {
+            connector: self.connector.clone(),
+            address: self.address.clone(),
+            idle: Vec::new(),
+            now: self.now,
+        }
+    }
+
     /// One request, on a kept connection if there is one and on a new one if there
     /// isn't. The body is the caller's to read; `return_response` is what hands the
     /// connection back afterwards, and one that isn't handed back is closed when the
