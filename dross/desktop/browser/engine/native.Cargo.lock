@@ -397,10 +397,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "apple-agx-service"
-version = "0.1.0"
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2257,19 +2253,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "dross-host"
+name = "dross-driver-module"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
 ]
 
 [[package]]
-name = "dross-native-agx"
+name = "dross-host"
 version = "0.1.0"
 dependencies = [
- "apple-agx-service",
- "dross-abi",
- "dross-c-runtime",
  "dross-rt",
 ]
 
@@ -2278,17 +2271,16 @@ name = "dross-native-gl"
 version = "0.1.0"
 dependencies = [
  "dross-c-runtime",
- "dross-native-honeykrisp",
+ "dross-native-vulkan",
 ]
 
 [[package]]
-name = "dross-native-honeykrisp"
+name = "dross-native-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
- "dross-abi",
+ "dross-driver-module",
  "dross-host",
- "dross-native-agx",
  "dross-rt",
 ]
 
@@ -6597,7 +6589,7 @@ dependencies = [
  "dpi",
  "dross-c-runtime",
  "dross-host",
- "dross-native-honeykrisp",
+ "dross-native-vulkan",
  "dross-rt",
  "dross-sqlite",
  "euclid",
@@ -10848,7 +10840,6 @@ dependencies = [
  "cfg_aliases",
  "cgl",
  "dross-native-gl",
- "dross-native-honeykrisp",
  "euclid",
  "fnv",
  "gl_generator",
