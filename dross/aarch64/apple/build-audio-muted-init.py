@@ -33,7 +33,13 @@ AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio
          'model': ('native dross-speaker-model @speakermodel=feedback\n'
                    'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                    '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
-                   '@speakermodel=model %cpu=0')}
+                   '@speakermodel=model %cpu=0'),
+         # The protected lease serving a test client's stream and the volume control.
+         'service': ('native dross-speaker-model @speakermodel=feedback\n'
+                     'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                     '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
+                     '@speakermodel=model @streamtest=stream0 @audiocontrol=control %cpu=0\n'
+                     'native apple-audio-stream-test @streamtest=audio @audiocontrol=control')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
           ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr'), ('apple-watchdog', 'apple-watchdog'),
           ('apple-smc', 'apple-smc'), ('powerd', 'powerd')]
@@ -72,7 +78,9 @@ reboot powersystem
 
 
 def configuration(mode):
-    lines = (['channel speakermodel'] if mode == 'model' else []) + BASE.splitlines()
+    extra = {'model': ['channel speakermodel'],
+             'service': ['channel speakermodel', 'channel streamtest', 'channel audiocontrol']}
+    lines = extra.get(mode, []) + BASE.splitlines()
     lines[lines.index(LOW) + 1:lines.index(LOW) + 1] = AUDIO[mode].split('\n')
     text = '\n'.join(lines) + '\n'
     for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'fsd', 'disk'):
@@ -116,7 +124,8 @@ def main():
     for package, name in ACTORS:
         command += ['-p', package, '--bin', name]
     run(command)
-    run(common + ['-p', 'apple-audio', '--features', 'native,feedback-native', '--bin', 'apple-audio'])
+    run(common + ['-p', 'apple-audio', '--features', 'native,feedback-native', '--bin', 'apple-audio',
+                  '--bin', 'apple-audio-stream-test'])
     run(common + ['--manifest-path', DROSS / 'user/apple-pinctrl/Cargo.toml', '--features', 'native',
                   '--bin', 'apple-pinctrl'])
     run(common + ['--manifest-path', DROSS / 'user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',
@@ -126,8 +135,12 @@ def main():
     for name in names:
         (modules / name).write_bytes(compact((release / name).read_bytes()))
     (modules / 'unix-netd').write_bytes(compact(a.netd.read_bytes()))
-    if a.mode == 'model':
-        assert a.model, '--mode model needs --model'
+    if a.mode == 'service':
+        (modules / 'apple-audio-stream-test').write_bytes(
+            compact((release / 'apple-audio-stream-test').read_bytes()))
+        names.append('apple-audio-stream-test')
+    if a.mode in ('model', 'service'):
+        assert a.model, '--mode model/service needs --model'
         (modules / 'dross-speaker-model').write_bytes(compact(a.model.read_bytes()))
         names.append('dross-speaker-model')
     run(['cargo', 'build', '--locked', '--release', '--config', 'profile.release.debug=0',
