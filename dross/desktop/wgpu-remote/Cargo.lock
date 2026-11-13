@@ -81,6 +81,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootinfo"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -168,13 +175,10 @@ name = "dross-abi"
 version = "0.1.0"
 
 [[package]]
-name = "dross-c-runtime"
+name = "dross-driver-module"
 version = "0.1.0"
 dependencies = [
- "dross-host",
  "dross-rt",
- "libm",
- "serde_json",
 ]
 
 [[package]]
@@ -185,12 +189,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "dross-native-mesa"
+name = "dross-native-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
- "dross-abi",
- "dross-c-runtime",
+ "dross-driver-module",
  "dross-host",
  "dross-rt",
 ]
@@ -664,6 +667,7 @@ dependencies = [
 name = "oscar-desktop-native"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
@@ -676,7 +680,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
- "dross-native-mesa",
+ "dross-native-vulkan",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",

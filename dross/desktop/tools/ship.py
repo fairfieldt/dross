@@ -7,14 +7,25 @@ fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
 import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
+import app_catalog
+
 desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
-# The machines' architectures, by what `uname -m` says there.
+# The machines' architectures, by what `uname -m` says there, and the catalog platform whose list of programs
+# `--apps` sends to each unless --platform names another (a phone is `phone`).
 ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
-# What a build needs in its environment for the architecture: the musl linker, and a C compiler for native AArch64.
+PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow'}
+PLATFORM = 'indite'
+# The build inputs a platform's machines have (desktop/oscar/catalog.toml, `unless`): hallow's desktops run the AGX
+# owner, so their Quake is the native one.
+INPUTS = {'hallow': {'agx'}}
+WITH = set()
+# What a build needs in its environment for the architecture: the musl linker, and Zig for C in native programs.
 MUSL_ENV = {}
-# Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built
-# elsewhere. One table for every machine: `use_architecture` fills these two for the one being shipped to.
+# Program: what builds it and where it lands, for every app and helper the catalog (desktop/oscar/catalog.toml) ships
+# on the architecture. A tuple is cargo's arguments, a path a program to run, and None is built elsewhere. The tray
+# isn't in the launcher's list: the launcher starts it by itself, for the taskbar's status icons. `use_architecture`
+# fills these for the machine being shipped to.
 PROGRAMS = {}
 # The desktop itself: a new one runs after a reboot.
 CORE = {}
@@ -23,40 +34,18 @@ UNBUILT = {}
 
 
 def tables(arch):
-    """The program table for an architecture: the same programs, built for its targets."""
-    none, linux = f'{arch}-unknown-none', f'{arch}-unknown-linux-musl'
-    native, musl = desktop / f'target/{none}/release', desktop / f'target/{linux}/release'
-    NONE, MUSL = ('--target', none), ('--target', linux)
-    linker = f'CARGO_TARGET_{linux.upper().replace("-", "_")}'
-    musl_env = {f'{linker}_LINKER': 'rust-lld', f'{linker}_RUSTFLAGS': '-C link-self-contained=yes'}
-    if arch == 'aarch64':
-        # The C in the TLS programs' dependencies, as aarch64/build-desktop.py compiles it for a native AArch64 program.
-        musl_env.update({'CC_aarch64_unknown_none': str(desktop / 'tools/cc-native-aarch64'),
-                         'AR_aarch64_unknown_none': str(desktop / 'tools/ar-native')})
+    """The program table for an architecture, from the catalog: the same programs, built for its targets."""
+    none = app_catalog.NATIVE_TARGET[arch]
+    native = desktop / f'target/{none}/release'
+    NONE = ('--target', none)
+    environment = {**app_catalog.linux_environment(arch), **app_catalog.native_environment(arch)}
+    programs, unbuilt = app_catalog.ship_programs(arch)
     DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-    programs = {
-        'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
-        'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
-        'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
-        'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
-        'oscar-lichess': (('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess', *NONE), native),
-        'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
-        'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
-        'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
-        'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
-        'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
-        'oscar-doom': (None, musl),
-        'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
-        'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
-        'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
-        'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
-        'oscar-python': (dross / 'user/python/build.py', dross / f'target/micropython/cargo/{none}/release'),
-        'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
-        # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
-        'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
-        # Servo, built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here.
-        'oscar-browser-window': (None, desktop / 'browser/target/m2'),
-    }
+    # Servo is built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here; the catalog
+    # ships it where an image is given it (desktop/APPS.md).
+    if arch == 'aarch64':
+        programs['oscar-browser-window'] = (None, desktop / 'browser/target/m2')
+        unbuilt.pop('oscar-browser-window', None)
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
     modules = dross / f'toolchain/target/modules/{arch}'
@@ -64,6 +53,8 @@ def tables(arch):
         programs['vulkan-honeykrisp'] = (desktop / 'gpu/build-m2.py', modules)
     else:
         programs['vulkan-radv'] = (desktop / 'gpu/build-native.py', modules)
+    # Built by another step: after the programs whose scripts make them.
+    programs = dict(sorted(programs.items(), key=lambda item: item[1][0] is None))
     core = {
         'oscar-session': (DESKTOP, native),
         'oscar-windowd': (DESKTOP, native),
@@ -71,29 +62,19 @@ def tables(arch):
         'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
         'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
     }
-    unbuilt = {}
-    if arch != 'aarch64':
-        unbuilt['oscar-browser-window'] = 'Servo is built only for AArch64 so far (browser/tools/build-m2.py)'
     if arch != 'x86_64':
-        # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
-        # image (aarch64/build-desktop.py) builds Doom, Quake and Python for itself on a Linux host; nothing here does.
-        for name, why in [('oscar-doom', 'built outside this tool, for x86_64'),
-                          ('oscar-quake', 'quake/build-musl.sh builds for x86_64'),
-                          ('oscar-quake-wgpu', 'quake-wgpu/build-native.py builds for x86_64'),
-                          ('oscar-quake-session', 'built with oscar-quake-wgpu, for x86_64'),
-                          ('oscar-quakeserver', 'quake-wgpu/server/build-musl.sh builds for x86_64'),
-                          ('oscar-python', 'user/python/build.py is run here without its architecture argument'),
-                          ('oscar-windowd-gpu', 'gpu/build-musl.sh builds the Radeon window server, for x86_64')]:
-            unbuilt[name] = why
-    return programs, core, musl_env, unbuilt
+        unbuilt['oscar-windowd-gpu'] = 'gpu/build-musl.sh builds the Radeon window server, for x86_64'
+    return programs, core, environment, unbuilt
 
 
 def use_architecture(arch):
     """Fills the tables for a machine's architecture, in place: other tools hold these dictionaries."""
-    programs, core, musl_env, unbuilt = tables(arch)
-    for target, source in [(PROGRAMS, programs), (CORE, core), (MUSL_ENV, musl_env), (UNBUILT, unbuilt)]:
+    global PLATFORM
+    programs, core, environment, unbuilt = tables(arch)
+    for target, source in [(PROGRAMS, programs), (CORE, core), (MUSL_ENV, environment), (UNBUILT, unbuilt)]:
         target.clear()
         target.update(source)
+    PLATFORM = PLATFORMS.get(arch, PLATFORM)
 
 
 def native_programs(arch):
@@ -101,21 +82,28 @@ def native_programs(arch):
     no root to ship to yet. Linux programs need unixd and a root."""
     programs, _, _, unbuilt = tables(arch)
     return {name: recipe for name, recipe in programs.items()
-            if name not in unbuilt and isinstance(recipe[0], tuple) and f'{arch}-unknown-none' in recipe[0]}
+            if name not in unbuilt and isinstance(recipe[0], tuple) and app_catalog.NATIVE_TARGET[arch] in recipe[0]}
 
 
 def image_apps(arch):
-    """For a boot image of a machine with no root to ship to yet: the native programs of the table, in the order the
-    launcher lists them, and the files the launcher grants them. One list for every such image."""
-    source = (desktop / 'launcher/src/bin/oscar-launcher.rs').read_text()
-    order = re.findall(r'module: "module/([a-z0-9-]+)"', source)
+    """For a boot image of a machine with no root to ship to yet (the phones, the catalog's `phone` platform): the
+    programs the launcher lists, in its order, their build recipes, the files the launcher grants them as
+    {module: (file, grant)}, and the build environment. The image carries the catalog's apps.conf for `phone` too."""
+    name = next(n for n, spec in app_catalog.load()['platforms'].items() if spec.get('image') and spec['arch'] == arch)
+    listed, carried = app_catalog.image_apps(name)
     programs = native_programs(arch)
-    listed = [name for name in dict.fromkeys(order) if name in programs]
-    grants = {'en-words.txt': 'grant/oscar-scrawl/file/en-words.txt', 'webb3-ca.pem': 'grant/oscar-webb3/ca',
-              'lichess-ca.pem': 'grant/oscar-lichess/ca'}
+    missing = set(carried) - programs.keys()
+    if missing:
+        raise ValueError(f'{name} carries what cargo can\'t build here: {", ".join(sorted(missing))}')
+    shipped = app_catalog.platform(name)
+    grants = {g.module: (g.file, f'grant/{g.program}/{g.name}') for g in shipped.grants}
+    # The launcher lists the catalog's apps for this image, in this order, rather than its built-in list.
+    listing = dross / f'target/app-catalog/{name}-apps.conf'
+    listing.parent.mkdir(parents=True, exist_ok=True)
+    listing.write_bytes(app_catalog.apps_conf(name))
+    grants['apps.conf'] = (listing, 'apps')
     environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
-    return listed, programs, {name: (DATA[name], handle) for name, handle in grants.items()}, environment
-
+    return listed, {n: programs[n] for n in carried}, grants, environment
 
 use_architecture('x86_64')
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
@@ -129,6 +117,7 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
+    'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
@@ -148,7 +137,7 @@ ssh_options = []
 
 
 def protocol_version():
-    return re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    return app_catalog.protocol_version()
 
 
 def ssh_command(host, command):
@@ -165,6 +154,9 @@ def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if isinstance(build, Path):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
+    elif build and isinstance(build[0], Path):
+        # A build script and its arguments.
+        subprocess.run([sys.executable, *map(str, build)], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
@@ -180,6 +172,11 @@ def built(name, build, directory, *, env=None):
 def put(host, path, content, keep=False, mode=None):
     """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
     digest = hashlib.sha256(content).hexdigest()
+    # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
+    # the launcher reads the file it names.
+    # BusyBox readlink -f fails when the link's file doesn't exist yet, as on a first shipping: the links here are
+    # absolute and one level deep, so plain readlink names the file.
+    path = remote(host, f'if [ -L {path} ]; then readlink {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
     folder, name = path.rsplit('/', 1)
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
@@ -194,6 +191,35 @@ def put(host, path, content, keep=False, mode=None):
     chmod = f'chmod {mode} {new} && ' if mode else ''
     remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
     return True
+
+
+def user_files(host):
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
+    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
+    for path in ['/disk/dross-m2/home', '/disk/home']:
+        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+            return path
+    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+
+
+def ship_data(host, app, directory):
+    """An app's data into its folder of the user's files, as the catalog says (`data = {folder, from, into}`) and as
+    app_catalog.install_data() puts it when an image builds the user's files: `--data quake DIR` copies DIR to
+    Quake/id1. Files already there and the same are left alone; nothing there is removed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import app_catalog
+    data = app_catalog.load()['apps'].get(app, {}).get('data')
+    if not data:
+        sys.exit(f'{app}: the catalog gives it no data')
+    source = Path(directory).expanduser().resolve()
+    files = sorted(p for p in source.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(source).parts))
+    if not files:
+        sys.exit(f'{source}: no files')
+    root = f'{user_files(host)}/{data["folder"]}/{data["into"]}'
+    changed = 0
+    for path in files:
+        changed += put(host, f'{root}/{path.relative_to(source).as_posix()}', path.read_bytes())
+    print(f'{app}: {changed} of {len(files)} files shipped to {root}.')
 
 
 def built_service(name, machine):
@@ -253,7 +279,7 @@ def restart_service(host, name, file):
 def ship_launcher_for_apps(host):
     """A launcher leaves out what it can't read in the list of programs, and only one from since `files,network` can read
     that. Sends the new one along. It runs after a reboot, so until then those programs aren't listed."""
-    lines = (desktop / 'oscar/apps.conf').read_text().splitlines()
+    lines = app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())).decode().splitlines()
     fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
     if not any(',' in words[4] for words in fields):
         return False
@@ -311,7 +337,7 @@ def ship_system(host, machine):
     for name, path in DATA.items():
         changed += put(host, f'/oscar/data/{name}', path.read_bytes())
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
-    changed += put(host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
     for name, content in tailscale_binaries():
         changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
@@ -390,6 +416,7 @@ def ship_tools(host):
 
 
 def main():
+    global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
@@ -399,18 +426,27 @@ def main():
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
+    parser.add_argument('--with', dest='inputs', action='append', default=[], metavar='INPUT',
+                        help='a build input the machine\'s image had, for --apps (agx, browser); default: the platform\'s usual')
+    parser.add_argument('--platform', help="the catalog platform whose list of programs --apps sends (default: hallow for "
+                        "an AArch64 machine, indite for an x86_64 one; `phone` for a phone)")
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
+                      help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
+                           "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
+    if args.platform:
+        app_catalog.platform(args.platform)
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools or args.restart):
-        parser.error('name a program, or use --apps, --system, --tools or --restart')
+    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -419,6 +455,11 @@ def main():
     if machine not in ARCHITECTURES:
         sys.exit(f'{args.host} is {machine}: no program table for it')
     use_architecture(ARCHITECTURES[machine])
+    if args.platform:
+        if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
+            sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
+        PLATFORM = args.platform
+    WITH.update(args.inputs)
     if args.program in UNBUILT and not (args.rollback or args.remove):
         sys.exit(f'{args.program} is not built for {ARCHITECTURES[machine]} yet: {UNBUILT[args.program]}')
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
@@ -433,9 +474,12 @@ def main():
     if args.restart:
         restart_service(args.host, args.restart, args.file)
         return
+    if args.data:
+        ship_data(args.host, *args.data)
+        return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)
-        put(args.host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
             print('A new launcher went with it, as the list needs one. Reboot to use it.')

@@ -21,6 +21,12 @@ use dross_rt::{
 const IDLE_POLL_NS: u64 = 1_000_000;
 /// Wait between passes while calls are deferred or GPU jobs are in flight.
 const BUSY_POLL_NS: u64 = 100_000;
+/// With the mailbox interrupt, firmware messages (completions included) and
+/// calls end every wait; these only bound deadlines and retirement.
+const IRQ_IDLE_NS: u64 = 50_000_000;
+const IRQ_BUSY_NS: u64 = 1_000_000;
+/// Endpoints signal bit 1 of the owner event; the mailbox interrupt bit 2.
+const MAILBOX_BIT: u64 = 2;
 /// How long a stop may take to retire every client before it gives up the handoff: init ends the process
 /// five seconds after asking (RESTART.md).
 const STOP_NS: u64 = 4_000_000_000;
@@ -66,7 +72,24 @@ fn park<T>(event: Handle, custody: &T) -> ! {
 
 /// Serves until init asks the service to stop. Then every client is retired and the owner's own part of the
 /// handoff comes back; the epoch's part is the caller's, once the hardware no longer borrows it.
-fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: Option<crate::terminal_owner::Endpoint>, service: &Service) -> Result<Writer, Error> {
+fn run(
+    hardware: Hardware<'_>,
+    endpoint: Channel,
+    event: Handle,
+    mut terminal: Option<crate::terminal_owner::Endpoint>,
+    mailbox: Option<(Handle, u32)>,
+    service: &Service,
+) -> Result<Writer, Error> {
+    // The kernel masks the level interrupt when it fires until it is acked;
+    // ack only after a pass has drained the inbox, so a message that arrives
+    // meanwhile fires it again.
+    let irq = mailbox
+        .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
+    println!(
+        "agx service: completion wakeups {}",
+        if irq.is_some() { "by mailbox interrupt" } else { "by polling" }
+    );
+    let mut fired = false;
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -97,6 +120,12 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             park(event, &broker);
         }
         broker.step(now);
+        if fired {
+            fired = false;
+            if let Some(irq) = irq {
+                let _ = sys::irq_ack(irq);
+            }
+        }
         let mut current = [None; crate::service::MAX_CONNECTIONS];
         for (entry, peer) in current.iter_mut().zip(broker.peers()) {
             let status = Status {
@@ -158,9 +187,6 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             );
             println!("agx service: broker timing {:?}", broker.timings());
         }
-        // Endpoints wake this wait when a call arrives. GPU completion is still
-        // polled, so poll sooner while work is outstanding. Every pass remains
-        // bounded; no client endpoint or firmware wait can block another one.
         if stopping.is_none() && service.stop_requested() {
             println!("agx service: stop requested; retiring {} realms", broker.peers_left());
             broker.stop();
@@ -170,7 +196,13 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             if broker.peers_left() == 0 {
                 let mut out = Writer::default();
                 match broker.backend_mut().hand_over(&mut out) {
-                    Ok(()) => return Ok(out),
+                    Ok(()) => {
+                        // The kernel masks the interrupt once its binding closes; the next run binds again.
+                        if let Some(binding) = irq {
+                            let _ = sys::close(binding);
+                        }
+                        return Ok(out);
+                    }
                     Err(error) if now >= deadline => return Err(error),
                     Err(_) => {}
                 }
@@ -179,8 +211,20 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
                 return Err(Error::TimedOut);
             }
         }
-        let wait = if stopping.is_some() || broker.has_pending_work() { BUSY_POLL_NS } else { IDLE_POLL_NS };
-        let _ = sys::notify_wait(event, sys::clock().saturating_add(wait));
+        // Endpoints wake this wait when a call arrives, and the mailbox
+        // interrupt when the firmware reports progress. Without the interrupt
+        // GPU completion is polled, sooner while work is outstanding. Every
+        // pass remains bounded; no client endpoint or firmware wait can block
+        // another one.
+        let busy = stopping.is_some() || broker.has_pending_work();
+        let wait = match (irq.is_some(), busy) {
+            (true, true) => IRQ_BUSY_NS,
+            (true, false) => IRQ_IDLE_NS,
+            (false, true) => BUSY_POLL_NS,
+            (false, false) => IDLE_POLL_NS,
+        };
+        let bits = sys::notify_wait(event, sys::clock().saturating_add(wait)).unwrap_or(0);
+        fired |= bits & MAILBOX_BIT != 0;
     }
 }
 
@@ -192,6 +236,9 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let mut from = handoff.as_ref().map(Reader::new);
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     let endpoint = factory(boot)?;
+    let mailbox = boot
+        .handle("mailbox-irq")
+        .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
     let report = if from.is_some() { owner::preflight_adopted(boot) } else { owner::preflight(boot) };
     let mut epoch = report.error.is_none().then(|| match from.as_mut() {
         Some(from) => firmware::adopt(boot, &report, from),
@@ -208,7 +255,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
                     }
                     println!("agx service: resumed the epoch an earlier run handed over");
                 }
-                run(hardware, endpoint, event, terminal, &service)
+                run(hardware, endpoint, event, terminal, mailbox, &service)
             })
         })
     } else {

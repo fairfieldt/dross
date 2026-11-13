@@ -25,7 +25,7 @@ fn main(boot: Handle) -> i32 {
     let start = service.start();
     match service.handoff() {
         Some(handoff) => {
-            let page = handoff.handles.first().is_some_and(|&memory| holds_mark(memory));
+            let page = !handoff.handles.is_empty() && handoff.handles.iter().all(|&memory| holds_mark(memory));
             println!(
                 "service-check: start {start}, handoff {:?} with {} handles, page {}",
                 core::str::from_utf8(&handoff.bytes).unwrap_or("?"),
@@ -54,9 +54,11 @@ fn main(boot: Handle) -> i32 {
     }
     loop {
         if service.stop_requested() {
-            let memory = marked();
+            // `%handoff-pages=N`: that many pages, to cross one message's handle limit.
+            let pages = b.value_u64("handoff-pages").unwrap_or(1).max(1);
+            let memory: alloc::vec::Vec<Handle> = (0..pages).map(|_| marked()).collect();
             let words = alloc::format!("from start {start}");
-            match service.stopped(words.as_bytes(), &[memory]) {
+            match service.stopped(words.as_bytes(), &memory) {
                 Ok(()) => println!("service-check: stopped, handing over"),
                 Err(error) => println!("service-check: could not hand over: {error:?}"),
             }
