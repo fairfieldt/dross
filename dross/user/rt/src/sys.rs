@@ -446,6 +446,11 @@ pub fn uart_line(lease: Handle, state: u64, loopback: bool) -> Result<u64> {
 pub fn uart_send(lease: Handle, bytes: &[u8]) -> Result<u64> {
     syscall(n::UART_SEND, [lease.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0])
 }
+/// End an unfinished transmit (Linux's write flush); returns the UART_SEND
+/// state word.
+pub fn uart_flush(lease: Handle) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, 0, 0, 1, 0, 0])
+}
 /// Drain received bytes into `out`; returns how many (0 when none).
 pub fn uart_recv(lease: Handle, out: &mut [u8]) -> Result<usize> {
     if out.is_empty() {

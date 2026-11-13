@@ -25,11 +25,16 @@
 //! - UART_LINE: one fixed line state. Boot2400NoFlow and Init115200* run the
 //!   SE6 RCG at 7.3728 MHz (dividers 96 and 2), Run3200000Flow at 102.4 MHz
 //!   (divider 1), 32 clocks per bit; the RCG is written only when the rate
-//!   changes (qcom_platform::bt::program_rate), with the transmitter idle.
+//!   changes (qcom_platform::bt::program_rate), with no transmit command
+//!   running. Turning loopback off first ends an unfinished transmit, so
+//!   loopback bytes never reach the pins.
 //! - UART_SEND: at most one TX FIFO of bytes (32 words) as one transmit
 //!   command, only when the previous one has finished; never waits for the
 //!   line. Reports transmitter idle, TX FIFO empty, and the RX and CTS levels.
+//!   With flush 1 it first ends an unfinished transmit (Linux's write flush).
 //! - UART_RECV: drains what the RX FIFO holds, once; or the error counters.
+//!
+//! Every refusal prints one line naming the call and the reason.
 //!
 //! Registers written, all here: GPIO45-48 CTL bits 8:0; the SE6 RCG CMD, CFG,
 //! M, N and D (0x117754-0x117764); the engine 6 UART words uart.rs programs
@@ -589,14 +594,75 @@ pub(crate) fn attach(
     })
 }
 
+/// Prints why `call` refused, then returns `e`.
+fn refused(call: &str, e: Error, why: core::fmt::Arguments<'_>) -> Error {
+    crate::println!("bt-uart: {call} refused {e:?}: {why}");
+    e
+}
+/// The engine state a refusal is about: transmit command, TX FIFO, CTS and
+/// RX levels (SE_GENI_IOS), poisoned.
+struct TxReport(Result<TxState, Error>, Result<u32, Error>, bool);
+impl TxReport {
+    fn read(p: &BtPort) -> Self {
+        Self(p.port.tx_state().map_err(geni_error), ios(), p.port.poisoned())
+    }
+}
+impl core::fmt::Display for TxReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Ok(tx) => write!(
+                f,
+                "transmit {}, TX FIFO {}",
+                if tx.idle { "idle" } else { "running" },
+                if tx.fifo_empty { "empty" } else { "not empty" }
+            )?,
+            Err(e) => write!(f, "state unread {e:?}")?,
+        }
+        if let Ok(ios) = self.1 {
+            write!(f, ", cts {} rx {}", ios >> 1 & 1, ios & 1)?;
+        }
+        if self.2 {
+            write!(f, ", port poisoned")?;
+        }
+        Ok(())
+    }
+}
+fn ios() -> Result<u32, Error> {
+    qcom_geni::Registers::read32(&EngineIo::new(), IOS).map_err(geni_error)
+}
+/// Linux's write flush (qcom_geni_serial_flush_buffer): ends an unfinished
+/// transmit command, cancel else abort, each bounded by POLLS. Prints a line
+/// only when it ended one or could not.
+fn flush(p: &mut BtPort, call: &str) -> Result<(), Error> {
+    match p.port.flush_tx(POLLS) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            crate::println!("bt-uart: {call}: unfinished transmit cancelled; {}", TxReport::read(p));
+            Ok(())
+        }
+        Err(e) => Err(refused(call, geni_error(e), format_args!("transmit not cancelled ({e:?}); {}", TxReport::read(p)))),
+    }
+}
+
 fn with_port<T>(
     process: &alloc::sync::Arc<crate::process::Process>,
     lease: &super::qcom_power::LeaseArc,
+    call: &str,
     operation: impl FnOnce(&mut BtPort) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    let mut reached = false;
     super::qcom_power::bt_operation(process, lease, |_| {
+        reached = true;
         let mut slot = PORT.lock();
-        operation(slot.as_mut().ok_or(Error::NotSupported)?)
+        let Some(p) = slot.as_mut() else {
+            return Err(refused(call, Error::NotSupported, format_args!("engine not attached")));
+        };
+        operation(p)
+    })
+    .inspect_err(|e| {
+        if !reached {
+            crate::println!("bt-uart: {call} refused {e:?}: Bluetooth lease");
+        }
     })
 }
 
@@ -604,33 +670,43 @@ fn with_port<T>(
 /// 3 Run3200000Flow; loopback 0 or 1 (SE_UART_LOOPBACK_CFG, RX from TX and
 /// CTS from RTS). Programs the SE6 RCG first when the line needs the other
 /// rate, then the engine (qcom_geni_serial_set_termios order: rate, then the
-/// divider). Refused while a transmit command or TX FIFO word remains.
-/// Returns the divider.
+/// divider). Refused while a transmit command runs, so a change never cuts
+/// a byte; words a cancel left in the TX FIFO do not leave without a command
+/// and do not refuse it. Turning loopback off first ends an unfinished
+/// transmit (flush): those bytes were for the internal loop and must not
+/// reach the pins. Returns the divider.
 pub(crate) fn line(
     process: &alloc::sync::Arc<crate::process::Process>,
     lease: &super::qcom_power::LeaseArc,
     state: u64,
     loopback: u64,
 ) -> Result<u64, Error> {
+    const CALL: &str = "UART_LINE";
     let line = match state {
         0 => LineState::Boot2400NoFlow,
         1 => LineState::Init115200NoFlow,
         2 => LineState::Init115200Flow,
         3 => LineState::Run3200000Flow,
-        _ => return Err(Error::InvalidArgs),
+        _ => return Err(refused(CALL, Error::InvalidArgs, format_args!("line state {state}"))),
     };
     if loopback > 1 {
-        return Err(Error::InvalidArgs);
+        return Err(refused(CALL, Error::InvalidArgs, format_args!("loopback {loopback}")));
     }
-    with_port(process, lease, |p| {
+    with_port(process, lease, CALL, |p| {
         if p.broken {
-            return Err(Error::Busy);
+            return Err(refused(CALL, Error::Busy, format_args!("SE6 rate unknown after a refused RCG write")));
         }
         let row = if line == LineState::Run3200000Flow { UART_102M4 } else { UART_7M3728 };
-        let divider = uart::divider(row.hz, line.baud(), p.oversampling).map_err(geni_error)?;
-        let tx = p.port.tx_state().map_err(geni_error)?;
-        if !(tx.idle && tx.fifo_empty) {
-            return Err(Error::Busy);
+        let divider = uart::divider(row.hz, line.baud(), p.oversampling)
+            .map_err(|e| refused(CALL, geni_error(e), format_args!("no divider for {} baud ({e:?})", line.baud())))?;
+        let unread = |e| refused(CALL, geni_error(e), format_args!("engine state unread"));
+        let mut tx = p.port.tx_state().map_err(unread)?;
+        if !tx.idle && p.loopback && loopback == 0 {
+            flush(p, "UART_LINE loopback off")?;
+            tx = p.port.tx_state().map_err(unread)?;
+        }
+        if !tx.idle {
+            return Err(refused(CALL, Error::Busy, format_args!("{}", TxReport::read(p))));
         }
         if p.rate != Some(row.hz) {
             p.rate = None;
@@ -653,10 +729,14 @@ pub(crate) fn line(
             p.rate = Some(row.hz);
         }
         if p.loopback != (loopback == 1) {
-            p.port.set_loopback(loopback == 1).map_err(geni_error)?;
+            if let Err(e) = p.port.set_loopback(loopback == 1) {
+                return Err(refused(CALL, geni_error(e), format_args!("loopback {loopback} ({e:?}); {}", TxReport::read(p))));
+            }
             p.loopback = loopback == 1;
         }
-        p.port.set_line(line, row.hz, p.oversampling).map_err(geni_error)?;
+        if let Err(e) = p.port.set_line(line, row.hz, p.oversampling) {
+            return Err(refused(CALL, geni_error(e), format_args!("line {state} ({e:?}); {}", TxReport::read(p))));
+        }
         Ok(u64::from(divider))
     })
 }
@@ -670,30 +750,41 @@ fn send_word(taken: usize, tx: TxState, ios: u32) -> u64 {
         | u64::from(ios & 1) << 34
         | u64::from(ios >> 1 & 1) << 35
 }
-/// UART_SEND: when the previous transmit command has finished, one new
-/// command for at most a TX FIFO of `bytes` (all written into the FIFO at
-/// once, so nothing waits for the line); otherwise, or for no bytes, only the
-/// state. Bounded by POLLS only on a cancel after an engine error.
+/// UART_SEND: with `flush_first`, Linux's write flush first (an unfinished
+/// transmit command cancelled, else aborted, each bounded by POLLS). Then,
+/// when no transmit command runs, one new command for at most a TX FIFO of
+/// `bytes` (all written into the FIFO at once, so nothing waits for the
+/// line; words a cancel left are started over, as Linux start_tx_fifo);
+/// otherwise, or for no bytes, only the state. Bounded by POLLS only on a
+/// cancel.
 pub(crate) fn send(
     process: &alloc::sync::Arc<crate::process::Process>,
     lease: &super::qcom_power::LeaseArc,
     bytes: &[u8],
+    flush_first: bool,
 ) -> Result<u64, Error> {
-    with_port(process, lease, |p| {
+    const CALL: &str = "UART_SEND";
+    with_port(process, lease, CALL, |p| {
         if p.broken {
-            return Err(Error::Busy);
+            return Err(refused(CALL, Error::Busy, format_args!("SE6 rate unknown after a refused RCG write")));
         }
-        let ios = || qcom_geni::Registers::read32(&EngineIo::new(), IOS).map_err(geni_error);
-        let tx = p.port.tx_state().map_err(geni_error)?;
-        if bytes.is_empty() || !(tx.idle && tx.fifo_empty) {
-            return Ok(send_word(0, tx, ios()?));
+        if flush_first {
+            flush(p, "UART_SEND flush")?;
+        }
+        let level = || ios().map_err(|e| refused(CALL, e, format_args!("line levels unread")));
+        let tx = p.port.tx_state().map_err(|e| refused(CALL, geni_error(e), format_args!("engine state unread")))?;
+        if bytes.is_empty() || !tx.idle {
+            return Ok(send_word(0, tx, level()?));
+        }
+        if !tx.fifo_empty {
+            crate::println!("bt-uart: send starts over TX words a cancel left");
         }
         let n = bytes.len().min(p.fifo_bytes);
-        let tx = p.port.send(&bytes[..n], POLLS).map_err(|e| {
-            crate::println!("bt-uart: send of {n} refused {e:?}");
-            geni_error(e)
-        })?;
-        Ok(send_word(n, tx, ios()?))
+        let tx = match p.port.send(&bytes[..n], POLLS) {
+            Ok(tx) => tx,
+            Err(e) => return Err(refused(CALL, geni_error(e), format_args!("send of {n} ({e:?}); {}", TxReport::read(p)))),
+        };
+        Ok(send_word(n, tx, level()?))
     })
 }
 /// UART_RECV with an empty buffer: bits 15:0 overrun, 31:16 framing (S_GP_IRQ_1),
@@ -716,10 +807,14 @@ pub(crate) fn recv(
     lease: &super::qcom_power::LeaseArc,
     out: &mut [u8],
 ) -> Result<u64, Error> {
-    with_port(process, lease, |p| {
+    const CALL: &str = "UART_RECV";
+    with_port(process, lease, CALL, |p| {
         if out.is_empty() {
             return Ok(counters_word(p));
         }
-        p.port.receive(out, 0).map(|n| n as u64).map_err(geni_error)
+        match p.port.receive(out, 0) {
+            Ok(n) => Ok(n as u64),
+            Err(e) => Err(refused(CALL, geni_error(e), format_args!("receive ({e:?}); {}", TxReport::read(p)))),
+        }
     })
 }

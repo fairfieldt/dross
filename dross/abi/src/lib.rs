@@ -110,12 +110,14 @@ pub mod sys {
     /// baud and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200
     /// and 3 3,200,000 baud with hardware flow control; loopback 1 joins RX to
     /// TX and CTS to RTS inside the engine. The kernel sets the engine clock
-    /// (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished.
+    /// (7.3728 or 102.4 MHz) itself. Busy while a transmit is unfinished,
+    /// except that turning loopback off first ends an unfinished transmit.
     pub const UART_LINE: u64 = 138;
-    /// (lease, bytes, len,0,0,0) -> word. When the previous transmit has
-    /// finished, queues up to one TX FIFO (128 bytes here) as one transmit;
-    /// never waits for the line. Word: bits 31:0 bytes taken (0 while the
-    /// previous transmit runs, or for len 0), bit 32 transmitter idle, bit 33
+    /// (lease, bytes, len, flush,0,0) -> word. With flush 1, first ends an
+    /// unfinished transmit (cancel, else abort; Linux's write flush). When no
+    /// transmit runs, queues up to one TX FIFO (128 bytes here) as one
+    /// transmit; never waits for the line. Word: bits 31:0 bytes taken (0
+    /// while a transmit runs, or for len 0), bit 32 transmitter idle, bit 33
     /// TX FIFO empty, bit 34 RX level, bit 35 CTS level.
     pub const UART_SEND: u64 = 139;
     /// (lease, out, len,0,0,0) -> count. Drains what the RX FIFO holds now, up

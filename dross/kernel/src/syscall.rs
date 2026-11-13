@@ -1848,11 +1848,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::UART_SEND=>{
-            if a[3..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            if a[3]>1||a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{
                 let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
                 let bytes=copy_in(&p,a[1],a[2].min(crate::board::qcom_bt_uart::SEND_MAX as u64))?;
-                crate::board::qcom_bt_uart::send(&p,&lease,&bytes)
+                crate::board::qcom_bt_uart::send(&p,&lease,&bytes,a[3]==1)
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
