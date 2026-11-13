@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
-import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
+import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 import app_catalog
@@ -414,6 +414,12 @@ def main():
     if machine not in ARCHITECTURES:
         sys.exit(f'{args.host} is {machine}: no program table for it')
     use_architecture(ARCHITECTURES[machine])
+    # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
+    record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+    if record.strip() and not args.platform:
+        known = json.loads(record)
+        PLATFORM = known['platform']
+        WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')

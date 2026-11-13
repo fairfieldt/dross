@@ -60,12 +60,12 @@ class GpuCompositor(unittest.TestCase):
     def test_gpu_programs_get_the_driver_module_with_their_connections(self):
         text = configure(agx=True, windowd_gpu=True, vkcheck=True, vulkan_driver=True)
         grant = ' @module/vulkan-honeykrisp=vulkan-driver'
-        for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'native oscar-launcher ']:
+        for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'service oscar-launcher ']:
             found = line(text, prefix)
             self.assertIn(' @+agx=gpu', found)
             self.assertIn(grant, found)
         self.assertEqual(text.count(grant), 3)
-        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'native oscar-launcher '))
+        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
         self.assertNotIn('vulkan-driver', configure(agx=True, windowd_gpu=True))
 
     def test_default_desktop_is_unchanged(self):

@@ -227,7 +227,6 @@ builder = "aarch64/build-desktop.py"
 provides = ["gl", "network", "files", "linux"]
 
 [platforms.hallow]
-ship-exception = "aarch64/apple/desktop.py rewrites the graph without the launcher as a service; it moves to the one desktop graph next."
 arch = "aarch64"
 builder = "aarch64/apple/desktop.py"
 provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microphone"]

@@ -39,7 +39,7 @@ def line(text, prefix):
 class Browser(unittest.TestCase):
     def test_agx_owner_and_grant(self):
         text = configure(agx=True, browser_url='https://example.com/')
-        launcher = line(text, 'native oscar-launcher ')
+        launcher = line(text, 'service oscar-launcher ')
         self.assertIn(' @+agx=gpu', launcher)
         self.assertIn(' %browser-url=https://example.com/', launcher)
         self.assertIn('%start=terminal,browser', launcher)

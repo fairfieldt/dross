@@ -92,20 +92,10 @@ def main():
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
-             + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
-    font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    # The browser gets copies of exactly these read-only assets, checked against their lengths and hashes.
-    browser_assets = [('tls-roots.pem', args.browser_roots, 'asset/tls-roots', 'tls-roots'),
-                      ('NotoSans-Regular.ttf', ROOT / 'desktop/fonts/NotoSans-Regular.ttf', 'font/noto-sans', 'noto-sans'),
-                      ('NotoSans-Bold.ttf', ROOT / 'desktop/fonts/NotoSans-Bold.ttf', 'font/noto-sans-bold', 'noto-sans-bold')] if args.browser else []
-    browser = ''
-    for name, path, role, key in browser_assets:
-        data = path.read_bytes()
-        assert 0 < len(data) <= 1 << 20, path
-        kind = 'asset' if role.startswith('asset/') else 'font'
-        browser += (f' @module/{name}={role} %{kind}-bytes/{key}={len(data)}'
-                    f' %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
+    fonts, font_args = desktop_graph.fonts()
+    browser_assets = ({'tls-roots.pem': args.browser_roots, 'NotoSans-Regular.ttf': ROOT / 'desktop/fonts/NotoSans-Regular.ttf',
+                       'NotoSans-Bold.ttf': ROOT / 'desktop/fonts/NotoSans-Bold.ttf'} if args.browser else {})
+    browser = desktop_graph.browser_words({n: p.read_bytes() for n, p in browser_assets.items()}) if args.browser else ''
     # The one desktop graph, with this platform's devices (desktop/oscar/platforms/aarch64.toml).
     inputs = {'browser'} if args.browser else set()
     conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, fonts=font_args, inputs=inputs,
@@ -138,14 +128,18 @@ def main():
             profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
             for member in base:
                 archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+        # Tailscale in /usr/bin, as on x86: /oscar is the programs folder.
         for program, path in tailnet.items():
-            archive.add(path, arcname='oscar/bin/' + program)
-        archive.add(ROOT / 'desktop/oscar/tailscale.sh', arcname='etc/tailscale.sh')
+            archive.add(path, arcname='usr/bin/' + program)
+        script = (ROOT / 'desktop/oscar/tailscale.sh').read_bytes().replace(b'/oscar/bin/', b'/usr/bin/')
+        entry = tarfile.TarInfo('etc/tailscale.sh')
+        entry.size, entry.mode = len(script), 0o755
+        archive.addfile(entry, io.BytesIO(script))
         # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar, and what this is.
         link = tarfile.TarInfo('oscar')
-        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.PROGRAMS_ROOT, 0o777
+        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.paths(desktop_graph.platform_data(args.platform))[1], 0o777
         archive.addfile(link)
-        identity = desktop_graph.record(args.platform, inputs, data='aarch64')
+        identity = desktop_graph.record(args.platform, inputs)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.size, entry.mode = len(identity), 0o644
         archive.addfile(entry, io.BytesIO(identity))
@@ -189,7 +183,7 @@ def main():
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
-    modules += [(name, path.resolve()) for name, path, _, _ in browser_assets]
+    modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'
@@ -220,7 +214,7 @@ def main():
                 'programs': programs,
                 'apps': app_catalog.record(args.platform, {n: p.read_bytes() for n, p in apps.items()}, args.source_sha,
                                            app_catalog.protocol_version(), {'browser'} if args.browser else ()),
-                'browser_assets': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path, _, _ in browser_assets},
+                'browser_assets': {name: hashlib.sha256(Path(path).read_bytes()).hexdigest() for name, path in browser_assets.items()},
                 'tailnet': json.loads((out / 'tailnet/manifest.json').read_text()),
                 'files': {p.name: {'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest(),
                                    'bytes': p.stat().st_size}

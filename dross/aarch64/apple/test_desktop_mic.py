@@ -45,7 +45,9 @@ class Mic(unittest.TestCase):
         self.assertLess(text.index('native fsd '), text.index(owner))
         self.assertLess(text.index(owner), text.index('native oscar-session '))
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
-        self.assertIn('%rules/desktop=microphone:microphone,microphone/state:microphone,power:power,files:files', broker)
+        rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
+        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
+            self.assertEqual(rules.count(rule), 1, rule)
         self.assertIn(' @micadmin=admin/microphone', broker)
         self.assertIn('channel micadmin\n', text)
         self.assertNotIn('mic-service-check', text)
@@ -64,12 +66,13 @@ class Mic(unittest.TestCase):
         text = configure(audio=True, wifi=True, mic=True)
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
-        self.assertEqual(rules, ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files'])
+        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
+            self.assertEqual(rules.count(rule), 1, rule)
         for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
             self.assertEqual(broker.split().count(word), 1, word)
         for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'service apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
-        launcher = next(l for l in text.splitlines() if l.startswith('native oscar-launcher '))
+        launcher = next(l for l in text.splitlines() if l.startswith('service oscar-launcher '))
         self.assertIn(' @audiofactory=audio', launcher)
         self.assertNotIn('@audiocontrol', launcher)
         tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))

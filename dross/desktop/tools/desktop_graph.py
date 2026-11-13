@@ -11,6 +11,7 @@ The Linux side sees the data disk at /disk, so the user's files are /disk/home a
 (with /oscar a link to it) on every platform; /etc/dross-platform says so to tools/ship.py.
 """
 from pathlib import Path
+import hashlib
 import json
 import tomllib
 
@@ -24,7 +25,36 @@ READY = 'require fsready 60000 7265616479'
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
 WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
-LINES = ('channels', 'drivers', 'services', 'after-session', 'end')
+# drivers: before the disk and network; services: once the disk is ready, before the network is waited for;
+# late: after SSH, before the session; after-session; end: how the session ends.
+LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
+# `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+
+
+def fonts():
+    """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
+    directory = app_catalog.DESKTOP / 'fonts'
+    found = sorted(directory.glob('*.ttf')) + sorted(directory.glob('*.otf')) + sorted((directory / 'cjk').glob('*.otf'))
+    return found, ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in found)
+
+
+# What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
+# and hashes. Module name -> (grant, key).
+BROWSER_ASSETS = {'tls-roots.pem': ('asset/tls-roots', 'tls-roots'), 'NotoSans-Regular.ttf': ('font/noto-sans', 'noto-sans'),
+                  'NotoSans-Bold.ttf': ('font/noto-sans-bold', 'noto-sans-bold')}
+
+
+def browser_words(assets):
+    """The launcher's words for the browser's assets, {module name: bytes}."""
+    words = []
+    for name, (role, key) in BROWSER_ASSETS.items():
+        data = assets[name]
+        if not 0 < len(data) <= 1 << 20:
+            raise ValueError(f'{name}: {len(data)} bytes')
+        kind = 'asset' if role.startswith('asset/') else 'font'
+        words.append(f'@module/{name}={role} %{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
+    return ' '.join(words)
 
 
 def platform_data(name):
@@ -34,19 +64,43 @@ def platform_data(name):
     data = tomllib.loads(path.read_text())
     unknown = set(data) - {'arch', 'base', 'features', 'files-root', 'programs-root', 'writable'}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
-        unknown |= set(group) - set(WORDS) - set(LINES)
+        unknown |= set(group) - KEYS
     if unknown:
         raise ValueError(f'{path}: unknown keys {sorted(unknown)}')
     return data
 
 
 def groups(data, features):
-    """The base group and the enabled feature groups, in the order the file lists them."""
+    """The base group and the enabled feature groups, with those they require, in the order the file lists them."""
     available = data.get('features', {})
-    missing = set(features) - set(available)
-    if missing:
-        raise ValueError(f'no such feature: {", ".join(sorted(missing))}')
-    return [data.get('base', {})] + [group for name, group in available.items() if name in features]
+    enabled, pending = set(), list(features)
+    while pending:
+        name = pending.pop()
+        if name not in available:
+            raise ValueError(f'no such feature: {name}')
+        if name not in enabled:
+            enabled.add(name)
+            pending += available[name].get('requires', [])
+    return [data.get('base', {})] + [group for name, group in available.items() if name in enabled]
+
+
+def program(line):
+    """The program a line starts, by name: `native /usr/lib/dross/modules/apple-smc ...` is apple-smc."""
+    words = line.split()
+    if len(words) < 2 or words[0] not in ('native', 'native-check', 'service', 'start', 'check'):
+        return None
+    return words[1].rsplit('/', 1)[-1]
+
+
+def added(conf, selected, values):
+    """Each group's `add.PROGRAM` words, on the line that starts PROGRAM; one such line must exist."""
+    for group in selected:
+        for name, more in group.get('add', {}).items():
+            matches = [i for i, line in enumerate(conf) if program(line) == name]
+            if len(matches) != 1:
+                raise ValueError(f'add.{name}: {len(matches)} lines start it')
+            conf[matches[0]] += ' ' + more.format(**values)
+    return conf
 
 
 def words(selected, key, values):
@@ -54,7 +108,7 @@ def words(selected, key, values):
 
 
 def lines(selected, key, values):
-    return [line.format(**values) for group in selected for line in group.get(key, [])]
+    return [line.format(**values).rstrip() for group in selected for line in group.get(key, [])]
 
 
 def joined(*parts):
@@ -62,7 +116,8 @@ def joined(*parts):
 
 
 def paths(data):
-    """Where the user's files and the programs folder are on the platform's data disk."""
+    """Where the user's files and the programs folder are on the platform's data disk: the same for every platform,
+    except where a platform's disk was laid out before (hallow's USB disk), which /etc/dross-platform records."""
     return data.get('files-root', FILES_ROOT), data.get('programs-root', PROGRAMS_ROOT)
 
 
@@ -104,12 +159,14 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
             *lines(selected, 'services', values),
+            'require netready 30000 7265616479',
             # SSH on every address, for tools/ship.py and a shell: the root's host key, converted for Dropbear.
             'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/hostkey',
             'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/hostkey']
     if tailscale:
         conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
                  'start /bin/busybox sh /etc/tailscale.sh']
+    conf += lines(selected, 'late', values)
     conf += [
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
                '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
@@ -125,4 +182,4 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
         *lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
         *lines(selected, 'end', values)]
-    return '\n'.join(conf) + '\n'
+    return '\n'.join(added(conf, selected, values)) + '\n'
