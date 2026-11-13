@@ -17,6 +17,8 @@ mod nv_snapshot;
 pub use nv_snapshot::{NvSnapshot, NvStaging, PAYLOAD_BLOCKS};
 #[path = "scratch.rs"]
 pub mod scratch;
+#[path = "gpt_update.rs"]
+pub mod gpt_update;
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;

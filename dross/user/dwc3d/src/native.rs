@@ -333,6 +333,19 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     Ok((driver, ufs))
 }
 
+/// `%ufs-check=gpt-dross`'s plan, all from the image: `%gpt-lun-blocks`, `%gpt-userdata=FIRST-LAST` (as the survey
+/// read it), `%gpt-take` blocks and `%gpt-unique` (the new entry's GUID, text form). LUN 0 blocks are 4096 bytes.
+fn dross_plan(boot: &Bootstrap) -> Option<ufsd::gpt_edit::Plan> {
+    let (first, last) = boot.value("gpt-userdata")?.split_once('-')?;
+    Some(ufsd::gpt_edit::Plan {
+        lun_blocks: boot.value_u64("gpt-lun-blocks")?,
+        block_bytes: 4096,
+        userdata: (first.parse().ok()?, last.parse().ok()?),
+        take: boot.value_u64("gpt-take")?,
+        unique: ufsd::gpt_edit::guid(boot.value("gpt-unique")?)?,
+    })
+}
+
 /// The side check named by `ufs-check`, on the domain this process installed. It blocks the console for its length
 /// (bounded by ufsd's own request and whole-operation limits); its lines wait in the kernel log and go out after it.
 /// The battery check instead comes back as steps for the console loop to run.
@@ -360,12 +373,24 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
         modem_partition(boot, slot, started);
         return None;
     }
-    if name != "nv-inventory" && name != "gpt-survey" {
+    if name != "nv-inventory" && name != "gpt-survey" && name != "gpt-dross" {
         println!("usb: UFS check {name}: unknown; nothing run");
         return None;
     }
+    let plan = if name == "gpt-dross" {
+        match dross_plan(boot) {
+            Some(plan) => Some(plan),
+            None => {
+                println!("usb: UFS check gpt-dross: the gpt-* values are missing or malformed; nothing run");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     let outcome = match ufsd::native::Registers::sdm845(boot) {
         Ok(registers) if name == "gpt-survey" => ufsd::survey::all_luns(registers, &mut ufs.space),
+        Ok(registers) if let Some(plan) = &plan => ufsd::survey::dross_partition(registers, &mut ufs.space, plan),
         Ok(registers) => ufsd::inventory::lun5(registers, &mut ufs.space),
         Err(error) => {
             println!("usb: UFS check: power/MMIO refused {error:?}");
