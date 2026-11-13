@@ -186,8 +186,10 @@ pub(super) fn configure(config: u64, port: u64, root: u64) -> Result<(), Error> 
         unsafe { store16(config + at as u64 + 8, control | 1 << 15) };
     }
     println!("apple-pcie-link: Bluetooth express capability at {at:#x}, function reset={flr}");
-    // The device crashes if its BARs are touched within about 50 ms of the reset.
-    dross_rt::thread::sleep(Duration::from_millis(100));
+    // Linux waits 100 ms inside the function reset and the driver another 100 ms, because the device
+    // fails if its BARs are touched too early. With 100 ms in all, BAR0 answered and the first BAR2
+    // read took an external abort (results/apple-m2/bluetooth/run-1).
+    dross_rt::thread::sleep(Duration::from_millis(250));
     if io::read32(config) != IDENTITY {
         return Err(Error::NotFound);
     }
