@@ -1,0 +1,25 @@
+[package]
+name = "dross-vulkan-module"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+# A module that exercises the loader and the shared runtime, with no GPU.
+probe = []
+# Apple AGX through agxd: Mesa's Honeykrisp and the native-agx transport.
+honeykrisp = ["dep:dross-native-agx"]
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-driver-module = { path = "../driver-module" }
+dross-c-runtime = { path = "../c-runtime", default-features = false }
+dross-native-agx = { path = "../native-agx", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
