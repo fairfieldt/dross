@@ -569,6 +569,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-native-vulkan"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-host",
+ "dross-native-honeykrisp",
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-rt"
 version = "0.1.0"
 dependencies = [
@@ -1464,6 +1474,7 @@ dependencies = [
  "dross-abi",
  "dross-native-honeykrisp",
  "dross-native-mesa",
+ "dross-native-vulkan",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
