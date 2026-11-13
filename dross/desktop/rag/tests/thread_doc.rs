@@ -6,11 +6,12 @@ use oscar_rag::{
     api,
     model::{self, Thread},
     read::Read,
-    request::{Answer, CommentSort, Reply},
+    request::{Answer, CommentSort, Failure, Reply},
     thread_doc::{self, Ctx, DEEPEST},
 };
 use oscar_ui::{Theme, widgets::Section};
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The time the fixture's posts and comments were made, and an hour later.
 const THEN: i64 = 1_762_000_000;
@@ -24,6 +25,15 @@ struct Bench {
     now: Option<i64>,
     intl: Intl,
     theme: Theme,
+    /// What the window has been told about this post's pictures (1.7).
+    pictures: model::Pictures,
+    /// What has been decoded, by the address it was asked for.
+    decoded: BTreeMap<String, Arc<oscar_ui::widgets::Picture>>,
+    /// The passages a person has opened (1.7).
+    shown: model::Spoilers,
+    /// How wide the reading pane's text is, which is what a picture's place is measured
+    /// against (1.7).
+    width: u32,
 }
 
 impl Bench {
@@ -33,6 +43,10 @@ impl Bench {
             now: Some(LATER),
             intl: Intl::new(&["en"]),
             theme: Theme::default(),
+            pictures: model::Pictures::default(),
+            decoded: BTreeMap::new(),
+            shown: model::Spoilers::default(),
+            width: 600,
         }
     }
 
@@ -43,6 +57,12 @@ impl Bench {
             intl: &self.intl,
             theme: &self.theme,
             cut: &|address| address.to_string(),
+            text_width: self.width,
+            media: thread_doc::Media {
+                asked: &self.pictures,
+                decoded: &self.decoded,
+            },
+            spoilers: &self.shown,
         }
     }
 
@@ -462,4 +482,254 @@ fn the_current_comment_is_the_one_with_the_selection_behind_it() {
     let built = bench.sections(&thread);
     let line = first(section(&built, "c/t1_c1"));
     assert_eq!(line.background, Some(bench.theme.selection));
+}
+
+// --- pictures (1.7) ---
+
+/// The preview address of the picture these tests use.
+const AT: &str = "https://preview.redd.it/z1.jpg?width=960";
+
+/// A post carrying `media`, as qoi describes it, and a thread of it with nothing else.
+fn carrying(media: Value, over18: bool) -> Thread {
+    let mut value = post();
+    let kind = media["kind"].as_str().unwrap_or("text").to_string();
+    value["media"] = media;
+    value["over18"] = json!(over18);
+    value["hint"] = json!(kind);
+    value["url"] = match kind.as_str() {
+        "link" | "video" | "embed" | "external" => json!("https://elsewhere.test/a"),
+        _ => Value::Null,
+    };
+    let mut thread = Thread::new(api::post(&value).unwrap(), CommentSort::Best, 1);
+    thread.state = model::ThreadState::Ready;
+    thread
+}
+
+fn image(at: &str, width: u32, height: u32) -> Value {
+    json!({
+        "kind": "image", "src": "https://i.redd.it/z1.jpg",
+        "preview": {"src": at, "width": width, "height": height},
+    })
+}
+
+/// The blocks the post is made of, which is where anything it carries shows.
+fn blocks(thread: &Thread, bench: &Bench) -> Vec<oscar_ui::widgets::Block> {
+    thread_doc::post(thread, &bench.ctx()).blocks
+}
+
+#[test]
+fn a_picture_shows_its_place_first_and_takes_exactly_that_room() {
+    let bench = Bench::new();
+    let thread = carrying(image(AT, 960, 720), false);
+    let built = blocks(&thread, &bench);
+    let place = built
+        .iter()
+        .find(|block| block.text.contains("Loading picture…"))
+        .expect("the picture's place says what's on its way");
+    // The room a 960×720 picture takes in 600 pixels of text, which is what the text below
+    // it will not move by (1.7).
+    assert_eq!(place.min_height, 448);
+
+    // Asked for, and nothing asked again (1.7).
+    let mut asking = Bench::new();
+    assert!(asking.pictures.ask(AT));
+    assert!(!asking.pictures.ask(AT));
+    let built = blocks(&thread, &asking);
+    assert!(
+        built
+            .iter()
+            .any(|block| block.text.contains("Loading picture…")),
+        "while it's on its way its place stays"
+    );
+}
+
+#[test]
+fn a_picture_is_shown_at_its_own_size_and_never_larger() {
+    let mut bench = Bench::new();
+    bench.pictures.ask(AT);
+    bench.pictures.got(AT);
+    let picture = std::sync::Arc::new(
+        oscar_ui::widgets::Picture::new(960, 720, vec![0x22_44_66; 960 * 720]).unwrap(),
+    );
+    bench.decoded.insert(AT.into(), picture);
+    let built = blocks(&carrying(image(AT, 960, 720), false), &bench);
+    let shown = built
+        .iter()
+        .find(|block| block.image.is_some())
+        .expect("the picture is there");
+    // Clicking it is what opens the picture window, and it is named by its address (1.7).
+    assert_eq!(shown.image_key.as_deref(), Some(AT));
+
+    // A small picture keeps its place at its own size: 64×48, not the 480 it's allowed.
+    let small = Bench::new();
+    let tiny = image("https://preview.redd.it/tiny.jpg", 64, 48);
+    let thread = carrying(tiny, false);
+    let place = blocks(&thread, &small)
+        .iter()
+        .find(|block| block.text.contains("Loading picture…"))
+        .expect("its place is kept")
+        .min_height;
+    assert_eq!(place, 48, "a 64×48 picture is not drawn larger");
+
+    // And a tall one is kept to the tallest 1.7 allows.
+    let tall = Bench::new();
+    let high = image("https://preview.redd.it/tall.jpg", 960, 4000);
+    let place = blocks(&carrying(high, false), &tall)
+        .iter()
+        .find(|block| block.text.contains("Loading picture…"))
+        .expect("its place is kept")
+        .min_height;
+    assert_eq!(place, thread_doc::TALLEST);
+}
+
+#[test]
+fn a_marked_post_shows_nothing_until_it_is_asked_for() {
+    let bench = Bench::new();
+    let thread = carrying(image(AT, 960, 720), true);
+    let built = blocks(&thread, &bench);
+    let row = built
+        .iter()
+        .find(|block| block.row.is_some())
+        .expect("there's a row in its place");
+    assert_eq!(row.text, "Show picture");
+    assert_eq!(row.row.as_ref().unwrap().key, thread_doc::SHOW);
+    // Nothing about a picture: not its place, and so nothing to fetch.
+    assert!(
+        !said(&thread_doc::post(&thread, &bench.ctx()))
+            .iter()
+            .any(|line| line.contains("Loading"))
+    );
+
+    // Asked once, and it holds (1.7).
+    let mut asked = Bench::new();
+    asked.pictures.reveal("t3_z1");
+    assert!(asked.pictures.revealed("t3_z1"));
+    assert!(
+        blocks(&thread, &asked)
+            .iter()
+            .any(|block| block.text.contains("Loading picture…")),
+        "its picture is shown from then on"
+    );
+    assert!(asked.pictures.ask(AT), "and it is asked for once");
+}
+
+#[test]
+fn a_gallery_shows_its_first_and_says_which_of_them_it_is() {
+    let media = json!({
+        "kind": "gallery",
+        "items": [
+            {"kind": "image", "src": "https://i.redd.it/g0.jpg", "preview": {"src": "https://preview.redd.it/g0.jpg", "width": 800, "height": 600}},
+            {"kind": "image", "src": "https://i.redd.it/g1.jpg", "preview": {"src": "https://preview.redd.it/g1.jpg", "width": 800, "height": 600}},
+            {"kind": "image", "src": "https://i.redd.it/g2.jpg", "preview": {"src": "https://preview.redd.it/g2.jpg", "width": 800, "height": 600}},
+        ],
+    });
+    let bench = Bench::new();
+    let built = said(&thread_doc::post(&carrying(media, false), &bench.ctx()));
+    assert!(built.iter().any(|line| line == "1 of 3"), "{built:?}");
+    // Only the first has a place: the rest are fetched when they're shown (1.7).
+    assert_eq!(
+        built
+            .iter()
+            .filter(|line| line.contains("Loading picture…"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_video_says_what_it_is_and_leads_to_it() {
+    let media = json!({
+        "kind": "video", "src": "https://v.redd.it/abc",
+        "preview": {"src": "https://preview.redd.it/v.jpg", "width": 480, "height": 270},
+    });
+    let bench = Bench::new();
+    let built = thread_doc::post(&carrying(media, false), &bench.ctx());
+    let line = said(&built)
+        .into_iter()
+        .find(|line| line.contains("Video"))
+        .expect("the line says what it is");
+    assert_eq!(line, "Video · Link");
+    let block = built
+        .blocks
+        .iter()
+        .find(|block| block.text.contains("Video"))
+        .unwrap();
+    // The post's own address, because that's where it can be watched (1.7).
+    assert_eq!(block.links[0].1, "https://elsewhere.test/a");
+}
+
+#[test]
+fn a_picture_that_can_not_be_shown_says_why_and_gives_the_address() {
+    let thread = carrying(image(AT, 960, 720), false);
+
+    // The bytes came and aren't a picture this can read.
+    let mut bad = Bench::new();
+    bad.pictures.ask(AT);
+    bad.pictures.got(AT);
+    let block = blocks(&thread, &bad)
+        .into_iter()
+        .find(|block| block.text.contains("Couldn't read that picture."))
+        .expect("it says why");
+    assert_eq!(block.links[0].1, AT);
+
+    // The fetch didn't work: the words 1.11 gives for that, and the address.
+    let mut failed = Bench::new();
+    failed.pictures.ask(AT);
+    failed.pictures.failed(AT, Failure::Unreachable);
+    let lines = said(&thread_doc::post(&thread, &failed.ctx()));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "Can't reach the server. Try again. Link"),
+        "{lines:?}"
+    );
+
+    // There was never a picture to fetch.
+    let none = json!({"kind": "image", "src": "https://i.redd.it/z1.jpg"});
+    let lines = said(&thread_doc::post(
+        &carrying(none, false),
+        &Bench::new().ctx(),
+    ));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "There's no picture to show. Link"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_passage_opened_stays_open() {
+    let mut value = post();
+    value["selftext"] = json!("Before >!hidden!< after.");
+    let thread = {
+        let mut thread = Thread::new(api::post(&value).unwrap(), CommentSort::Best, 1);
+        thread.state = model::ThreadState::Ready;
+        thread
+    };
+    let bench = Bench::new();
+    let closed = said(&thread_doc::post(&thread, &bench.ctx()));
+    assert!(
+        closed.iter().any(|line| line == "Before Spoiler after."),
+        "{closed:?}"
+    );
+
+    // Opened, its words are there and the link isn't (1.7).
+    let mut open = Bench::new();
+    assert!(open.shown.open("t3_z1", 0));
+    let built = thread_doc::post(&thread, &open.ctx());
+    let shown = said(&built);
+    assert!(
+        shown.iter().any(|line| line == "Before hidden after."),
+        "{shown:?}"
+    );
+    // The words are the passage's own now, not a link that stands for it.
+    assert!(
+        built
+            .blocks
+            .iter()
+            .flat_map(|block| block.links.iter())
+            .all(|(_, to)| !to.starts_with("rag:spoiler")),
+        "the passage isn't a link any more"
+    );
 }

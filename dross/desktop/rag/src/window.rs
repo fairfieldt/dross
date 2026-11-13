@@ -7,7 +7,7 @@
 //! [`App::news`]; the words all come from `locale/en.mf2`.
 
 use crate::{
-    m,
+    api, external, m,
     model::{self, Model, Target, View},
     net::Job,
     reddit::{self, Link},
@@ -18,18 +18,21 @@ use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::{String, ToString},
+    sync::Arc,
     vec,
     vec::Vec,
 };
 use oscar_intl::Intl;
 use oscar_text::{Align, Family, Style, TextSystem, Truncate, clean};
 use oscar_ui::{
-    AnyId, Backend, Event, Id, Key, Mods, Theme, Ui,
+    AnyId, Backend, Event, Id, Key, Mods, Relation, Theme, Ui,
     widgets::{
         Activated, Block, Column, Document, DocumentPlace, Frame, Label, List as Pane, MenuEntry,
         MenuItem, Row, Scroll, Section, Select, Split, open_context_menu,
     },
 };
+
+pub mod picture;
 
 /// As 1.3 draws it.
 pub const WIDTH: u32 = 960;
@@ -117,6 +120,15 @@ pub struct App {
     /// A thread whose place the reading pane hasn't been given yet. Setting sections and
     /// scrolling them are two frames apart.
     to_restore: Option<String>,
+    /// The pictures decoded this session, which the picture window shares (2.7).
+    cache: picture::Cache,
+    /// The picture window, while it's open. The program holds its window; this is what it
+    /// shows and which picture that is (1.7).
+    shown: Option<picture::Window>,
+    /// A picture window the last event asked for, and that hasn't been opened.
+    want_picture: Option<usize>,
+    /// The dialog showing an address Rag can't show (1.7).
+    link: Option<external::Link>,
     ids: Ids,
     pub closed: bool,
 }
@@ -210,6 +222,10 @@ impl App {
             shown_sort: None,
             opened: false,
             to_restore: None,
+            cache: picture::Cache::default(),
+            shown: None,
+            want_picture: None,
+            link: None,
             ids: Ids {
                 groups,
                 posts,
@@ -232,6 +248,12 @@ impl App {
         self.ids.reading
     }
 
+    /// The Link dialog, while it's open over the window (1.7). It's the window that opens it
+    /// and closes it; this is only for saying what it shows.
+    pub fn link(&self) -> Option<&external::Link> {
+        self.link.as_ref()
+    }
+
     /// What to ask at start: who is signed in, and what they read (1.4).
     pub fn start(&mut self) {
         self.ask(Request::Me);
@@ -250,6 +272,13 @@ impl App {
 
     /// One event from `Ui::wait`.
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+        // A dialog is over this window and takes what it wants before anything under it (1.7).
+        if let Some(link) = &self.link {
+            if link.handle(ui, &event) {
+                return;
+            }
+            self.link = None;
+        }
         match event {
             Event::CloseRequested => self.closed = true,
             // Opening a group is a pointer or Enter (1.4). The arrows that move through
@@ -325,7 +354,12 @@ impl App {
                         let link = reddit::link(&href);
                         self.follow(ui, link);
                     }
-                    Some(Activated::Image(_)) | None => {}
+                    // A picture opens in a window of its own (1.7). The program opens it,
+                    // because a window is the program's to hold.
+                    Some(Activated::Image(address)) => {
+                        self.want_picture = self.picture_at(&address);
+                    }
+                    None => {}
                 }
             }
             Event::Command(command) => self.sort_menu(ui, command),
@@ -342,6 +376,25 @@ impl App {
         let Some(asked) = self.asking.remove(&reply.id) else {
             return;
         };
+        // A picture isn't a pane's answer: its bytes are decoded and kept, and what shows
+        // them is told to look again (1.7). Nothing about it is said in the status line.
+        if let Request::Picture { url } = &asked {
+            match reply.answer {
+                Answer::Picture(bytes) => {
+                    self.model.pictures.got(url);
+                    // The same limits as everywhere else: what this can't read, nothing can,
+                    // and the words that say so are the reading pane's (1.7).
+                    match oscar_image::decode(&bytes, thread_doc::WIDEST, thread_doc::WIDEST) {
+                        Some(picture) => self.cache.put(url, Arc::new(picture)),
+                        None => self.cache.drop(url),
+                    }
+                }
+                Answer::Failed(why) => self.model.pictures.failed(url, why),
+                _ => {}
+            }
+            self.show_reading(ui);
+            return;
+        }
         let groups_lane = matches!(
             asked,
             Request::Me | Request::Accounts | Request::Subs | Request::SelectAccount { .. }
@@ -458,8 +511,133 @@ impl App {
         self.show_reading(ui);
     }
 
+    /// The picture window a person asked for, opened on the picture at `at` of the post
+    /// being read (1.7). The program holds what this returns and gives it its events, and
+    /// drops it when [`App::take_close_picture`] says to. `None` when there's no such
+    /// picture, or the window server has no room for another window.
+    pub fn open_picture<B: Backend>(&mut self, ui: &mut Ui<B>, at: usize) -> Option<Ui<B>> {
+        let thread = self.model.thread.as_ref()?;
+        let shown = thread.post.media.shown();
+        let urls: Vec<String> = shown
+            .iter()
+            .filter_map(|offered| offered.address().map(String::from))
+            .collect();
+        let preview = shown.get(at)?.preview?;
+        let title = m::picture_title(&thread.post.title);
+        // A window the picture's own size, as near as the server allows: it is made smaller
+        // when the screen is, and the picture is what fits what's left of that.
+        let width = preview
+            .width
+            .min(1200)
+            .saturating_add(2 * picture::ROOM)
+            .max(MIN_WIDTH);
+        let height = preview
+            .height
+            .min(1200)
+            .saturating_add(2 * picture::ROOM + u32::from(urls.len() > 1) * picture::BUTTONS)
+            .max(MIN_HEIGHT);
+        let mut window = ui.open_child(width, height, &title, Relation::Child).ok()?;
+        self.shown = Some(picture::Window::build(&mut window, urls, at));
+        self.refresh_picture(&mut window);
+        // Its first frame is what the person should see first, as with any other window.
+        let _ = window.frame();
+        Some(window)
+    }
+
+    /// Which picture a window was asked for, if the last event asked. Taken, so that it is
+    /// opened once.
+    pub fn take_picture(&mut self) -> Option<usize> {
+        self.want_picture.take()
+    }
+
+    /// That the picture window is to be dropped. Taken, so it is said once; this forgets it,
+    /// which is what closes it (1.7).
+    pub fn take_close_picture(&mut self) -> bool {
+        let closing = self.shown.as_ref().is_some_and(|shown| shown.closed);
+        if closing {
+            self.shown = None;
+        }
+        closing
+    }
+
+    /// One event from the picture window: Escape or its close box ends it, and Left and
+    /// Right — or the buttons — step through a gallery, each picture fetched when shown (1.7).
+    pub fn picture_event<B: Backend>(&mut self, window: &mut Ui<B>, event: Event) {
+        if let Some(shown) = self.shown.as_mut() {
+            match &event {
+                Event::CloseRequested => shown.closed = true,
+                Event::UnhandledKey { key, .. } => match key {
+                    Key::Escape => shown.closed = true,
+                    Key::Left => {
+                        shown.step(-1);
+                    }
+                    Key::Right => {
+                        shown.step(1);
+                    }
+                    _ => {}
+                },
+                Event::Activated(_) => {
+                    if let Some(on) = shown.button(&event) {
+                        shown.step(on);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.refresh_picture(window);
+    }
+
+    /// What the picture window shows, after an answer came or a person moved along (1.7).
+    /// The program calls this after it has carried what [`App::take_jobs`] gave it.
+    pub fn picture_refresh<B: Backend>(&mut self, window: &mut Ui<B>) {
+        self.refresh_picture(window);
+    }
+
+    /// Shows the picture the window is on, and asks for it if it isn't here yet: which is
+    /// what 1.7 means by each picture being loaded when it is shown.
+    fn refresh_picture<B: Backend>(&mut self, window: &mut Ui<B>) {
+        let Some(address) = self
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.current())
+            .map(String::from)
+        else {
+            return;
+        };
+        let kept = self.cache.get(&address);
+        // Without it the window says what's on its way, in the words a picture's place uses.
+        if let Some(shown) = self.shown.as_mut() {
+            shown.show(window, &kept);
+        }
+        if kept.is_none() && self.model.pictures.ask(&address) {
+            self.ask(Request::Picture { url: address });
+        }
+    }
+
+    /// Which of the post's pictures this address is, for opening a window on it (1.7).
+    fn picture_at(&self, address: &str) -> Option<usize> {
+        self.model.thread.as_ref().and_then(|thread| {
+            thread
+                .post
+                .media
+                .shown()
+                .iter()
+                .position(|offered| offered.address() == Some(address))
+        })
+    }
+
     /// A row of the reading pane was used (1.6).
     fn used_row<B: Backend>(&mut self, ui: &mut Ui<B>, key: &str) {
+        // A marked post's picture is fetched and shown when a person asks for it, and then
+        // that holds for the rest of the session (1.7).
+        if key == thread_doc::SHOW {
+            if let Some(thread) = self.model.thread.as_ref() {
+                let id = thread.post.id.clone();
+                self.model.pictures.reveal(&id);
+            }
+            self.show_reading(ui);
+            return;
+        }
         // An author line closes its comment and is the comment that commands act on. Its
         // key is the comment's own name, which is what the model keeps it by (1.6).
         if key.starts_with("t1_") {
@@ -502,8 +680,17 @@ impl App {
                     self.open_post(ui, &full(&link));
                 }
             }
-            // A hidden passage, and anywhere else, are shown as they are for now (1.7).
-            Link::Spoiler { .. } | Link::Outside(_) => {}
+            // A hidden passage: its words are shown where the link was, for the session (1.7).
+            Link::Spoiler { id, at } => {
+                if self.model.spoilers.open(&id, at) {
+                    self.show_reading(ui);
+                }
+            }
+            // Anywhere else Rag can't show: the whole address, so it can be copied. There is
+            // no browser to send it to (1.7, 1.12).
+            Link::Outside(address) => {
+                self.link = external::show(ui, &address);
+            }
         }
     }
 
@@ -1012,17 +1199,52 @@ impl App {
                 .cloned()
                 .unwrap_or_else(|| address.to_string())
         };
+        // How wide the reading pane's text is, which is what a picture is scaled to fit and
+        // what the room kept for one that hasn't arrived is measured against (1.7). Before
+        // the first frame there's nothing to measure, so the width the text is kept to is
+        // asked for instead.
+        let text_width = self
+            .pane_width(ui, self.ids.reading.into())
+            .unwrap_or_else(|| em_width(&theme))
+            .min(em_width(&theme))
+            .saturating_sub(2 * thread_doc::PADDING);
+        let pictures = &self.model.pictures;
+        let spoilers = &self.model.spoilers;
+        // What's already decoded for this post, looked up once: the document only reads
+        // what's here, and the pictures being shown are the last to leave the cache (1.7).
+        let mut kept = BTreeMap::new();
+        for offered in thread.post.media.shown() {
+            if let Some(address) = offered.preview
+                && let Some(picture) = self.cache.get(&address.src)
+            {
+                kept.insert(address.src.clone(), picture);
+            }
+        }
         let ctx = thread_doc::Ctx {
             read: &self.model.read,
             now: self.now,
             intl: ui.intl(),
             theme: &theme,
             cut: &cut,
+            text_width,
+            media: thread_doc::Media {
+                asked: pictures,
+                decoded: &kept,
+            },
+            spoilers,
         };
         let sections = thread_doc::sections(thread, &ctx);
+        let id = thread.post.id.clone();
+        // A picture is fetched for the post being read, and for nothing else (1.7).
+        let wanted = first_picture(&thread.post, pictures);
         // What `J` and `K` move along is what's on the page, in its order (1.6).
         self.visible = rows_of_comments(&sections);
-        let id = thread.post.id.clone();
+        if let Some(address) = wanted {
+            // Once each: what's on its way, or came, or failed, isn't asked for again.
+            if self.model.pictures.ask(&address) {
+                self.ask(Request::Picture { url: address });
+            }
+        }
         ui.update(self.ids.reading, |document, _| {
             document.set_sections(sections)
         });
@@ -1285,6 +1507,20 @@ fn text_style(theme: &Theme) -> Style<'_> {
         family: Family::Sans,
         ..Default::default()
     }
+}
+
+/// The picture to fetch for a post being read: the first one it offers, and not that
+/// either while it's marked and a person hasn't asked yet (1.7).
+fn first_picture(post: &api::Post, pictures: &model::Pictures) -> Option<String> {
+    if post.over18 && !pictures.revealed(&post.id) {
+        return None;
+    }
+    post.media
+        .shown()
+        .into_iter()
+        .next()?
+        .preview
+        .map(|preview| preview.src.clone())
 }
 
 /// The comments in the order the reading pane shows them, from the rows it made. A

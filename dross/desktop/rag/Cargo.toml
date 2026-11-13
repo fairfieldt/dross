@@ -28,6 +28,8 @@ oscar-text-native = { path = "../text-native", optional = true }
 pulldown-cmark = { path = "../vendor/pulldown-cmark" }
 # The Markdown reader itself, with Rag's own policy.
 oscar-markdown = { path = "../markdown" }
+# What a picture's bytes become, under the same limits as everywhere else.
+oscar-image = { path = "../image" }
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }

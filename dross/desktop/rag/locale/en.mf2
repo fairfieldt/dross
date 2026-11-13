@@ -170,3 +170,28 @@ couldnt_load = {{Couldn't load. Try again.}}
 
 # Reading on, when the list has nothing left that hasn't been read (1.6).
 no_more_unread = {{No more unread posts.}}
+
+# Pictures (1.7). What a picture's place says while its bytes are on their way, and what
+# stands in for one that can't be shown. The `Link` is the word on the link that gives the
+# address, which is also what the dialog that shows it is titled.
+picture_loading = {{Loading picture…}}
+gallery_count = .input {$index :number}
+  .input {$total :number}
+  .match $total
+  * {{{$index} of {$total}}}
+show_picture = {{Show picture}}
+no_picture = {{There's no picture to show.}}
+bad_picture = {{Couldn't read that picture.}}
+video = {{Video}}
+
+# The words that give an address, and what the small dialog that shows one says on its
+# buttons (1.7).
+link = {{Link}}
+copy = {{Copy}}
+close = {{Close}}
+
+# The picture window (1.7). It is named for the post the picture came from, which is what a
+# person has to go by when more than one is open.
+picture_title = {{{$post}}}
+previous = {{Previous}}
+next = {{Next}}

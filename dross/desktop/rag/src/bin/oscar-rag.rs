@@ -27,7 +27,7 @@ use oscar_rag::{
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_tls::{MaybeTls, TlsConnector};
-use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui::{AnyWindow, Event, Ui, UiOptions};
 use oscar_ui_native::{Waker, WindowBackend, preferences};
 
 /// Unix time at boot, from `epoch`. Nothing is said about age without it (2.5).
@@ -147,22 +147,50 @@ fn main(bootstrap: Handle) -> i32 {
     send(&mut app, &net);
     let _ = ui.frame();
     println!("rag: ready");
+    // A picture a person clicked is a window of its own, and stays open beside this one (1.7).
+    let mut picture: Option<Ui<WindowBackend>> = None;
+    let mut waiter = AnyWindow::new();
     loop {
-        let event = match ui.wait(sys::clock() + 50_000_000) {
-            Ok(event) => event,
-            Err(_) => break,
+        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
+        open.push(&mut ui);
+        open.extend(picture.as_mut());
+        let (from, event) = match waiter.wait(&mut open, sys::clock() + 50_000_000) {
+            Ok(answer) => answer,
+            // A picture window that's gone is one the person closed.
+            Err((1, _)) => (1, Event::CloseRequested),
+            Err((_, why)) => {
+                println!("rag: lost the window server: {why:?}");
+                return 1;
+            }
         };
-        match event {
-            Event::Woken => {
-                let answers: Vec<_> = arrivals.try_iter().collect();
-                for reply in answers {
-                    app.news(&mut ui, reply);
+        drop(open);
+        if event == Event::Woken {
+            let mut came = false;
+            for reply in arrivals.try_iter() {
+                app.news(&mut ui, reply);
+                came = true;
+            }
+            // What came is what the picture window has been waiting to show (1.7).
+            if came {
+                if let Some(window) = picture.as_mut() {
+                    app.picture_refresh(window);
                 }
             }
-            Event::CloseRequested => {
-                app.closed = true;
+        } else if from == 1 {
+            if let Some(window) = picture.as_mut() {
+                app.picture_event(window, event);
             }
-            event => app.handle(&mut ui, event),
+        } else if event == Event::CloseRequested {
+            app.closed = true;
+        } else {
+            app.handle(&mut ui, event);
+        }
+        // Opening and closing the picture window is the driver's, because it's a window.
+        if let Some(at) = app.take_picture() {
+            picture = app.open_picture(&mut ui, at);
+        }
+        if app.take_close_picture() {
+            picture = None;
         }
         send(&mut app, &net);
         if app.closed {

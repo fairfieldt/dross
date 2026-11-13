@@ -172,8 +172,22 @@ fn said(request: &Request) -> (u16, Vec<u8>) {
             parent: Some(_), ..
         } => (200, json(&branch())),
         Request::More { .. } => (200, body("more.json")),
+        // A picture is its bytes, and this one has three: a picture, something that isn't,
+        // and whatever else is asked for (1.7).
+        Request::Picture { url } => (200, picture(url)),
         _ => (204, Vec::new()),
     }
+}
+
+/// The bytes of a fixture picture, by the address it's asked for.
+fn picture(url: &str) -> Vec<u8> {
+    let name = if url.ends_with("not-a-picture.jpg") {
+        "picture-bad.bin"
+    } else {
+        "picture.png"
+    };
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    fs::read(format!("{path}{name}")).expect("the fixture picture is there")
 }
 
 // What the fake server answers a `more` request with, when it isn't answering (1.6).
@@ -202,21 +216,51 @@ fn branch() -> Value {
     answer
 }
 
+// What the fake server answers the next thread with, in place of what the listing says
+// the post carries. For the tests that read a post with a picture, a marked one, or a
+// gallery — which is none of the posts the list has (1.7).
+thread_local! {
+    static MEDIA: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The next thread answered has this `media`, is `marked` over 18, and is of that kind.
+fn carrying(media: Value, marked: bool) {
+    MEDIA.with(|held| *held.borrow_mut() = Some(json!({"media": media, "marked": marked})));
+}
+
+/// One of the fixture's pictures, at the size qoi would offer it.
+fn preview(at: &str, width: u32, height: u32) -> Value {
+    json!({
+        "kind": "image", "src": "https://i.redd.it/wherever.jpg",
+        "preview": {"src": at, "width": width, "height": height},
+    })
+}
+
 /// The fixture thread, as the answer for the post that was asked for. The words are the
-/// fixture's; which post it belongs to is the request's.
+/// fixture's; which post it belongs to, and what it carries, are the request's.
 fn thread_for(group: &str, link: &str) -> Value {
     let mut thread = fixture("thread.json");
     let id = format!("t3_{link}");
-    let titled = listing_posts()
+    let asked = listing_posts()
         .into_iter()
-        .find(|post| post["id"] == json!(id))
-        .map(|post| post["title"].clone());
+        .find(|post| post["id"] == json!(id));
     let post = &mut thread["post"];
     post["id"] = json!(id);
     post["link_id"] = json!(link);
     post["sub"] = json!(group);
-    if let Some(title) = titled {
-        post["title"] = title;
+    // The same post, said the same way: its title, where it leads, and what it carries.
+    if let Some(found) = asked {
+        for field in ["title", "media", "hint", "domain", "url", "over18"] {
+            if found[field] != Value::Null {
+                post[field] = found[field].clone();
+            }
+        }
+    }
+    if let Some(said) = MEDIA.with(|held| held.borrow().clone()) {
+        post["media"] = said["media"].clone();
+        post["hint"] = said["media"]["kind"].clone();
+        post["over18"] = json!(said["marked"].as_bool().unwrap_or(false));
+        MEDIA.with(|held| *held.borrow_mut() = None);
     }
     thread
 }
@@ -718,6 +762,28 @@ fn place(ui: &mut Ui<Headless>) -> (u32, u32) {
     (here.parse().unwrap(), all.parse().unwrap())
 }
 
+/// Clicks a point in the reading pane, given in the document's own heights.
+fn click_reading(ui: &mut Ui<Headless>, app: &mut App, x: i32, y: i32) {
+    let id = app.reading();
+    let where_ = ui
+        .describe()
+        .into_iter()
+        .find(|info| info.id == AnyId::from(id))
+        .expect("the reading pane is described")
+        .rect;
+    ui.input(Input::Pointer {
+        x: where_.x + x,
+        y: where_.y + y,
+        down: true,
+    });
+    ui.input(Input::Pointer {
+        x: where_.x + x,
+        y: where_.y + y,
+        down: false,
+    });
+    settle(ui, app);
+}
+
 /// Clicks the words a person would click, in the reading pane.
 fn click_words(ui: &mut Ui<Headless>, app: &mut App, needle: &str) {
     let id = app.reading();
@@ -725,17 +791,7 @@ fn click_words(ui: &mut Ui<Headless>, app: &mut App, needle: &str) {
         .get(id)
         .and_then(|document| document.text_rect(needle))
         .unwrap_or_else(|| panic!("'{needle}' is on the page: {}", reading(ui).join(" / ")));
-    let where_ = ui
-        .describe()
-        .into_iter()
-        .find(|info| info.id == AnyId::from(id))
-        .expect("the reading pane is described")
-        .rect;
-    let x = where_.x + at.x + at.w as i32 / 2;
-    let y = where_.y + at.y + at.h as i32 / 2;
-    ui.input(Input::Pointer { x, y, down: true });
-    ui.input(Input::Pointer { x, y, down: false });
-    settle(ui, app);
+    click_reading(ui, app, at.x + at.w as i32 / 2, at.y + at.h as i32 / 2);
 }
 
 /// Gives the reading pane the keyboard, which is where the single keys are asked (1.9).
@@ -970,4 +1026,297 @@ fn the_sort_link_names_the_other_sorts_and_asks_again() {
         "{asked:?}"
     );
     assert!(says(&mut ui, "Comments, sorted by Top"));
+}
+
+// --- pictures, galleries and addresses (1.7) ---
+
+/// What the fake qoi would answer, as an answer.
+fn from_server(request: &Request) -> Answer {
+    let (status, body) = said(request);
+    interpret(request, status, &body)
+}
+
+/// Takes what the window is asking for, answers each one with `said`, and says what those
+/// were. `server` answers everything at once; a picture's answer comes after the thread's
+/// and is told apart from it, which is what this is for (1.7).
+fn answering(
+    ui: &mut Ui<Headless>,
+    app: &mut App,
+    said: impl Fn(&Request) -> Answer,
+) -> Vec<Request> {
+    let jobs = app.take_jobs();
+    let asked: Vec<Request> = jobs.iter().map(|job| job.request.clone()).collect();
+    for job in jobs {
+        let answer = said(&job.request);
+        app.news(
+            ui,
+            Reply {
+                id: job.id,
+                generation: job.generation,
+                answer,
+            },
+        );
+    }
+    settle(ui, app);
+    asked
+}
+
+/// A post carrying `media`, marked over 18 or not, opened and read as far as its comments (1.7).
+fn reading_a_post(media: Value, marked: bool) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = posts_at(HEIGHT);
+    carrying(media, marked);
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Comments { .. }]),
+        "{asked:?}"
+    );
+    (ui, app)
+}
+
+/// Where a picture's place is, from the words that say what's on its way: they are written
+/// in the room the picture will take, which is where a person finds it to click (1.7).
+fn picture_place(ui: &mut Ui<Headless>, app: &App) -> (i32, i32) {
+    let at = ui
+        .get(app.reading())
+        .and_then(|document| document.text_rect("Loading picture…"))
+        .expect("a picture's place says what's on its way");
+    (at.x + 4, at.y + 60)
+}
+
+/// Three pictures, the way qoi says a gallery does (1.7).
+fn gallery() -> Value {
+    let item = |at: &str| {
+        json!({
+            "kind": "image",
+            "src": format!("https://i.redd.it/{at}.jpg"),
+            "preview": {
+                "src": format!("https://preview.redd.it/{at}.jpg"),
+                "width": 800, "height": 600,
+            },
+        })
+    };
+    json!({"kind": "gallery", "items": [item("g0"), item("g1"), item("g2")]})
+}
+
+#[test]
+fn a_list_never_asks_for_a_picture() {
+    // The front page here has a link post with a preview and an image post, and a picture
+    // is not a thing a row shows (1.5).
+    let (mut ui, mut app) = posts_at(HEIGHT);
+    assert!(pending(&mut app).is_empty());
+    use_row(&mut ui, &mut app, "Posts", "Load more posts");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(asked.as_slice(), [Request::Listing { .. }]),
+        "{asked:?}"
+    );
+    assert_eq!(posts(&mut ui), 6);
+    assert!(
+        pending(&mut app).is_empty(),
+        "paging a list asked for a picture"
+    );
+}
+
+#[test]
+fn a_picture_post_asks_for_its_picture_once_and_shows_it() {
+    let (mut ui, mut app) = posts_at(HEIGHT);
+    // The image post the list has, at the size qoi offers it.
+    use_row(&mut ui, &mut app, "Posts", "Two days with the D700");
+    // Its place says what's on its way before anything is answered (1.7).
+    assert!(
+        says(&mut ui, "Loading picture…"),
+        "{}",
+        reading(&mut ui).join(" / ")
+    );
+    // The picture is asked for with the thread, and once: it's the post being read, so
+    // it's fetched as soon as it is (1.7).
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(),
+            [Request::Comments { .. }, Request::Picture { url }]
+            if url == "https://preview.redd.it/z3.jpg"),
+        "{asked:?}"
+    );
+    // The bytes came, so the words that stood in its place are gone (1.7).
+    assert!(
+        !says(&mut ui, "Loading picture…"),
+        "{}",
+        reading(&mut ui).join(" / ")
+    );
+    // And it isn't asked for again.
+    assert!(pending(&mut app).is_empty());
+}
+
+#[test]
+fn a_marked_post_asks_for_nothing_until_its_picture_is_asked_for() {
+    let (mut ui, mut app) = reading_a_post(
+        preview("https://preview.redd.it/marked.jpg", 640, 480),
+        true,
+    );
+    // Nothing fetched, nothing shown in its place: only the row that asks (1.7).
+    assert!(
+        pending(&mut app).is_empty(),
+        "a marked post fetched a picture"
+    );
+    assert!(!says(&mut ui, "Loading picture…"));
+    assert!(says(&mut ui, "Show picture"));
+    click_words(&mut ui, &mut app, "Show picture");
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Picture { url }] if url.ends_with("marked.jpg")),
+        "{asked:?}"
+    );
+    assert!(!says(&mut ui, "Show picture"), "and it stays shown");
+    // That holds for the session: leaving the post and coming back asks for nothing and
+    // shows the row again no more (1.7).
+    use_row(&mut ui, &mut app, "Posts", "A parser in 400 lines");
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Comments { .. }]),
+        "{asked:?}"
+    );
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    assert!(
+        pending(&mut app).is_empty(),
+        "coming back asked for a picture again"
+    );
+    assert!(!says(&mut ui, "Show picture"));
+}
+
+#[test]
+fn a_picture_that_can_not_be_shown_says_why_and_gives_the_address() {
+    // Bytes that aren't a picture this can read.
+    let (mut ui, mut app) = reading_a_post(
+        preview("https://preview.redd.it/not-a-picture.jpg", 640, 480),
+        false,
+    );
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Picture { url }] if url.ends_with("not-a-picture.jpg")),
+        "{asked:?}"
+    );
+    assert!(says(&mut ui, "Couldn't read that picture. Link"));
+    // A body too big to take at all, which is never a picture's bytes.
+    let (mut ui, mut app) =
+        reading_a_post(preview("https://preview.redd.it/huge.jpg", 640, 480), false);
+    let asked = answering(&mut ui, &mut app, |_| Answer::Failed(Failure::TooBig));
+    assert!(
+        matches!(asked.as_slice(), [Request::Picture { url }] if url.ends_with("huge.jpg")),
+        "{asked:?}"
+    );
+    assert!(says(&mut ui, "The server sent something unreadable. Link"));
+    // Neither is asked for a second time.
+    assert!(pending(&mut app).is_empty());
+}
+
+#[test]
+fn the_link_dialog_shows_the_address_and_not_the_words() {
+    let (mut ui, mut app) = reading_a_post(
+        preview("https://preview.redd.it/not-a-picture.jpg", 640, 480),
+        false,
+    );
+    answering(&mut ui, &mut app, from_server);
+    click_words(&mut ui, &mut app, "Link");
+    let link = app.link().expect("the Link dialog is open");
+    // The whole address, which is what a link is for; the word it was written with is not
+    // what it shows, so it can't say it leads somewhere else (1.7).
+    let shown = ui
+        .get(link.field())
+        .map(|field| field.text())
+        .unwrap_or_default();
+    assert_eq!(shown, "https://preview.redd.it/not-a-picture.jpg");
+    // Copy puts that on the clipboard, and leaves the dialog open to be read.
+    let copy = link.copy();
+    app.handle(&mut ui, Event::Activated(copy));
+    settle(&mut ui, &mut app);
+    assert_eq!(
+        ui.dialog_window()
+            .map(|dialog| dialog.clipboard().to_string())
+            .as_deref(),
+        Some("https://preview.redd.it/not-a-picture.jpg"),
+        "Copy put something else on the clipboard"
+    );
+    assert!(app.link().is_some(), "Copy is not Close");
+    // Escape closes it. Its keys come to the dialog's own window, which the window under
+    // it runs; the close box and its Close button end it the same way (1.7).
+    ui.dialog_window()
+        .expect("the dialog is a window of its own")
+        .input(Input::press(Key::Escape, Mods::default()));
+    settle(&mut ui, &mut app);
+    assert!(app.link().is_none(), "Escape left it open");
+}
+
+#[test]
+fn clicking_a_picture_opens_a_window_that_steps_one_at_a_time() {
+    // A tall window, so that the whole of the post is on the page to be clicked (1.3).
+    let (mut ui, mut app) = posts_at(1_200);
+    carrying(gallery(), false);
+    use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
+    answering(&mut ui, &mut app, from_server);
+    // Of the three, the first is asked for, and only the first (1.7).
+    let place = picture_place(&mut ui, &app);
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Picture { url }] if url.ends_with("g0.jpg")),
+        "{asked:?}"
+    );
+    assert!(says(&mut ui, "1 of 3"));
+    // Clicking the picture opens a window on the one that was clicked (1.7).
+    click_reading(&mut ui, &mut app, place.0, place.1);
+    let at = app
+        .take_picture()
+        .expect("clicking the picture asks for its window");
+    assert_eq!(at, 0, "the one that was clicked is the first");
+    let mut child = app
+        .open_picture(&mut ui, at)
+        .expect("the picture window opens");
+    child.frame().unwrap();
+    // The one it shows is already here, so it asks for nothing.
+    assert!(pending(&mut app).is_empty());
+    // Right steps to the next, and asks for that one alone (1.7).
+    app.picture_event(
+        &mut child,
+        Event::UnhandledKey {
+            key: Key::Right,
+            mods: Mods::default(),
+        },
+    );
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Picture { url }] if url.ends_with("g1.jpg")),
+        "{asked:?}"
+    );
+    app.picture_refresh(&mut child);
+    // Left goes back to the one that's already here, and asks for nothing.
+    app.picture_event(
+        &mut child,
+        Event::UnhandledKey {
+            key: Key::Left,
+            mods: Mods::default(),
+        },
+    );
+    assert!(
+        pending(&mut app).is_empty(),
+        "stepping back to a picture it has asked for it again"
+    );
+    // At the first there's nothing to go back to; the window stays on it (1.7).
+    app.picture_event(
+        &mut child,
+        Event::UnhandledKey {
+            key: Key::Left,
+            mods: Mods::default(),
+        },
+    );
+    assert!(pending(&mut app).is_empty());
+    // Escape ends it, and the window is dropped.
+    app.picture_event(
+        &mut child,
+        Event::UnhandledKey {
+            key: Key::Escape,
+            mods: Mods::default(),
+        },
+    );
+    assert!(app.take_close_picture(), "Escape didn't close it");
+    assert!(!app.take_close_picture(), "and it's said once");
 }

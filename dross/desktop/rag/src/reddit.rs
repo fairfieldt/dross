@@ -43,6 +43,13 @@ const MAX_NAME: usize = 32;
 /// Nothing inside code, a link or raw HTML is touched: a group named in a command is a
 /// group named in a command, and a link already says where it leads.
 pub fn text(source: &str, id: &str, intl: &Intl) -> Text {
+    text_open(source, id, intl, &|_| false)
+}
+
+/// The same, with the spoilers a person has already opened written as what they hide, in
+/// place of the link that says `Spoiler` (1.7). `open` is asked by which spoiler it is
+/// among the ones in these words, which is the `N` of the address the link would have had.
+pub fn text_open(source: &str, id: &str, intl: &Intl, open: &dyn Fn(usize) -> bool) -> Text {
     let mut out = Text::default();
     let mut from = 0;
     for own in own(source) {
@@ -50,11 +57,11 @@ pub fn text(source: &str, id: &str, intl: &Intl) -> Text {
         if own.start < from || own.end > source.len() || own.start >= own.end {
             continue;
         }
-        marks(&source[from..own.start], id, intl, &mut out);
+        marks(&source[from..own.start], id, intl, open, &mut out);
         out.source.push_str(&source[own.clone()]);
         from = own.end;
     }
-    marks(&source[from..], id, intl, &mut out);
+    marks(&source[from..], id, intl, open, &mut out);
     out
 }
 
@@ -110,7 +117,7 @@ impl Mark {
 }
 
 /// The marks in one run of text that is none of those things.
-fn marks(text: &str, id: &str, intl: &Intl, out: &mut Text) {
+fn marks(text: &str, id: &str, intl: &Intl, open: &dyn Fn(usize) -> bool, out: &mut Text) {
     let bytes = text.as_bytes();
     // What's been read with nothing to say about it.
     let mut plain = 0;
@@ -129,15 +136,21 @@ fn marks(text: &str, id: &str, intl: &Intl, out: &mut Text) {
         out.source.push_str(&text[plain..at]);
         match mark.kind {
             // `^word` and `^(several words)`: the words, and no caret (1.7).
-            None if bytes[at] == b'^' => marks(mark.held(text), id, intl, out),
-            // `>!hidden!<`: a link that says `Spoiler`, and the words kept for it.
+            None if bytes[at] == b'^' => marks(mark.held(text), id, intl, open, out),
+            // `>!hidden!<`: a link that says `Spoiler`, and the words kept for it; once
+            // opened, the words in its place (1.7).
             None => {
                 let at = out.hidden.len();
-                out.hidden.push(mark.held(text).to_string());
-                out.source.push_str(&written(
-                    &intl.format(&m::spoiler()),
-                    &format!("rag:spoiler/{id}/{at}"),
-                ));
+                let held = mark.held(text).to_string();
+                if open(at) {
+                    out.source.push_str(&held);
+                } else {
+                    out.hidden.push(held);
+                    out.source.push_str(&written(
+                        &intl.format(&m::spoiler()),
+                        &format!("rag:spoiler/{id}/{at}"),
+                    ));
+                }
             }
             // A bare `r/name` or `u/name`: a link that opens it in Rag. The words are
             // what was written, so a `/` a person typed is still there.

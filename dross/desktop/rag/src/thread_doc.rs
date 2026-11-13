@@ -7,16 +7,18 @@
 
 use crate::{
     age,
-    api::{Distinguished, Node, Post, Thing},
+    api::{Distinguished, Kind, Node, Post, Shown, Thing},
     m,
-    model::{Path, Thread},
+    model::{self, Path, Thread},
     read::Read,
     reddit,
     request::CommentSort,
 };
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -25,13 +27,20 @@ use oscar_intl::Intl;
 use oscar_text::{Span, clean};
 use oscar_ui::{
     Theme,
-    widgets::{Block, BlockRow, Section},
+    widgets::{Block, BlockRow, Picture, Section, fit},
 };
 
 /// Past this depth a comment stays where it is, and its line says whose it answers (1.6).
 pub const DEEPEST: u32 = 6;
 /// The room around the reading pane's text (1.6).
 pub const PADDING: u32 = 16;
+/// The tallest a picture is shown, however tall it is (1.7).
+pub const TALLEST: u32 = 480;
+/// The largest picture qoi offers (2.2). A document is given this as its picture bounds: a
+/// picture is never drawn larger than it is, so this only lets it be larger than a thumbnail.
+pub const WIDEST: u32 = 960;
+/// What the row in a marked post's place is, and what its activation says (1.7).
+pub const SHOW: &str = "show-picture";
 /// The title (1.6).
 const TITLE: u32 = 18;
 /// What a comment's author line is said with, and what a heading is said with.
@@ -65,6 +74,24 @@ pub struct Ctx<'a> {
     /// the beginning and the end, dropping the middle (1.6). Only the window knows how
     /// wide the reading pane is.
     pub cut: &'a dyn Fn(&str) -> String,
+    /// How wide the reading pane's text is, in pixels: what a picture is scaled to fit, and
+    /// the width a place is kept for one that hasn't arrived (1.7). Zero before the first
+    /// frame, when there is nothing to measure against.
+    pub text_width: u32,
+    /// What's been asked about this post's pictures, and what's been decoded of them (1.7).
+    pub media: Media<'a>,
+    /// The passages a person has opened, which are shown as what they hide (1.7).
+    pub spoilers: &'a model::Spoilers,
+}
+
+/// What the window knows about the pictures of the post being read (1.7). The model keeps
+/// what has been asked; the decoded ones are in the picture cache, which the window holds and
+/// the picture window shares.
+pub struct Media<'a> {
+    pub asked: &'a model::Pictures,
+    /// The pictures already decoded, by the address they were asked for. Only what is here
+    /// can be shown; the window looks these up before it asks for a document.
+    pub decoded: &'a BTreeMap<String, Arc<Picture>>,
 }
 
 /// Every section of the reading pane, top to bottom (1.6).
@@ -110,6 +137,7 @@ pub fn post(thread: &Thread, ctx: &Ctx) -> Section {
     }];
     blocks.extend(header(post, ctx));
     blocks.extend(markdown(&post.selftext, &post.id, ctx));
+    blocks.extend(media(post, ctx));
     // What the listing already had is shown at once, with the words that say the rest
     // is coming (1.6).
     if thread.state == crate::model::ThreadState::Part {
@@ -186,6 +214,120 @@ fn header(post: &Post, ctx: &Ctx) -> Vec<Block> {
         return out;
     }
     lines.iter().map(|line| panel(line, ctx)).collect()
+}
+
+/// What the post carries with its words (1.7): a picture, a gallery's first, or the still of
+/// a video. Nothing here fetches anything; it says what is there and what to ask for.
+fn media(post: &Post, ctx: &Ctx) -> Vec<Block> {
+    let offered = post.media.shown();
+    if offered.is_empty() {
+        return Vec::new();
+    }
+    // For a post marked over 18 nothing is fetched or shown until a person asks, and then
+    // that holds for the session (1.7).
+    if post.over18 && !ctx.media.asked.revealed(&post.id) {
+        let mut line = Line::new(ctx.theme.link);
+        line.word(&ctx.intl.format(&m::show_picture()), None, false);
+        let mut block = line.block();
+        block.row = Some(BlockRow {
+            key: SHOW.to_string(),
+            open: None,
+        });
+        return vec![block];
+    }
+    let mut out = picture(offered[0], ctx);
+    // A gallery shows its first picture and says which of them that is. The rest are
+    // fetched only when shown, which is in the picture window (1.7).
+    if offered.len() > 1 {
+        let mut line = Line::new(ctx.theme.detail_ink);
+        line.word(
+            &ctx.intl.format(&m::gallery_count(1, offered.len() as i64)),
+            None,
+            false,
+        );
+        out.push(caption(&line, ctx));
+    }
+    // A video, an embed, or something hosted somewhere qoi won't fetch: the still, a line
+    // saying what it is, and a link to it. Rag plays nothing (1.7).
+    if matches!(post.kind, Kind::Video | Kind::Embed | Kind::External) {
+        let mut line = Line::new(ctx.theme.detail_ink);
+        // What it is. qoi's `media` has no provider's name in it, so a video says `Video`
+        // and anything else says where it comes from, which is the only thing there that
+        // names one; what's wanted from qoi is written down in the README.
+        match post.kind {
+            Kind::Video => line.word(&ctx.intl.format(&m::video()), None, false),
+            _ => line.word(&post.domain, None, false),
+        }
+        line.gap();
+        // The post's own address, which is where this can be watched. Rag plays nothing.
+        line.lead(
+            &ctx.intl.format(&m::link()),
+            post.url.as_deref().unwrap_or(&post.permalink),
+            ctx.theme.link,
+        );
+        out.push(caption(&line, ctx));
+    }
+    out
+}
+
+/// One picture: its place while its bytes are on their way, the picture itself, or the words
+/// that say why there isn't one (1.7).
+fn picture(offered: Shown<'_>, ctx: &Ctx) -> Vec<Block> {
+    let Some(preview) = offered.preview else {
+        // There's nothing to fetch. Say so, and give the address it would have come from.
+        let mut line = Line::new(ctx.theme.detail_ink);
+        line.word(&ctx.intl.format(&m::no_picture()), None, false);
+        if let Some(to) = offered.address() {
+            give(&mut line, to, ctx);
+        }
+        return vec![caption(&line, ctx)];
+    };
+    let why = match ctx.media.asked.state(&preview.src) {
+        // Nothing asked for yet, or it's on its way: the picture's place, at the size it
+        // will take, so that the text below it doesn't move when it arrives (1.7).
+        None | Some(model::Asked::Asking) => {
+            let room = ctx.text_width.saturating_sub(2).max(1);
+            let (_, tall) = fit(preview.width, preview.height, room, TALLEST);
+            return vec![Block {
+                text: ctx.intl.format(&m::picture_loading()),
+                min_height: tall,
+                ..Block::default()
+            }];
+        }
+        Some(model::Asked::Failed(why)) => crate::rows::words(&why, ctx.intl),
+        // The bytes came and aren't a picture this can read.
+        Some(model::Asked::Got) => match ctx.media.decoded.get(&preview.src).cloned() {
+            Some(picture) => {
+                return vec![Block {
+                    image: Some(picture),
+                    image_key: Some(preview.src.clone()),
+                    ..Block::default()
+                }];
+            }
+            None => ctx.intl.format(&m::bad_picture()),
+        },
+    };
+    // A line with the reason, and a link to the picture itself (1.7).
+    let mut line = Line::new(ctx.theme.detail_ink);
+    line.word(&why, None, false);
+    if let Some(to) = offered.address() {
+        give(&mut line, to, ctx);
+    }
+    vec![caption(&line, ctx)]
+}
+
+/// The word that gives an address, for the one thing still to be done with it (1.7).
+fn give(line: &mut Line, to: &str, ctx: &Ctx) {
+    line.space();
+    line.lead(&ctx.intl.format(&m::link()), to, ctx.theme.link);
+}
+
+/// A line under a picture: what it is, which one it is, or why it isn't there (1.7).
+fn caption(line: &Line, ctx: &Ctx) -> Block {
+    let mut block = line.block();
+    block.color = Some(ctx.theme.detail_ink);
+    block.size = Some(ctx.theme.text_size.saturating_sub(SMALLER));
+    block
 }
 
 /// The rule, the heading and the sort the comments are in (1.6).
@@ -343,7 +485,8 @@ fn markdown(source: &str, id: &str, ctx: &Ctx) -> Vec<Block> {
     if source.trim().is_empty() {
         return Vec::new();
     }
-    let words = reddit::text(source, id, ctx.intl);
+    // What a person has opened stays open: the words are written where the link was (1.7).
+    let words = reddit::text_open(source, id, ctx.intl, &|at| ctx.spoilers.shown(id, at));
     let theme = ctx.theme;
     oscar_markdown::blocks(
         &words.source,

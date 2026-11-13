@@ -7,6 +7,7 @@
 use alloc::{
     boxed::Box,
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 use serde_json::Value;
@@ -340,6 +341,42 @@ impl Media {
     /// Nothing to show. A line with the reason and a link to `src` is what 1.7 asks for.
     pub fn has_picture(&self) -> bool {
         self.preview.is_some() || self.items.iter().any(|item| item.preview.is_some())
+    }
+
+    /// The pictures the post offers, in the order they are (1.7). A gallery's are its items;
+    /// anything else that carries one has the single preview. A text or link post offers none:
+    /// what it leads to is already in the header.
+    pub fn shown(&self) -> Vec<Shown<'_>> {
+        match self.kind {
+            Kind::Text | Kind::Link => Vec::new(),
+            Kind::Gallery => self
+                .items
+                .iter()
+                .map(|item| Shown {
+                    preview: item.preview.as_ref(),
+                    src: item.src.as_deref(),
+                })
+                .collect(),
+            _ => vec![Shown {
+                preview: self.preview.as_ref(),
+                src: self.src.as_deref(),
+            }],
+        }
+    }
+}
+
+/// One picture a post offers: what to ask qoi for, and what to give the person when there
+/// isn't one (2.2: `preview` is the only thing fetched, `src` is only ever a link).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown<'a> {
+    pub preview: Option<&'a Preview>,
+    pub src: Option<&'a str>,
+}
+impl Shown<'_> {
+    /// The address to link to when the picture can't be shown: the preview's when there is
+    /// one, since that's what was asked for, and the source otherwise.
+    pub fn address(&self) -> Option<&str> {
+        self.preview.map(|p| p.src.as_str()).or(self.src)
     }
 }
 

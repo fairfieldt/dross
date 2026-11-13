@@ -13,6 +13,7 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec,
@@ -1086,6 +1087,91 @@ fn count_replies(node: &Node) -> u64 {
         .sum()
 }
 
+/// Where one picture got to (1.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// Its bytes are on their way.
+    Asking,
+    /// They came. Whether they make a picture is for the window to find out; this only says
+    /// there is nothing more to ask.
+    Got,
+    /// Asking didn't work. Its words are 1.11's.
+    Failed(Failure),
+}
+
+/// What has been asked about the pictures posts offer (1.7).
+///
+/// It is keyed by the address qoi is asked for rather than by the post, because the same
+/// picture is reached from a thread and from its own picture window and the ask is the same
+/// one either way. Nothing is retried here: a picture that failed stays failed, and asking
+/// again is the person's doing, not Rag's (2.4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pictures {
+    asked: BTreeMap<String, Asked>,
+    /// The posts whose picture a person asked to see, which holds for the session (1.7).
+    revealed: BTreeSet<String>,
+}
+impl Pictures {
+    /// Where one got to, when anything is known about it.
+    pub fn state(&self, url: &str) -> Option<Asked> {
+        self.asked.get(url).cloned()
+    }
+
+    /// Whether qoi should be asked for it: only what nothing is known about, and never the
+    /// same address twice. Says whether it should, so the caller doesn't ask twice.
+    pub fn ask(&mut self, url: &str) -> bool {
+        match self.asked.get(url) {
+            Some(_) => false,
+            None => {
+                self.asked.insert(url.into(), Asked::Asking);
+                true
+            }
+        }
+    }
+
+    /// Its bytes came.
+    pub fn got(&mut self, url: &str) {
+        self.asked.insert(url.into(), Asked::Got);
+    }
+
+    /// Asking didn't work.
+    pub fn failed(&mut self, url: &str, why: Failure) {
+        self.asked.insert(url.into(), Asked::Failed(why));
+    }
+
+    /// That a person asked to see a marked post's picture, for the rest of the session (1.7).
+    pub fn reveal(&mut self, post: &str) {
+        self.revealed.insert(post.into());
+    }
+
+    /// Whether its picture may be fetched and shown.
+    pub fn revealed(&self, post: &str) -> bool {
+        self.revealed.contains(post)
+    }
+}
+
+/// The passages a post or comment hides behind a `Spoiler`, opened by a person (1.7).
+///
+/// It is keyed by the thing the words belong to and which hidden passage of it this is, as
+/// `reddit` numbers them when it writes the link — the same pair the address carries.
+/// Opening one is for the session: a passage that was read doesn't hide itself again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spoilers {
+    open: BTreeSet<(String, usize)>,
+}
+impl Spoilers {
+    /// That a person opened one. Says whether that was new, so that nothing is rebuilt for
+    /// a passage that was already showing.
+    pub fn open(&mut self, id: &str, at: usize) -> bool {
+        self.open.insert((id.into(), at))
+    }
+
+    /// Whether its words are showing.
+    pub fn shown(&self, id: &str, at: usize) -> bool {
+        self.open.contains(&(id.into(), at))
+    }
+}
+
 /// What is shown, and what is remembered: the whole of it that isn't a control.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
@@ -1093,6 +1179,10 @@ pub struct Model {
     pub list: Option<List>,
     pub thread: Option<Thread>,
     pub read: Read,
+    /// What has been asked about the pictures of the posts read this session (1.7).
+    pub pictures: Pictures,
+    /// The hidden passages a person has opened (1.7).
+    pub spoilers: Spoilers,
     /// The next generation for either pane. Each bumps it when the user moves, so that
     /// an answer to where they were is dropped (2.4).
     generation: u64,
