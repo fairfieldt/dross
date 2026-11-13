@@ -387,7 +387,7 @@ fn deny_diagnostic_actual_caller_remains_begin_check_then_cached_only() {
 #[test]
 fn bootstrap_and_finish_use_the_tested_mode_policy_and_terminal_before_cached_diagnostics() {
     let native=include_str!("native.rs");
-    assert!(native.contains("\"mode\" => link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some()"));
+    assert!(native.contains("\"mode\" => value == \"wifi\" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some()"));
     assert!(native.contains("self.mode.topology()"));
     assert!(native.contains("self.mode.passive1()"));
     let observer=include_str!("native_progress.rs");
