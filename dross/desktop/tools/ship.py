@@ -62,6 +62,9 @@ def tables(arch):
         'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
         'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
     }
+    if arch == 'aarch64':
+        # The M2's compositor, on static Honeykrisp: a native program, as aarch64/apple/desktop.py --windowd-gpu takes it.
+        core['oscar-windowd-gpu'] = (desktop / 'gpu/build-m2.py', dross / 'toolchain/target/build/aarch64-unknown-dross/release')
     unbuilt = {}
     if arch != 'x86_64':
         # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
@@ -71,8 +74,7 @@ def tables(arch):
                           ('oscar-quake-wgpu', 'quake-wgpu/build-native.py builds for x86_64'),
                           ('oscar-quake-session', 'built with oscar-quake-wgpu, for x86_64'),
                           ('oscar-quakeserver', 'quake-wgpu/server/build-musl.sh builds for x86_64'),
-                          ('oscar-python', 'user/python/build.py is run here without its architecture argument'),
-                          ('oscar-windowd-gpu', 'gpu/build-musl.sh builds the Radeon window server, for x86_64')]:
+                          ('oscar-python', 'user/python/build.py is run here without its architecture argument')]:
             unbuilt[name] = why
     return programs, core, musl_env, unbuilt
 
