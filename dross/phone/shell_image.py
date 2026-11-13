@@ -120,8 +120,8 @@ def configuration(board, probe_ms, bluetooth=False):
         'native phone-modemd @locadmin=services ' + ' '.join(MODEM),
         'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
         # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
-        # nothing until something asks for power.
-        *(['native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
+        # nothing until something asks for power. An init service, like the key worker below.
+        *(['service btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
            '@module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 '
            f'%bt-patch-bytes={BT_FIRMWARE["crbtfw21"][1]} %bt-nvm-bytes={BT_FIRMWARE["crnv21"][1]} '
            f'%session-ms={session_ms}'] if bluetooth else []),

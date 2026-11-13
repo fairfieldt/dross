@@ -13,6 +13,14 @@
 //! UART counters and the session's verdict, writes `done` on its `done` channel and exits, so the
 //! session's `reboot` finds the controller idle.
 //!
+//! The phone shell runs it as an init service (dross/DRIVER-RESTART.md). Asked to stop, it ends the
+//! session at once the same way, without `done`, and exits; init starts it again, or the build
+//! `ship.py --restart btd` shipped. A later run registers `bluetooth/control` again on the same
+//! admin connection (the broker replaces the old registration; its clients connect again) and
+//! takes over power profile 8 and the attached UART when Bluetooth is next turned on: the kernel
+//! passes both to it once the old run has gone. Each power-on starts with the power-off byte, so
+//! a controller a crashed run left on is reset.
+//!
 //! Bootstrap: `services`, a broker admin connection on which it registers `bluetooth/control`;
 //! `resource/qcom-bt-power`; `firmware/crbtfw21` and `firmware/crnv21` with their lengths
 //! `%bt-patch-bytes` and `%bt-nvm-bytes`; `%session-ms` (default 12000, inside a boot without a
@@ -49,7 +57,9 @@ use dross_rt::{
     bootstrap::Bootstrap,
     deadline::Duration,
     owned::OwnedHandle,
-    println, sys,
+    println,
+    service::Service as Run,
+    sys,
 };
 use oscar_bluetooth_control::{
     server::Server,
@@ -76,8 +86,9 @@ fn main(handle: Handle) -> i32 {
                 Some(0) => u64::MAX / 4000,
                 asked => asked.unwrap_or(FINITE_MS).min(SESSION_MAX_MS),
             };
-            let code = run(&boot, started, session_ms);
-            if let Some(done) = boot.handle("done") {
+            let (code, stopped) = run(&boot, started, session_ms);
+            // A stop is init's, not the session's end.
+            if let Some(done) = boot.handle("done").filter(|_| !stopped) {
                 let _ = sys::channel_write(done, b"done", &[]);
             }
             code
@@ -91,10 +102,13 @@ fn main(handle: Handle) -> i32 {
     code
 }
 
-fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> i32 {
+/// The exit code, and whether init asked this run to stop.
+fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> (i32, bool) {
+    let supervised = Run::from(boot);
+    let code = |code| (code, false);
     let Some(authority) = boot.handle("resource/qcom-bt-power") else {
         println!("FAIL at power: no resource/qcom-bt-power");
-        return 1;
+        return code(1);
     };
     let (patch, nvm) = match (
         module(boot, "firmware/crbtfw21", "bt-patch-bytes"),
@@ -103,25 +117,27 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> i32 {
         (Ok(p), Ok(m)) => (p, m),
         (Err(e), _) | (_, Err(e)) => {
             println!("FAIL at firmware: {e}");
-            return 1;
+            return code(1);
         }
     };
     // The TLV header's length must cover exactly the module's named length.
     if patch.len() < 4 || (u32::from_le_bytes([patch[0], patch[1], patch[2], patch[3]]) >> 8) as usize + 4 != patch.len() {
         println!("FAIL at firmware: patch length differs from its TLV header");
-        return 1;
+        return code(1);
     }
     // Registered before the controller is touched, so a client can connect while it starts.
     let Some(services) = boot.handle("services") else {
         println!("FAIL at services: no broker admin connection");
-        return 1;
+        return code(1);
     };
     // SAFETY: the bootstrap's handle, used only here.
-    let server = match Server::register(unsafe { OwnedHandle::from_raw(services) }) {
+    let services = unsafe { OwnedHandle::from_raw(services) };
+    let registered = if supervised.start() > 1 { Server::resumed(services) } else { Server::register(services) };
+    let server = match registered {
         Ok(server) => server,
         Err(e) => {
             println!("FAIL at services: bluetooth/control not registered: {e:?}");
-            return 1;
+            return code(1);
         }
     };
     let mut platform = Phone { authority, lease: None, server, at_ready: None };
@@ -132,7 +148,14 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> i32 {
     }
     let end_us = started / 1000 + session_ms * 1000;
     let mut service = Service::new(Radio::new(Files { patch, nvm }, entropy), end_us);
-    while !service.step(&mut platform) {}
+    let mut stopped = false;
+    while !service.step(&mut platform) {
+        if !stopped && supervised.stop_requested() {
+            println!("asked to stop: Bluetooth off");
+            stopped = true;
+            service.end();
+        }
+    }
     let stats = service.radio().stats.clone();
     if stats.denied > 0 {
         println!("denied {} pair and connect requests", stats.denied);
@@ -144,7 +167,7 @@ fn run(boot: &Bootstrap, started: u64, session_ms: u64) -> i32 {
     let counts = platform.lease.and_then(|lease| sys::uart_counters(lease).ok()).map(counters);
     let verdict = service.radio().verdict(counts.map(|c| c[0]), counts.map(|c| c[1]));
     println!("{}", verdict.line());
-    if verdict.passed() { 0 } else { 1 }
+    (if verdict.passed() { 0 } else { 1 }, stopped)
 }
 
 /// The owner's platform on the phone: the hardware, the console, the UART's counters, the
