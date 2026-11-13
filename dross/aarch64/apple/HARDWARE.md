@@ -568,6 +568,15 @@ under the run's primary results.
   INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
   reset and unaffected by a latch clear. Evidence:
   `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
+- [x] Continuous protected playback and the shared audio service. Native171:
+  the recycling custody ring keeps 1,407 contiguous model-gated periods for the
+  planned 120 s (sample clock at most 168µs ahead of nominal, about 1.4 ppm),
+  then the kernel cuts AP88 4.3µs past the deadline. In a second boot a native
+  client streams through audiod v2 (stream, factory and volume-control
+  endpoints, mixed in apple-audio): speaker sense follows the system volume
+  (level 100 → woofer I/V RMS ~169/195, 46 → ~18/20, about −20 dB; mute → noise
+  floor). The user heard the tone on the speakers. Evidence:
+  `audio/continuous-native-2/`, `audio/service-native-2/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
