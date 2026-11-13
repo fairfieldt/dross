@@ -2227,7 +2227,7 @@ def catalog(image_dir, platform):
     import app_catalog
     destination = desktop / f'target/catalog-qemu-{platform}'
     shutil.rmtree(destination, ignore_errors=True)
-    (destination / 'modules').mkdir(parents=True)
+    (destination / 'from-image').mkdir(parents=True)
     run(desktop / 'fonts/fetch.sh')
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -2235,8 +2235,8 @@ def catalog(image_dir, platform):
     shipped = app_catalog.platform(platform, {'browser'} if 'oscar-browser-window' in entries else ())
     modules = [(n, desktop / 'target/x86_64-unknown-none/release' / n) for n in ['oscar-windowd', 'oscar-session']]
     for name in sorted(shipped.programs | {'oscar-launcher', 'apps.conf'}):
-        (destination / 'modules' / name).write_bytes(entries[name])
-        modules.append((name, destination / 'modules' / name))
+        (destination / 'from-image' / name).write_bytes(entries[name])
+        modules.append((name, destination / 'from-image' / name))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     grants = ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs))
     fonts = ' '.join(f'@module/{n}=file/{n}' for n in FONTS)
