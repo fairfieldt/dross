@@ -1,5 +1,5 @@
 //! Bluetooth phone checker (phone/plans/bluetooth.md): one finite stage per
-//! boot, chosen in init.conf with `%btcheck-stage=N`. Only stage 3 is built:
+//! boot, chosen in init.conf with `%btcheck-stage=N`. Stages 3 and 4 are built:
 //!
 //! Stage 3: acquire the Bluetooth power profile 8 (clock votes, the L7A, L17A
 //! and L25A rails, rfclka2) from `resource/qcom-bt-power`; UART_ATTACH; the
@@ -34,6 +34,20 @@
 //! reboot
 //! ```
 //!
+//! Stage 4 is the Bluetooth owner (phone/bt-owner), plan stage 6: the same
+//! power, attach and qca-bt start-up as stage 3; then, instead of bt-host's
+//! bare start-up, bluetooth-control's service over bt-host on the qca-bt link:
+//! power on (the host's start-up and a random static address from the
+//! kernel's entropy), one passive LE-only Discover of 5 s, SetPower(false);
+//! then the same shutdown. Receive only: no scan request, inquiry,
+//! advertising or connection; any other command is refused and fails the run.
+//! It prints the counts only (advertising reports, distinct devices, RSSI
+//! min/median/max over the devices), never an address, name or advertising
+//! data, and ends with `stage 4 PASS` or `stage 4 FAIL at STEP`. With a
+//! `services` handle (a broker admin connection) it also serves
+//! `bluetooth/control` while it runs. init.conf as stage 3's with
+//! `%btcheck-stage=4`.
+//!
 //! Build from `dross/`:
 //! `cargo build --locked --offline --release --manifest-path phone/btcheck/Cargo.toml
 //! --target aarch64-unknown-none`, then `python3 rv64/module.py` on the ELF.
@@ -42,7 +56,12 @@
 extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use bt_host::{Host, HostEvent, hci::PacketType as HciType};
-use dross_rt::{Error, Handle, abi::vm, bootstrap::Bootstrap, println, sys};
+use bt_owner::Env;
+use dross_rt::{Error, Handle, abi::vm, bootstrap::Bootstrap, owned::OwnedHandle, println, sys};
+use oscar_bluetooth_control::{
+    server::Server,
+    service::{Backend, Controller},
+};
 use qca_bt::{
     h4::PacketType,
     link::{Link, LinkError},
@@ -80,7 +99,7 @@ fn now_ms() -> u64 {
 fn main(handle: Handle) -> i32 {
     let code = match Bootstrap::read(handle) {
         Ok(boot) => match boot.value_u64("btcheck-stage") {
-            Some(3) => stage3(&boot),
+            Some(n @ (3 | 4)) => stage(&boot, n),
             Some(n) => {
                 println!("stage {n} is not built");
                 1
@@ -388,32 +407,32 @@ impl Verdict {
     }
 }
 
-fn stage3(boot: &Bootstrap) -> i32 {
+fn stage(boot: &Bootstrap, n: u64) -> i32 {
     let mut v = Verdict { first: None };
     let Some(authority) = boot.handle("resource/qcom-bt-power") else {
-        println!("stage 3 FAIL at power: no resource/qcom-bt-power");
+        println!("stage {n} FAIL at power: no resource/qcom-bt-power");
         return 1;
     };
     let (patch, nvm) = match (
         module(boot, "firmware/crbtfw21", "bt-patch-bytes"),
         module(boot, "firmware/crnv21", "bt-nvm-bytes"),
     ) {
-        (Ok(p), Ok(n)) => (p, n),
+        (Ok(p), Ok(m)) => (p, m),
         (Err(e), _) | (_, Err(e)) => {
-            println!("stage 3 FAIL at firmware: {e}");
+            println!("stage {n} FAIL at firmware: {e}");
             return 1;
         }
     };
     // The TLV header's length must cover exactly the module's named length.
     if patch.len() < 4 || (u32::from_le_bytes([patch[0], patch[1], patch[2], patch[3]]) >> 8) as usize + 4 != patch.len() {
-        println!("stage 3 FAIL at firmware: patch length differs from its TLV header");
+        println!("stage {n} FAIL at firmware: patch length differs from its TLV header");
         return 1;
     }
     let mut nvm: Vec<u8> = nvm.to_vec();
     let lease = match sys::platform_power_acquire(authority) {
         Ok(lease) => lease,
         Err(e) => {
-            println!("stage 3 FAIL at power: {e:?}");
+            println!("stage {n} FAIL at power: {e:?}");
             return 1;
         }
     };
@@ -422,18 +441,20 @@ fn stage3(boot: &Bootstrap) -> i32 {
         Ok(word) if word & ATTACHED_PORT != 0 => {}
         Ok(word) => {
             println!(
-                "stage 3 FAIL at attach: word {word:x} (inventory {}, engine {})",
+                "stage {n} FAIL at attach: word {word:x} (inventory {}, engine {})",
                 if word & PASS != 0 { "ok" } else { "failed" },
                 if word & HANDOFF_OK != 0 { "idle" } else { "refused" }
             );
             return 1;
         }
         Err(e) => {
-            println!("stage 3 FAIL at attach: {e:?}");
+            println!("stage {n} FAIL at attach: {e:?}");
             return 1;
         }
     }
-    let ok = controller(lease, patch, &mut nvm, &mut v);
+    // A broker admin connection, if init.conf grants one: stage 4 then serves bluetooth/control.
+    let services = if n == 4 { boot.handle("services") } else { None };
+    let ok = controller(lease, patch, &mut nvm, &mut v, n, services);
     match sys::uart_counters(lease) {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
@@ -447,11 +468,11 @@ fn stage3(boot: &Bootstrap) -> i32 {
     }
     match (ok, v.first) {
         (true, None) => {
-            println!("stage 3 PASS");
+            println!("stage {n} PASS");
             0
         }
         (_, first) => {
-            println!("stage 3 FAIL at {}", first.unwrap_or("controller"));
+            println!("stage {n} FAIL at {}", first.unwrap_or("controller"));
             1
         }
     }
@@ -471,8 +492,16 @@ fn stage_name(stage: Stage) -> &'static str {
     }
 }
 
-/// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
-fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict) -> bool {
+/// Start-up, then host start-up (stage 3) or the owner (stage 4), shutdown.
+/// False on any failure (recorded in `v`).
+fn controller(
+    lease: Handle,
+    patch: &'static [u8],
+    nvm: &mut [u8],
+    v: &mut Verdict,
+    stage: u64,
+    services: Option<Handle>,
+) -> bool {
     let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(Uart::new(lease), config);
     let begin = now_ms();
@@ -572,7 +601,17 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
     }
     let mut link = s.into_link();
     let mut ready = false;
-    if started {
+    if started && stage == 4 {
+        let mut env = Owner::new(services);
+        let out = bt_owner::run(&mut link, entropy, &mut env, begin * 1000);
+        if out.link.error.is_some() {
+            link.port().print_refusal();
+        }
+        match out.failed {
+            None => ready = true,
+            Some(step) => v.fail(step),
+        }
+    } else if started {
         match host(&mut link, deadline) {
             Ok(()) => {
                 ready = true;
@@ -580,6 +619,8 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
             }
             Err(step) => v.fail(step),
         }
+    }
+    if started {
         let after = sys::uart_counters(lease).ok();
         if after.is_none() || baseline.is_none() || after.map(counters) != baseline.map(counters) {
             println!("UART errors after the baud reply (or counters unread)");
@@ -628,6 +669,50 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
         }
     }
     started && ready && v.first.is_none()
+}
+
+/// Kernel entropy, waiting up to 100 ms for the boot seed.
+fn entropy(out: &mut [u8]) -> bool {
+    let until = now_ms() + 100;
+    loop {
+        match sys::random(out) {
+            Ok(()) => return true,
+            Err(Error::ShouldWait) if now_ms() < until => sys::yield_now(),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Stage 4's side of the owner loop: yield while idle, print, serve
+/// bluetooth/control when a broker connection was granted.
+struct Owner {
+    server: Option<Server>,
+}
+impl Owner {
+    fn new(services: Option<Handle>) -> Self {
+        // SAFETY: the bootstrap's handle, used only here.
+        let server = services.and_then(|h| match Server::register(unsafe { OwnedHandle::from_raw(h) }) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                println!("bluetooth/control not registered: {e:?}");
+                None
+            }
+        });
+        Self { server }
+    }
+}
+impl Env<Uart> for Owner {
+    fn idle(&mut self, _: &mut Uart) {
+        sys::yield_now();
+    }
+    fn line(&mut self, text: &str) {
+        println!("{text}");
+    }
+    fn serve<B: Backend>(&mut self, controller: &mut Controller<B>) {
+        if let Some(server) = &mut self.server {
+            server.poll(controller);
+        }
+    }
 }
 
 /// driver/bt-host start-up over the link: HCI_Reset, Read_Local_Version,

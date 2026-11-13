@@ -37,11 +37,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-bluetooth-control"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+ "dross-rt",
+]
+
+[[package]]
+name = "phone-bt-owner"
+version = "0.1.0"
+dependencies = [
+ "bt-host",
+ "oscar-bluetooth-control",
+ "qca-bt",
+]
+
+[[package]]
 name = "phone-btcheck"
 version = "0.1.0"
 dependencies = [
  "bt-host",
  "dross-rt",
+ "oscar-bluetooth-control",
+ "phone-bt-owner",
  "qca-bt",
 ]
 

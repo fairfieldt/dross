@@ -10,6 +10,8 @@ license = "GPL-2.0-only"
 dross-rt = { path = "../../user/rt" }
 qca-bt = { path = "../../../driver/qca-bt" }
 bt-host = { path = "../../../driver/bt-host" }
+oscar-bluetooth-control = { path = "../../user/bluetooth-control" }
+phone-bt-owner = { path = "../bt-owner" }
 
 [[bin]]
 name = "phone-btcheck"

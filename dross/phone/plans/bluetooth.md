@@ -647,6 +647,17 @@ filter off, 5 s, disable.
 Exit: the done-item-2 line. If the known peer is missing with reports present, the peer is the
 problem; with zero reports in a room that has devices, the radio or its clock is.
 
+Built for image bt-discover-1 (not yet booted): btcheck stage 4, the Bluetooth owner
+(`dross/phone/bt-owner`). After the stage 3 start-up it runs the shared service of
+`dross/user/bluetooth-control` (from the M2 lane, #2051): `HostBackend` over bt-host on the qca-bt
+link, configured for a passive LE-only discovery (`HostBackend::with_discovery`; the default is an
+active scan and an inquiry). Through the service: power on (bt-host's start-up, a random static
+address from the kernel's entropy), one Discover of 5 s, SetPower(false); then the stage 3
+shutdown. The link passes only start-up, event-mask, random-address and passive-scan commands;
+anything else fails the run. It prints advertising reports, distinct devices and RSSI
+min/median/max over the devices (each at its strongest); zero reports fails. The known-peer check
+is not built: the image holds no peer address.
+
 ### Stage 7: connect and read (5 boots). First transmission; needs the user's go-ahead
 
 Purpose: the end-to-end goal. Set a random static address; create a connection to the known
