@@ -14,8 +14,10 @@ OUT gets:
   stage-stage1.sh     run once in macOS with sudo: checks the disk and stub, backs up the Asahi stage 1, puts
                       stage1.bin next to step2.sh (inactive until recoveryOS runs step 2)
   arm-step2.sh        run later in macOS with sudo: re-arms the Asahi step 2, as its m1n1 upgrade does
+  restore-asahi.sh    the undo, in macOS with sudo: puts the Asahi stage 1 back and re-arms step 2
   SHA256SUMS, manifest.json
-The dross/ files are copied to /Volumes/DROSSBOOT/dross without sudo.
+The dross/ files are copied to /Volumes/DROSSBOOT/dross without sudo. --reuse-dross takes them from an earlier
+package instead, so a new stage 1 needs no new copy on DROSSBOOT.
 """
 import argparse
 import hashlib
@@ -31,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from m1n1_installed import MARKER, VERSION
 from m1n1_chainload import VERSION as ROLLBACK
+from m1n1_fastread import VERSION as FASTREAD
 
 BOOT_PART = 'disk0s6'
 DATA_PART = 'disk0s8'
@@ -89,6 +92,25 @@ echo "Armed. Shut down, wait 25 s, then hold the power button until Startup Opti
 echo "and follow the installer's prompts (your macOS password twice)."
 '''
 
+RESTORE = r'''#!/bin/sh
+# dross: undo the dross stage 1. Puts the Asahi stage 1 (boot.bin.asahi) back next to the Asahi step 2 of
+# 'Dross development' and re-arms step 2; choosing it in Startup Options then installs the Asahi stage 1 again.
+set -eu
+stop() { echo "STOP: $*"; exit 1; }
+[ "$(id -u)" = 0 ] || stop "run with sudo"
+[ "$(shasum -a 256 < "@RESOURCES@/boot.bin.asahi" | cut -d' ' -f1)" = @ASAHI@ ] || stop "boot.bin.asahi is not the Asahi stage 1"
+mount -u -w "@STUB@"
+cp "@RESOURCES@/boot.bin.asahi" "@RESOURCES@/boot.bin"
+sync
+[ "$(shasum -a 256 < "@RESOURCES@/boot.bin" | cut -d' ' -f1)" = @ASAHI@ ] || stop "copy differs"
+cs="@STUB@/System/Library/CoreServices"
+[ -f "$cs/SystemVersion.plist" ] && mv "$cs/SystemVersion.plist" "$cs/SystemVersion-disabled.plist"
+[ -f "@STUB@/.IAPhysicalMedia" ] || mv "@STUB@/IAPhysicalMedia-disabled.plist" "@STUB@/.IAPhysicalMedia"
+sync
+echo "Asahi stage 1 restored and step 2 armed. Shut down, wait 25 s, then hold the power button until Startup Options,"
+echo "choose 'Dross development', and follow the installer's prompts (your macOS password twice)."
+'''
+
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -100,13 +122,15 @@ def main():
     p.add_argument('--tools', type=Path, required=True, help='host-setup.py output for stage 2')
     p.add_argument('--desktop', type=Path, required=True, help='a desktop: kernel.Image, desktop.bundle, manifest.json')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--reuse-dross', type=Path, help='an earlier package whose dross/ files are already on DROSSBOOT')
     a = p.parse_args()
     out = a.out.resolve()
     if out.exists():
         p.error('--out must be new')
     chain = json.loads((a.chain_tools / 'host-tools.json').read_text())
-    if not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION or chain.get('dross_chainload_rollback') != ROLLBACK:
-        p.error('--chain-tools must be a chainloading build with the current USB gate and rollback')
+    if (not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION
+            or chain.get('dross_chainload_rollback') != ROLLBACK or chain.get('dross_chainload_fastread') != FASTREAD):
+        p.error('--chain-tools must be a chainloading build with the current USB gate, rollback and fast reads')
     m1n1 = a.chain_tools / 'vendor/m1n1/build/m1n1.bin'
     if sha(m1n1) != chain['m1n1_sha256']:
         p.error('chainloading m1n1 differs from its build receipt')
@@ -116,31 +140,39 @@ def main():
     (out / 'stage1.bin').write_bytes(code + MARKER.encode() + spec.encode() + bytes(64))
     ram = f'chainload={BOOT_UUID.lower()};dross/boot-ram.bin\n'
     (out / 'stage1-ram.bin').write_bytes(code + ram.encode() + bytes(64))
-    work = ROOT / 'target' / (out.name + '-work')
-    shutil.rmtree(work, ignore_errors=True)
-    for name, extra in (('boot.bin', ['--installed']), ('boot-ram.bin', ['--session-seconds', '60'])):
-        subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
-                        '--out', work / name, *extra], check=True)
-        shutil.copyfile(work / name / 'boot.bin', out / 'dross' / name)
-    shutil.rmtree(work)
+    if a.reuse_dross:
+        sums = dict(reversed(line.split('  ', 1)) for line in (a.reuse_dross / 'SHA256SUMS').read_text().splitlines())
+        for name in ('boot.bin', 'boot-ram.bin'):
+            shutil.copyfile(a.reuse_dross / 'dross' / name, out / 'dross' / name)
+            if sha(out / 'dross' / name) != sums['dross/' + name]:
+                p.error(f'{a.reuse_dross}/dross/{name} differs from its SHA256SUMS')
+    else:
+        work = ROOT / 'target' / (out.name + '-work')
+        shutil.rmtree(work, ignore_errors=True)
+        for name, extra in (('boot.bin', ['--installed']), ('boot-ram.bin', ['--session-seconds', '60'])):
+            subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
+                            '--out', work / name, *extra], check=True)
+            shutil.copyfile(work / name / 'boot.bin', out / 'dross' / name)
+        shutil.rmtree(work)
     values = {'@BOOT_PART@': BOOT_PART, '@DATA_PART@': DATA_PART, '@BOOT_UUID@': BOOT_UUID, '@DATA_UUID@': DATA_UUID,
               '@STUB_GROUP@': STUB_GROUP, '@STUB_STORE@': STUB_STORE, '@RESOURCES@': RESOURCES, '@STUB@': STUB,
               '@ASAHI@': ASAHI_STAGE1}
-    for name, text in (('stage-stage1.sh', STAGE), ('arm-step2.sh', ARM)):
+    for name, text in (('stage-stage1.sh', STAGE), ('arm-step2.sh', ARM), ('restore-asahi.sh', RESTORE)):
         for key in sorted(values, key=len, reverse=True):
             text = text.replace(key, values[key])
         if re.search(r'@[A-Z_]+@', text):
             raise ValueError('unfilled template value in ' + name)
         (out / name).write_text(text)
         (out / name).chmod(0o755)
-    files = ['stage1.bin', 'stage1-ram.bin', 'dross/boot.bin', 'dross/boot-ram.bin', 'stage-stage1.sh', 'arm-step2.sh']
+    files = ['stage1.bin', 'stage1-ram.bin', 'dross/boot.bin', 'dross/boot-ram.bin', 'stage-stage1.sh', 'arm-step2.sh',
+             'restore-asahi.sh']
     (out / 'SHA256SUMS').write_text(''.join(f'{sha(out / f)}  {f}\n' for f in files))
     desktop = json.loads((a.desktop / 'manifest.json').read_text())
     (out / 'manifest.json').write_text(json.dumps({
         'approved': '2026-11-12 ask_user 01a1d1d3: stage 1 with the dross-boot partition',
         'boot_partition': {'device': BOOT_PART, 'uuid': BOOT_UUID}, 'data_partition': {'device': DATA_PART, 'uuid': DATA_UUID},
         'stub': {'group': STUB_GROUP, 'store': STUB_STORE, 'asahi_stage1_sha256': ASAHI_STAGE1},
-        'gate': VERSION, 'rollback': ROLLBACK, 'chainload': spec.strip(), 'desktop_source': desktop['source'],
+        'gate': VERSION, 'rollback': ROLLBACK, 'fastread': FASTREAD, 'reused_dross': str(a.reuse_dross) if a.reuse_dross else None, 'chainload': spec.strip(), 'desktop_source': desktop['source'],
         'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
         'files': {f: {'bytes': (out / f).stat().st_size, 'sha256': sha(out / f)} for f in files}}, indent=2) + '\n')
     print(out)
