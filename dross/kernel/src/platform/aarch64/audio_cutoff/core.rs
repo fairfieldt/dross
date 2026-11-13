@@ -102,16 +102,17 @@ impl QualifiedLimits {
         }
         Ok(limits)
     }
-    /// J413 muted codec bring-up window: AP88 high for at most 200 ms while
-    /// MCA, ADMAC and NCO stay unpowered, so the amplifiers have no serial clock
-    /// and cannot leave software shutdown. The measured native low-check fired
+    /// J413 speaker lease: an initial 250 ms window (amplifier init plus the
+    /// first 85.33 ms feedback capture), then 250 ms after each renewed capture.
+    /// The owner keeps the amplifiers muted until the model admits output. The
+    /// measured native low-check fired
     /// 5.3-5.8 µs late (results/apple-m2/20261110-preflight/audio/low-checker-1,
     /// sio-refusal-native-1); 1 ms IRQ and critical budgets cover that with
     /// margin. 2 ms SDZ follows the pinned SN012776 probe's 1-2 ms settle.
     pub(super) fn j413_muted_init() -> Self {
-        // SAFETY: the no-output condition above holds for the only native user,
-        // which has no MCA/ADMAC/NCO authority, and RENEW is refused by its Mode.
-        unsafe { Self::from_native_evidence(200_000_000, 1_000_000, 1_000_000, 2_000_000, 1000) }
+        // SAFETY: Native89/103 measured the cut 4.2-4.7 µs after its deadline,
+        // inside the 2.001 ms IRQ/critical/tick slack.
+        unsafe { Self::from_native_evidence(250_000_000, 1_000_000, 1_000_000, 2_000_000, 1000) }
             .unwrap_or_else(|_| panic!("J413 muted-init limits"))
     }
     fn reserve(self) -> Result<u64, Error> {

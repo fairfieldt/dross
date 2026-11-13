@@ -6,7 +6,7 @@ fn sha1(chunks: &[&[u8]]) -> [u8; 20] {
     let total: usize = chunks.iter().map(|c| c.len()).sum();
     let mut block = [0u8; 64];
     let mut fill = 0;
-    let mut process = |block: &[u8; 64], h: &mut [u32; 5]| {
+    let process = |block: &[u8; 64], h: &mut [u32; 5]| {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -33,7 +33,7 @@ fn sha1(chunks: &[&[u8]]) -> [u8; 20] {
             *x = x.wrapping_add(y);
         }
     };
-    let mut feed = |bytes: &[u8], block: &mut [u8; 64], fill: &mut usize, h: &mut [u32; 5]| {
+    let feed = |bytes: &[u8], block: &mut [u8; 64], fill: &mut usize, h: &mut [u32; 5]| {
         for &byte in bytes {
             block[*fill] = byte;
             *fill += 1;

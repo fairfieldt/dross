@@ -1238,6 +1238,14 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
         }
     }
     log!(dev.bus, "wifi: escan finished={done} status={final_status:?} unique BSS {} decode errors {decode_errors}", seen.len());
+    // Scan results are summarized above; drop their events to bound memory.
+    dev.events.retain_mut({
+        let mut index = 0;
+        move |e| {
+            index += 1;
+            index <= first || e.kind != event::ESCAN_RESULT
+        }
+    });
     Ok(seen)
 }
 
@@ -1280,7 +1288,7 @@ pub fn parse_rsn(ies: &[u8]) -> Option<Rsn> {
             let mut p = 2; // version
             let group = suite(body.get(p..p + 4)?);
             p += 4;
-            let mut list = |p: &mut usize| -> Option<Vec<u32>> {
+            let list = |p: &mut usize| -> Option<Vec<u32>> {
                 let n = u16::from_le_bytes(body.get(*p..*p + 2)?.try_into().ok()?) as usize;
                 *p += 2;
                 let v = (0..n).map(|i| body.get(*p + 4 * i..*p + 4 * i + 4).map(suite)).collect::<Option<Vec<_>>>()?;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! J413 native bootstrap issues a low-check capability and one muted-init
-//! capability. The latter may raise AP88 once, for one kernel-bounded window
-//! with no RENEW; expiry, REVOKE or owner loss drive it low. No reset ABI.
+//! J413 native bootstrap issues a low-check capability and one protected
+//! speaker lease. The latter raises AP88 once for a bounded window, extended
+//! only by feedback receipts; expiry, REVOKE or owner loss drive it low.
+//! No reset ABI.
 mod admission;
 mod control;
 mod core;
@@ -125,8 +126,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         MUTED.call_once(|| {
             Controller::new(
                 abi::NATIVE_MUTED_INIT_SCOPE,
-                abi::FLAG_MUTED_INIT_ONLY | abi::FLAG_GPIO_PMGR_RAW_PAGE_TCB,
-                Mode::MutedInit(self::core::Core::new(
+                abi::FLAG_FEEDBACK_RENEW | abi::FLAG_GPIO_PMGR_RAW_PAGE_TCB,
+                Mode::Protected(self::core::Core::new(
                     self::core::QualifiedLimits::j413_muted_init(),
                 )),
                 io,
