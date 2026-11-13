@@ -117,6 +117,8 @@ impl WifiPanel {
         for id in [forget, disconnect, join] {
             ui.set_visible(id, false);
         }
+        // The arrow keys choose a network at once.
+        ui.focus(list);
         Self {
             radio, line, view, list, actions, join, disconnect, forget, form, prompt, password, form_join, form_cancel,
             last: None, saved: Vec::new(), found: Vec::new(), rows: Vec::new(), scanning: None, scanned: false,

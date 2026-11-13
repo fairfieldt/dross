@@ -29,3 +29,10 @@ path = "src/bin/oscar-tray.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "tray-power-fake"
+path = "src/bin/tray-power-fake.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -5,7 +5,7 @@ use crate::model::{Battery, Power, Wired, WifiGlyph};
 pub const FACE: u32 = 0xaaaaaa;
 const INK: u32 = 0x101010;
 /// What's there but empty: a bar with no signal, a battery's missing charge.
-const DIM: u32 = 0x808080;
+const DIM: u32 = 0x6e6e6e;
 const LOW: u32 = 0xa02020;
 
 pub type Pixels = [u32; 256];
@@ -65,15 +65,28 @@ pub fn battery(battery: Battery) -> Pixels {
     // Nine columns of charge inside the outline: one for any charge at all, all nine only when full.
     let percent = battery.percent.min(100) as usize;
     let columns = if percent == 0 { 0 } else { (percent * 9 / 100).max(1) };
+    let charging = battery.power == Power::Charging;
     if columns > 0 {
         let mut charge = [0; 16];
         rect(&mut charge, 3, 6, columns, 4);
-        layer(&mut pixels, &charge, if percent <= 10 && battery.power != Power::Charging { LOW } else { INK });
+        // Behind the bolt the charge is drawn quieter, so that both can be read.
+        layer(&mut pixels, &charge, if charging { DIM } else if percent <= 10 { LOW } else { INK });
     }
-    if battery.power == Power::Charging {
-        const EDGE: [u16; 16] = [0, 0, 0x0380, 0x0780, 0x0f80, 0x1fc0, 0x3fe0, 0x3ff0, 0x0ff8, 0x07f0, 0x03e0, 0x03c0, 0x0380, 0x0300, 0, 0];
-        const BOLT: [u16; 16] = [0, 0, 0, 0x0100, 0x0300, 0x0700, 0x0f80, 0x1fc0, 0x03e0, 0x01c0, 0x0180, 0x0100, 0x0100, 0, 0, 0];
-        layer(&mut pixels, &EDGE, FACE);
+    if charging {
+        // A slim bolt down the middle, with a pixel of the taskbar's color around it.
+        const BOLT: [u16; 16] = [0x0000, 0x0000, 0x0000, 0x0040, 0x00c0, 0x0180, 0x0300, 0x03c0, 0x00c0, 0x0180, 0x0300, 0x0200, 0x0000, 0x0000, 0x0000, 0x0000];
+        let mut edge = [0u16; 16];
+        for y in 0..16 {
+            let wide = BOLT[y] | BOLT[y] << 1 | BOLT[y] >> 1;
+            edge[y] |= wide;
+            if y > 0 {
+                edge[y - 1] |= BOLT[y];
+            }
+            if y < 15 {
+                edge[y + 1] |= BOLT[y];
+            }
+        }
+        layer(&mut pixels, &edge, FACE);
         layer(&mut pixels, &BOLT, INK);
     }
     pixels

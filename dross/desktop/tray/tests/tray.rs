@@ -402,3 +402,16 @@ fn battery_and_network_panels_say_only_what_is_known() {
     panel.show(&mut ui, Wired { up: false, address: None });
     assert_eq!(labels(&mut ui), ["Not connected"]);
 }
+
+/// `cargo test -p oscar-tray print_icons -- --ignored --nocapture` draws the icons as text, to look at a change.
+#[test]
+#[ignore]
+fn print_icons() {
+    let level = |percent, power| icons::battery(Battery { percent, power });
+    for icon in [level(82, Power::Charging), level(100, Power::Charging), level(10, Power::Charging), level(82, Power::OnBattery), level(8, Power::OnBattery)] {
+        for row in icon.chunks(16) {
+            println!("{}", row.iter().map(|p| match *p { 0x101010 => "##", icons::FACE => "  ", _ => "::" }).collect::<String>());
+        }
+        println!();
+    }
+}

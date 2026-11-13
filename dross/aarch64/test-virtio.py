@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from guest import Guest, ROOT, UNIX, VIRTIOD
+from guest import Guest, NATIVE, ROOT, UNIX, VIRTIOD
 
 DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
@@ -436,6 +436,177 @@ def desktop(work, accel):
     print('ok the typed command ran: its file is on the disk', flush=True)
 
 
+def click(path, x, y, width=1280, height=800):
+    """A left click at a display position, through QMP's absolute pointer."""
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(str(path))
+        stream = client.makefile('rwb')
+        stream.readline()
+        def execute(command, **arguments):
+            stream.write(json.dumps({'execute': command, 'arguments': arguments}).encode() + b'\n')
+            stream.flush()
+            while True:
+                reply = json.loads(stream.readline())
+                if 'error' in reply:
+                    raise RuntimeError(reply)
+                if 'return' in reply:
+                    return
+        execute('qmp_capabilities')
+        position = [{'type': 'abs', 'data': {'axis': 'x', 'value': x * 32767 // (width - 1)}},
+                    {'type': 'abs', 'data': {'axis': 'y', 'value': y * 32767 // (height - 1)}}]
+        execute('input-send-event', events=position)
+        time.sleep(.2)
+        for down in [True, False]:
+            execute('input-send-event', events=[{'type': 'btn', 'data': {'button': 'left', 'down': down}}])
+            time.sleep(.2)
+
+
+def png(path, width, height, pixels):
+    import struct
+    import zlib
+    rows = b''.join(b'\0' + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+                     + chunk(b'IDAT', zlib.compress(rows, 9)) + chunk(b'IEND', b''))
+
+
+def tray(work, accel):
+    """The taskbar's status icons on the desktop, with the Wi-Fi fake, a fake battery and netd on a wired virtio NIC:
+    each icon appears, each opens its panel, a network is joined with a password from the keyboard, and the wired
+    icon follows its cable. Screenshots of each step are left in the work directory (keep them with --keep)."""
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    qmp_path = socket_path.with_suffix('.qmp')
+    socket_path.unlink(missing_ok=True)
+    qmp_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
+            'channel ethernet\nchannel netready\n'
+            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @services=view/desktop '
+            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network\n'
+            + VIRTIOD.format(extra='@seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native wifi-fake @wifiadmin=services\n'
+            'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
+            'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dhcp=1\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @services=services @module/oscar-tray=module/oscar-tray {fonts}\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
+               # Where netstack3/build-netd.py --arch aarch64 leaves it.
+               ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
+                                                     'tray-power-fake']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-qmp', f'unix:{qmp_path},server,nowait',
+                             '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
+                             '-netdev', 'user,id=wired', '-device', 'virtio-net-device,netdev=wired'])
+    shots = []
+    def shot(name):
+        width, height, pixels = screen(socket_path, work, 'shot')
+        path = work / f'{len(shots) + 1:02}-{name}.png'
+        png(path, width, height, pixels)
+        shots.append(path)
+        return pixels
+    def icon(pixels, index):
+        """The 16 by 16 pixels of the tray's icon at this place from the left."""
+        return b''.join(pixels[((768 + 8 + y) * 1280 + 6 + 22 * index) * 3:][:48] for y in range(16))
+    def settle(what, changed_from=None, timeout=20):
+        """Waits for the display to stop changing, and to differ from `changed_from` if that's given."""
+        deadline = time.monotonic() + timeout
+        last = None
+        while True:
+            pixels = screen(socket_path, work, 'settle')[2]
+            if pixels == last and (changed_from is None or pixels != changed_from):
+                return pixels
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'{what}: the display never showed it; see {guest.log}')
+            last = pixels
+            time.sleep(.4)
+    def keys(text):
+        for name in text:
+            monitor_command(socket_path, f'sendkey {name}')
+            time.sleep(.08)
+    WIRED, WIFI, BATTERY = [(14 + 22 * index, 784) for index in range(3)]
+    try:
+        for marker in [b'launcher: started oscar-tray', b'tray: wifi Some(Idle)',
+                       b'tray: battery Some(Battery { percent: 82, power: Charging })', b'tray: wired Some(Wired { up: true']:
+            guest.wait_for(marker, 90)
+        idle = settle('the icons')
+        shot('desktop-with-tray')
+        face = bytes([0xaa]) * 3
+        for index, name in enumerate(['wired', 'Wi-Fi', 'battery']):
+            if len(icon(idle, index).replace(face, b'')) < 3 * 16 or icon(idle, index)[:3] != face:
+                raise RuntimeError(f'no {name} icon on the taskbar; see {shots[-1]}')
+        print('ok three icons: wired, Wi-Fi and battery, each from its service', flush=True)
+        # Wi-Fi: the list, then Home with its password, all from the keyboard.
+        click(qmp_path, *WIFI)
+        listed = settle('the Wi-Fi panel', idle)
+        shot('wifi-networks')
+        keys(['down', 'ret'])
+        asked = settle('the password form', listed)
+        shot('wifi-password')
+        keys(list('password1') + ['ret'])
+        guest.wait_for(b'tray: wifi Some(Bars(4))', 30)
+        joined = settle('the joined network', asked)
+        shot('wifi-connected')
+        if icon(joined, 1) == icon(idle, 1):
+            raise RuntimeError('the Wi-Fi icon did not change on joining')
+        print('ok Wi-Fi: listed, joined Home with a typed password, four bars on the taskbar', flush=True)
+        click(qmp_path, *WIFI)
+        closed = settle('the Wi-Fi panel closing', joined)
+        # Battery.
+        click(qmp_path, *BATTERY)
+        battery = settle('the battery panel', closed)
+        shot('battery')
+        click(qmp_path, *BATTERY)
+        closed = settle('the battery panel closing', battery)
+        print('ok battery: its panel opens and closes', flush=True)
+        # Wired: its panel, then the cable out and back.
+        click(qmp_path, *WIRED)
+        wired = settle('the network panel', closed)
+        shot('network')
+        monitor_command(socket_path, 'set_link wired off')
+        guest.wait_for(b'tray: wired Some(Wired { up: false', 30)
+        unplugged = settle('the cable out', wired)
+        shot('network-unplugged')
+        if icon(unplugged, 0) == icon(wired, 0):
+            raise RuntimeError('the wired icon did not change with the cable out')
+        monitor_command(socket_path, 'set_link wired on')
+        deadline = time.monotonic() + 40
+        while guest.output.count(b'tray: wired Some(Wired { up: true') < 2:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the wired icon did not come back; see {guest.log}')
+            time.sleep(.2)
+        back = settle('the cable back', unplugged)
+        if icon(back, 0) != icon(wired, 0):
+            raise RuntimeError('the wired icon is not as it was with the cable back')
+        # Using another window closes a panel: here, turning Wi-Fi off first, then a click on the desktop.
+        click(qmp_path, *WIRED)
+        closed = settle('the network panel closing', back)
+        click(qmp_path, *WIFI)
+        panel = settle('the Wi-Fi panel again', closed)
+        # The switch is the first control; Shift-Tab from the list reaches it, and Space turns Wi-Fi off.
+        keys(['shift-tab', 'spc'])
+        guest.wait_for(b'tray: wifi Some(Off)', 30)
+        off = settle('Wi-Fi off', panel)
+        shot('wifi-off')
+        if icon(off, 1) in (icon(idle, 1), icon(joined, 1)):
+            raise RuntimeError('the Wi-Fi icon does not show the radio off')
+        print('ok wired follows its cable; Wi-Fi off shows on the taskbar', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+        qmp_path.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -450,7 +621,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
