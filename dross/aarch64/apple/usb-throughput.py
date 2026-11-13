@@ -65,12 +65,12 @@ def main():
     parser.add_argument('--disk-file', help='a file on the USB disk, at least --megabytes long, as the guest names it')
     parser.add_argument('--command')
     parser.add_argument('--wifi', action='store_true', help='run --command over the Wi-Fi address')
-    parser.add_argument('--ship', type=Path, metavar='ELF', help='put ELF at /tmp/services/apple-usbd over Wi-Fi, so init restarts apple-usbd with it')
+    parser.add_argument('--ship', type=Path, metavar='ELF', help='put ELF at /tmp/services/apple-usbd, so init restarts apple-usbd with it; over the wired link the SSH session ends with the old driver, after the copy')
     args = parser.parse_args()
     if args.ship:
         result = ssh(args.ticket, '/bin/busybox mkdir -p /tmp/services && /bin/busybox cat > /tmp/services/apple-usbd.new && '
                      '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /bin/busybox ls -l /tmp/services',
-                     60, WIFI, args.ship.read_bytes())
+                     60, WIFI if args.wifi else GUEST, args.ship.read_bytes())
         print(result.stdout.decode(errors='replace'), result.stderr.decode(errors='replace')[-500:], end='')
         raise SystemExit(result.returncode)
     if args.command:
