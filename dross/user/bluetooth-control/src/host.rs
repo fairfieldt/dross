@@ -41,6 +41,8 @@ pub struct HostBackend<L: Link> {
     found: Vec<Device>,
     wanted: bool,
     notices: Vec<Notice>,
+    /// What each discovery runs.
+    discovery: DiscoveryConfig,
 }
 
 fn device(d: &bt_host::Device) -> Device {
@@ -75,7 +77,15 @@ impl<L: Link> HostBackend<L> {
             found: Vec::new(),
             wanted: false,
             notices: Vec::new(),
+            discovery: DiscoveryConfig::new(),
         }
+    }
+    /// Discoveries run with `config` instead of [`DiscoveryConfig::new`] (an active LE scan,
+    /// then an inquiry). A platform whose radio may only receive passes a passive, LE-only one:
+    /// `active: false`, `inquiry_length: 0`.
+    pub fn with_discovery(mut self, config: DiscoveryConfig) -> Self {
+        self.discovery = config;
+        self
     }
     pub fn link(&mut self) -> &mut L {
         &mut self.link
@@ -137,7 +147,7 @@ impl<L: Link> HostBackend<L> {
         // A discovery asked for while another procedure ran starts when the host is free.
         if self.wanted && self.power == Power::On && self.host.state() == State::Ready {
             self.wanted = false;
-            if self.host.start_discovery(ms, DiscoveryConfig::new()).is_err() {
+            if self.host.start_discovery(ms, self.discovery).is_err() {
                 self.state = DiscoveryState::Failed;
             }
         }
@@ -155,7 +165,8 @@ impl<L: Link> Backend for HostBackend<L> {
             readiness: if ready { Readiness::Ready } else { Readiness::Unavailable },
             // Pairing and connections follow when the host has SMP and HID.
             operations: if ready { operation::DISCOVER | operation::POWER } else { 0 },
-            transports: transports::ALL,
+            transports: if self.discovery.le_ms != 0 { transports::LE } else { 0 }
+                | if self.discovery.inquiry_length != 0 { transports::CLASSIC } else { 0 },
         }
     }
     fn power(&self) -> Power {
@@ -228,6 +239,8 @@ mod tests {
     struct Script {
         to_host: VecDeque<Vec<u8>>,
         commands: Vec<u16>,
+        /// LE_Scan_Type of the last LE_Set_Scan_Parameters: 0 passive, 1 active.
+        scan_type: Option<u8>,
         mute: bool,
     }
     impl Link for Script {
@@ -235,6 +248,9 @@ mod tests {
             assert_eq!(kind, PacketType::Command);
             let opcode = u16::from_le_bytes([p[0], p[1]]);
             self.commands.push(opcode);
+            if opcode == 0x200B {
+                self.scan_type = Some(p[3]);
+            }
             if self.mute {
                 return true;
             }
@@ -346,5 +362,26 @@ mod tests {
         settle(&mut c, &mut now, 3000);
         assert_eq!(c.status().power, Power::On);
         assert_eq!(discover(&mut c, 0, now).unwrap().generation, 3);
+    }
+
+    #[test]
+    fn a_passive_le_only_discovery_sends_no_scan_request_and_no_inquiry() {
+        let passive = DiscoveryConfig { active: false, inquiry_length: 0, ..DiscoveryConfig::new() };
+        let backend = HostBackend::new(Script::default(), BackendKind::QualcommWcn3990, None).with_discovery(passive);
+        let mut c = Controller::new(backend);
+        let mut now = 5_000 * MS;
+        settle(&mut c, &mut now, 200);
+        assert_eq!(c.backend().description().transports, transports::LE);
+        assert!(matches!(c.backend().notices().as_slice(), [Notice::Ready(_)]));
+        let start = c.backend().link().commands.len();
+        assert_eq!(discover(&mut c, 0, now).unwrap().state, DiscoveryState::Running);
+        settle(&mut c, &mut now, 6000);
+        let page = discover(&mut c, 1, now).unwrap();
+        assert_eq!((page.state, page.entries.len()), (DiscoveryState::Complete, 2));
+        assert!(page.entries.iter().all(|d| d.id.transport == Transport::Le));
+        assert_eq!(c.backend().notices(), [Notice::Discovered { le: 2, classic: 0 }]);
+        // Event mask, scan parameters, enable, disable; nothing else.
+        assert_eq!(c.backend().link().commands[start..], [0x0C01, 0x200B, 0x200C, 0x200C]);
+        assert_eq!(c.backend().link().scan_type, Some(0));
     }
 }
