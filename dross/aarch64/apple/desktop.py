@@ -71,7 +71,8 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False,
+                  lid_suspend=True):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -87,6 +88,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if wifi:
         # Wi-Fi is quiesced when the lid closes and resumed when it opens (powerd::suspend).
         power += ' @wifisuspend=participant/wifi'
+    if not lid_suspend:
+        power += ' %lid-suspend=0'
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
@@ -240,6 +243,8 @@ def main():
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
     parser.add_argument('--audio', type=Path, metavar='SPEAKER_MODEL',
                         help='speaker audio: the dross-speaker-model ELF built per toolchain/speaker-safety')
+    parser.add_argument('--no-lid-suspend', action='store_true',
+                        help='closing the lid does nothing (for an image whose suspend is not yet qualified on hardware)')
     parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" line')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
@@ -353,7 +358,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck)))
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), lid_suspend=not args.no_lid_suspend))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

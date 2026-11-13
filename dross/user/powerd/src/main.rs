@@ -107,6 +107,8 @@ fn main(boot: Handle) -> i32 {
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
+    // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
+    let lid_suspend = b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in [events, menu].into_iter().flatten() {
@@ -186,7 +188,12 @@ fn main(boot: Handle) -> i32 {
                 println!("powerd: {event:?}");
                 use powerd::suspend::Decision;
                 const BUDGET_NS: u64 = 4_000_000_000;
-                match powerd::suspend::decide(suspend.state(), event) {
+                let decision = if !lid_suspend && matches!(event, powerd::platform::Event::Lid { .. }) {
+                    Decision::Ignore
+                } else {
+                    powerd::suspend::decide(suspend.state(), event)
+                };
+                match decision {
                     Decision::Suspend => {
                         match suspend.suspend(&mut participants, BUDGET_NS) {
                             Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
