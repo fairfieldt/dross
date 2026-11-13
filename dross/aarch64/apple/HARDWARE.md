@@ -298,9 +298,13 @@ Remaining baseline acceptance:
   faults. The window server's `scanout` channel uses that path, so a
   GPU-rendered frame can be scanned out without a CPU copy. Colours were not
   observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
-  IOMFB, needed for brightness and swap completion, starts (hot plug, a
-  400-nit backlight report) but the firmware crashed when display-register
-  mappings were refused (`probe-3b/run-1`); the kernel now maps those itself.
+  IOMFB, needed for brightness, modes and swap completion, also works
+  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
+  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
+  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
+  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
+  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
+  no DART faults. The brightness change was accepted but not observed.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
