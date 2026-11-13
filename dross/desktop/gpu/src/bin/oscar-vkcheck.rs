@@ -24,9 +24,6 @@ fn main() -> Result<()> {
     // own, as oscar-session does for windowd, and use that.
     #[cfg(target_os = "dross")]
     {
-        #[cfg(not(target_arch = "aarch64"))]
-        use dross_native_mesa as provider;
-        #[cfg(target_arch = "aarch64")]
         use dross_native_vulkan as provider;
         let mut b = provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
         for (name, handle) in b.handles.iter_mut() {

@@ -5,8 +5,9 @@ edition = "2024"
 license = "MIT"
 
 [features]
-default = ["honeykrisp"]
-honeykrisp = ["dep:dross-native-honeykrisp", "dross-native-vulkan/honeykrisp"]
+# The AGX transport fixtures (oscar-wgpu-agx*), which link Honeykrisp themselves.
+honeykrisp = ["dep:dross-native-honeykrisp"]
+# The phone's Turnip linked into the program, until it is a driver module like the others.
 turnip = ["dross-native-vulkan/turnip"]
 
 [dependencies]
@@ -27,7 +28,7 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan"] }
 [target.'cfg(all(target_os = "dross", target_arch = "x86_64"))'.dependencies]
 dross-native-mesa = { path = "../../toolchain/native-mesa" }
 [target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
-dross-native-vulkan = { path = "../../toolchain/native-vulkan", default-features = false }
+dross-native-vulkan = { path = "../../toolchain/native-vulkan" }
 dross-native-honeykrisp = { path = "../../toolchain/native-honeykrisp", optional = true }
 [target.'cfg(all(target_os = "dross", not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 oscar-wgpu-client = { path = "../wgpu-remote/client" }

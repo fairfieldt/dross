@@ -357,9 +357,11 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
                         "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
     if b.o.gpu_compositor || b.o.gpu_check {
-        // Honeykrisp, the compositor and its check, built in this checkout; both need the AGX owner.
+        // Honeykrisp's driver module, the compositor and its check, built in this checkout; both need the AGX owner.
         b.run("python3", &["desktop/gpu/build-m2.py"], &[])?;
         let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
+        let module = b.root.join("toolchain/target/modules/aarch64/vulkan-honeykrisp");
+        args.extend(["--vulkan-driver".into(), module.display().to_string()]);
         if b.o.gpu_compositor {
             args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
         }
