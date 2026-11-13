@@ -3,7 +3,7 @@
 
 Approved by the owner on 2026-11-12: replace the stage 1 m1n1 of 'Dross development' by the gated m1n1 that
 chainloads dross/boot.bin from dross-boot. The partitions were made on 2026-11-13 (results/.../partition-20261113):
-dross-boot is FAT32 disk0s6, dross-data is disk0s8 (64 GiB, unformatted), and the stub is disk0s3 (volume group
+dross-boot is FAT32, dross-data is Linux-typed (64 GiB, unformatted), and the stub (volume group
 9E9EFADF-6F2C-4202-AE43-7D91B8FAE3AD). This package expects them and creates nothing.
 
 OUT gets:
@@ -36,12 +36,9 @@ from m1n1_chainload import VERSION as ROLLBACK
 from m1n1_fastread import VERSION as FASTREAD
 from m1n1_chainload import ADT_VERSION
 
-BOOT_PART = 'disk0s6'
-DATA_PART = 'disk0s8'
 BOOT_UUID = '8BA673CE-7483-40A4-B417-94081283AA78'
 DATA_UUID = '25F00017-230B-4A7B-8726-AF814DDFAA01'
 STUB_GROUP = '9E9EFADF-6F2C-4202-AE43-7D91B8FAE3AD'
-STUB_STORE = 'disk0s3'
 STUB = '/Volumes/Dross development'
 RESOURCES = STUB + '/Finish Installation.app/Contents/Resources'
 ASAHI_STAGE1 = '0b5f71c2a69c28c5f127b92e045bd4e785e4edbae28b9911c9425f655bfe225c'
@@ -54,10 +51,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 stop() { echo "STOP: $*"; exit 1; }
 [ "$(id -u)" = 0 ] || stop "run with sudo"
 cd "$here" && shasum -a 256 -c SHA256SUMS >/dev/null || stop "staged files changed"
-key() { diskutil info -plist "$1" > /tmp/dross-info.plist; plutil -extract "$2" raw -o - /tmp/dross-info.plist; }
-[ "$(key @BOOT_PART@ DiskUUID)" = @BOOT_UUID@ ] || stop "@BOOT_PART@ is not dross-boot"
-[ "$(key @DATA_PART@ DiskUUID)" = @DATA_UUID@ ] || stop "@DATA_PART@ is not dross-data"
-diskutil info "@STUB@" | grep -q "APFS Physical Store: *@STUB_STORE@" || stop "the stub is not on @STUB_STORE@"
+# Partitions by their GPT UUIDs: macOS renumbers diskNsM names between boots.
+diskutil info @BOOT_UUID@ | grep -q "Mount Point: */Volumes/DROSSBOOT$" || stop "partition @BOOT_UUID@ is not DROSSBOOT"
+diskutil info @DATA_UUID@ | grep -q "Partition Type: *Linux Filesystem" || stop "partition @DATA_UUID@ is not dross-data"
 diskutil info "@STUB@" | grep -q "APFS Volume Group: *@STUB_GROUP@" || stop "the stub is not volume group @STUB_GROUP@"
 for f in dross/boot.bin dross/boot-ram.bin; do
   grep -F "$(cd /Volumes/DROSSBOOT && shasum -a 256 "$f")" SHA256SUMS >/dev/null || stop "/Volumes/DROSSBOOT/$f differs"
@@ -156,8 +152,8 @@ def main():
                             '--out', work / name, *extra], check=True)
             shutil.copyfile(work / name / 'boot.bin', out / 'dross' / name)
         shutil.rmtree(work)
-    values = {'@BOOT_PART@': BOOT_PART, '@DATA_PART@': DATA_PART, '@BOOT_UUID@': BOOT_UUID, '@DATA_UUID@': DATA_UUID,
-              '@STUB_GROUP@': STUB_GROUP, '@STUB_STORE@': STUB_STORE, '@RESOURCES@': RESOURCES, '@STUB@': STUB,
+    values = {'@BOOT_UUID@': BOOT_UUID, '@DATA_UUID@': DATA_UUID,
+              '@STUB_GROUP@': STUB_GROUP, '@RESOURCES@': RESOURCES, '@STUB@': STUB,
               '@ASAHI@': ASAHI_STAGE1}
     for name, text in (('stage-stage1.sh', STAGE), ('arm-step2.sh', ARM), ('restore-asahi.sh', RESTORE)):
         for key in sorted(values, key=len, reverse=True):
@@ -172,8 +168,8 @@ def main():
     desktop = json.loads((a.desktop / 'manifest.json').read_text())
     (out / 'manifest.json').write_text(json.dumps({
         'approved': '2026-11-12 ask_user 01a1d1d3: stage 1 with the dross-boot partition',
-        'boot_partition': {'device': BOOT_PART, 'uuid': BOOT_UUID}, 'data_partition': {'device': DATA_PART, 'uuid': DATA_UUID},
-        'stub': {'group': STUB_GROUP, 'store': STUB_STORE, 'asahi_stage1_sha256': ASAHI_STAGE1},
+        'boot_partition': {'uuid': BOOT_UUID}, 'data_partition': {'uuid': DATA_UUID},
+        'stub': {'group': STUB_GROUP, 'asahi_stage1_sha256': ASAHI_STAGE1},
         'gate': VERSION, 'rollback': ROLLBACK, 'fastread': FASTREAD, 'adt': ADT_VERSION, 'reused_dross': str(a.reuse_dross) if a.reuse_dross else None, 'chainload': spec.strip(), 'desktop_source': desktop['source'],
         'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
         'files': {f: {'bytes': (out / f).stat().st_size, 'sha256': sha(out / f)} for f in files}}, indent=2) + '\n')
