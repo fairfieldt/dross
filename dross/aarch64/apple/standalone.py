@@ -68,7 +68,11 @@ def module_inventory(modules):
         if len(words) >= 2 and words[0] in ('native', 'native-check') and not words[1].startswith('/'):
             if words[1] not in modules:raise ValueError('missing native module: ' + words[1])
             native.add(words[1])
-    records = {name: inspect(data, native=name in native) for name, data in modules.items() if data.startswith(b'\x7fELF')}
+    def loadable(name, data):
+        # A driver module: a shared object with no entry that no init line runs (struct: e_type 3, e_entry 0).
+        return name not in native and data[16:18] == b'\x03\x00' and not any(data[24:32])
+    records = {name: inspect(data, native=name in native, loadable=loadable(name, data))
+               for name, data in modules.items() if data.startswith(b'\x7fELF')}
     required = {line.split()[1].lstrip('/') for line in modules['init.conf'].decode('utf-8').splitlines()
                 if len(line.split()) >= 2 and line.split()[0] in ('native', 'native-check')
                 and line.split()[1].startswith('/usr/lib/dross/modules/')}
