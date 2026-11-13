@@ -963,6 +963,13 @@ pub(crate) use modem::{open as qrtr_open, receive as qrtr_receive, send as qrtr_
 #[path = "qcom_rfsa_buffer.rs"]
 pub(crate) mod rfsa;
 
+/// The file service sees only Uncertain; say which shared-memory access failed, why, and how much of the request's
+/// 250 ms was left.
+fn shared_failure(op: &str, offset: usize, bytes: usize, deadline: u64, error: Error) -> wlan::Error {
+    let left = deadline.saturating_sub(crate::time::now_ns()) / 1000;
+    crate::println!("qcom-wlfw: shared {op} offset={offset:#x} bytes={bytes:#x} {error:?}; {left} us of the request left");
+    wlan::Error::Uncertain
+}
 impl wlan::file_service::Memory for Scoped<'_> {
     fn begin(&mut self) -> wlan::Result<()> {
         self.check()?;
@@ -971,15 +978,16 @@ impl wlan::file_service::Memory for Scoped<'_> {
             .min(self.deadline);
         self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
-            .map_err(|_| wlan::Error::Uncertain)?;
+            .map_err(|e| shared_failure("begin", 0, 0, deadline, e))?;
         self.file_deadline = Some(deadline);
         Ok(())
     }
     fn read(&mut self, offset: usize, out: &mut [u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
+        let n = out.len();
         self.rfsa
             .read_owned(self.owned, self.process, self.guard, deadline, offset, out)
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| shared_failure("read", offset, n, deadline, e))
     }
     fn write(&mut self, offset: usize, bytes: &[u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
@@ -992,12 +1000,12 @@ impl wlan::file_service::Memory for Scoped<'_> {
                 offset,
                 bytes,
             )
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| shared_failure("write", offset, bytes.len(), deadline, e))
     }
     fn end(&mut self) -> wlan::Result<()> {
         let deadline = self.file_deadline.take().ok_or(wlan::Error::Uncertain)?;
         self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| shared_failure("end", 0, 0, deadline, e))
     }
 }

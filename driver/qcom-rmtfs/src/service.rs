@@ -203,6 +203,7 @@ impl Service {
             }
             let io = model.io_plan(p.peer, &p.bytes).map_err(mapped)?;
             if let Some((plan, Direction::Write)) = &io {
+                self.diagnostic.stage = "poll/shared-read-write-payload";
                 for r in plan.ranges() {
                     for at in (0..r.bytes).step_by(CHUNK) {
                         let n = (r.bytes - at).min(CHUNK);
@@ -215,14 +216,19 @@ impl Service {
             self.diagnostic.stage = "poll/model-commit";
             let committed = model.commit(prepared, &mut self.bounce).map_err(mapped)?;
             if let Some((plan, Direction::Read)) = &io {
+                // A read's data goes out through the shared memory and is read back; each step names itself, since
+                // the adapter reports every failure as Uncertain.
                 for r in plan.ranges() {
                     for at in (0..r.bytes).step_by(CHUNK) {
                         let n = (r.bytes - at).min(CHUNK);
                         let offset = r.buffer + at;
                         let expected = &self.bounce[offset..offset + n];
+                        self.diagnostic.stage = "poll/shared-write";
                         memory.write(offset, expected)?;
+                        self.diagnostic.stage = "poll/shared-readback";
                         memory.read(offset, &mut self.scratch[..n])?;
                         if self.scratch[..n] != *expected {
+                            self.diagnostic.stage = "poll/shared-mismatch";
                             return Err(transport::Error::Uncertain);
                         }
                     }
