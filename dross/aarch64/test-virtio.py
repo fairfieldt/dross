@@ -563,8 +563,12 @@ def tray(work, accel):
         # The panel opens saying it's looking; the networks follow at its next refresh.
         listed = settle('the networks', looking)
         shot('wifi-networks')
-        keys(['down', 'ret'])
-        asked = settle('the password form', listed)
+        # The pointer chooses a row, which shows its button; Enter then joins it, as the button would.
+        click(qmp_path, 60, 493)
+        chosen = settle('the chosen network', listed)
+        shot('wifi-network-chosen')
+        keys(['ret'])
+        asked = settle('the password form', chosen)
         shot('wifi-password')
         keys(list('password1') + ['ret'])
         guest.wait_for(b'tray: wifi Some(Bars(4))', 30)
@@ -591,6 +595,15 @@ def tray(work, accel):
         (work / 'screenshot-from-guest.ppm').write_bytes(b'P6\n%s %s\n255\n' % (width, height) + own)
         if (magic, int(width), int(height), maximum) != (b'P6', 1280, 800, b'255') or own != screen(socket_path, work, 'settle')[2]:
             raise RuntimeError('oscar-screenshot does not match the display')
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
+            client.sendall(b'crop 940 360 340 440\n')
+            client.shutdown(socket.SHUT_WR)
+            part = b''
+            while chunk := client.recv(1 << 20):
+                part += chunk
+        whole = screen(socket_path, work, 'settle')[2]
+        if part != b'P6\n340 440\n255\n' + b''.join(whole[((360 + y) * 1280 + 940) * 3:][:340 * 3] for y in range(440)):
+            raise RuntimeError('oscar-screenshot: a cropped picture is not that part of the display')
         # Its click is a click: it closes the battery panel reopened here, as the pointer's would.
         click(qmp_path, *BATTERY)
         reopened = settle('the battery panel again', closed)

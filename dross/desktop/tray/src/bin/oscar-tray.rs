@@ -73,8 +73,10 @@ impl Wifi for WifiService {
             Request::ListNetworks => self.client.list(until).map(Reply::Networks),
             Request::ForgetNetwork(id) => self.client.forget(id, until).map(|()| Reply::Forgotten),
         };
-        // The client lets go of its connection after an exchange it can't trust.
-        if matches!(reply, Err(oscar_wifi_control::Error::Unavailable | oscar_wifi_control::Error::TimedOut)) {
+        // The client lets go of its connection after an exchange it can't trust. An error the service itself
+        // answers with, as for a scan the radio refused, is no reason to drop it.
+        if self.client.retired() && !self.failed {
+            println!("tray: wifi connection lost on {:?}", reply.as_ref().err());
             self.failed = true;
         }
         reply
@@ -289,6 +291,7 @@ impl Tray {
 
     /// A press on an icon opens its panel, closes it if it's the one open, and otherwise changes panels.
     fn pressed(&mut self, icon: u32) {
+        println!("tray: press {icon}");
         let was = self.open.take().map(|open| open.icon);
         if was == Some(icon) {
             return;
@@ -391,6 +394,7 @@ impl Tray {
             Some(Open { panel: Panel::Zone(_), .. }) | None => false,
         };
         if gone {
+            println!("tray: panel closed, its service is gone");
             self.open = None;
         }
     }
@@ -420,6 +424,11 @@ impl Tray {
                 Some(open) => match open.ui.wait(next_poll) {
                     Ok(Event::Timeout | Event::Ready(_)) => {}
                     Ok(event) => {
+                        let event_name = match event {
+                            Event::CloseRequested => 0,
+                            Event::WindowFocus(false) => 1,
+                            _ => 2,
+                        };
                         let outcome = match (&mut open.panel, &mut self.services.wifi) {
                             (Panel::Wifi(panel), Some(wifi)) => panel.handle(&mut open.ui, wifi, event, sys::clock()),
                             (Panel::Wifi(_), None) => Outcome::Close,
@@ -428,11 +437,21 @@ impl Tray {
                             (Panel::Zone(panel), _) => panel.handle(&mut open.ui, event),
                         };
                         close = outcome == Outcome::Close;
+                        if close {
+                            println!("tray: panel closed on {}", match event_name {
+                                0 => "its close box",
+                                1 => "another window taking the keyboard",
+                                _ => "its own action",
+                            });
+                        }
                         if matches!(&open.panel, Panel::Wifi(panel) if panel.wants_refresh()) {
                             next_poll = 0;
                         }
                     }
-                    Err(_) => close = true,
+                    Err(error) => {
+                        println!("tray: panel closed, its window failed: {error:?}");
+                        close = true;
+                    }
                 },
                 None => match sys::notify_wait(self.notify, next_poll) {
                     Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
