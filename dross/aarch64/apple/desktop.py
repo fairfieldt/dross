@@ -78,7 +78,7 @@ AUDIO_CHANNELS = ['channel pmgraudio', 'channel speakermodel', 'channel audiofac
 # a service too, so a new build ships the same way (the speakers cut until apple-audio's next run, which follows).
 AUDIO_OWNERS = ['service dross-speaker-model @speakermodel=feedback',
                 'service apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                '@hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback '
+                '@hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack '
                 '@speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0']
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
