@@ -35,6 +35,55 @@ fn checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// An ICMP echo request to `router`, `size` bytes on the wire, numbered `sequence`.
+fn echo(mac: &[u8; 6], router_mac: &[u8; 6], our_ip: &[u8; 4], router_ip: &[u8; 4], sequence: usize, size: usize) -> alloc::vec::Vec<u8> {
+    let (mac, router_mac, our_ip, router_ip) = (*mac, *router_mac, *our_ip, *router_ip);
+    let mut frame = vec![0u8; size];
+        frame[..6].copy_from_slice(&router_mac);
+        frame[6..12].copy_from_slice(&mac);
+        frame[12..14].copy_from_slice(&[8, 0]);
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&((size - 14) as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 1;
+        ip[12..16].copy_from_slice(&our_ip);
+        ip[16..20].copy_from_slice(&router_ip);
+        let sum = checksum(ip);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        let icmp = &mut frame[34..];
+        icmp[0] = 8;
+        icmp[4..6].copy_from_slice(&[0x44, 0x45]);
+        icmp[6..8].copy_from_slice(&(sequence as u16).to_be_bytes());
+        for (i, c) in icmp[8..].iter_mut().enumerate() {
+            *c = (i * 17 + sequence) as u8;
+        }
+        let sum = checksum(icmp);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    frame
+}
+
+/// The echo reply that answers `request`, if `packet` is one.
+fn answers(packet: &[u8], request: &[u8], our_ip: &[u8; 4], router_ip: &[u8; 4]) -> bool {
+    let Ok(Packet::Frame(f)) = decode(packet) else { return false; };
+    if f.len() < 42 || f[12..14] != [8, 0] || f[23] != 1 || f[26..30] != *router_ip || f[30..34] != *our_ip {
+        return false;
+    }
+    let hlen = (f[14] & 15) as usize * 4;
+    let total = u16::from_be_bytes([f[16], f[17]]) as usize;
+    if hlen < 20 || total < hlen + 8 || f.len() < 14 + total {
+        return false;
+    }
+    let reply = &f[14 + hlen..14 + total];
+    if reply[0] != 0 || reply[4..8] != request[38..42] {
+        return false;
+    }
+    assert_eq!(checksum(&f[14..14 + hlen]), 0);
+    assert_eq!(checksum(reply), 0);
+    assert_eq!(&reply[4..], &request[38..]);
+    true
+}
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     let our_ip = b.value("address").unwrap_or("10.0.2.15")
@@ -89,58 +138,22 @@ fn main(boot: Handle) -> i32 {
     let router_mac = router_mac.expect("ARP reply after 30 attempts");
     println!("CDC-ECM: ARP round trip passed");
     for (sequence, size) in [60usize, 64, 128, 512, 1024, 1514].into_iter().enumerate() {
-        let mut frame = vec![0u8; size];
-        frame[..6].copy_from_slice(&router_mac);
-        frame[6..12].copy_from_slice(&mac);
-        frame[12..14].copy_from_slice(&[8, 0]);
-        let ip = &mut frame[14..34];
-        ip[0] = 0x45;
-        ip[2..4].copy_from_slice(&((size - 14) as u16).to_be_bytes());
-        ip[8] = 64;
-        ip[9] = 1;
-        ip[12..16].copy_from_slice(&our_ip);
-        ip[16..20].copy_from_slice(&router_ip);
-        let sum = checksum(ip);
-        ip[10..12].copy_from_slice(&sum.to_be_bytes());
-        let icmp = &mut frame[34..];
-        icmp[0] = 8;
-        icmp[4..6].copy_from_slice(&[0x44, 0x45]);
-        icmp[6..8].copy_from_slice(&(sequence as u16).to_be_bytes());
-        for (i, c) in icmp[8..].iter_mut().enumerate() {
-            *c = (i * 17 + sequence) as u8;
-        }
-        let sum = checksum(icmp);
-        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        let frame = echo(&mac, &router_mac, &our_ip, &router_ip, sequence, size);
         send(ch, &frame);
         let end = sys::after_ms(5000);
-        loop {
-            let packet = receive(ch, end);
-            let Ok(Packet::Frame(f)) = decode(&packet) else {
-                continue;
-            };
-            if f.len() < 42
-                || f[12..14] != [8, 0]
-                || f[23] != 1
-                || f[26..30] != router_ip
-                || f[30..34] != our_ip
-            {
-                continue;
-            }
-            let hlen = (f[14] & 15) as usize * 4;
-            let total = u16::from_be_bytes([f[16], f[17]]) as usize;
-            if hlen < 20 || total < hlen + 8 || f.len() < 14 + total {
-                continue;
-            }
-            let reply = &f[14 + hlen..14 + total];
-            if reply[0] != 0 || reply[4..8] != frame[38..42] {
-                continue;
-            }
-            assert_eq!(checksum(&f[14..14 + hlen]), 0);
-            assert_eq!(checksum(reply), 0);
-            assert_eq!(&reply[4..], &frame[38..]);
-            break;
-        }
+        while !answers(&receive(ch, end), &frame, &our_ip, &router_ip) {}
         println!("CDC-ECM: {size}-byte echo passed");
     }
+    // Many frames in flight at once, as a download makes them: every request leaves before any reply is read.
+    let burst: alloc::vec::Vec<_> = (0..48).map(|n| echo(&mac, &router_mac, &our_ip, &router_ip, 100 + n, 1514)).collect();
+    let started = sys::clock();
+    for frame in &burst { send(ch, frame); }
+    let mut missing: alloc::vec::Vec<_> = burst.iter().collect();
+    let end = sys::after_ms(5000);
+    while !missing.is_empty() {
+        let packet = receive(ch, end);
+        missing.retain(|frame| !answers(&packet, frame, &our_ip, &router_ip));
+    }
+    println!("CDC-ECM: burst of {} echoes passed in {} ms", burst.len(), (sys::clock() - started) / 1_000_000);
     0
 }

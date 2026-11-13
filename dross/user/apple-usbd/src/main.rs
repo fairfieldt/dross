@@ -75,7 +75,10 @@ impl Port {
     /// From controller in reset and PHY off to a halted xHCI host.
     fn up(&mut self) {
         let cable = self.cable;
-        self.phy.configure(if cable.host && cable.superspeed { Mode::Usb3 } else { Mode::Usb2 }, cable.flipped);
+        // Temporary, for comparing USB 2 and USB 3 on the same boot by shipping a second build; removed with the
+        // wired-network measurement.
+        let superspeed = cable.host && cable.superspeed && option_env!("DROSS_APPLE_USB2_ONLY").is_none();
+        self.phy.configure(if superspeed { Mode::Usb3 } else { Mode::Usb2 }, cable.flipped);
         self.phy.usb2_host();
         self.phy.controller_reset_deassert();
         core_host(&self.dwc);
