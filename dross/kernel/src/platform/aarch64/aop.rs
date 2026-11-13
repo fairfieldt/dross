@@ -48,6 +48,14 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     {
         return;
     }
+    // What iBoot left: the owner refuses a running AOP, and the domain a DART with other streams enabled.
+    let dart = crate::mem::map_mmio(DART, 0x4000);
+    crate::println!(
+        "aop: CPU control {:#x}, DART streams enabled {:#x}, locked {}",
+        dross_abi::io::read32(crate::mem::map_mmio(CPU_CONTROL, 4)),
+        dross_abi::io::read32(dart + 0xc00),
+        dross_abi::io::read32(dart + 0x200) & 1,
+    );
     let streams = STREAMS.iter().map(|&sid| (DART, sid)).collect();
     let group = match crate::iommu::register_asc_streams(CPU_CONTROL, streams, DART_IRQ) {
         Ok(group) => group,
