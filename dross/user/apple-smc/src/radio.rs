@@ -6,6 +6,8 @@
 //! READ_KEY operations. No operation accepts a pin, key, level, reset or pulse.
 //! EnsureOn requires the trusted group sequencer to hold actual AP166 PERST;
 //! this service neither receives nor manufactures that platform proof.
+//! EnsureOff drives the rail low (gpio-macsmc's set with value 0); the
+//! sequencer asserts PERST and stops the link first.
 use dross_abi::rights;
 use dross_rt::{Error, Handle, sys};
 
@@ -27,6 +29,19 @@ pub fn profile_matches(chip: Option<u64>, board: Option<&str>, profile: Option<&
 pub enum Operation {
     ReadState = 0,
     EnsureOn = 1,
+    EnsureOff = 2,
+}
+impl Operation {
+    const fn writes(self) -> bool {
+        matches!(self, Self::EnsureOn | Self::EnsureOff)
+    }
+    /// The output latch this operation leaves.
+    const fn wanted(self) -> u32 {
+        match self {
+            Self::EnsureOff => 0,
+            _ => 1,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -58,6 +73,7 @@ impl Request {
         let operation = match u16::from_le_bytes(bytes[4..6].try_into().ok()?) {
             0 => Operation::ReadState,
             1 => Operation::EnsureOn,
+            2 => Operation::EnsureOff,
             _ => return None,
         };
         let request = Self {
@@ -171,8 +187,8 @@ impl Reply {
             if flags != 0
                 || !observation.valid()
                 || observation.finished_ns > now
-                || (request.operation == Operation::EnsureOn
-                    && (!observation.output() || !observation.high()))
+                || (request.operation.writes()
+                    && (!observation.output() || observation.raw_level != request.operation.wanted()))
             {
                 return None;
             }
@@ -208,6 +224,7 @@ pub enum Action {
     QueryInput,
     QueryOutput,
     WriteHigh,
+    WriteLow,
 }
 /// Fixed native transaction projection. Every command uses the one gP0d key;
 /// the caller cannot supply a raw key, selector, payload or length.
@@ -224,6 +241,7 @@ impl Command {
             Action::QueryInput => 2u32 << 24,
             Action::QueryOutput => 1u32 << 24,
             Action::WriteHigh => (1u32 << 24) | 1,
+            Action::WriteLow => 1u32 << 24,
         };
         Some(value.to_le_bytes())
     }
@@ -233,7 +251,7 @@ impl Command {
         }
         let (operation, size, write_size) = match self.0 {
             Action::Metadata => (0x13u64, 0, 0),
-            Action::WriteHigh => (0x11, 4, 0),
+            Action::WriteHigh | Action::WriteLow => (0x11, 4, 0),
             _ => (0x20, 4, 4),
         };
         Some(
@@ -258,7 +276,7 @@ impl Command {
         }
         match self.0 {
             Action::Metadata => metadata.map(Completion::Metadata).ok_or(Fault::Metadata),
-            Action::WriteHigh => {
+            Action::WriteHigh | Action::WriteLow => {
                 // The write completion is status, not an inline byte count.
                 if metadata.is_some() {
                     return Err(Fault::Metadata);
@@ -398,10 +416,11 @@ impl Engine {
             Phase::Mode | Phase::VerifyMode => Action::QueryMode,
             Phase::Level if pending.mode & 1 == 0 => Action::QueryInput,
             Phase::Level | Phase::VerifyLevel => Action::QueryOutput,
+            Phase::Write if pending.request.operation == Operation::EnsureOff => Action::WriteLow,
             Phase::Write => Action::WriteHigh,
         };
         // A failed write may still have reached the rail. Never undo or retry.
-        pending.possible_write |= action == Action::WriteHigh;
+        pending.possible_write |= matches!(action, Action::WriteHigh | Action::WriteLow);
         let completion = source.transaction(action.command(), pending.request.deadline);
         let finished = source.now();
         if finished < now {
@@ -428,7 +447,7 @@ impl Engine {
                 if mode & !3 != 0 {
                     return self.failed(pending, Fault::InvalidValue, true);
                 }
-                if pending.request.operation == Operation::EnsureOn && mode & 1 == 0 {
+                if pending.request.operation.writes() && mode & 1 == 0 {
                     if pending.possible_write {
                         return self.failed(pending, Fault::InvalidValue, true);
                     }
@@ -448,13 +467,11 @@ impl Engine {
                 if level > 1 {
                     return self.failed(pending, Fault::InvalidValue, true);
                 }
-                if pending.phase == Phase::Level
-                    && pending.request.operation == Operation::EnsureOn
-                    && level == 0
-                {
+                let wanted = pending.request.operation.wanted();
+                if pending.phase == Phase::Level && pending.request.operation.writes() && level != wanted {
                     pending.phase = Phase::Write;
                 } else {
-                    if pending.phase == Phase::VerifyLevel && level == 0 {
+                    if pending.phase == Phase::VerifyLevel && level != wanted {
                         return self.failed(pending, Fault::InvalidValue, true);
                     }
                     let observation = Observation {
@@ -592,6 +609,10 @@ impl Client {
     /// entire Wi-Fi/BT group after any uncertain result. This is not radio reset.
     pub fn ensure_on(&mut self, deadline: u64) -> Result<Observation, ClientError> {
         self.call(Operation::EnsureOn, deadline)
+    }
+    /// The caller has asserted PERST and stopped the link.
+    pub fn ensure_off(&mut self, deadline: u64) -> Result<Observation, ClientError> {
+        self.call(Operation::EnsureOff, deadline)
     }
     fn lose(&mut self) {
         if !self.lost {

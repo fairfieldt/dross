@@ -877,6 +877,14 @@ impl<P: PinCtrl> Hardware for Native<P> {
     fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
         self.pins.deassert_reset(deadline)
     }
+    fn ensure_radio_off(&mut self, deadline: u64) -> Result<RadioState, Fault> {
+        let value = self.radio.ensure_off(deadline).map_err(|e| {
+            println!("apple-pcie-link: SMC EnsureOff {e:?}");
+            Fault::Transport
+        })?;
+        println!("apple-pcie-link: SMC off mode={:#x} latch={}", value.raw_mode, value.raw_level);
+        Ok(RadioState { output: value.output(), high: value.high() })
+    }
 }
 impl<P: PinCtrl> ReadHost for Native<P> {
     fn port32(&mut self, offset: u16) -> Result<u32, apple::Error> {
