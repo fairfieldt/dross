@@ -438,6 +438,10 @@ pub(super) fn run<B: Bus>(
         if let Some(stop) = &stop {
             if matches!(sys::channel_read(stop.as_handle().as_raw(), &mut [0u8; 8], &mut [], 0), Ok((4, 0))) {
                 println!("apple-pcie-link: Wi-Fi stop requested");
+                // netd marks link 2 down while no run serves it; the next run says Info and Link again.
+                if let Some(raw) = raw {
+                    let _ = sys::channel_write(raw, &encode(Packet::Link(OLink { up: false, mbps: 0 })).unwrap(), &[]);
+                }
                 let backend = controller.backend_mut();
                 let device = backend.device.take();
                 backend.joined = None;
