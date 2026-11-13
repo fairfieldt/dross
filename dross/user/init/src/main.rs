@@ -3,6 +3,7 @@
 #![no_main]
 
 extern crate alloc;
+mod control;
 mod graphics;
 mod vfct;
 mod platform;
@@ -93,6 +94,13 @@ fn main(boot: Handle) -> i32 {
     // the other end as `grant-request` (dross_rt::shell_grant).
     let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
         .then(|| sys::channel_create().expect("unix grant request channel"));
+    // A root shell's control of what init started (control.rs): unixd serves the other end as /dev/initctl.
+    let initctl = b.handle("module/unixd").is_some().then(|| sys::channel_create().expect("initctl channel"));
+    // ...and powerd's forced restart for it, when init.conf gives powerd that channel (`@initctl-power=system/initctl`).
+    let initctl_power = conf.contains("@initctl-power=").then(|| sys::channel_create().expect("initctl power channel"));
+    if let Some((ours, _)) = initctl_power {
+        control::set_power(ours);
+    }
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -112,6 +120,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = unix_grants {
             seed = seed.handle("grant-request", theirs);
         }
+        if let Some((_, theirs)) = initctl {
+            seed = seed.handle("initctl", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -121,6 +132,9 @@ fn main(boot: Handle) -> i32 {
         terminal_observed::record("unixd", process);
         sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
         b.handles.push(("personality".into(), client));
+        if let Some((ours, _)) = initctl {
+            control::start(ours, sys::dup(system, rights::ALL).expect("initctl system"));
+        }
     }
     // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
@@ -129,6 +143,9 @@ fn main(boot: Handle) -> i32 {
     }
     if let Some((ours, _)) = unix_grants {
         channels.push(("unix-grants", alloc::vec![ours]));
+    }
+    if let Some((_, theirs)) = initctl_power {
+        channels.push(("initctl-power", alloc::vec![theirs]));
     }
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -622,7 +639,11 @@ impl Args {
 /// A `start` or `native` line: runs the program; false if it could not be started.
 fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let args = take_ends(b, channels, &words[1..]);
-    let started = if words[0] == "native" { launch_native(b, &args, pci).is_some() } else { launch(b, &args, pci).is_some() };
+    let process = if words[0] == "native" { launch_native(b, &args, pci) } else { launch(b, &args, pci) };
+    if let Some(process) = process {
+        control::record(if words[0] == "native" { dross_rt::initctl::Kind::Native } else { dross_rt::initctl::Kind::Start }, &args.argv[0], process);
+    }
+    let started = process.is_some();
     if !started && words[0] == "native" && args.argv.first().is_some_and(|name| name == "gpud")
         && (args.argv.iter().skip(1).any(|arg| arg == "serve") || args.values.iter().any(|(name, value)| name == "arg" && value == "serve")) {
         println!("required native gpud refused before serving; stopping this boot");
@@ -676,8 +697,9 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
             }
         }
     }
-    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None })
+    let id = service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
+        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None });
+    id.map(control::record_service).is_some()
 }
 
 /// `wait CHANNEL [MS]`: false if nothing came.

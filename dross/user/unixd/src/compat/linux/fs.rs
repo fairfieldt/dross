@@ -1003,6 +1003,21 @@ pub(super) fn granted(p: &Process, reach: &str, flags: u32) -> Result<Arc<File>,
     }
 }
 
+/// `/dev/initctl`: init's control (dross_rt::initctl, unix/probe/initctl.c), for root only (EACCES otherwise). The
+/// open file is one connection to init's control thread, a message a read or write. ENOENT where init gave none.
+pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
+    if super::unix::state(p).credentials.lock().uid[1] != 0 {
+        return Err(EACCES);
+    }
+    let handle = crate::qemu::initctl_connect(p.pid()).ok_or(ENOENT)?;
+    match crate::object::Object::adopt(handle) {
+        Ok(crate::object::Object::Channel(end)) => {
+            Ok(File::new(Kind::Channel(Arc::new(super::unix::channel::Stream::new(end))), flags & !O_CLOEXEC))
+        }
+        _ => Err(EIO),
+    }
+}
+
 /// `/dev/open/NAME`: the shell's `open NAME`. The user's session starts the app as a click would; the open file is
 /// an empty one. ENOENT for no such app, EACCES with no session to start it in.
 pub(super) fn opened(p: &Process, app: &str, flags: u32) -> Result<Arc<File>, Errno> {

@@ -11,6 +11,10 @@ It also checks how the kernel's platform grants are used. A grant issued without
 such as hardware/apple-audio-playback) can only be moved to its owner with `@!NAME=...`, once: a plain `@NAME=...`
 asks init to duplicate it, which fails at boot. The set comes from the kernel source (move_only_grants).
 
+Some channels init makes itself, with one end for init.conf (INIT_CHANNELS): `@unix-power=` and `@unix-grants=`
+(unixd holds the other end) and `@initctl-power=` (init's control thread holds it, for a root shell's `initctl reset`;
+only powerd takes it, as `system/initctl`, beside its `smc-system`). Each may be taken once and not declared again.
+
 Usage: init_conf_check.py PATH...  (an init.conf, a DROSSRV1 bundle, or a directory searched for both)
 Lines that `include` read from the root at run time are not visible here and are not checked.
 """
@@ -25,6 +29,8 @@ IMPLICIT_HANDLES = 3
 # A `%name=$value` takes a platform value at boot; assume this many bytes for the message-size estimate.
 PLATFORM_VALUE_BYTES = 128
 LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
+# Channels init makes itself when a line names them (main.rs), each with one end for init.conf.
+INIT_CHANNELS = ('unix-power', 'unix-grants', 'initctl-power')
 
 
 def limits():
@@ -189,7 +195,31 @@ def check(text, name='init.conf', move_only=None):
         unix = dict(_pairs(w[1:], '%')).get('unix')
         if unix is not None and (w[0] != 'service' or unix != '1'):
             errors.append(f'{name}:{n}: %unix={unix}: init reads %unix=1 on a service line only')
+    errors += init_channels(lines, ends, name)
     errors += shipped_order(lines, ends, name)
+    return errors
+
+
+def init_channels(lines, ends, name):
+    """The channels init makes itself: one end each for init.conf, never declared by a `channel` line. powerd takes
+    `initctl-power` as `system/initctl`, and needs its `smc-system` route to use it."""
+    errors = []
+    for channel in INIT_CHANNELS:
+        if channel in ends:
+            errors.append(f'{name}: channel {channel}: init makes this channel itself; remove the `channel` line')
+            continue
+        taken = [(n, w, given) for n, w in lines if w[0] in LAUNCH or w[0] == 'broker'
+                 for source, given in _pairs(w[1:], '@') if source == channel]
+        if len(taken) > 1:
+            errors.append(f'{name}: {channel} has one end but lines {", ".join(str(n) for n, _, _ in taken)} take it')
+        for n, w, given in taken:
+            if channel != 'initctl-power':
+                continue
+            program = w[1].rsplit('/', 1)[-1] if w[0] != 'broker' else 'broker'
+            if program != 'powerd' or given != 'system/initctl':
+                errors.append(f'{name}:{n}: @initctl-power={given} on {program}: it is powerd\'s `system/initctl`')
+            elif 'smc-system' not in {v for _, v in _pairs(w[2:], '@')}:
+                errors.append(f'{name}:{n}: powerd has `system/initctl` but no `smc-system` route to the platform owner')
     return errors
 
 
