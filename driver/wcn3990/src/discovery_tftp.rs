@@ -26,6 +26,8 @@ enum Sent {
     Reject(usize),
     WriteAck(usize),
     Control,
+    /// A datagram from a client port (QRTR_SEND).
+    Client,
 }
 struct Message {
     bytes: Vec<u8>,
@@ -73,6 +75,9 @@ pub struct FirmwareObserved {
     /// TFTP requests naming a bdwlan.* board file (refused; board data goes over WLFW).
     pub board_requests: u32,
     pub control_sent: u32,
+    /// Datagrams client ports sent and were delivered, for QRTR_OPEN holders.
+    pub client_sent: u32,
+    pub client_received: u32,
     /// What the QRTR router left alone, and why. A run that carried on past a
     /// frame it did not understand is still a healthy run, and still has to
     /// show what it walked past: `stray` a well-formed frame aimed at something
@@ -137,6 +142,35 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     }
     pub fn handshake_mut(&mut self) -> Option<&mut Handshake> {
         self.control.as_mut()
+    }
+    /// A local port bound to a service the modem has announced on this link.
+    /// Refused while the service is unannounced: a client that waits for one
+    /// asks again after more serving, rather than holding a port to nothing.
+    pub fn open_port(&mut self, service: u32) -> Result<u32> {
+        if matches!(self.protocol.state, State::Cold | State::Uncertain) {
+            return Err(Error::Uncertain);
+        }
+        if self.protocol.router.find(service).is_none() {
+            return Err(Error::Missing);
+        }
+        self.protocol.router.open(service)
+    }
+    /// One datagram from a held port to its service, queued behind the file
+    /// services' traffic and written by the next `poll`.
+    pub fn send_port(&mut self, port: u32, body: &[u8]) -> Result<()> {
+        if matches!(self.protocol.state, State::Cold | State::Uncertain) {
+            return Err(Error::Uncertain);
+        }
+        let bytes = self.protocol.router.send(port, body, false)?;
+        self.message(bytes, Sent::Client)
+    }
+    /// The oldest datagram queued for a held port, if any.
+    pub fn receive_port(&mut self, port: u32) -> Result<Option<Vec<u8>>> {
+        Ok(self.protocol.router.receive(port)?.map(|(_, body)| body))
+    }
+    /// Indications dropped from a held port's full queue.
+    pub fn port_dropped(&self, port: u32) -> u64 {
+        self.protocol.router.port(port).map_or(0, |p| p.dropped_indications)
     }
     /// Advance the WLFW client. Requests are queued behind file traffic and leave
     /// through the same ordered GLINK publication; SCM and board data go to the caller.
@@ -346,6 +380,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
             Sent::WriteAck(_) => {}
             Sent::Control => self.observed.control_sent = self.observed.control_sent.saturating_add(1),
+            Sent::Client => self.observed.client_sent = self.observed.client_sent.saturating_add(1),
         }
         Ok(())
     }
@@ -673,6 +708,19 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
             let now = self.clock;
             self.control.as_mut().ok_or(Error::Missing)?.receive(&bytes, now);
+        } else if packet.destination.port >= router::FIRST_CLIENT_PORT {
+            // A datagram for a port a client holds (QRTR_OPEN). The router queues
+            // it and answers confirm_rx itself, so this returns before the shared
+            // RESUME_TX below; a port it does not hold is counted and left alone.
+            self.observed.failure_stage = "qrtr/client";
+            let routed = self.protocol.router.route(&bytes)?;
+            if matches!(routed.event, router::Event::Data { .. }) {
+                self.observed.client_received = self.observed.client_received.saturating_add(1);
+            }
+            for out in routed.transmit {
+                self.protocol.packet(out)?;
+            }
+            return Ok(());
         } else {
             let index = packet
                 .destination

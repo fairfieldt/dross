@@ -63,39 +63,31 @@ pub mod sys {
     /// (ready WlfwSession WRITE,0,0,0,0,0) -> WMI ready status. One bounded attempt per
     /// boot after mission mode: own SMMU bank, copy engines, HTC, WMI. No operands.
     pub const WLAN_START:u64=131;
-    /// (authenticated modem link READ, one step bound in ns,0,0,0,0) -> work completed.
-    /// One bounded pass over the modem link: answer the host services the modem
-    /// reads through us, route control records and datagrams, notice whether the
-    /// link is still there. It never waits, and a step that reaches its bound
-    /// returns what it completed; the caller repeats it. Every submission stays
-    /// well under the reset the GPU watchdog would otherwise take.
+    /// (ready WlfwSession WRITE, step bound in ns,0,0,0,0) -> datagrams delivered to ports.
+    /// One bounded pass over the session WLFW discovery returned: serve the
+    /// modem's RMTFS, RFSA, TFTP and locator requests, route datagrams to held
+    /// ports, check the modem is alive. The bound is at most 50 ms and is cut to
+    /// the step's watchdog window. Refused NotSupported unless the image allows a
+    /// modem session (`dross,modem-session-ms`); completed steps may pet the
+    /// watchdog for that span only. The caller sleeps between steps.
     pub const MODEM_SERVE: u64 = 132;
-    /// (authenticated modem link READ, service number,0,0,0,0) -> local port number.
-    /// Hold a local port to a service the modem announced. Refused while no link
-    /// has been attached, and while the link is stale; a port is kept through a
-    /// stale link and rebinds when the service is announced again, because a
-    /// modem restart moves ports and nothing may hold one across it.
+    /// (ready WlfwSession WRITE, service number,0,0,0,0) -> local port number.
+    /// A local port bound to a service the modem has announced; NotFound until it
+    /// has. At most four ports.
     pub const QRTR_OPEN: u64 = 133;
-    /// (authenticated modem link READ, local port number, immutable request READ,0,0,0).
-    /// One datagram out of that port to the service it is bound to. Flow control
-    /// belongs to whoever holds the queue, so the caller never answers confirm_rx
-    /// and the router answers for the indications it drops as well as the ones
-    /// it delivers.
+    /// (ready WlfwSession WRITE, local port, request Memory READ, length,0,0).
+    /// Copy `length` bytes (1..=4096) from the start of the Memory and queue them as
+    /// one datagram to the port's service; the next MODEM_SERVE writes it. The
+    /// router answers the modem's flow control; the caller never does.
     pub const QRTR_SEND: u64 = 134;
-    /// (authenticated modem link READ, local port number, writable output Memory WRITE,0,0,0) -> bytes.
-    /// One datagram from a port's bounded queue, oldest first, and the peer it
-    /// came from. A response to the request outstanding on that port is never
-    /// dropped; the oldest indication is. Nothing waiting returns zero.
+    /// (ready WlfwSession WRITE, local port, output Memory WRITE of at least 4096 bytes,0,0,0) -> bytes.
+    /// The oldest datagram queued for the port, written at offset 0; zero when none.
+    /// A response to the port's outstanding request is never dropped; the oldest
+    /// indication is when the queue is full. The sender is the port's service.
     pub const QRTR_RECV: u64 = 135;
-    /// (fixed MssStart authority WRITE,0,0,0,0,0) -> authenticated modem link.
-    /// Attach the QRTR edge to the retained modem session and open a link that
-    /// carries several services at once. The same receipts WLFW discovery
-    /// requires before it attaches - the actual process owns the modem power, the
-    /// modem's own watchdog is quiet, the receiver reports the qualified ready
-    /// modem of this epoch, and a bounded window is open - and none of the Wi-Fi
-    /// setup: no MSA ranges, no firmware, no handshake. MODEM_SERVE, QRTR_OPEN,
-    /// QRTR_SEND and QRTR_RECV are called on the link this returns.
-    pub const MODEM_ATTACH: u64 = 136;
+    // 136 is unused (it was MODEM_ATTACH on phone/gps: a second link to the modem
+    // cannot be held while WLFW discovery holds the edge, and would not serve the
+    // modem's file requests).
     // 137-143 are held for the Wi-Fi path's own calls (scan, association).
     /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
     /// one fixed 0.5 s, -30 dBFS, 1 kHz speaker test tone over the open APR

@@ -957,6 +957,9 @@ mod native_files;
 #[path = "qcom_wlan_start.rs"]
 mod start;
 pub(crate) use start::start as wlan_start;
+#[path = "qcom_modem_serve.rs"]
+mod modem;
+pub(crate) use modem::{open as qrtr_open, receive as qrtr_receive, send as qrtr_send, serve as modem_serve};
 #[path = "qcom_rfsa_buffer.rs"]
 pub(crate) mod rfsa;
 
