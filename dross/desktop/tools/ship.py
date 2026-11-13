@@ -416,6 +416,24 @@ def ship_tools(host):
     return len(listed.splitlines())
 
 
+def ship_net_tools(host, arch):
+    """curl, iperf3 and the network applets (nslookup, ping, ping6, traceroute) into /usr/bin, built by
+    linux/nettools/build.py for the machine's architecture, and Mozilla's roots for curl if the root has none."""
+    subprocess.run([sys.executable, dross / 'linux/nettools/build.py', '--arch', arch], check=True,
+                   stdout=subprocess.DEVNULL)
+    built_dir = dross / 'target/nettools'
+    for name in ['curl', 'iperf3', 'netbox']:
+        changed = put(host, f'/usr/bin/{name}', (built_dir / arch / 'bin' / name).read_bytes(), keep=True, mode='755')
+        print(f'{name}: {"shipped" if changed else "already there"}')
+    applets = ['nslookup', 'ping', 'ping6', 'traceroute']
+    remote(host, 'cd /usr/bin && ' + ' && '.join(f'ln -sf netbox {a}' for a in applets))
+    bundle = '/etc/ssl/certs/ca-certificates.crt'
+    if remote(host, f'test -s {bundle} && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        put(host, bundle, (built_dir / 'ca-certificates.crt').read_bytes(), mode='644')
+        print(f'{bundle}: Mozilla roots from curl.se')
+    print('in /usr/bin: curl, iperf3, ' + ', '.join(applets))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
@@ -428,6 +446,8 @@ def main():
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
+    what.add_argument('--net-tools', action='store_true',
+                      help='curl, iperf3, nslookup, ping and traceroute into /usr/bin, for any architecture')
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
@@ -439,8 +459,8 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
-        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
+    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -454,6 +474,9 @@ def main():
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
         sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
                  'ship programs to this machine one at a time')
+    if args.net_tools:
+        ship_net_tools(args.host, ARCHITECTURES[machine])
+        return
     if args.system:
         ship_system(args.host, args.system)
         return
