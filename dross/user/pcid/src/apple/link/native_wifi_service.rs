@@ -148,6 +148,9 @@ impl<B: Bus> Backend for AppleBackend<B> {
             self.device
                 .set_int(if enabled { pcie::C_UP } else { pcie::C_DOWN }, 1)
                 .map_err(|_| WError::Unavailable)?;
+            if enabled {
+                let _ = self.device.set_power_save(true);
+            }
             self.radio = enabled;
             println!("apple-pcie-link: Wi-Fi radio {}", if enabled { "on" } else { "off" });
         }
@@ -237,7 +240,7 @@ pub(super) struct Wake {
 }
 impl Wake {
     /// Binds the MSI if granted; without it (or if binding fails) the service polls every 2 ms.
-    pub fn new(resource: Option<OwnedHandle>, oeth: Option<&OwnedHandle>) -> Self {
+    pub fn new(resource: Option<OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
         let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
         let Some(resource) = resource else { return wake };
         let bound = (|| -> sys::Result<()> {
@@ -250,6 +253,9 @@ impl Wake {
             events.watch(notification.as_handle(), dross_abi::event::PENDING, 1)?;
             if let Some(oeth) = oeth {
                 events.watch(oeth.as_handle(), dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED, 2)?;
+            }
+            if let Some(power) = power {
+                events.watch(power.as_handle(), dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED, 3)?;
             }
             wake.events = Some(events);
             wake.notification = Some(notification);
@@ -282,6 +288,61 @@ impl Wake {
     }
 }
 
+/// powerd's suspend participant: on quiesce, PM_MAX with the link, rings and
+/// MSI kept up (as brcmfmac's WOWL path) and no automatic joins or scans; on
+/// resume, PM_FAST again. A failed quiesce restores PM_FAST and refuses.
+/// False once powerd's end has closed.
+fn participate<B: Bus>(controller: &mut Controller<AppleBackend<B>>, channel: Handle, suspended: &mut bool) -> bool {
+    use powerd::participant::{Kind, Reply, Request, Status};
+    let mut bytes = [0u8; 64];
+    let mut handles = [Handle(0); 4];
+    loop {
+        let (n, nh) = match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+            Ok(read) => read,
+            Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => return true,
+            Err(_) => return false,
+        };
+        for h in &handles[..nh] {
+            let _ = sys::close(*h);
+        }
+        let Some(request) = Request::decode(&bytes[..n], nh, sys::clock()) else {
+            println!("apple-pcie-link: Wi-Fi power request malformed or late ({n} bytes)");
+            continue;
+        };
+        let backend = controller.backend_mut();
+        let status = match request.kind {
+            Kind::Quiesce => {
+                let result = if backend.radio { backend.device.set_int(pcie::C_SET_PM, pcie::PM_MAX) } else { Ok(()) };
+                match result {
+                    Ok(()) => {
+                        *suspended = true;
+                        Status::Done
+                    }
+                    Err(e) => {
+                        println!("apple-pcie-link: Wi-Fi quiesce failed {e:?}; refusing");
+                        let _ = backend.device.set_power_save(true);
+                        Status::Refused
+                    }
+                }
+            }
+            Kind::Resume => {
+                if backend.radio {
+                    if let Err(e) = backend.device.set_power_save(true) {
+                        println!("apple-pcie-link: Wi-Fi resume power save {e:?}");
+                    }
+                }
+                *suspended = false;
+                Status::Done
+            }
+        };
+        println!("apple-pcie-link: Wi-Fi power {:?} epoch {} -> {status:?}", request.kind, request.epoch);
+        let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(), &[]);
+    }
+}
+
+/// Test packets only: the power-save measurement phases, each `period` long.
+const PHASES: [&str; 7] = ["PM_OFF", "PM_FAST", "PM_MAX", "PM_OFF", "PM_FAST", "PM_MAX", "radio off"];
+
 /// Run the service until the machine stops.
 pub(super) fn run<B: Bus>(
     mut controller: Controller<AppleBackend<B>>,
@@ -289,7 +350,12 @@ pub(super) fn run<B: Bus>(
     mut server: Option<Server>,
     oeth: Option<OwnedHandle>,
     mut wake: Wake,
+    mut power: Option<OwnedHandle>,
+    schedule: Option<u64>,
 ) -> ! {
+    let mut suspended = false;
+    // Phases start 30 s after the first association, once the boot's checks are done.
+    let (mut schedule_start, mut phase) = (None::<u64>, usize::MAX);
     use oscar_ethernet::{Link as OLink, Packet, decode, encode};
     let raw = oeth.as_ref().map(|c| c.as_handle().as_raw());
     let mut link_reported = false;
@@ -310,6 +376,35 @@ pub(super) fn run<B: Bus>(
                 }
             }
         }
+        if let Some(channel) = &power {
+            if !participate(&mut controller, channel.as_handle().as_raw(), &mut suspended) {
+                println!("apple-pcie-link: Wi-Fi power participant closed");
+                power = None;
+                suspended = false;
+            }
+        }
+        if let Some(period) = schedule {
+            let now = sys::clock();
+            if schedule_start.is_none() && controller.backend().joined.is_some() {
+                schedule_start = Some(now + 30_000_000_000);
+            }
+            if let Some(start) = schedule_start.filter(|&s| now >= s) {
+                let next = ((now - start) / (period * 1_000_000_000)) as usize;
+                if next != phase && next <= PHASES.len() {
+                    phase = next;
+                    let b = controller.backend_mut();
+                    let result = match PHASES.get(phase).copied() {
+                        Some("PM_OFF") => b.device.set_power_save(false),
+                        Some("PM_FAST") => b.device.set_power_save(true),
+                        Some("PM_MAX") => b.device.set_int(pcie::C_SET_PM, pcie::PM_MAX),
+                        Some(_) => b.set_radio(false, now).map(|_| ()).map_err(|_| apple_wifi::Error::Unsupported),
+                        None => b.set_radio(true, now).map(|_| ()).map_err(|_| apple_wifi::Error::Unsupported),
+                    };
+                    println!("apple-pcie-link: Wi-Fi power phase {phase} {} at {} ms: {result:?}",
+                        PHASES.get(phase).copied().unwrap_or("radio on"), now / 1_000_000);
+                }
+            }
+        }
         let backend = controller.backend_mut();
         if wake.bound() {
             backend.device.acknowledge_interrupt();
@@ -318,7 +413,7 @@ pub(super) fn run<B: Bus>(
         backend.follow_events();
         // Automatic joining and reconnection to the strongest saved network.
         let now = sys::clock();
-        if backend.joined.is_none() && backend.radio && !backend.held && now - last_attempt > RETRY_NS {
+        if backend.joined.is_none() && backend.radio && !backend.held && !suspended && now - last_attempt > RETRY_NS {
             last_attempt = now;
             if !store_seen {
                 // Networks saved before the store was reachable.

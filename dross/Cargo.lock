@@ -590,6 +590,7 @@ dependencies = [
  "dross-rt",
  "oscar-ethernet",
  "oscar-wifi-control",
+ "powerd",
 ]
 
 [[package]]

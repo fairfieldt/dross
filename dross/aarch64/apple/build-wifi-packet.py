@@ -52,7 +52,7 @@ def load(name, path):
     return module
 
 
-def firmware_module(source, private, credentials=None):
+def firmware_module(source, private, credentials=None, power_ab=None):
     extra = {5: (private / 'wifi-calibration-msf.bin').read_bytes(), 6: (private / 'mac-address-wifi0.bin').read_bytes()}
     if len(extra[6]) != 6 or extra[6][0] & 1:
         raise ValueError('private MAC must be one unicast address')
@@ -61,6 +61,8 @@ def firmware_module(source, private, credentials=None):
         if c.get('security', 'wpa2') not in ('wpa2', 'wpa3', 'open') or '\n' in c['ssid'] + c.get('password', ''):
             raise ValueError('credentials need ssid, password and security wpa2|wpa3|open')
         extra[7] = (c['ssid'] + '\n' + c.get('password', '') + '\n' + c.get('security', 'wpa2') + '\n').encode()
+    if power_ab:
+        extra[8] = f'power-ab {power_ab}\n'.encode()
     return load('wifi_firmware_module', HERE / 'wifi_firmware.py').module(source, extra)
 
 
@@ -71,6 +73,8 @@ def main():
     ap.add_argument('--private', type=Path, required=True, help='loader capture with mac-address-wifi0.bin')
     ap.add_argument('--firmware', type=Path, default=FIRMWARE)
     ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
+    ap.add_argument('--power-ab', type=int, metavar='SECONDS',
+                    help='measurement: after association, cycle power-save phases of SECONDS each')
     ap.add_argument('--check', choices=CHECKS, default='http',
                     help='with --credentials: DNS and HTTP to example.com, or measured HTTPS downloads')
     a = ap.parse_args()
@@ -138,7 +142,7 @@ def main():
     run(['python3', '-B', ROOT / 'dross/aarch64/image.py',
          kernel / 'aarch64-unknown-none-softfloat/release/dross', out / 'kernel.Image'])
 
-    module, firmware = firmware_module(a.firmware, a.private.resolve(), a.credentials)
+    module, firmware = firmware_module(a.firmware, a.private.resolve(), a.credentials, a.power_ab)
     (modules / 'wifi-4387.bin').write_bytes(module)
     base = recipe._configuration('wifi-deny', recipe.LOW_SOURCE.read_text())
     # The Wi-Fi run needs no external disk: drop fsd so a changed or absent

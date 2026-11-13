@@ -12,7 +12,7 @@ import struct
 
 SOURCE = Path('/usr/share/firmware/wifi/C-4387__s-C2')
 FILES = {1: 'maldives.trx', 2: 'P-hokkaido_M-TPHN_V-u__m-4.7.txt', 3: 'hokkaido.clmb', 4: 'hokkaido.txcb'}
-LABELS = {**FILES, 5: 'calibration', 6: 'mac', 7: 'credentials'}
+LABELS = {**FILES, 5: 'calibration', 6: 'mac', 7: 'credentials', 8: 'schedule'}
 
 
 def normalize_nvram(text):

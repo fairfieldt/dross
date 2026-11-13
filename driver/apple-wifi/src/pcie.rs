@@ -183,6 +183,7 @@ pub const C_GET_PM: u32 = 85;
 pub const C_SET_PM: u32 = 86;
 /// BRCMF_C_SET_PM modes.
 pub const PM_OFF: u32 = 0;
+pub const PM_MAX: u32 = 1;
 pub const PM_FAST: u32 = 2;
 pub const C_SET_WSEC: u32 = 134;
 pub const C_SET_WPA_AUTH: u32 = 165;
