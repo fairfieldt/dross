@@ -436,15 +436,17 @@ pub fn adapter(
         .write(Message::new(bytes, handles))
         .map_err(|(e, _)| e)?;
     let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
-    mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)
+    // The status, and for IMAGE the file's length after it.
+    mine.read(16, 1, deadline).map_err(|_| Error::PeerClosed)
 }
+/// The status that starts every reply; some replies carry more after it (UNIX_IMAGE: the file's length).
 pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
     Ok(i64::from_le_bytes(
         reply
             .bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| dross_abi::Error::InvalidArgs)?,
+            .get(..8)
+            .and_then(|status| status.try_into().ok())
+            .ok_or(dross_abi::Error::InvalidArgs)?,
     ))
 }
 /// Before the machine resets: the Unix server's disks finish, so nothing needs replaying at the next boot. An adapter

@@ -31,6 +31,8 @@ service boot-shipped %exit-first=1 %shipped=/service-check.shipped
 sleep 8000
 check /bin/busybox 0 sh /ship-service-check.sh
 sleep 9000
+check /bin/busybox 0 sh /ship-zero.sh
+sleep 9000
 reboot
 '''
 
@@ -47,8 +49,11 @@ def main():
     shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
     # init splits its lines on spaces, so the shell command lives in a script.
     script = b'mkdir -p /tmp/services && cp /service-check.shipped /tmp/services/service-check\n'
+    # The same build with one zero byte after it: its pages are identical, but it is a different file.
+    zero = b'cp /service-check.zero /tmp/services/service-check\n'
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
-        for name, data in [('service-check.shipped', program.read_bytes()), ('ship-service-check.sh', script)]:
+        for name, data in [('service-check.shipped', program.read_bytes()), ('ship-service-check.sh', script),
+                           ('service-check.zero', program.read_bytes() + b'\0'), ('ship-zero.sh', zero)]:
             entry = tarfile.TarInfo(name)
             entry.mode, entry.size = 0o755, len(data)
             archive.addfile(entry, io.BytesIO(data))
@@ -58,7 +63,7 @@ def main():
                ('boot-shipped', program)]
     machine = guest.Guest(work, CONF, modules=modules, rootfs=False)
     try:
-        machine.wait_for(b'service-check: start 3', 60)
+        machine.wait_for(b'service-check: start 4', 90)
         machine.finish(30)
     finally:
         machine.close()
@@ -78,6 +83,8 @@ def main():
         'service service-check: stopped with a handoff of 28 bytes and 1 handles',
         'service service-check: start 3, shipped',
         'service-check: start 3, handoff "from start 2" with 100 handles, page intact',
+        'service service-check: start 4, shipped',
+        'service-check: start 4, handoff "from start 3" with 100 handles, page intact',
         'service boot-shipped: start 1, shipped',
         'service boot-shipped: the shipped build failed at its start; the next start runs the built-in',
         'service boot-shipped: start 2\r',
