@@ -306,8 +306,27 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
         }
         assert!(time::now_ns() > 300_000_000_000);
         // The once-per-boot rules stand.
+        // What the modem service does, long after boot and with no session in the image: the storage snapshot,
+        // the modem start and firmware discovery, each once, discovery with its 6 to 10 s window.
+        runtime::borrow_rmtfs_snapshot().unwrap().complete_after_healthy_operation().unwrap();
+        assert!(runtime::borrow_rmtfs_snapshot().is_err());
+        runtime::kernel_feed(time::now_ns());
         runtime::borrow_mss().unwrap().complete_after_healthy_operation().unwrap();
         assert!(runtime::borrow_mss().is_err());
+        runtime::kernel_feed(time::now_ns());
+        let mut discovery = runtime::borrow_wlfw_discovery().unwrap();
+        let now = time::now_ns();
+        assert!(discovery.deadline() >= now + 5_900_000_000 && discovery.deadline() <= now + 10_000_000_000);
+        // The renewal goes on under an operation in flight, and serve steps follow it without end.
+        for _ in 0..3_000 {
+            runtime::kernel_feed(time::now_ns());
+        }
+        discovery.complete_after_healthy_operation().unwrap();
+        assert!(runtime::borrow_wlfw_discovery().is_err());
+        for _ in 0..2_000 {
+            runtime::kernel_feed(time::now_ns());
+            runtime::borrow_modem_service().unwrap().complete_after_healthy_operation().unwrap();
+        }
         unsafe {
             assert_eq!(*WORDS.0.get(), [0; 6]);
         }

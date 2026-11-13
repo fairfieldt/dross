@@ -27,8 +27,12 @@ FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 DEVICES = {'6t': {'size': (1080, 2340), 'scale': 3, 'cutout': (150, 96), 'corner': 100},
            '6': {'size': (1080, 2280), 'scale': 3, 'cutout': (330, 126), 'corner': 100},
            'deck': {'size': (800, 1280), 'scale': 1, 'cutout': None, 'corner': 0}}
-# What the launcher offers here, in its order: the programs that need no disk, network or Linux.
-APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
+# What the launcher offers here, in its order: the native programs of the one program table
+# (desktop/tools/ship.py), as every image without a root to ship to carries them. Those that want a disk or a
+# network start without one.
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import ship  # noqa: E402
+APPS, RECIPES, GRANTS = ship.image_apps('aarch64')
 
 
 def build():
@@ -37,8 +41,11 @@ def build():
                     '--features', 'virtiod/native', '--bins'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release',
                     '--target', 'aarch64-unknown-none', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher',
-                    '-p', 'oscar-notepad', '-p', 'oscar-scrawl', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
-                    'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-scrawl/app,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
+                    '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
+                    'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native,oscar-ui-native/native', '--bins'], cwd=ROOT, check=True)
+    for name in APPS:
+        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'desktop/Cargo.toml'), '--release', *RECIPES[name][0]],
+                       cwd=ROOT, check=True)
 
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-keyboard','--example','layout','--release'],cwd=ROOT,check=True)
     subprocess.run(['cargo','build','--manifest-path',str(ROOT/'desktop/Cargo.toml'),'-p','oscar-desktop','--example','home','--release'],cwd=ROOT,check=True)
@@ -47,7 +54,8 @@ def configuration(width, height, scale, check=False, cutout=None):
     # Initial launcher hints; windowd configures the actual mobile content bounds.
     cw, ch = width // scale - 12, height // scale - 28
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
-    apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
+    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
+                     *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     # The radio and battery are fixed values here: this machine has neither.
     status = '%wifi=3 %battery=80' + (f' %cutout={cutout[0]}x{cutout[1]}' if cutout else '')
     probe=(f'channel inputcheck\nnative oscar-inputcheck @inputcheck=window {fonts}\n' if check else '')
@@ -264,7 +272,7 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     time.sleep(.5)
     qmp.screen(out,'app',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    if log.count('launcher: started oscar-controls')!=1 or 'launcher: started oscar-scrawl' in log:
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=2:
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
@@ -315,7 +323,8 @@ def main():
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'),
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard', *APPS]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
-                      *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS], ('init.conf', work / 'init.conf')])
+                      *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS],
+                      *[(name, path) for name, (path, _) in GRANTS.items()], ('init.conf', work / 'init.conf')])
         qmp_path = Path(sockets) / 'qmp'
         display = 'none' if args.check else ('cocoa,zoom-to-fit=on' if platform.system() == 'Darwin' else 'gtk,zoom-to-fit=on')
         command = ['qemu-system-aarch64', '-name', f'Oscar {args.device}', '-machine', 'virt,gic-version=3',

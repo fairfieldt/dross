@@ -13,7 +13,9 @@ plugged in. To reset the phone, hold power for about 12 s.
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
 
-Home lists Notepad, Scrawl and Every Control: the programs that need no disk, network or Linux. The clock
+Home lists the native programs of the one program table (desktop/tools/ship.py), the same as any other
+machine's: until the phone has a root to ship programs to, the image carries them. Those that want a disk or a
+network start without one. The clock
 is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
 reads it yet. The battery is left out too whenever a sample fails a read or a check.
 """
@@ -35,10 +37,13 @@ import fdt  # noqa: E402
 # Panel pixels, as aarch64/phone.py has them for the same phone; the notch is an estimate until it is measured.
 PANEL = {'enchilada': {'size': (1080, 2280), 'cutout': (330, 126)}}
 SCALE = 3
-APPS = ['oscar-notepad', 'oscar-scrawl', 'oscar-controls']
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import ship  # noqa: E402
+APPS, RECIPES, GRANTS = ship.image_apps('aarch64')
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
-DESKTOP = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
-           'oscar-launcher', *APPS]
+CORE = ['oscar-session', 'oscar-windowd', 'oscar-touch-seat', 'oscar-phone-status', 'oscar-keyboard',
+        'oscar-launcher']
+DESKTOP = [*CORE, *APPS]
 # As phone/buttonscheck/grants.json gives them to buttonsd's self test.
 KEYS = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read', 'hardware/qcom-tlmm-gpio24',
         'hardware/qcom-tlmm-gpio52', 'hardware/qcom-tlmm-gpio124', 'hardware/qcom-tlmm-gpio126',
@@ -69,7 +74,8 @@ def configuration(board, probe_ms):
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
         end = [f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
-    apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
+    apps = ' '.join([*[f'@module/{name}=module/{name}' for name in APPS],
+                     *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard',
@@ -136,16 +142,20 @@ def main():
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
-             '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-notepad',
-             '-p', 'oscar-scrawl', '-p', 'oscar-keyboard', '-p', 'oscar-ui-native', '--features',
-             'oscar-desktop-native/native,oscar-launcher/native,oscar-notepad/app,oscar-scrawl/app,'
-             'oscar-keyboard/native,oscar-ui-native/native', *[x for name in DESKTOP for x in ('--bin', name)]])
+             '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
+             '--features', 'oscar-desktop-native/native,oscar-launcher/native,oscar-keyboard/native',
+             *[x for name in CORE for x in ('--bin', name)]])
+        # Each program as the table builds it for any machine.
+        for name in APPS:
+            run(['cargo', 'build', '--offline', '--locked', '--release', '--manifest-path', 'desktop/Cargo.toml',
+                 '--target-dir', str(desktop), *RECIPES[name][0]])
         run([*cargo, '--manifest-path', 'phone/buttonsd/Cargo.toml', '--target-dir', str(out / 'cargo-buttonsd')])
         modules = [module(user / 'aarch64-unknown-none/release/dwc3d', 'dwc3d'),
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
-                   *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS]]
+                   *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
+                   *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
              *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
