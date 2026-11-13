@@ -7,14 +7,14 @@ const SLOW_NS: u64 = 100_000_000;
 
 /// Profile of job publication: begin_use+grow, per-command encoding, owner
 /// leases, ring start, and the per-image/next-image path; calls and ns.
-pub(crate) static PHASES: [core::sync::atomic::AtomicU64; 12] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 12];
-pub(crate) const PHASE_NAMES: [&str; 6] = ["setup", "commands", "leases", "start", "next_image", "retire"];
+pub(crate) static PHASES: [core::sync::atomic::AtomicU64; 14] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 14];
+pub(crate) const PHASE_NAMES: [&str; 7] = ["setup", "commands", "leases", "start", "next_image", "retire", "clean_sources"];
 pub(crate) fn phase(index: usize, started_ns: u64) {
     PHASES[index * 2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     PHASES[index * 2 + 1].fetch_add(clock().saturating_sub(started_ns), core::sync::atomic::Ordering::Relaxed);
 }
-pub(crate) fn phases() -> [(&'static str, u64, u64); 6] {
+pub(crate) fn phases() -> [(&'static str, u64, u64); 7] {
     core::array::from_fn(|i| (PHASE_NAMES[i], PHASES[i * 2].load(core::sync::atomic::Ordering::Relaxed), PHASES[i * 2 + 1].load(core::sync::atomic::Ordering::Relaxed)))
 }
 const REPORT_INTERVAL_NS: u64 = 2_000_000_000;
