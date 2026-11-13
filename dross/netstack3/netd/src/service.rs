@@ -543,8 +543,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         ),
         _ => return Err(Error::InvalidArgs),
     };
-    // Every connection subscribes, and factories, providers and queries besides.
-    let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
+    // Every connection subscribes, and factories, providers and queries (two each, up to MAX_JOBS) besides.
+    let queue = EventQueue::create(MAX_CONNECTIONS + 256)?;
     if matches!(&nic, Transport::Ethernet(_)) {
         startup(&mut engine, &mut nic, manager.as_mut(), &queue)?;
     }

@@ -17,6 +17,16 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// What SO_SNDBUF and SO_RCVBUF read as before a program sets them: netd's TCP window, 1 MiB.
+const BUFFER_DEFAULT: u64 = 1 << 20;
+/// SO_SNDBUF, SO_RCVBUF and their FORCE forms: which of `Socket::buffers`.
+fn buffer_option(level: u64, name: u64) -> Option<usize> {
+    match (level, name) {
+        (1, 7) | (1, 32) => Some(0),
+        (1, 8) | (1, 33) => Some(1),
+        _ => None,
+    }
+}
 /// Compatibility flags for reuse and UDP; TCP settings go to the real engine.
 fn option_bit(level: u64, name: u64, datagram: bool) -> Option<u32> {
     match (level, name) {
@@ -50,6 +60,9 @@ pub struct Socket {
     write_timeout: AtomicU64,
     /// Which options in `option_bit` a program has turned on. Nothing acts on them; they read back as on Linux.
     options: core::sync::atomic::AtomicU32,
+    /// SO_SNDBUF and SO_RCVBUF as a program set them, or zero. netd sizes its own windows (up to `BUFFER_DEFAULT`);
+    /// these read back doubled, as on Linux, so programs that set them (iperf3) go on.
+    buffers: [AtomicU64; 2],
     /// UDP rather than TCP.
     datagram: bool,
     /// A connected UDP socket's peer, which the kernel keeps.
@@ -70,6 +83,7 @@ impl Socket {
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
             options: core::sync::atomic::AtomicU32::new(0),
+            buffers: [AtomicU64::new(0), AtomicU64::new(0)],
             datagram,
             peer: Mutex::new(None),
         }
@@ -479,6 +493,12 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Ordering::Relaxed,
                 );
                 Ok(0)
+            } else if let Some(which) = buffer_option(a[1], a[2]) {
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                socket.buffers[which].store(u64::from(read_u32(p, a[3])?), Ordering::Relaxed);
+                Ok(0)
             } else if let Some(option) = tcp_option(a[1], a[2], socket.datagram) {
                 if a[4] < 4 {
                     return Err(EINVAL);
@@ -512,6 +532,11 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
             } else if a[1] == 1 && a[2] == 3 {
                 if socket.datagram { 2 } else { 1 }
+            } else if let Some(which) = buffer_option(a[1], a[2]) {
+                match socket.buffers[which].load(Ordering::Relaxed) {
+                    0 => BUFFER_DEFAULT as u32,
+                    set => (set * 2).min(u64::from(u32::MAX)) as u32,
+                }
             } else if a[1] == 1 && a[2] == 39 {
                 2
             } else if a[1] == 1 && a[2] == 38 {
