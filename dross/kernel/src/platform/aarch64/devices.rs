@@ -15,6 +15,17 @@ pub fn physical_dma_below_4g() -> bool {
 }
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+/// PCIe memory windows. Apple's fabric needs non-posted (nGnRnE) stores for
+/// SoC MMIO but posted (nGnRE) stores for PCIe BARs; a non-posted store to a
+/// BAR stalls the machine (results/apple-m2/wifi-pcie/run-3).
+static POSTED: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+pub(super) fn delegate_posted_window(base: u64, size: u64) {
+    delegate_mmio_window(base, size);
+    POSTED.lock().push((base, size));
+}
+pub fn posted_mmio(pa: u64) -> bool {
+    POSTED.lock().iter().any(|&(base, size)| pa >= base && pa < base + size)
+}
 pub(super) fn delegate_mmio_window(base: u64, size: u64) {
     assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
     WINDOWS.lock().push((base, size));

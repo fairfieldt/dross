@@ -184,6 +184,9 @@ mod target {
         if let Err(error) = engine.custody().ready() {
             println!("apple-pcie-link: ready delivery {error:?}; group retained");
         }
+        if engine.custody().mode() == apple::link::cold_deny::Mode::Wifi {
+            engine.cold_custody().wifi();
+        }
     }
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;

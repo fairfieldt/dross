@@ -24,6 +24,8 @@ mod retained_map;
 mod retained_topology;
 #[path = "native_progress.rs"]
 mod progress;
+#[path = "native_wifi.rs"]
+mod wifi;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -96,7 +98,7 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        "mode" => link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
+        "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
 }
@@ -112,7 +114,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -120,9 +122,16 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
+/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages.
+const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
 fn link_descriptor(meta: &Bootstrap) -> bool {
-    meta.handles.len() == link::WINDOWS.len()
-        && meta.values.len() == 19
+    meta.handles.len() == link::WINDOWS.len() + WIFI_WINDOWS.len()
+        && meta.values.len() == 19 + 2 * WIFI_WINDOWS.len()
+        && WIFI_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
+            meta.handles[link::WINDOWS.len() + i].0 == *name
+                && meta.value_u64(&format!("{name}-base")) == Some(*base)
+                && meta.value_u64(&format!("{name}-size")) == Some(*size)
+        })
         && meta.value_u64("chip") == Some(0x8112)
         && meta.value("board") == Some("apple,j413")
         && meta.value("profile") == Some(link::PROFILE)
@@ -283,6 +292,8 @@ pub struct Seed {
     pub ready: Option<OwnedHandle>,
     pub dma: Option<OwnedHandle>,
     pub deny: Option<OwnedHandle>,
+    pub firmware: Option<OwnedHandle>,
+    pub ethernet: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -476,7 +487,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5 | 6) {
+        if !matches!(seed.handle_count(), 5..=8) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -500,6 +511,16 @@ impl Seed {
             },
             deny: if meta.handle("deny").is_some() {
                 Some(take(&mut seed, &meta, "deny")?)
+            } else {
+                None
+            },
+            firmware: if meta.handle("firmware").is_some() {
+                Some(take(&mut seed, &meta, "firmware")?)
+            } else {
+                None
+            },
+            ethernet: if meta.handle("ethernet").is_some() {
+                Some(take(&mut seed, &meta, "ethernet")?)
             } else {
                 None
             },
@@ -541,6 +562,9 @@ pub struct Native<P> {
     _dma_capsule: Option<OwnedHandle>,
     deny: Option<link::cold_deny::Caller<link::cold_deny::Syscalls>>,
     mode: link::cold_deny::Mode,
+    firmware: Option<OwnedHandle>,
+    ethernet: Option<OwnedHandle>,
+    wifi_windows: Vec<OwnedHandle>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -554,6 +578,8 @@ impl<P: PinCtrl> Native<P> {
             ready,
             dma,
             deny,
+            firmware,
+            ethernet,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -565,7 +591,7 @@ impl<P: PinCtrl> Native<P> {
             capsule.as_handle(),
             Deadline::from_now(Duration::from_secs(2)),
         )?;
-        if message.handle_count() != link::WINDOWS.len() {
+        if message.handle_count() != link::WINDOWS.len() + WIFI_WINDOWS.len() {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
@@ -573,7 +599,7 @@ impl<P: PinCtrl> Native<P> {
             return Err(Error::InvalidArgs);
         }
         let (dma_capsule, dma, deny) = match (mode, dma, deny) {
-            (link::cold_deny::Mode::RetainedMap, Some(capsule), None) => {
+            (link::cold_deny::Mode::RetainedMap | link::cold_deny::Mode::Wifi, Some(capsule), None) => {
                 let authority = retained_map::receive_dma(&capsule)?;
                 (
                     Some(capsule),
@@ -603,6 +629,10 @@ impl<P: PinCtrl> Native<P> {
             }
             pages.push(MmioPage::map(take(&mut message, &meta, w.name)?, w)?);
         }
+        let mut wifi_windows = Vec::new();
+        for (name, _, _) in WIFI_WINDOWS {
+            wifi_windows.push(take(&mut message, &meta, name)?);
+        }
         println!(
             "apple-pcie-link: radio PWREN DT binding={} power domains={}; pinned J413 source profile, no synthesized DT binding",
             meta.value_u64("radio-power-dtb-binding").unwrap(),
@@ -623,6 +653,9 @@ impl<P: PinCtrl> Native<P> {
             _dma_capsule: dma_capsule,
             deny,
             mode,
+            firmware,
+            ethernet,
+            wifi_windows,
             trace: {
                 let mut trace = Vec::new();
                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
