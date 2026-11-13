@@ -23,12 +23,14 @@ $TS status
 LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
 LIMIT=90 bounded sbx socks $SOCKS sbx-peer:5000 15s
 if [ -f /etc/tailnet-tun ]; then
+    # Where tailscaled's goroutines wait after the bulk transfer, in case the path stalled.
+    $TS debug goroutines 2>&1 | grep -E '^goroutine|tun|Tun|magicsock|netstack|wireguard-go/device|syscall\.' | sed 's/^/TAILNET-G /' | head -400
     # Through tailscale0 by MagicDNS name, with no proxy: ICMP, HTTPS and iperf3 both ways.
     ln -sf /usr/local/bin/netbox /tmp/ping
     LIMIT=30 bounded /tmp/ping -c 20 sbx-peer | sed 's/^/TAILNET-PING /'
     LIMIT=60 bounded curl -sk -o /dev/null -w 'TAILNET-CURL %{http_code} %{size_download} bytes in %{time_total} s\n' https://sbx-peer:8443/big
-    LIMIT=30 bounded iperf3 -c sbx-peer -t 10 | sed 's/^/TAILNET-IPERF-SEND /'
-    LIMIT=30 bounded iperf3 -c sbx-peer -t 10 -R | sed 's/^/TAILNET-IPERF-RECEIVE /'
+    LIMIT=30 bounded iperf3 -4 -c sbx-peer -t 10 | sed 's/^/TAILNET-IPERF-SEND /'
+    LIMIT=30 bounded iperf3 -4 -c sbx-peer -t 10 -R | sed 's/^/TAILNET-IPERF-RECEIVE /'
 fi
 $TS status --json | grep -E '"(HostName|Relay|CurAddr|RxBytes|TxBytes|LastHandshake)"' | head -14
 done_ssh() { [ -f /tmp/ssh-done ]; }

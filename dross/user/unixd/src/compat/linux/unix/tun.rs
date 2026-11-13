@@ -40,6 +40,8 @@ struct Attached {
     flags: u16,
     /// Administratively up (`ip link set up`), which writes need, as Linux's do.
     up: AtomicBool,
+    /// Packets read and written, writes refused because netd's channel was full, and what netd sent that wasn't a packet.
+    counts: [AtomicU64; 4],
 }
 /// The attached TUN files, by name, for what rtnetlink sets on their links.
 static ATTACHED: Mutex<Vec<Weak<Attached>>> = Mutex::new(Vec::new());
@@ -55,6 +57,12 @@ pub fn changed(name: &[u8; 16], up: bool, _mtu: u32) {
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        let [read, written, full, bad] = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
+        crate::println!(
+            "unixd: tun {}: {read} packets read, {written} written, {full} writes found netd's channel full, {bad} not packets",
+            core::str::from_utf8(&self.name[..end]).unwrap_or("?")
+        );
         ATTACHED.lock().retain(|weak| weak.strong_count() != 0);
         links::link_gone(&self.name);
         super::netlink::link_removed(&Link {
@@ -187,6 +195,7 @@ impl Tun {
             index: status as u32,
             flags: flags & (IFF_TUN | IFF_NO_PI | IFF_ONE_QUEUE | IFF_TUN_EXCL),
             up: AtomicBool::new(false),
+            counts: Default::default(),
         });
         ATTACHED.lock().push(Arc::downgrade(&attached));
         *slot = Some(attached);
@@ -217,6 +226,7 @@ impl Tun {
             };
             // Anything but a packet of this generation is a protocol error from netd, which this drops.
             let Ok(oipl::Message::Packet { generation: GENERATION, family, bytes }) = oipl::decode(&message.bytes) else {
+                attached.counts[3].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             if !message.handles.is_empty() {
@@ -229,6 +239,7 @@ impl Tun {
             }
             packet.extend_from_slice(bytes);
             packet.truncate(len);
+            attached.counts[0].fetch_add(1, Ordering::Relaxed);
             return Ok(packet);
         }
     }
@@ -261,11 +272,18 @@ impl Tun {
         .map_err(|_| EINVAL)?;
         loop {
             match attached.endpoint.write(Message::new(encoded.to_vec(), Vec::new())) {
-                Ok(()) => return Ok(data.len()),
+                Ok(()) => {
+                    attached.counts[1].fetch_add(1, Ordering::Relaxed);
+                    return Ok(data.len());
+                }
                 Err((dross_abi::Error::ShouldWait, _)) if !nonblocking => {
+                    attached.counts[2].fetch_add(1, Ordering::Relaxed);
                     sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
                 }
-                Err((dross_abi::Error::ShouldWait, _)) => return Err(EAGAIN),
+                Err((dross_abi::Error::ShouldWait, _)) => {
+                    attached.counts[2].fetch_add(1, Ordering::Relaxed);
+                    return Err(EAGAIN);
+                }
                 Err(_) => return Err(EBADFD),
             }
         }
