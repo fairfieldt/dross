@@ -108,6 +108,9 @@ pub struct Socket {
     /// SO_SNDBUF and SO_RCVBUF as a program set them, or zero. netd sizes its own windows (up to `BUFFER_DEFAULT`);
     /// these read back doubled, as on Linux, so programs that set them (iperf3) go on.
     buffers: [AtomicU64; 2],
+    /// SO_MARK, which root may set. Only policy routing reads a mark, and netd has none, so it changes nothing, as on a
+    /// Linux machine without fwmark rules; tailscaled marks its own sockets this way when it runs with a TUN device.
+    mark: core::sync::atomic::AtomicU32,
     kind: Kind,
     /// Anything but TCP: whole messages, each sent to and received from an address.
     datagram: bool,
@@ -133,6 +136,7 @@ impl Socket {
             write_timeout: AtomicU64::new(0),
             options: core::sync::atomic::AtomicU32::new(0),
             buffers: [AtomicU64::new(0), AtomicU64::new(0)],
+            mark: core::sync::atomic::AtomicU32::new(0),
             kind,
             datagram: kind != Kind::Tcp,
             peer: Mutex::new(None),
@@ -637,6 +641,16 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     socket.options.fetch_and(!bit, Ordering::Relaxed);
                 }
                 Ok(0)
+            } else if (a[1], a[2]) == (1, 36) {
+                // SO_MARK
+                if state(p).credentials.lock().uid[1] != 0 {
+                    return Err(EPERM);
+                }
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                socket.mark.store(read_u32(p, a[3])?, Ordering::Relaxed);
+                Ok(0)
             } else {
                 Err(92)
             }
@@ -664,6 +678,8 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     0 => BUFFER_DEFAULT as u32,
                     set => (set * 2).min(u64::from(u32::MAX)) as u32,
                 }
+            } else if a[1] == 1 && a[2] == 36 {
+                socket.mark.load(Ordering::Relaxed)
             } else if a[1] == 1 && a[2] == 39 {
                 2
             } else if a[1] == 1 && a[2] == 38 {
