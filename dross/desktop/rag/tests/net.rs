@@ -8,7 +8,7 @@
 use oscar_http::host::HostNetwork;
 use oscar_rag::{
     api::{self, ApiError, Code, Kind},
-    net::{self, Client, Job, Lane, Queue, interpret, lane},
+    net::{self, Client, Job, Lane, Net, Queue, interpret, lane},
     request::{
         Answer, CommentSort, Failure, Request, SearchSort, Sort, Submit, Top, UserSort, Vote,
     },
@@ -18,7 +18,8 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::channel,
     },
     thread,
     time::Duration,
@@ -33,15 +34,23 @@ struct Reply {
     silence: bool,
     /// Promise a body, send none of it, hang up.
     cut: bool,
+    /// Take this long to answer, so that a program asking two things shows up as two
+    /// connections rather than one after another.
+    hold: Duration,
 }
 
 /// A server that answers what it's told to, on a port of its own.
+///
+/// One thread per connection, which is what makes it a server a program can ask two
+/// things of at once: what is counted here includes whether two were ever open together.
 struct Server {
     address: String,
-    /// What it was asked: one entry per connection, head and body as they came.
+    /// What it was asked: one entry per request, head and body as they came.
     seen: Arc<Mutex<Vec<String>>>,
-    stop: Sender<()>,
-    hold: Arc<Mutex<Option<TcpStream>>>,
+    /// How many connections are open now, and the most there ever were at once.
+    open: Arc<AtomicUsize>,
+    busiest: usize,
+    stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -51,73 +60,96 @@ impl Server {
         Server::moving(move |_| reply.clone())
     }
     /// A server whose answer depends on what was asked.
-    fn moving(reply: impl Fn(&str) -> Reply + Send + 'static) -> Server {
+    fn moving(reply: impl Fn(&str) -> Reply + Send + Sync + 'static) -> Server {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap().to_string();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (stop, over) = channel::<()>();
-        let asked = seen.clone();
-        let waiting = Arc::new(Mutex::new(None));
-        let held = waiting.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let reply = Arc::new(reply);
+        let (asked, over, counting, peaking, saying, ending) = (
+            seen.clone(),
+            stopped.clone(),
+            open.clone(),
+            peak.clone(),
+            reply.clone(),
+            stopped.clone(),
+        );
         let handle = thread::spawn(move || {
-            // Never blocking on anything for long: a server told to be silent holds its
-            // connection, and a thread stuck in `accept` would never hear the test ends.
+            // Nothing here is ever waited on: a connection being answered has a thread of
+            // its own, so this one is free to notice the next and to notice the test ends.
             socket.set_nonblocking(true).unwrap();
-            'server: loop {
-                match over.recv_timeout(Duration::from_millis(20)) {
-                    Err(RecvTimeoutError::Timeout) => {}
-                    _ => return,
-                }
-                let Ok((mut peer, _)) = socket.accept() else {
+            while !ending.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+                let Ok((peer, _)) = socket.accept() else {
                     continue;
                 };
-                // A connection from a nonblocking listener is nonblocking too; reading
-                // its request needs that not to be so.
-                peer.set_nonblocking(false).unwrap();
-                // And it answers again on a connection the client kept, as qoi does:
-                // what is recorded is one entry per request, not per connection.
-                // Nothing more to read is this connection ending, not the server: the
-                // next one is still asked.
-                while let Some(head) = reads(&mut peer, &over) {
-                    let said = head.lines().next().unwrap_or_default().to_string();
-                    asked.lock().unwrap().push(head);
-                    let reply = reply(&said);
-                    if reply.silence {
-                        // Hold it open, so that only the client's own time ends it.
-                        *held.lock().unwrap() = Some(peer);
-                        continue 'server;
+                let (answer, gone, count, top, saying) = (
+                    asked.clone(),
+                    over.clone(),
+                    counting.clone(),
+                    peaking.clone(),
+                    saying.clone(),
+                );
+                thread::spawn(move || {
+                    let mut peer = peer;
+                    // A connection from a nonblocking listener is nonblocking too;
+                    // answering it needs that not to be so.
+                    peer.set_nonblocking(false).unwrap();
+                    let open = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    top.fetch_max(open, Ordering::SeqCst);
+                    // And it answers again on a connection the client kept, as the server
+                    // in front of rd does: one entry per request, not per connection.
+                    // Nothing more to read is that connection ending, not the server.
+                    while let Some(head) = reads(&mut peer, &gone) {
+                        let said = head.lines().next().unwrap_or_default().to_string();
+                        answer.lock().unwrap().push(head);
+                        let reply = saying(&said);
+                        if reply.hold > Duration::ZERO {
+                            thread::sleep(reply.hold);
+                        }
+                        if reply.silence {
+                            // Hold it open, so that only the client's own time ends it.
+                            while !gone.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            break;
+                        }
+                        let body = reply.body.as_bytes();
+                        let length = if reply.cut {
+                            body.len() + 4096
+                        } else {
+                            body.len()
+                        };
+                        let line = format!(
+                            "HTTP/1.1 {} X\r\nContent-Length: {length}\r\n\r\n",
+                            reply.status
+                        );
+                        if peer.write_all(line.as_bytes()).is_err()
+                            || (!reply.cut && peer.write_all(body).is_err())
+                        {
+                            break;
+                        }
+                        if peer.flush().is_err() {
+                            break;
+                        }
+                        if reply.cut {
+                            // An answer that stops short of its own length leaves nowhere
+                            // to start a next request from, so this hangs up on it.
+                            break;
+                        }
                     }
-                    let body = reply.body.as_bytes();
-                    let length = if reply.cut {
-                        body.len() + 4096
-                    } else {
-                        body.len()
-                    };
-                    let line = format!(
-                        "HTTP/1.1 {} X\r\nContent-Length: {length}\r\n\r\n",
-                        reply.status
-                    );
-                    if peer.write_all(line.as_bytes()).is_err()
-                        || (!reply.cut && peer.write_all(body).is_err())
-                    {
-                        break 'server;
-                    }
-                    if peer.flush().is_err() {
-                        break;
-                    }
-                    if reply.cut {
-                        // An answer that stops short of its own length leaves nowhere to
-                        // start a next request from, so this hangs up on it.
-                        break;
-                    }
-                }
+                    count.fetch_sub(1, Ordering::SeqCst);
+                });
             }
         });
         Server {
             address,
             seen,
-            stop,
-            hold: waiting,
+            open,
+            busiest: peak.load(Ordering::SeqCst),
+            stop: stopped,
             thread: Some(handle),
         }
     }
@@ -126,12 +158,16 @@ impl Server {
     fn asked(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
-    /// The request line of the last connection, which is what nearly every test here is.
+    /// The request line of the last one, which is what nearly every test here is.
     fn last(&self) -> String {
         self.asked()
             .last()
             .map(|head| head.lines().next().unwrap_or_default().to_string())
             .unwrap_or_default()
+    }
+    /// The most connections it had open at one moment.
+    fn at_once(&self) -> usize {
+        self.busiest.max(self.open.load(Ordering::SeqCst))
     }
     /// Asks one thing and takes the answer, leaving nothing borrowed.
     fn ask(&self, request: Request) -> Answer {
@@ -143,10 +179,9 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        // A connection held for a timeout is the only thing keeping that thread in its
-        // own loop; let it go, then say it's over.
-        drop(self.hold.lock().unwrap().take());
-        let _ = self.stop.send(());
+        // The threads answering stop when their clients go away or the flag says so; the
+        // one that accepts is the one that would otherwise outlive the test.
+        self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -158,7 +193,7 @@ impl Drop for Server {
 /// A connection that is kept says nothing between requests; that is waited out quietly,
 /// with the test's own ending checked in between, so that a connection nobody is using
 /// doesn't hold the server's thread past the test.
-fn reads(peer: &mut TcpStream, over: &Receiver<()>) -> Option<String> {
+fn reads(peer: &mut TcpStream, over: &AtomicBool) -> Option<String> {
     let _ = peer.set_read_timeout(Some(Duration::from_millis(100)));
     let mut bytes: Vec<u8> = Vec::new();
     let mut piece = [0; 8192];
@@ -166,9 +201,8 @@ fn reads(peer: &mut TcpStream, over: &Receiver<()>) -> Option<String> {
         match peer.read(&mut piece) {
             Ok(0) => return None,
             Err(why) if matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                match over.try_recv() {
-                    Err(TryRecvError::Empty) => continue,
-                    _ => return None,
+                if over.load(Ordering::SeqCst) {
+                    return None;
                 }
             }
             Err(_) => return None,
@@ -872,6 +906,86 @@ fn a_write_reddit_refused_keeps_its_own_words() {
     };
     // 1.11: the words are Reddit's own, as written.
     assert!(matches!(*write, api::Write::Refused(words) if !words.is_empty()));
+}
+
+/// A reply that takes a moment, so that asking two things shows as two connections.
+fn slowly(reply: Reply, hold: Duration) -> Reply {
+    Reply { hold, ..reply }
+}
+
+/// Starts the threads and hands back the way to hear what came of each.
+fn asking(server: &Server) -> (Net, std::sync::mpsc::Receiver<Answer>) {
+    let (said, arrived) = channel::<Answer>();
+    let net = Net::start(server.client(), move |reply| {
+        let _ = said.send(reply.answer);
+    });
+    (net, arrived)
+}
+
+#[test]
+fn what_is_asked_at_once_is_asked_at_once() {
+    // The reason there is more than one thread: a start-up asks who is signed in, what
+    // they're subscribed to, and which accounts there are, and none of those three can be
+    // answered out of another. One thread doing them would take three times as long as
+    // the slowest, and would look to the person reading as a slow start.
+    //
+    // What proves it is the server's own count of connections it had open together: a
+    // client that asks one thing at a time can only ever have one. The time the whole
+    // thing takes is not what's asserted — the first connections a macOS process makes
+    // cost the better part of a second, which is a fact about this machine and not about
+    // the queue — so one exchange is asked for first, on its own, to pay for them.
+    let hold = Duration::from_millis(400);
+    let server = Server::moving(
+        move |asked| match asked.split_whitespace().nth(1).unwrap_or("") {
+            "/api/subs" => slowly(said(subs()), hold),
+            "/api/accounts" => slowly(said(accounts()), hold),
+            _ => slowly(said(me()), hold),
+        },
+    );
+    assert!(matches!(server.ask(Request::Me), Answer::Me(_)));
+    let before = server.asked().len();
+    let (net, arrived) = asking(&server);
+    for request in [Request::Me, Request::Subs, Request::Accounts] {
+        net.ask(job(request));
+    }
+    for _ in 0..3 {
+        let answer = arrived.recv().expect("an answer");
+        assert!(
+            matches!(
+                answer,
+                Answer::Me(_) | Answer::Subs(_) | Answer::Accounts(_)
+            ),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(server.asked().len() - before, 3, "all three were asked");
+    assert!(
+        server.at_once() > 1,
+        "three questions asked at once were asked with {} connection open at a time, \
+         which is what one thread at a time would look like",
+        server.at_once()
+    );
+}
+
+#[test]
+fn a_change_of_address_reaches_the_next_request() {
+    // The Server dialog (1.11): the address is named, and the next thing asked goes
+    // there. What was already on its way keeps the old one, which is the same rule one
+    // thread has.
+    let first = Server::answering(said(me()));
+    let second = Server::answering(said(subs()));
+    let (net, arrived) = asking(&first);
+    net.ask(job(Request::Me));
+    assert!(matches!(arrived.recv().unwrap(), Answer::Me(_)));
+    net.set_address(second.address.clone());
+    net.ask(job(Request::Subs));
+    assert!(matches!(arrived.recv().unwrap(), Answer::Subs(_)));
+    assert!(
+        second.asked().iter().any(|head| head.contains("/api/subs")),
+        "the new address was asked: {:?}",
+        second.asked()
+    );
+    assert_eq!(first.asked().len(), 1, "and the old one wasn't asked again");
 }
 
 #[test]
