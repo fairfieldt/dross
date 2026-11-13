@@ -165,8 +165,7 @@ pub enum Action {
     AllowAppClockGating,
     StartLtssm,
     NumberRootBus { before: u32 },
-    /// Power cycle only: clear PORT_PERST_OFF, then stop the LTSSM.
-    AssertPortReset,
+    /// Power cycle only: stop the LTSSM.
     StopLtssm,
 }
 impl Action {
@@ -176,7 +175,7 @@ impl Action {
             Self::AccessPhy | Self::FinishPhyAccess => Register::PhyControl,
             Self::RequestRef0 | Self::RequestRef1 | Self::EnablePhyRef => Register::PhyConfig,
             Self::EnablePortRef | Self::AllowRefClockGating => Register::RefClock,
-            Self::ReleasePortReset | Self::AssertPortReset => Register::Reset,
+            Self::ReleasePortReset => Register::Reset,
             Self::StartLtssm | Self::StopLtssm => Register::Ltssm,
             Self::NumberRootBus { .. } => Register::RootBusNumbers,
         }
@@ -193,7 +192,6 @@ impl Action {
             Self::EnablePhyRef => previous | (1 << 9) | (1 << 10),
             Self::AllowRefClockGating | Self::AllowAppClockGating => previous & !(1 << 8),
             Self::StartLtssm => 1,
-            Self::AssertPortReset => previous & !1,
             Self::StopLtssm => 0,
             Self::NumberRootBus { .. } => (previous & 0xff000000) | ROOT_BUS_NUMBERS,
         }
@@ -504,8 +502,9 @@ impl<H: Hardware> Engine<H> {
         self.run(deadline).map_err(|fault| self.failure(fault))
     }
     /// After a completed bring-up, power the group off: endpoint reset (AP166
-    /// PERST, then PORT_PERST_OFF clear), LTSSM stopped, rail low. The SoC
-    /// side stays: PMGR domain, app clock and refclk, RID2SID, MSI and DART.
+    /// PERST), LTSSM stopped, rail low. The SoC side stays: PMGR domain, app
+    /// clock and refclk, PORT_PERST_OFF (clearing it resets the root complex,
+    /// as run 22 showed, and Linux never clears it), RID2SID, MSI and DART.
     /// The caller has stopped every function's DMA first.
     pub fn power_off(&mut self, deadline: u64) -> Result<(), Failure> {
         if self.used {
@@ -526,7 +525,6 @@ impl<H: Hardware> Engine<H> {
         if !gpio.bank_active_stable || !gpio.asserted {
             return Err(Fault::Reset);
         }
-        self.apply(Action::AssertPortReset, deadline)?;
         self.apply(Action::StopLtssm, deadline)?;
         self.phase = Phase::Radio;
         let radio = self.checked(deadline, |h| h.ensure_radio_off(deadline))?;
@@ -570,7 +568,9 @@ impl<H: Hardware> Engine<H> {
         if !gpio.bank_active_stable || !gpio.asserted {
             return Err(Fault::Reset);
         }
-        self.apply(Action::ReleasePortReset, deadline)?;
+        if self.checked(deadline, |h| h.read(Register::Reset))? & 1 == 0 {
+            self.apply(Action::ReleasePortReset, deadline)?;
+        }
         let gpio = self.checked(deadline, |h| h.deassert_reset(deadline))?;
         if !gpio.bank_active_stable || gpio.asserted {
             return Err(Fault::Reset);

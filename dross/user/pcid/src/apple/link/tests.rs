@@ -151,7 +151,7 @@ impl Hardware for Model {
             Action::RequestRef0 => self.ack0 = self.now.saturating_add(self.ack_delay),
             Action::RequestRef1 => self.ack1 = self.now.saturating_add(self.ack_delay),
             Action::StartLtssm => self.link = self.now.saturating_add(self.link_delay),
-            Action::AssertPortReset => {
+            Action::StopLtssm => {
                 self.link = u64::MAX;
                 self.words[Register::LinkStatus as usize] = 0;
             }
@@ -205,7 +205,7 @@ impl Hardware for Model {
         Ok(self.radio)
     }
     fn ensure_radio_off(&mut self, _: u64) -> Result<RadioState, Fault> {
-        assert!(self.gpio.asserted && self.words[Register::Reset as usize] & 1 == 0);
+        assert!(self.gpio.asserted && self.words[Register::LinkStatus as usize] == 0);
         self.event(Event::RadioOff);
         self.radio.high = false;
         self.check()?;
@@ -700,11 +700,9 @@ fn power_cycles_repeat_after_bring_up_with_cold_reset_timing() {
         let kinds: Vec<_> = cycle.iter().map(|(_, e)| *e).collect();
         assert_eq!(kinds, [
             Event::Assert,
-            Event::Write(Action::AssertPortReset),
             Event::Write(Action::StopLtssm),
             Event::RadioOff,
             Event::Radio,
-            Event::Write(Action::ReleasePortReset),
             Event::Deassert,
             Event::Write(Action::StartLtssm),
         ]);
@@ -713,6 +711,8 @@ fn power_cycles_repeat_after_bring_up_with_cold_reset_timing() {
         assert!(at(Event::Write(Action::StartLtssm)) - at(Event::Deassert) >= CONFIG_WAIT_NS);
         assert!(model.radio.high && !model.gpio.asserted);
         assert_eq!(model.words[Register::LinkStatus as usize] & 5, 1);
+        // PORT_PERST_OFF stays set: the root complex keeps its configuration.
+        assert_eq!(model.words[Register::Reset as usize] & 1, 1);
     }
 }
 

@@ -85,6 +85,8 @@ struct WifiBus<'a> {
     config: u64,
     /// The root port's registers, for its MSI doorbell; None leaves MSI off.
     msi_port: Option<u64>,
+    /// First bring-up only: pause at each step so the log reader keeps up.
+    pause: bool,
     regs: &'a Window,
     tcm: &'a Window,
 }
@@ -170,7 +172,9 @@ impl Bus for WifiBus<'_> {
     }
     fn step(&mut self, what: &str) {
         println!("wifi: step {what}");
-        dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        if self.pause {
+            dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        }
     }
 }
 
@@ -275,7 +279,7 @@ impl<P: PinCtrl> Native<P> {
             io::read32(wifi + 4) & 0xffff
         );
         let msi_port = self.wifi_irq.is_some().then_some(port);
-        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
+        let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -458,6 +462,7 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         let bus = WifiBus {
             config: self.config,
             msi_port: self.msi.then_some(self.port),
+            pause: false,
             regs: self.regs,
             tcm: self.tcm,
         };
