@@ -40,7 +40,8 @@ fn hand_over(service: &dross_rt::service::Service, deadline: u64, ended: bool) -
     0
 }
 /// A trial start: feed stage 1's timer until boot-update confirms, then stop it; give up after TRIAL_SECONDS.
-fn trial(b: &Bootstrap, wake: Handle, service: &dross_rt::service::Service) -> i32 {
+/// A restart keeps the trial: a stopping run hands its deadline and whether it was confirmed to the next one.
+fn trial(b: &Bootstrap, wake: Handle, service: &dross_rt::service::Service, previous: Option<(u64, bool)>) -> i32 {
     let (hz, base) = (b.value_u64("hz").unwrap(), b.value_u64("base").unwrap());
     assert!(hz == 24_000_000 && base == 0x23d2b0000, "T8112 watchdog identity");
     let memory = sys::mem_physical(b.handle("resource/mmio").unwrap(), base, 4096).expect("primary watchdog authority");
@@ -49,12 +50,38 @@ fn trial(b: &Bootstrap, wake: Handle, service: &dross_rt::service::Service) -> i
     if let Some(channel) = confirm {
         let _ = sys::channel_bind(channel, wake, 2);
     }
-    println!("watchdog: trial start; feeding for up to {TRIAL_SECONDS} s until boot-update confirms it");
-    let deadline = sys::after_ms(TRIAL_SECONDS * 1000);
+    let hand = |deadline: u64, confirmed: bool| {
+        let mut handoff = dross_rt::service::Writer::default();
+        handoff.u64(deadline).u64(confirmed as u64);
+        let _ = service.stopped(&handoff.bytes, &[]);
+        println!("watchdog: stopping for a restart; the trial continues");
+        0
+    };
+    let confirmed_wait = |deadline: u64| -> i32 {
+        loop {
+            let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+            if service.stop_requested() {
+                return hand(deadline, true);
+            }
+        }
+    };
+    let deadline = match previous {
+        Some((deadline, true)) => {
+            println!("watchdog: continuing after a restart; the trial was already confirmed");
+            return confirmed_wait(deadline);
+        }
+        Some((deadline, false)) => {
+            println!("watchdog: continuing the trial after a restart, same deadline");
+            deadline
+        }
+        None => {
+            println!("watchdog: trial start; feeding for up to {TRIAL_SECONDS} s until boot-update confirms it");
+            sys::after_ms(TRIAL_SECONDS * 1000)
+        }
+    };
     while sys::clock() < deadline {
         if service.stop_requested() {
-            // A restart mid-trial: the next run starts the trial window again, still bounded.
-            return 0;
+            return hand(deadline, false);
         }
         if let Some(channel) = confirm {
             let mut message = [0u8; 8];
@@ -63,12 +90,7 @@ fn trial(b: &Bootstrap, wake: Handle, service: &dross_rt::service::Service) -> i
                     io::write32(at + 0x1c, 0);
                     io::device_fence();
                     println!("watchdog: trial confirmed; recovery timer stopped");
-                    loop {
-                        let _ = sys::notify_wait(wake, dross_rt::FOREVER);
-                        if service.stop_requested() {
-                            return 0;
-                        }
-                    }
+                    return confirmed_wait(deadline);
                 }
             }
         }
@@ -78,9 +100,13 @@ fn trial(b: &Bootstrap, wake: Handle, service: &dross_rt::service::Service) -> i
         }
         let _ = sys::notify_wait(wake, sys::after_ms(1000).min(deadline));
     }
-    println!("watchdog: trial not confirmed in {TRIAL_SECONDS} s; letting the recovery timer reset the machine");
+    println!("watchdog: trial not confirmed in time; letting the recovery timer reset the machine");
     loop {
         let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+        if service.stop_requested() {
+            // Still unconfirmed and past its deadline: the next run must not feed either.
+            return hand(deadline, false);
+        }
     }
 }
 fn main(boot: Handle) -> i32 {
@@ -101,7 +127,7 @@ fn main(boot: Handle) -> i32 {
         let _ = sys::channel_bind(stop, wake, 1);
     }
     if seconds == 0 && b.value("slot") == Some("trial") {
-        return trial(&b, wake, &service);
+        return trial(&b, wake, &service, previous);
     }
     if seconds == 0 {
         // Keep init's completion endpoint open while the unchanged loader watchdog bounds the short probe.
