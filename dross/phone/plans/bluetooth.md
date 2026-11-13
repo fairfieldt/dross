@@ -158,7 +158,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
    holding product, patch version, ROM version and SoC id.
 5. Baud switch: flow control off (RTS not ready); send `01 48 FC 01 11` (index 17 = 3.2 Mbaud,
    `btqca.h` `enum qca_baudrate`); wait until the last bit has left; wait 1-10 ms
-   (`usleep_range(1000, 10000)`; Dross 10); change the host baud; flow control on. The chip's
+   (`usleep_range(1000, 10000)`; Dross 2, bt-stage3-9); change the host baud; flow control on. The chip's
    reply, held by our RTS until then, arrives at the new speed within 100 ms and is dropped, not
    matched to a command (`hci_qca.c:1464-1550`, `:1192-1215`).
 6. Patch: the whole file in segments of at most 243 bytes, each as command `0xFC00` with bytes
@@ -499,6 +499,43 @@ on a baud timeout reads 100 ms more, then sends the version query at 3.2 Mbaud a
 prints both. `%bt-loopback=1` (off) also times 96 bytes through the internal loopback at 115200 and
 3.2 Mbaud (8333 and 300 us expected), which measures candidate (2) without the chip.
 
+Result, bt-stage3-9 (`bt-stage3-boot-9`, 10 ms; `bt-stage3-boot-9-wait2000`, 2 ms, same image with
+`%bt-baud-wait-us=2000`): THE 3.2 MBAUD LINK WORKS; both FAIL at the baud switch. With 2 ms, 3.2
+Mbaud came 2489 us after the command's send (UART_LINE 339 us) and 14 bytes followed the command:
+`01 20` 28 us after the send, then at 3.2 Mbaud `04 ff 02 92 01` (vendor event, baud reply type
+0x92) and `04 0e 04 01 00 00 00` (Command Complete, opcode 0x0000). The version query at 3.2 Mbaud
+was answered (`04 ff 0e .. 40` then `04 0e 04 ..`: the controller follows its version reply with a
+Command Complete), at 115200 not. With 10 ms only `01 20`, then nothing at either rate. Why start-up
+rejected the 2 ms reply: btcheck took the version reply and moved on while that Command Complete
+was still arriving, and the line change for the baud command (RTS not ready) cut it after
+`04 0e 04` (inferred: `01 20` is probably its next byte `01` and a byte cut mid-way; the first bytes
+were read before the capture began). The receiver kept `04 0e 04` as an unfinished event, took
+`01 20 04 ff` as its four parameters, rejected `02 92 01 04 0e` as an over-long ACL header and never
+saw the vendor event: the host reproduces this exactly (qca-bt
+`the_phones_baud_switch_stream_reaches_hci_ready` fails on fd03cea6 with `Timeout(Baud)`). Linux
+keeps a partial packet across reads too (hci_h4.c:154-274), so the same leftover would lose the
+reply there. So 2 ms is the wait; why 10 ms loses the reply (also bt-stage3-8) is not known: the
+controller may drop a reply held too long.
+
+Image bt-stage3-10 (`bt-stage3-image-10.json`, host checks `bt-stage3-10-*.log`, sources from
+`bt-stage3-10-fetch-ref.sh`): kernel, device tree and init byte-identical to bt-stage3-9, so no
+write-list change. qca-bt: the start-up waits up to 10 ms for the version's Command Complete, and
+before the baud command drops whatever is left of earlier answers, an unfinished event included;
+every event in the baud window is dropped and a vendor event ends it (`qca_recv_event`,
+hci_qca.c:1197-1215); the H4 receiver skips junk one byte at a time and counts it, instead of
+failing the read as Linux does (`-EILSEQ`, hci_h4.c:176-193; `qca_recv` drops the rest of the read,
+hci_qca.c:1266-1273), and during start-up takes only Command Complete, Command Status, Hardware
+Error and vendor events up to 64 bytes, a whole event inside an unfinished one winning; while a
+segment answer is awaited a vendor event of another type is dropped; the default wait is 2000 us
+and init.conf says so. btcheck prints one baud line on success and the looks and traces only on
+failure; UART errors at the power bytes and the switch no longer fail the run. The fake controller
+now sends the phone's reply bytes and can cut the version's Command Complete, add line-change junk,
+add junk before every reply and drop a reply held too long. Expected on success: "3.2 Mbaud ~2000
+us after the baud command left, patch N us after that; dropped S stale, J junk bytes; errors ...",
+the timings line (patch 896 segments, nvm 20), the HCI and LE buffer lines, "HCI ready N ms after
+the first UART byte", the ibs/skip counters, "shutdown: pre-shutdown answered, power-off byte sent",
+the UART counters and "stage 3 PASS".
+
 Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
 - Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
   80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
@@ -604,7 +641,7 @@ data, and the frame is checked for that before it is kept.
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
 | Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; from bt-stage3-5 the pad levels of all four pins, TX pin samples during each power byte, RX/RTS samples during the version wait | Done: `rfclka2` (bt-stage3-4, no change), RTS asserted during the settles and a 3 s wait (bt-stage3-5; RTS pin still high), the read started with `UART_PARAM_RFR_OPEN` and restarted after each line change (bt-stage3-6). Then by what bt-stage3-6 shows: RTS pin still high under flow: one boot with manual RFR ready (`0x80000001`, `UART_MANUAL_RFR_EN | UART_RFR_READY`, v6.12 `qcom_geni_serial.c:64-66`) in the version wait, which separates the engine's automatic RFR from the pin path (GPIO46 function and pull, IO macro); RTS low but no byte (RX never low): S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
-| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 (11.9 ms): no byte, no answer at either rate after; bt-stage3-9 reads during the wait, keeps bytes across the line change, traces RTS, and the wait is `%bt-baud-wait-us` |
+| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot. bt-stage3-7 (2 ms): framing error and break, no reply; bt-stage3-8 (11.9 ms): no byte, no answer at either rate after; bt-stage3-9 reads during the wait, keeps bytes across the line change, traces RTS, and the wait is `%bt-baud-wait-us`. bt-stage3-9: 2 ms brings the reply at 3.2 Mbaud, 10 ms loses it; the reply was then lost to a leftover partial event. bt-stage3-10: 2 ms default, the start-up waits for the version's Command Complete, drops leftovers before the command and skips junk |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
 | Rail word conflict with Wi-Fi | Ledger refuses the profile at boot | Kernel prints which word | One agreed L25A value (decision below) |
 | Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |
