@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Check an init.conf against init's fixed capacities before it reaches a machine.
+
+init wires a boot from init.conf at run time, and some of what it does has hard limits: a `channel NAME [S]` has
+S + 1 ends, every process's bootstrap message is one channel message (MSG_HANDLES handles, MSG_BYTES bytes), and the
+service broker's seed is a v2 bootstrap (MAX_BOOTSTRAP_ENTRIES entries, MAX_NAME_BYTES names, MAX_VALUE_BYTES
+values; MAX_VIEWS views of at most MAX_VIEW_NAMES rules). Exceeding one shows up only on hardware, as a refused end or
+an unreadable bootstrap. This reads the limits from the sources that define them and fails with the line at fault.
+
+Usage: init_conf_check.py PATH...  (an init.conf, a DROSSRV1 bundle, or a directory searched for both)
+Lines that `include` read from the root at run time are not visible here and are not checked.
+"""
+from pathlib import Path
+import re
+import struct
+import sys
+
+DROSS = Path(__file__).resolve().parents[3]
+# init adds at most this many handles of its own to a process (pci, and a supervisor/control/shutdown endpoint).
+IMPLICIT_HANDLES = 3
+# A `%name=$value` takes a platform value at boot; assume this many bytes for the message-size estimate.
+PLATFORM_VALUE_BYTES = 128
+LAUNCH = ('start', 'native', 'check', 'native-check')
+
+
+def limits():
+    abi = (DROSS / 'abi/src/lib.rs').read_text()
+    found = {}
+    for name in ('MSG_BYTES', 'MSG_HANDLES'):
+        expression = re.search(rf'pub const {name}: usize = ([0-9 *]+);', abi).group(1)
+        found[name] = eval(expression, {'__builtins__': {}})  # digits and '*' only, by the pattern above
+    for line in (DROSS / 'protocol/schema.def').read_text().splitlines():
+        words = line.split()
+        if len(words) == 3 and words[0] == 'LIMIT':
+            found['MAX_' + words[1]] = int(words[2])
+    senders = re.search(r'filter\(\|s\| \(1\.\.=(\d+)\)\.contains\(s\)\)', (DROSS / 'user/init/src/main.rs').read_text())
+    found['CHANNEL_SENDERS'] = int(senders.group(1))
+    return found
+
+
+def _pairs(words, prefix):
+    for word in words:
+        if word.startswith(prefix) and '=' in word:
+            yield word[len(prefix):].split('=', 1)
+
+
+def check(text, name='init.conf'):
+    """Every capacity this init.conf exceeds, as messages naming the line; empty when it fits."""
+    lim = limits()
+    errors = []
+    lines = [(n, line.split()) for n, line in enumerate(text.splitlines(), 1)]
+    lines = [(n, w) for n, w in lines if w and not w[0].startswith('#')]
+    ends, uses = {}, {}
+    for n, w in lines:
+        if w[0] == 'channel' and len(w) in (2, 3):
+            senders = int(w[2]) if len(w) == 3 and w[2].isdigit() else 1 if len(w) == 2 else 0
+            if not 1 <= senders <= lim['CHANNEL_SENDERS']:
+                errors.append(f'{name}:{n}: channel {w[1]}: {senders} senders, init allows 1 to {lim["CHANNEL_SENDERS"]}')
+            ends[w[1]] = senders + 1
+
+    def take(n, channel, retain=False):
+        if channel in ends:
+            uses.setdefault(channel, []).append((n, retain))
+
+    for n, w in lines:
+        if w[0] in LAUNCH or w[0] == 'broker':
+            for chan, _ in _pairs(w, '@'):
+                if chan.startswith('!') or chan.startswith('/'):
+                    continue
+                take(n, chan.lstrip('+'), chan.startswith('+'))
+        elif w[0] in ('require', 'wait') and len(w) > 1:
+            take(n, w[1])
+        elif w[0] in ('reboot', 'poweroff') and len(w) == 2:
+            take(n, w[1])
+        elif w[0] == 'root' and len(w) >= 3:
+            take(n, w[2])
+    if 'pcid-power' in ends:
+        uses.setdefault('pcid-power', []).append((0, False))
+    for channel, taken in uses.items():
+        popped = [n for n, retain in taken if not retain]
+        if len(popped) > ends[channel]:
+            where = ', '.join(f'line {n}' if n else 'pcid' for n in popped)
+            errors.append(f'{name}: channel {channel} has {ends[channel]} ends ({ends[channel] - 1} senders) but '
+                          f'{len(popped)} users take one ({where}): raise `channel {channel} N`')
+
+    for n, w in lines:
+        if w[0] in LAUNCH:
+            program_args = w[3:] if w[0] in ('check', 'native-check') else w[2:]
+            handles = [k for k, _ in _pairs(program_args, '@')]
+            if any(v == 'firmware' for k, v in _pairs(program_args, '@') if k == 'acpi'):
+                handles += ['acpi/*'] * 8
+            values = list(_pairs(program_args, '%'))
+            argv = [w[1]] + [a for a in program_args if a[0] not in '@%']
+            count = len(handles) + IMPLICIT_HANDLES
+            if count > lim['MSG_HANDLES']:
+                errors.append(f'{name}:{n}: {w[1]} gets {len(handles)} handles (+{IMPLICIT_HANDLES} from init); '
+                              f'a bootstrap message carries {lim["MSG_HANDLES"]}')
+            size = sum(len(h) + 2 for h in handles) + 64 * IMPLICIT_HANDLES
+            size += sum(len(k) + 2 + (PLATFORM_VALUE_BYTES if v.startswith('$') else len(v)) for k, v in values)
+            size += sum(len(a) + 6 for a in argv) * 2 + 64
+            if size > lim['MSG_BYTES']:
+                errors.append(f'{name}:{n}: {w[1]}\'s bootstrap is about {size} bytes; one message holds {lim["MSG_BYTES"]}')
+        elif w[0] == 'broker':
+            views = list(_pairs(w[1:], '@'))
+            values = list(_pairs(w[1:], '%'))
+            entries = len(views) + len(values) + 1  # + handoff-ms
+            if entries > lim['MAX_BOOTSTRAP_ENTRIES']:
+                errors.append(f'{name}:{n}: broker seed has {entries} entries; its bootstrap holds {lim["MAX_BOOTSTRAP_ENTRIES"]}')
+            if len(views) > min(lim['MAX_VIEWS'], lim['MAX_HANDLES']):
+                errors.append(f'{name}:{n}: broker has {len(views)} views; it serves {lim["MAX_VIEWS"]}')
+            for _, entry in views:
+                if len(entry.encode()) > lim['MAX_NAME_BYTES']:
+                    errors.append(f'{name}:{n}: broker entry name {entry} is over {lim["MAX_NAME_BYTES"]} bytes')
+            for key, value in values:
+                rules = value.split(',')
+                encoded = 4 + sum(12 + len(rule.split(':', 1)[0].encode()) for rule in rules)
+                if len(rules) > lim['MAX_VIEW_NAMES']:
+                    errors.append(f'{name}:{n}: broker {key} names {len(rules)} services; a view holds {lim["MAX_VIEW_NAMES"]}')
+                if encoded > lim['MAX_VALUE_BYTES']:
+                    errors.append(f'{name}:{n}: broker {key} encodes to {encoded} bytes; a seed value holds {lim["MAX_VALUE_BYTES"]}')
+    return errors
+
+
+def configurations(path):
+    """(label, text) for each init.conf at PATH: the file, a bundle's module, or everything under a directory."""
+    path = Path(path)
+    if path.is_dir():
+        for found in sorted(path.rglob('*')):
+            if found.is_file() and (found.name == 'init.conf' or found.suffix == '.bundle'):
+                yield from configurations(found)
+        return
+    data = path.read_bytes()
+    if data[:8] == b'DROSSRV1':
+        count = struct.unpack_from('<Q', data, 8)[0]
+        for i in range(min(count, 48)):
+            at = 16 + i * 80
+            entry = data[at:at + 64].split(b'\0', 1)[0]
+            offset, length = struct.unpack_from('<QQ', data, at + 64)
+            if entry == b'init.conf':
+                yield f'{path}:init.conf', data[offset:offset + length].decode(errors='replace')
+        return
+    yield str(path), data.decode(errors='replace')
+
+
+def main(argv):
+    if not argv:
+        sys.exit(__doc__.strip().split('\n\n')[2])
+    errors = []
+    checked = 0
+    for arg in argv:
+        for label, text in configurations(arg):
+            checked += 1
+            errors += check(text, label)
+    for error in errors:
+        print(error, file=sys.stderr)
+    if errors:
+        sys.exit(1)
+    print(f'init.conf capacity check: {checked} configuration(s) fit')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

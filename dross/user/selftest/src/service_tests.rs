@@ -632,7 +632,38 @@ fn regression_checks() -> Result<(), Error> {
     Ok(())
 }
 
+/// The provider table has no fixed size (it was 8, then 16: each time a desktop outgrew it on hardware), and a
+/// refused registration reaches init on the broker's `events` channel with its name and reason.
+fn provider_registration_checks() -> Result<(), Error> {
+    let (_admin_client, admin_server) = Channel::pair()?;
+    let (events, broker_events) = Channel::pair()?;
+    let mut seed = Builder::new();
+    seed.try_handle("admin/test", PROTOCOL_DIRECTORY, admin_server.into_untyped()).map_err(|_| Error::InvalidArgs)?;
+    seed.try_handle("events", PROTOCOL_DIRECTORY, broker_events.into_untyped()).map_err(|_| Error::InvalidArgs)?;
+    let seed = BootstrapV2::decode(seed.build().map_err(|_| Error::InvalidArgs)?).map_err(pe)?;
+    let mut server = directory::Server::from_bootstrap(seed).map_err(pe)?;
+    let mut controls = Vec::new();
+    for i in 0..64 {
+        let (control, endpoint) = Channel::pair()?;
+        server
+            .add_provider(&alloc::format!("p{i}"), PROTOCOL_ECHO, directory::ENDPOINT_RIGHTS, endpoint.into_untyped())
+            .map_err(pe)?;
+        controls.push(control);
+    }
+    // A notification can't be bound as a provider endpoint: the registration is refused and reported.
+    let notification = unsafe { OwnedHandle::from_raw(sys::notify_create()?) };
+    let refused = server.add_provider("unbindable", PROTOCOL_ECHO, directory::ENDPOINT_RIGHTS, notification);
+    ok(refused == Err(protocol::ProtocolError::WrongProtocol))?;
+    let report = events.receive(end())?;
+    ok(report.bytes() == alloc::format!("{}unbindable endpoint could not be bound", directory::REFUSED_PROVIDER).as_bytes())
+}
+
 pub fn run(t: &mut Tally, b: &Bootstrap) {
+    let r = provider_registration_checks();
+    if let Err(e) = r {
+        dross_rt::println!("service provider registration: {e:?}");
+    }
+    t.check("service broker registers 64 providers and reports a refused one to init", r.is_ok(), "");
     let r = regression_checks();
     if let Err(e) = r {
         dross_rt::println!("service regression: {e:?}");
