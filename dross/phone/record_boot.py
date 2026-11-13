@@ -20,7 +20,20 @@ def main():
     p.add_argument('--image', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True, help='New evidence directory in the primary results tree')
     p.add_argument('--frames', type=Path, required=True, help='New disposable frame directory under target')
+    p.add_argument('--seconds', type=int, default=100, help='How long to record (the raw video is always full frame)')
+    p.add_argument('--whole-frame', action='store_true',
+                   help='Write whole-frame stills rotated as before, instead of the phone named in camera-views.json')
     a = p.parse_args()
+    views = json.loads((Path(__file__).resolve().parent / 'camera-views.json').read_text())
+    if a.whole_frame:
+        view, still = None, 'transpose=2'
+    else:
+        view = views.get(a.serial)
+        if view is None:
+            p.error(f'no camera view for {a.serial} in camera-views.json; add one or pass --whole-frame')
+        x, y, w, h = view['crop']
+        turn = {0: [], 90: ['transpose=1'], 180: ['hflip', 'vflip'], 270: ['transpose=2']}[view['rotate']]
+        still = ','.join([f'crop={w}:{h}:{x}:{y}'] + turn)
     abl_sim.load(a.image.read_bytes(), 8)
     if a.out.exists() or a.frames.exists():
         p.error('output directories must be new; evidence is never overwritten')
@@ -30,15 +43,15 @@ def main():
     a.out.mkdir(parents=True)
     a.frames.mkdir(parents=True)
     events = {'image_sha256': hashlib.sha256(a.image.read_bytes()).hexdigest(),
-              'serial': a.serial, 'usb_drop_observed': False,
+              'serial': a.serial, 'camera_view': view, 'usb_drop_observed': False,
               'first_return': None, 'return': None}
     with (a.out / 'camera.log').open('w') as camera_log, (a.out / 'boot.log').open('w') as boot_log:
         camera = subprocess.Popen([
             'ffmpeg', '-hide_banner', '-loglevel', 'warning', '-f', 'avfoundation',
             '-pixel_format', 'uyvy422', '-framerate', '30', '-video_size', '1920x1080',
-            '-i', 'C922 Pro Stream Webcam:none', '-t', '100', '-c:v', 'libx264',
+            '-i', 'C922 Pro Stream Webcam:none', '-t', str(a.seconds), '-c:v', 'libx264',
             '-preset', 'ultrafast', '-crf', '20', str(a.out / 'camera.mkv'),
-            '-t', '100', '-vf', 'fps=1,transpose=2', '-q:v', '2',
+            '-t', str(a.seconds), '-vf', 'fps=1,' + still, '-q:v', '2',
             str(a.frames / 'frame-%03d.jpg')],
             stdin=subprocess.PIPE, stdout=camera_log, stderr=camera_log)
         try:
