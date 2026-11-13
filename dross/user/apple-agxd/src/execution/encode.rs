@@ -91,20 +91,14 @@ fn meta(
     {
         Some(index) => {
             let buffer = spare.swap_remove(index).buffer;
-            let zero = [0u8; 4096];
-            let mut offset = 0;
-            while offset < buffer.len() {
-                let n = (buffer.len() - offset).min(zero.len() as u64);
-                if let Err(error) = memory.write_owner(buffer, offset, &zero[..n as usize]) {
-                    // Still mapped and idle: leave it for queue retirement to unmap.
-                    spare.push(Spare {
-                        role,
-                        bytes,
-                        buffer,
-                    });
-                    return Err(error);
-                }
-                offset += n;
+            if let Err(error) = memory.zero_owner(buffer, 0, buffer.len()) {
+                // Still mapped and idle: leave it for queue retirement to unmap.
+                spare.push(Spare {
+                    role,
+                    bytes,
+                    buffer,
+                });
+                return Err(error);
             }
             buffer
         }

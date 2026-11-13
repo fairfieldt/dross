@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack
 
-CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff'}
+CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff', 'lid': 'PowerOff',
+         'lid-button': 'Restart'}
 
 
 def main():
@@ -91,7 +92,7 @@ panic = "abort"
             (logs / f'{case}-{cpus}.log').write_text(text)
             # init asks for its configured restart; the menu or button chooses what powerd runs.
             acknowledged = 'power: platform Restart: Ok(CommandAcknowledged)'
-            wanted = [f'session-power CPU: {case} SMC sequence ', f'powerd: {action} status=CommandAcknowledged', acknowledged,
+            wanted = [f'session-power CPU: {case} participant ', f'powerd: {action} status=CommandAcknowledged', acknowledged,
                       'system: exit requested by production-init']
             missing = [marker for marker in wanted if marker not in text]
             sequence = next((line for line in text.splitlines() if 'SMC sequence' in line), '')

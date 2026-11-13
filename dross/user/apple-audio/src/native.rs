@@ -8,6 +8,7 @@ use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 #[path = "lease.rs"]
 mod lease;
+pub use lease::Service;
 
 pub struct DeviceRegisters {
     base: u64,

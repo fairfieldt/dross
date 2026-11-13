@@ -59,6 +59,8 @@ struct Entry {
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
     helper: Option<&'static str>,
+    /// It gets its own playback stream, when the launcher has the audio service.
+    audio: bool,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -76,7 +78,7 @@ const ENTRIES: &[Entry] = &[
     Entry {
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
-        services: &[], helper: None,
+        services: &[], helper: None, audio: false,
     },
     Entry {
         command: "terminal",
@@ -87,6 +89,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "notepad",
@@ -97,6 +100,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "six",
@@ -107,6 +111,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[SOURCE],
         helper: Some("six-run"),
+        audio: false,
     },
     Entry {
         command: "scrawl",
@@ -117,6 +122,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "oscar chat",
@@ -127,6 +133,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "doom",
@@ -137,6 +144,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "quake",
@@ -147,6 +155,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: true,
     },
     Entry {
         command: "quake-wgpu",
@@ -157,6 +166,7 @@ const ENTRIES: &[Entry] = &[
         gpu: true,
         services: &[ASSETS, DATAGRAM],
         helper: None,
+        audio: false,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -169,6 +179,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "lichess",
@@ -179,6 +190,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "webb3",
@@ -189,6 +201,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES, NETWORK],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "python",
@@ -199,6 +212,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
     },
     Entry {
         command: "controls",
@@ -209,6 +223,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
     },
 ];
 /// A program that can be started, from either list.
@@ -222,6 +237,7 @@ struct App {
     gpu: bool,
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
+    audio: bool,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -234,6 +250,7 @@ impl App {
             gpu: entry.gpu,
             services: entry.services.to_vec(),
             helper: entry.helper,
+            audio: entry.audio,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -259,10 +276,11 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
-                    Reach::Linux | Reach::Gpu => None,
+                    Reach::Linux | Reach::Gpu | Reach::Audio => None,
                 })
                 .collect(),
             helper,
+            audio: line.reach.contains(&Reach::Audio),
         }
     }
 }
@@ -294,6 +312,26 @@ struct Desktop<'a> {
     checked_exits: CheckedExits,
 }
 impl Desktop<'_> {
+    /// A fresh playback stream from the audio service's factory, or none: the
+    /// program then runs silent. Bounded by the request's own deadline.
+    fn audio_stream(&self) -> Option<Handle> {
+        use audiod::stream::{self as st, Request};
+        let factory = self.b.handle("audio")?;
+        let deadline = sys::clock() + 1_000_000_000;
+        let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
+        sys::channel_write(factory, &request.encode(), &[]).ok()?;
+        let mut bytes = [0u8; st::MESSAGE_BYTES];
+        let mut handles = [Handle(0); 1];
+        let (n, count) = sys::channel_read(factory, &mut bytes, &mut handles, deadline).ok()?;
+        let status = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
+            if count == 1 {
+                let _ = sys::close(handles[0]);
+            }
+            return None;
+        }
+        Some(handles[0])
+    }
     fn stop_requested(&mut self) -> bool {
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
@@ -593,6 +631,11 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if entry.audio {
+            if let Some(stream) = self.audio_stream() {
+                boot = boot.handle("audio", stream);
+            }
         }
         for name in [
             "server",

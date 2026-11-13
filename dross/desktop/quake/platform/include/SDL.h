@@ -92,7 +92,7 @@ Sint64 SDL_RWseek(SDL_RWops *context, Sint64 offset, int whence);
 size_t SDL_RWread(SDL_RWops *context, void *pointer, size_t size, size_t count);
 int SDL_RWclose(SDL_RWops *context);
 
-/* Audio: there's no device to open. The engine runs without sound when opening fails. */
+/* Audio: 48 kHz S16 stereo on the shared audio service when the launcher gives a stream; otherwise opening fails. */
 #define AUDIO_U8 0x0008
 #define AUDIO_S8 0x8008
 #define AUDIO_S16SYS 0x8010

@@ -154,3 +154,9 @@ fn existing_x86_rv_and_cpu_routes_keep_their_bootstrap_values() {
         assert!(linux.fresh_connection && !linux.native_agx && !linux.checked_close);
     }
 }
+#[test]
+fn an_app_line_may_ask_for_its_own_audio_stream() {
+    let line = app_line("doom oscar-doom linux 640x400 files,audio Doom").unwrap();
+    assert_eq!(line.reach, [Reach::Files, Reach::Audio]);
+    assert!(app_line("doom oscar-doom linux 640x400 audio,audio Doom").is_none());
+}

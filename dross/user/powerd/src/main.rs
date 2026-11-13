@@ -12,6 +12,28 @@ use dross_rt::{
     println, sys,
 };
 use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service};
+
+/// Suspend participants: bootstrap channels named `participant/NAME`, in launch order.
+struct Participants(alloc::vec::Vec<Handle>);
+impl powerd::suspend::Participants for Participants {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn call(&mut self, index: usize, request: powerd::participant::Request) -> Option<powerd::participant::Reply> {
+        let channel = self.0[index];
+        sys::channel_write(channel, &request.encode(), &[]).ok()?;
+        let mut bytes = [0u8; powerd::participant::BYTES + 1];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, h) = sys::channel_read(channel, &mut bytes, &mut handles, request.deadline).ok()?;
+        for handle in &handles[..h] {
+            let _ = sys::close(*handle);
+        }
+        powerd::participant::Reply::decode(&bytes[..n], h, request)
+    }
+}
 dross_rt::main!(main);
 
 fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
@@ -81,6 +103,12 @@ fn main(boot: Handle) -> i32 {
     let mut session = b.handle("session");
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     let menu = b.handle("power-menu");
+    let mut participants = Participants(
+        b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
+    );
+    let mut suspend = powerd::suspend::Coordinator::new();
+    // A press that resumes is followed by its release, which must not end the session.
+    let mut swallow_release = false;
     for channel in [events, menu].into_iter().flatten() {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
@@ -156,6 +184,28 @@ fn main(boot: Handle) -> i32 {
             while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
                 let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
                 println!("powerd: {event:?}");
+                use powerd::suspend::Decision;
+                const BUDGET_NS: u64 = 4_000_000_000;
+                match powerd::suspend::decide(suspend.state(), event) {
+                    Decision::Suspend => {
+                        match suspend.suspend(&mut participants, BUDGET_NS) {
+                            Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),
+                            Err(i) => println!("powerd: participant {i} refused; suspend aborted and resumed"),
+                        }
+                        continue;
+                    }
+                    Decision::Resume => {
+                        suspend.resume(&mut participants, BUDGET_NS);
+                        swallow_release = event == powerd::platform::Event::PowerButton { pressed: true };
+                        println!("powerd: resumed");
+                        continue;
+                    }
+                    Decision::Ignore => continue,
+                    Decision::Ordinary => {}
+                }
+                if core::mem::take(&mut swallow_release) && event == (powerd::platform::Event::PowerButton { pressed: false }) {
+                    continue;
+                }
                 if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
                     if let Some(end) = session.take() {
                         println!("powerd: power button ends the session");

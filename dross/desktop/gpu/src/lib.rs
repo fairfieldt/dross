@@ -1058,6 +1058,54 @@ impl Renderer {
             result
         }
     }
+    /// Submits `count` command buffers in one queue submission, each filling its own word of the readback buffer,
+    /// and checks every word: a driver that splits a large submission must still run and complete all of it.
+    pub fn check_command_batch(&mut self, count: u32) -> Result<()> {
+        self.drain()?;
+        ensure!(count > 0 && u64::from(count) * 4 <= self.readback.bytes, "command batch larger than the readback buffer");
+        let words = self.readback.mapped.cast::<u32>();
+        // SAFETY: the readback mapping holds at least `count` words and no GPU work is in flight.
+        unsafe { std::ptr::write_bytes(words, 0, count as usize) };
+        let d = &self.device;
+        // SAFETY: objects of this device; nothing else uses its queue, pool or fence while this runs.
+        unsafe {
+            let buffers = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(count),
+            )?;
+            let result = (|| -> Result<()> {
+                for (i, &cb) in buffers.iter().enumerate() {
+                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+                    d.cmd_fill_buffer(cb, self.readback.handle, i as u64 * 4, 4, 0x5a00_0000 | i as u32);
+                    d.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                        &[],
+                        &[],
+                    );
+                    d.end_command_buffer(cb)?;
+                }
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], self.fence)
+                    .context("batched submit")?;
+                d.wait_for_fences(&[self.fence], true, WAIT_NS).context("batched submit: fence")?;
+                d.reset_fences(&[self.fence])?;
+                for i in 0..count {
+                    let word = words.add(i as usize).read_volatile();
+                    ensure!(word == 0x5a00_0000 | i, "command {i} of {count}: {word:#010x}");
+                }
+                Ok(())
+            })();
+            match &result {
+                Ok(()) => d.free_command_buffers(self.pool, &buffers),
+                Err(_) => self.poisoned = true,
+            }
+            result
+        }
+    }
     /// Waits for the frame in flight, if any. A timeout is only Late. Any other failure means the driver has given up on
     /// the GPU (gpud: no progress on the ring for 10 s), so this renderer is poisoned and its backing kept to process exit.
     pub fn wait(&mut self, timeout_ns: u64) -> Result<Progress> {

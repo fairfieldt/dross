@@ -2,7 +2,10 @@
 //! CPU guest only: the end-of-session power path through unmodified init and
 //! powerd. This fixture stands in for the SMC owner (the production
 //! `restart::Service` over a model command source, plus an events route) and
-//! for the launcher's power menu. Cases: `menu-restart`, `menu-off`, `button`.
+//! for the launcher's power menu, and a suspend participant. Cases: `menu-restart`,
+//! `menu-off`, `button`, `lid` (close, open, then the button powers off) and
+//! `lid-button` (close, a press resumes and its release is ignored, then the
+//! menu restarts).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -82,12 +85,31 @@ fn smc(b: Bootstrap) -> i32 {
     let case = receive(report, 2000).unwrap();
     sys::channel_write(b.handle("ready").unwrap(), b"ready", &[]).unwrap();
     let mut service = apple_smc::restart::Service::new(b.handle("restart").unwrap()).unwrap();
-    if case == b"button" {
-        sleep(300);
-        let events = b.handle("events").unwrap();
-        sys::channel_write(events, &Event::Lid { closed: true }.encode(), &[]).unwrap();
-        sys::channel_write(events, &Event::PowerButton { pressed: true }.encode(), &[]).unwrap();
-        sys::channel_write(events, &Event::PowerButton { pressed: false }.encode(), &[]).unwrap();
+    let send = |e: Event| sys::channel_write(b.handle("events").unwrap(), &e.encode(), &[]).unwrap();
+    let (press, release) = (Event::PowerButton { pressed: true }, Event::PowerButton { pressed: false });
+    match &case[..] {
+        b"button" => {
+            sleep(300);
+            send(press);
+            send(release);
+        }
+        b"lid" => {
+            sleep(300);
+            send(Event::Lid { closed: true });
+            sleep(500);
+            send(Event::Lid { closed: false });
+            sleep(300);
+            send(press);
+            send(release);
+        }
+        b"lid-button" => {
+            sleep(300);
+            send(Event::Lid { closed: true });
+            sleep(500);
+            send(press);
+            send(release);
+        }
+        _ => {}
     }
     let mut model = Model { report };
     loop {
@@ -103,12 +125,27 @@ fn smc(b: Bootstrap) -> i32 {
 /// The launcher's power menu: one choice.
 fn launcher(b: Bootstrap) -> i32 {
     let choice = match b.value("case") {
-        Some("menu-restart") => b"rest",
+        Some("menu-restart" | "lid-button") => b"rest",
         _ => b"poff",
     };
-    sleep(300);
+    // After lid-button's events, so a release that wrongly ended the session would show.
+    sleep(if b.value("case") == Some("lid-button") { 2000 } else { 300 });
     sys::channel_write(b.handle("power-menu").unwrap(), choice, &[]).unwrap();
     park()
+}
+
+/// A suspend participant: reports Q or R for each request and acknowledges it.
+fn participant(b: Bootstrap) -> i32 {
+    let (channel, report) = (b.handle("power-participant").unwrap(), b.handle("report").unwrap());
+    loop {
+        let mut bytes = [0u8; 33];
+        let Ok((n, h)) = sys::channel_read(channel, &mut bytes, &mut [], dross_rt::FOREVER) else { park() };
+        let Some(r) = powerd::participant::Request::decode(&bytes[..n], h, sys::clock()) else { continue };
+        let mark = if r.kind == powerd::participant::Kind::Quiesce { b"Q" } else { b"R" };
+        sys::channel_write(report, mark, &[]).unwrap();
+        let reply = powerd::participant::Reply { status: powerd::participant::Status::Done, epoch: r.epoch };
+        sys::channel_write(channel, &reply.encode(), &[]).unwrap();
+    }
 }
 
 fn main(boot: Handle) -> i32 {
@@ -116,6 +153,7 @@ fn main(boot: Handle) -> i32 {
     match b.value("program") {
         Some("apple-smc") => return smc(b),
         Some("launcher") => return launcher(b),
+        Some("participant") => return participant(b),
         _ => {}
     }
     let case = text(b.handle("module/case").unwrap());
@@ -123,14 +161,22 @@ fn main(boot: Handle) -> i32 {
     let own = b.handle("module/fixture").unwrap();
     let (report, theirs) = sys::channel_create().unwrap();
     sys::channel_write(report, case.as_bytes(), &[]).unwrap();
-    let menu = if case == "button" { "" } else { " @powermenu=power-menu" };
-    let launcher = if case == "button" { String::new() } else { alloc::format!("native launcher{menu} %case={case}\n") };
+    let (preport, theirs_p) = sys::channel_create().unwrap();
+    let menu = if matches!(case, "button" | "lid") { "" } else { " @powermenu=power-menu" };
+    let launcher = if menu.is_empty() { String::new() } else { alloc::format!("native launcher{menu} %case={case}\n") };
+    let lid = case.starts_with("lid");
+    let (part_conf, part_route) = if lid {
+        ("channel suspendwifi\nnative participant @suspendwifi=power-participant @preport=report\n", " @suspendwifi=participant/wifi")
+    } else {
+        ("", "")
+    };
     let conf = alloc::format!(
         "channel smcpower\nchannel smcsystem\nchannel smcevents\nchannel smcready\nchannel sessiondone\n\
          channel powersystem\nchannel powermenu\nchannel powerready\n\
          native apple-smc @report=report @smcpower=power @smcsystem=restart @smcevents=events @smcready=ready %chip=33042 %board=apple,j413\n\
          require smcready 5000 7265616479\n\
-         native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu} @powerready=ready\n\
+         {part_conf}\
+         native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
          require powerready 5000 7265616479\n\
          {launcher}\
          require sessiondone 20000 646f6e65\n\
@@ -146,6 +192,8 @@ fn main(boot: Handle) -> i32 {
         .handle("module/init.conf", memory(&conf))
         .handle("module/apple-smc", dup(own))
         .handle("module/launcher", dup(own))
+        .handle("module/participant", dup(own))
+        .handle("preport", theirs_p)
         .handle("module/powerd", dup(b.handle("module/powerd").unwrap()))
         .handle("report", theirs);
     bootstrap::spawn(b.handle("module/production-init").unwrap(), "production-init", seed, u64::MAX).unwrap();
@@ -158,10 +206,15 @@ fn main(boot: Handle) -> i32 {
         sequence.push_str(core::str::from_utf8(&bytes).unwrap());
     }
     // Metadata, warning, PMU cells (F sets the shutdown flag), final command.
-    let expected = if case == "menu-restart" { "MWPR" } else { "MwFO" };
+    let expected = if matches!(case, "menu-restart" | "lid-button") { "MWPR" } else { "MwFO" };
+    let mut quiesce = String::new();
+    while let Some(bytes) = receive(preport, 0) {
+        quiesce.push_str(core::str::from_utf8(&bytes).unwrap());
+    }
+    let pass = sequence == expected && quiesce == if lid { "QR" } else { "" };
     dross_rt::println!(
-        "session-power CPU: {case} SMC sequence {sequence} {}",
-        if sequence == expected { "PASS" } else { "FAIL" }
+        "session-power CPU: {case} participant {quiesce:?} SMC sequence {sequence} {}",
+        if pass { "PASS" } else { "FAIL" }
     );
     park()
 }
