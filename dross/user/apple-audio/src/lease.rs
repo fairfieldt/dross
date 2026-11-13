@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Protected speaker lease, muted. With AP88 low, start NCO1/MCA1 playback of
-//! zeros (ADMAC 4) and the MCA2 sense FE. In the kernel's AP88 window, set up
-//! the four amplifiers in mute, start sense capture (ADMAC 11) and renew the
-//! lease once per contiguous 4096-frame capture with four gain readbacks.
-//! Then stop renewing and watch the kernel cut AP88. Sense samples stay in the
-//! DMA ring; only per-channel mean/RMS/peak are logged.
+//! Protected speaker lease under the Asahi J413 thermal model. With AP88 low,
+//! start NCO1/MCA1 playback (ADMAC 4) and the MCA2 sense FE. In the kernel's
+//! AP88 window, set up the four amplifiers in mute with V/I sense, start sense
+//! capture (ADMAC 11) and hand each contiguous 4096-frame block, frozen
+//! read-only, to the model process. The lease is renewed only when every
+//! volume in effect is within the model's per-speaker limit, sense is live,
+//! gains read back as commanded and no documented fault latch is set. Once the
+//! model admits the test volume, the amplifiers play a low-level tone.
+//! When the finite feedback custody is used up, renewal stops and the kernel
+//! cuts AP88. Sense samples go only to the model; only derived values are logged.
 use super::*;
 use crate::{
     codec,
@@ -12,10 +16,10 @@ use crate::{
 };
 use dross_abi::audio_cutoff as op;
 
-/// Two renewals with the amplifiers muted, then three in active mode with
-/// the digital volume at mute, then a planned stop.
-const RENEWALS: u64 = 5;
-const MUTED_PERIODS: u64 = 2;
+/// Unmuted test level: DVC -20 dB with a -20 dBFS tone, about -40 dB below
+/// full scale at the 18.5 dBV amplifier level (tens of mV, a few mW).
+const UNMUTE_DVC: u8 = 0x28;
+const TONE_AMPLITUDE: f64 = 0.1;
 /// RX fill: distinguishes "DMA never wrote" from "the line carried zeros".
 const FILL: i16 = 0x7f7f;
 /// Clean and invalidate the CPU cache over a DMA range (EL0 DC CIVAC, UCI set).
@@ -32,8 +36,27 @@ fn civac(ptr: u64, len: u64) {
 fn live(stats: &sense::Stats) -> bool {
     (0..sense::CHANNELS).all(|c| stats.peak[c] < 32000 && stats.mean[c] != FILL as i32 && stats.peak[c] != 0)
 }
-/// 4096 frames at 48 kHz on the 24 MHz report counter.
-const PERIOD_TICKS: u64 = 4096 * 500;
+/// ADMAC channel 11 as the feedback custody ledger's descriptor/report FIFO.
+struct SenseFifo {
+    ch: u64,
+    desc: u64,
+    report: u64,
+}
+impl crate::periods::Fifo for SenseFifo {
+    fn descriptor_ring(&mut self) -> Result<u32, ()> {
+        Ok(r(self.ch, ad::DESC_RING))
+    }
+    fn write_descriptor_word(&mut self, value: u32) -> Result<(), ()> {
+        w(self.desc, 0, value);
+        Ok(())
+    }
+    fn report_ring(&mut self) -> Result<u32, ()> {
+        Ok(r(self.ch, ad::REPORT_RING))
+    }
+    fn read_report_word(&mut self) -> Result<u32, ()> {
+        Ok(r(self.report, 0))
+    }
+}
 
 fn w(base: u64, off: u64, v: u32) {
     io::write32(base + off, v);
@@ -54,6 +77,7 @@ fn spin(ns: u64) {
     }
 }
 const AMPS: [(usize, u8); 4] = [(0, 0x38), (0, 0x39), (1, 0x3b), (1, 0x3c)];
+use sp::admits;
 
 struct Ring {
     ch: u64,
@@ -109,7 +133,10 @@ impl Ring {
 }
 
 impl Owner {
-    pub fn speaker_lease(&mut self, cutoff_descriptor: Handle, playback_descriptor: Handle) {
+    pub fn speaker_lease(&mut self, cutoff_descriptor: Handle, playback_descriptor: Handle, model: Handle) {
+        use crate::feedback::{self as fb, client::Client};
+        // SAFETY: init moved this channel end to this process alone.
+        let model = unsafe { dross_rt::owned::Channel::from_raw(model) };
         let say = |s: &str| dross_rt::println!("audio-lease: {s}");
         // Authorities.
         let Ok(cd) = Bootstrap::read(cutoff_descriptor) else { return say("cutoff descriptor unreadable") };
@@ -217,11 +244,10 @@ impl Owner {
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
         w(admac, ad::RX_STOP, ad::start_bit(sense::CHANNEL));
         let mut out = Ring::new(admac, sp::CHANNEL, tx.iova, sp::PERIOD_BYTES);
-        let mut inp = Ring::new(admac, sense::CHANNEL, rx.iova, sense::PERIOD_BYTES);
+        let inp = Ring::new(admac, sense::CHANNEL, rx.iova, sense::PERIOD_BYTES);
         out.configure(ad::CARVEOUT_VALUE, ad::BUS_WIDTH_VALUE, ad::FIFOCTL_VALUE);
         inp.configure(ad::CARVEOUT_VALUE, sense::BUS_WIDTH_VALUE, sense::FIFOCTL_VALUE);
         out.submit(4);
-        inp.submit(4);
         let early = |unit: u64, conf_reg: u64, sync: u32| {
             m(unit, conf_reg, sp::SYNC_SEL_MASK, 0);
             m(unit, conf_reg, sp::SYNC_SEL_MASK, 7 << 16);
@@ -297,22 +323,72 @@ impl Owner {
         if !ready {
             say("amplifier setup failed; no renewal, kernel cut follows");
         }
-        // Sense capture: anchor = just before RX_START.
+        // Sense capture. The sample-clock origin is taken just before the
+        // descriptors and RX_START, so every modeled boundary precedes the
+        // hardware one it stands for.
+        let config = match audiod::protection::OwnerConfig::j413_48k([codec::AMP_GAIN_MB; 4], [-10_000; 4]) {
+            Ok(c) => c,
+            Err(_) => return say("owner config refused"),
+        };
         early(rx_unit, sense::RX_SERDES_CONF, sense::FE + 1);
         let anchor = sys::clock();
+        let session = fb::ModeledEpoch::new(epoch, anchor, config);
+        let layout = crate::periods::Layout::new(rx.iova, crate::periods::BACKING_BYTES);
+        let (Ok(session), Ok(layout)) = (session, layout) else { return say("feedback epoch refused") };
+        let Ok(mut client) = Client::modeled(session, layout) else { return say("feedback client refused") };
+        let mut fifo = SenseFifo {
+            ch: admac + ad::chan(sense::CHANNEL),
+            desc: admac + ad::desc_write(sense::CHANNEL),
+            report: admac + ad::report_read(sense::CHANNEL),
+        };
+        for _ in 0..crate::periods::PERIODS {
+            if client.publish_one(&mut fifo, sys::clock()).is_err() {
+                ready = false;
+            }
+        }
+        let setup = dross_rt::owned::Message::try_from_bytes(&fb::encode_setup(epoch, anchor, config));
+        if setup.ok().and_then(|m| model.try_send(m).ok()).is_none() {
+            say("model setup not delivered; no renewal");
+            ready = false;
+        }
         w(admac, ad::RX_START, ad::start_bit(sense::CHANNEL));
         m(rx_unit, sp::SERDES_STATUS, sp::SERDES_EN | sp::SERDES_RST, sp::SERDES_EN);
         dross_rt::println!("audio-lease: sense started +{}ns", anchor - high);
+        // During the first (muted) capture: characterise the latches, then
+        // apply the J413 speaker settings with the volume at mute.
+        for &(bus, address) in &AMPS {
+            if !ready {
+                break;
+            }
+            let mut delay = |ms: u64| sleep(ms);
+            let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) = (&mut self.controllers[bus], &mut delay);
+            let before = codec::latches(&mut a, address);
+            let cleared = codec::clear_latches(&mut a, address).and_then(|()| codec::latches(&mut a, address));
+            let settings = codec::speaker_settings(&mut a, address);
+            let volume = codec::set_volume(&mut a, address, codec::DVC_MUTE);
+            dross_rt::println!(
+                "audio-lease: +{}ns amp {address:#04x} latches since reset={:x?} after clear={:x?} settings={settings:x?} volume={volume:?}",
+                sys::clock() - high,
+                before.map(|l| l.raw),
+                cleared.map(|l| l.raw)
+            );
+            ready &= before.is_ok_and(|l| !l.faulted()) && cleared.is_ok() && settings.is_ok() && volume.is_ok();
+            ready &= feed(&mut out);
+        }
+        if !ready {
+            say("speaker settings failed; no renewal, kernel cut follows");
+        }
         let mut k = 0u64;
-        let mut last_counter = 0u64;
         let mut last_deadline = deadline;
         let mut renewing = ready;
+        let mut dvc = codec::DVC_MUTE;
+        let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
         loop {
             let now = sys::clock();
             if r(shutdown_pin, 0) & 1 == 0 {
                 dross_rt::println!(
-                    "audio-lease: AP88 low at {}ns after the last deadline; periods={k}",
+                    "audio-lease: AP88 low at {}ns after the last deadline; periods={k} unmuted={unmuted}",
                     now as i64 - last_deadline as i64
                 );
                 break;
@@ -325,95 +401,118 @@ impl Owner {
             if !feed(&mut out) {
                 renewing = false;
             }
-            match inp.take() {
-                Err(e) => {
-                    dross_rt::println!("audio-lease: sense ring error {e:#x}; no renewal");
-                    renewing = false;
+            let ring = r(fifo.ch, ad::REPORT_RING);
+            if ring & (1 << 10) != 0 {
+                say("sense ring error; no renewal");
+                renewing = false;
+            }
+            if ring & (1 << 8) == 0 && k < crate::periods::PERIODS as u64 && renewing {
+                let slot = k * sense::PERIOD_BYTES;
+                civac(rx.ptr + slot, sense::PERIOD_BYTES);
+                let samples = unsafe {
+                    core::slice::from_raw_parts((rx.ptr + slot) as *const i16, (sense::PERIOD_BYTES / 2) as usize)
+                };
+                let stats = sense::stats(samples);
+                let untouched = samples.iter().filter(|&&v| v == FILL).count();
+                let decision = client
+                    .chunk(k * sense::FRAMES, samples, sys::clock())
+                    .and_then(|()| client.prepare(&mut fifo, sys::clock()))
+                    .and_then(|req| client.send(&model, req))
+                    .and_then(|()| client.receive(&model));
+                let modeled = sys::clock();
+                let mut gain_mask = 0u64;
+                let mut gain_values = [(0u8, 0u8); 4];
+                let mut latch_values = [codec::Latches::default(); 4];
+                for (i, &(bus, address)) in AMPS.iter().enumerate() {
+                    let mut delay = |ms: u64| sleep(ms);
+                    let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                        (&mut self.controllers[bus], &mut delay);
+                    if let Ok(g) = codec::gains(&mut a, address) {
+                        if g.0 == dvc && (g.1 >> 1) & 0x1f == codec::AMP_LEVEL {
+                            gain_mask |= 1 << i;
+                        }
+                        gain_values[i] = g;
+                    }
+                    match codec::latches(&mut a, address) {
+                        Ok(l) => latch_values[i] = l,
+                        Err(_) => gain_mask &= !(1 << i),
+                    }
                 }
-                Ok(None) => {}
-                Ok(Some(words)) => {
-                    let counter = words[0] as u64 | (words[1] as u64) << 32;
-                    let continuous = k == 0 || counter.abs_diff(last_counter).abs_diff(PERIOD_TICKS) < 4_000;
-                    last_counter = counter;
-                    let slot = (k % sense::PERIODS as u64) * sense::PERIOD_BYTES;
-                    civac(rx.ptr + slot, sense::PERIOD_BYTES);
-                    let samples = unsafe {
-                        core::slice::from_raw_parts(
-                            (rx.ptr + slot) as *const i16,
-                            (sense::PERIOD_BYTES / 2) as usize,
-                        )
+                let observed = sys::clock();
+                k += 1;
+                let attenuation = decision.as_ref().map(|d| d.0.attenuation_mb);
+                let sensed = stats.as_ref().is_some_and(live);
+                let faulted = latch_values.iter().any(|l| l.faulted());
+                let quiet = attenuation.as_ref().is_ok_and(|a| admits(dvc, a));
+                let may_unmute = attenuation.as_ref().is_ok_and(|a| admits(UNMUTE_DVC, a));
+                dross_rt::println!(
+                    "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",
+                    modeled - now,
+                    latch_values.map(|l| l.raw),
+                    last_deadline as i64 - observed as i64
+                );
+                let decision = match decision {
+                    Ok(d) if sensed && quiet && !faulted && gain_mask == 15 => d,
+                    other => {
+                        dross_rt::println!(
+                            "audio-lease: no renewal (model {:?}, live {sensed}, faulted {faulted}, gains {gain_mask:#x}); muting, kernel cut follows",
+                            other.map(|d| d.0.attenuation_mb)
+                        );
+                        renewing = false;
+                        for &(bus, address) in &AMPS {
+                            let mut delay = |ms: u64| sleep(ms);
+                            let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                                (&mut self.controllers[bus], &mut delay);
+                            let _ = codec::set_volume(&mut a, address, codec::DVC_MUTE);
+                        }
+                        continue;
+                    }
+                };
+                let stamp = decision.0.stamp;
+                let f = op::Feedback {
+                    sequence: stamp.sequence,
+                    command_serial: stamp.sequence,
+                    started_ns: stamp.capture_started_ns,
+                    completed_ns: stamp.capture_completed_ns,
+                    gains_observed_ns: observed,
+                    gain_mask,
+                };
+                match sys::audio_cutoff_renew(cutoff, epoch, &f) {
+                    Ok(d) => {
+                        dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
+                        last_deadline = d;
+                    }
+                    Err(e) => {
+                        dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
+                        renewing = false;
+                        continue;
+                    }
+                }
+                if !unmuted && !may_unmute {
+                    say("model does not yet admit the test volume; staying muted");
+                } else if !unmuted {
+                    // Low-level tone into every TX period, then unmute.
+                    let frames = unsafe {
+                        core::slice::from_raw_parts_mut(tx.ptr as *mut [i32; 4], tx_bytes / 16)
                     };
-                    let stats = sense::stats(samples);
-                    let untouched = samples.iter().filter(|&&v| v == FILL).count();
-                    // Refill so a later stale period is recognised, then clean it out.
-                    unsafe { core::slice::from_raw_parts_mut((rx.ptr + slot) as *mut i16, samples.len()).fill(FILL) };
-                    civac(rx.ptr + slot, sense::PERIOD_BYTES);
-                    let mut gain_mask = 0u64;
-                    let mut gain_values = [(0u8, 0u8); 4];
-                    let mut fault_values = [[0u8; 5]; 4];
-                    for (i, &(bus, address)) in AMPS.iter().enumerate() {
+                    sp::tone(frames, TONE_AMPLITUDE);
+                    civac(tx.ptr, tx_bytes as u64);
+                    for &(bus, address) in &AMPS {
                         let mut delay = |ms: u64| sleep(ms);
                         let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
                             (&mut self.controllers[bus], &mut delay);
-                        if let Ok(g) = codec::gains(&mut a, address) {
-                            gain_mask |= 1 << i;
-                            gain_values[i] = g;
-                        }
-                        if let Ok(f) = codec::faults(&mut a, address) {
-                            fault_values[i] = f;
+                        let mode = codec::activate(&mut a, address, UNMUTE_DVC);
+                        dross_rt::println!("audio-lease: amp {address:#04x} unmuted at DVC {UNMUTE_DVC:#x}: {mode:x?}");
+                        if mode.is_err() {
+                            renewing = false;
                         }
                     }
-                    let observed = sys::clock();
-                    let (started, completed) = sense::capture(anchor, k);
-                    k += 1;
-                    inp.submit(1);
-                    let active = k > MUTED_PERIODS;
-                    let sensed = stats.as_ref().is_some_and(|s| !active || live(s));
-                    let volume_muted = gain_values.iter().all(|&(dvc, _)| !active || dvc == codec::DVC_MUTE);
-                    let ok = renewing && continuous && sensed && volume_muted && gain_mask == 15 && k <= RENEWALS;
-                    dross_rt::println!(
-                        "audio-lease: period {k} active={active} continuous={continuous} untouched={untouched} gains={gain_values:x?} faults={fault_values:x?} mask={gain_mask:#x} sense={stats:?} margin={}ns",
-                        last_deadline as i64 - observed as i64
-                    );
-                    if renewing && k <= RENEWALS && !(sensed && volume_muted) {
-                        say("sense not live or volume not at mute: no renewal, kernel cut follows");
-                        renewing = false;
-                    }
-                    if ok {
-                        let f = op::Feedback {
-                            sequence: k,
-                            command_serial: k,
-                            started_ns: started,
-                            completed_ns: completed,
-                            gains_observed_ns: observed,
-                            gain_mask,
-                        };
-                        match sys::audio_cutoff_renew(cutoff, epoch, &f) {
-                            Ok(d) => {
-                                dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
-                                last_deadline = d;
-                                if k == MUTED_PERIODS {
-                                    for &(bus, address) in &AMPS {
-                                        let mut delay = |ms: u64| sleep(ms);
-                                        let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
-                                            (&mut self.controllers[bus], &mut delay);
-                                        let mode = codec::activate_digitally_muted(&mut a, address);
-                                        dross_rt::println!("audio-lease: amp {address:#04x} active, volume at mute: {mode:x?}");
-                                        if mode.is_err() {
-                                            renewing = false;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
-                                renewing = false;
-                            }
-                        }
-                    } else if renewing && k > RENEWALS {
-                        say("planned stop: no further renewal");
-                        renewing = false;
-                    }
+                    dvc = UNMUTE_DVC;
+                    unmuted = true;
+                }
+                if k == crate::periods::PERIODS as u64 {
+                    say("feedback custody used up: no further renewal, kernel cut follows");
+                    renewing = false;
                 }
             }
             spin(200_000);
@@ -437,7 +536,7 @@ impl Owner {
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
         say("transport stopped; buffers and domain retained");
-        let _retained = (space, tx, rx);
+        let _retained = (space, tx, rx, client, model);
         loop {
             sleep(1000)
         }

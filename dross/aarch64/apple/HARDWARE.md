@@ -529,6 +529,18 @@ under the run's primary results.
   sense dead (Native117) the gate refused renewal and the kernel cut AP88. Only
   derived sense values are logged; audio boots end with the SMC restart.
   Evidence: `audio/lease-native-5/acceptance.json`, `lease-native-2/`.
+- [x] Low-level unmuted speaker playback under the Asahi thermal model.
+  `dross-speaker-model` (pinned speakersafetyd a87e6da, qualified natively)
+  runs as its own process and receives each 4096-frame I/V block as a frozen
+  read-only copy. Native149: after a muted first period the model's limits
+  (−12.5 dB woofers, −19.6 dB tweeters at warm startup) admit −20 dB, the
+  amplifiers play a −20 dBFS 750 Hz tone, and live sense carries it (woofer
+  I/V RMS ~170/195 counts). Every period needs a model decision (3.3 ms),
+  verified gains and clean documented fault latches to renew; when the
+  four-block custody ends the kernel cuts AP88 2.3µs past the deadline.
+  INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
+  reset and unaffected by a latch clear. Evidence:
+  `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
