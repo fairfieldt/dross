@@ -4,8 +4,12 @@
 //!
 //! - It ignores everything until `0xFC` arrives at 115200 baud with flow control off, then boots
 //!   for [`Knobs::boot_ms`] and ignores bytes meanwhile. `0xC0` at 2400 baud powers it off.
-//! - It hears and answers only at its own baud rate: 115200 until the baud command, the new rate
-//!   after it. Bytes sent at another rate are lost in both directions.
+//! - It hears and answers only at its own baud rate: 115200 until [`Knobs::baud_switch_us`] after
+//!   the baud command arrived, the new rate from then on. Its answer to the baud command is ready
+//!   [`Knobs::baud_reply_us`] after the command, waits for the host's RTS like every byte, and
+//!   leaves at the rate the chip runs when it goes: Linux holds RTS not ready from before the
+//!   command until the host is at the new rate (`qca_set_speed`, hci_qca.c:1481-1527) and expects
+//!   the answer there (:1200-1211). Bytes sent at another rate are lost in both directions.
 //! - A line change while the host transmitter is busy corrupts the bytes in flight; the fake
 //!   then stops answering.
 //! - It sends only while the host's RTS (its CTS) is ready; until then its bytes wait, in order.
@@ -51,7 +55,7 @@ pub struct Knobs {
     pub version: SocVersion,
     /// Replace the version reply's parameters.
     pub version_reply: Option<Vec<u8>>,
-    /// Answer the baud command at the old rate (after the usual delay), then switch.
+    /// Answer the baud command at the old rate whenever it leaves.
     pub baud_reply_at_old_speed: bool,
     /// Result byte of the patch's last segment reply.
     pub patch_result: u8,
@@ -62,8 +66,13 @@ pub struct Knobs {
     pub boot_ms: u64,
     /// Delay before any answer.
     pub reply_us: u64,
-    /// Delay before the baud reply, at the new rate.
+    /// From the baud command to its answer being ready (it then waits for the host's RTS).
     pub baud_reply_us: u64,
+    /// From the baud command to the chip's UART running at the new rate. Not known for the real
+    /// controller: bt-stage3-7 (RTS ready 2 ms after the command had left) fits a chip that was
+    /// still at 115200 then; Linux gives it 1-10 ms plus two line changes. 5 ms is this fake's
+    /// choice, between the two.
+    pub baud_switch_us: u64,
 }
 
 impl Default for Knobs {
@@ -80,7 +89,8 @@ impl Default for Knobs {
             ignore_wakes: 0,
             boot_ms: 50,
             reply_us: 300,
-            baud_reply_us: 5_000,
+            baud_reply_us: 300,
+            baud_switch_us: 5_000,
         }
     }
 }
@@ -102,6 +112,9 @@ pub enum Record {
     /// A packet dropped because the chip's receive side was asleep.
     DroppedAsleep(Vec<u8>),
 }
+
+/// Rate field of a queued byte that leaves at the chip's rate when it goes.
+const RATE_WHEN_SENT: u32 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
@@ -133,6 +146,8 @@ pub struct FakeChip {
     pub knobs: Knobs,
     phase: Phase,
     baud: u32,
+    /// The baud command's rate change: when the UART takes it, and the rate.
+    switch: Option<(u64, u32)>,
     rx: Receiver,
     pub log: Vec<Record>,
     pub patch: Vec<u8>,
@@ -160,6 +175,7 @@ impl FakeChip {
             knobs,
             phase: Phase::Off,
             baud: 115_200,
+            switch: None,
             rx: Receiver::controller(),
             log: Vec::new(),
             patch: Vec::new(),
@@ -347,16 +363,12 @@ impl FakeChip {
                 replied = self.segment(now, params);
             }
             SET_BAUDRATE_OPCODE if params.len() == 1 => match baud_for_index(params[0]) {
-                Some(rate) if self.knobs.baud_reply_at_old_speed => {
-                    // The reply comes as late as usual, but still at the old rate.
-                    let at = now + self.knobs.baud_reply_us;
-                    self.send_at(at, self.baud, &[h4::EVENT, HCI_EV_VENDOR, 2, 0x00, EDL_SET_BAUDRATE_RSP_EVT]);
-                    self.baud = rate;
-                }
                 Some(rate) => {
-                    self.baud = rate;
                     let at = now + self.knobs.baud_reply_us;
-                    self.send_at(at, rate, &[h4::EVENT, HCI_EV_VENDOR, 2, 0x00, EDL_SET_BAUDRATE_RSP_EVT]);
+                    let reply_rate = if self.knobs.baud_reply_at_old_speed { self.baud } else { RATE_WHEN_SENT };
+                    self.send_at(at, reply_rate, &[h4::EVENT, HCI_EV_VENDOR, 2, 0x00, EDL_SET_BAUDRATE_RSP_EVT]);
+                    self.switch = Some((now + self.knobs.baud_switch_us, rate));
+                    self.tick(now);
                 }
                 None => replied = false,
             },
@@ -404,13 +416,19 @@ impl FakeChip {
         reply
     }
 
-    /// Timers and booting.
+    /// Timers, booting and the baud command's rate change.
     pub fn tick(&mut self, now: u64) {
         if let Phase::Booting { ready_at } = self.phase
             && now >= ready_at
         {
             self.phase = Phase::Ready;
             self.baud = 115_200;
+        }
+        if let Some((at, rate)) = self.switch
+            && now >= at
+        {
+            self.baud = rate;
+            self.switch = None;
         }
         if !self.ibs {
             return;
@@ -455,11 +473,13 @@ impl FakeChip {
     /// Bytes due by `now` go to `rx` if the host listens at their rate. Nothing leaves while
     /// `host_rts_ready` is false (hardware flow control: the host's RTS is the chip's CTS).
     pub fn deliver(&mut self, now: u64, line: Line, host_rts_ready: bool, rx: &mut VecDeque<u8>) {
+        self.tick(now);
         while let Some(&(at, baud, b)) = self.out.front() {
             if at > now || !host_rts_ready {
                 break;
             }
             self.out.pop_front();
+            let baud = if baud == RATE_WHEN_SENT { self.baud } else { baud };
             if baud == line.baud() { rx.push_back(b) } else { self.lost += 1 }
         }
     }

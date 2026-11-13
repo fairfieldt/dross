@@ -10,9 +10,10 @@
 //!    flow for both settles (no byte is sent during them).
 //! 2. `qca_read_soc_version`: vendor command `0xFC00` `[0x19]`, answered by a vendor event.
 //! 3. The caller supplies the files named after the ROM version (`qca_uart_setup` names).
-//! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off, `01 48 FC 01 11`, wait until sent, 1-10 ms,
-//!    3.2 Mbaud, flow on, then up to 100 ms for the controller's vendor event at the new speed;
-//!    every event in that window is dropped.
+//! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off (RTS not ready), `01 48 FC 01 11`, wait until
+//!    sent, 1-10 ms (Dross 10), 3.2 Mbaud, flow on, then up to 100 ms for the controller's vendor
+//!    event at the new speed; every event in that window is dropped. The controller's answer
+//!    waits for RTS, so it leaves at whatever rate the controller's UART has reached by then.
 //! 5. `qca_uart_setup`: the patch in segments (`qca_download_firmware`), 10 ms, the NVM file in
 //!    segments, every one answered, then `HCI_Reset`.
 //!
@@ -40,9 +41,15 @@ pub const TX_EMPTY_TIMEOUT_MS: u64 = 100;
 pub const POWER_ON_SETTLE_MS: u64 = 100;
 /// After the power-off pulse: Linux `usleep_range(1000, 10000)`; Dross takes the upper end.
 pub const POWER_OFF_SETTLE_MS: u64 = 10;
-/// After the baud command has left: Linux `usleep_range(1000, 10000)`. Dross takes 2 ms, near
-/// the lower end, so the host is at the new rate well before the controller answers.
-pub const BAUD_SETTLE_MS: u64 = 2;
+/// After the baud command has left, with RTS held not ready: Linux `usleep_range(1000, 10000)`
+/// (`qca_set_baudrate`, hci_qca.c:1351-1365), then two `set_termios` before RTS is ready again
+/// (`host_set_baudrate`, then flow on: :1515, :1526). Dross takes the upper end. The controller
+/// can only answer once RTS is ready, at the rate its UART runs then: with 2 ms (bt-stage3-7)
+/// 16 bytes came in at 3.2 Mbaud with a framing error and a break, and no vendor event; a reply
+/// leaving at 115200 would look like that, though the bytes were not printed to prove it
+/// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-7).
+/// Being at the new rate early buys nothing: nothing can arrive before RTS is ready.
+pub const BAUD_SETTLE_MS: u64 = 10;
 /// `wait_for_completion_timeout(&qca->drop_ev_comp, msecs_to_jiffies(100))`.
 pub const BAUD_REPLY_TIMEOUT_MS: u64 = 100;
 /// `msleep(10)` between patch and NVM.

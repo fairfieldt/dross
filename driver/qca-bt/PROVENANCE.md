@@ -43,9 +43,10 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
   settle after `0xC0` Dross runs 115200 with flow (no byte is sent then; RTS asserted as in
   Linux). Shutdown's power-off pulse is still followed by no line change. For the baud switch
   Linux sets the new rate and then turns flow control on; Dross does both in one line change.
-- Linux's waits of 1-10 ms are fixed here: 10 ms after the power-off pulse, 2 ms after the baud
-  command has left (near the low end, so the host listens at 3.2 Mbaud well before the controller
-  answers), 10 ms after the pre-shutdown command.
+- Linux's waits of 1-10 ms are fixed here at the upper end: 10 ms after the power-off pulse, 10 ms
+  after the baud command has left (RTS held not ready meanwhile; the controller's answer leaves at
+  the rate its UART runs once RTS is ready; with 2 ms bt-stage3-7 got no answer), 10 ms after
+  the pre-shutdown command.
 - Linux's three power-on retries, firmware fallbacks (`-ENOENT`, ROM firmware), the injected
   Command Complete after a download without replies, address checks and memory dumps are not
   here. The caller decides whether to retry.
