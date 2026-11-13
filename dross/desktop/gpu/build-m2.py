@@ -10,12 +10,10 @@ the module's, the check's and the compositor's paths last. With --quake it also 
 which loads the same module, and prints its path after them.
 """
 import argparse
-import importlib
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
-import sys
 
 HERE = Path(__file__).resolve().parent
 DROSS = HERE.parents[1]
@@ -58,10 +56,7 @@ def main():
     print(module)
     names = ['oscar-vkcheck', 'oscar-windowd-gpu']
     if args.quake:
-        sys.path.insert(0, str(HERE.parent / 'quake'))
-        headers = importlib.import_module('fetch-vulkan-headers').fetch(ROOT / 'target/quake-native/vulkan-headers')
-        run(['python3', build, '--arch', 'aarch64', HERE.parent / 'quake/Cargo.toml', '--bin', 'oscar-quake',
-             '--features', 'engine'], dict(os.environ, OSCAR_VULKAN_HEADERS=str(headers)))
+        run(['python3', HERE.parent / 'quake/build-native.py', '--arch', 'aarch64'])
         names.append('oscar-quake')
     for name in names:
         print(sdk / 'build/aarch64-unknown-dross/release' / name)
