@@ -7,7 +7,7 @@
 //! [`App::news`]; the words all come from `locale/en.mf2`.
 
 use crate::{
-    api, external, m,
+    api, external, icons, m,
     model::{self, Model, Target, View},
     net::Job,
     read,
@@ -28,9 +28,9 @@ use oscar_text::{Align, Family, Style, TextSystem, Truncate, clean};
 use oscar_ui::{
     AnyId, Backend, Event, Id, Key, Mods, Relation, Theme, Ui,
     widgets::{
-        Activated, Block, Button, Column, Document, DocumentPlace, Frame, Label, List as Pane,
-        MenuBar, MenuEntry, MenuItem, Row, Scroll, Section, Select, Split, TextArea,
-        open_context_menu,
+        Activated, Align as Flow, Block, Button, Column, Document, DocumentPlace, Frame, Icon,
+        Label, List as Pane, MenuBar, MenuEntry, MenuItem, Row, Scroll, Section, Select, Separator,
+        Split, TextArea, ToolButton, open_context_menu,
     },
 };
 
@@ -217,6 +217,11 @@ pub struct App {
     /// is called (1.4, 1.9). Said only when it changes, so that a menu a person is
     /// looking at isn't rebuilt and closed under them.
     menu_labels: menus::Labels,
+    /// The accounts the File menu's Account line was last given, and which was marked.
+    menu_accounts: (Vec<String>, Option<usize>),
+    /// The toolbar's buttons, so that a press is known to be one of the window's own
+    /// commands and so that the same state can say which of them may be used (1.3).
+    tools: Vec<Tool>,
     ids: Ids,
     pub closed: bool,
 }
@@ -244,6 +249,43 @@ struct Ids {
     find_field: Id<TextArea>,
 }
 
+/// One button of the toolbar, and the command it is (1.3).
+#[derive(Clone, Copy)]
+struct Tool {
+    id: Id<ToolButton>,
+    command: keys::Command,
+}
+
+/// The toolbar, in the order the drawing has it, with what it is drawn as and whether a
+/// separator is drawn before it (1.3): Get new and New post, then the answers and the
+/// votes, then on to the next unread. Every one of them is a line in a menu already
+/// (1.9); this is another way to the same command, not a second command.
+const TOOLBAR: &[(keys::Command, Icon, bool)] = &[
+    (keys::Command::GetNew, icons::GET_NEW, false),
+    (keys::Command::NewPost, icons::NEW_POST, false),
+    (keys::Command::Reply, icons::REPLY, true),
+    (keys::Command::Upvote, icons::UPVOTE, false),
+    (keys::Command::Downvote, icons::DOWNVOTE, false),
+    (keys::Command::NextUnread, icons::NEXT_UNREAD, true),
+];
+
+/// One toolbar button. Its name is the menu line's own words, and its tooltip adds the
+/// key that does the same thing, so that the picture never has to be guessed at.
+fn tool<B: Backend>(
+    ui: &mut Ui<B>,
+    row: Id<Row>,
+    command: keys::Command,
+    icon: Icon,
+    tools: &mut Vec<Tool>,
+) {
+    let mut button = ToolButton::new(icon, command.label());
+    if let Some(shortcut) = command.key() {
+        button = button.shortcut(shortcut.words());
+    }
+    let id = ui.add(row, button);
+    tools.push(Tool { id, command });
+}
+
 impl App {
     /// The window: groups on the left, the sort row and the posts over the reading pane
     /// on the right, and a line at the bottom saying what state they're in (1.3).
@@ -253,6 +295,25 @@ impl App {
         let shell = ui.add(ui.root(), Column::new());
         ui.set_flex(shell, 1);
         let menu = ui.add(shell, menus::bar());
+        // The toolbar (1.3): the same commands as the lines in the menus above it, come
+        // at by picture. Nothing here is a command of its own, it is out of the tab
+        // order, and a button is usable exactly when its menu line is: the table in
+        // keys.rs is what both are built from.
+        let tools = ui.add(
+            shell,
+            Row::new()
+                .padding(3)
+                .gap(3)
+                .align(Flow::Center)
+                .rule_bottom(),
+        );
+        let mut toolbar = Vec::new();
+        for (command, icon, apart) in TOOLBAR {
+            if *apart {
+                ui.add(tools, Separator::new());
+            }
+            tool(ui, tools, *command, *icon, &mut toolbar);
+        }
         let body = ui.add(shell, Column::new().padding(6).gap(6));
         ui.set_flex(body, 1);
         let panes = ui.add(
@@ -271,6 +332,9 @@ impl App {
         // The sort row (1.5). It is shown only where there is a sort to choose, and the
         // range only while Top is what's chosen.
         let sorts = ui.add(side, Row::new().gap(6));
+        // The word in front of the choice (1.3). A Select's own label is what a test and
+        // a screen reader call it by and is never drawn, so the window says it.
+        ui.add(sorts, Label::new(m::sort()));
         let sort = ui.add(
             sorts,
             Select::new(m::sort(), Vec::new()).width_between(90, 180),
@@ -388,6 +452,8 @@ impl App {
             history: History::default(),
             revisiting: false,
             menu_labels: menus::Labels::default(),
+            menu_accounts: (Vec::new(), None),
+            tools: toolbar,
             ids: Ids {
                 menu,
                 panes,
@@ -490,6 +556,18 @@ impl App {
     /// a program or a test that needs to use them (1.5).
     pub fn sort_row(&self) -> (Id<Select>, Id<Select>) {
         (self.ids.sort, self.ids.top)
+    }
+
+    /// The status line (1.3), so a test can read what the window says there instead of
+    /// guessing which label it is from the words it happens to be holding.
+    pub fn status_line_id(&self) -> AnyId {
+        self.ids.status.into()
+    }
+
+    /// How wide the groups pane is, as the window it is in has it (1.3).
+    pub fn groups_width<B: Backend>(&self, ui: &Ui<B>) -> u32 {
+        ui.get(self.ids.panes)
+            .map_or(0, |split: &Split| split.position())
     }
 
     /// Whether the Keys window has been asked for. Taken, so it's opened once (1.9).
@@ -719,8 +797,11 @@ impl App {
 
     /// What to ask at start: who is signed in, and what they read (1.4).
     pub fn start(&mut self) {
+        // Who is signed in, what they're subscribed to, and which accounts there are to
+        // be (1.4, 1.11). The third is what the File menu's Account line is built from.
         self.ask(Request::Me);
         self.ask(Request::Subs);
+        self.ask(Request::Accounts);
     }
 
     /// The clock, in seconds since 1970. Without it a row says no age (2.5).
@@ -915,6 +996,17 @@ impl App {
                 }
             }
             Event::Command(command) => self.command(ui, command),
+            // A toolbar button is the command its menu line is, and nothing else (1.3).
+            Event::Activated(id) => {
+                if let Some(number) = self
+                    .tools
+                    .iter()
+                    .find(|tool| AnyId::from(tool.id) == id)
+                    .map(|tool| tool.command.command())
+                {
+                    self.command(ui, number);
+                }
+            }
             Event::UnhandledKey { key, mods } => self.key(ui, key, mods),
             // Nothing else is a person doing something to this window yet.
             _ => {}
@@ -990,12 +1082,17 @@ impl App {
             _ => false,
         };
         if groups_lane {
+            // Choosing which account to be is the one thing in this lane that changes
+            // what every other answer would say (1.11).
+            let switched = matches!(&asked, Request::SelectAccount { .. });
             // The groups pane is asked for by two requests at once and has no generation
             // of its own, so its answer is taken here and not by the model (1.4).
             match reply.answer {
                 Answer::Me(who) => self.model.groups.signed_in(who.signed_in()),
                 Answer::Accounts(list) => {
-                    self.model.groups.signed_in(!list.names.is_empty());
+                    // What the accounts are, and which one is being used, is only ever
+                    // said by an answer (1.11).
+                    self.model.groups.set_accounts(*list);
                 }
                 Answer::Subs(names) => self.model.groups.set_subscribed(names),
                 Answer::Failed(why) => {
@@ -1013,7 +1110,16 @@ impl App {
             // What the groups should be is only known from an answer that came. A pane
             // that failed says so in its own place; nothing is opened on a guess (1.4).
             if !failed {
-                self.open_first(ui);
+                if switched {
+                    // Who is signed in and what they read are asked again, and what the
+                    // person is looking at is asked again at the new account (1.11).
+                    self.start();
+                    if let Some(view) = self.view().cloned() {
+                        self.show_view(ui, view);
+                    }
+                } else {
+                    self.open_first(ui);
+                }
             }
             self.refresh(ui);
             return;
@@ -1199,10 +1305,27 @@ impl App {
             self.do_command(ui, what);
             return;
         }
-        // The comment sort's menu is under its own numbers. The accounts are above every
-        // command there is, and the only line there is now is the one that says there
-        // aren't any, which can't be used.
+        // The account lines are under their own numbers, above every command there is.
+        // The only line there is without an account says there aren't any, and can't be
+        // used, so this is only ever reached with one (1.11).
+        if let Some(at) = number.checked_sub(keys::ACCOUNT_FIRST + 1) {
+            self.choose_account(ui, at as usize);
+            return;
+        }
         self.sort_menu(ui, number);
+    }
+
+    /// Use another account (1.11). qoi answers with the accounts again, which is what
+    /// says it worked; nothing is guessed at before that.
+    fn choose_account<B: Backend>(&mut self, ui: &mut Ui<B>, at: usize) {
+        let Some(name) = self.model.groups.account(at).map(str::to_string) else {
+            return;
+        };
+        if self.model.groups.current.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        self.ask(Request::SelectAccount { name });
+        self.status_line(ui);
     }
 
     /// Carrying out a command (1.9). What it acts on is what the window is looking at:
@@ -2285,8 +2408,9 @@ impl App {
             return;
         }
         self.groups_error = None;
-        self.ask(Request::Me);
-        self.ask(Request::Subs);
+        // The same three the pane is built from: who is signed in, what they're
+        // subscribed to, and which accounts there are (1.4, 1.11).
+        self.start();
         self.refresh(ui);
     }
 
@@ -2417,17 +2541,41 @@ impl App {
             }
             self.menu_labels = wanted;
         }
-        menus::sync(
-            ui,
-            self.ids.menu,
-            &menus::Open {
-                thread: self.model.thread.is_some(),
-                group: self.model.list.is_some(),
-                hide_read: self.model.list.as_ref().is_some_and(|list| list.hide_read),
-                zoom: self.zoom,
-                signed_in: self.model.groups.signed_in,
-            },
+        let open = menus::Open {
+            thread: self.model.thread.is_some(),
+            group: self.model.list.is_some(),
+            hide_read: self.model.list.as_ref().is_some_and(|list| list.hide_read),
+            zoom: self.zoom,
+            signed_in: self.model.groups.signed_in,
+            // A `+` group, Front page, All and a person's posts are not things a
+            // person joins (1.4, 1.8).
+            subscribable: target.as_ref().is_some_and(|target| target.subscribable()),
+        };
+        menus::sync(ui, self.ids.menu, &open);
+        // The same state, said to the toolbar: a button is usable exactly when the line
+        // in the menu that does the same thing is (1.3, 1.9).
+        for tool in self.tools.clone() {
+            ui.set_enabled(tool.id, menus::allowed(tool.command, &open));
+        }
+        // The accounts are what the server said, and the only menu line that is (1.11).
+        // Said only when they change, because a menu a person is reading isn't closed on
+        // them by an answer arriving.
+        let accounts = (
+            self.model.groups.accounts.clone(),
+            self.model.groups.chosen(),
         );
+        if accounts != self.menu_accounts {
+            let (names, chosen) = accounts.clone();
+            let signed_in = self.model.groups.signed_in;
+            ui.update(self.ids.menu, |bar, cx| {
+                bar.set_submenu(
+                    cx,
+                    keys::ACCOUNT_FIRST,
+                    menus::accounts(&names, chosen, signed_in),
+                )
+            });
+            self.menu_accounts = accounts;
+        }
     }
 
     fn show_groups<B: Backend>(
@@ -2699,7 +2847,7 @@ impl App {
     /// The status line (1.3): what's in the list, or what is loading, or the last thing
     /// that went wrong, held there until an action succeeds (1.11).
     fn status_line<B: Backend>(&self, ui: &mut Ui<B>) {
-        let group = self.group_name();
+        let group = self.group_name(ui.intl());
         let list = self.model.list.as_ref();
         let state = list.map(|list| &list.state);
         // A list on its way and nothing to show yet say the same thing (1.3).
@@ -2748,13 +2896,18 @@ impl App {
 
     /// The window's title: the group, then the program (1.3).
     fn title<B: Backend>(&self, ui: &mut Ui<B>) -> String {
-        ui.intl().format(&m::window_title(self.group_name()))
+        let group = self.group_name(ui.intl());
+        ui.intl().format(&m::window_title(group))
     }
 
-    /// What the window is looking at, as the title and the status line say it.
-    fn group_name(&self) -> String {
+    /// What the window is looking at, as the title and the status line say it. The two
+    /// places every account has are named as the rows are named, never by what qoi
+    /// calls them; every other group is named as Reddit spells it (1.3, 1.4).
+    fn group_name(&self, intl: &oscar_intl::Intl) -> String {
         match self.view() {
-            Some(View::Group { name, .. }) | Some(View::User { name, .. }) => name.clone(),
+            Some(View::Group { name, .. }) | Some(View::User { name, .. }) => {
+                rows::display(name, intl)
+            }
             Some(View::Search { query, .. }) => query.clone(),
             None => String::new(),
         }

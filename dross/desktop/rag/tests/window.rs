@@ -6,13 +6,14 @@
 use oscar_intl::Intl;
 use oscar_rag::{
     App, HEIGHT, MIN_HEIGHT, WIDTH,
-    api::{ApiError, Code},
+    api::{self, ApiError, Code},
     net::interpret,
     request::CommentSort,
     request::Vote,
     request::{Answer, Failure, Reply, Request},
     window,
     window::keys::Command,
+    window::menus,
 };
 use oscar_rag::{
     model::View,
@@ -176,6 +177,12 @@ fn said(request: &Request) -> (u16, Vec<u8>) {
         Request::Search { .. } => (200, body("listing.json")),
         Request::Health => (200, body("health.json")),
         Request::Accounts => (200, body("accounts.json")),
+        // Choosing which account to be is answered with the list again, and with which
+        // one is in use now: the one that was just chosen (1.11).
+        Request::SelectAccount { name } => (
+            200,
+            json(&json!({ "accounts": ["dross", "alt"], "current": name })),
+        ),
         // The thread of whatever was asked for, said to be that post (1.6).
         Request::Comments { group, link, .. } => (200, json(&thread_for(group, link))),
         Request::More { .. } if MORE_FAILS.with(|f| f.get()) => (500, Vec::new()),
@@ -329,10 +336,14 @@ fn pane_id(ui: &mut Ui<Headless>, name: &str) -> AnyId {
 
 /// The status line: the one line of text the window says things with. The marks it is
 /// wrapped in for direction are not part of what it says.
-fn status(ui: &mut Ui<Headless>) -> String {
+/// What the window says in its status line (1.3). The line is found by its id, which
+/// the window hands out: the words in it change with what the window is doing, and the
+/// window has other labels in it by then (the sort row names its own choice).
+fn status(ui: &mut Ui<Headless>, app: &App) -> String {
+    let line = app.status_line_id();
     ui.describe()
         .into_iter()
-        .find(|info| info.role == Role::Label && !info.name.is_empty() && info.shown)
+        .find(|info| info.id == line)
         .map(|info| plain(&info.name))
         .unwrap_or_default()
 }
@@ -390,8 +401,11 @@ fn nobody_signed_in_reads_all_and_sees_no_front_page() {
     // The same window, with no account: what `/api/me` says is anonymous.
     let jobs = app.take_jobs();
     for job in jobs {
+        let json = |value: Value| value.to_string().into_bytes();
         let (status, body) = match &job.request {
             Request::Me => (200, fixture("me-anon.json").to_string().into_bytes()),
+            // No account means no accounts to choose between (1.11).
+            Request::Accounts => (200, json(json!({ "accounts": [] }))),
             _ => (200, fixture("subs.json").to_string().into_bytes()),
         };
         let answer = interpret(&job.request, status, &body);
@@ -484,9 +498,12 @@ fn posts(ui: &mut Ui<Headless>) -> usize {
 
 #[test]
 fn the_status_line_says_what_is_in_the_list() {
-    let (mut ui, _) = with_posts();
-    let said = status(&mut ui);
-    assert!(said.contains("front"), "{said}");
+    let (mut ui, app) = with_posts();
+    let said = status(&mut ui, &app);
+    // What's in the list and what isn't read yet (1.3) — and the place is named as the
+    // row is named, never by what qoi calls it (1.4).
+    assert!(said.contains("Front page"), "{said}");
+    assert!(!said.contains("front:"), "{said}");
     assert!(said.contains("3 posts"), "{said}");
     assert!(said.contains("3 unread"), "{said}");
 }
@@ -635,7 +652,7 @@ fn a_list_that_failed_says_so_and_offers_to_ask_again() {
         }
         settle(&mut ui, &mut app);
         // The words are in the status line, and in the pane, with Try again (1.11).
-        let said = status(&mut ui);
+        let said = status(&mut ui, &app);
         assert_eq!(said, words, "what the status line says for {why:?}");
         let rows = rows(&mut ui, "Posts");
         assert_eq!(rows, [words, "Try again"], "what the pane says for {why:?}");
@@ -702,7 +719,7 @@ fn a_group_that_failed_says_so_in_its_own_pane() {
     // filled when the answers come.
     use_row(&mut ui, &mut app, "Groups", "Try again");
     let again = server(&mut ui, &mut app);
-    assert_eq!(again, [Request::Me, Request::Subs]);
+    assert_eq!(again, [Request::Me, Request::Subs, Request::Accounts]);
     assert!(shown(&mut ui, "Groups", "Front page"));
     assert!(shown(&mut ui, "Groups", "rust"));
 }
@@ -728,13 +745,14 @@ fn an_error_is_held_until_the_next_thing_works() {
         );
     }
     settle(&mut ui, &mut app);
-    assert_eq!(status(&mut ui), "Can't reach the server. Try again.");
+    assert_eq!(status(&mut ui, &app), "Can't reach the server. Try again.");
     // Opening another group asks again; while that is on its way the window says so,
     // and once it comes back the error is gone (1.11).
     choose(&mut ui, &mut app, "Groups", "All");
     server(&mut ui, &mut app);
-    let said = status(&mut ui);
-    assert!(said.contains("all") && said.contains("3 posts"), "{said}");
+    // The place is named as its row is named (1.4), never as qoi calls it.
+    let said = status(&mut ui, &app);
+    assert!(said.contains("All:") && said.contains("3 posts"), "{said}");
 }
 
 // --- the reading pane (1.6) ---
@@ -836,13 +854,13 @@ fn press(ui: &mut Ui<Headless>, app: &mut App, letter: char) {
 #[test]
 fn opening_a_post_shows_it_and_marks_it_read() {
     let (mut ui, mut app) = with_posts();
-    let before = status(&mut ui);
+    let before = status(&mut ui, &app);
     assert!(before.contains("3 unread"), "{before}");
     app.set_clock(Some(AFTER));
     use_row(&mut ui, &mut app, "Posts", "How to borrow without copying");
     server(&mut ui, &mut app);
     // It is read now: one less in the list's count (1.5).
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("2 unread"), "{said}");
     // And the reading pane says the post, in the order 1.6 gives.
     let lines = reading(&mut ui);
@@ -999,11 +1017,11 @@ fn reading_on_walks_the_unread_and_says_when_there_are_none() {
     read_with_keyboard(&mut ui, &mut app);
     // Space goes down the page; at the bottom of it it opens the next unread post,
     // loading more posts when the list runs out, and says when there is nothing left (1.6).
-    let mut said = status(&mut ui);
+    let mut said = status(&mut ui, &app);
     for _ in 0..40 {
         press(&mut ui, &mut app, ' ');
         server(&mut ui, &mut app);
-        said = status(&mut ui);
+        said = status(&mut ui, &app);
         if said == "No more unread posts." {
             break;
         }
@@ -1436,7 +1454,11 @@ fn a_line_of_the_menu_and_its_key_do_the_same_thing() {
     // way leaves the same state.
     choose(&mut ui, &mut app, "Posts", ONE);
     press(&mut ui, &mut app, 'm');
-    assert!(!status(&mut ui).contains("3 unread"), "{}", status(&mut ui));
+    assert!(
+        !status(&mut ui, &app).contains("3 unread"),
+        "{}",
+        status(&mut ui, &app)
+    );
     // Then Hide Read Posts from the menu: the read one is out of the list (1.5).
     command(&mut ui, &mut app, Command::HideRead);
     assert_eq!(posts(&mut ui), 2, "the read post is hidden");
@@ -1471,7 +1493,7 @@ fn mark_all_read_leaves_nothing_unread() {
     let (mut ui, mut app) = with_posts();
     in_posts(&mut ui, &mut app);
     hold(&mut ui, &mut app, Key::Character('m'), Mods(Mods::SHIFT));
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("3 posts"), "{said}");
     assert!(said.contains("0 unread"), "{said}");
     // Nothing was asked of the server: this is the window's own record (2.6).
@@ -1508,18 +1530,34 @@ fn back_and_forward_walk_the_places_of_the_session() {
     // The front page is where the window started, so it is the first place (1.9).
     use_row(&mut ui, &mut app, "Groups", "rust");
     server(&mut ui, &mut app);
-    assert!(status(&mut ui).contains("rust"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("rust"),
+        "{}",
+        status(&mut ui, &app)
+    );
     use_row(&mut ui, &mut app, "Groups", "unix");
     server(&mut ui, &mut app);
-    assert!(status(&mut ui).contains("unix"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("unix"),
+        "{}",
+        status(&mut ui, &app)
+    );
     // Alt-Left is the place before this one (1.9).
     hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
     server(&mut ui, &mut app);
-    assert!(status(&mut ui).contains("rust"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("rust"),
+        "{}",
+        status(&mut ui, &app)
+    );
     // And again, to where the window opened.
     hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
     server(&mut ui, &mut app);
-    assert!(status(&mut ui).contains("front"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("Front page"),
+        "{}",
+        status(&mut ui, &app)
+    );
     // There's nothing before the first place: back asks for nothing (1.9).
     hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
     assert!(pending(&mut app).is_empty(), "back from the first place");
@@ -1527,7 +1565,11 @@ fn back_and_forward_walk_the_places_of_the_session() {
     for name in ["rust", "unix"] {
         hold(&mut ui, &mut app, Key::Right, Mods(Mods::ALT));
         server(&mut ui, &mut app);
-        assert!(status(&mut ui).contains(name), "{}", status(&mut ui));
+        assert!(
+            status(&mut ui, &app).contains(name),
+            "{}",
+            status(&mut ui, &app)
+        );
     }
     assert!(
         !pane_shown(&mut ui, "Posts") || posts(&mut ui) > 0,
@@ -1564,7 +1606,7 @@ fn choosing_a_place_after_going_back_drops_what_was_ahead() {
     server(&mut ui, &mut app);
     hold(&mut ui, &mut app, Key::Left, Mods(Mods::ALT));
     server(&mut ui, &mut app);
-    assert!(status(&mut ui).contains("rust"));
+    assert!(status(&mut ui, &app).contains("rust"));
     // Somewhere else now, and the branch that was left is gone — forward has nothing
     // to go to (1.9).
     use_row(&mut ui, &mut app, "Groups", "programming");
@@ -1574,7 +1616,7 @@ fn choosing_a_place_after_going_back_drops_what_was_ahead() {
         pending(&mut app).is_empty(),
         "forward went somewhere it shouldn't"
     );
-    assert!(status(&mut ui).contains("programming"));
+    assert!(status(&mut ui, &app).contains("programming"));
 }
 
 #[test]
@@ -1807,7 +1849,11 @@ fn going_to_a_group_opens_it_and_closes_the_dialog() {
         ),
         "{asked:?}"
     );
-    assert!(status(&mut ui).contains("golang"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("golang"),
+        "{}",
+        status(&mut ui, &app)
+    );
 }
 
 #[test]
@@ -1826,7 +1872,11 @@ fn a_name_that_isn_t_one_is_said_in_the_dialog_and_it_stays_open() {
         .collect::<Vec<_>>()
         .join(" / ");
     assert!(said.contains("No such group."), "{said}");
-    assert!(status(&mut ui).contains("front"), "{}", status(&mut ui));
+    assert!(
+        status(&mut ui, &app).contains("Front page"),
+        "{}",
+        status(&mut ui, &app)
+    );
     assert!(pending(&mut app).is_empty(), "nothing was asked");
     // Cancel leaves it, as Escape does.
     ui.dialog_window()
@@ -1997,7 +2047,7 @@ fn a_search_replaces_the_list_and_says_what_it_found() {
         );
     }
     settle(&mut ui, &mut app);
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("Search \"borrow\""), "{said}");
     assert!(said.contains("3 posts"), "{said}");
     assert_eq!(posts(&mut ui), 3);
@@ -2060,13 +2110,13 @@ fn closing_the_row_brings_the_list_back_and_asks_for_nothing() {
     let (_, _, _, close) = app.search();
     searched(&mut ui, &mut app, "borrow");
     answering(&mut ui, &mut app, from_server);
-    assert!(status(&mut ui).contains("Search \"borrow\""));
+    assert!(status(&mut ui, &app).contains("Search \"borrow\""));
     // Escape first closes the row (1.9), and the group's list is back without being
     // asked for again.
     hold(&mut ui, &mut app, Key::Escape, Mods::default());
     assert!(!row_shown(&mut ui), "the row is put away");
     assert!(pending(&mut app).is_empty(), "nothing was asked");
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("rust"), "{said}");
     assert!(!said.contains("Search"), "{said}");
     // The button does the same.
@@ -2074,7 +2124,7 @@ fn closing_the_row_brings_the_list_back_and_asks_for_nothing() {
     app.take_jobs();
     app.handle(&mut ui, Event::Activated(close.into()));
     assert!(!row_shown(&mut ui));
-    assert!(status(&mut ui).contains("rust"));
+    assert!(status(&mut ui, &app).contains("rust"));
 }
 
 // --- Find in Thread (1.9) ---
@@ -2188,7 +2238,7 @@ fn the_window_starts_again_from_what_it_wrote() {
         }),
         "{asked:?}"
     );
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("rust"), "{said}");
     // And the post that was read is still known to have been read, so it is still
     // hidden from a list that hides read ones.
@@ -2358,7 +2408,7 @@ fn a_reply_that_was_refused_stays_and_says_why() {
     assert!(send.enabled);
     assert!(app.take_jobs().is_empty());
     // The status line says it too, and the thread is as it was (1.11).
-    let said = status(&mut ui);
+    let said = status(&mut ui, &app);
     assert!(said.contains("that comment was deleted"), "{said}");
     assert!(!reading(&mut ui).iter().any(|line| line == "Thanks."));
 }
@@ -2416,4 +2466,234 @@ fn what_was_selected_is_quoted_line_by_line() {
     assert_eq!(window::reply::quoted(""), "");
     // One line is still quoted, and still followed by the blank line.
     assert_eq!(window::reply::quoted("One line."), "> One line.\n\n");
+}
+
+/// A menu line by its number, as the bar would send it.
+fn number(ui: &mut Ui<Headless>, app: &mut App, at: u32) {
+    app.handle(ui, Event::Command(at));
+    settle(ui, app);
+}
+
+#[test]
+fn choosing_an_account_asks_for_it_and_asks_again_what_it_changes() {
+    let (mut ui, mut app) = opened();
+    app.start();
+    settle(&mut ui, &mut app);
+    let asked = server(&mut ui, &mut app);
+    // Who is signed in, what they're subscribed to, and which accounts there are (1.4, 1.11).
+    assert_eq!(asked, [Request::Me, Request::Subs, Request::Accounts]);
+    // What being signed in opens is asked for as well; that's over with before the
+    // person gets to the menu.
+    assert!(app.take_jobs().iter().any(|job| job.request
+        == Request::Listing {
+            group: "front".to_string(),
+            sort: Sort::Best,
+            t: Top::All,
+            after: None,
+        }));
+    // The File menu's Account line is built from what qoi said; the second of its two
+    // accounts is the one the menu's number stands for (1.11).
+    number(&mut ui, &mut app, window::keys::ACCOUNT_FIRST + 2);
+    let asked = app.take_jobs();
+    assert!(
+        matches!(asked.as_slice(), [job] if matches!(
+            &job.request,
+            Request::SelectAccount { name } if name == "alt"        )),
+        "{:?}",
+        asked.iter().map(|job| &job.request).collect::<Vec<_>>()
+    );
+    // qoi answers with the accounts again, which is what says it worked; and what the
+    // other account would answer about who they are and what they read is asked again.
+    let job = asked.into_iter().next().unwrap();
+    app.news(
+        &mut ui,
+        Reply {
+            id: job.id,
+            generation: job.generation,
+            answer: from_server(&job.request),
+        },
+    );
+    settle(&mut ui, &mut app);
+    let again = app.take_jobs();
+    let asked: Vec<&Request> = again.iter().map(|job| &job.request).collect();
+    assert!(asked.contains(&&Request::Me), "{asked:?}");
+    assert!(asked.contains(&&Request::Subs), "{asked:?}");
+    // And what the person was looking at is asked again at the new account (1.11).
+    assert!(
+        asked.contains(&&Request::Listing {
+            group: "front".to_string(),
+            sort: Sort::Best,
+            t: Top::All,
+            after: None,
+        }),
+        "{asked:?}"
+    );
+    // Choosing the account that is already being used asks for nothing: it is what the
+    // window already writes as (1.11).
+    number(&mut ui, &mut app, window::keys::ACCOUNT_FIRST + 2);
+    let again = app.take_jobs();
+    assert!(
+        again.is_empty(),
+        "nothing was asked for the same account: {:?}",
+        again.iter().map(|job| &job.request).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn nobody_signed_in_reads_but_writes_nothing() {
+    // The same window with no account: every command that would change something
+    // somewhere else is drawn as one that can't be used (1.8), and none of them does
+    // anything when it's reached anyway.
+    let (mut ui, mut app) = opened();
+    app.start();
+    settle(&mut ui, &mut app);
+    let jobs = app.take_jobs();
+    for job in jobs {
+        let json = |value: Value| value.to_string().into_bytes();
+        let (status, body) = match &job.request {
+            Request::Me => (200, fixture("me-anon.json").to_string().into_bytes()),
+            Request::Accounts => (200, json(json!({ "accounts": [] }))),
+            _ => (200, fixture("subs.json").to_string().into_bytes()),
+        };
+        let answer = interpret(&job.request, status, &body);
+        app.news(
+            &mut ui,
+            Reply {
+                id: job.id,
+                generation: job.generation,
+                answer,
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    // Reading is open: what everyone reads can be opened and read.
+    use_row(&mut ui, &mut app, "Groups", "All");
+    answering(&mut ui, &mut app, from_server);
+    // The same state that says what the window asks also says which lines are drawn as
+    // unusable (1.9), and that is one function both the menu and the toolbar read.
+    let open = menus::Open {
+        thread: false,
+        group: true,
+        hide_read: false,
+        zoom: false,
+        signed_in: false,
+        subscribable: false,
+    };
+    for command in [
+        Command::NewPost,
+        Command::Subscribe,
+        Command::Reply,
+        Command::Upvote,
+    ] {
+        assert!(
+            !menus::allowed(command, &open),
+            "{:?} needs an account",
+            command
+        );
+    }
+    // Reading is unaffected: what's there to read is still there to read.
+    assert!(menus::allowed(Command::Search, &open));
+    assert!(menus::allowed(Command::MarkRead, &open));
+    // And none of them asks for anything when reached by its number anyway.
+    number(&mut ui, &mut app, Command::NewPost.command());
+    number(&mut ui, &mut app, Command::Subscribe.command());
+    number(&mut ui, &mut app, Command::Reply.command());
+    number(&mut ui, &mut app, Command::Upvote.command());
+    assert!(app.take_jobs().is_empty(), "nothing was asked");
+    assert!(app.open_replies().is_empty(), "and no window was opened");
+}
+// --- the toolbar and the widths the window promises (1.3) ---
+
+/// The window's own buttons, in the order they are drawn. The toolbar is the only thing
+/// in the window that adds any, so this is the toolbar.
+fn toolbar(ui: &mut Ui<Headless>) -> Vec<Info> {
+    ui.describe()
+        .into_iter()
+        .filter(|info| info.role == Role::Button && info.shown)
+        .collect()
+}
+
+#[test]
+fn the_groups_pane_is_the_width_the_window_promises() {
+    let (mut ui, mut app) = opened();
+    settle(&mut ui, &mut app);
+    // 170 of groups, as 1.3 measures it — the bar is drawn after that, not out of it.
+    assert_eq!(app.groups_width(&ui), 170);
+    // And a frame later, with the groups and the list filled in, still the same.
+    settle(&mut ui, &mut app);
+    assert_eq!(app.groups_width(&ui), 170);
+}
+
+#[test]
+fn a_toolbar_button_is_the_same_command_as_its_line_in_the_menu() {
+    let (mut ui, mut app) = with_thread();
+    in_posts(&mut ui, &mut app);
+    let names: Vec<String> = toolbar(&mut ui)
+        .iter()
+        .map(|row| plain(&row.name))
+        .collect();
+    // What 1.3 draws, in that order, with the words of the menu lines they are (1.9).
+    assert_eq!(
+        names,
+        [
+            "Get New Posts",
+            "New Post…",
+            "Reply…",
+            "Upvote",
+            "Downvote",
+            "Next Unread Post"
+        ]
+    );
+    // Using one is the same as its key, and nothing else. The post this window has open
+    // is one the server says was already upvoted, so the first press takes the vote back
+    // and the next puts it on again — the same two steps the U key takes (1.8, 1.9).
+    let up = toolbar(&mut ui)
+        .into_iter()
+        .find(|row| plain(&row.name) == "Upvote")
+        .expect("the toolbar has an upvote");
+    for want in [Vote::None, Vote::Up] {
+        ui.invoke(up.id, Action::Activate);
+        settle(&mut ui, &mut app);
+        let asked = app.take_jobs();
+        assert!(
+            asked
+                .iter()
+                .any(|job| matches!(&job.request, Request::Vote { id, dir } if id == "t3_z1" && *dir == want)),
+            "{want:?}: {:?}",
+            asked.iter().map(|job| &job.request).collect::<Vec<_>>()
+        );
+        // The vote reaching the server is what changes the post, so say it answered.
+        for job in asked {
+            if matches!(job.request, Request::Vote { .. }) {
+                app.news(
+                    &mut ui,
+                    Reply {
+                        id: job.id,
+                        generation: job.generation,
+                        answer: Answer::Wrote(Box::new(api::Write::Done { made: None })),
+                    },
+                );
+            }
+        }
+        settle(&mut ui, &mut app);
+    }
+}
+
+#[test]
+fn a_toolbar_button_is_usable_exactly_when_its_menu_line_is() {
+    let (mut ui, _app) = with_posts();
+    // Nothing is open: what would act on a group is asked for by the group's rows, and
+    // what would act on a post is not usable yet (1.9) — the button says the same.
+    let unusable = |ui: &mut Ui<Headless>, words: &str| {
+        toolbar(ui)
+            .iter()
+            .find(|row| plain(&row.name) == words)
+            .is_some_and(|row| !row.enabled)
+    };
+    assert!(unusable(&mut ui, "Reply…"), "nothing is being answered");
+    assert!(unusable(&mut ui, "Upvote"), "nothing is voted on");
+    assert!(
+        !unusable(&mut ui, "Get New Posts"),
+        "a group is open, so what asks it is"
+    );
 }
