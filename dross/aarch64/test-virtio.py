@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -966,6 +967,107 @@ def shell_open(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
 
 
+def layout(work, accel):
+    """Hallow's USB disk moving to the layout every data disk shares (desktop/APPS.md), on a copy of its folders, with
+    hallow's own fsd words (desktop/oscar/platforms/hallow.toml). Inode numbers and contents, read on the host with
+    debugfs before and after, show each folder renamed and nothing copied, the Wi-Fi store too (hidden from Linux).
+    A second boot moves nothing. A disk with one move that can't be made (NEW there already) and one that isn't a
+    folder (a link) moves nothing at all, and the log says why."""
+    sys.path.insert(0, str(ROOT / 'desktop/tools'))
+    import desktop_graph
+    words = desktop_graph.platform_data('hallow')['base']['fsd'].split()
+    move = next(word for word in words if word.startswith('%move='))
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+
+    def debugfs(image, request, write=False):
+        result = subprocess.run([str(sbin / 'debugfs'), *(['-w'] if write else []), '-R', request, str(image)],
+                                capture_output=True)
+        return result.stdout
+
+    def inode(image, path):
+        found = re.search(rb'Inode: (\d+)', debugfs(image, f'stat {path}'))
+        return int(found[1]) if found else None
+
+    files = {'home/notes.txt': b'the user\'s own notes\n', 'home/Quake/id1/pak0.pak': os.urandom(1 << 20),
+             'home/.dross-boot/bootstrap.state': b'state\n', 'oscar/bin/3/oscar-notepad': os.urandom(4096),
+             'oscar/apps.conf': b'notepad oscar-notepad native 640x480 files Notepad\n',
+             'log/kernel.1.log': b'6,1,0,-;the boot before\n', 'wifi/networks': b'saved network\n'}
+
+    def hallow_disk(name, extra=()):
+        tree = work / f'{name}-tree'
+        for path, data in files.items():
+            target = tree / 'dross-m2' / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (tree / '.tailscale').mkdir(parents=True)
+        (tree / '.tailscale/tailscaled.state').write_text('{}')
+        for path in extra:
+            (tree / path).mkdir(parents=True)
+        image = work / f'{name}.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(tree)], check=True,
+                       stdout=subprocess.DEVNULL)
+        return image
+
+    def boot(image, phase, checks=''):
+        conf = ('channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+                + f'native fsd @disk=block @root=service %writable=1 %files-root=/home %programs-root=/oscar {move} '
+                  '%wifi-root=/wifi\n' + checks + 'reboot\n')
+        guest = Guest(work, conf, disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        return bytes(guest.output)
+
+    image = hallow_disk('hallow')
+    folders = ['home', 'oscar', 'log', 'wifi']
+    before = {path: inode(image, f'/dross-m2/{path}') for path in [*folders, *files]}
+    output = boot(image, 'move', 'check /bin/busybox 0 cmp /disk/home/notes.txt /disk/home/notes.txt\n'
+                                 'check /bin/busybox 0 test -f /disk/oscar/bin/3/oscar-notepad\n'
+                                 'check /bin/busybox 0 test -f /disk/log/kernel.1.log\n'
+                                 'check /bin/busybox 0 test ! -e /disk/dross-m2/home\n')
+    for folder in folders:
+        if f'fsd: layout: renamed /dross-m2/{folder} to /{folder}'.encode() not in output:
+            raise RuntimeError(f'move: {folder} was not renamed; see {work / "move.log"}')
+    if b'unexpected' in output:
+        raise RuntimeError(f'move: unexpected; see {work / "move.log"}')
+    after = {path: inode(image, f'/{path}') for path in [*folders, *files]}
+    if before != after or None in after.values():
+        raise RuntimeError(f'move: inode numbers changed: {before} -> {after}')
+    for path, data in files.items():
+        if debugfs(image, f'cat /{path}') != data:
+            raise RuntimeError(f'move: /{path} differs')
+    if inode(image, '/dross-m2/home') is not None or inode(image, '/.tailscale/tailscaled.state') is None:
+        raise RuntimeError('move: the old folders remain, or .tailscale moved')
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError('e2fsck: ' + result.stdout + result.stderr)
+    print('ok layout: each folder renamed (same inodes and contents), the Wi-Fi store too; e2fsck clean', flush=True)
+
+    output = boot(image, 'again')
+    if b'fsd: layout:' in output:
+        raise RuntimeError(f'again: the layout step did something; see {work / "again.log"}')
+    print('ok layout: a second boot moves nothing', flush=True)
+
+    image = hallow_disk('conflict', extra=['oscar'])
+    debugfs(image, 'rm /dross-m2/log/kernel.1.log', write=True)
+    debugfs(image, 'rmdir /dross-m2/log', write=True)
+    debugfs(image, 'symlink /dross-m2/log /dross-m2/home', write=True)
+    # fsd needs its files root to start; it is there, so /dross-m2/home can't move either.
+    debugfs(image, 'mkdir /home', write=True)
+    before = {path: inode(image, f'/dross-m2/{path}') for path in ['home', 'oscar', 'log', 'wifi']}
+    output = boot(image, 'conflict')
+    for line in [b'fsd: layout: /dross-m2/home and /home both exist', b'fsd: layout: /dross-m2/oscar and /oscar both exist',
+                 b'fsd: layout: /dross-m2/log is not a directory',
+                 b'fsd: layout: 3 unexpected; nothing moved, everything is where it was']:
+        if line not in output:
+            raise RuntimeError(f'conflict: no {line!r}; see {work / "conflict.log"}')
+    if b'renamed' in output or before != {path: inode(image, f'/dross-m2/{path}') for path in before}:
+        raise RuntimeError(f'conflict: something moved; see {work / "conflict.log"}')
+    print('ok layout: with a folder already there and a link, nothing moves and the log says why', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -980,7 +1082,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

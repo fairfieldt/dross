@@ -66,7 +66,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'files-root', 'programs-root', 'log-root', 'writable'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable'}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
     if unknown:
@@ -119,16 +119,6 @@ def joined(*parts):
     return ' '.join(part for part in parts if part)
 
 
-def paths(data):
-    """Where the user's files and the programs folder are on the platform's data disk: the same for every platform,
-    except where a platform's disk was laid out before (hallow's USB disk), which /etc/dross-platform records."""
-    return data.get('files-root', FILES_ROOT), data.get('programs-root', PROGRAMS_ROOT)
-
-
-def log_root(data):
-    return data.get('log-root', LOG_ROOT)
-
-
 def unix_tools(arch, out):
     """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}."""
     root = app_catalog.DESKTOP.parent
@@ -143,7 +133,7 @@ def unix_tools(arch, out):
 
 def record(name, inputs=(), features=(), data=None):
     """/etc/dross-platform: what tools/ship.py needs to know of a machine, from the machine."""
-    files, programs = paths(platform_data(data or name))
+    files, programs = FILES_ROOT, PROGRAMS_ROOT
     return (json.dumps({'platform': name, 'inputs': sorted(inputs), 'features': sorted(features),
                         'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
 
@@ -157,7 +147,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     selected = groups(data, features)
     values = dict(values or {})
     shipped = app_catalog.platform(catalog or name, inputs)
-    files, programs = paths(data)
+    files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
     unlisted = {e.program for e in shipped.entries if not e.listed}
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
@@ -179,7 +169,7 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
-            *([f'service /usr/bin/logd %unix=1 /disk{log_root(data)}'] if writable else []),
+            *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
             'require netready 30000 7265616479',
             # SSH on every address, for tools/ship.py and a shell: the root's host key, converted for Dropbear.

@@ -461,6 +461,75 @@ fn path(bytes: &[u8]) -> Result<CString, i64> {
     CString::new(bytes).map_err(|_| -22)
 }
 /// The mode at a path, for what is there rather than what it links to.
+/// `%move=OLD:NEW,...`: folders a data disk kept before every platform had one layout (desktop/APPS.md) move into it,
+/// before anything is served from them. Rename only: nothing is copied or deleted. Every move is checked first: OLD a
+/// directory (not a link), NEW absent, NEW's folder there. OLD absent means it moved already. Anything else and nothing
+/// moves, and the log says why; each move made is logged too.
+fn move_layout(moves: &str, readonly: bool) {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    const ENOENT: i64 = -2;
+    let directory = |p: &CString| stat_mode(p).is_ok_and(|mode| mode & S_IFMT == S_IFDIR);
+    let mut due = Vec::new();
+    let mut problems = 0;
+    for pair in moves.split(',').filter(|pair| !pair.is_empty()) {
+        let Some((Ok(old), Ok(new), from, to)) = pair
+            .split_once(':')
+            .map(|(from, to)| (path(from.as_bytes()), path(to.as_bytes()), from, to))
+        else {
+            println!("layout: {pair} is not OLD:NEW with absolute paths");
+            problems += 1;
+            continue;
+        };
+        let folder = match to.rsplit_once('/') {
+            Some(("", _)) | None => "/",
+            Some((folder, _)) => folder,
+        };
+        match (stat_mode(&old), stat_mode(&new)) {
+            (Err(ENOENT), _) => {}
+            (Err(e), _) => {
+                println!("layout: {from}: error {e}");
+                problems += 1;
+            }
+            (Ok(mode), _) if mode & S_IFMT != S_IFDIR => {
+                println!("layout: {from} is not a directory (mode {mode:o})");
+                problems += 1;
+            }
+            (Ok(_), Ok(_)) => {
+                println!("layout: {from} and {to} both exist");
+                problems += 1;
+            }
+            (Ok(_), Err(e)) if e != ENOENT => {
+                println!("layout: {to}: error {e}");
+                problems += 1;
+            }
+            (Ok(_), Err(_)) if !path(folder.as_bytes()).is_ok_and(|p| directory(&p)) => {
+                println!("layout: {to}: no folder {folder}");
+                problems += 1;
+            }
+            (Ok(_), Err(_)) => due.push((from, to, old, new)),
+        }
+    }
+    if problems > 0 {
+        println!("layout: {problems} unexpected; nothing moved, everything is where it was");
+        return;
+    }
+    if !due.is_empty() && readonly {
+        println!("layout: {} to move, but the disk is read-only; nothing moved", due.len());
+        return;
+    }
+    for (from, to, old, new) in due {
+        let _ = unsafe { lwext4::oscar_end_run() };
+        match check(unsafe { lwext4::oscar_rename(old.as_ptr(), new.as_ptr(), 1) }) {
+            Ok(()) => println!("layout: renamed {from} to {to}"),
+            Err(e) => {
+                println!("layout: renaming {from} to {to} failed (error {e}); the moves after it were not made");
+                return;
+            }
+        }
+    }
+}
+
 fn stat_mode(p: &CString) -> Result<u32, i64> {
     Ok(stat(p)?.mode)
 }
@@ -1510,6 +1579,9 @@ fn main(boot: Handle) -> i32 {
     // A flush's reply wakes the loop, which lands the commit waiting for it and answers the syncs it covers.
     if sys::channel_bind(block, ready, 1).is_err() {
         return 1;
+    }
+    if let Some(moves) = b.value("move") {
+        move_layout(moves, readonly);
     }
     let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), b.value("assets-root"), b.value("assets-only") == Some("1"), !readonly, b.value("wifi-root"), ready) {
         Ok(native) => native,

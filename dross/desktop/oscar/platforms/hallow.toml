@@ -2,10 +2,6 @@
 # Only devices and their services; the desktop itself is the graph's. Feature groups are aarch64/apple/desktop.py's
 # options; {NAME} is filled from them.
 arch = "aarch64"
-# The USB disk's layout, from before the graph: the user's files and the programs folder under /dross-m2.
-files-root = "/dross-m2/home"
-programs-root = "/dross-m2/oscar"
-log-root = "/dross-m2/log"
 
 [base]
 channels = [
@@ -38,7 +34,9 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-fsd = "%partition=2{uuid}"
+# The USB disk kept the user's files, the programs folder, the log and the Wi-Fi store under /dross-m2 before every
+# data disk had one layout: fsd moves them (by rename) before it serves anything. Remove once hallow's disk has moved.
+fsd = "%partition=2{uuid} %move=/dross-m2/home:/home,/dross-m2/oscar:/oscar,/dross-m2/log:/log,/dross-m2/wifi:/wifi"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
@@ -62,7 +60,7 @@ drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=
            "native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0"]
 services = ["service apple-pcie-link %mode=wifi %cpu=7 @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
 broker = "@wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
-fsd = "%wifi-root=/dross-m2/wifi"
+fsd = "%wifi-root=/wifi"
 tray = "@wifiui=wifi"
 add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
 

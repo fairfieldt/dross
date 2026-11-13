@@ -88,11 +88,11 @@ class Capacities(unittest.TestCase):
 
     def test_a_unix_service_on_a_disk_comes_after_the_disk_is_ready(self):
         # logd's directory is on the data disk: started before fsd is ready, its first start finds no disk.
-        line = 'service /usr/bin/logd %unix=1 /disk/dross-m2/log\n'
+        line = 'service /usr/bin/logd %unix=1 /disk/log\n'
         ready = 'require fsready 60000 7265616479\n'
         errors = checker.check(HALLOW.replace(ready, line + ready))
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn('argument /disk/dross-m2/log may be on the disk mounted at /disk', errors[0])
+        self.assertIn('argument /disk/log may be on the disk mounted at /disk', errors[0])
         self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
         # Without %unix=1 the arguments are not a Unix program's, and init passes them to no one.
         self.assertEqual(checker.check(HALLOW.replace(ready, line.replace(' %unix=1', '') + ready)), [])

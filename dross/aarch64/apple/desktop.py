@@ -85,8 +85,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
     if (windowd_gpu or vkcheck or quake) and not agx:
         raise ValueError('--windowd-gpu, --vkcheck and --quake need the AGX owner')
-    if writable_root not in (None, desktop_graph.paths(desktop_graph.platform_data('hallow'))[0]):
-        raise ValueError(f'hallow\'s files are at {desktop_graph.paths(desktop_graph.platform_data("hallow"))[0]}')
+    if writable_root not in (None, desktop_graph.FILES_ROOT):
+        raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
     browser = '@module/oscar-browser-window=module/oscar-browser-window' in launcher
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))

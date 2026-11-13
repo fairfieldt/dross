@@ -33,14 +33,14 @@ def configure(**options):
 
 class Programs(unittest.TestCase):
     def test_a_writable_disk_serves_shipped_programs(self):
-        lines = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
         fsd = next(line for line in lines if line.startswith('native fsd '))
         broker = next(line for line in lines if line.startswith('broker '))
-        self.assertIn('%programs-root=/dross-m2/oscar', fsd.split())
+        self.assertIn('%programs-root=/oscar', fsd.split())
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
         self.assertIn('programs:files', rules)
         made = next(i for i, line in enumerate(lines)
-                    if line.startswith(f'check /bin/busybox 0 mkdir -p /disk/dross-m2/oscar/bin/{desktop.PROTOCOL_VERSION} '))
+                    if line.startswith(f'check /bin/busybox 0 mkdir -p /disk/oscar/bin/{desktop.PROTOCOL_VERSION} '))
         self.assertLess(lines.index('require fsready 60000 7265616479'), made)
         self.assertLess(made, next(i for i, line in enumerate(lines) if line.startswith('service oscar-launcher ')))
 
@@ -48,7 +48,7 @@ class Programs(unittest.TestCase):
         # ship.py reaches every hallow image (the one desktop graph): the disk is writable and the folder served.
         text = configure()
         fsd = next(line for line in text.splitlines() if line.startswith('native fsd '))
-        self.assertIn('%programs-root=/dross-m2/oscar', fsd.split())
+        self.assertIn('%programs-root=/oscar', fsd.split())
         self.assertIn('%writable=1', fsd.split())
         launcher = next(line for line in text.splitlines() if line.startswith('service oscar-launcher '))
         self.assertIn(f'%shipped=/oscar/bin/{desktop.PROTOCOL_VERSION}/oscar-launcher', launcher.split())
@@ -56,7 +56,7 @@ class Programs(unittest.TestCase):
 
 class Rag(unittest.TestCase):
     def launcher(self, **options):
-        text = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+        text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
         return next(line for line in text.splitlines() if line.startswith('service oscar-launcher ')).split()
 
     def test_with_tailscale_rag_connects_by_a_name_the_proxy_resolves(self):
@@ -88,12 +88,19 @@ class BootUpdate(unittest.TestCase):
     def test_without_it_the_internal_disk_is_unowned(self):
         self.assertNotIn('apple-ans', configure())
 
+    def test_fsd_moves_the_old_usb_layout_before_serving(self):
+        fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
+        self.assertIn('%move=/dross-m2/home:/home,/dross-m2/oscar:/oscar,/dross-m2/log:/log,/dross-m2/wifi:/wifi', fsd)
+        self.assertIn('%files-root=/home', fsd)
+        wifi = next(line for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')).split()
+        self.assertIn('%wifi-root=/wifi', wifi)
+
     def test_a_writable_disk_keeps_the_kernel_log(self):
-        lines = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
-        logd = lines.index('service /usr/bin/logd %unix=1 /disk/dross-m2/log')
+        lines = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
         self.assertLess(lines.index('require fsready 60000 7265616479'), logd)
         # Every hallow image has the writable disk (the one desktop graph), so every one keeps the log.
-        self.assertIn('service /usr/bin/logd %unix=1 /disk/dross-m2/log', configure().splitlines())
+        self.assertIn('service /usr/bin/logd %unix=1 /disk/log', configure().splitlines())
 
 
 if __name__ == '__main__':

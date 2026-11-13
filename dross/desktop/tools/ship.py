@@ -195,11 +195,11 @@ def put(host, path, content, keep=False, mode=None):
 
 def user_files(host):
     """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
-    for path in ['/disk/dross-m2/home', '/disk/home']:
+    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
+    for path in ['/disk/home', '/disk/dross-m2/home']:
         if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
             return path
-    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
 
 
 def ship_data(host, app, directory):

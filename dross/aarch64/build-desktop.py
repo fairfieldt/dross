@@ -137,7 +137,7 @@ def main():
         archive.addfile(entry, io.BytesIO(script))
         # tools/ship.py's side of the machine: the programs folder on the data disk at /oscar, and what this is.
         link = tarfile.TarInfo('oscar')
-        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.paths(desktop_graph.platform_data(args.platform))[1], 0o777
+        link.type, link.linkname, link.mode = tarfile.SYMTYPE, '/disk' + desktop_graph.PROGRAMS_ROOT, 0o777
         archive.addfile(link)
         identity = desktop_graph.record(args.platform, inputs)
         entry = tarfile.TarInfo('etc/dross-platform')

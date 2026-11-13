@@ -48,8 +48,7 @@ The data goes in the same way everywhere:
   volume's `home/` (`deck`, `indite` with `--data`), and the AArch64 QEMU disk's `home/` (`aarch64`, made once per
   output directory).
 - Where the user's files live outside any image (hallow's USB disk, the Unmatched's NVMe home), copy the folder there
-  once. Over SSH it is `FILES/Quake/id1/`, where FILES is the launcher's `%source-path` in the image's init.conf (for
-  example `/disk/dross-m2/home` on hallow). An app whose folder is empty says what to put there.
+  once. Over SSH it is `/disk/home/Quake/id1/`. An app whose folder is empty says what to put there.
 
 A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
 
@@ -63,6 +62,23 @@ These still read data another way, under `[transitional]` in the catalog. The li
 | webb3, Lichess, Rag | Their CA roots as boot-image Memory |
 | Browser | Its CA roots and fonts as checked boot-image Memory |
 | Every app | The system fonts, from the launcher as boot-image Memory |
+
+## The data disk
+
+Every data disk has the same folders at its root, which the Linux side sees at `/disk` (`desktop/tools/desktop_graph.py`):
+
+| Folder | What |
+| --- | --- |
+| `home/` | The user's files, apps' folders among them |
+| `oscar/` | Programs and the app list shipped with `tools/ship.py`; `/oscar` links to it |
+| `log/` | The kernel log of this boot and the three before it (`unix/probe/logd.c`) |
+| `.tailscale/` | tailscaled's state |
+| `wifi/` | The saved Wi-Fi network, hidden from Linux programs (fsd's `%wifi-root`) |
+
+A disk laid out before this (hallow's USB disk kept them under `dross-m2/`) has them moved by fsd's
+`%move=OLD:NEW,...` before anything is served: by rename only, every move checked first, and nothing moved if anything is
+unexpected. The kernel log says what moved, or why nothing did (`fsd: layout: ...`). `aarch64/test-virtio.py layout`
+runs it on a copy of hallow's folders.
 
 ## What each platform ships
 

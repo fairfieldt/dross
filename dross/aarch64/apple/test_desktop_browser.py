@@ -28,7 +28,7 @@ reboot
 def configure(**options):
     return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
                                  ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal,browser', '/dross-m2/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+                                 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
 
 
 def line(text, prefix):
