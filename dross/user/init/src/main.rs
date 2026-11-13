@@ -602,6 +602,8 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         return false;
     };
     let shipped = args.values.iter().position(|(key, _)| key == "shipped").map(|at| args.values.remove(at).1);
+    let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
+        .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
@@ -627,7 +629,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
             }
         }
     }
-    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci,
+    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms,
         values: core::mem::take(&mut args.values), cpu })
 }
 

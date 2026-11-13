@@ -5,7 +5,7 @@
 //! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
 //! unless `%shipped=PATH` (not passed on) names another; init looks at it every few seconds, and when it changes
 //! init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
-//! not gone in five seconds, and starts the new file. A service that stops must leave its hardware safe to take
+//! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
 //! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
 //! reads from `service/handoff` (dross_rt::service). `service-start` tells the program which start this is,
 //! from 1. The contract is DRIVER-RESTART.md.
@@ -19,9 +19,11 @@ use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
 
-/// How often the shipped file is looked at, and how long a stop request is given.
+/// How often the shipped file is looked at, and how long a stop request is given unless the line's `%stop-ms`
+/// (not passed on) says otherwise, up to a minute.
 const WATCH_MS: u64 = 3_000;
-const STOP_MS: u64 = 5_000;
+pub const STOP_MS: u64 = 5_000;
+pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
 const SETTLE_MS: u64 = 5_000;
 /// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
@@ -111,6 +113,8 @@ pub struct Service {
     pub capsules: Vec<Capsule>,
     /// pcid's connection, given to every run as `pci`.
     pub pci: Option<Handle>,
+    /// How long a stop request is given before the run is ended.
+    pub stop_ms: u64,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
@@ -226,7 +230,7 @@ impl Service {
                         if now.is_none() || now == running { continue; }
                         println!("service {}: a new program was shipped; stopping the old one", self.name);
                         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
-                        let deadline = sys::after_ms(STOP_MS);
+                        let deadline = sys::after_ms(self.stop_ms);
                         // A program with state to keep answers before it exits; one without just exits.
                         handoff = stopped(stop, deadline);
                         if let Some(state) = &handoff {
