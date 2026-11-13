@@ -760,6 +760,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "network")) => Some((service, schema::PROTOCOL_NETWORK)),
                 Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
+                Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {
