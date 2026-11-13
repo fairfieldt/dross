@@ -19,7 +19,7 @@ use apple_agx::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, dma, io, vm};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, service::{Reader, Writer}, sys};
 
 const PAGE: u64 = encoding::PAGE_SIZE;
 const PHYSICAL_LIMIT: u64 = 1 << 40;
@@ -620,6 +620,54 @@ impl NativeMemory {
             return Err(Error::OutOfRange);
         }
         Ok(block)
+    }
+    /// Every block for the next run (RESTART.md): its CPU address, physical base, size, whether lookups find
+    /// it, and its memory. Blocks that failed their checks go too: their custody is kept, not their use.
+    fn export(&self, out: &mut Writer) {
+        out.u64(self.window).u64(self.blocks.len() as u64);
+        for (index, block) in self.blocks.iter().enumerate() {
+            let indexed = self.block_index.lookup(block.physical) == Some(index);
+            out.u64(block.cpu).u64(block.physical).u64(block.bytes).u64(indexed as u64).handle(block.memory);
+        }
+    }
+    /// The previous run's blocks, each mapped again at its old CPU address in the window. Any difference from
+    /// what `export` wrote, or an address already taken, refuses the whole handoff.
+    fn adopt(resource: Handle, minimum: u64, from: &mut Reader) -> Result<Self, Error> {
+        let mut memory = Self::new(resource, minimum)?;
+        let window = from.u64().ok_or(Error::InvalidArgs)?;
+        let count = usize::try_from(from.u64().ok_or(Error::InvalidArgs)?).map_err(|_| Error::InvalidArgs)?;
+        if !(CPU_WINDOW..=CPU_WINDOW + 2 * MAX_RETAINED_BYTES).contains(&window) || count > (MAX_RETAINED_BYTES / PAGE) as usize {
+            return Err(Error::InvalidArgs);
+        }
+        memory.blocks.try_reserve(count).map_err(|_| Error::NoMemory)?;
+        memory.block_index.entries.try_reserve(count).map_err(|_| Error::NoMemory)?;
+        memory.window = window;
+        for index in 0..count {
+            let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+            let (cpu, physical, bytes) = (field(from.u64())?, field(from.u64())?, field(from.u64())?);
+            let indexed = field(from.u64())? != 0;
+            let handle = from.handle().ok_or(Error::InvalidArgs)?;
+            memory.blocks.push(Block { memory: handle, cpu: 0, physical, bytes });
+            if sys::mem_size(handle)? != bytes {
+                return Err(Error::InvalidArgs);
+            }
+            if cpu != 0 {
+                if cpu < CPU_WINDOW || cpu.checked_add(bytes).is_none_or(|end| end > window) {
+                    return Err(Error::InvalidArgs);
+                }
+                if sys::vm_map(handle, 0, bytes, cpu, vm::READ | vm::WRITE)? != cpu {
+                    return Err(Error::InvalidArgs);
+                }
+                memory.blocks[index].cpu = cpu;
+            }
+            if indexed {
+                if cpu == 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                memory.block_index.insert_reserved(physical, index)?;
+            }
+        }
+        Ok(memory)
     }
     fn clean_cpu(&self, address: u64, bytes: u64) -> Result<(), Error> {
         let end = address.checked_add(bytes).ok_or(Error::OutOfRange)?;

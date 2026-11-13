@@ -76,7 +76,7 @@ mod sys{
  }
  pub fn mem_size(h:Handle)->Result<u64,Error>{let s=STATE.lock().unwrap();let b=s.allocations.get(h.0 as usize-1).ok_or(Error::NotFound)?;Ok(b.bytes+if s.fault==Fault::Size{PAGE}else{0})}
  // A view placed exactly at the address asked for, as the kernel places one, holding the allocation's bytes.
- unsafe extern "C"{fn mmap(at:*mut u8,len:usize,prot:i32,flags:i32,fd:i32,offset:i64)->*mut u8;}
+ unsafe extern "C"{fn mmap(at:*mut u8,len:usize,prot:i32,flags:i32,fd:i32,offset:i64)->*mut u8;pub fn munmap(at:*mut u8,len:usize)->i32;}
  #[cfg(target_os="macos")]const FIXED_ANONYMOUS:i32=0x10|0x1000|0x2;
  #[cfg(not(target_os="macos"))]const FIXED_ANONYMOUS:i32=0x10|0x20|0x2;
  pub fn vm_map(h:Handle,_:u64,len:u64,at:u64,_:u64)->Result<u64,Error>{
@@ -90,6 +90,32 @@ mod sys{
 '''
 
 TESTS = r'''
+#[test]fn export_then_adopt_maps_every_block_at_its_address_with_the_same_lookups(){
+ reset();let mut m=memory();
+ for n in 0..5u64{m.allocate((n%3+1)*PAGE).unwrap();}
+ STATE.lock().unwrap().fault=Fault::Nonzero;assert_eq!(m.allocate(PAGE),Err(Error::InvalidArgs));STATE.lock().unwrap().fault=Fault::None;
+ let kept=m.allocate(2*PAGE).unwrap();
+ let mut out=service::Writer::default();m.export(&mut out);
+ // The next process has none of the old views.
+ for b in &m.blocks{if b.cpu!=0{assert_eq!(unsafe{sys::munmap(b.cpu as *mut u8,b.bytes as usize)},0);}}
+ let handoff=service::Handoff{bytes:out.bytes.clone(),handles:out.handles.clone()};
+ let mut from=service::Reader::new(&handoff);let n=NativeMemory::adopt(Handle(9),64,&mut from).unwrap();
+ assert!(from.done());assert_eq!(n.blocks,m.blocks);assert_eq!(n.block_index.entries,m.block_index.entries);assert_eq!(n.window,m.window);
+ assert_eq!(n.block_index.entries.len(),6);assert_eq!(n.block(kept.physical,0,PAGE),Ok(kept));
+ let failed=m.blocks[5];assert!(failed.cpu!=0);assert_eq!(n.block(failed.physical,0,PAGE),Err(Error::AccessDenied));
+}
+#[test]fn adopt_refuses_a_short_or_changed_handoff(){
+ reset();let mut m=memory();m.allocate(PAGE).unwrap();m.allocate(PAGE).unwrap();
+ let mut out=service::Writer::default();m.export(&mut out);
+ let short=service::Handoff{bytes:out.bytes[..out.bytes.len()-8].to_vec(),handles:out.handles.clone()};
+ assert!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&short)).is_err());
+ let mut bytes=out.bytes.clone();bytes[16+16..16+24].copy_from_slice(&(2*PAGE).to_le_bytes());
+ let resized=service::Handoff{bytes,handles:out.handles.clone()};
+ assert_eq!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&resized)).err(),Some(Error::InvalidArgs));
+ let mut bytes=out.bytes.clone();bytes[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+ let outside=service::Handoff{bytes,handles:out.handles.clone()};
+ assert_eq!(NativeMemory::adopt(Handle(9),64,&mut service::Reader::new(&outside)).err(),Some(Error::InvalidArgs));
+}
 #[test]fn blocks_take_consecutive_fixed_addresses_in_the_window(){
  reset();let mut m=memory();let a=m.allocate(PAGE).unwrap();let b=m.allocate(3*PAGE).unwrap();let c=m.allocate(PAGE).unwrap();
  assert_eq!((a.cpu,b.cpu,c.cpu),(CPU_WINDOW,CPU_WINDOW+2*PAGE,CPU_WINDOW+6*PAGE));
@@ -126,6 +152,7 @@ fn seed_custody(m:&mut NativeMemory,bytes:u64){m.blocks.push(Block{memory:Handle
 }
 
 fn reset(){FAIL_ALLOCATION.with(|f|f.set(0));let mut s=STATE.lock().unwrap();*s=State{fault:Fault::None,next:1<<35,allocations:Vec::new(),calls:0};io::ACQUIRES.store(0,Ordering::SeqCst);}
+impl NativeMemory{fn new(resource:Handle,minimum:u64)->Result<Self,Error>{let mut m=memory();m.resource=resource;m.line=minimum;Ok(m)}}
 fn memory()->NativeMemory{NativeMemory{resource:Handle(9),blocks:Vec::new(),block_index:PhysicalIndex::default(),source_views:Vec::new(),line:64,window:CPU_WINDOW}}
 #[test]fn exact_abi_allocation_size_limits_are_rejected_before_metadata_or_dma(){reset();let mut m=memory();for bytes in [0,(dma::private::MAX_ALLOCATION)+1,u64::MAX]{assert_eq!(m.allocate(bytes),Err(Error::OutOfRange));}assert_eq!(rounded(dma::private::MAX_ALLOCATION),Ok(dma::private::MAX_ALLOCATION));assert_eq!(rounded((dma::private::MAX_ALLOCATION)-1),Ok(dma::private::MAX_ALLOCATION));assert_eq!(STATE.lock().unwrap().calls,0);assert!(m.blocks.is_empty());}
 #[test]fn both_metadata_reservation_failures_precede_any_private_dma(){
@@ -158,6 +185,7 @@ def main():
     uat = ROOT / 'dross/user/apple-agxd/src/uat.rs'
     abi = ROOT / 'dross/abi/src/lib.rs'
     runtime = ROOT / 'dross/user/rt/src/sys.rs'
+    service = ROOT / 'dross/user/rt/src/service.rs'
     source = uat.read_text()
     private = block(abi.read_text(), 'pub mod private {')
     maximum = re.search(r'MAX_ALLOCATION:\s*u64\s*=\s*(\d+)\s*<<\s*(\d+)', private)
@@ -176,14 +204,21 @@ def main():
         'block': block(source, '    fn block(&self,'),
         'allocate': block(source, '    fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {'),
         'read64': block(source, '    fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error> {'),
+        'export': block(source, '    fn export(&self, out: &mut Writer) {'),
+        'adopt': block(source, '    fn adopt(resource: Handle, minimum: u64, from: &mut Reader) -> Result<Self, Error> {'),
+        'Handoff': block(service.read_text(), 'pub struct Handoff {'),
+        'Writer': block(service.read_text(), 'pub struct Writer {') + '\n' + block(service.read_text(), 'impl Writer {'),
+        'Reader': block(service.read_text(), "pub struct Reader<'a> {") + '\n' + block(service.read_text(), "impl<'a> Reader<'a> {"),
     }
     projection = (PREAMBLE.replace('__ABI_MAX_ALLOCATION__', str(maximum))
                   + '\n#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' + fragments['Block']
                   + '\n' + fragments['retained_limit'] + '\n' + fragments['window'] + '\n' + fragments['rounded'] + '\n' + fragments['PhysicalIndex']
                   + '\n' + fragments['NativeMemory'] + '\nimpl NativeMemory{\n'
                   + fragments['block'] + '\n' + fragments['allocate'] + '\n'
-                  + fragments['read64'] + '\n}\n' + TESTS)
-    paths = [uat, abi, runtime, Path(__file__).resolve()]
+                  + fragments['read64'] + '\n' + fragments['export'] + '\n' + fragments['adopt'] + '\n}\n'
+                  + 'mod service{use super::*;\n' + fragments['Handoff'] + '\n#[derive(Default)]\n' + fragments['Writer']
+                  + '\n' + fragments['Reader'] + '\n}\nuse service::{Reader,Writer};\n' + TESTS)
+    paths = [uat, abi, runtime, service, Path(__file__).resolve()]
     before = {str(p.relative_to(ROOT)): sha(p) for p in paths}
     manifest = {
         'scope': 'Exact production UAT allocation/index source projection, mocked boundary; no native hardware/GPU claim',
@@ -211,7 +246,7 @@ def main():
             if result.returncode:
                 raise RuntimeError(name + ' exited ' + str(result.returncode))
         text = (evidence / 'test.log').read_text()
-        passed = '12 passed; 0 failed' in text
+        passed = '14 passed; 0 failed' in text
     except Exception as error:
         manifest['error'] = str(error)
     finally:
@@ -222,7 +257,7 @@ def main():
         manifest['cleanup'] = {'path': str(work), 'files': len(files), 'bytes': sum(p.stat().st_size for p in files), 'removed': True}
         shutil.rmtree(work)
         (evidence / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps({'passed': manifest['passed'], 'host_tests': 12 if manifest['passed'] else 0, 'evidence': str(evidence)}))
+    print(json.dumps({'passed': manifest['passed'], 'host_tests': 14 if manifest['passed'] else 0, 'evidence': str(evidence)}))
     return 0 if manifest['passed'] else 1
 
 
