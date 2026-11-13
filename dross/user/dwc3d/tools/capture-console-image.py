@@ -37,19 +37,24 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate'],
+p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
                     'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
-                    'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread')
+                    'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
+                    'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
+                    'own thread')
 # The Wi-Fi gate's firmware, as capture-rfsa-image.py takes it: the board's own OTA files.
 for name in ['mba', 'bundle', 'wlan']:
     p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
                    'wlanmdsp.mbn')
 p.add_argument('--board-dir', type=Path, help='with --ufs-check wifi-gate: the bdwlan.* files of BOARD-DATA.json')
+p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start: the directory with adsp.mdt and adsp.b02..b13')
 a = p.parse_args()
 wifi = a.ufs_check == 'wifi-gate'
 if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan', 'board_dir']):
     raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, and only it does')
+if (a.ufs_check == 'adsp-start') != (a.adsp is not None):
+    raise SystemExit('--ufs-check adsp-start takes --adsp, and only it does')
 if a.ufs_check and a.unix:
     raise SystemExit('--ufs-check runs beside the plain console, not --unix')
 if a.network and not a.unix:
@@ -123,6 +128,7 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
+metadata.add(root / 'driver/qcom-audio/tools/adsp_pins.py')
 # apple-pmgr's build script embeds the commit, and pcid links it: the checkout's HEAD and branch ref files are inputs.
 # They name the commit rather than hold source, so they are checked for change but not against the Unix binaries' age.
 git_files = set()
@@ -140,6 +146,9 @@ if wifi:
     inputs.update({'mba': a.mba.resolve(), 'bundle': a.bundle.resolve(), 'wlan': a.wlan.resolve()})
     for row in json.loads((root / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
         inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
+adsp = a.ufs_check == 'adsp-start'
+if adsp:
+    inputs.update({n: (a.adsp / n).resolve() for n in ['adsp.mdt'] + [f'adsp.b{i:02}' for i in range(2, 14)]})
 unix = a.unix.resolve() if a.unix else None
 if unix:
     if unix != (root / 'dross/unix/target/aarch64').resolve():
@@ -154,6 +163,11 @@ if unix:
                    'dbclient': unix / 'src/dropbear-2026.94/dbclient',
                    'unix-build-manifest': unix / 'build-manifest.json'})
 input_before = {k: describe(f) for k, f in inputs.items()}
+if adsp:
+    sys.path.insert(0, str(root / 'driver/qcom-audio/tools'))
+    from adsp_pins import PINNED
+    if input_before['adsp.mdt']['sha256'] not in PINNED:
+        raise SystemExit('adsp.mdt does not match a pinned OEM metadata')
 out.mkdir(parents=True)
 shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
 shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
@@ -183,6 +197,12 @@ if wifi:
              '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp', '@module/bdwlan=firmware/bdwlan']
     for key, name in [('mba', 'mba.mbn'), ('bundle', 'modem.bundle'), ('wlan', 'wlanmdsp.mbn')]:
         shutil.copyfile(inputs[key], out / name)
+if adsp:
+    # As capture-start-image.py gives them to phone-adsp-startcheck.
+    args += ['@resource/qcom-adsp-power=resource/qcom-adsp-power',
+             '@resource/qcom-adsp-prepare=resource/qcom-adsp-prepare',
+             '@resource/qcom-adsp-start=resource/qcom-adsp-start', '@module/adsp-mdt=mdt', '@module/adsp-loads=loads']
+    shutil.copyfile(inputs['adsp.mdt'], out / 'adsp.mdt')
 # dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
 # screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
 if unix:
@@ -223,6 +243,13 @@ with (out / 'build.log').open('w') as log:
     run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/dwc3d'),
          str(out / 'dwc3d.elf')], root / 'dross')
     extra = []
+    if adsp:
+        run(['cargo', 'run', '--offline', '--locked', '--release', '-p', 'qcom-audio', '--example', 'adsp_load',
+             '--target-dir', str(out / 'cargo-driver'), '--', str(a.adsp.resolve()), str(out)], root / 'driver')
+        (out / 'rust-staged.bin').unlink()  # a host staging copy; the example already compared it
+        if sha(out / 'adsp-loads.bin') != PINNED[input_before['adsp.mdt']['sha256']]:
+            raise SystemExit('LOAD bundle differs from the one pinned for this adsp.mdt')
+        extra += ['--module', 'adsp-mdt=' + str(out / 'adsp.mdt'), '--module', 'adsp-loads=' + str(out / 'adsp-loads.bin')]
     if wifi:
         run(['python3', str(root / 'driver/wcn3990/tools/pack-board-data.py'), '--source', str(a.board_dir.resolve()),
              '--out', str(out / 'bdwlan.bundle')], root / 'dross')
@@ -279,7 +306,8 @@ for k, f in inputs.items():
 names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
          'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
         + (['tcp6-relay.elf'] if a.session_ms is not None and a.network else []) \
-        + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn', 'bdwlan.bundle'] if wifi else [])
+        + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn', 'bdwlan.bundle'] if wifi else []) \
+        + (['adsp.mdt', 'adsp-loads.bin'] if adsp else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -306,7 +334,11 @@ x = {
                 if a.session_ms is not None else '')
              + (' Beside it: unixd and a root archive (static BusyBox 1.37.0, Dropbear 2026.94, keys made for this '
                 'image), unix-netd, Dropbear on port 22, five dbclient tries to 127.0.0.1 '
-                'with uname -m and id -u.' if unix else ''),
+                'with uname -m and id -u.' if unix else '')
+             + (' Once the console is up (or 4 s after Run/Stop), a dwc3d thread starts the ADSP: profile 6 power, '
+                'PAS1 InitImage/MemSetup, the 13 pinned segments, AuthAndReset, the SMP2P ready bit, one APR '
+                'GET_STATE; the DSP keeps running until the reboot. A failure keeps its handles until reset.'
+                if adsp else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
