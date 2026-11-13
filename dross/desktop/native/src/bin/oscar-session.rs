@@ -197,13 +197,14 @@ const PHONE_GPU_VALUES: &[&str] = &[
     "qcom-adreno-chip-id",
     "qcom-cmd-db-bytes",
 ];
-/// How long the GPU window server gets to show its first frame before the session stops waiting for word from it.
-const FIRST_FRAME_MS: u64 = 30_000;
+/// How long the GPU window server gets to show its first frame. Without one, the session takes the window back
+/// and starts the CPU window server.
+const FIRST_FRAME_MS: u64 = 15_000;
 
 /// The phone's GPU route: the Turnip window server with the GPU owner grants. If it cannot start the GPU, it hands
 /// the window server's own handles (display, seat, control, clients) back on `fallback`, keeps the GPU it may have
-/// left uncertain, and the session starts the CPU window server with them. Once it has shown a frame
-/// (`compositor-ready`), the GPU route is the session's.
+/// left uncertain, and the session starts the CPU window server with them. Only its first frame
+/// (`compositor-ready`) makes the GPU route the session's; anything else, silence included, is a fallback.
 fn phone_gpu_windowd(b: &Bootstrap, image: Handle, mut wb: Builder) -> Handle {
     // The CPU window server's values, kept for a fallback.
     let values: alloc::vec::Vec<(&str, &str)> = [
@@ -266,8 +267,11 @@ fn phone_gpu_windowd(b: &Bootstrap, image: Handle, mut wb: Builder) -> Handle {
             Err(_) => break,
         }
         if sys::clock() >= deadline {
-            dross_rt::println!("session: no word from the GPU window server in {} ms; keeping it", FIRST_FRAME_MS);
-            break;
+            // Its window handles are its own until it hands them back, so a GPU window server that has said
+            // nothing is told to stop: closing its fallback end makes its hand-back thread give them back now.
+            dross_rt::println!("session: no frame from the GPU window server in {} ms; asking for the window back", FIRST_FRAME_MS);
+            let _ = sys::close(ready_here);
+            return reclaim(b, &values, gpu, fallback_here);
         }
         // A GPU window server that ended has nothing more to say.
         if sys::process_wait(gpu, sys::after_ms(50)).is_ok() {
@@ -277,6 +281,35 @@ fn phone_gpu_windowd(b: &Bootstrap, image: Handle, mut wb: Builder) -> Handle {
     let _ = sys::close(ready_here);
     let _ = sys::close(fallback_here);
     gpu
+}
+
+/// After the first-frame deadline: the session writes `STOP` on the fallback channel, and the GPU window server
+/// (which reads it on its own) hands its window back; a bounded wait for that, then the CPU window server.
+fn reclaim(b: &Bootstrap, values: &[(&str, &str)], gpu: Handle, fallback: Handle) -> Handle {
+    let _ = sys::channel_write(fallback, b"STOP", &[]);
+    let mut bytes = [0u8; 512];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    match sys::channel_read(fallback, &mut bytes, &mut handles, sys::after_ms(5_000)) {
+        Ok((n, count)) if bytes[..n].starts_with(b"FALLBACK") => {
+            let text = core::str::from_utf8(&bytes[..n]).unwrap_or("");
+            let mut cb = Builder::default();
+            for (name, handle) in text.lines().skip(1).zip(handles[..count].iter()) {
+                cb = cb.handle(name, *handle);
+            }
+            for (name, value) in values {
+                cb = cb.value(name, value);
+            }
+            dross_rt::println!("session: window handed back; starting the CPU window server");
+            let _ = sys::close(fallback);
+            bootstrap::spawn(b.handle("module/oscar-windowd").expect("CPU windowd image"), "oscar-windowd", cb, u64::MAX)
+                .expect("spawn windowd")
+        }
+        _ => {
+            dross_rt::println!("session: the GPU window server kept its window; keeping it");
+            let _ = sys::close(fallback);
+            gpu
+        }
+    }
 }
 
 fn wait_controlled(b: &Bootstrap, process: Handle, lifetime: Handle, closed: &core::cell::Cell<bool>) -> Result<i64, dross_rt::Error> {

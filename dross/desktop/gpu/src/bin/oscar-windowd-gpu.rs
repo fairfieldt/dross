@@ -33,12 +33,14 @@ fn main() {
         }));
         assert!(b.handle("power").is_none(), "TU runtime power handoff is not qualified");
         assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
+        arm_hand_back(&b);
+        dross_native_turnip::on_park(hand_back);
     }
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     if let Err(error) = dross_native_vulkan::initialize(&b) {
         #[cfg(feature = "turnip")]
         {
-            hand_back(&b);
+            hand_back();
             hold_uncertain(format_args!("GPU initialization failed: {error}"));
         }
         #[cfg(not(feature = "turnip"))]
@@ -72,7 +74,7 @@ fn main() {
             eprintln!("windowd graphics: {e:#}");
             #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
             {
-                hand_back(&b);
+                hand_back();
                 hold_uncertain("renderer initialization failed");
             }
             #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
@@ -138,6 +140,8 @@ fn main() {
             {
                 completed_presents = completed_presents.saturating_add(1);
                 if let Some(channel) = ready.take() {
+                    // Past the first frame, the window is the GPU route's: nothing is handed back after this.
+                    disarm_hand_back();
                     // This callback follows the actual GPU completion/readback
                     // and display copy. FrameDone alone cannot authorize touch.
                     let bytes = qcom_platform::touch_ipc::ready_record(width, height, completed_presents)?;
@@ -194,11 +198,14 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Before the window protocol starts: give the session back the window server's own handles (display, seat,
-/// control, clients) on `fallback`, so it can start the CPU window server with them. The GPU and everything this
-/// process may have left it holding stay here.
+/// The session's `fallback` channel and the window server's own handles (display, seat, control, clients), kept
+/// until its first frame. Any failure before that, including the GPU owner having to hold its custody, hands them
+/// back so the session can start the CPU window server; the GPU and all this process holds of it stay here.
 #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
-fn hand_back(b: &dross_rt::bootstrap::Bootstrap) {
+static HAND_BACK: std::sync::Mutex<Option<(dross_rt::Handle, String, Vec<dross_rt::Handle>)>> =
+    std::sync::Mutex::new(None);
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+fn arm_hand_back(b: &dross_rt::bootstrap::Bootstrap) {
     let Some(fallback) = b.handle("fallback") else { return };
     let mut text = String::from("FALLBACK");
     let mut handles = Vec::new();
@@ -212,6 +219,31 @@ fn hand_back(b: &dross_rt::bootstrap::Bootstrap) {
             handles.push(*handle);
         }
     }
+    if let Ok(mut slot) = HAND_BACK.lock() {
+        *slot = Some((fallback, text, handles));
+    }
+    // The session asks for the window back (STOP) when no first frame comes in time; this thread hears it whatever
+    // the GPU start is doing. After the first frame the channel is closed and the thread ends.
+    let _ = std::thread::Builder::new().name("windowd-handback".into()).spawn(move || {
+        let mut request = [0u8; 4];
+        if dross_rt::sys::channel_read(fallback, &mut request, &mut [], dross_rt::FOREVER) == Ok((4, 0))
+            && &request == b"STOP"
+        {
+            hand_back();
+        }
+    });
+}
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+fn disarm_hand_back() {
+    if let Ok(mut slot) = HAND_BACK.lock() {
+        if let Some((fallback, _, _)) = slot.take() {
+            let _ = dross_rt::sys::close(fallback);
+        }
+    }
+}
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+fn hand_back() {
+    let Some((fallback, text, handles)) = HAND_BACK.lock().ok().and_then(|mut slot| slot.take()) else { return };
     match dross_rt::sys::channel_write(fallback, text.as_bytes(), &handles) {
         Ok(()) => dross_rt::sys::log("windowd: window handles handed back for the CPU window server\n"),
         Err(_) => dross_rt::sys::log("windowd: window handles could not be handed back\n"),
@@ -235,6 +267,8 @@ fn hold_uncertain(reason: impl core::fmt::Display) -> ! {
     }
     let mut message = Message { bytes: [0; 1024], len: 0 };
     let _ = write!(message, "windowd: {reason}; renderer/owner custody retained until finite recovery");
+    // Before the first frame, the session falls back to the CPU window server; after it, this changes nothing.
+    hand_back();
     dross_rt::sys::log(core::str::from_utf8(&message.bytes[..message.len]).unwrap_or("windowd: uncertain owner retained"));
     // A yield-only park need not produce another LOG call or an idle CPU.
     // Flush this receipt before retaining the graph until the watchdog resets.

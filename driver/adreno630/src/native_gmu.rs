@@ -447,7 +447,16 @@ impl Hardware for Native {
         if self.lease.is_some() {
             return Err(gmu::Error::State);
         }
-        let lease = sys::platform_power_acquire(self.power_authority).map_err(|e| {
+        // A session starts several power owners at once (console, touch, keys, Bluetooth, modem): another holder's
+        // turn (Busy, ShouldWait) is waited out for up to 3 s, as dwc3d, qcom-touchd and btd do.
+        let give_up = sys::after_ms(3000);
+        let lease = loop {
+            match sys::platform_power_acquire(self.power_authority) {
+                Err(dross_abi::Error::Busy | dross_abi::Error::ShouldWait) if sys::clock() < give_up => sys::yield_now(),
+                result => break result,
+            }
+        }
+        .map_err(|e| {
             println!("adreno630: fixed GPU power lease refused {e:?}");
             gmu::Error::Platform
         })?;

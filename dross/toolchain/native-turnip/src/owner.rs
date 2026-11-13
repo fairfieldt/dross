@@ -22,10 +22,21 @@ struct Session {
 }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static INITIALIZING: AtomicBool = AtomicBool::new(false);
+/// Run once when the owner parks, before it holds: the window server hands its window back to the session there.
+static ON_PARK: Mutex<Option<fn()>> = Mutex::new(None);
+/// What to do, once, if the GPU owner has to hold its custody: the caller is told it failed while the GPU stays held.
+pub fn on_park(f: fn()) {
+    if let Ok(mut slot) = ON_PARK.lock() {
+        *slot = Some(f);
+    }
+}
 fn park(phase: &str, error: impl core::fmt::Debug) -> ! {
     println!(
         "adreno630: native Turnip {phase} uncertain {error:?}; custody held until finite recovery"
     );
+    if let Some(f) = ON_PARK.lock().ok().and_then(|mut slot| slot.take()) {
+        f();
+    }
     loop {
         sys::yield_now();
     }

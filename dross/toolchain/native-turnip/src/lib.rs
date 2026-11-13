@@ -10,7 +10,7 @@ mod native;
 mod owner;
 
 #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-pub use owner::{initialize, shutdown};
+pub use owner::{initialize, on_park, shutdown};
 #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
 pub fn initialize(_: &dross_rt::bootstrap::Bootstrap) -> Result<(), String> {
     Err("native Turnip requires AArch64 Dross".into())
