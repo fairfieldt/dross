@@ -26,7 +26,7 @@ CONF = '''channel hardware/check
 channel done
 native service-check %write-capsule=1 @hardware/check=capsule @done=done
 wait done 10000
-service service-check %exit-first=1 @hardware/check=capsule
+service service-check %exit-first=1 %handoff-pages=100 @hardware/check=capsule
 service boot-shipped %exit-first=1 %shipped=/service-check.shipped
 sleep 8000
 check /bin/busybox 0 sh /ship-service-check.sh
@@ -74,9 +74,10 @@ def main():
         'service-check: start 2, no handoff',
         'service service-check: a new program was shipped; stopping the old one',
         'service-check: stopped, handing over',
-        'service service-check: stopped with a handoff of 12 bytes and 1 handles',
+        # 100 pages are more than one message carries: they follow on a channel of their own.
+        'service service-check: stopped with a handoff of 28 bytes and 1 handles',
         'service service-check: start 3, shipped',
-        'service-check: start 3, handoff "from start 2" with 1 handles, page intact',
+        'service-check: start 3, handoff "from start 2" with 100 handles, page intact',
         'service boot-shipped: start 1, shipped',
         'service boot-shipped: the shipped build failed at its start; the next start runs the built-in',
         'service boot-shipped: start 2\r',

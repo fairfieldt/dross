@@ -48,6 +48,9 @@ The driver side is `dross_rt::service::Service` (user/rt/src/service.rs).
   init passes exactly that message to the next run on `service/handoff` (`Service::handoff()`). Handles in a
   handoff keep their objects alive across the gap: a DMA domain handle keeps the domain and every page it maps
   pinned, so the device can keep using them.
+- A handoff may carry up to 16384 handles (CHANNEL_DEPTH x MSG_HANDLES). Beyond one message's 64,
+  `Service::stopped` sends them on a channel of their own and `Service::handoff` gathers them back; init passes
+  the first message on unchanged.
 - Then it exits. Init allows five seconds from the stop request (`%stop-ms=MS` on the line, up to a minute);
   after that it terminates the process.
 - A crash is a stop without a handoff. The kernel must make that safe on its own (section 3).
@@ -92,9 +95,10 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must
     quiesce the device. A crash cannot be proven safe; such a device is reset by the next run before it enables
     DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).
-- **Hardware capsules** (`@hardware/apple-*`): today a capsule is a one-message channel that its first reader
-  consumes. Init must read each capsule once and keep the handles, as it already does for the
-  `hardware/apple-platform` expansion, so it can give them again.
+- **Hardware capsules** (`@hardware/apple-*`): a capsule is a one-message channel that its first reader
+  consumes. On a `service` line init reads it once and gives every start a new channel with the same bytes and
+  duplicates of its handles (handles without DUPLICATE go to one start only, logged). A move-only capsule is
+  granted with `@!hardware/...=NAME` on a service line too; init owns it and replays it the same way.
 - **Authority bound to a process.** Several kernel owners bind to the first process by identity and keep it
   until reset: the M2 PMGR page, the Qualcomm power leases and their `*_used` once-per-boot flags, the
   PCIe DMA view, the Adreno ZAP slot, the slider "armed" flags. Under this contract such authority belongs to
