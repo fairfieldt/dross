@@ -282,6 +282,14 @@ the capabilities named on that line; it does not add a PCI connection.
 `check-timeout MS` sets the deadline for subsequent `check` and `native-check`
 commands (default ten minutes, maximum 25 hours). A timed-out check fails the boot.
 
+Some of this has fixed capacities: a `channel NAME S` has S + 1 ends, each process's
+bootstrap is one message (64 handles, 64 KiB), and the `broker` seed holds 32 entries
+with views of at most 16 rules. `user/init/tools/init_conf_check.py` checks a
+configuration against them, reading the limits from the source; `cargo xtask image`,
+`build.sh` and every bundle packed by `rv64/pack.py` run it, so a graph that would run
+out fails the build. The broker's provider table has no fixed size, and a provider it
+refuses (out of memory, an endpoint it can't bind) is logged and fails the boot in init.
+
 ### Oscar's desktop
 
 The desktop (`desktop/`: a window server, toolkit, Trash shell and terminal) runs on the firmware framebuffer.
