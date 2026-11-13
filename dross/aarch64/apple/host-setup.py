@@ -14,6 +14,7 @@ import sys
 import urllib.request
 from m1n1_rtc import patch_sources
 from m1n1_guard import patch_sources as guard_sources, GUARD
+from m1n1_symbols import base_offsets
 from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
 from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
 
@@ -67,15 +68,10 @@ def align_initrd_source(original):
 
 
 def guard_symbols(source):
-    nm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-nm'
-    rows = subprocess.check_output([nm, '--defined-only', '--print-size', source / 'build/m1n1.elf'], text=True).splitlines()
-    symbols = {}
-    for row in rows:
-        words = row.split()
-        if len(words) == 4:
-            symbols[words[3]] = (int(words[0], 16), int(words[1], 16))
-    phase, _ = symbols['dross_ram_phase']
-    code, size = symbols['wdt_dross_guard_ready']
+    # Offsets from m1n1's load base, not ELF addresses: m1n1.bin starts above ELF address 0 (m1n1_symbols).
+    offsets = base_offsets(source / 'build', ['dross_ram_phase', 'wdt_dross_guard_ready'])
+    phase, _ = offsets['dross_ram_phase']
+    code, size = offsets['wdt_dross_guard_ready']
     return {'dross_ram_phase_offset': phase, 'dross_guard_code_offset': code, 'dross_guard_code_size': size}
 
 
