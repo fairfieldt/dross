@@ -9,10 +9,14 @@ Only unixd holds the ONET service, and it allows both kinds to root (CAP_NET_ADM
 ## ONET 4: a raw-IP link
 
 unixd creates one with `ONET\x04\0\0\0`, then `u32` MTU (576 to 2000, at least 1280 if IPv6), then the link's name
-(1 to 15 bytes of `[a-z0-9_.-]`, unique among links), and transfers one new channel endpoint. That endpoint speaks
-[OIPL v1](../../unix/ip-link/PROTOCOL.md) with unixd in the driver's role: unixd sends Info first (families, up,
-generation), then Packet and Link; netd sends Packet. The link has no address and no route until ONET 5 gives it
-some. Closing the endpoint removes the link, its addresses and routes, and fails the connections that used them.
+(1 to 15 bytes of `[a-z0-9_.-]`, unique among links), and transfers one new channel endpoint. netd answers first on
+that endpoint with eight bytes, an `i64`: the link's index, or a negative Linux errno (EEXIST for a name in use,
+EINVAL, ENOBUFS when four are open), after which it closes the endpoint. After a nonnegative answer the endpoint speaks
+[OIPL v1](../../unix/ip-link/PROTOCOL.md) with unixd in the driver's role: unixd sends Info first (MTU equal to the
+one asked for, families, up, generation), then Packet and Link; netd sends Packet. A link carries traffic while both
+its driver says up (Info, Link) and its owner has set it up (ONET 5 opcode 7, as `ip link set up`); it starts
+administratively down, as a new TUN device does. The link has no address and no route until ONET 5 gives it some.
+Closing the endpoint removes the link, its addresses and routes, and fails the connections that used them.
 
 netd holds at most four such links.
 
@@ -25,16 +29,17 @@ length, 2 reserved zero bytes, 16 address bytes (IPv4 in the first four).
 
 | Opcode | Request | Reply |
 | --- | --- | --- |
-| 1, list links | empty | count, then per link 64 bytes: index `u32`, flags `u32` (Linux IFF_UP, IFF_RUNNING, IFF_LOOPBACK, IFF_POINTOPOINT), MTU `u32`, type `u16` (Linux ARPHRD: 1 Ethernet, 772 loopback, 65534 none), 2 reserved, 6-byte MAC (zero for none), 2 reserved, name (16), 20 reserved |
+| 1, list links | empty | count, then per link 64 bytes: index `u32`, flags `u32` (Linux IFF_UP, IFF_RUNNING, IFF_LOOPBACK, IFF_POINTOPOINT, IFF_BROADCAST, IFF_MULTICAST), MTU `u32`, type `u16` (Linux ARPHRD: 1 Ethernet, 772 loopback, 65534 none), 2 reserved, 6-byte MAC (zero for none), 2 reserved, name (16), 24 reserved. Loopback is `lo`, the external links `eth0` and `eth1` |
 | 2, list addresses | empty | count, then per address: index `u32`, address (20) |
 | 3, add address | name, address | 0; EEXIST if present; ENODEV if no such link; only ONET 4 links |
 | 4, delete address | name, address | 0; EADDRNOTAVAIL if absent |
 | 5, add route | name, destination address (prefix length significant), `u32` metric | 0; only ONET 4 links |
 | 6, delete route | name, destination address | 0; ESRCH if absent |
-| 7, set link | name, `u32` up (0 or 1), `u32` MTU or 0 | 0 |
+| 7, set link | name, `u32` up (0 or 1), `u32` MTU or 0 | 0; only ONET 4 links; an MTU other than the link's is EINVAL |
 | 8, DNS for domains | name, server address, `u32` count, then count NUL-terminated domain suffixes | 0; replaces what that link set before; count 0 clears it |
 
-Index 1 is loopback and 2 the first external link, as unixd's dumps already say; later links count up from 3.
+Index 1 is loopback and 2 the first external link, as unixd's dumps already say, 3 the second external link, and
+ONET 4 links 4 to 7.
 Routes added here go into the main table ahead of the default route: they only ever name ONET 4 links, so the wired
 and Wi-Fi links' own routes and source tables (see the two-link notes in netd/README.md) are unchanged. A route's
 destination must not be the default route; tailscaled's exit-node routes need policy routing, which this doesn't

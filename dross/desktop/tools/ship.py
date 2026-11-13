@@ -417,14 +417,18 @@ def ship_tools(host):
 
 
 def ship_net_tools(host, arch):
-    """curl, iperf3 and the network applets (nslookup, ping, ping6, traceroute) into /usr/bin, built by
-    linux/nettools/build.py for the machine's architecture, and Mozilla's roots for curl if the root has none."""
+    """curl, iperf3 and the network applets (nslookup, ping, ping6, traceroute) into /usr/bin, sftp-server where
+    Dropbear runs it for scp and sftp, built by linux/nettools/build.py for the machine's architecture, and Mozilla's
+    roots for curl if the root has none."""
     subprocess.run([sys.executable, dross / 'linux/nettools/build.py', '--arch', arch], check=True,
                    stdout=subprocess.DEVNULL)
     built_dir = dross / 'target/nettools'
     for name in ['curl', 'iperf3', 'netbox']:
         changed = put(host, f'/usr/bin/{name}', (built_dir / arch / 'bin' / name).read_bytes(), keep=True, mode='755')
         print(f'{name}: {"shipped" if changed else "already there"}')
+    changed = put(host, '/usr/libexec/sftp-server', (built_dir / arch / 'bin/sftp-server').read_bytes(), keep=True,
+                  mode='755')
+    print(f'sftp-server: {"shipped" if changed else "already there"}')
     applets = ['nslookup', 'ping', 'ping6', 'traceroute']
     remote(host, 'cd /usr/bin && ' + ' && '.join(f'ln -sf netbox {a}' for a in applets))
     bundle = '/etc/ssl/certs/ca-certificates.crt'
@@ -447,7 +451,7 @@ def main():
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     what.add_argument('--net-tools', action='store_true',
-                      help='curl, iperf3, nslookup, ping and traceroute into /usr/bin, for any architecture')
+                      help='curl, iperf3, nslookup, ping and traceroute into /usr/bin, and sftp-server for scp, for any architecture')
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')

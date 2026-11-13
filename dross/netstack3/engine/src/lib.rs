@@ -49,6 +49,8 @@ const LOOPBACK_BATCH: usize = 8;
 mod icmp;
 mod ipv6;
 mod second;
+mod tun;
+pub use tun::{LinkAddress, LinkInfo};
 mod udp;
 pub use icmp::ECHO_HEADER;
 #[derive(Clone)]
@@ -272,6 +274,8 @@ pub struct Engine {
     external: Option<External>,
     /// A second Ethernet link, IPv4 only.
     second: Option<second::Second>,
+    /// Raw-IP links added at run time (a TUN device).
+    tuns: [Option<tun::Tun>; oscar_netstack3_native::TUN_LINKS],
     loopback: Option<LoopbackDeviceId<Bindings>>,
     sockets: Vec<Socket>,
     datagrams: Vec<udp::DatagramSocket>,
@@ -454,6 +458,7 @@ impl Engine {
             bindings,
             external: Some(external),
             second: None,
+            tuns: Default::default(),
             loopback: Some(loopback),
             sockets,
             datagrams: Vec::new(),
@@ -590,6 +595,7 @@ impl Engine {
             }
             routes.push(route(Subnet::new(Ipv4Addr::new(l.config.address), 32).unwrap(), loopback.clone(), None, 0));
         }
+        self.tun_routes4(&mut routes, &loopback);
         drop(loopback);
         let table = self.api().routes::<Ipv4>().main_table_id();
         self.api().routes::<Ipv4>().set_routes(
@@ -1375,7 +1381,8 @@ impl Engine {
         address[0] == 127
             || (address != [0; 4]
                 && (address == self.config.address
-                    || self.second.as_ref().is_some_and(|s| s.config.address == address)))
+                    || self.second.as_ref().is_some_and(|s| s.config.address == address)
+                    || self.tun_has4(address)))
     }
     fn ensure_local_alias(&mut self, address: [u8; 4]) -> Result<(), Error> {
         if address[0] != 127 || address == [127, 0, 0, 1] || self.aliases.contains(&address) {
@@ -1784,6 +1791,7 @@ impl Drop for Engine {
             let _ = self.echo_close(id);
         }
         self.remove_second();
+        self.remove_tuns();
         let table6 = self.api().routes::<Ipv6>().main_table_id();
         self.api().routes::<Ipv6>().set_routes(&table6, Vec::new());
         drop(table6);

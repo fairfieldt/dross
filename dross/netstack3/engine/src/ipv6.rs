@@ -141,7 +141,7 @@ impl Engine {
         Ok(())
     }
     /// What the routing table should hold: what was configured, then what's been discovered.
-    fn set_routes6(&mut self) {
+    pub(crate) fn set_routes6(&mut self) {
         let Some(config) = self.ipv6 else { return };
         let raw = self.raw_ip();
         let ethernet: DeviceId<Bindings> = self.external_id();
@@ -194,6 +194,7 @@ impl Engine {
         for &(subnet, gateway) in &self.discovered_routes {
             routes.push(route6(subnet, ethernet.clone(), gateway, 200));
         }
+        self.tun_routes6(&mut routes, &lo);
         drop(ethernet);
         drop(lo);
         let table = self.api().routes::<Ipv6>().main_table_id();
@@ -261,7 +262,7 @@ impl Engine {
         }
     }
     /// A socket using an address that has gone can't reach anyone, and won't be told otherwise.
-    fn sockets_lost_address6(&mut self, address: [u8; 16]) {
+    pub(crate) fn sockets_lost_address6(&mut self, address: [u8; 16]) {
         for i in 0..self.sockets.len() {
             let CoreSocket::V6(core) = self.sockets[i].core.clone() else { continue };
             let local = match self.api().tcp::<Ipv6>().get_info(&core) {
@@ -323,6 +324,7 @@ impl Engine {
                 e.address == LOOPBACK
                     || c.address == Some(e.address)
                     || self.discovered_addresses.contains(&e.address)
+                    || self.tun_has6(e.address)
                     || (e.address == self.link_local && e.scope_id == 1)
             }),
         }

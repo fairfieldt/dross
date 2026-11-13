@@ -69,10 +69,22 @@ use zerocopy::SplitByteSlice;
 /// up to its window, and drops beyond this are losses: 64 lost 810 frames of a 16 MiB download on a 180 ms path
 /// (engine/src/bin/window-test.rs).
 pub const MAX_FRAMES: usize = 1024;
-/// External links an engine can have: Ethernet or IP first, and a second Ethernet one.
-pub const LINKS: usize = 2;
+/// External links an engine can have: Ethernet or IP first, a second Ethernet one, and `TUN_LINKS` raw-IP links added
+/// at run time.
+pub const LINKS: usize = 2 + TUN_LINKS;
+pub const TUN_LINKS: usize = 4;
 /// The identifier that marks a device as the second external link; its frames go to their own queue.
 pub const SECOND_LINK: NonZeroU64 = NonZeroU64::new(3).unwrap();
+/// The identifier of the first raw-IP link added at run time; the others follow it.
+pub const FIRST_TUN: u64 = 4;
+/// A device's output queue, by its identifier: 1 the first link, `SECOND_LINK` the second, then the run-time links.
+pub fn output_slot(identifier: NonZeroU64) -> usize {
+    match identifier.get() {
+        3 => 1,
+        n if (FIRST_TUN..FIRST_TUN + TUN_LINKS as u64).contains(&n) => 2 + (n - FIRST_TUN) as usize,
+        _ => 0,
+    }
+}
 pub const MAX_FRAME_BYTES: usize = 2048;
 pub const MAX_TIMERS: usize = 8192;
 const MAX_DEFERRED: usize = 64;
@@ -180,10 +192,9 @@ impl Bindings {
                     entries: Vec::with_capacity(MAX_TIMERS),
                     high_water: 0,
                 })),
-                frames: [
-                    Mutex::new(VecDeque::with_capacity(MAX_FRAMES)),
-                    Mutex::new(VecDeque::new()),
-                ],
+                frames: core::array::from_fn(|slot| {
+                    Mutex::new(if slot == 0 { VecDeque::with_capacity(MAX_FRAMES) } else { VecDeque::new() })
+                }),
                 frame_high_water: AtomicU64::new(0),
                 frames_dropped: AtomicU64::new(0),
                 deferred: Mutex::new(Vec::with_capacity(MAX_DEFERRED)),
@@ -225,7 +236,11 @@ impl Bindings {
         Some((entry.dispatch, entry.id))
     }
     pub fn pop_output(&mut self) -> Option<Output> {
-        self.state.frames[0].lock().pop_front()
+        self.pop_output_on(0)
+    }
+    /// The next packet or frame for one output slot (`output_slot`).
+    pub fn pop_output_on(&mut self, slot: usize) -> Option<Output> {
+        self.state.frames[slot].lock().pop_front()
     }
     pub fn clear_output(&mut self) {
         self.clear_output_on(0);
@@ -583,8 +598,7 @@ impl DeviceLayerEventDispatcher for Bindings {
         _dequeue: Option<&mut ()>,
         _offload: Option<netstack3_base::ChecksumOffloadResult>,
     ) -> Result<(), DeviceSendFrameError> {
-        let link = usize::from(device.bindings_id().0 == SECOND_LINK);
-        let mut queue = self.state.frames[link].lock();
+        let mut queue = self.state.frames[output_slot(device.bindings_id().0)].lock();
         if queue.try_reserve(1).is_err() || queue.len() >= MAX_FRAMES || frame.as_ref().len() > MAX_FRAME_BYTES {
             self.state.frames_dropped.fetch_add(1, Ordering::Relaxed);
             return Err(DeviceSendFrameError::NoBuffers);
@@ -597,14 +611,15 @@ impl DeviceLayerEventDispatcher for Bindings {
     }
     fn send_ip_packet(
         &mut self,
-        _device: &PureIpDeviceId<Self>,
+        device: &PureIpDeviceId<Self>,
         packet: Buf<Vec<u8>>,
         version: IpVersion,
         _dequeue: Option<&mut ()>,
         _offload: Option<netstack3_base::ChecksumOffloadResult>,
     ) -> Result<(), DeviceSendFrameError> {
-        let mut queue = self.state.frames[0].lock();
-        if queue.len() >= MAX_FRAMES || packet.as_ref().len() > MAX_FRAME_BYTES {
+        let mut queue = self.state.frames[output_slot(device.bindings_id().0)].lock();
+        if queue.try_reserve(1).is_err() || queue.len() >= MAX_FRAMES || packet.as_ref().len() > MAX_FRAME_BYTES {
+            self.state.frames_dropped.fetch_add(1, Ordering::Relaxed);
             return Err(DeviceSendFrameError::NoBuffers);
         }
         let mut bytes = Vec::new();
