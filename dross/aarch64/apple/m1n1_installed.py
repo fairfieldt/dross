@@ -1,22 +1,39 @@
-"""Installed boot gate for the pinned m1n1: proxy when a USB host is attached, dross otherwise.
+"""Installed boot gate for the pinned m1n1: proxy when a development host claims it, dross otherwise.
 
-A boot object whose payload starts with MARKER is an installed dross boot. m1n1
-brings up its USB device ports and waits up to GATE_MS for a host: a USB bus reset,
-which a host controller sends within a fraction of a second of attach, or a selected
-configuration. Configuration alone was too slow to rely on after a RAM chainload.
-A host (the development cable) gets the ordinary proxy, so tethered
-work is unchanged. Without one, m1n1 boots the payload; the external 60 s
-watchdog guard that RAM qualification needs is not required for it.
+A boot object whose payload starts with MARKER is an installed dross boot with the gate (stage 1). m1n1 brings up
+its USB device ports and waits up to GATE_MS for a host: a USB bus reset, which a host controller sends within a
+fraction of a second of attach, or a selected configuration. A host alone isn't enough, because the development
+cable stays plugged in: m1n1 then waits up to CLAIM_MS more for a proxy client's first request on a port
+(claim_proxy, which runners call as soon as the ports appear). Only a claim keeps the proxy, and the request is
+served as usual. Without a claim, or without a host, m1n1 boots the payload; the external 60 s watchdog guard
+that RAM qualification needs is not required for it.
 
-Payloads without the marker keep the RAM guard behaviour exactly.
+CHAINED marks an installed object that stage 1 chainloads (DROSSBOOT's boot.bin): installed, so no guard, and no
+gate, because stage 1 already decided. Payloads without either marker keep the RAM guard behaviour exactly.
 """
 MARKER = 'dross.installed=1\n'
+CHAINED = 'dross.installed=chained\n'
 GATE_MS = 5000
+CLAIM_MS = 3000
 # m1n1 sends at most 62 bytes of a descriptor (DWC3_EP0_MAX_DESC_LEN): 30 UTF-16 characters. A longer name is cut
 # off and macOS drops it, as the first hardware test of this gate showed.
 PRODUCT = 'm1n1 uartproxy dross-gate'
-VERSION = 'dross-installed-usb-gate-v3'
+VERSION = 'dross-installed-usb-claim-v4'
 ASAHI_STAGE1 = 'm1n1 uartproxy v1.6.1'
+
+
+def claim_proxy(proxyclient, port):
+    """Claims the gate: opens the port and sends a proxy request, which keeps an installed stage 1 in the proxy.
+    Call as soon as the installed proxy's ports appear; m1n1 waits CLAIM_MS for it."""
+    import sys
+    if str(proxyclient) not in sys.path:
+        sys.path.insert(0, str(proxyclient))
+    from m1n1.proxy import UartInterface
+    iface = UartInterface(port)
+    try:
+        iface.nop()
+    finally:
+        iface.dev.close()
 
 
 def installed_proxy(description):
@@ -24,45 +41,59 @@ def installed_proxy(description):
     return description in (ASAHI_STAGE1, PRODUCT)
 
 USB_C = r'''
-/* DROSS-INSTALLED-V1: wait for a USB host to configure a device port. */
-int usb_dross_host_gate(int timeout_ms)
+/* DROSS-INSTALLED-V4: wait up to timeout_ms for a USB host, then up to claim_ms for a proxy client's first bytes.
+ * Returns the ms waited when claimed, -1 with no host, -2 with a host that didn't claim. The bytes stay queued for
+ * the proxy. */
+int usb_dross_host_gate(int timeout_ms, int claim_ms)
 {
     dross_installed_stage = true;
     usb_init();
     usb_iodev_init();
-    for (int waited = 0; waited <= timeout_ms; waited += 10) {
+    int host_at = -1;
+    for (int waited = 0;; waited += 10) {
+        if (host_at < 0 && waited > timeout_ms)
+            return -1;
+        if (host_at >= 0 && waited > host_at + claim_ms)
+            return -2;
         for (int i = 0; i < USB_IODEV_COUNT; i++) {
             dwc3_dev_t *dev = iodev_get_opaque(IODEV_USB0 + i);
             if (!dev)
                 continue;
             iodev_handle_events(IODEV_USB0 + i);
-            if (usb_dwc3_host_present(dev))
+            if (host_at < 0 && usb_dwc3_host_present(dev))
+                host_at = waited;
+            if (host_at >= 0 && iodev_can_read(IODEV_USB0 + i) > 0)
                 return waited;
         }
         mdelay(10);
     }
-    return -1;
 }
 '''
 
 PAYLOAD_C = r'''
-/* DROSS-INSTALLED-V1: installed boot objects start with this variable. */
+/* DROSS-INSTALLED-V4: installed boot objects start with one of these variables. */
 static const char dross_installed_marker[] = "%s";
+static const char dross_chained_marker[] = "%s";
 static bool dross_installed = false;
 
 static int dross_installed_admit(void)
 {
+    if (!memcmp(_payload_start, dross_chained_marker, sizeof(dross_chained_marker) - 1)) {
+        printf("DROSS-INSTALLED: chained by stage 1; booting payload\n");
+        return 1;
+    }
     if (memcmp(_payload_start, dross_installed_marker, sizeof(dross_installed_marker) - 1))
         return 0;
-    int waited = usb_dross_host_gate(%d);
+    int waited = usb_dross_host_gate(%d, %d);
     if (waited >= 0) {
-        printf("DROSS-INSTALLED: USB host after %%d ms; running proxy\n", waited);
+        printf("DROSS-INSTALLED: proxy claimed after %%d ms; running proxy\n", waited);
         return -1;
     }
-    printf("DROSS-INSTALLED: no USB host; booting payload\n");
+    printf(waited == -2 ? "DROSS-INSTALLED: USB host, no proxy claim; booting payload\n"
+                        : "DROSS-INSTALLED: no USB host; booting payload\n");
     return 1;
 }
-''' % (MARKER.replace('\n', '\\n'), GATE_MS)
+''' % (MARKER.replace('\n', '\\n'), CHAINED.replace('\n', '\\n'), GATE_MS, CLAIM_MS)
 
 
 def _replace_once(text, old, new, what):
@@ -113,7 +144,7 @@ def patch_sources(sources):
                         'usb_iodev_shutdown')
     result['src/usb.c'] = usb
     result['src/usb.h'] = _replace_once(result['src/usb.h'], 'void usb_iodev_shutdown(void);\n',
-                                        'void usb_iodev_shutdown(void);\nint usb_dross_host_gate(int timeout_ms);\n',
+                                        'void usb_iodev_shutdown(void);\nint usb_dross_host_gate(int timeout_ms, int claim_ms);\n',
                                         'usb header')
 
     payload = result['src/payload.c']

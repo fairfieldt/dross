@@ -12,7 +12,7 @@ import re
 import sys
 import subprocess
 from native_elf import inspect
-from m1n1_installed import MARKER, VERSION as INSTALLED
+from m1n1_installed import MARKER, CHAINED, VERSION as INSTALLED
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
@@ -135,10 +135,14 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--installed', action='store_true',
                         help='installed boot object: proxy when a USB host is attached, dross otherwise')
+    parser.add_argument('--chained', action='store_true',
+                        help='installed boot object that stage 1 chainloads from DROSSBOOT: no gate of its own')
     parser.add_argument('--session-seconds', type=int, default=0,
                         help='RAM test only: watchdog-fed session length before reset')
     args = parser.parse_args()
-    if args.installed and args.session_seconds:
+    if args.installed and args.chained:
+        parser.error('--installed and --chained are different boot objects; pick one.')
+    if (args.installed or args.chained) and args.session_seconds:
         parser.error('An installed boot has no external watchdog to feed.')
     if not 0 <= args.session_seconds <= 3600:
         parser.error('--session-seconds must be between 0 and 3600')
@@ -165,11 +169,12 @@ def main():
         parser.error('Desktop source must be an identified clean commit')
     if subprocess.run(['git', '-C', str(ROOT), 'cat-file', '-e', desktop_manifest['source'] + '^{commit}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         parser.error('Desktop source commit is unavailable')
-    if args.installed and manifest.get('dross_installed_boot') != INSTALLED:
+    if (args.installed or args.chained) and manifest.get('dross_installed_boot') != INSTALLED:
         parser.error('Rebuild host tools with the installed USB gate.')
     if args.session_seconds:
         dtb = session_dtb(dtb, args.session_seconds)
-    candidate = boot + (MARKER.encode() if args.installed else b'') + payload(image, dtb, bundle)
+    marker = MARKER if args.installed else CHAINED if args.chained else ''
+    candidate = boot + marker.encode() + payload(image, dtb, bundle)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'boot.bin').write_bytes(candidate)
     receipt = {'format': 'm1n1-native-payload-v1', 'm1n1_revision': M1N1,
@@ -179,7 +184,7 @@ def main():
                'desktop_manifest_sha256': hashlib.sha256((args.desktop / 'manifest.json').read_bytes()).hexdigest(),
                'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
                'elf_modules': module_inventory(unpack(bundle)),
-               'installed': args.installed, 'session_seconds': args.session_seconds,
+               'installed': args.installed, 'chained': args.chained, 'session_seconds': args.session_seconds,
                'boot_sha256': hashlib.sha256(candidate).hexdigest(), 'boot_bytes': len(candidate),
                'qualification': 'source-tested candidate; no physical boot qualification',
                'clock': 'native CLKM plus FDT-selected PMIC offset; compiled/injected CPU qualified, physical RTC unqualified'}

@@ -9,7 +9,7 @@ dross-boot is FAT32, dross-data is Linux-typed (64 GiB, unformatted), and the st
 OUT gets:
   stage1.bin          chainloading gated m1n1 + 'dross.installed=1' + rollback chainload spec for dross-boot
   stage1-ram.bin      the same m1n1 chainloading dross/boot-ram.bin, for a RAM test through the proxy (no gate)
-  dross/boot.bin      the desktop as an installed object (gate marker + payload)
+  dross/boot.bin      the desktop as an object stage 1 chainloads (chained marker: stage 1 alone gates)
   dross/boot-ram.bin  the same desktop for that RAM test, with a 60 s session
   stage-stage1.sh     run once in macOS with sudo: checks the disk and stub, backs up the Asahi stage 1, puts
                       stage1.bin next to step2.sh (inactive until recoveryOS runs step 2)
@@ -147,7 +147,7 @@ def main():
     else:
         work = ROOT / 'target' / (out.name + '-work')
         shutil.rmtree(work, ignore_errors=True)
-        for name, extra in (('boot.bin', ['--installed']), ('boot-ram.bin', ['--session-seconds', '60'])):
+        for name, extra in (('boot.bin', ['--chained']), ('boot-ram.bin', ['--session-seconds', '60'])):
             subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
                             '--out', work / name, *extra], check=True)
             shutil.copyfile(work / name / 'boot.bin', out / 'dross' / name)

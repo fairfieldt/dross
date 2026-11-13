@@ -10,7 +10,8 @@ import subprocess
 import sys
 import time
 from held_observation import admit as admit_observed
-from m1n1_installed import installed_proxy
+from m1n1_installed import installed_proxy, claim_proxy
+from hallow_gate import ensure_proxy
 from observed_reset_qualification import admit as admit_observed_reset
 from restart_qualification import admit as admit_restart
 from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
@@ -73,6 +74,11 @@ def main():
     tools = args.tools.resolve()
     manifest = json.loads((tools / 'host-tools.json').read_text())
     from serial.tools import list_ports
+    # The development cable stays in: claim the installed proxy, restarting the running dross if it's up.
+    try:
+        ensure_proxy(tools / 'vendor/m1n1/proxyclient', primary=args.port)
+    except Exception as error:
+        parser.error(f'No installed proxy: {error}')
     port = next((p for p in list_ports.comports() if p.device == args.port), None)
     if port is None or port.vid != 0x1209 or port.pid != 0x316d or not installed_proxy(port.description):
         parser.error('Start from the fresh installed proxy on the verified port.')
@@ -133,6 +139,12 @@ def main():
                 capture_at = next(captures, None)
             ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
             if elapsed > 5 and any(name == args.port and installed_proxy(desc) for name, desc in ports):
+                # Claim the gate at once, or the installed stage 1 boots DROSSBOOT within CLAIM_MS.
+                try:
+                    claim_proxy(source / 'proxyclient', args.port)
+                    metadata['claimed'] = True
+                except Exception as error:
+                    metadata['claim_error'] = str(error)
                 metadata.update(recovered=True, recovery_seconds=time.monotonic() - started, recovered_ports=ports)
                 if metadata['recovery_seconds'] < args.runtime:
                     raise RuntimeError('The desktop reset before the requested session lifetime')
@@ -140,7 +152,7 @@ def main():
                     raise RuntimeError(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s: the machine did not stay off')
                 print(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s', flush=True)
                 break
-            time.sleep(1)
+            time.sleep(0.2)
         if args.power_off and not metadata['recovered']:
             metadata['stayed_off_seconds'] = time.monotonic() - started - args.runtime
             print(f'Stayed off for {metadata["stayed_off_seconds"]:.0f}s after the session; press the power button to start hallow', flush=True)
@@ -148,10 +160,14 @@ def main():
             while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS + 1200:
                 ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
                 if any(name == args.port and installed_proxy(desc) for name, desc in ports):
+                    try:
+                        claim_proxy(source / 'proxyclient', args.port)
+                    except Exception as error:
+                        metadata['claim_error'] = str(error)
                     metadata.update(recovered=True, power_on_seconds=time.monotonic() - started, recovered_ports=ports)
                     print(f'Installed m1n1 returned after the power button, {metadata["power_on_seconds"]:.0f}s', flush=True)
                     break
-                time.sleep(1)
+                time.sleep(0.2)
         if not metadata['recovered']: raise RuntimeError('Installed m1n1 did not return within the observation window')
     finally:
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')

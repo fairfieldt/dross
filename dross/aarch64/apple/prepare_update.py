@@ -2,7 +2,7 @@
 """Package a new dross boot image for hallow's DROSSBOOT, run from macOS. No device access.
 
 OUT gets:
-  boot.bin          the desktop as an installed object (gate marker + payload)
+  boot.bin          the desktop as an object stage 1 chainloads (chained marker + payload: no gate of its own)
   update-boot.sh    run in macOS without sudo: the stage2_slots.py install steps in shell (macOS may have no Python):
                     copy to dross/next.bin and check it, make the current boot.bin previous.bin, make next.bin boot.bin,
                     clear the rollback marker. Each step is a rename in one directory; stage 1 falls back to previous.bin
@@ -67,7 +67,7 @@ def same_graph(tools, desktop, boot_bin):
     installed boot adds the gate marker and nothing to the graph."""
     sys.path.insert(0, str(HERE))
     import standalone
-    from m1n1_installed import MARKER
+    from m1n1_installed import CHAINED as MARKER
     m1n1 = (tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
     dtb = (tools / 't8112-j413.dtb').read_bytes()
     data = boot_bin.read_bytes()
@@ -97,7 +97,7 @@ def main():
     work = ROOT / 'target' / (out.name + '-work')
     shutil.rmtree(work, ignore_errors=True)
     subprocess.run([sys.executable, HERE / 'standalone.py', '--tools', a.tools, '--desktop', a.desktop,
-                    '--out', work, '--installed'], check=True)
+                    '--out', work, '--chained'], check=True)
     same_graph(a.tools, a.desktop, work / 'boot.bin')
     shutil.copyfile(work / 'boot.bin', out / 'boot.bin')
     shutil.rmtree(work)

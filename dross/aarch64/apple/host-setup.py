@@ -18,7 +18,7 @@ from m1n1_symbols import base_offsets
 from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
 from m1n1_chainload import patch_image_sources, ADT_VERSION
 from m1n1_fastread import patch_sources as fastread_sources, VERSION as FASTREAD
-from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
+from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS, CLAIM_MS
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 LINUX = '067c5c24cef23d913b67eaaf71ae67e7169a6620'
@@ -162,6 +162,7 @@ def main():
         'dross_installed_boot': INSTALLED,
         'dross_installed_product': INSTALLED_PRODUCT,
         'dross_installed_gate_ms': GATE_MS,
+        'dross_installed_claim_ms': CLAIM_MS,
         'chainloading': args.chainloading,
         'dross_chainload_rollback': ROLLBACK,
         'dross_chainload_fastread': FASTREAD,
