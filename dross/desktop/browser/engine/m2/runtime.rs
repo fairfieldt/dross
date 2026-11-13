@@ -584,8 +584,14 @@ impl Ui<'_> {
     ) -> Result<()> {
         let started = Instant::now();
         let mut pixels = Vec::new();
+        // As the engine does: the cumulative report also goes to the log while running.
+        let mut reported = Instant::now();
         loop {
             self.timings.loops += 1;
+            if reported.elapsed() >= Duration::from_secs(20) {
+                self.timings.report(started.elapsed(), !self.window.can_present());
+                reported = Instant::now();
+            }
             if hold.is_some_and(|bound| started.elapsed() >= bound) || self.state.active.is_none() {
                 self.start_closing()?;
                 return Ok(());

@@ -264,12 +264,33 @@ int SDL_RWclose (SDL_RWops *context)
 }
 
 /* Audio */
-int SDL_OpenAudio (SDL_AudioSpec *desired, SDL_AudioSpec *obtained) { return -1; }
-void SDL_CloseAudio (void) {}
-void SDL_PauseAudio (int pause) {}
-void SDL_LockAudio (void) {}
-void SDL_UnlockAudio (void) {}
-const char *SDL_GetCurrentAudioDriver (void) { return NULL; }
+extern int oscar_audio_open (int samples, SDL_AudioCallback callback, void *userdata);
+extern void oscar_audio_pause (int pause);
+extern void oscar_audio_close (void);
+extern void oscar_audio_lock (void);
+extern void oscar_audio_unlock (void);
+/* 48 kHz signed 16-bit stereo on the shared audio service, when the launcher gave a stream; otherwise -1 and
+   the engine runs silent. The engine mixes to whatever rate it obtains. */
+int SDL_OpenAudio (SDL_AudioSpec *desired, SDL_AudioSpec *obtained)
+{
+	if (!desired || !desired->callback || oscar_audio_open (desired->samples, desired->callback, desired->userdata) != 0)
+		return -1;
+	if (obtained)
+	{
+		*obtained = *desired;
+		obtained->freq = 48000;
+		obtained->format = AUDIO_S16SYS;
+		obtained->channels = 2;
+		obtained->silence = 0;
+		obtained->size = (Uint32) desired->samples * 4;
+	}
+	return 0;
+}
+void SDL_CloseAudio (void) { oscar_audio_close (); }
+void SDL_PauseAudio (int pause) { oscar_audio_pause (pause); }
+void SDL_LockAudio (void) { oscar_audio_lock (); }
+void SDL_UnlockAudio (void) { oscar_audio_unlock (); }
+const char *SDL_GetCurrentAudioDriver (void) { return "dross"; }
 const char *SDL_GetAudioDeviceName (int index, int capture) { return NULL; }
 
 /* Video: the one window exists before the engine starts, and keeps its size. */
@@ -334,9 +355,14 @@ void SDL_Vulkan_GetDrawableSize (SDL_Window *window, int *w, int *h) { oscar_win
 
 SDL_bool SDL_Vulkan_GetInstanceExtensions (SDL_Window *window, unsigned int *count, const char **names)
 {
+#ifdef __dross__
+	/* The native Honeykrisp has no window system, so no VK_KHR_surface: wsi.rs is the whole surface. */
+	*count = 0;
+#else
 	*count = 1;
 	if (names)
 		names[0] = "VK_KHR_surface";
+#endif
 	return SDL_TRUE;
 }
 

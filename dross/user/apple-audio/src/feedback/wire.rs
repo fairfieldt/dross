@@ -21,7 +21,13 @@ pub mod tests;
 pub const REQUEST_BYTES: usize = 176;
 pub const REPLY_BYTES: usize = REQUEST_BYTES + 16;
 pub const MODEL_BYTES: usize = guard::SAMPLES * 2;
-pub const BUDGET_NS: u64 = 20_000_000;
+/// How long after a block's nominal end its decision may arrive. It covers the
+/// owner's wake-up and a kernel stall on its CPU (64 ms measured while Wi-Fi's
+/// PCIe link mapped DMA at boot, which at 20 ms cut the speakers for the rest of
+/// that boot), and stays well inside the 246 ms the kernel allows after each
+/// capture before it cuts: a decision this late still renews before the
+/// previous deadline (about 160 ms after the block).
+pub const BUDGET_NS: u64 = 100_000_000;
 const MAGIC: u64 = 0x314c444d46414956; // VIAFMDL1, modeled only
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -72,9 +78,6 @@ impl ModeledEpoch {
             .ok_or(Error::Clock)
     }
     fn request(self, ordinal: usize, digest: [u8; 32]) -> Result<Request, Error> {
-        if ordinal >= crate::periods::PERIODS {
-            return Err(Error::Custody);
-        }
         let first_frame = ordinal as u64 * guard::FRAMES as u64;
         let start = self.boundary(first_frame)?;
         let end = self.boundary(first_frame + guard::FRAMES as u64)?;

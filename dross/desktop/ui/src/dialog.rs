@@ -271,6 +271,12 @@ impl OpenDialog {
         }
     }
 
+    /// The buttons beside the two it answers with, in reading order. A program that gives one
+    /// of them a key of its own, or a test that wants to use one, needs to know which it is.
+    pub fn others(&self) -> &[Id<Button>] {
+        &self.others
+    }
+
     /// Closes it. The window under it gets its input back. Closing what's closed does nothing.
     pub fn close<B: Backend>(&self, parent: &mut Ui<B>) {
         parent.dialogs.retain(|held| held.id != self.id);

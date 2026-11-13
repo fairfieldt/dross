@@ -1,7 +1,22 @@
 //! Private finite touch-worker records. Only the supervisor owns the OSCR seat.
 use dross_abi::{
     Error,
-    touch::{Contact, Contacts, Report},
+    touch::{Contact, Contacts, PANELS, Report},
+};
+/// The largest sensor maxima of the panels touch reports for (the 6T's). The
+/// kernel has already bounded each contact by its own controller's.
+const MAX: (u16, u16) = {
+    let (mut x, mut y, mut i) = (0, 0, 0);
+    while i < PANELS.len() {
+        if PANELS[i].0 > x {
+            x = PANELS[i].0;
+        }
+        if PANELS[i].1 > y {
+            y = PANELS[i].1;
+        }
+        i += 1;
+    }
+    (x, y)
 };
 
 pub const BYTES: usize = 128;
@@ -53,7 +68,7 @@ impl Record {
                         return Err(Error::InvalidArgs);
                     }
                 } else {
-                    if p.id >= 10 || ids & (1 << p.id) != 0 || p.x > 1079 || p.y > 2279 {
+                    if p.id >= 10 || ids & (1 << p.id) != 0 || p.x > MAX.0 || p.y > MAX.1 {
                         return Err(Error::InvalidArgs);
                     }
                     ids |= 1 << p.id;
@@ -177,9 +192,11 @@ impl Receiver {
     }
 }
 
-/// Private compositor receipt, produced only in its completed-presentation callback.
+/// Private compositor receipt, produced only in its completed-presentation callback. The size is one of the
+/// panels touch reports for, in pixels.
 pub fn ready_record(width: u32, height: u32, presents: u64) -> Result<[u8; 24], Error> {
-    if (width, height) != (1080, 2280) || presents == 0 {
+    let panel = PANELS.iter().any(|&(x, y)| (width, height) == (u32::from(x) + 1, u32::from(y) + 1));
+    if !panel || presents == 0 {
         return Err(Error::InvalidArgs);
     }
     let mut b = [0; 24];

@@ -488,30 +488,45 @@ def tray(work, accel):
     # A disk for the desktop's settings, with the home directory fsd serves as the user's files.
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # And, for the last session, a build of the tray to put where init looks for a shipped service while the desktop
+    # runs, as `desktop/tools/ship.py --restart oscar-tray` does on a real machine (user/init/src/service.rs).
+    (home / 'staged').mkdir()
+    (home / 'test').mkdir()
+    shutil.copy(DESKTOP / 'oscar-tray', home / 'staged/oscar-tray')
+    (home / 'test/ship.sh').write_text('sleep 25\nmkdir -p /tmp/services\ncp /disk/staged/oscar-tray /tmp/services/oscar-tray.new\n'
+                                       'mv /tmp/services/oscar-tray.new /tmp/services/oscar-tray\n')
     image = work / 'disk.img'
-    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
-            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nchannel root\n'
-            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files\n'
+            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nmount root /disk\n'
+            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\n'
+            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
+            '@services=view/desktop %rules/desktop=net/connect:network,files:files '
+            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
             'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
+            'native tray-volume-fake @audiocontrol=control\n'
+            'native tray-mic-fake @micadmin=services MICROPHONE\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
-            f'native oscar-launcher @launch=windowd @services=services @module/oscar-tray=module/oscar-tray {fonts}\n'
+            f'native oscar-launcher @launch=windowd @services=services {fonts}\n'
+            f'service oscar-tray @tray=tray @trayview=services @audiocontrol=volume {fonts}\n'
+            'SHIP'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake', 'oscar-screenshot']],
+                                                     'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    def boot():
-        return Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+    def boot(microphone='', ship=''):
+        # In the first session nothing uses the microphone; in the second something does for a while. In the third
+        # the Unix side's shell ships a new tray.
+        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                      arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                                 '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                                 '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
@@ -545,26 +560,31 @@ def tray(work, accel):
         for name in text:
             monitor_command(socket_path, f'sendkey {name}')
             time.sleep(.08)
-    WIRED, WIFI, BATTERY = [(14 + 22 * index, 784) for index in range(3)]
+    WIRED, WIFI, VOLUME, BATTERY = [(14 + 22 * index, 784) for index in range(4)]
     try:
-        for marker in [b'launcher: started oscar-tray', b'tray: wifi Some(Idle)',
+        for marker in [b'tray: started', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
                        b'tray: battery Some(Battery { percent: 82, power: Charging })', b'tray: wired Some(Wired { up: true']:
             guest.wait_for(marker, 90)
         idle = settle('the icons')
         shot('desktop-with-tray')
         face = bytes([0xaa]) * 3
-        for index, name in enumerate(['wired', 'Wi-Fi', 'battery']):
+        for index, name in enumerate(['wired', 'Wi-Fi', 'volume', 'battery']):
             if len(icon(idle, index).replace(face, b'')) < 3 * 16 or icon(idle, index)[:3] != face:
                 raise RuntimeError(f'no {name} icon on the taskbar; see {shots[-1]}')
-        print('ok three icons: wired, Wi-Fi and battery, each from its service', flush=True)
+        print('ok four icons: wired, Wi-Fi, volume and battery, each from its service', flush=True)
         # Wi-Fi: the list, then Home with its password, all from the keyboard.
         click(qmp_path, *WIFI)
-        looking = settle('the Wi-Fi panel', idle)
-        # The panel opens saying it's looking; the networks follow at its next refresh.
-        listed = settle('the networks', looking)
+        settle('the Wi-Fi panel', idle)
+        # The panel opens saying it's looking; the networks follow at its next refresh, a second later at most.
+        time.sleep(2.5)
+        listed = settle('the networks', idle)
         shot('wifi-networks')
-        keys(['down', 'ret'])
-        asked = settle('the password form', listed)
+        # The pointer chooses a row, which shows its button; Enter then joins it, as the button would.
+        click(qmp_path, 60, 493)
+        chosen = settle('the chosen network', listed)
+        shot('wifi-network-chosen')
+        keys(['ret'])
+        asked = settle('the password form', chosen)
         shot('wifi-password')
         keys(list('password1') + ['ret'])
         guest.wait_for(b'tray: wifi Some(Bars(4))', 30)
@@ -575,6 +595,22 @@ def tray(work, accel):
         print('ok Wi-Fi: listed, joined Home with a typed password, four bars on the taskbar', flush=True)
         click(qmp_path, *WIFI)
         closed = settle('the Wi-Fi panel closing', joined)
+        # Volume: the slider from the keyboard, then mute, each reaching the service and the icon.
+        click(qmp_path, *VOLUME)
+        panel = settle('the volume panel', closed)
+        shot('volume')
+        keys(['right', 'right'])
+        guest.wait_for(b'tray-volume-fake: level 60', 20)
+        louder = settle('the volume up', panel)
+        keys(['tab', 'spc'])
+        guest.wait_for(b'tray-volume-fake: level 60, muted', 20)
+        muted = settle('mute', louder)
+        shot('volume-muted')
+        if icon(muted, 2) == icon(idle, 2):
+            raise RuntimeError('the volume icon does not show mute')
+        click(qmp_path, *VOLUME)
+        closed = settle('the volume panel closing', muted)
+        print('ok volume: the slider and mute reach the service and the icon', flush=True)
         # Battery.
         click(qmp_path, *BATTERY)
         battery = settle('the battery panel', closed)
@@ -591,6 +627,15 @@ def tray(work, accel):
         (work / 'screenshot-from-guest.ppm').write_bytes(b'P6\n%s %s\n255\n' % (width, height) + own)
         if (magic, int(width), int(height), maximum) != (b'P6', 1280, 800, b'255') or own != screen(socket_path, work, 'settle')[2]:
             raise RuntimeError('oscar-screenshot does not match the display')
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
+            client.sendall(b'crop 940 360 340 440\n')
+            client.shutdown(socket.SHUT_WR)
+            part = b''
+            while chunk := client.recv(1 << 20):
+                part += chunk
+        whole = screen(socket_path, work, 'settle')[2]
+        if part != b'P6\n340 440\n255\n' + b''.join(whole[((360 + y) * 1280 + 940) * 3:][:340 * 3] for y in range(440)):
+            raise RuntimeError('oscar-screenshot: a cropped picture is not that part of the display')
         # Its click is a click: it closes the battery panel reopened here, as the pointer's would.
         click(qmp_path, *BATTERY)
         reopened = settle('the battery panel again', closed)
@@ -625,7 +670,9 @@ def tray(work, accel):
         click(qmp_path, *WIRED)
         closed = settle('the network panel closing', back)
         click(qmp_path, *WIFI)
-        panel = settle('the networks again', settle('the Wi-Fi panel again', closed))
+        settle('the Wi-Fi panel again', closed)
+        time.sleep(2.5)
+        panel = settle('the networks again', closed)
         # The switch is the first control; Shift-Tab from the list reaches it, and Space turns Wi-Fi off.
         keys(['shift-tab', 'spc'])
         guest.wait_for(b'tray: wifi Some(Off)', 30)
@@ -656,16 +703,267 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot()
-        guest.wait_for(b'tray: time zone Asia/Kolkata', 90)
-        settle('the desktop again')
+        guest = boot(' %start-ms=40000 %for-ms=8000')
+        # Every icon is up before this session's pictures: the wired one waits for its address.
+        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some']:
+            guest.wait_for(marker, 90)
+        quiet = settle('the desktop again')
         shot('next-session')
         print('ok the time zone is kept for the next session', flush=True)
+        # The microphone indicator: there only while something captures, between volume and battery.
+        if b'tray: microphone\n' not in guest.output.replace(b'\r', b'') or b'tray: microphone in use' in guest.output:
+            raise RuntimeError('the microphone service was not reached, or something already captures')
+        guest.wait_for(b'tray-mic-fake: capturing', 60)
+        guest.wait_for(b'tray: microphone in use', 10)
+        live = settle('the microphone indicator', quiet)
+        shot('microphone-in-use')
+        if icon(live, 3) == icon(quiet, 3) or icon(live, 4) != icon(quiet, 3):
+            raise RuntimeError('the microphone indicator is not between volume and battery')
+        guest.wait_for(b'tray-mic-fake: stopped', 20)
+        guest.wait_for(b'tray: microphone not in use', 10)
+        after = settle('the indicator gone', live)
+        if [icon(after, index) for index in range(4)] != [icon(quiet, index) for index in range(4)]:
+            raise RuntimeError('the microphone indicator stayed after the capture ended')
+        print('ok the microphone indicator shows only while something captures', flush=True)
+        guest.close()
+        shutil.copy(guest.log, work / 'serial-2.log')
+        # A new tray shipped to the running desktop takes over without a restart, and its icons come back.
+        guest = boot(ship='start /bin/busybox sh /disk/test/ship.sh\n')
+        for marker in [b'tray: started', b'tray: battery Some', b'tray: wired Some(Wired { up: true']:
+            guest.wait_for(marker, 90)
+        first = settle('the desktop a third time')
+        for marker in [b'service oscar-tray: a new program was shipped; stopping the old one', b'tray: stopping, as asked',
+                       b'service oscar-tray: start 2, shipped', b'tray: started, run 2']:
+            guest.wait_for(marker, 120)
+        if b'did not stop when asked' in guest.output:
+            raise RuntimeError('the tray did not leave when init asked it to')
+        deadline = time.monotonic() + 40
+        while guest.output.count(b'tray: battery Some') < 2 or guest.output.count(b'tray: wired Some(Wired { up: true') < 2:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the shipped tray did not bring its icons back; see {guest.log}')
+            time.sleep(.2)
+        again = settle('the shipped tray')
+        shot('shipped-tray')
+        if [icon(again, index) for index in range(4)] != [icon(first, index) for index in range(4)]:
+            raise RuntimeError('the taskbar is not as it was after the tray was replaced')
+        click(qmp_path, *BATTERY)
+        settle('the shipped tray\'s battery panel', again)
+        print('ok a tray shipped to the running desktop replaces the old one through init, icons and panels working', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
         socket_path.unlink(missing_ok=True)
         qmp_path.unlink(missing_ok=True)
+
+
+def recorder(work, accel):
+    """The Recorder app against the fake microphone (audiod's mic-fake): Enter presses Record, the microphone state
+    goes in use, Enter presses Stop, and `Recording 1.wav` on the disk is a mono 48 kHz WAV of the fake's 1 kHz tone
+    as long as the recording ran. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
+    aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
+    (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
+    import struct
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    apps = work / 'apps.conf'
+    # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
+    apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            # The launcher connects a program's services when it starts it: the files must be there by then.
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            'native mic-fake @micadmin=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
+            f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    seconds = [3.0, 1.5]
+    try:
+        guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
+        guest.wait_for(b'launcher: started oscar-recorder', 90)
+        time.sleep(2)
+        for take, length in enumerate(seconds, 1):
+            # Record is the window's default button: Enter presses it, and Stop after it.
+            monitor_command(socket_path, 'sendkey ret')
+            guest.wait_for(b'mic-fake: capturing', 20)
+            time.sleep(length)
+            monitor_command(socket_path, 'sendkey ret')
+            guest.wait_for(b'mic-fake: stopped after', 20)
+            print(f'ok take {take}: the microphone was in use from Record to Stop', flush=True)
+            time.sleep(2)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    tools = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    debugfs = tools / 'debugfs'
+    # The guest was stopped without unmounting: each take was synced, so replaying the journal must show it.
+    replay = subprocess.run([str(tools / 'e2fsck'), '-fy', str(image)], capture_output=True, text=True)
+    if replay.returncode not in (0, 1):
+        raise RuntimeError(f'the disk does not check clean after its journal:\n{replay.stdout[-2000:]}')
+    listing = subprocess.run([str(debugfs), '-R', 'ls -l /home', str(image)], capture_output=True, text=True).stdout
+    if '.saving' in listing:
+        raise RuntimeError(f'a temporary file was left behind:\n{listing}')
+    for take, length in enumerate(seconds, 1):
+        path = work / f'take-{take}.wav'
+        subprocess.run([str(debugfs), '-R', f'dump "/home/Recording {take}.wav" {path}', str(image)], capture_output=True)
+        data = path.read_bytes() if path.exists() else b''
+        path.unlink(missing_ok=True)
+        if len(data) < 44 or data[:4] != b'RIFF' or data[8:16] != b'WAVEfmt ':
+            raise RuntimeError(f'Recording {take}.wav is not a WAV file ({len(data)} bytes)')
+        kind, channels, rate, _, _, bits = struct.unpack_from('<HHIIHH', data, 20)
+        size = struct.unpack_from('<I', data, 40)[0]
+        if (kind, channels, rate, bits) != (1, 1, 48000, 16) or size != len(data) - 44:
+            raise RuntimeError(f'Recording {take}.wav: format {kind}/{channels}/{rate}/{bits}, {size} of {len(data) - 44} bytes')
+        samples = struct.unpack(f'<{size // 2}h', data[44:])
+        played = len(samples) / 48000
+        if not length - .7 <= played <= length + 1.5:
+            raise RuntimeError(f'Recording {take}.wav holds {played:.2f} s for a {length} s recording')
+        # The fake's wave: peak 3277, 1 kHz, so 2000 zero crossings a second.
+        crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
+        if not 3200 <= max(samples) <= 3277 or abs(crossings / played - 2000) > 40:
+            raise RuntimeError(f'Recording {take}.wav: peak {max(samples)}, {crossings / played:.0f} crossings a second')
+        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz', flush=True)
+
+
+def shell_mic(work, accel):
+    """A program started from a shell asks for the microphone (unix/probe/mic-level.c opens /dev/microphone): the
+    launcher asks the user, and the program gets the microphone only by a yes. Four runs against the fake
+    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered in the user's
+    files; the fourth run is not asked. Needs what `recorder` needs, without the Recorder."""
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    tool = home / 'mic-level'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(tool), '-lm'],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    tool.chmod(0o755)
+    (home / 'run.sh').write_text(''.join(
+        f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
+        for n in range(1, 5)) + 'echo shellmic: all written\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            'native mic-fake @micadmin=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            # The launcher takes the shell's requests: unixd holds the other end of `unix-grants`.
+            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    # What the user does at each prompt, and what the launcher then logs.
+    answers = [(['esc'], b'asked for microphone: Deny'), (['tab', 'tab', 'spc'], b'asked for microphone: Once'),
+               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant')]
+    try:
+        guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
+        for run, (keys, logged) in enumerate(answers, 1):
+            guest.wait_for(f'shellmic: asking {run}'.encode(), 60)
+            if keys:
+                # The prompt's window, opened and drawn.
+                time.sleep(4)
+                for key in keys:
+                    monitor_command(socket_path, f'sendkey {key}')
+                    time.sleep(.3)
+            guest.wait_for(logged, 30)
+            guest.wait_for(f'shellmic: {run} exit={0 if run > 1 else 1}'.encode(), 30)
+            print(f'ok run {run}: {logged.decode()}', flush=True)
+        guest.wait_for(b'shellmic: all written', 30)
+        time.sleep(1)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    tools = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    replay = subprocess.run([str(tools / 'e2fsck'), '-fy', str(image)], capture_output=True, text=True)
+    if replay.returncode not in (0, 1):
+        raise RuntimeError(f'the disk does not check clean after its journal:\n{replay.stdout[-2000:]}')
+    def cat(path):
+        return subprocess.run([str(tools / 'debugfs'), '-R', f'cat {path}', str(image)], capture_output=True, text=True).stdout
+    if 'not allowed to use the microphone' not in cat('/out1'):
+        raise RuntimeError(f'the refused run said: {cat("/out1")!r}')
+    for run in (2, 3, 4):
+        text = cat(f'/out{run}')
+        # The fake's triangle wave peaks at a tenth of full scale: -20.0 dBFS, and -24.8 dBFS RMS.
+        if '48000 frames at 48000 Hz, 3 microphones' not in text or text.count('rms -24.8 dBFS, peak -20.0 dBFS') != 3:
+            raise RuntimeError(f'run {run} measured: {text!r}')
+    if cat('/home/.oscar/permissions') != 'shell microphone allow\n':
+        raise RuntimeError(f'the standing grant file holds: {cat("/home/.oscar/permissions")!r}')
+    print('ok levels of the fake tone in runs 2 to 4; the standing grant is in the user\'s files', flush=True)
+
+
+def shell_open(work, accel):
+    """The shell's `open APP` (desktop/oscar/open.sh): unixd's /dev/open/APP asks the launcher on `unix-grants`, and the
+    launcher starts the app in the session as a click would. `open notepad` starts Notepad and exits 0; an app not in
+    the list exits 1. Needs oscar-notepad built for aarch64-unknown-none beside the session and launcher."""
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    shutil.copy(ROOT / 'desktop/oscar/open.sh', home / 'open')
+    (home / 'open').chmod(0o755)
+    (home / 'run.sh').write_text('echo shellopen: asking\n'
+                                 'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
+                                 'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants @module/oscar-notepad=module/oscar-notepad {fonts}\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image,
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    try:
+        for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
+                     b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
+                     b'shellopen: nosuchapp exit=1']:
+            guest.wait_for(line, 90)
+            print(f'ok {line.decode()}', flush=True)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
 
 
 def main():
@@ -682,7 +980,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

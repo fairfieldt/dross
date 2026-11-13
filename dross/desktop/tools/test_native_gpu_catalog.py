@@ -1,18 +1,12 @@
 """The opt-in native AArch64 catalog has an exact executable/grant closure."""
-import hashlib
 import unittest
 import app_catalog
 
 
 class NativeGpuCatalog(unittest.TestCase):
-    def test_default_catalog_bytes_are_unchanged(self):
-        expected={
-            'x86_64':'7b4a872085ffa0321c4ad188ad413d6e0c67a8c8677a2bf0ff790d44b666d1e9',
-            'aarch64':'a25549b606771d407ce96c7262fb57bd5eda0c780cd97c862c155effafd2bb02',
-            'riscv64':'bec5dc6597cb55d896ae1e9b16061897ac90e60cde2977b224b67d93e7706da9',
-        }
-        for arch,digest in expected.items():
-            self.assertEqual(hashlib.sha256(app_catalog.catalog(arch)).hexdigest(),digest)
+    def test_architecture_lists_are_their_reference_platforms(self):
+        for arch,name in app_catalog.ARCH_PLATFORM.items():
+            self.assertEqual(app_catalog.catalog(arch),app_catalog.apps_conf(name))
 
     def test_native_apps_request_gpu_and_have_no_remote_graphics_helper(self):
         text=app_catalog.catalog('aarch64',native_gpu=True)
@@ -25,7 +19,7 @@ class NativeGpuCatalog(unittest.TestCase):
         programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver']})
         manifest=app_catalog.manifest(programs,'a'*40,3,'aarch64',native_gpu=True)
         self.assertEqual(manifest['hardware_only_apps'],['oscar-quake-session','oscar-wgpudraw'])
-        self.assertEqual(len(manifest['software_apps']),11)
+        self.assertEqual(len(manifest['software_apps']),len(app_catalog.entries(app_catalog.apps_conf('aarch64'))))
         self.assertNotIn('oscar-wgpu-service',manifest['programs'])
         for required in ['oscar-wgpudraw','oscar-quake-wgpu','oscar-quakeserver']:
             missing=dict(programs);del missing[required]

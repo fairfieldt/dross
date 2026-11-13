@@ -1,6 +1,7 @@
 //! 16 by 16 pictures for the taskbar, drawn here so that they need no files. A row is a number, the leftmost pixel
 //! in the top bit, as the toolkit's `Icon` is.
 use crate::model::{Battery, Power, Wired, WifiGlyph};
+use crate::volume::Volume;
 
 pub const FACE: u32 = 0xaaaaaa;
 const INK: u32 = 0x101010;
@@ -117,6 +118,62 @@ pub fn wired(wired: Wired) -> Pixels {
         layer(&mut pixels, &edge, FACE);
         layer(&mut pixels, &stroke, INK);
     }
+    pixels
+}
+
+/// A loudspeaker, with more waves the louder it is, and a stroke through it when it's silent.
+pub fn volume(volume: Volume) -> Pixels {
+    let mut pixels = [FACE; 256];
+    let mut speaker = [0; 16];
+    rect(&mut speaker, 1, 6, 3, 4);
+    for step in 0..4 {
+        rect(&mut speaker, 4 + step, 5 - step, 1, 6 + 2 * step);
+    }
+    layer(&mut pixels, &speaker, INK);
+    let silent = volume.muted || volume.level == 0;
+    let waves = if silent { 0 } else { 1 + (volume.level as usize).min(100) * 2 / 67 };
+    for wave in 0..3usize {
+        let mut arc = [0; 16];
+        let (x, half) = (9 + wave * 2, 1 + wave);
+        rect(&mut arc, x, 8 - half, 1, 2 * half);
+        if wave > 0 {
+            rect(&mut arc, x - 1, 8 - half - 1, 1, 1);
+            rect(&mut arc, x - 1, 8 + half, 1, 1);
+        }
+        if wave < waves {
+            layer(&mut pixels, &arc, INK);
+        } else if !silent {
+            layer(&mut pixels, &arc, DIM);
+        }
+    }
+    if silent {
+        let (mut edge, mut stroke) = ([0; 16], [0; 16]);
+        for i in 0..14 {
+            rect(&mut edge, i, 14 - i, 3, 1);
+            rect(&mut stroke, i + 1, 14 - i, 1, 1);
+        }
+        layer(&mut pixels, &edge, FACE);
+        layer(&mut pixels, &stroke, INK);
+    }
+    pixels
+}
+
+/// A microphone, with a mark that it's live. Only drawn while one is in use.
+pub fn microphone() -> Pixels {
+    let mut pixels = [FACE; 256];
+    let mut body = [0; 16];
+    rect(&mut body, 6, 2, 4, 7);
+    rect(&mut body, 7, 1, 2, 9);
+    // The cradle and the stand.
+    rect(&mut body, 4, 7, 1, 3);
+    rect(&mut body, 11, 7, 1, 3);
+    rect(&mut body, 5, 10, 6, 1);
+    rect(&mut body, 7, 11, 2, 2);
+    rect(&mut body, 5, 13, 6, 1);
+    layer(&mut pixels, &body, INK);
+    let mut live = [0; 16];
+    rect(&mut live, 12, 1, 3, 3);
+    layer(&mut pixels, &live, LOW);
     pixels
 }
 

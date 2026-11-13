@@ -54,6 +54,23 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
     Some(source)
 }
 
+/// The interrupt a node names `name` in `interrupt-names`, as `interrupt_of` gives its first.
+pub fn interrupt_named(node: &fdt::node::FdtNode<'_, '_>, name: &str) -> Option<u32> {
+    let names = node.property("interrupt-names")?.value;
+    let index = names.split(|&b| b == 0).position(|n| n == name.as_bytes())?;
+    let cells = node.property("interrupts")?.value;
+    let word = |at: usize| Some(u32::from_be_bytes(cells.get(at..at + 4)?.try_into().ok()?));
+    let at = index * 12;
+    if word(at)? != 0 {
+        return None;
+    }
+    let apple = node.interrupt_parent().and_then(|parent| parent.compatible())
+        .is_some_and(|c| c.all().any(|s| s == "apple,aic2"));
+    let source = word(at + 4)?.checked_add(if apple { 0 } else { 32 })?;
+    crate::irq::configure(source, word(at + 8)? & 3 != 0);
+    Some(source)
+}
+
 #[path = "display.rs"]
 mod display;
 const GPU_DEVICE: u32 = 16;
@@ -71,6 +88,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         let mut description = String::from("apple-platform-version 1\n");
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
+        isp_resources(fdt, &mut description, &mut grants);
         if grants.len() + ANS_GRANTS <= dross_abi::MSG_HANDLES {
             ans_resources(fdt, &mut description, &mut grants);
         } else {
@@ -101,7 +119,9 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::audio_cutoff::resources(fdt,text,handles);
     // Before the SID2 deny: a boot that asks for playback owns SIO DART stream 2.
     super::audio_playback::resources(fdt,text,handles);
+    super::audio_jack::resources(fdt,text,handles);
     super::sio_admac_deny::resources(fdt,text,handles);
+    super::aop::resources(fdt, text, handles);
     #[cfg(feature="memory-retirement-fixture")]
     crate::memory::fixture::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
@@ -373,6 +393,74 @@ fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
     WIDE_DMA.store(true, Ordering::Release);
     COHERENT_DMA.store(true, Ordering::Release);
+}
+
+/// The camera ISP, stopped with its firmware loaded by iBoot: the coprocessor block, the page holding its
+/// mailbox and GPIO words, the PMGR page of its own power domains (isp_set*, 0x4000..0x4060), its interrupt,
+/// and its three DARTs as one group. m1n1 lists the firmware's segments and heap in /reserved-memory with
+/// the device address of each (iommu-addresses); the kernel maps those when the driver takes the group.
+fn isp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    const POWER_SYS: u64 = bootinfo::apple_pmgr::BASE + 0x438;
+    const POWER_SETS: u64 = bootinfo::apple_pmgr::BASE + 0x4000;
+    let Some(isp) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-isp"))
+        && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
+    let word = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+    let long = |bytes: &[u8]| u64::from_be_bytes(bytes.try_into().unwrap());
+    let Some(phandle) = isp.property("phandle").filter(|p| p.value.len() == 4).map(|p| word(p.value)) else { return; };
+    let mut firmware = Vec::new();
+    for node in fdt.find_node("/reserved-memory").into_iter().flat_map(|n| n.children()) {
+        let Some(addresses) = node.property("iommu-addresses").map(|p| p.value) else { continue };
+        let Some((base, size)) = node.reg().and_then(|mut r| r.next()).map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)) else { continue };
+        for entry in addresses.chunks_exact(20).filter(|e| word(&e[..4]) == phandle) {
+            let (iova, len) = (long(&entry[4..12]), long(&entry[12..]));
+            if len == 0 || len > size || (base | len | iova) % 16384 != 0 || crate::mem::overlaps_ram(base, len) {
+                crate::println!("isp: unusable firmware memory {base:#x}+{len:#x} at {iova:#x}");
+                return;
+            }
+            firmware.push((base, len, iova));
+        }
+    }
+    // Text, data and heap, contiguous from device address 0: the top is where the driver's own buffers start.
+    firmware.sort_by_key(|&(_, _, iova)| iova);
+    let mut top = 0;
+    for &(_, len, iova) in &firmware {
+        if iova != top { crate::println!("isp: firmware memory is not contiguous at {iova:#x}"); return; }
+        top += len;
+    }
+    if firmware.len() < 3 { crate::println!("isp: no firmware memory from the boot loader"); return; }
+    let mut registers = isp.reg().expect("ISP registers");
+    let coproc = registers.next().expect("ISP coprocessor");
+    let (coproc, coproc_size) = (coproc.starting_address as u64, coproc.size.unwrap_or(0) as u64);
+    let words: Vec<u64> = registers.map(|r| r.starting_address as u64).collect();
+    let page = words.first().copied().unwrap_or(0) & !0x3fff;
+    if words.len() != 3 || words.iter().any(|w| w & !0x3fff != page) { return; }
+    let iommu = isp.property("iommus").expect("ISP DARTs").value;
+    assert_eq!(iommu.len(), 24);
+    let mut streams = Vec::new();
+    let mut fault = None;
+    for cells in iommu.chunks_exact(8) {
+        let dart = fdt.find_phandle(word(&cells[..4])).expect("ISP DART phandle");
+        assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
+        streams.push((dart.reg().unwrap().next().unwrap().starting_address as u64, word(&cells[4..])));
+        let irq = interrupt_of(&dart).expect("ISP DART fault IRQ");
+        assert!(fault.is_none_or(|old| old == irq), "ISP DART fault group");
+        fault = Some(irq);
+    }
+    let Ok(group) = crate::iommu::register_isp(coproc + 0x1400044, POWER_SYS, POWER_SETS, streams, fault.unwrap(), firmware) else { return; };
+    let irq = interrupt_of(&isp).expect("ISP IRQ");
+    let platform = isp.property("apple,platform-id").map_or(0, |p| word(p.value));
+    for (name, base, size) in [("coproc", coproc, coproc_size), ("words", page, 0x4000), ("power", POWER_SETS, 0x1000)] {
+        assert!(base % 4096 == 0 && size % 4096 == 0 && size > 0 && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-isp-{name}\napple-isp-{name}-base {base}\napple-isp-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    }
+    text.push_str(&format!("@resource/apple-isp-irq\n@resource/apple-isp-dma\napple-isp-irq {irq}\napple-isp-dma {group}\n\
+apple-isp-heap-top {top}\napple-isp-platform {platform}\napple-isp-mbox {}\napple-isp-gpio {}\napple-isp-mbox2 {}\n",
+        words[0] - page, words[1] - page, words[2] - page));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+    crate::println!("isp: firmware memory to {top:#x}, DART group {group}, platform {platform}");
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.

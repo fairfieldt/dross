@@ -31,7 +31,12 @@ pub struct Served {
 impl Server {
     /// Registers `wifi/control` on the broker admin connection `services`.
     pub fn register(services: OwnedHandle) -> Result<Self, Error> {
-        let mut admin = directory::Client::new(services);
+        Self::register_with(services, false)
+    }
+    /// `resumed`: a later run of a restarted service on the same admin connection
+    /// (DRIVER-RESTART.md); the broker replaces the previous run's registration.
+    pub fn register_with(services: OwnedHandle, resumed: bool) -> Result<Self, Error> {
+        let mut admin = if resumed { directory::Client::resumed(services) } else { directory::Client::new(services) };
         let (ours, theirs) = Channel::pair().map_err(|_| Error::Unavailable)?;
         admin
             .register(

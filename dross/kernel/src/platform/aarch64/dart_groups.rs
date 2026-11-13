@@ -15,6 +15,9 @@ pub(super) enum Master {
     /// A coprocessor iBoot left running on its own tables. The domain keeps
     /// those tables and maps only inside `window`, in second-level slots it adds.
     AdoptedAsc { control: u64, window: (u64, u64) },
+    /// The camera ISP: stopped, with its DARTs unpowered until `power` (the
+    /// isp_sys PMGR word) is raised. Its firmware segments sit at device address 0.
+    Isp { control: u64, power: u64, sets: u64 },
 }
 pub(super) struct Group {
     pub(super) master: Master,
@@ -24,6 +27,8 @@ pub(super) struct Group {
     pub(super) failed: AtomicBool,
     /// Register windows (physical, length, device address) the kernel maps when the group is adopted.
     pub(super) devices: Vec<(u64, u64, u64)>,
+    /// Firmware memory outside RAM (physical, length, device address) the kernel maps when the group is taken.
+    pub(super) firmware: Vec<(u64, u64, u64)>,
 }
 pub(super) struct Registry {
     pub(super) groups: Vec<Arc<Group>>,
@@ -77,6 +82,10 @@ pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32)
 pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
     register_group(Master::Asc { control }, alloc::vec![stream], irq)
 }
+/// A stopped coprocessor with a DMA controller it powers itself: streams of one DART sharing a table.
+pub fn register_asc_streams(control: u64, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
+    register_group(Master::Asc { control }, streams, irq)
+}
 /// `devices`: register windows (physical, length, device address) the kernel maps for the coprocessor on adoption.
 pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: (u64, u64),
     devices: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
@@ -87,17 +96,27 @@ pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: 
 pub fn register_admac(power: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
     register_group(Master::Admac { power }, alloc::vec![stream], irq)
 }
+/// The camera ISP's three DARTs as one group on one table. `firmware`: the loaded
+/// firmware's segments and heap (physical, length, device address), mapped when a driver takes the group.
+/// `power` is the isp_sys PMGR word; `sets` the first of the ISP's thirteen inner power-domain words, eight bytes apart.
+pub fn register_isp(control: u64, power: u64, sets: u64, streams: Vec<(u64, u32)>, irq: u32, firmware: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
+    register_group_full(Master::Isp { control, power, sets }, streams, irq, Vec::new(), firmware)
+}
 fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
     register_group_with(master, streams, irq, Vec::new())
 }
 fn register_group_with(master: Master, streams: Vec<(u64, u32)>, irq: u32, devices: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
+    register_group_full(master, streams, irq, devices, Vec::new())
+}
+fn register_group_full(master: Master, streams: Vec<(u64, u32)>, irq: u32, devices: Vec<(u64, u64, u64)>,
+    firmware: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
     let mut r = GROUPS.lock();
     if r.sio_reserved && conflicts(&streams, irq) { return Err(Error::AccessDenied); }
     if r.pcie_reserved && conflicts_pcie(&streams, irq) { return Err(Error::AccessDenied); }
     if let Some(i) = r.groups.iter().position(|g| g.streams == streams && g.irq == irq) { return Ok(i as u64); }
     if streams.iter().any(|s| r.groups.iter().any(|g| g.streams.contains(s))) { return Err(Error::Busy); }
     let index = r.groups.len() as u64;
-    r.groups.push(Arc::new(Group { master, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false), devices }));
+    r.groups.push(Arc::new(Group { master, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false), devices, firmware }));
     Ok(index)
 }
 pub(super) fn lookup(device: u64) -> Result<Arc<Group>, Error> {

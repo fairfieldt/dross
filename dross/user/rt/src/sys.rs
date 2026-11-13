@@ -446,6 +446,12 @@ pub fn wlan_start(session:Handle)->Result<u64>{
 pub fn wlan_start_with_key(session:Handle,key:Handle)->Result<u64>{
     syscall(n::WLAN_START,[session.0 as u64,1,key.0 as u64,0,0,0])
 }
+/// Copy `length` bytes of `source` into a never-writable Memory, kept only if it is a
+/// pinned modem firmware file (abi MEM_SEAL_FIRMWARE). `authority` is the modem-start
+/// authority MSS_START takes.
+pub fn mem_seal_firmware(authority: Handle, source: Handle, length: u64) -> Result<Handle> {
+    syscall(n::MEM_SEAL_FIRMWARE, [authority.0 as u64, source.0 as u64, length, 0, 0, 0]).map(|h| Handle(h as u32))
+}
 /// One bounded modem serve step on a WLFW session: datagrams delivered to ports.
 pub fn modem_serve(session: Handle, bound_ns: u64) -> Result<u64> {
     syscall(n::MODEM_SERVE, [session.0 as u64, bound_ns, 0, 0, 0, 0])
@@ -497,6 +503,39 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
 /// The 6T's TFA9894 identity on a Running ADSP after adsp_core_state: REVISIONNUMBER.
 pub fn adsp_speaker_probe(running:Handle)->Result<u16>{
     syscall(n::ADSP_SPEAKER_PROBE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u16)
+}
+
+/// Bluetooth UART (GENI engine 6) under this process's held Bluetooth lease
+/// (from `resource/qcom-bt-power`): the kernel's inventory, pin routing and
+/// engine attach, once. Returns the result word (dross_abi UART_ATTACH).
+pub fn uart_attach(lease: Handle) -> Result<u64> {
+    syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+/// One fixed line state (0-3); returns the divider.
+pub fn uart_line(lease: Handle, state: u64) -> Result<u64> {
+    syscall(n::UART_LINE, [lease.0 as u64, state, 0, 0, 0, 0])
+}
+/// Queue up to one TX FIFO of bytes; returns the state word (bits 31:0 taken,
+/// 32 transmitter idle, 33 FIFO empty, 34 RX level, 35 CTS level, 39:36 pad
+/// levels of CTS, RTS, TX and RX).
+pub fn uart_send(lease: Handle, bytes: &[u8]) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0])
+}
+/// End an unfinished transmit (Linux's write flush); returns the UART_SEND
+/// state word.
+pub fn uart_flush(lease: Handle) -> Result<u64> {
+    syscall(n::UART_SEND, [lease.0 as u64, 0, 0, 1, 0, 0])
+}
+/// Drain received bytes into `out`; returns how many (0 when none).
+pub fn uart_recv(lease: Handle, out: &mut [u8]) -> Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    syscall(n::UART_RECV, [lease.0 as u64, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0]).map(|n| n as usize)
+}
+/// The UART error counters word (dross_abi UART_RECV with no buffer).
+pub fn uart_counters(lease: Handle) -> Result<u64> {
+    syscall(n::UART_RECV, [lease.0 as u64, 0, 0, 0, 0, 0])
 }
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
@@ -575,6 +614,13 @@ pub fn unix_mount(system: Handle, service: Handle, path: &str) -> Result<()> {
 /// The memory of a file in the Unix tree, to start as a program. Needs the system resource; Unix kernels only.
 pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
     syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+/// `unix_image` and the file's exact length (the memory is whole pages). None: the Unix server did not say.
+pub fn unix_image_len(system: Handle, path: &str) -> Result<(Handle, Option<u64>)> {
+    let mut length = 0u64;
+    let handle = syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64,
+        &mut length as *mut u64 as u64, 0, 0]).map(|h| Handle(h as u32))?;
+    Ok((handle, (length != u64::MAX).then_some(length)))
 }
 
 /// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.

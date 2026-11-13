@@ -291,22 +291,25 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
-  apple-dcpd now drives the running DCP on hallow through iBoot's display
-  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
-  streams on iBoot's tables, which sit in a carveout above the RAM it hands
-  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
-  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
-  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
-  faults. The window server's `scanout` channel uses that path, so a
-  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
-  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
-  IOMFB, needed for brightness, modes and swap completion, also works
-  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
-  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
-  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
-  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
-  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
-  no DART faults. The brightness change was accepted but not observed.
+  apple-dcpd drives the running DCP on hallow through its IOMFB endpoint, as
+  Asahi Linux does. The kernel adopts the DCP, display and PIODMA DART streams on
+  iBoot's tables, which sit in a carveout above the RAM it hands over, and maps
+  the display registers into the DCP's DART itself. Start takes about 40 ms and
+  power-on under 10 ms; the panel's one mode, 2560×1664 at 60 Hz, is set (the
+  firmware reports 8000000b and digital-out state 1: already active); swaps
+  complete at the frame (301 in 5.009 s) and iBoot's framebuffer is restored by
+  swap, with no DART faults. A backlight value in a swap is accepted but its
+  effect was not observed (no camera). Evidence:
+  `results/apple-m2/m2-dcp/probe-3g/run-1`, `mode-state-1/run-1`.
+  The window server's `scanout` channel presents through those swaps, so a
+  GPU-rendered frame is scanned out with no CPU copy: oscar-windowd-gpu on
+  Honeykrisp imports the DCP surface and presents through IOMFB for a 60 s
+  desktop session at scale 2 without faults, with IOMFB as apple-dcpd's only
+  path (`m2/dcp` b18bcba3, `confirm-b18bcba3/gpu-1`; headless start, swaps and
+  restore in `confirm-b18bcba3/headless-1`), and the standard desktop still
+  boots with apple-dcpd in it (`merge-aa4ba34c/desktop-1`).
+  iBoot's display service also drove scanout (`probe-2c/run-1`) and was removed
+  once IOMFB covered it.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -568,14 +571,47 @@ under the run's primary results.
   INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
   reset and unaffected by a latch clear. Evidence:
   `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
+- [x] Continuous protected playback and the shared audio service. Native171:
+  the recycling custody ring keeps 1,407 contiguous model-gated periods for the
+  planned 120 s (sample clock at most 168µs ahead of nominal, about 1.4 ppm),
+  then the kernel cuts AP88 4.3µs past the deadline. In a second boot a native
+  client streams through audiod v2 (stream, factory and volume-control
+  endpoints, mixed in apple-audio): speaker sense follows the system volume
+  (level 100 → woofer I/V RMS ~169/195, 46 → ~18/20, about −20 dB; mute → noise
+  floor). The user heard the tone on the speakers. Evidence:
+  `audio/continuous-native-2/`, `audio/service-native-2/`.
+- [x] An application with sound under the model, for a desktop session of
+  hours. In a daily-driver run, QuakeGL streams through the launcher's audio
+  factory (1,679+ writes). Sense RMS rises from an idle 6–9 to 51–114 at DVC
+  −20 dB and system volume 50, and every period renews. The speaker owner
+  sleeps between polls. At its nominal rate the NCO runs 1.4–2.1 ppm fast
+  against the system clock; trimmed 4.4 ppm slow it runs 2.3 ppm slow. Either
+  way the lag of each capture behind its nominal stamp drifts without bound:
+  fast, the 30 ms lead bound stops renewal after about 6 hours; slow, the
+  model's 20 ms decision budget does after about 2. The owner therefore switches
+  between the two rates to keep the lag between 1 and 4 ms. A live switch while
+  playing at volume 100 kept every renewal and raised no amplifier fault.
+  Evidence: `audio/quake-daily-b869dfc6/acceptance.json` (run
+  `daily-driver/hallow-b869dfc6-test-1/`), `audio/ratematch-native-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
-- [ ] Headphone output, jack detection/routing and volume.
+- [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3
+  0x4b does not answer: it is held in reset (nub GPIO 12, high to run), and no
+  capsule grants that pin yet. Evidence: `audio/jack-native-2/`.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
-- [ ] Internal microphone capture and the AOP/processing path.
-- [ ] Continuous playback/capture, mixing, cancellation, latency and application
-  integration. Current native audio has a finite-clip bring-up protocol.
+- [x] Internal microphone capture through the AOP. `apple-aop` holds the on-request `apple-aop` capsule (the AOP's
+  ASC, mailbox, boot-argument SRAM and its own ADMAC and DART, none shared with the speaker path), boots RTKit 12
+  and configures the three PDM microphones as Asahi's `aop_audio.rs` does. Mic run 2: iBoot leaves the AOP stopped
+  and its DART free; `aop-audio` is ready 114 ms after start; a 2 s capture is 96,000 frames of three-channel `f32`
+  at 48 kHz, RMS -68.8/-68.5/-68.7 dBFS in a quiet room with no implausible samples. The same through the broker's
+  `microphone` service (S16, 0 dropped), with `microphone/state` reading 0, 1, 0 around it; a view without the
+  microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
+  spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
+  [the owner's notes](../../user/apple-aop/README.md).
+- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
+- [ ] Capture, cancellation and latency. Playback, mixing and application
+  streams are done (above).
 
 Speaker protection is part of the hardware contract. Asahi's
 [audio documentation](https://asahilinux.org/docs/sw/audio-userspace/)
@@ -797,6 +833,15 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   on. Firmware down alone (the old radio off) saved nothing over PM_FAST
   idle. Suspend uses the same power-off (untested on hardware: needs the
   lid). Evidence `results/apple-m2/wifi-pcie/run-22.md` .. `run-25.md`.
+- [x] 30-minute soak on the standard `--wifi` desktop (`--wifi-check soak`):
+  radio off 20 s every 5 min, 5 cycles twice, rejoins 7.1-8.2 s; Wi-Fi
+  owner 37.0 MB and netd 20.1 MB resident throughout (no growth). A rejoin
+  that the AP followed with a disassociation made the link flap (stale join
+  events), fixed in 2d0512b2. HTTPS over Wi-Fi: no drops between radio and
+  netd; 6 Mbit/s from a 180 ms-away server (netd's fixed 128 KiB TCP
+  buffers), 72-90 Mbit/s
+  from a near one. Evidence `results/apple-m2/wifi-pcie/run-26.md` ..
+  `run-28.md`.
 - [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
   hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.

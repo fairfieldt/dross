@@ -11,6 +11,7 @@ pub mod native;
 pub mod nco;
 pub mod pins;
 pub mod periods;
+pub mod jack;
 pub mod probe;
 pub mod speaker;
 #[cfg(test)]
@@ -39,6 +40,12 @@ impl Bus {
             Self::I2c1 => [0x38, 0x39],
             Self::I2c3 => [0x3b, 0x3c],
         }
+    }
+    /// The CS42L84 headphone codec (16-bit register addresses) on I2C3.
+    pub const JACK_CODEC: u8 = 0x4b;
+    /// Addresses this bus may reach: its amplifiers, and on I2C3 the headphone codec.
+    pub fn admits(self, address: u8) -> bool {
+        self.addresses().contains(&address) || (self == Self::I2c3 && address == Self::JACK_CODEC)
     }
     pub const fn pins(self) -> [u16; 2] {
         match self {

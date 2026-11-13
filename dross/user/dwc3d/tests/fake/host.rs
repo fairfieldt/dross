@@ -322,6 +322,23 @@ impl World {
         text
     }
 
+    /// What a host program writing to the port sends: one OUT packet, taken over the next turns.
+    pub fn write_console(&mut self, bytes: &[u8]) {
+        let address = self.address;
+        let ep = self.con.bulk_out as usize;
+        for _ in 0..TURNS {
+            self.turn();
+            match self.fake.borrow_mut().out_token(address, ep, bytes) {
+                Token::Ack => break,
+                Token::Nak | Token::Silence => {}
+                other => panic!("console OUT answered {other:?}"),
+            }
+        }
+        for _ in 0..4 {
+            self.turn();
+        }
+    }
+
     pub fn log(&mut self, line: &str) {
         self.console.as_mut().expect("a console world").1 .0.push_back(line.as_bytes().to_vec());
     }

@@ -20,13 +20,11 @@ fn compare(actual: &[u32], expected: &[u32], tolerance: i32) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    let started = std::time::Instant::now();
     // Natively, init's `gpu` is a factory: ask it for a connection of our
     // own, as oscar-session does for windowd, and use that.
     #[cfg(target_os = "dross")]
     {
-        #[cfg(not(target_arch = "aarch64"))]
-        use dross_native_mesa as provider;
-        #[cfg(target_arch = "aarch64")]
         use dross_native_vulkan as provider;
         let mut b = provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
         for (name, handle) in b.handles.iter_mut() {
@@ -37,6 +35,7 @@ fn main() -> Result<()> {
         }
         provider::initialize(&b).map_err(anyhow::Error::msg)?;
     }
+    println!("time: driver ready {} us", started.elapsed().as_micros());
     let args: Vec<_> = std::env::args().collect();
     let value = |name: &str| {
         args.iter()
@@ -46,10 +45,17 @@ fn main() -> Result<()> {
     let library = value("--library").map(std::path::Path::new);
     let bus = value("--bus").map(|s| s.parse()).transpose()?;
     let (width, height) = (640, 480);
+    let created = std::time::Instant::now();
     let mut gpu = Renderer::new(width, height, bus, library)?;
     println!("graphics device: {}", gpu.device_name);
+    println!("time: renderer created {} us", created.elapsed().as_micros());
     gpu.check_queue_sync()?;
     println!("ok: empty submits, waiting for idle and semaphores");
+    // More commands than one driver submission takes (Honeykrisp: 64), in one vkQueueSubmit.
+    for count in [100, 200] {
+        gpu.check_command_batch(count)?;
+        println!("ok: {count} command buffers in one submission");
+    }
     let mut frame = Frame::new(width, height)?;
     let mut expected = Canvas::new(width, height).unwrap();
     // Exact solid/texture pixels exercise rasterization, fragment storage reads,
@@ -178,6 +184,24 @@ fn main() -> Result<()> {
     // the client windows close, with the same UNORM rounding as above.
     compare(gpu.render(&frame)?, server.render().pixels(), 1)?;
     println!("ok: disconnect clears window content");
+    // Frame cost: the same composed desktop, a small edit each frame, render and read back.
+    let mut times = Vec::new();
+    for round in 0..200u32 {
+        let rect = Rect::new((round % 29) as i32, 0, 8, 16);
+        let pixels = texture.pixels_mut_in(&[rect]);
+        for y in 0..16 {
+            pixels[y * 37 + rect.x as usize..y * 37 + rect.x as usize + 8].fill(0x204060 + round);
+        }
+        frame.reset();
+        server.paint(&mut frame).unwrap();
+        frame.blit(&texture, 120, 33);
+        let start = std::time::Instant::now();
+        gpu.render(&frame)?;
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    println!("time: frame median {} us p90 {} us min {} us over {} frames", times[times.len() / 2],
+             times[times.len() * 9 / 10], times[0], times.len());
     drop(gpu);
     let mut gpu = Renderer::new_rotated(width, height, bus, library)?;
     frame.reset();

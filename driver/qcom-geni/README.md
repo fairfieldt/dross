@@ -68,6 +68,19 @@ existing seat channel using `Packet::new(0, 0, Message::Input(frame))`.
 GPIO/IRQ binding, power management, a native serving process and physical
 gesture/UI acceptance remain integration work.
 
+## UART (Bluetooth, `dross/phone/plans/bluetooth.md`)
+
+`uart.rs` drives a GENI UART engine in polled FIFO mode, following Linux's
+console FIFO path. `uart::inventory` only reads. `Port::attach` refuses,
+before any write, firmware other than UART (protocol 2), FIFO disabled, DMA
+or GSI on, FIFO width other than 32 or depth outside 4-63, or an active
+transmit. `set_line` takes one of four fixed line states and the engine rate
+the owner set; a baud the rate cannot make exactly is refused (Linux accepts
+2 %, then 5 %). Every send, receive, cancel and wait is bounded by a poll
+count. Nothing writes a GCC clock, the rate generator, the DFS bank select
+`0x7c` or a pin. On the OnePlus 6 it carries the WCN3990 start-up to HCI
+ready at 3.2 Mbaud (`results/oneplus-6/bluetooth-20261112/bt-stage3-boot-10`).
+
 ## Checks
 
 From `driver/`:

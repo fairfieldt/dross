@@ -49,10 +49,10 @@ def configuration(action, button=False, load=False):
 
 
 # Kept from the hallow desktop for a headless graph: power, USB networking, SSH and the log.
-HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'native apple-usbd ', 'native apple-smc ',
-            'require smcready ', 'native powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
+HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'service apple-watchdog ', 'native apple-usbd ', 'native apple-smc ', 'service apple-smc ',
+            'require smcready ', 'native powerd ', 'service powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
             'check /usr/sbin/dropbearconvert ', 'start /usr/sbin/dropbear ', 'check /usr/bin/kmsg ',
-            'require sessiondone ', 'reboot ', 'native apple-dcpd ')
+            'require sessiondone ', 'reboot ', 'service apple-dcpd ')
 
 
 # --log keeps the writable USB data disk for a kernel log file that does not depend on the network.

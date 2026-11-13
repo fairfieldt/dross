@@ -22,11 +22,13 @@ pub struct Provider {
     instance: Option<u64>,
 }
 impl Provider {
+    /// `resumed`: a later run of powerd under init's `service` supervision, on the admin view an earlier run used.
     pub fn register(
         admin: OwnedHandle,
         deadline: Deadline,
+        resumed: bool,
     ) -> Result<Self, directory::ClientError> {
-        let mut admin = directory::Client::new(admin);
+        let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
         let (ours, theirs) = Channel::pair().map_err(directory::ClientError::NotSent)?;
         admin.register(
             NAME,

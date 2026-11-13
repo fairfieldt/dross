@@ -105,15 +105,18 @@ pub struct Identity {
     pub manufacturer: &'static str,
     pub product: &'static str,
     pub macs: Macs,
+    /// The machine's own serial number, if it has one: the serial string then, so a host can tell two of these
+    /// apart. Without one the string is the device address, which every phone shares.
+    pub serial: Option<String>,
 }
 
 impl Identity {
     pub fn new(macs: Macs) -> Identity {
-        Identity { functions: alloc::vec![Class::Ecm], manufacturer: "dross", product: "dross USB Ethernet", macs }
+        Identity { functions: alloc::vec![Class::Ecm], manufacturer: "dross", product: "dross USB Ethernet", macs, serial: None }
     }
     /// The serial console. The MACs only name it: the serial number is the device address, as for the network function.
     pub fn console(macs: Macs) -> Identity {
-        Identity { functions: alloc::vec![Class::Acm], manufacturer: "dross", product: "dross console", macs }
+        Identity { functions: alloc::vec![Class::Acm], manufacturer: "dross", product: "dross console", macs, serial: None }
     }
     /// The console at interfaces 0 and 1, as it is alone, and the network at 2 and 3.
     pub fn console_and_network(macs: Macs) -> Identity {
@@ -122,7 +125,16 @@ impl Identity {
             manufacturer: "dross",
             product: "dross console and network",
             macs,
+            serial: None,
         }
+    }
+    /// With the machine's serial number as the serial string, if it is one a descriptor can carry: 1 to 32 ASCII
+    /// letters and digits. Anything else leaves the device address there.
+    pub fn with_serial(mut self, serial: Option<&str>) -> Identity {
+        self.serial = serial
+            .filter(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .map(String::from);
+        self
     }
     pub fn product_id(&self) -> u16 {
         match self.functions.as_slice() {
@@ -198,7 +210,7 @@ impl Identity {
             0 => return Some(alloc::vec![4, 3, 0x09, 0x04]),
             STRING_MANUFACTURER => String::from(self.manufacturer),
             STRING_PRODUCT => String::from(self.product),
-            STRING_SERIAL => hex(&self.macs.device),
+            STRING_SERIAL => self.serial.clone().unwrap_or_else(|| hex(&self.macs.device)),
             STRING_MAC if self.functions.contains(&Class::Ecm) => hex(&self.macs.host),
             _ => return None,
         };
@@ -259,6 +271,21 @@ fn ecm(p: Ports) -> [u8; 71] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machines_serial_number_is_the_serial_string_and_anything_else_leaves_the_address() {
+        let text = |identity: &Identity| -> String {
+            let bytes = identity.string(STRING_SERIAL).unwrap();
+            char::decode_utf16(bytes[2..].chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]]))).map(Result::unwrap).collect()
+        };
+        let macs = || Macs::from_device(DEVICE_MAC).unwrap();
+        let address = text(&Identity::console(macs()));
+        assert_eq!(text(&Identity::console(macs()).with_serial(Some("3563e30d"))), "3563e30d");
+        assert_eq!(text(&Identity::console_and_network(macs()).with_serial(Some("26f89353"))), "26f89353");
+        for refused in [None, Some(""), Some("has space"), Some("semi;colon"), Some("0123456789012345678901234567890123")] {
+            assert_eq!(text(&Identity::console(macs()).with_serial(refused)), address, "{refused:?}");
+        }
+    }
 
     #[test]
     fn the_macs_are_locally_administered_unicast_and_distinct() {

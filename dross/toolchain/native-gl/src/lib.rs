@@ -31,7 +31,14 @@ unsafe extern "C" {
     fn dross_gl_drain(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_destroy_checked(context: *mut c_void, error: *mut RawDrainError) -> c_int;
     fn dross_gl_get_proc_address(name: *const c_char) -> Option<unsafe extern "C" fn()>;
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    fn dross_gl_set_blob_cache(
+        put: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *const c_void, std::ffi::c_long),
+        get: unsafe extern "C" fn(*const c_void, std::ffi::c_long, *mut c_void, std::ffi::c_long) -> std::ffi::c_long,
+    );
 }
+
+pub mod shader_cache;
 
 #[repr(C)]
 struct RawCreationError {

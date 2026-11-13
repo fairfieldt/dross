@@ -3,7 +3,8 @@ use super::*;
 use crate::periods::{Batch, Fifo, Layout};
 use alloc::vec::Vec;
 
-/// Owns the exact finite custody ledger. No recycle, release or DMA authority.
+/// Owns the custody ring. Releases a span once its block is copied, so the
+/// owner may republish it; it has no DMA or unmap authority itself.
 /// At most one model block is queued; chunks may be any positive whole-frame
 /// size up to the remaining aggregation capacity. Chunk boundaries are not DMA
 /// period claims. Every failure retains the ledger and closes this epoch.
@@ -70,7 +71,7 @@ impl Client {
             + (self.samples.len() / guard::CHANNELS as usize) as u64;
         let result = if self.pending.is_some() {
             Err(Error::Busy)
-        } else if self.next >= crate::periods::PERIODS || first_frame != expected {
+        } else if first_frame != expected {
             Err(Error::Sequence)
         } else if samples.is_empty()
             || samples.len() % guard::CHANNELS as usize != 0
@@ -100,6 +101,8 @@ impl Client {
             if receipt.epoch != self.session.epoch || receipt.ordinal != self.next {
                 return Err(Error::Custody);
             }
+            // The samples were copied by chunk(): the span may be recycled.
+            self.batch.release(receipt.ordinal).map_err(|_| Error::Custody)?;
             // Raw reports establish only custody, never valid I/V or timing.
             let request = self.session.request(self.next, digest(&self.samples))?;
             request.fresh(now)?;

@@ -27,8 +27,8 @@ pub const LDO_HPM: u32 = 7;
 const VOLTAGE: u32 = 0;
 const ENABLE: u32 = 4;
 const MODE: u32 = 8;
-/// clk-rpmh.c CLK_RPMH_VRM_EN_OFFSET.
-const CLOCK_ENABLE: u32 = 4;
+/// clk-rpmh.c CLK_RPMH_VRM_EN_OFFSET. Bluetooth (bt.rs) votes the same word.
+pub(crate) const CLOCK_ENABLE: u32 = 4;
 pub const COMMANDS: usize = RAILS.len() * 3 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

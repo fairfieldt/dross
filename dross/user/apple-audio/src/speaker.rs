@@ -12,6 +12,11 @@ pub const SLOTS: u32 = 8;
 pub const SLOT_BITS: u32 = 32;
 pub const BCLK_RATIO: u32 = SLOTS * SLOT_BITS;
 pub const BCLK_HZ: u32 = RATE_HZ * BCLK_RATIO;
+/// The slow NCO rate, about 4.4 ppm below nominal. Hallow's sample clock runs
+/// about 1.4-2.1 ppm fast against the system clock at nominal and 2.3 ppm slow at
+/// this rate, so the owner alternates between the two to keep each capture's lag
+/// behind its nominal stamp within a few milliseconds for any session length.
+pub const NCO_HZ: u32 = BCLK_HZ - 54;
 pub const CHANNEL: u32 = 4;
 /// Four speaker channels in slots 0..3 of the 8-slot frame (macaudio crop).
 pub const PLAYBACK_CHANNELS: u32 = 4;
@@ -181,6 +186,7 @@ pub mod admac {
         0x8000 + ch as u64 * 0x200
     }
     pub const CTL: u64 = 0x0;
+    pub const CTL_RST_RINGS: u32 = 1;
     pub const INTSTATUS1: u64 = 0x14;
     pub const INTMASK1: u64 = 0x24;
     pub const BUS_WIDTH: u64 = 0x40;
@@ -292,5 +298,21 @@ mod tests {
         let [div, inc1, inc2, _] = image.words();
         let rate = crate::nco::readback_j413(div, inc1, inc2).unwrap();
         assert_eq!(rate.floor_hz(), BCLK_HZ as u64);
+    }
+    #[test]
+    fn switching_nco_rates_live_changes_only_the_increments() {
+        let a = crate::nco::Image::for_j413_rate(BCLK_HZ).unwrap().words();
+        let b = crate::nco::Image::for_j413_rate(NCO_HZ).unwrap().words();
+        assert_eq!((a[0], a[3]), (b[0], b[3]));
+        assert_ne!((a[1], a[2]), (b[1], b[2]));
+    }
+    #[test]
+    fn nco_trim_runs_a_few_ppm_slow() {
+        let image = crate::nco::Image::for_j413_rate(NCO_HZ).unwrap();
+        let [div, inc1, inc2, _] = image.words();
+        let rate = crate::nco::readback_j413(div, inc1, inc2).unwrap();
+        assert_eq!(rate.exact_hz(), Some(NCO_HZ as u64));
+        let ppm = (BCLK_HZ - NCO_HZ) as f64 * 1e6 / BCLK_HZ as f64;
+        assert!((4.0..5.0).contains(&ppm));
     }
 }

@@ -28,6 +28,8 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--initrd', type=Path)
     parser.add_argument('--runtime', type=int, default=0, help='interactive desktop lifetime in seconds, followed by clean shutdown')
+    parser.add_argument('--open-session', action='store_true',
+                        help='a session with no end time: return once the desktop is handed off, leaving it running')
     parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--ticket', type=int, required=True)
@@ -43,7 +45,10 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
-    if args.runtime:
+    if args.open_session and (args.runtime or args.power_off or args.restart_qualification or args.urgent_low_qualification
+                              or args.agx_held_observation or args.agx_observed_reset):
+        parser.error('--open-session takes no --runtime, --power-off or qualification profile')
+    if args.runtime or args.open_session:
         if not args.initrd:
             parser.error('--runtime needs an application bundle with apple-watchdog')
         # desktop.py relocates apple-watchdog into the root archive; older bundles carry it as a module.
@@ -115,6 +120,7 @@ def main():
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
         if args.power_off and not args.runtime: raise RuntimeError('--power-off needs --runtime')
         if args.runtime: command += ['--runtime', str(args.runtime)]
+        if args.open_session: command += ['--open-session']
         if args.restart_qualification: command += ['--restart-qualification', args.restart_qualification.resolve()]
         if args.agx_observed_reset: command += ['--agx-observed-reset',args.agx_observed_reset.resolve()]
         if args.agx_held_observation: command += ['--agx-held-observation',args.agx_held_observation.resolve()]
@@ -127,6 +133,10 @@ def main():
         started = float(armed[1])
         metadata['watchdog_armed_monotonic'] = started
         metadata['preparation_seconds'] = started - preparing
+        if args.open_session:
+            metadata['open_session'] = True
+            print('Native handoff accepted; the session stays up until it is ended on the machine.', flush=True)
+            return
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
         captures = iter(()) if args.no_camera else iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
         capture_at = next(captures, None)

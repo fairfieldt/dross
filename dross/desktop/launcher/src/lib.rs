@@ -20,6 +20,8 @@ pub const WIDTH: u32 = 420;
 pub const HEIGHT: u32 = 190;
 
 const ROW_PAD: u32 = 4;
+/// What a row and the field are at least high for a finger, in the touch shell's unit (`oscar_desktop::server::TOUCH`).
+pub const TOUCH_ROW: u32 = 44;
 
 /// A program the launcher can start.
 #[derive(Clone)]
@@ -39,14 +41,24 @@ pub enum Reach {
     Assets,
     Network,
     Datagram,
+    /// Microphone capture, passed as `microphone`. Nothing has it unless its line says so.
+    Microphone,
     /// A fresh restricted renderer connection, passed as `gpu`.
     Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
+    /// Its own playback stream from the shared audio service, passed as `audio`.
+    Audio,
+    /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
+    Location,
+    /// It may turn the camera on and see its frames, through a connection passed as `camera`.
+    Camera,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `folder:NAME`, any
+/// together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing, passed alone as
+/// `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -54,24 +66,47 @@ pub struct AppLine {
     pub native: bool,
     pub size: (u32, u32),
     pub reach: Vec<Reach>,
+    /// `folder:NAME`'s NAME.
+    pub folder: Option<String>,
     pub name: String,
 }
 
-/// What a line says a program reaches. A word that isn't known, or one said twice, makes it not a line.
-fn reach(word: &str) -> Option<Vec<Reach>> {
+/// A folder name `folder:` takes: one path component, of letters, digits, `.`, `_` and `-`.
+pub fn folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What a line says a program reaches, and its folder. A word that isn't known, or one said twice, makes it not a line;
+/// so does a folder with `files`, which already holds it.
+fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
     if word == "-" {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let mut reach = Vec::new();
+    let mut folder = None;
     for name in word.split(',') {
+        if let Some(named) = name.strip_prefix("folder:") {
+            if folder.is_some() || !folder_name(named) {
+                return None;
+            }
+            folder = Some(String::from(named));
+            continue;
+        }
         let one = match name {
             "files" => Reach::Files,
             "source" => Reach::Source,
             "assets" => Reach::Assets,
             "network" => Reach::Network,
             "datagram" => Reach::Datagram,
+            "microphone" => Reach::Microphone,
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
+            "audio" => Reach::Audio,
+            "location" => Reach::Location,
             _ => return None,
         };
         if reach.contains(&one) {
@@ -79,7 +114,61 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
         }
         reach.push(one);
     }
-    Some(reach)
+    if folder.is_some() && reach.contains(&Reach::Files) {
+        return None;
+    }
+    Some((reach, folder))
+}
+
+/// One reach word, as a program started from a shell names what it asks for.
+pub fn reach_word(word: &str) -> Option<Reach> {
+    reach(word).filter(|(reach, folder)| reach.len() == 1 && folder.is_none()).map(|(mut reach, _)| reach.remove(0))
+}
+
+/// What the user says to a program asking for a reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Deny,
+    Once,
+    Always,
+}
+
+pub const PERMISSION_WIDTH: u32 = 420;
+pub const PERMISSION_HEIGHT: u32 = 120;
+
+/// The question a program started from a shell puts to the user. No button is the default: Enter in a
+/// window that just appeared must not grant anything. Escape and the close box refuse.
+pub struct Permission {
+    deny: oscar_ui::Id<oscar_ui::widgets::Button>,
+    once: oscar_ui::Id<oscar_ui::widgets::Button>,
+    always: oscar_ui::Id<oscar_ui::widgets::Button>,
+}
+impl Permission {
+    /// `command` is what the program calls itself. None for a reach the user can't be asked about.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, reach: &Reach, command: &str) -> Option<Self> {
+        use oscar_ui::widgets::{Button, Column, Label, Row};
+        let message = match reach {
+            Reach::Microphone => m::permission_microphone(command),
+            _ => return None,
+        };
+        let root = ui.root();
+        let page = ui.add(root, Column::new().padding(12).gap(12));
+        ui.add(page, Label::new(message));
+        let row = ui.add(page, Row::new().gap(8).at_end());
+        let deny = ui.add(row, Button::new(m::dont_allow()).cancel());
+        let once = ui.add(row, Button::new(m::allow_once()));
+        let always = ui.add(row, Button::new(m::allow_always()));
+        Some(Self { deny, once, always })
+    }
+    pub fn handle(&self, event: &Event) -> Option<Decision> {
+        match *event {
+            Event::Activated(id) if id == self.once => Some(Decision::Once),
+            Event::Activated(id) if id == self.always => Some(Decision::Always),
+            Event::Activated(id) if id == self.deny => Some(Decision::Deny),
+            Event::CloseRequested => Some(Decision::Deny),
+            _ => None,
+        }
+    }
 }
 
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
@@ -94,7 +183,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
     };
     let (width, height) = words.next()?.split_once('x')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    let reach = reach(words.next()?)?;
+    let (reach, folder) = reach(words.next()?)?;
     let name: Vec<&str> = words.collect();
     (!name.is_empty()).then(|| AppLine {
         command: String::from(command),
@@ -102,6 +191,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
         native,
         size,
         reach,
+        folder,
         name: name.join(" "),
     })
 }
@@ -145,6 +235,10 @@ pub struct Results {
     names: Vec<String>,
     highlighted: usize,
     row_height: u32,
+    /// The least a row is high.
+    min_row: u32,
+    /// What's above the text in a row.
+    pad: u32,
 }
 impl Results {
     fn new() -> Self {
@@ -153,6 +247,8 @@ impl Results {
             names: Vec::new(),
             highlighted: 0,
             row_height: 20,
+            min_row: 0,
+            pad: ROW_PAD,
         }
     }
     fn show(&mut self, cx: &mut Cx, names: &[String], matching: &[usize]) {
@@ -162,7 +258,9 @@ impl Results {
         for &index in matching {
             let (text, style) = cx.interface_text(size);
             let layout = text.layout(&names[index], &style, None);
-            self.row_height = cx.to_logical(layout.height()) + ROW_PAD * 2;
+            let text = cx.to_logical(layout.height());
+            self.row_height = (text + ROW_PAD * 2).max(self.min_row);
+            self.pad = (self.row_height - text) / 2;
             self.rows.push(Row { index, layout });
         }
         self.highlighted = 0;
@@ -201,7 +299,7 @@ impl Widget for Results {
             cx.text(
                 &row.layout,
                 ROW_PAD as i32 * 2,
-                y + ROW_PAD as i32,
+                y + self.pad as i32,
                 if lit { selected_ink } else { ink },
             );
         }
@@ -310,6 +408,13 @@ impl Launcher {
             Some(index) => Outcome::Launch(index),
             None => Outcome::Stay,
         }
+    }
+
+    /// Makes the field and each row tall enough for a finger. For a session with no pointer but touch.
+    pub fn finger_sized<B: Backend>(&self, ui: &mut Ui<B>) {
+        ui.set_min_size(self.field, 0, TOUCH_ROW);
+        ui.update(self.results, |results, _| results.min_row = TOUCH_ROW);
+        self.refresh(ui);
     }
 
     /// Responds to one event from `Ui::wait`.

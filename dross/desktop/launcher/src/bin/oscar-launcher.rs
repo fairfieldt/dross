@@ -3,15 +3,16 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
-//! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
+//! at once, `touch`, 1 where fingers are the only pointer, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
+//! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
-//! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
-//! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
-//! status services of its `services` view and an optional `wifi` view holding `wifi/control`.
+//! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
+//! (desktop/oscar/catalog.toml), used where nothing was shipped.
+//! See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -25,19 +26,20 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
+    shell_grant,
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY, LAUNCHER_TRAY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
+use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
 use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
@@ -46,6 +48,24 @@ use oscar_ui_native::{WindowBackend, preferences};
 
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
+
+/// The broker service behind a reach: bootstrap name, service, protocol. One table for an application's
+/// catalog line and for a program started from a shell that asks for a reach.
+fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
+    match reach {
+        Reach::Files => Some(FILES),
+        Reach::Source => Some(SOURCE),
+        Reach::Assets => Some(ASSETS),
+        Reach::Network => Some(NETWORK),
+        Reach::Datagram => Some(DATAGRAM),
+        Reach::Camera => Some(CAMERA),
+        Reach::Microphone => Some(MICROPHONE),
+        Reach::Location => Some(LOCATION),
+        Reach::Linux | Reach::Gpu | Reach::Audio => None,
+    }
+}
+/// What a program started from a shell may ask the user for.
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone];
 
 /// What it takes to start one program.
 struct Entry {
@@ -59,12 +79,20 @@ struct Entry {
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
     helper: Option<&'static str>,
+    /// It gets its own playback stream, when the launcher has the audio service.
+    audio: bool,
+    /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
+    folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
 const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
+const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
+/// Only a program whose entry names this can turn the camera on.
+const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +104,14 @@ const ENTRIES: &[Entry] = &[
     Entry {
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
-        services: &[], helper: None,
+        services: &[], helper: None, audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "gps", module: "module/oscar-gps", name: m::gps,
+        size: (340, 300), environment: Environment::Native, gpu: false,
+        services: &[LOCATION], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "terminal",
@@ -87,6 +122,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "notepad",
@@ -97,6 +134,20 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "recorder",
+        module: "module/oscar-recorder",
+        name: m::recorder,
+        size: (320, 132),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[FILES, MICROPHONE],
+        helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "six",
@@ -107,6 +158,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[SOURCE],
         helper: Some("six-run"),
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "scrawl",
@@ -117,6 +170,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "oscar chat",
@@ -127,6 +182,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "doom",
@@ -137,16 +194,22 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
+        folder: None,
     },
+    // vkQuake, native, on the Vulkan driver module the platform grants, with the player's data, saves and settings in
+    // the folder Quake of their files: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
         name: m::quake,
         size: (960, 600),
-        environment: Environment::Linux,
-        gpu: false,
+        environment: Environment::Native,
+        gpu: true,
         services: &[],
         helper: None,
+        audio: true,
+        folder: Some("Quake"),
     },
     Entry {
         command: "quake-wgpu",
@@ -157,6 +220,8 @@ const ENTRIES: &[Entry] = &[
         gpu: true,
         services: &[ASSETS, DATAGRAM],
         helper: None,
+        audio: false,
+        folder: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -169,6 +234,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: true,
+        folder: None,
     },
     Entry {
         command: "lichess",
@@ -179,6 +246,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[NETWORK],
         helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "webb3",
@@ -189,6 +258,21 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES, NETWORK],
         helper: None,
+        audio: false,
+        folder: None,
+    },
+    // Rag, the reader for the qoi Reddit service: `rag` names the server, `ca` its roots, `proxy` the tailnet.
+    Entry {
+        command: "rag",
+        module: "module/oscar-rag",
+        name: m::rag,
+        size: (960, 680),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[FILES, NETWORK],
+        helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "python",
@@ -199,6 +283,8 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[FILES],
         helper: None,
+        audio: false,
+        folder: None,
     },
     Entry {
         command: "controls",
@@ -209,6 +295,20 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
+        audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "camera",
+        module: "module/oscar-camera-view",
+        name: m::camera,
+        size: (640, 400),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[CAMERA],
+        helper: None,
+        audio: false,
+        folder: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -222,6 +322,8 @@ struct App {
     gpu: bool,
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
+    audio: bool,
+    folder: Option<String>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -234,6 +336,8 @@ impl App {
             gpu: entry.gpu,
             services: entry.services.to_vec(),
             helper: entry.helper,
+            audio: entry.audio,
+            folder: entry.folder.map(String::from),
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -253,36 +357,26 @@ impl App {
             services: line
                 .reach
                 .iter()
-                .filter_map(|reach| match reach {
-                    Reach::Files => Some(FILES),
-                    Reach::Source => Some(SOURCE),
-                    Reach::Assets => Some(ASSETS),
-                    Reach::Network => Some(NETWORK),
-                    Reach::Datagram => Some(DATAGRAM),
-                    Reach::Linux | Reach::Gpu => None,
-                })
+                .filter_map(reach_service)
                 .collect(),
             helper,
+            audio: line.reach.contains(&Reach::Audio),
+            folder: line.folder,
         }
     }
 }
-/// The taskbar's status icons: what `oscar-tray` may ask for, of what this desktop's view of the broker holds. The
-/// user's files are for the desktop's settings, such as the clock's time zone.
-const TRAY: &str = "oscar-tray";
-const TRAY_SERVICES: &[(&str, u32)] =
-    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES)];
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     pending_hot_key: bool,
+    /// Commands tapped on Home, not yet started.
+    pending_open: Vec<String>,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
-    /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
-    grants_wifi: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -292,8 +386,32 @@ struct Desktop<'a> {
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
+    /// The commands last logged as listed, so a change in the list shows in the log once.
+    listed: String,
+    /// What the list has that this machine can't run, by command.
+    hidden: String,
 }
 impl Desktop<'_> {
+    /// A fresh playback stream from the audio service's factory, or none: the
+    /// program then runs silent. Bounded by the request's own deadline.
+    fn audio_stream(&self) -> Option<Handle> {
+        use audiod::stream::{self as st, Request};
+        let factory = self.b.handle("audio")?;
+        let deadline = sys::clock() + 1_000_000_000;
+        let request = Request { op: st::STREAM_OPEN, id: 1, deadline, value: 0, flag: 0 };
+        sys::channel_write(factory, &request.encode(), &[]).ok()?;
+        let mut bytes = [0u8; st::MESSAGE_BYTES];
+        let mut handles = [Handle(0); 1];
+        let (n, count) = sys::channel_read(factory, &mut bytes, &mut handles, deadline).ok()?;
+        let status = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if n != st::MESSAGE_BYTES || count != 1 || status != 0 {
+            if count == 1 {
+                let _ = sys::close(handles[0]);
+            }
+            return None;
+        }
+        Some(handles[0])
+    }
     fn stop_requested(&mut self) -> bool {
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
@@ -424,8 +542,18 @@ impl Desktop<'_> {
             };
             let connection = match connection {
                 Ok(connection) => connection,
-                // No disk here yet: these programs run without files, and can't save.
-                Err(error) if *protocol == PROTOCOL_FILES && *service != ASSETS.1 => {
+                // No disk here yet: these programs run without files, and can't save. A machine with no network or
+                // no receiver is the same: the program starts, finds its service missing and says so itself.
+                Err(error)
+                    if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
+                        || *service == NETWORK.1
+                        || *service == LOCATION.1 =>
+                {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
+                // No camera on this machine: the program says so itself.
+                Err(error) if *protocol == PROTOCOL_CAMERA => {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
@@ -462,6 +590,23 @@ impl Desktop<'_> {
         Some(memory)
     }
 
+    /// The Vulkan driver module for a GPU program it starts, without write access: one shipped as
+    /// `bin/VERSION/NAME`, where `vulkan-driver` names it (`vulkan-honeykrisp`), so a new driver applies to the
+    /// next program started, otherwise its own granted one. None if it has neither.
+    fn vulkan_driver(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let b = self.b;
+        if let Some(name) = b.value(dross_rt::protocol::gpu::VULKAN_DRIVER)
+            .filter(|n| n.starts_with("vulkan-") && !n.contains('/'))
+            && let Some(memory) = self.shipped(name)
+        {
+            let driver = sys::dup(memory, dross_rt::protocol::gpu::DRIVER_RIGHTS);
+            let _ = sys::close(memory);
+            println!("launcher: the shipped {name}");
+            return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
+        }
+        Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
     /// A file from the `programs` service, if it's there.
     fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
         let until = || Deadline::from_now(Duration::from_secs(35));
@@ -482,10 +627,27 @@ impl Desktop<'_> {
             .ok()
     }
 
-    /// Finds out what can be started: the list on the disk, or else what's built in.
+    /// Finds out what can be started, and logs the list when it changes.
     fn refresh(&mut self) {
-        // A full image supplies its app list with the matching program modules.
-        let bundled = self.b.handle("apps").and_then(|memory| {
+        self.load();
+        let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
+        if listed != self.listed {
+            println!("launcher: lists {listed}");
+            if !self.hidden.is_empty() {
+                println!("launcher: hides {} (no GPU)", self.hidden);
+            }
+            self.listed = listed;
+        }
+    }
+
+    /// What can be started: the image's list, the list on the disk, or else what's built in.
+    fn load(&mut self) {
+        // A list shipped to the running machine (tools/ship.py --apps) comes first, so a new app shows without a new
+        // image; then the one a full image supplies with its program modules.
+        let shipped = self
+            .read_shipped("apps.conf")
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let bundled = || self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
             if size > 64 << 10 {
                 return None;
@@ -499,20 +661,16 @@ impl Desktop<'_> {
                 .ok()
                 .map(|text| String::from(text.trim_end_matches('\0')))
         });
-        if let Some(text) = bundled.or_else(|| {
-            self.read_shipped("apps.conf")
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-        }) {
-            self.available = text
+        if let Some(text) = shipped.or_else(bundled) {
+            // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
+            let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
+            let (available, hidden): (Vec<App>, Vec<App>) = text
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
-                .filter(|e| {
-                    e.command != "quake-wgpu"
-                        || self.b.value("gpu-hardware") == Some("1")
-                        || self.b.value("gpu-software") == Some("1")
-                })
-                .collect();
+                .partition(|e| e.command != "quake-wgpu" || gpu);
+            self.available = available;
+            self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -552,14 +710,13 @@ impl Desktop<'_> {
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
         let until = sys::after_ms(2000);
-        let mut reply = [0; 16];
+        let mut reply = [0; 256];
         loop {
             let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
             if nh != 0 {
                 return Err(Error::InvalidArgs);
             }
-            if &reply[..n] == LAUNCHER_HOT_KEY {
-                self.pending_hot_key = true;
+            if self.heard(&reply[..n]) {
                 continue;
             }
             if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
@@ -594,12 +751,19 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
+        if entry.audio {
+            if let Some(stream) = self.audio_stream() {
+                boot = boot.handle("audio", stream);
+            }
+        }
         for name in [
             "server",
             "server-wait",
             "proxy",
             "webb3",
             "webb3-at",
+            "rag",
+            "rag-at",
             "epoch",
             "boot-epoch",
             "open",
@@ -627,7 +791,10 @@ impl Desktop<'_> {
         }
         // The native Quake supervisor mints a separate connection for its hosted renderer.
         if graphics.fresh_connection && !graphics.native_agx {
-            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
+            boot = dross_rt::protocol::gpu::renderers(self.b, boot)?;
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.into_raw());
+            }
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -716,6 +883,36 @@ impl Desktop<'_> {
 
     /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
     /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    /// `folder`, at the root of the user's files, made if it isn't there, as a directory capability for one program:
+    /// writable where the user's files are. None without a files service, or where it can't be made or opened.
+    fn user_folder(&mut self, folder: &str) -> Option<OwnedHandle> {
+        if !oscar_launcher::folder_name(folder) {
+            return None;
+        }
+        let broker = self.services.as_mut()?;
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let opened = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                // On a read-only disk only an existing folder can be opened, and only for reading.
+                match root.create_directory(folder, until) {
+                    Ok(()) | Err(FileError::Exists) => {}
+                    Err(error) => println!("launcher: folder {folder}: {error:?}"),
+                }
+                root.open_directory_endpoint(folder, true, until)
+                    .or_else(|_| root.open_directory_endpoint(folder, false, until))
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match opened {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                println!("launcher: folder {folder}: {error}");
+                None
+            }
+        }
+    }
+
     fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
@@ -757,7 +954,12 @@ impl Desktop<'_> {
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
-        let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
+        // A shipped browser takes the place of the built-in one, as for the other programs.
+        let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
+        let image = match &shipped {
+            Some(memory) => memory.as_handle().as_raw(),
+            None => b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?,
+        };
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
             .value("run-ms", if fixture { "45000" } else { "0" })
@@ -812,6 +1014,11 @@ impl Desktop<'_> {
             let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
                 rights::DUPLICATE | rights::TRANSFER)?;
             drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                owners.push(driver);
+            }
         } else { boot = boot.value("arg", "--software"); }
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
@@ -894,7 +1101,7 @@ impl Desktop<'_> {
         // no protocol annotation is treated as a kernel Channel type check.
         let mut renderer = Vec::new();
         if graphics.native_agx {
-            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            renderer.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
             let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
             let raw = dross_rt::protocol::gpu::connect(factory)?;
             // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
@@ -902,6 +1109,21 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+            // The platform's Vulkan driver goes with the renderer (toolchain/driver-module).
+            if let Some(driver) = self.vulkan_driver()? {
+                boot = boot.handle(dross_rt::protocol::gpu::VULKAN_DRIVER, driver.as_handle().as_raw());
+                renderer.push(driver);
+            }
+        }
+        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
+        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
+        if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
+            boot = boot.handle("files", directory.as_handle().as_raw());
+            if graphics.native_agx {
+                renderer.push(directory);
+            } else {
+                let _ = directory.into_raw();
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;
@@ -987,62 +1209,6 @@ impl Desktop<'_> {
         Ok(())
     }
 
-    /// Starts the status tray, where there is one and something for it to show. It gets a view of the broker
-    /// holding only the status services this desktop has, and a private channel to the window server.
-    fn start_tray(&mut self) -> Result<(), Error> {
-        let shipped = self.shipped(TRAY);
-        let Some(image) = shipped.or(self.b.handle("module/oscar-tray")) else { return Ok(()) };
-        let result = self.run_tray(image);
-        if let Some(memory) = shipped {
-            let _ = sys::close(memory);
-        }
-        result
-    }
-    fn run_tray(&mut self, image: Handle) -> Result<(), Error> {
-        let until = || Deadline::from_now(Duration::from_secs(10));
-        let mut view = None;
-        if let Some(broker) = self.services.as_mut() {
-            let rules: Vec<_> = broker
-                .list(until())
-                .map_err(|_| Error::NoResources)?
-                .into_iter()
-                .filter(|rule| TRAY_SERVICES.iter().any(|(name, protocol)| rule.name == *name && rule.protocol == *protocol))
-                .collect();
-            if !rules.is_empty() {
-                view = broker.delegate(&rules, until()).map_err(|_| Error::NoResources)?.into_endpoint();
-            }
-        }
-        // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
-        let wifi = self.grants_wifi.take();
-        if view.is_none() && wifi.is_none() {
-            return Ok(());
-        }
-        let (ours, theirs) = sys::channel_create()?;
-        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_TRAY, &[theirs]) {
-            let _ = sys::close(ours);
-            let _ = sys::close(theirs);
-            return Err(error);
-        }
-        let mut boot = Builder::default().handle("tray", ours);
-        if let Some(view) = view {
-            boot = boot.handle("services", view.into_raw());
-        }
-        if let Some(wifi) = wifi {
-            boot = boot.handle("wifi", wifi);
-        }
-        if let Some(locale) = self.b.value("locale") {
-            boot = boot.value("locale", locale);
-        }
-        for (name, handle) in &self.b.handles {
-            if name.starts_with("file/") {
-                boot = boot.handle(name, sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?);
-            }
-        }
-        self.running.push(bootstrap::spawn(image, TRAY, boot, u64::MAX)?);
-        println!("launcher: started {TRAY}");
-        Ok(())
-    }
-
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
@@ -1061,8 +1227,129 @@ impl Desktop<'_> {
     }
 
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
+    /// Answers programs started from a shell that ask for a reach (dross_rt::shell_grant, from unixd on
+    /// `shell-grants`): by the user's standing grant, or by asking. A yes is the connection an application with
+    /// that reach in its catalog line gets, from the same view. Nothing here outlives the request: the standing
+    /// grants are in the user's files.
+    fn shell_grants(&mut self, notify: Handle) {
+        let Some(channel) = self.b.handle("shell-grants") else { return };
+        loop {
+            let mut bytes = [0u8; 160];
+            let mut handles = [Handle(0); 2];
+            let Ok((length, count)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) else { return };
+            for handle in &handles[..count] {
+                let _ = sys::close(*handle);
+            }
+            let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
+            if request.kind == shell_grant::Kind::Open {
+                let status = self.open_from_shell(&request);
+                if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let sent = match self.decide_shell(&request, notify) {
+                Some(connection) => {
+                    let handle = connection.into_raw();
+                    let sent = sys::channel_write(channel, &shell_grant::reply(request.id, 0), &[handle]);
+                    if sent.is_err() {
+                        let _ = sys::close(handle);
+                    }
+                    sent
+                }
+                None => sys::channel_write(channel, &shell_grant::reply(request.id, Error::AccessDenied as i32), &[]),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+    /// The shell's `open NAME`: starts the app by its catalog name (or program) in the user's session, with the same
+    /// grants as when it is chosen here. 0, or the Error it failed with as i32.
+    fn open_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        self.refresh();
+        let Some(entry) = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach).cloned() else {
+            println!("launcher: open {} from a shell (pid {}): no such app", request.reach, request.pid);
+            return Error::NotFound as i32;
+        };
+        println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
+        match self.start(&entry) {
+            Ok(()) => 0,
+            Err(error) => {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+                error as i32
+            }
+        }
+    }
+    fn decide_shell(&mut self, request: &shell_grant::Request, notify: Handle) -> Option<OwnedHandle> {
+        let reach = oscar_launcher::reach_word(&request.reach).filter(|reach| SHELL_REACHES.contains(reach))?;
+        let (_, service, protocol) = reach_service(&reach)?;
+        let standing = self.permissions().is_some_and(|text| shell_grant::standing::allows(&text, &request.reach));
+        if !standing {
+            let decision = self.ask(notify, &reach, &request.command).unwrap_or(Decision::Deny);
+            println!("launcher: shell program {} (pid {}) asked for {}: {decision:?}", request.command, request.pid, request.reach);
+            match decision {
+                Decision::Deny => return None,
+                Decision::Always => self.remember(&request.reach),
+                Decision::Once => {}
+            }
+        } else {
+            println!("launcher: shell program {} (pid {}) has {} by the standing grant", request.command, request.pid, request.reach);
+        }
+        let until = Deadline::from_now(Duration::from_secs(10));
+        self.services.as_mut()?.connect(service, protocol, ENDPOINT_RIGHTS, until).ok().map(|connection| connection.endpoint)
+    }
+    fn settings_files(&mut self) -> Option<Directory> {
+        let until = Deadline::from_now(Duration::from_secs(5));
+        let connection = self.services.as_mut()?.connect(FILES.1, PROTOCOL_FILES, ENDPOINT_RIGHTS, until).ok()?;
+        Directory::new(connection.endpoint).ok()
+    }
+    /// The user's standing grants file, if there is one.
+    fn permissions(&mut self) -> Option<String> {
+        let until = || Deadline::from_now(Duration::from_secs(5));
+        let mut files = self.settings_files()?;
+        let bytes = files.open(shell_grant::standing::PATH, open_flags::READ, until()).and_then(|mut file| file.read_to_end(shell_grant::standing::MAX_BYTES, until())).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+    fn remember(&mut self, reach: &str) {
+        let until = || Deadline::from_now(Duration::from_secs(5));
+        let text = shell_grant::standing::allow(&self.permissions().unwrap_or_default(), reach);
+        let saved = self.settings_files().is_some_and(|mut files| {
+            let _ = files.create_directory(shell_grant::standing::DIRECTORY, until());
+            files
+                .open(shell_grant::standing::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, until())
+                .and_then(|mut file| file.write_all(0, text.as_bytes(), until()).and_then(|()| file.sync(until())))
+                .is_ok()
+        });
+        if !saved {
+            println!("launcher: the standing grant for {reach} wasn't saved; it will be asked again");
+        }
+    }
+    /// Puts the question in a window of its own and waits for the user, a little less long than the asker does.
+    fn ask(&mut self, notify: Handle, reach: &Reach, command: &str) -> Result<Decision, BackendError> {
+        let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
+        sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs]).map_err(|_| BackendError::Disconnected)?;
+        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        let intl = Intl::new(&tags);
+        let title = intl.format(&m::permission_title());
+        let (width, height) = self.fit((PERMISSION_WIDTH, PERMISSION_HEIGHT));
+        let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
+        let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })?;
+        let Some(prompt) = Permission::build(&mut ui, reach, command) else { return Ok(Decision::Deny) };
+        let until = sys::after_ms(shell_grant::ANSWER_MS - 2000);
+        loop {
+            if self.stop_requested() || sys::clock() >= until {
+                return Ok(Decision::Deny);
+            }
+            let event = ui.wait(sys::after_ms(100))?;
+            if let Some(decision) = prompt.handle(&event) {
+                return Ok(decision);
+            }
+        }
+    }
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
         self.refresh();
+        self.publish();
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
             .map_err(|_| BackendError::Disconnected)?;
@@ -1089,6 +1376,9 @@ impl Desktop<'_> {
             programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
         }
         let mut launcher = Launcher::build(&mut ui, &programs);
+        if self.b.value("touch") == Some("1") {
+            launcher.finger_sized(&mut ui);
+        }
         loop {
             if self.stop_requested() {
                 return Ok(None);
@@ -1115,13 +1405,50 @@ impl Desktop<'_> {
         }
     }
 
-    fn hot_key_pressed(&mut self) -> bool {
-        let mut bytes = [0u8; 16];
-        let mut pressed = core::mem::take(&mut self.pending_hot_key);
-        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
-            pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
+    /// Takes in what the window server says unasked: the hot key, or a program tapped on Home.
+    fn heard(&mut self, message: &[u8]) -> bool {
+        if message == LAUNCHER_HOT_KEY {
+            self.pending_hot_key = true;
+        } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
+            && let Ok(command) = core::str::from_utf8(command)
+        {
+            // A few taps can wait behind a slow start. More than that is someone leaning on the screen.
+            if self.pending_open.len() < 4 {
+                self.pending_open.push(String::from(command));
+            }
+        } else {
+            return false;
         }
-        pressed
+        true
+    }
+
+    fn hot_key_pressed(&mut self) -> bool {
+        let mut bytes = [0u8; 256];
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            self.heard(&bytes[..n]);
+        }
+        core::mem::take(&mut self.pending_hot_key)
+    }
+
+    /// Tells the window server what Home can show: this list, which is also what the window searches.
+    fn publish(&self) {
+        let mut message = LAUNCHER_APPS.to_vec();
+        for app in &self.available {
+            message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
+        }
+        let _ = sys::channel_write(self.windowd, &message, &[]);
+    }
+
+    /// Starts, or brings forward, what was tapped on Home.
+    fn open_tapped(&mut self) {
+        for command in core::mem::take(&mut self.pending_open) {
+            let entry = self.available.iter().find(|entry| entry.command == command).cloned();
+            if let Some(entry) = entry
+                && let Err(error) = self.start(&entry)
+            {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+            }
+        }
     }
 }
 
@@ -1175,10 +1502,10 @@ fn main(bootstrap: Handle) -> i32 {
         .collect();
     let mut desktop = Desktop {
         pending_hot_key: false,
+        pending_open: Vec::new(),
         stopping: false,
         b: &b,
         grants,
-        grants_wifi: b.handle("wifi"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")
@@ -1191,12 +1518,12 @@ fn main(bootstrap: Handle) -> i32 {
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
+        listed: String::new(),
+        hidden: String::new(),
     };
     desktop.refresh();
+    desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
-    if let Err(error) = desktop.start_tray() {
-        println!("launcher: {TRAY} didn't start: {error:?}");
-    }
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
     for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
         let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();
@@ -1213,7 +1540,10 @@ fn main(bootstrap: Handle) -> i32 {
             Err(_) => break 1,
         }
         desktop.reap();
-        if !desktop.hot_key_pressed() {
+        desktop.shell_grants(notify);
+        let pressed = desktop.hot_key_pressed();
+        desktop.open_tapped();
+        if !pressed {
             continue;
         }
         match desktop.run_window(notify) {

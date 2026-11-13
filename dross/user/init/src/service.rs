@@ -1,0 +1,361 @@
+//! `service NAME ARGS...`: a native program init keeps running, so a driver or service can be replaced on a
+//! running machine without a reboot.
+//!
+//! It starts like a `native` line. When the process exits, for any reason, init starts it again with the same
+//! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
+//! unless `%shipped=PATH` (not passed on) names another; init looks at it every few seconds, and when it changes
+//! init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
+//! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
+//! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
+//! reads from `service/handoff` (dross_rt::service). `service-start` tells the program which start this is,
+//! from 1. The contract is DRIVER-RESTART.md.
+//!
+//! What a service is given must be something init can give twice: channel ends and duplicable grants. A
+//! move-only grant (`@!NAME=`) cannot belong to a service. The service's own peers see one channel that
+//! stays open across restarts. A hardware capsule (`@hardware/...=NAME`) is a channel holding one message that
+//! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
+//! duplicates of its handles, so the program reads it as before.
+use alloc::{format, string::String, vec::Vec};
+use dross_abi::rights;
+use dross_rt::{Handle, bootstrap::Builder, println, sys};
+
+/// How often the shipped file is looked at, and how long a stop request is given unless the line's `%stop-ms`
+/// (not passed on) says otherwise, up to a minute.
+const WATCH_MS: u64 = 3_000;
+pub const STOP_MS: u64 = 5_000;
+pub const MAX_STOP_MS: u64 = 60_000;
+/// A service that exits sooner than this after starting waits this long before its next start.
+const SETTLE_MS: u64 = 5_000;
+/// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
+pub const SHIPPED_DIR: &str = "/tmp/services";
+
+/// What a stopping run left for the next: the bytes after `stopped`, and its handles.
+struct Handoff {
+    bytes: Vec<u8>,
+    handles: Vec<Handle>,
+}
+impl Handoff {
+    /// A channel already holding the handoff, for the next start's `service/handoff`.
+    fn channel(self) -> Option<Handle> {
+        let (ours, theirs) = sys::channel_create().ok()?;
+        let written = sys::channel_write(ours, &self.bytes, &self.handles);
+        let _ = sys::close(ours);
+        if written.is_err() {
+            for handle in self.handles { let _ = sys::close(handle); }
+            let _ = sys::close(theirs);
+            return None;
+        }
+        Some(theirs)
+    }
+    fn discard(self) {
+        for handle in self.handles { let _ = sys::close(handle); }
+    }
+}
+
+/// The answer to a stop request, if the program gave one before `deadline`: `stopped` and a handoff.
+fn stopped(stop: Handle, deadline: u64) -> Option<Handoff> {
+    let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let (n, nh) = sys::channel_read(stop, &mut bytes, &mut handles, deadline).ok()?;
+    let handles = handles[..nh].to_vec();
+    if n < dross_rt::service::STOPPED.len() || &bytes[..dross_rt::service::STOPPED.len()] != dross_rt::service::STOPPED {
+        for handle in handles { let _ = sys::close(handle); }
+        return None;
+    }
+    bytes.truncate(n);
+    bytes.drain(..dross_rt::service::STOPPED.len());
+    Some(Handoff { bytes, handles })
+}
+
+/// A hardware capsule's message, kept to give again.
+pub struct Capsule {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// None once given away because a handle in it could not be duplicated.
+    pub handles: Option<Vec<Handle>>,
+}
+impl Capsule {
+    /// The capsule's message, read from the channel the kernel filled. None if it holds none.
+    pub fn read(name: String, channel: Handle) -> Option<Self> {
+        let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, 0).ok()?;
+        let _ = sys::close(channel);
+        bytes.truncate(n);
+        Some(Self { name, bytes, handles: Some(handles[..nh].to_vec()) })
+    }
+    /// A new capsule channel for one start.
+    fn give(&mut self, service: &str) -> Option<Handle> {
+        let kept = self.handles.as_ref()?;
+        let mut copies = Vec::with_capacity(kept.len());
+        for handle in kept {
+            match sys::dup(*handle, rights::ALL) {
+                Ok(copy) => copies.push(copy),
+                Err(error) => {
+                    for copy in copies { let _ = sys::close(copy); }
+                    println!("service {service}: capsule {} cannot be given again ({error:?}); this start gets the last of it", self.name);
+                    copies = self.handles.take()?;
+                    break;
+                }
+            }
+        }
+        Handoff { bytes: self.bytes.clone(), handles: copies }.channel()
+    }
+}
+
+pub struct Service {
+    pub name: String,
+    /// The program in the boot image, if there is one.
+    pub built_in: Option<Handle>,
+    pub shipped: Option<String>,
+    pub system: Option<Handle>,
+    pub handles: Vec<(String, Handle)>,
+    pub capsules: Vec<Capsule>,
+    /// pcid's connection, given to every run as `pci`.
+    pub pci: Option<Handle>,
+    /// How long a stop request is given before the run is ended.
+    pub stop_ms: u64,
+    /// A shipped build that failed at its start, passed over until another is shipped.
+    pub failed: Option<Build>,
+    pub values: Vec<(String, String)>,
+    pub cpu: u64,
+}
+// SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
+unsafe impl Send for Service {}
+
+/// This machine's ELF e_machine.
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = 0xb7;
+#[cfg(target_arch = "x86_64")]
+const MACHINE: u16 = 0x3e;
+#[cfg(target_arch = "riscv64")]
+const MACHINE: u16 = 0xf3;
+
+/// What tells one shipped build from another: the file's exact length and its SHA-256.
+type Build = (u64, [u8; 32]);
+
+/// A shipped file: its memory, length and SHA-256, and whether it is a 64-bit little-endian ELF executable for
+/// this machine. None: no such file.
+fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, [u8; 32], bool)> {
+    use sha2::Digest;
+    let (memory, length) = sys::unix_image_len(system?, path).ok()?;
+    let pages = sys::mem_size(memory).unwrap_or(0);
+    // The memory is whole pages; without the file's length from the Unix server, the pages are what is compared.
+    let size = length.unwrap_or(pages).min(pages);
+    let sum = sys::vm_map(memory, 0, pages.max(4096), 0, dross_abi::vm::READ).map(|at| {
+        // SAFETY: mapped just now for `pages` bytes, at least `size`.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+        let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
+            && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
+        let _ = sys::vm_unmap(at, pages.max(4096));
+        (sum, valid)
+    });
+    match sum {
+        Ok((sum, valid)) if size != 0 => Some((memory, size, sum, valid)),
+        _ => {
+            let _ = sys::close(memory);
+            None
+        }
+    }
+}
+
+impl Service {
+    /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
+    /// init's end of its stop channel and the identity of the shipped file it runs.
+    fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<Build>)> {
+        // A shipped build that is not this machine's program, or that failed at its start, is passed over until
+        // another is shipped: the built-in runs instead.
+        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
+            if valid && self.failed != Some((size, sum)) { return Some((memory, size, sum)); }
+            let _ = sys::close(memory);
+            if !valid && self.failed != Some((size, sum)) {
+                println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
+            }
+            self.failed = Some((size, sum));
+            None
+        });
+        let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
+            if let Some(handoff) = handoff { handoff.discard(); }
+            return None;
+        };
+        let (ours, theirs) = sys::channel_create().ok()?;
+        let mut boot = Builder::default().handle("service/stop", theirs);
+        let mut given = alloc::vec![theirs];
+        if let Some(channel) = handoff.and_then(Handoff::channel) {
+            given.push(channel);
+            boot = boot.handle("service/handoff", channel);
+        }
+        for (name, handle) in &self.handles {
+            match sys::dup(*handle, rights::ALL) {
+                Ok(copy) => {
+                    given.push(copy);
+                    boot = boot.handle(name, copy);
+                }
+                Err(error) => println!("service {}: handle {name} cannot be given again: {error:?}", self.name),
+            }
+        }
+        if let Some(pci) = self.pci {
+            match sys::dup(pci, rights::ALL) {
+                Ok(copy) => {
+                    given.push(copy);
+                    boot = boot.handle("pci", copy);
+                }
+                Err(error) => println!("service {}: no pcid connection for this start: {error:?}", self.name),
+            }
+        }
+        for capsule in &mut self.capsules {
+            match capsule.give(&self.name) {
+                Some(channel) => {
+                    given.push(channel);
+                    boot = boot.handle(&capsule.name, channel);
+                }
+                None => println!("service {}: no capsule {} for this start", self.name, capsule.name),
+            }
+        }
+        for (key, value) in &self.values {
+            boot = boot.value(key, value);
+        }
+        if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.name); }
+        let process = boot.value("service-start", &format!("{start}")).send().and_then(|channel| {
+            sys::spawn(image, &self.name, Some(channel), self.cpu).inspect_err(|_| { let _ = sys::close(channel); })
+        });
+        if let Some((memory, ..)) = shipped { let _ = sys::close(memory); }
+        match process {
+            Ok(process) => Some((process, ours, shipped.map(|(_, size, sum)| (size, sum)))),
+            Err(error) => {
+                println!("service {}: {error:?}", self.name);
+                if let Some((_, size, sum)) = shipped {
+                    println!("service {}: the shipped build did not start; the next start runs the built-in", self.name);
+                    self.failed = Some((size, sum));
+                }
+                for handle in given { let _ = sys::close(handle); }
+                let _ = sys::close(ours);
+                None
+            }
+        }
+    }
+
+    /// Runs the service for as long as there is a machine.
+    pub fn supervise(mut self) -> ! {
+        let pause = sys::notify_create().expect("service pause");
+        let mut starts = 0u64;
+        let mut handoff = None;
+        loop {
+            let started = sys::clock();
+            let Some((process, stop, running)) = self.launch(starts + 1, handoff.take()) else {
+                let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+                continue;
+            };
+            starts += 1;
+            if starts > 1 || running.is_some() {
+                println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
+            }
+            let code = loop {
+                match sys::process_wait(process, sys::after_ms(WATCH_MS)) {
+                    Ok(code) => break code,
+                    Err(_) => {
+                        // A file that is not a program for this machine leaves the running one alone.
+                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
+                            let _ = sys::close(memory);
+                            valid.then_some((size, sum))
+                        });
+                        // A file that has gone leaves the running program alone.
+                        if now.is_none() || now == running || now == self.failed { continue; }
+                        println!("service {}: a new program was shipped; stopping the old one", self.name);
+                        let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+                        let deadline = sys::after_ms(self.stop_ms);
+                        // A program with state to keep answers before it exits; one without just exits.
+                        handoff = stopped(stop, deadline);
+                        if let Some(state) = &handoff {
+                            println!("service {}: stopped with a handoff of {} bytes and {} handles", self.name, state.bytes.len(), state.handles.len());
+                        }
+                        break match sys::process_wait(process, deadline) {
+                            Ok(code) => code,
+                            Err(_) => {
+                                println!("service {}: did not stop when asked; ending it", self.name);
+                                let _ = sys::process_terminate(process, -9);
+                                sys::process_wait(process, sys::after_ms(STOP_MS)).unwrap_or(-9)
+                            }
+                        };
+                    }
+                }
+            };
+            let _ = sys::close(stop);
+            println!("service {}: exited with {code}", self.name);
+            // A shipped build that fails as soon as it starts is not used again until another is shipped.
+            if running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+                println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
+                self.failed = running;
+            }
+            // Without a handoff the next run starts its devices afresh: pcid turns off their bus mastering and
+            // interrupts and frees their domains first. With one, they stay as the run left them.
+            if handoff.is_none() { self.release_pci(process); }
+            let _ = sys::close(process);
+            if sys::clock() - started < SETTLE_MS * 1_000_000 {
+                let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+            }
+        }
+    }
+}
+
+impl Service {
+    /// Asks pcid to release every PCI function the exited run `process` owned (pcid op RELEASE_ALL).
+    fn release_pci(&self, process: Handle) {
+        use dross_rt::pci::{Request, op};
+        let Some(pci) = self.pci else { return };
+        let mut reply = [0u8; 64];
+        let mut handles = [Handle(0); 4];
+        // Replies carry no request ID: drop any the run left unread.
+        while let Ok((_, n)) = sys::channel_read(pci, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..n] { let _ = sys::close(handle); }
+        }
+        let Ok(proof) = sys::dup(process, rights::WAIT | rights::TRANSFER) else { return };
+        let request = Request { op: op::RELEASE_ALL, ..Default::default() }.encode();
+        if sys::channel_write(pci, &request, &[proof]).is_err() {
+            let _ = sys::close(proof);
+            println!("service {}: pcid did not take the release", self.name);
+            return;
+        }
+        let deadline = sys::after_ms(2_000);
+        loop {
+            match sys::channel_read(pci, &mut reply, &mut handles, deadline) {
+                Ok((n, nh)) => {
+                    for &handle in &handles[..nh] { let _ = sys::close(handle); }
+                    if n < 16 { continue; }
+                    let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
+                    let value = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+                    if status == 0 && value >> 32 != op::RELEASED >> 32 { continue; }
+                    match status {
+                        0 => println!("service {}: pcid released {} functions", self.name, value & 0xffff_ffff),
+                        _ => println!("service {}: pcid keeps a function quarantined ({status})", self.name),
+                    }
+                    return;
+                }
+                Err(error) => {
+                    println!("service {}: no answer from pcid to the release: {error:?}", self.name);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Starts supervising a service on a thread of its own. False if it cannot.
+pub fn start(service: Service) -> bool {
+    if service.built_in.is_none() && service.shipped.is_none() {
+        println!("init.conf: service {}: no program", service.name);
+        return false;
+    }
+    let name = format!("{}", service.name);
+    match dross_rt::thread::spawn(u64::MAX, move || service.supervise()) {
+        Ok(thread) => {
+            let _ = sys::close(thread);
+            true
+        }
+        Err(error) => {
+            println!("init.conf: service {name}: {error:?}");
+            false
+        }
+    }
+}

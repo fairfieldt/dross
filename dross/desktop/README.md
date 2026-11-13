@@ -50,12 +50,16 @@ on the right in local time (or `--:--` when unavailable): `core/src/timezone.rs`
 that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
 trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
 
-`tray/` is the tray: `oscar-tray`, which the launcher starts where its image is present. It draws a Wi-Fi icon from
+`tray/` is the tray: `oscar-tray`, which init runs as a `service` line (user/init/src/service.rs) with the window
+server's `tray` channel, a broker view of its own (`%rules/tray`), and where a machine has them a `wifi` view and the
+audio `volume` endpoint. `ship.py --restart oscar-tray` replaces it on a running desktop. It draws a Wi-Fi icon from
 `wifi/control`, a battery icon from powerd's `power` and a wired-network icon from netd's `NETWORK_LINKS`, each only
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
 server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
-Icon number 30 is kept for volume. A press on the clock lists the time zones; the one set is shown at once and kept
+Icon number 30 is the system volume, where the launcher was given the audio service's control endpoint as `volume`: a
+slider and a mute box, and no icon once that endpoint closes. 36 is the microphone, drawn only while `microphone/state` says a program is capturing (it carries a count,
+never audio; no panel). 34 is kept for the camera while in use. A press on the clock lists the time zones; the one set is shown at once and kept
 as `timezone NAME` in `.oscar/settings` in the user's files, where the tray reads it at the next start. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
@@ -285,7 +289,7 @@ The boot image holds only the kernel and what reaches the disk and the network. 
 ```sh
 tools/ship.py oscar-scrawl             # builds it and copies it over SSH
 tools/ship.py oscar-scrawl --rollback  # back to the one before
-tools/ship.py --apps                   # the list of programs, oscar/apps.conf
+tools/ship.py --apps                   # the list of programs, from oscar/catalog.toml
 tools/ship.py --system indite          # all of the desktop: programs, fonts, configuration
 tools/boot-image.py indite OUT         # the boot image, for what's left
 tools/ship.py --tools                  # what linux/selfhost/fetch.py's tars hold that the disk lacks, replacing nothing; listed in /oscar/tools-added.txt
@@ -302,8 +306,9 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
-A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. Its line says what it reaches
-through the broker: `files`, `source` (where code is, for an editor), `network`, `linux` (a helper that starts Linux programs), any of them together as `files,network`, or `-`. A change to the window protocol
+A new program needs an entry in `oscar/catalog.toml` and a recipe in `tools/app_catalog.py`, and no new launcher: every platform's
+image and `tools/ship.py` take it from there ([APPS.md](APPS.md)). Its `reach` says what it reaches through the broker: `files`,
+`source` (where code is, for an editor), `network`, `linux` (a helper that starts Linux programs), any of them together, or none. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
 
 A root with Rust on it (`../linux/selfhost`) can build a program on the machine, in the terminal, and ship it to itself:

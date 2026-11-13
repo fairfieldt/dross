@@ -435,14 +435,9 @@ impl Renderer {
                 None => ash::Entry::load()?,
             }
         };
-        #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
+        #[cfg(target_os = "dross")]
         let entry = {
-            ensure!(library.is_none(), "native compositor uses static RADV");
-            dross_native_mesa::entry()
-        };
-        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-        let entry = {
-            ensure!(library.is_none(), "native compositor requires its build-selected provider");
+            ensure!(library.is_none(), "native Vulkan uses the driver the platform grants");
             dross_native_vulkan::entry().map_err(anyhow::Error::msg)?
         };
         let mut extensions = Vec::new();
@@ -1054,6 +1049,54 @@ impl Renderer {
                 self.poisoned = true;
             } else {
                 d.destroy_semaphore(semaphore, None);
+            }
+            result
+        }
+    }
+    /// Submits `count` command buffers in one queue submission, each filling its own word of the readback buffer,
+    /// and checks every word: a driver that splits a large submission must still run and complete all of it.
+    pub fn check_command_batch(&mut self, count: u32) -> Result<()> {
+        self.drain()?;
+        ensure!(count > 0 && u64::from(count) * 4 <= self.readback.bytes, "command batch larger than the readback buffer");
+        let words = self.readback.mapped.cast::<u32>();
+        // SAFETY: the readback mapping holds at least `count` words and no GPU work is in flight.
+        unsafe { std::ptr::write_bytes(words, 0, count as usize) };
+        let d = &self.device;
+        // SAFETY: objects of this device; nothing else uses its queue, pool or fence while this runs.
+        unsafe {
+            let buffers = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(count),
+            )?;
+            let result = (|| -> Result<()> {
+                for (i, &cb) in buffers.iter().enumerate() {
+                    d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+                    d.cmd_fill_buffer(cb, self.readback.handle, i as u64 * 4, 4, 0x5a00_0000 | i as u32);
+                    d.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                        &[],
+                        &[],
+                    );
+                    d.end_command_buffer(cb)?;
+                }
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], self.fence)
+                    .context("batched submit")?;
+                d.wait_for_fences(&[self.fence], true, WAIT_NS).context("batched submit: fence")?;
+                d.reset_fences(&[self.fence])?;
+                for i in 0..count {
+                    let word = words.add(i as usize).read_volatile();
+                    ensure!(word == 0x5a00_0000 | i, "command {i} of {count}: {word:#010x}");
+                }
+                Ok(())
+            })();
+            match &result {
+                Ok(()) => d.free_command_buffers(self.pool, &buffers),
+                Err(_) => self.poisoned = true,
             }
             result
         }

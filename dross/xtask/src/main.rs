@@ -24,10 +24,18 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
            --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
            --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
-           internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
-           composes on the GPU, through DCP's scanout with --dcp (adds --agx)
+           internal display service, --mic for the internal microphones' capture service, --mic-check [MS] to
+           also measure them at startup); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
+           composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
+           at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake).
+           With the AGX owner, Quake is the native vkQuake on the GPU (desktop/gpu/build-m2.py --quake);
+           --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
+           the service, or --camera-test SETTINGS for a capture by the driver alone
 
-  --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
+  --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
+
+Every desktop's apps come from desktop/oscar/catalog.toml; desktop/tools/app_catalog.py check fails an image that
+differs from it (desktop/APPS.md).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,6 +59,8 @@ struct Options {
     browser: Option<PathBuf>,
     browser_roots: Option<PathBuf>,
     gpu_compositor: bool,
+    gpu_check: bool,
+    quake_timedemo: bool,
     test: bool,
     rest: Vec<String>,
 }
@@ -58,7 +68,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, test: false,
+                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -79,6 +89,16 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "--gpu-compositor" => {
                 o.gpu_compositor = true;
+                i += 1;
+                continue;
+            }
+            "--gpu-check" => {
+                o.gpu_check = true;
+                i += 1;
+                continue;
+            }
+            "--quake-timedemo" => {
+                o.quake_timedemo = true;
                 i += 1;
                 continue;
             }
@@ -194,6 +214,12 @@ fn run(args: &[String]) -> Result<()> {
     // ends, a process's bootstrap message, the broker's seed. Fail here rather than on the machine.
     let out = b.o.out.display().to_string();
     b.run("python3", &["user/init/tools/init_conf_check.py", &out], &[])?;
+    // Every desktop carries the one app catalog's apps (desktop/oscar/catalog.toml), no more and no fewer, except
+    // where the catalog records why.
+    if desktop_image(&b.o) {
+        let platform = b.o.platform.clone();
+        b.run("python3", &["desktop/tools/app_catalog.py", "check", &platform, &out], &[])?;
+    }
     let mut files = BTreeMap::new();
     for path in &artifacts {
         let name = path.strip_prefix(&b.o.out).unwrap_or(path).display().to_string();
@@ -204,6 +230,16 @@ fn run(args: &[String]) -> Result<()> {
     fs::write(b.o.out.join("image.json"), serde_json::to_string_pretty(&record).unwrap() + "\n").map_err(|e| e.to_string())?;
     println!("{}", serde_json::to_string_pretty(&record).unwrap());
     Ok(())
+}
+
+/// Whether this build is a desktop, rather than a GPU check or a benchmark image with no launcher.
+fn desktop_image(o: &Options) -> bool {
+    let checks = ["--check", "--full-check", "--bench", "--s3-cycles"];
+    match o.platform.as_str() {
+        "indite" | "deck" => !o.rest.iter().any(|a| checks.contains(&a.as_str())),
+        "five" | "aarch64" | "hallow" => true,
+        _ => false,
+    }
 }
 
 fn sha256(path: &Path) -> Result<String> {
@@ -329,22 +365,39 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let (base, desktop) = (work.join("base").display().to_string(), work.join("desktop").display().to_string());
     let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
-    let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--out".into(), base.clone(), "--source-sha".into(), source.clone()];
+    let mut desktop_args = vec!["aarch64/build-desktop.py".to_string(), "--platform".into(), "hallow".into(), "--out".into(), base.clone(),
+                                "--source-sha".into(), source.clone()];
     match (&b.o.browser, &b.o.browser_roots) {
         (Some(browser), Some(roots)) => desktop_args.extend(["--browser".into(), browser.display().to_string(),
                                                              "--browser-roots".into(), roots.display().to_string()]),
         (None, None) => {}
         _ => return Err("--browser and --browser-roots go together".into()),
     }
+    if b.o.quake_timedemo {
+        desktop_args.push("--quake-timedemo".into());
+    }
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
                         "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
-    if b.o.gpu_compositor {
-        // Honeykrisp and the compositor, built in this checkout; the GPU compositor needs the AGX owner.
-        b.run("python3", &["desktop/gpu/build-m2.py"], &[])?;
-        let compositor = b.root.join("toolchain/target/build/aarch64-unknown-dross/release/oscar-windowd-gpu");
-        args.extend(["--windowd-gpu".into(), compositor.display().to_string()]);
+    if b.o.gpu_compositor || b.o.gpu_check || b.o.rest.iter().any(|a| a == "--agx") {
+        // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout; all
+        // need the AGX owner. With it, the launcher's Quake is the native vkQuake on the GPU, not QuakeGL on softpipe.
+        b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
+        let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
+        let module = b.root.join("toolchain/target/modules/aarch64/vulkan-honeykrisp");
+        args.extend(["--vulkan-driver".into(), module.display().to_string()]);
+        if b.o.gpu_compositor {
+            args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
+        }
+        if b.o.gpu_check {
+            args.extend(["--vkcheck".into(), built.join("oscar-vkcheck").display().to_string()]);
+        }
+        args.extend(["--quake".into(), built.join("oscar-quake").display().to_string()]);
+        if b.o.quake_timedemo {
+            // The native Quake's data is the user's own folder, not the image's autoexec.cfg: the launcher tells it.
+            args.extend(["--quake-demo".into(), "demo1".into()]);
+        }
         if !b.o.rest.iter().any(|a| a == "--agx") {
             args.push("--agx".into());
         }

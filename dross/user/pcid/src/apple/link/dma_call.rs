@@ -83,7 +83,10 @@ impl<C: Calls> Caller<C> {
         self.domain = Some(self.calls.create(self.authority.as_ref().unwrap())?);
         // OBJECT_INFO kind0 is the legacy generic label; it is not type proof.
         // The actual CREATE result and subsequent kernel MAP establish type.
-        if self.calls.domain_info(self.domain.as_ref().unwrap())? != [0, 0xb, 0, 0, 0, 0] {
+        // READ|WRITE|MAP, and TRANSFER so a restarting service can hand the domain to its
+        // next run (kernel d7b8458a); nothing else.
+        let info = self.calls.domain_info(self.domain.as_ref().unwrap())?;
+        if info != [0, 0xb, 0, 0, 0, 0] && info != [0, 0xb | 0x10, 0, 0, 0, 0] {
             return Err(Error::AccessDenied);
         }
         self.state = State::Created;
@@ -122,6 +125,10 @@ impl<C: Calls> Drop for Caller<C> {
 impl Caller<Syscalls> {
     /// One further owned contiguous region at `iova`, after the fixed probe map
     /// and before any endpoint bus mastering.
+    /// The domain, to hand to the next run of the service (DRIVER-RESTART.md).
+    pub fn take_domain(&mut self) -> Option<OwnedHandle> {
+        self.domain.take()
+    }
     pub fn map_extra(&mut self, memory: &Memory, length: u64, iova: u64) -> Result<(), Error> {
         if self.state != State::Mapped {
             return Err(Error::Busy);

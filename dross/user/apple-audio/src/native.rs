@@ -8,6 +8,7 @@ use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 #[path = "lease.rs"]
 mod lease;
+pub use lease::Service;
 
 pub struct DeviceRegisters {
     base: u64,
@@ -209,6 +210,8 @@ pub struct Owner {
     pinctrl_view: u64,
     power: apple_pmgr::client::Client,
     controllers: [i2c::Controller<DeviceRegisters>; 2],
+    /// The nub pin controller page with the headphone codec's reset (pin 12).
+    jack_view: Option<u64>,
 }
 impl Owner {
     pub fn from_bootstrap(boot: &Bootstrap) -> Result<Self, Error> {
@@ -276,6 +279,7 @@ impl Owner {
             pinctrl_view,
             power,
             controllers,
+            jack_view: None,
         })
     }
     fn pin_snapshot(&mut self) -> Result<pins::Snapshot, ()> {
@@ -488,6 +492,10 @@ impl Owner {
                 dross_rt::println!("audio-muted: {bus:?} initialization failed {e:?}");
                 continue;
             }
+            // Read-only, and before the amplifiers: a NACK poisons the bus.
+            if bus == Bus::I2c3 && !self.jack_probe(index) {
+                continue;
+            }
             for address in bus.addresses() {
                 let result = probe::codec(&mut self.controllers[index], address);
                 dross_rt::println!(
@@ -512,6 +520,51 @@ impl Owner {
         }
         dross_rt::println!("audio-muted: reads done +{}ns", sys::clock() - high);
         self.await_cutoff(cutoff, epoch, deadline, &show)
+    }
+    /// Map the `hardware/apple-audio-jack` capsule: the nub pin page holding the
+    /// headphone codec's reset.
+    pub fn attach_jack(&mut self, descriptor: Handle) -> Result<(), Error> {
+        let d = Bootstrap::read(descriptor)?;
+        if d.value("profile") != Some("j413-jack-reset-v1")
+            || d.value_u64("base") != Some(0x23d1f0000)
+            || d.value_u64("size") != Some(4096)
+            || d.value_u64("pin") != Some(12)
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let memory = sys::mem_physical(d.handle("nub").ok_or(Error::AccessDenied)?, 0x23d1f0000, 4096)?;
+        self.jack_view = Some(sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE)?);
+        Ok(())
+    }
+    /// Drive the headphone codec's reset high (released), then wait its 3 ms
+    /// boot time. Returns the pin register before and after.
+    fn release_jack_reset(&mut self) -> Option<(u32, u32)> {
+        let pin = self.jack_view? + crate::jack::RESET_PIN_OFFSET;
+        io::device_fence();
+        let before = io::read32(pin);
+        if !crate::jack::reset_released(before) {
+            io::write32(pin, crate::jack::released(before));
+        }
+        io::device_fence();
+        let after = io::read32(pin);
+        sleep(4);
+        Some((before, after))
+    }
+    /// The CS42L84 headphone codec: its reset released (when the capsule is
+    /// here), its ID, then tip sense. False if the bus is now poisoned.
+    fn jack_probe(&mut self, index: usize) -> bool {
+        let reset = self.release_jack_reset();
+        dross_rt::println!("audio: headphone codec reset pin before/after {reset:x?}");
+        let result = crate::jack::identify(&mut self.controllers[index]);
+        dross_rt::println!("audio: headphone codec {:#04x} identity {result:x?}", crate::jack::ADDRESS);
+        if result.is_ok() {
+            let observed = crate::jack::observe(&mut self.controllers[index]);
+            dross_rt::println!("audio: headphone plug status/tip-sense/tip-sense2/block-en3 as found {observed:x?}");
+            let set = crate::jack::setup_tip_sense(&mut self.controllers[index]);
+            let tip = set.as_ref().ok().map(|v| crate::jack::tip(v[0]));
+            dross_rt::println!("audio: headphone tip sense on {set:x?}; tip plugged {tip:?}");
+        }
+        !self.controllers[index].poisoned()
     }
     /// Watch AP88 through the read-only pin view until the kernel's deadline
     /// cut drives it low. REVOKE only if it is still high 50 ms past due.

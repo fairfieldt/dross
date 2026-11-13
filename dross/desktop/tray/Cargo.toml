@@ -16,6 +16,7 @@ oscar-text = { path = "../text" }
 oscar-desktop = { path = "../core" }
 oscar-wifi-control = { path = "../../user/wifi-control" }
 powerd = { path = "../../user/powerd", default-features = false }
+audiod = { path = "../../user/audiod" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
@@ -27,6 +28,20 @@ oscar-msgc = { path = "../msgc" }
 [[bin]]
 name = "oscar-tray"
 path = "src/bin/oscar-tray.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "tray-mic-fake"
+path = "src/bin/tray-mic-fake.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "tray-volume-fake"
+path = "src/bin/tray-volume-fake.rs"
 required-features = ["native"]
 test = false
 bench = false

@@ -74,6 +74,11 @@ impl<B: Bus> AppleBackend<B> {
         match pcie::join(self.dev()?, ssid.as_bytes(), security, ap.as_ref(), 20_000_000_000) {
             Ok(pcie::Joined::Authorized) => {
                 println!("apple-pcie-link: Wi-Fi join authorized");
+                // The join read these, including the previous association's disassociation;
+                // left queued, follow_events took them for a loss of this one (run 27).
+                if let Some(d) = self.device.as_mut() {
+                    d.events.clear();
+                }
                 self.joined = Some(Joined { id, bssid, ssid, frequency, signal });
                 Ok(())
             }
@@ -84,15 +89,21 @@ impl<B: Bus> AppleBackend<B> {
             }
         }
     }
-    /// Notice a lost association from firmware events.
+    /// Notice a lost association from firmware events: the last link event
+    /// decides, so a loss followed by a link-up in the same batch is no loss.
     fn follow_events(&mut self) {
         let Some(device) = self.device.as_mut() else { return };
+        let mut lost = None;
         for e in core::mem::take(&mut device.events) {
-            let lost = matches!(e.kind, 5 | 6 | 11 | 12) || (e.kind == 16 && e.flags & 1 == 0);
-            if lost && self.joined.is_some() {
-                println!("apple-pcie-link: Wi-Fi link lost (event {} reason {})", e.kind, e.reason);
-                self.joined = None;
+            if matches!(e.kind, 5 | 6 | 11 | 12) || (e.kind == 16 && e.flags & 1 == 0) {
+                lost = Some(e);
+            } else if e.kind == 16 && e.flags & 1 != 0 {
+                lost = None;
             }
+        }
+        if let (Some(e), true) = (lost, self.joined.is_some()) {
+            println!("apple-pcie-link: Wi-Fi link lost (event {} reason {})", e.kind, e.reason);
+            self.joined = None;
         }
     }
 }
@@ -173,8 +184,9 @@ pub(super) struct Store {
     broker: Option<directory::Client>,
 }
 impl Store {
-    pub fn new(view: Option<OwnedHandle>) -> Self {
-        Self { broker: view.map(directory::Client::new) }
+    /// `resumed`: a later run of the service on the same view, whose request IDs continue.
+    pub fn new(view: Option<OwnedHandle>, resumed: bool) -> Self {
+        Self { broker: view.map(if resumed { directory::Client::resumed } else { directory::Client::new }) }
     }
     fn directory(&mut self) -> Result<Directory, alloc::string::String> {
         let broker = self.broker.as_mut().ok_or("no store")?;
@@ -249,7 +261,7 @@ pub(super) struct Wake {
 }
 impl Wake {
     /// Binds the MSI if granted; without it (or if binding fails) the service polls every 2 ms.
-    pub fn new(resource: Option<OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
+    pub fn new(resource: Option<&OwnedHandle>, oeth: Option<&OwnedHandle>, power: Option<&OwnedHandle>) -> Self {
         let mut wake = Self { events: None, notification: None, irq: None, interrupts: 0 };
         let Some(resource) = resource else { return wake };
         let bound = (|| -> sys::Result<()> {
@@ -301,6 +313,9 @@ impl Wake {
 /// and drops the rail; on retrains the link, restores the functions and
 /// starts the firmware again.
 pub(super) trait Chip<B: Bus> {
+    /// Init asked this run to stop (DRIVER-RESTART.md): power the chip off,
+    /// hand the SoC side to the next run on `stop`, and exit.
+    fn retire(&mut self, device: Option<pcie::Device<B>>, stop: Handle) -> !;
     /// Another function (Bluetooth) needs the chip powered.
     fn shared(&self) -> bool;
     fn power_off(&mut self, device: pcie::Device<B>) -> Result<(), alloc::string::String>;
@@ -392,6 +407,7 @@ pub(super) fn run<B: Bus>(
     mut wake: Wake,
     mut power: Option<OwnedHandle>,
     mut chip: impl Chip<B>,
+    stop: Option<OwnedHandle>,
 ) -> ! {
     let mut suspended = false;
     // Set when powering on failed; cleared by the next radio off.
@@ -403,6 +419,8 @@ pub(super) fn run<B: Bus>(
     let mut bytes = alloc::vec![0u8; oscar_ethernet::MAX_PACKET];
     let mut handles = [Handle(0); 4];
     let (mut rx, mut tx, mut report) = (0u64, 0u64, sys::clock());
+    // Frames lost between the radio and netd: RX when the OETH channel is full, TX when the firmware refuses one.
+    let (mut rx_dropped, mut tx_dropped, mut tx_peak) = (0u64, 0u64, 0usize);
     let mut store_seen = false;
     loop {
         let mut busy = false;
@@ -414,6 +432,20 @@ pub(super) fn run<B: Bus>(
                     Ok(()) => println!("apple-pcie-link: Wi-Fi saved networks written"),
                     Err(e) => println!("apple-pcie-link: Wi-Fi saved networks not written: {e}"),
                 }
+            }
+        }
+        // Init's stop request: quiesce and hand over (four bytes, as dross_rt::service reads it).
+        if let Some(stop) = &stop {
+            if matches!(sys::channel_read(stop.as_handle().as_raw(), &mut [0u8; 8], &mut [], 0), Ok((4, 0))) {
+                println!("apple-pcie-link: Wi-Fi stop requested");
+                // netd marks link 2 down while no run serves it; the next run says Info and Link again.
+                if let Some(raw) = raw {
+                    let _ = sys::channel_write(raw, &encode(Packet::Link(OLink { up: false, mbps: 0 })).unwrap(), &[]);
+                }
+                let backend = controller.backend_mut();
+                let device = backend.device.take();
+                backend.joined = None;
+                chip.retire(device, stop.as_handle().as_raw());
             }
         }
         if let Some(channel) = &power {
@@ -512,8 +544,12 @@ pub(super) fn run<B: Bus>(
             }
             let frames = backend.device.as_mut().map(|d| core::mem::take(&mut d.rx_frames)).unwrap_or_default();
             for frame in frames {
-                if up && sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]).is_ok() {
-                    rx += 1;
+                if up {
+                    if sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]).is_ok() {
+                        rx += 1;
+                    } else {
+                        rx_dropped += 1;
+                    }
                 }
             }
             for _ in 0..32 {
@@ -524,8 +560,14 @@ pub(super) fn run<B: Bus>(
                         }
                         if let Ok(Packet::Frame(frame)) = decode(&bytes[..n]) {
                             busy = true;
-                            if up && backend.device.as_mut().is_some_and(|d| d.send(frame).is_ok()) {
-                                tx += 1;
+                            if up {
+                                match backend.device.as_mut().map(|d| (d.send(frame).is_ok(), d.tx_in_flight())) {
+                                    Some((true, in_flight)) => {
+                                        tx += 1;
+                                        tx_peak = tx_peak.max(in_flight);
+                                    }
+                                    _ => tx_dropped += 1,
+                                }
                             }
                         }
                     }
@@ -544,7 +586,8 @@ pub(super) fn run<B: Bus>(
                 d.console();
                 d.tx_status_errors
             });
-            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} rx_dropped={rx_dropped} tx_dropped={tx_dropped} tx_in_flight_peak={tx_peak} tx_errors={errors:?} interrupts={}", wake.interrupts);
+            tx_peak = 0;
         }
         if !busy {
             wake.wait(ROUND_NS);
