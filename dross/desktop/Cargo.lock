@@ -1642,7 +1642,9 @@ name = "oscar-quake"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "miniz_oxide 0.8.9",
  "oscar-desktop",
