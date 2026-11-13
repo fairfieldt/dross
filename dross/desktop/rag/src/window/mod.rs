@@ -11,7 +11,7 @@ use crate::{
     model::{self, Model, Target, View},
     net::Job,
     reddit::{self, Link},
-    request::{Answer, CommentSort, Failure, Reply, Request, Sort, Top, Vote},
+    request::{Answer, CommentSort, Failure, Reply, Request, SearchSort, Sort, Top, Vote},
     rows, thread_doc,
 };
 use alloc::{
@@ -27,11 +27,13 @@ use oscar_text::{Align, Family, Style, TextSystem, Truncate, clean};
 use oscar_ui::{
     AnyId, Backend, Event, Id, Key, Mods, Relation, Theme, Ui,
     widgets::{
-        Activated, Block, Column, Document, DocumentPlace, Frame, Label, List as Pane, MenuBar,
-        MenuEntry, MenuItem, Row, Scroll, Section, Select, Split, open_context_menu,
+        Activated, Block, Button, Column, Document, DocumentPlace, Frame, Label, List as Pane,
+        MenuBar, MenuEntry, MenuItem, Row, Scroll, Section, Select, Split, TextArea,
+        open_context_menu,
     },
 };
 
+pub mod find;
 pub mod go_to;
 pub mod keys;
 pub mod menus;
@@ -79,6 +81,26 @@ const SORTS: [CommentSort; 6] = [
     CommentSort::Controversial,
     CommentSort::QandA,
 ];
+/// A search sort said in the language being used (1.10).
+fn search_words(intl: &Intl, by: SearchSort) -> String {
+    intl.format(&match by {
+        SearchSort::Relevance => m::search_relevance(),
+        SearchSort::Hot => m::sort_hot(),
+        SearchSort::New => m::sort_new(),
+        SearchSort::Top => m::sort_top(),
+        SearchSort::Comments => m::search_most_comments(),
+    })
+}
+
+/// What the search row's sort offers (1.10), in the order it says them.
+const SEARCH_SORTS: [SearchSort; 5] = [
+    SearchSort::Relevance,
+    SearchSort::Hot,
+    SearchSort::New,
+    SearchSort::Top,
+    SearchSort::Comments,
+];
+
 /// The command number the first item of the sort menu carries; the rest follow the order
 /// 1.6 names them in. A window's own menu, and the test of one, ask by these.
 pub const SORT_FIRST: u32 = 0x2000;
@@ -138,10 +160,28 @@ pub struct App {
     /// The search row above the list, while it's open (1.10). Escape closes it first of
     /// all, before zoom and before anything else (1.9).
     searching: bool,
+    /// What the search row is set to: which group it is limited to, and how it's sorted.
+    scope: Option<String>,
+    by: SearchSort,
+    /// The list the search row is over the top of, put away so closing the search can
+    /// bring it back at the same place (1.10).
+    held: Option<model::List>,
+    /// The Find in Thread row, while it's open (1.9).
+    finding: bool,
+    /// What the words in that field matched, in the order the page reads them, and which
+    /// one is being shown. `found_words` are the words they were matched against, so the
+    /// walking isn't started again by the next Enter.
+    hits: Vec<find::Found>,
+    hit: Option<usize>,
+    found_words: String,
     /// The Go to Group dialog, while it's open (1.9).
     go_to: Option<go_to::GoTo>,
     /// The Server dialog, while it's open (1.11).
     server: Option<server::Server>,
+    /// The Keys window, while it's open (1.9). The program is told to open it and the
+    /// driver opens it, because it's a window of its own.
+    want_keys: bool,
+    keys_window: Option<keys::Window>,
     /// Where the window asks. The launcher says it, these files do, or the person does
     /// through the Server dialog (1.11).
     address: Option<String>,
@@ -178,6 +218,13 @@ struct Ids {
     sort: Id<Select>,
     top: Id<Select>,
     status: Id<Label>,
+    search: Id<Row>,
+    search_field: Id<TextArea>,
+    search_scope: Id<Select>,
+    search_sort: Id<Select>,
+    search_close: Id<Button>,
+    find: Id<Row>,
+    find_field: Id<TextArea>,
 }
 
 impl App {
@@ -216,6 +263,26 @@ impl App {
             Select::new(m::top_all(), Vec::new()).width_between(90, 180),
         );
         ui.set_visible(sorts, false);
+        // Search (1.10): a row above the post list, shown by `/` and put away by
+        // Escape or its own button. It is not a pane — the results replace the list.
+        let search = ui.add(side, Row::new().gap(6));
+        let search_field = ui.add(
+            search,
+            TextArea::field()
+                .placeholder(m::search_prompt())
+                .submit_on_enter(),
+        );
+        ui.set_flex(search_field, 1);
+        let search_scope = ui.add(
+            search,
+            Select::new(m::search_scope(), Vec::new()).width_between(90, 160),
+        );
+        let search_sort = ui.add(
+            search,
+            Select::new(m::search_sort(), Vec::new()).width_between(90, 160),
+        );
+        let search_close = ui.add(search, Button::new(m::close()));
+        ui.set_visible(search, false);
         // The list over the reading pane (1.3). The bar's first place is where the list
         // is the height 1.3 starts it at.
         let parts = ui.add(
@@ -233,7 +300,20 @@ impl App {
             Pane::new().label(m::list_posts()).without_type_ahead(),
         );
 
-        let read_frame = ui.add(parts, Frame::sunken());
+        // Find in Thread (1.9): a field above the reading pane, shown by Super-F, with
+        // Enter for the next match and Shift-Enter for the previous.
+        let read_side = ui.add(parts, Column::new().gap(4));
+        let find = ui.add(read_side, Row::new());
+        let find_field = ui.add(
+            find,
+            TextArea::field()
+                .placeholder(m::find_prompt())
+                .submit_on_enter(),
+        );
+        ui.set_flex(find_field, 1);
+        ui.set_visible(find, false);
+        let read_frame = ui.add(read_side, Frame::sunken());
+        ui.set_flex(read_frame, 1);
         let reading_scroll = ui.add(read_frame, Scroll::new());
         let reading = ui.add(
             reading_scroll,
@@ -267,8 +347,17 @@ impl App {
             want_picture: None,
             link: None,
             searching: false,
+            scope: None,
+            by: SearchSort::Relevance,
+            held: None,
+            finding: false,
+            hits: Vec::new(),
+            hit: None,
+            found_words: String::new(),
             go_to: None,
             server: None,
+            want_keys: false,
+            keys_window: None,
             address: None,
             waiting_about: None,
             next_address: None,
@@ -288,6 +377,13 @@ impl App {
                 sort,
                 top,
                 status,
+                search,
+                search_field,
+                search_scope,
+                search_sort,
+                search_close,
+                find,
+                find_field,
             },
             closed: false,
         };
@@ -315,6 +411,73 @@ impl App {
     /// The Server dialog, while it's open (1.11).
     pub fn server(&self) -> Option<&server::Server> {
         self.server.as_ref()
+    }
+
+    /// What the Find field has matched, and which of those is being shown (1.9). For a
+    /// program or a test that needs to say where the walking has got to.
+    pub fn found(&self) -> (usize, Option<usize>) {
+        (self.hits.len(), self.hit)
+    }
+
+    /// Whether the Keys window has been asked for. Taken, so it's opened once (1.9).
+    pub fn take_keys(&mut self) -> bool {
+        core::mem::take(&mut self.want_keys)
+    }
+
+    /// The Keys window (1.9): the whole table, in a child window beside this one. One at
+    /// a time; asking again brings the same one forward.
+    pub fn show_keys<B: Backend>(&mut self, ui: &mut Ui<B>) -> Option<Ui<B>> {
+        if self.keys_window.is_some() {
+            return None;
+        }
+        let mut window = ui
+            .open_child(
+                keys::KEYS_WIDTH,
+                keys::KEYS_HEIGHT,
+                &m::cmd_keys(),
+                Relation::Child,
+            )
+            .ok()?;
+        let shown = keys::Window::build(&mut window);
+        self.keys_window = Some(shown);
+        if let Some(shown) = self.keys_window.as_ref() {
+            shown.refresh(&mut window);
+        }
+        // Its first frame is what the person should see first, as with any other window.
+        let _ = window.frame();
+        Some(window)
+    }
+
+    /// One event from the Keys window: Escape or its close box ends it (1.9).
+    pub fn keys_event<B: Backend>(&mut self, window: &mut Ui<B>, event: Event) {
+        if let Some(shown) = self.keys_window.as_mut() {
+            shown.event(&event);
+            let _ = window.frame();
+        }
+    }
+
+    /// That the Keys window is to be dropped. Taken, so it's said once; this forgets it,
+    /// which is what closes it (1.9).
+    pub fn take_close_keys(&mut self) -> bool {
+        let closing = self
+            .keys_window
+            .as_ref()
+            .is_some_and(|shown| shown.closed());
+        if closing {
+            self.keys_window = None;
+        }
+        closing
+    }
+
+    /// The search row's controls: the field, the scope, the sort, and the button that
+    /// puts it away. For a program or a test that needs to use them (1.10).
+    pub fn search(&self) -> (Id<TextArea>, Id<Select>, Id<Select>, Id<Button>) {
+        (
+            self.ids.search_field,
+            self.ids.search_scope,
+            self.ids.search_sort,
+            self.ids.search_close,
+        )
     }
 
     /// What to ask at start: who is signed in, and what they read (1.4).
@@ -381,6 +544,58 @@ impl App {
         }
         match event {
             Event::CloseRequested => self.closed = true,
+            // Search (1.10): Enter in the field searches; its scope and sort are chosen
+            // there; its button, or Escape, puts the row away.
+            Event::Submitted(id) if id == self.ids.search_field => {
+                let words = ui
+                    .get(self.ids.search_field)
+                    .map(|field| field.text())
+                    .unwrap_or_default();
+                let by = self.by;
+                let scope = self.scope.clone();
+                self.search_now(ui, &words, scope, by);
+            }
+            Event::RowChosen(id, at) if id == self.ids.search_scope => {
+                // The scope lines are in the order the row shows them (1.10).
+                if self.group_of_view().is_some() && at == 1 {
+                    self.scope = None;
+                } else {
+                    self.scope = self.group_of_view();
+                }
+                if !self.searching {
+                    return;
+                }
+                let words = ui
+                    .get(self.ids.search_field)
+                    .map(|field| field.text())
+                    .unwrap_or_default();
+                let by = self.by;
+                let scope = self.scope.clone();
+                self.search_now(ui, &words, scope, by);
+            }
+            Event::RowChosen(id, at) if id == self.ids.search_sort => {
+                let Some(by) = SEARCH_SORTS.get(at).copied() else {
+                    return;
+                };
+                self.by = by;
+                if !self.searching {
+                    return;
+                }
+                let words = ui
+                    .get(self.ids.search_field)
+                    .map(|field| field.text())
+                    .unwrap_or_default();
+                let scope = self.scope.clone();
+                self.search_now(ui, &words, scope, by);
+            }
+            Event::Activated(id) if id == self.ids.search_close => {
+                self.end_search(ui);
+            }
+            // Find in Thread (1.9): Enter is the next match. Shift-Enter never reaches
+            // the field as text, so it comes to the window as the previous one.
+            Event::Submitted(id) if id == self.ids.find_field => {
+                self.find_move(ui, true);
+            }
             // Opening a group is a pointer or Enter (1.4). The arrows that move through
             // the pane ask for nothing.
             Event::RowChosen(id, row)
@@ -619,6 +834,9 @@ impl App {
             Key::Character('b') if !mods.shortcut() && !alt => {
                 ui.update(self.ids.reading_scroll, |scroll, cx| scroll.page(cx, -1));
             }
+            // Shift-Enter is the previous match (1.9). The Find field leaves it alone
+            // rather than making a new line, so it comes here as an unused key.
+            Key::Enter if shift && self.finding => self.find_move(ui, false),
             _ => {
                 if let Some(what) = keys::find(key, mods) {
                     self.do_command(ui, what);
@@ -631,6 +849,12 @@ impl App {
     /// pane in a window narrow enough to show one at a time. Nothing else is undone by it
     /// — a dialog is the toolkit's to close, and this is never reached under one.
     fn escape<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // The most recently asked-for thing goes first: the field, then the search row,
+        // then the zoom (1.9).
+        if self.finding {
+            self.close_find(ui);
+            return;
+        }
         if self.searching {
             self.close_search(ui);
             return;
@@ -776,7 +1000,15 @@ impl App {
             Server => self.open_server(ui),
             // What these open comes next: the composer is milestone 8's, and Search,
             // Find in Thread and the Keys window are the rest of this one.
-            NewPost | Reply | Search | Find | Keys => {}
+            Search => self.open_search(ui),
+            // The Keys window is the rest of this milestone.
+            // A thread to find in is what this is for (1.9).
+            Find => {
+                if self.model.thread.is_some() {
+                    self.open_find(ui);
+                }
+            }
+            NewPost | Reply | Keys => {}
         }
     }
 
@@ -926,8 +1158,217 @@ impl App {
     }
 
     /// What the window has been asked to show: the search row is closed (1.10).
-    fn close_search<B: Backend>(&mut self, _ui: &mut Ui<B>) {
+    fn close_search<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.end_search(ui);
+    }
+
+    /// `/` (1.9, 1.10): the row above the list, with the field ready. The scope starts
+    /// at this group where that means something, and at all groups where it doesn't.
+    fn open_search<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if !self.searching {
+            self.searching = true;
+            self.scope = self.group_of_view();
+            self.build_search(ui);
+            ui.set_visible(self.ids.search, true);
+        }
+        ui.focus(self.ids.search_field);
+    }
+
+    /// The group a search would be limited to, or none when the view isn't a group's —
+    /// which includes the Front page and All, where only All groups means anything.
+    fn group_of_view(&self) -> Option<String> {
+        match self.model.list.as_ref().map(|list| &list.view)? {
+            View::Group { name, .. } if name != "front" && name != "all" => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// The scope and sort the row offers (1.10). The scope is only All groups where
+    /// "this group" isn't a thing — the Front page, All, and someone's posts.
+    fn build_search<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let here = self.group_of_view();
+        let scopes = if here.is_some() {
+            vec![m::search_this_group(), m::search_all_groups()]
+        } else {
+            vec![m::search_all_groups()]
+        };
+        let words: Vec<String> = scopes.iter().map(|said| ui.intl().format(said)).collect();
+        // All groups is the second line when there is one; where there isn't, it is
+        // the only one and the only choice.
+        let chosen = if self.scope.is_none() && scopes.len() == 2 {
+            1
+        } else {
+            0
+        };
+        self.scope = if chosen == 1 { None } else { here };
+        let sorts: Vec<String> = SEARCH_SORTS
+            .iter()
+            .map(|by| search_words(ui.intl(), *by))
+            .collect();
+        let at = SEARCH_SORTS
+            .iter()
+            .position(|by| *by == self.by)
+            .unwrap_or(0);
+        ui.update(self.ids.search_scope, |choose, _| {
+            choose.set_options(words);
+            choose.set_chosen(Some(chosen));
+        });
+        ui.update(self.ids.search_sort, |choose, _| {
+            choose.set_options(sorts);
+            choose.set_chosen(Some(at));
+        });
+    }
+
+    /// Searching (1.10). The results replace the list, and the list that was there is
+    /// put away so closing the row can bring it back at the same place.
+    fn search_now<B: Backend>(
+        &mut self,
+        ui: &mut Ui<B>,
+        words: &str,
+        scope: Option<String>,
+        by: SearchSort,
+    ) {
+        let words = words.trim();
+        if words.is_empty() {
+            return;
+        }
+        let view = View::Search {
+            query: words.to_string(),
+            group: scope.clone(),
+            sort: by,
+            t: Top::All,
+        };
+        let Some(request) = view.request(None) else {
+            return;
+        };
+        let hide = self.model.list.as_ref().is_some_and(|list| list.hide_read);
+        if !self.searching {
+            // `/` was never pressed; the row comes up with the results.
+            self.searching = true;
+            self.scope = scope;
+            self.build_search(ui);
+            ui.set_visible(self.ids.search, true);
+        }
+        self.held = self.model.list.take();
+        self.model.search(view);
+        if let Some(list) = self.model.list.as_mut() {
+            list.hide_read = hide;
+        }
+        self.error = None;
+        self.ask(request);
+        self.refresh(ui);
+    }
+
+    /// Escape, or the row's own button (1.10): the row goes away and the list that was
+    /// there comes back at the place it was left at. Nothing is asked.
+    fn end_search<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if !self.searching {
+            return;
+        }
         self.searching = false;
+        ui.set_visible(self.ids.search, false);
+        if let Some(held) = self.held.take() {
+            self.model.list = Some(held);
+        }
+        self.refresh(ui);
+    }
+
+    /// Find in Thread (1.9): the field above the reading pane. What was searched for
+    /// before is left in it.
+    fn open_find<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if !self.finding {
+            self.finding = true;
+            self.hits.clear();
+            self.hit = None;
+            self.found_words = String::new();
+            ui.set_visible(self.ids.find, true);
+        }
+        ui.focus(self.ids.find_field);
+    }
+
+    /// Escape (1.9): the field goes away. What it was showing stays where it was.
+    fn close_find<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if !self.finding {
+            return;
+        }
+        self.finding = false;
+        self.hits.clear();
+        self.hit = None;
+        self.found_words = String::new();
+        ui.set_visible(self.ids.find, false);
+    }
+
+    /// Every match of `words`, in the order the page reads them (1.9). The thread is read
+    /// with every comment open, so a match inside a collapsed one is still found; whether
+    /// it is shown is settled when the window goes to it.
+    fn find_in<B: Backend>(&mut self, ui: &mut Ui<B>, words: &str) {
+        let Some(thread) = self.model.thread.as_ref().map(|thread| {
+            let mut open = thread.clone();
+            open.show_all();
+            open
+        }) else {
+            self.hits.clear();
+            self.hit = None;
+            return;
+        };
+        let sections = Self::sections_of(
+            &mut self.cache,
+            &self.model,
+            self.now,
+            self.ids.reading.into(),
+            ui,
+            &thread,
+        );
+        self.hits = find::in_sections(&sections, ui.intl(), words);
+        self.hit = None;
+    }
+
+    /// Enter, or Shift-Enter (1.9): the next match, or the previous one. The comments a
+    /// match is inside of are opened first, since any one of them closed would hide it.
+    /// Past the last match it wraps to the first: the field stays open until Escape.
+    fn find_move<B: Backend>(&mut self, ui: &mut Ui<B>, onwards: bool) {
+        // The words are only looked through again when they've changed; where the walking
+        // got to stays between one Enter and the next (1.9).
+        let words = ui
+            .get(self.ids.find_field)
+            .map(|field| field.text())
+            .unwrap_or_default();
+        if words != self.found_words {
+            self.found_words = words;
+            self.find_in(ui, &self.found_words.clone());
+        }
+        if self.hits.is_empty() {
+            // Nothing matched. The page stays where it was, and says nothing else (1.9).
+            return;
+        }
+        let next = match self.hit {
+            None => 0,
+            Some(at) if onwards => (at + 1) % self.hits.len(),
+            Some(at) => (at + self.hits.len() - 1) % self.hits.len(),
+        };
+        self.hit = Some(next);
+        let found = self.hits[next].clone();
+        if let Some(id) = &found.comment {
+            // Opened from the outermost in: a reply is hidden by any comment above it.
+            let line = self
+                .model
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.lineage(id));
+            if let (Some(thread), Some(line)) = (self.model.thread.as_mut(), line) {
+                for asked in line {
+                    if thread.collapsed(&asked) {
+                        thread.collapse(&asked);
+                    }
+                }
+                // The comment being read is the one the match is in (1.6).
+                thread.set_current(Some(id));
+            }
+        }
+        self.show_reading(ui);
+        ui.update(self.ids.reading, |document, cx| {
+            document.scroll_to_section(cx, &found.section, true)
+        });
     }
 
     /// Go to Group (1.9). One at a time; asking again brings the same one forward.
@@ -1714,6 +2155,69 @@ impl App {
 
     /// The reading pane (1.6): the post and its comments, or the words that say there's
     /// nothing to read.
+    /// What the reading pane shows (1.6): a thread's words as sections. `thread` is the
+    /// one being read, or a copy of it with every comment open, which is what Find in
+    /// Thread looks through so a match inside a collapsed comment isn't missed (1.9).
+    ///
+    /// This is an associated function rather than a method because it reads the model and
+    /// the picture cache while the thread being looked at is a borrow out of that same
+    /// model.
+    fn sections_of<B: Backend>(
+        cache: &mut picture::Cache,
+        model: &Model,
+        now: Option<i64>,
+        reading: AnyId,
+        ui: &mut Ui<B>,
+        thread: &model::Thread,
+    ) -> Vec<Section> {
+        let theme = *ui.theme();
+        // How wide the reading pane's text is, which is what a picture is scaled to fit and
+        // what the room kept for one that hasn't arrived is measured against (1.7). Before
+        // the first frame there's nothing to measure, so the width the text is kept to is
+        // asked for instead.
+        let measured = ui
+            .describe()
+            .iter()
+            .find(|info| info.id == reading)
+            .map(|info| info.rect.w);
+        let cut = Self::cut_links(ui, thread, &theme, measured);
+        let cut = |address: &str| {
+            cut.get(address)
+                .cloned()
+                .unwrap_or_else(|| address.to_string())
+        };
+        let text_width = measured
+            .unwrap_or_else(|| em_width(&theme))
+            .min(em_width(&theme))
+            .saturating_sub(2 * thread_doc::PADDING);
+        let pictures = &model.pictures;
+        let spoilers = &model.spoilers;
+        // What's already decoded for this post, looked up once: the document only reads
+        // what's here, and the pictures being shown are the last to leave the cache (1.7).
+        let mut kept = BTreeMap::new();
+        for offered in thread.post.media.shown() {
+            if let Some(address) = offered.preview
+                && let Some(picture) = cache.get(&address.src)
+            {
+                kept.insert(address.src.clone(), picture);
+            }
+        }
+        let ctx = thread_doc::Ctx {
+            read: &model.read,
+            now,
+            intl: ui.intl(),
+            theme: &theme,
+            cut: &cut,
+            text_width,
+            media: thread_doc::Media {
+                asked: pictures,
+                decoded: &kept,
+            },
+            spoilers,
+        };
+        thread_doc::sections(thread, &ctx)
+    }
+
     fn show_reading<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let theme = *ui.theme();
         let Some(thread) = self.model.thread.as_ref() else {
@@ -1732,47 +2236,15 @@ impl App {
             });
             return;
         };
-        let cut = self.cut_links(ui, thread, &theme);
-        let cut = |address: &str| {
-            cut.get(address)
-                .cloned()
-                .unwrap_or_else(|| address.to_string())
-        };
-        // How wide the reading pane's text is, which is what a picture is scaled to fit and
-        // what the room kept for one that hasn't arrived is measured against (1.7). Before
-        // the first frame there's nothing to measure, so the width the text is kept to is
-        // asked for instead.
-        let text_width = self
-            .pane_width(ui, self.ids.reading.into())
-            .unwrap_or_else(|| em_width(&theme))
-            .min(em_width(&theme))
-            .saturating_sub(2 * thread_doc::PADDING);
         let pictures = &self.model.pictures;
-        let spoilers = &self.model.spoilers;
-        // What's already decoded for this post, looked up once: the document only reads
-        // what's here, and the pictures being shown are the last to leave the cache (1.7).
-        let mut kept = BTreeMap::new();
-        for offered in thread.post.media.shown() {
-            if let Some(address) = offered.preview
-                && let Some(picture) = self.cache.get(&address.src)
-            {
-                kept.insert(address.src.clone(), picture);
-            }
-        }
-        let ctx = thread_doc::Ctx {
-            read: &self.model.read,
-            now: self.now,
-            intl: ui.intl(),
-            theme: &theme,
-            cut: &cut,
-            text_width,
-            media: thread_doc::Media {
-                asked: pictures,
-                decoded: &kept,
-            },
-            spoilers,
-        };
-        let sections = thread_doc::sections(thread, &ctx);
+        let sections = Self::sections_of(
+            &mut self.cache,
+            &self.model,
+            self.now,
+            self.ids.reading.into(),
+            ui,
+            thread,
+        );
         let id = thread.post.id.clone();
         // A picture is fetched for the post being read, and for nothing else (1.7).
         let wanted = first_picture(&thread.post, pictures);
@@ -1834,18 +2306,16 @@ impl App {
     /// the only thing that knows that width, so it answers the question the reading pane
     /// asks; what's copied stays the whole address.
     fn cut_links<B: Backend>(
-        &self,
         ui: &mut Ui<B>,
         thread: &model::Thread,
         theme: &Theme,
+        width: Option<u32>,
     ) -> BTreeMap<String, String> {
         let mut cut = BTreeMap::new();
         let Some(url) = thread.post.url.as_deref() else {
             return cut;
         };
-        let Some(width) = self.pane_width(ui, self.ids.reading.into()) else {
-            return cut;
-        };
+        let Some(width) = width else { return cut };
         let room = width.saturating_sub(2 * thread_doc::PADDING + ROW_INSET);
         let label = ui.intl().format(&m::head_link());
         let room = room.saturating_sub(label.len() as u32 + 1);
@@ -1897,15 +2367,24 @@ impl App {
                 (None, None) => {
                     let intl = ui.intl();
                     let posts = list.map(|list| list.posts.as_slice()).unwrap_or(&[]);
-                    let unread = posts
-                        .iter()
-                        .filter(|post| !self.model.read.is_read(&post.id))
-                        .count();
-                    intl.format(&m::status_count(
-                        group.clone(),
-                        intl.format(&m::status_posts(posts.len() as i64)),
-                        intl.format(&m::status_unread(unread as i64)),
-                    ))
+                    match list.map(|list| &list.view) {
+                        // A search says what it was for and how many it found (1.10);
+                        // a group says how many are there and how many are unread.
+                        Some(View::Search { query, .. }) => {
+                            intl.format(&m::search_status(query, posts.len() as i64))
+                        }
+                        _ => {
+                            let unread = posts
+                                .iter()
+                                .filter(|post| !self.model.read.is_read(&post.id))
+                                .count();
+                            intl.format(&m::status_count(
+                                group.clone(),
+                                intl.format(&m::status_posts(posts.len() as i64)),
+                                intl.format(&m::status_unread(unread as i64)),
+                            ))
+                        }
+                    }
                 }
             },
         };
@@ -1958,7 +2437,11 @@ impl App {
     /// of its own, and isn't dropped by one.
     fn generation_for(&self, request: &Request) -> u64 {
         match request {
-            Request::Listing { .. } => self.model.list.as_ref().map_or(0, |list| list.generation),
+            // Every list is asked for by the generation of the list that's showing,
+            // whether it's a group's, a person's or a search's (1.5, 1.10).
+            Request::Listing { .. } | Request::User { .. } | Request::Search { .. } => {
+                self.model.list.as_ref().map_or(0, |list| list.generation)
+            }
             Request::Comments { .. } | Request::More { .. } => self
                 .model
                 .thread

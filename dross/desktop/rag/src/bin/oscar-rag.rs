@@ -149,19 +149,29 @@ fn main(bootstrap: Handle) -> i32 {
     println!("rag: ready");
     // A picture a person clicked is a window of its own, and stays open beside this one (1.7).
     let mut picture: Option<Ui<WindowBackend>> = None;
+    // So is the list of keys (1.9).
+    let mut keys: Option<Ui<WindowBackend>> = None;
     let mut waiter = AnyWindow::new();
     loop {
-        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
+        // Which window is which is said by where it is in this list, so it is worked out
+        // each time rather than remembered: a window that isn't open isn't in it.
+        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(3);
         open.push(&mut ui);
+        let at_picture = open.len();
         open.extend(picture.as_mut());
+        let at_keys = open.len();
+        open.extend(keys.as_mut());
         let (from, event) = match waiter.wait(&mut open, sys::clock() + 50_000_000) {
             Ok(answer) => answer,
-            // A picture window that's gone is one the person closed.
-            Err((1, _)) => (1, Event::CloseRequested),
-            Err((_, why)) => {
+            // A window that's gone is one the person closed; the program is told, and
+            // forgets it, which is what ends it.
+            // The main window's error is the end of the program; any other window's is
+            // one the person closed.
+            Err((0, why)) => {
                 println!("rag: lost the window server: {why:?}");
                 return 1;
             }
+            Err((at, _)) => (at, Event::CloseRequested),
         };
         drop(open);
         if event == Event::Woken {
@@ -176,21 +186,31 @@ fn main(bootstrap: Handle) -> i32 {
                     app.picture_refresh(window);
                 }
             }
-        } else if from == 1 {
+        } else if from == at_picture {
             if let Some(window) = picture.as_mut() {
                 app.picture_event(window, event);
+            }
+        } else if from == at_keys {
+            if let Some(window) = keys.as_mut() {
+                app.keys_event(window, event);
             }
         } else if event == Event::CloseRequested {
             app.closed = true;
         } else {
             app.handle(&mut ui, event);
         }
-        // Opening and closing the picture window is the driver's, because it's a window.
+        // Opening and closing the other windows is the driver's, because they're windows.
         if let Some(at) = app.take_picture() {
             picture = app.open_picture(&mut ui, at);
         }
         if app.take_close_picture() {
             picture = None;
+        }
+        if app.take_keys() {
+            keys = app.show_keys(&mut ui);
+        }
+        if app.take_close_keys() {
+            keys = None;
         }
         send(&mut app, &net);
         if app.closed {

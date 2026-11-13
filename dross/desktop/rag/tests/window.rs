@@ -16,7 +16,7 @@ use oscar_rag::{
 };
 use oscar_rag::{
     model::View,
-    request::{Sort, Top, UserSort},
+    request::{SearchSort, Sort, Top, UserSort},
 };
 use oscar_text::TextSystem;
 use oscar_ui::{
@@ -171,6 +171,8 @@ fn said(request: &Request) -> (u16, Vec<u8>) {
         // The second page of whatever was asked for, by cursor.
         Request::Listing { after: Some(_), .. } => (200, json(&later())),
         Request::Listing { .. } => (200, body("listing.json")),
+        // A search is answered the same way a listing is (1.10).
+        Request::Search { .. } => (200, body("listing.json")),
         Request::Health => (200, body("health.json")),
         Request::Accounts => (200, body("accounts.json")),
         // The thread of whatever was asked for, said to be that post (1.6).
@@ -1893,4 +1895,195 @@ fn connect_keeps_an_address_only_when_something_answers() {
         asked.contains(&Request::Me) && asked.contains(&Request::Subs),
         "{asked:?}"
     );
+}
+
+// --- Search (1.10) ---
+
+/// Whether the search row is being shown: a window with it has a field in it.
+fn row_shown(ui: &mut Ui<Headless>) -> bool {
+    ui.describe()
+        .into_iter()
+        .any(|info| info.shown && info.role == Role::TextField)
+}
+
+/// `/`, then words, then Enter (1.10).
+fn searched(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
+    command(ui, app, Command::Search);
+    assert!(row_shown(ui), "the row is above the list");
+    ui.type_text(words);
+    ui.input(Input::press(Key::Enter, Mods::default()));
+    settle(ui, app);
+}
+
+#[test]
+fn a_search_replaces_the_list_and_says_what_it_found() {
+    let (mut ui, mut app) = with_posts();
+    assert!(!row_shown(&mut ui), "nothing is being searched for");
+    searched(&mut ui, &mut app, "borrow");
+    // From the Front page there is no one group to search, so it is over all of them.
+    let jobs = app.take_jobs();
+    let asked: Vec<Request> = jobs.iter().map(|job| job.request.clone()).collect();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Search { query, group, sort, .. }]
+                if query == "borrow" && group.is_none() && *sort == SearchSort::Relevance
+        ),
+        "{asked:?}"
+    );
+    // The results are the list now, and the line says what was searched for (1.10).
+    for job in &jobs {
+        let answer = from_server(&job.request);
+        app.news(
+            &mut ui,
+            Reply {
+                id: job.id,
+                generation: job.generation,
+                answer,
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    let said = status(&mut ui);
+    assert!(said.contains("Search \"borrow\""), "{said}");
+    assert!(said.contains("3 posts"), "{said}");
+    assert_eq!(posts(&mut ui), 3);
+}
+
+#[test]
+fn a_search_is_limited_to_the_group_it_was_asked_in() {
+    let (mut ui, mut app) = with_posts();
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    searched(&mut ui, &mut app, "borrow");
+    let asked = pending(&mut app);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Search { group: Some(at), .. }] if at == "rust"
+        ),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn the_scope_and_the_sort_search_the_same_words_again() {
+    let (mut ui, mut app) = with_posts();
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    searched(&mut ui, &mut app, "borrow");
+    app.take_jobs();
+    let (_, scope, sort, _) = app.search();
+    // All groups, from the second line of the scope (1.10).
+    app.handle(&mut ui, Event::RowChosen(scope.into(), 1));
+    settle(&mut ui, &mut app);
+    let asked = pending(&mut app);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Search { query, group, .. }] if query == "borrow" && group.is_none()
+        ),
+        "{asked:?}"
+    );
+    app.take_jobs();
+    // Most comments, from the last line of the sort.
+    app.handle(&mut ui, Event::RowChosen(sort.into(), 4));
+    settle(&mut ui, &mut app);
+    let asked = pending(&mut app);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Search { sort: SearchSort::Comments, query, .. }] if query == "borrow"
+        ),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn closing_the_row_brings_the_list_back_and_asks_for_nothing() {
+    let (mut ui, mut app) = with_posts();
+    use_row(&mut ui, &mut app, "Groups", "rust");
+    server(&mut ui, &mut app);
+    let (_, _, _, close) = app.search();
+    searched(&mut ui, &mut app, "borrow");
+    answering(&mut ui, &mut app, from_server);
+    assert!(status(&mut ui).contains("Search \"borrow\""));
+    // Escape first closes the row (1.9), and the group's list is back without being
+    // asked for again.
+    hold(&mut ui, &mut app, Key::Escape, Mods::default());
+    assert!(!row_shown(&mut ui), "the row is put away");
+    assert!(pending(&mut app).is_empty(), "nothing was asked");
+    let said = status(&mut ui);
+    assert!(said.contains("rust"), "{said}");
+    assert!(!said.contains("Search"), "{said}");
+    // The button does the same.
+    searched(&mut ui, &mut app, "borrow");
+    app.take_jobs();
+    app.handle(&mut ui, Event::Activated(close.into()));
+    assert!(!row_shown(&mut ui));
+    assert!(status(&mut ui).contains("rust"));
+}
+
+// --- Find in Thread (1.9) ---
+
+/// Super-F, words, then Enter.
+fn found_in(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
+    command(ui, app, Command::Find);
+    assert!(row_shown(ui), "the field is above the reading pane");
+    ui.type_text(words);
+    ui.input(Input::press(Key::Enter, Mods::default()));
+    settle(ui, app);
+}
+
+#[test]
+fn finding_in_a_thread_opens_the_comment_the_match_is_behind() {
+    let (mut ui, mut app) = with_thread();
+    // Every comment with replies is hidden (1.9).
+    hold(&mut ui, &mut app, Key::Character('c'), Mods(Mods::SHIFT));
+    assert!(
+        !says(&mut ui, "Or move it."),
+        "a reply is behind its parent"
+    );
+    // The field finds it anyway, and the page is taken there (1.9).
+    found_in(&mut ui, &mut app, "Or move it");
+    assert!(says(&mut ui, "Or move it."), "{:?}", reading(&mut ui));
+}
+
+#[test]
+fn the_find_field_walks_the_matches_and_wraps() {
+    let (mut ui, mut app) = with_thread();
+    found_in(&mut ui, &mut app, "borrow");
+    let (every, at) = app.found();
+    // The post's own words and a comment's both say it.
+    assert!(every >= 2, "{every} matches");
+    assert_eq!(at, Some(0), "Enter goes to the first");
+    // Enter again is the next one, and Shift-Enter the previous (1.9).
+    hold(&mut ui, &mut app, Key::Enter, Mods::default());
+    assert_eq!(app.found().1, Some(1));
+    hold(&mut ui, &mut app, Key::Enter, Mods(Mods::SHIFT));
+    assert_eq!(app.found().1, Some(0));
+    // Past the first there is nothing before it but the last.
+    hold(&mut ui, &mut app, Key::Enter, Mods(Mods::SHIFT));
+    assert_eq!(app.found().1, Some(every - 1));
+}
+
+#[test]
+fn a_find_that_matches_nothing_says_nothing() {
+    let (mut ui, mut app) = with_thread();
+    let before = reading(&mut ui);
+    found_in(&mut ui, &mut app, "nothing like this is here");
+    assert_eq!(app.found(), (0, None));
+    assert_eq!(reading(&mut ui), before, "the page stayed where it was");
+}
+
+#[test]
+fn escape_leaves_the_find_field_and_the_thread_alone() {
+    let (mut ui, mut app) = with_thread();
+    found_in(&mut ui, &mut app, "Or move it");
+    assert!(says(&mut ui, "Or move it."));
+    hold(&mut ui, &mut app, Key::Escape, Mods::default());
+    // The field is gone; what it had reached is still on the page (1.9).
+    assert!(!row_shown(&mut ui), "the field is put away");
+    assert!(says(&mut ui, "Or move it."));
+    assert!(app.found().0 == 0, "the matches go with the field");
 }

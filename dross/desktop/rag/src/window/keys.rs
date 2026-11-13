@@ -7,10 +7,14 @@
 //! (1.9). Super is the primary modifier, and Ctrl works as its alias (TOOLKIT.md).
 
 use crate::m;
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
+use oscar_intl::Intl;
 use oscar_ui::{
-    Key, Mods, Msg,
-    widgets::{MenuEntry, MenuItem, Text, primary_shift_shortcut, primary_shortcut},
+    Backend, Event, Id, Key, Mods, Msg, Ui,
+    widgets::{
+        Frame, List, ListRow, MenuEntry, MenuItem, RowKind, Scroll, Text, primary_shift_shortcut,
+        primary_shortcut,
+    },
 };
 
 /// The number the first command is reported as. Nothing else reports a command in this
@@ -203,6 +207,19 @@ impl Shortcut {
         }
     }
 
+    /// The key written out for the Keys window, which is a list of rows and not a menu
+    /// (1.9).
+    pub fn said(self, intl: &Intl) -> String {
+        let letter = key_words(self.key);
+        if self.primary {
+            return intl.format(&primary_shortcut(&letter));
+        }
+        if self.shift {
+            return intl.format(&primary_shift_shortcut(&letter));
+        }
+        letter
+    }
+
     /// What the menu writes at the end of the line, and the Keys window says.
     pub fn words(self) -> Text {
         let letter = key_words(self.key);
@@ -353,5 +370,90 @@ impl Command {
     /// A line of a menu: its words, its key, and what comes back when it's used.
     pub fn item(self) -> MenuEntry {
         labeled(self, self.label())
+    }
+}
+
+/// The Keys window (1.9): every command and the key that does it, said from this table so
+/// that the window, the menus and the keys themselves can't disagree. It is a child window
+/// of the main one, like a picture is.
+pub struct Window {
+    list: Id<List>,
+    /// Set when it has been asked to close; the program drops the window, which ends it.
+    closed: bool,
+}
+
+/// A window the whole table fits in (1.9).
+pub const KEYS_WIDTH: u32 = 420;
+pub const KEYS_HEIGHT: u32 = 640;
+
+impl Window {
+    /// The window's one control.
+    pub fn build<B: Backend>(window: &mut Ui<B>) -> Self {
+        let frame = window.add(window.root(), Frame::sunken());
+        window.set_flex(frame, 1);
+        let scroll = window.add(frame, Scroll::new());
+        let list = window.add(scroll, List::new().without_type_ahead());
+        Self {
+            list,
+            closed: false,
+        }
+    }
+
+    /// What it shows: the menus in order, each command with its key at the end of the
+    /// line, and at the end the one thing a key here can't do (1.11).
+    pub fn rows(intl: &Intl) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        for menu in MENUS {
+            rows.push(ListRow {
+                key: format!("menu/{}", menu as usize),
+                kind: RowKind::Heading,
+                title: intl.format(&menu.title()),
+                ..Default::default()
+            });
+            for what in menu.commands() {
+                let key = what
+                    .key()
+                    .map(|at| at.said(intl))
+                    .unwrap_or_else(String::new);
+                rows.push(ListRow {
+                    key: format!("cmd/{}", what.command()),
+                    kind: RowKind::Item,
+                    depth: 1,
+                    title: intl.format(&what.label()),
+                    trailing: key,
+                    ..Default::default()
+                });
+            }
+        }
+        // Signing in is not one of the keys: qoi has no pass through this program (1.11).
+        rows.push(ListRow {
+            key: "sign-in".into(),
+            kind: RowKind::Message,
+            title: intl.format(&m::sign_in_hint()),
+            ..Default::default()
+        });
+        rows
+    }
+
+    /// Fills it. `rows` is built outside, because the window is what holds the words.
+    pub fn refresh<B: Backend>(&self, window: &mut Ui<B>) {
+        let rows = Self::rows(window.intl());
+        window.update(self.list, |list, cx| list.set_rows(cx, rows));
+    }
+
+    /// One event from the window: Escape or its close box ends it (1.9).
+    pub fn event(&mut self, event: &Event) {
+        match event {
+            Event::UnhandledKey {
+                key: Key::Escape, ..
+            }
+            | Event::CloseRequested => self.closed = true,
+            _ => {}
+        }
+    }
+
+    /// Whether the window has been asked to close.
+    pub fn closed(&self) -> bool {
+        self.closed
     }
 }

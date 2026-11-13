@@ -893,6 +893,21 @@ impl Thread {
         found
     }
 
+    /// Every comment's words are shown again (1.9). Find in Thread reads a thread this
+    /// way, so that a match inside a collapsed comment isn't missed; the window opens
+    /// only the comments a match it goes to is inside of.
+    pub fn show_all(&mut self) {
+        self.collapsed.clear();
+    }
+
+    /// The comment and every comment its words are inside of, outermost first (1.9).
+    /// A match in a reply is hidden by any of them being collapsed, so all of them are
+    /// opened before the page is taken there.
+    pub fn lineage(&self, id: &str) -> Option<Vec<String>> {
+        let mut path = Vec::new();
+        below(&self.comments, id, &mut path).then_some(path)
+    }
+
     /// That an author line was used: the comment's words and its replies go, and the line
     /// says how many replies there were (1.6).
     pub fn collapse(&mut self, id: &str) {
@@ -1067,6 +1082,21 @@ fn unknown(group: &str, link: &str) -> Post {
 
 /// Every comment that has something under it, at any depth. Those are the ones collapsing
 /// hides: a leaf comment's own line is all there is of it.
+/// `path` ends with the comments `id` is inside of, outermost first. Says whether it is
+/// a comment at all.
+fn below(things: &[Thing], id: &str, path: &mut Vec<String>) -> bool {
+    for thing in things {
+        if let Thing::Comment(node) = thing {
+            path.push(node.id.clone());
+            if node.id == id || below(&node.children, id, path) {
+                return true;
+            }
+            path.pop();
+        }
+    }
+    false
+}
+
 fn with_replies(things: &[Thing]) -> Vec<String> {
     let mut found = Vec::new();
     for thing in things {

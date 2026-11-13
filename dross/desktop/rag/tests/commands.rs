@@ -4,9 +4,12 @@
 //! words a person would look for.
 
 use oscar_intl::Intl;
-use oscar_rag::window::{
-    keys::{ALL, Command, MENUS, Menu, find},
-    menus::{self, Labels},
+use oscar_rag::{
+    m,
+    window::{
+        keys::{self, ALL, Command, MENUS, Menu, find},
+        menus::{self, Labels},
+    },
 };
 use oscar_ui::{
     Key, Mods,
@@ -306,4 +309,37 @@ fn a_line_that_undoes_itself_is_called_for_the_other_way() {
         .find(|(words, _, _)| words == "Mark Unread")
         .expect("the line says what it would do");
     assert_eq!(marked.1, "M");
+}
+
+/// The Keys window is the same table, said in a list (1.9). What it says is checked
+/// against what the menus say, so the two can't drift apart.
+#[test]
+fn the_keys_window_says_the_table_the_menus_say() {
+    use oscar_ui::widgets::RowKind;
+    let intl = Intl::new(&["en"]);
+    let rows = keys::Window::rows(&intl);
+    let mut from = rows.iter();
+    for menu in MENUS {
+        let heading = from.next().expect("every menu has a heading");
+        assert_eq!(heading.kind, RowKind::Heading, "the menus are named");
+        assert_eq!(plain(&heading.title), plain(&intl.format(&menu.title())));
+        let every: Vec<_> = menu.commands().collect();
+        assert!(!every.is_empty(), "a menu with nothing in it");
+        for what in every {
+            let row = from.next().expect("a line for every command");
+            assert_eq!(row.kind, RowKind::Item);
+            assert_eq!(plain(&row.title), plain(&intl.format(&what.label())));
+            // The key it is asked for with, or nothing when it has none.
+            let key = what
+                .key()
+                .map(|at| at.said(&intl))
+                .unwrap_or_else(String::new);
+            assert_eq!(plain(&row.trailing), plain(&key), "{}", row.title);
+        }
+    }
+    // And at the end, the one thing a key here can't do (1.11).
+    let last = from.next().expect("the window ends with signing in");
+    assert_eq!(last.kind, RowKind::Message, "it says, and isn't asked for");
+    assert_eq!(plain(&last.title), plain(&intl.format(&m::sign_in_hint())));
+    assert!(from.next().is_none(), "and nothing after that");
 }
