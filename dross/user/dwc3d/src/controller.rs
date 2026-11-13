@@ -285,6 +285,12 @@ impl<B: Bus> Controller<B> {
         self.bus.now_us()
     }
 
+    /// GHWPARAMS3's physical endpoints, all and IN (Linux core.h DWC3_NUM_EPS, DWC3_NUM_IN_EPS).
+    pub fn endpoint_counts(&mut self) -> (u32, u32) {
+        let params = self.bus.read(GHWPARAMS3);
+        (params >> 12 & 0x3f, params >> 18 & 0x1f)
+    }
+
     /// DSTS, for a report: halted, link state, speed and the frame number the host's SOFs advance.
     pub fn status(&mut self) -> u32 {
         self.bus.read(DSTS)

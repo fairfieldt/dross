@@ -1,6 +1,7 @@
 //! The console: text from a source to the host over the ACM data endpoint, once a host program has the port open. On dross the
 //! source is the kernel log (`LOG_READ`), which holds every program's lines, so any image that runs this driver carries its log
 //! to the host as well as to the screen.
+use crate::descriptors::Class;
 use crate::gadget::Driver;
 use crate::{Bus, layout};
 use alloc::vec::Vec;
@@ -37,7 +38,7 @@ impl Console {
     /// Moves what the source has and the ring has room for. True if anything moved either way.
     pub fn poll<B: Bus, D: DmaMemory>(&mut self, driver: &mut Driver<B, D>, source: &mut impl Source) -> bool {
         let mut moved = false;
-        while driver.receive(&mut self.received).is_some() {
+        while driver.receive(Class::Acm, &mut self.received).is_some() {
             self.totals.received += self.received.len() as u64;
             moved = true;
         }
@@ -48,10 +49,10 @@ impl Console {
                     break;
                 }
                 let length = self.pending.len().min(CHUNK);
-                if !driver.can_send(length) {
+                if !driver.can_send(Class::Acm, length) {
                     break;
                 }
-                driver.send(&self.pending[..length]);
+                driver.send(Class::Acm, &self.pending[..length]);
                 self.pending.drain(..length);
                 self.totals.sent += length as u64;
                 moved = true;

@@ -2,8 +2,9 @@
 """Stage the phone's Unix root archive: BusyBox, Dropbear and the scripts of the loopback SSH check.
 
 Inputs come from `unix/build.py --arch aarch64` (the pinned BusyBox and Dropbear, both static). The host and
-client keys are made fresh in --out for each image and never leave it: the check only runs `dbclient` to
-127.0.0.1 on the phone. Prints the files it wrote.
+client keys are made fresh in --out for each image: the phone's check runs `dbclient` to 127.0.0.1, and with
+the USB network the Mac logs in as root with that image's client key (usb_host.py --key). Dropbear listens on
+port 22 of every address the phone has. Prints the archive it wrote.
 """
 import argparse
 import io
@@ -18,8 +19,8 @@ from architecture import ARCHITECTURES  # noqa: E402
 
 SSHD = '''mkdir -p /etc/dropbear
 /usr/sbin/dropbearconvert openssh dropbear /etc/phone-hostkey /etc/dropbear/hostkey >/dev/null 2>&1
-echo "unix: sshd on 127.0.0.1:22"
-exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 127.0.0.1:22
+echo "unix: sshd on port 22"
+exec /usr/sbin/dropbear -F -r /etc/dropbear/hostkey -p 22
 '''
 # A bounded check: five tries a second apart, then a named failure. Its last line is the stage's result.
 CHECK = '''echo "unix: shell up on $(uname -sm)"

@@ -30,7 +30,11 @@ p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 p.add_argument('--until-ms', type=int, default=12000, help='boot-clock time at which the console stops (at most 13000)')
 p.add_argument('--unix', type=Path, help="this checkout's unix/target/aarch64, from unix/build.py --arch aarch64")
+p.add_argument('--network', action='store_true',
+               help='with --unix (plan stage 6): the USB device also carries CDC-ECM to unix-netd at 169.254.64.2/16')
 a = p.parse_args()
+if a.network and not a.unix:
+    raise SystemExit('--network needs --unix')
 if not 3000 <= a.until_ms <= 13000:
     raise SystemExit('--until-ms must leave the console time to run and stop before the 15 s bark')
 root = Path(__file__).resolve().parents[4]
@@ -132,10 +136,13 @@ if unix:
         shutil.copyfile(inputs[name], out / name)
     # The console starts first and runs beside the rest; dwc3d signals `usbdone` when it has left the bus, and init
     # waits for that before the reboot. Every wait and check is bounded so the reboot still precedes the bark.
+    # With the network, dwc3d and netd share an OETH channel and netd takes the phone's fixed link-local address
+    # (plan section 6): no gateway, nothing routed beyond the cable.
+    ethernet = ('@ethernet=ethernet ', '@ethernet=ethernet %ip=169.254.64.2 %prefix=16 ') if a.network else ('', '')
     (out / 'input.conf').write_text(
-        'channel usbdone\nchannel netready\nnetservice netservice\n'
-        'native dwc3d @usbdone=done ' + ' '.join(args) + '\n'
-        'native unix-netd @netservice=service @netready=ready\n'
+        'channel usbdone\nchannel netready\n' + ('channel ethernet\n' if a.network else '') + 'netservice netservice\n'
+        'native dwc3d @usbdone=done ' + ethernet[0] + ' '.join(args) + '\n'
+        'native unix-netd ' + ethernet[1] + '@netservice=service @netready=ready\n'
         'wait netready 3000\n'
         'start /bin/busybox sh /etc/phone-sshd.sh\n'
         'check-timeout 7000\ncheck /bin/busybox 0 sh /etc/phone-ssh-check.sh\n'
@@ -206,8 +213,10 @@ x = {
              'non-cacheable DMA memory; dwc3-qcom UTMI select and VBUS override; DWC3 attach; the handed tree\'s '
              'QUSB2 init sequence and PLL check; Run/Stop; CDC-ACM 1209:0002 serving the kernel log once DTR is '
              'set; off the bus at usb-until-ms; reboot. No ECM, charger, Type-C or VBUS sensing.'
+             + (' The device is a composite of the console and CDC-ECM (1209:0003); unix-netd has the ECM link at '
+                '169.254.64.2/16 and Dropbear listens on port 22 of every address.' if a.network else '')
              + (' Beside it: unixd and a root archive (static BusyBox 1.37.0, Dropbear 2026.94, keys made for this '
-                'image), unix-netd with no transport (loopback only), Dropbear on 127.0.0.1:22, five dbclient tries '
+                'image), unix-netd, Dropbear on port 22, five dbclient tries to 127.0.0.1 '
                 'with uname -m and id -u.' if unix else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)

@@ -6,7 +6,7 @@
 //! `usb-until-ms`, then it takes itself off the bus and exits. Every step names itself on the screen before it runs, and a
 //! failure names the step.
 use crate::console::{Console, Source, kmsg_line};
-use crate::descriptors::{DEVICE_MAC, Identity, Macs};
+use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
 use crate::gadget::Driver;
 use crate::oeth::{Channel, ChannelError, Front};
 use crate::qcom::{self, PhyTable};
@@ -207,34 +207,54 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
     Ok(driver)
 }
 
+/// The console when given `resource/system`, the network when given an `ethernet` channel, both in one composite device
+/// when given both.
 pub fn run(boot: &Bootstrap) -> Result<(), Error> {
-    match boot.handle("ethernet") {
-        Some(channel) => network(boot, channel),
-        None => console(boot),
-    }
-}
-
-/// The kernel log to the host until `usb-until-ms` on the boot clock.
-fn console(boot: &Bootstrap) -> Result<(), Error> {
-    let until = boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX).min(UNTIL_MS_MAX);
-    let system = step("console grants", required(boot, "resource/system"))?;
-    println!("usb: console until {until} ms");
+    let system = boot.handle("resource/system");
+    let ethernet = boot.handle("ethernet");
     let macs = Macs::from_device(DEVICE_MAC).unwrap();
-    let mut driver = bring_up(boot, Identity::console(macs))?;
+    let identity = match (system, ethernet) {
+        (Some(_), Some(_)) => Identity::console_and_network(macs),
+        (Some(_), None) => Identity::console(macs),
+        (None, Some(_)) => Identity::new(macs),
+        (None, None) => return step("grants", Err(Error::Power("resource/system or ethernet"))),
+    };
+    // A console stops at usb-until-ms; the network alone runs until netd closes its channel.
+    let until = system.map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX).min(UNTIL_MS_MAX));
+    println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
+    let mut driver = bring_up(boot, identity)?;
     // Records are lines of at most 4096 bytes and a header; LOG_READ refuses a record too long for the buffer.
-    let mut log = KernelLog { system, cursor: 0, record: alloc::vec![0; 16 << 10] };
+    let mut log = system.map(|system| KernelLog { system, cursor: 0, record: alloc::vec![0; 16 << 10] });
     let mut console = Console::new();
     let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
     step("run", driver.start())?;
+    let mut network = match ethernet {
+        Some(handle) => {
+            let mut channel = Endpoint(handle);
+            let front = step("netd", Front::start(&mut channel, macs.device))?;
+            sys::channel_bind(handle, wake, CHANNEL_BIT).map_err(|_| Error::ChannelClosed)?;
+            Some((front, channel))
+        }
+        None => None,
+    };
     let started = milliseconds();
-    println!("usb: running at {started} ms");
-    let (mut configured, mut opened) = (false, false);
+    println!("usb: running at {started} ms as {:02x?}, host {:02x?}", macs.device, macs.host);
+    let (mut configured, mut opened, mut linked) = (false, false, false);
     let mut restarts = 0;
     let result = loop {
-        if milliseconds() >= until {
+        if until.is_some_and(|until| milliseconds() >= until) {
             break Ok(());
         }
-        let moved = driver.poll().map(|events| console.poll(&mut driver, &mut log) | events);
+        let moved = driver.poll().and_then(|events| {
+            let mut moved = events;
+            if let Some(log) = log.as_mut() {
+                moved |= console.poll(&mut driver, log);
+            }
+            if let Some((front, channel)) = network.as_mut() {
+                moved |= front.poll(&mut driver, channel)?;
+            }
+            Ok(moved)
+        });
         match moved {
             Ok(moved) => {
                 if moved {
@@ -248,6 +268,10 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
                 if !opened && driver.console_open() {
                     opened = true;
                     println!("usb: host opened the console t={}ms", milliseconds() - started);
+                }
+                if network.is_some() && linked != driver.link().up {
+                    linked = !linked;
+                    println!("usb: network link {} t={}ms", if linked { "up" } else { "down" }, milliseconds() - started);
                 }
                 if !moved {
                     let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
@@ -263,12 +287,29 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
             Err(error) => break Err(error),
         }
     };
+    let net = driver.counters_of(Class::Ecm).unwrap_or_default();
+    let net_line = alloc::format!(
+        "frames from the host {} ({} bad), to the host {} ({} lost)",
+        net.received, net.receive_errors, net.sent, net.send_errors
+    );
+    let Some(mut log) = log else {
+        println!("usb: network stopped: {result:?}; {net_line}");
+        let halted = driver.stop();
+        println!("usb: off the bus, halted={}", halted as u8);
+        return match result {
+            Err(Error::ChannelClosed) => Ok(()),
+            other => other,
+        };
+    };
     // The verdict goes out over USB too: the host has read everything up to the closing line once the queue is empty,
     // and the verdict follows it. Only the last line, after the device leaves the bus, is the screen's alone.
     println!("usb: console closing at {} ms, {} bytes sent", milliseconds(), console.totals.sent);
+    if network.is_some() {
+        println!("usb: network {net_line}");
+    }
     drain(&mut driver, &mut console, &mut log, wake);
     let stats = driver.stats();
-    let unread = driver.send_backlog() + !console.drained() as usize;
+    let unread = driver.send_backlog(Class::Acm) + !console.drained() as usize;
     match (&result, opened) {
         (Ok(()), true) => println!(
             "usb: PASS console: host read the kernel log, {} bytes sent, {unread} transfers unread",
@@ -288,7 +329,7 @@ fn console(boot: &Bootstrap) -> Result<(), Error> {
     }
     drain(&mut driver, &mut console, &mut log, wake);
     let (dsts, _) = driver.core_status();
-    let unread = driver.send_backlog();
+    let unread = driver.send_backlog(Class::Acm);
     let halted = driver.stop();
     println!("usb: off the bus, {} bytes sent, {unread} transfers unread, dsts={dsts:08x} halted={}", console.totals.sent, halted as u8);
     sys::log_written();
@@ -307,51 +348,9 @@ fn drain(driver: &mut Driver<Region, NcDma>, console: &mut Console, log: &mut Ke
             break;
         }
         console.poll(driver, log);
-        if console.drained() && driver.send_backlog() == 0 {
+        if console.drained() && driver.send_backlog(Class::Acm) == 0 {
             break;
         }
         let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
-    }
-}
-
-/// ECM to netd over OETH: the network link.
-fn network(boot: &Bootstrap, handle: Handle) -> Result<(), Error> {
-    let macs = Macs::from_device(DEVICE_MAC).unwrap();
-    let mut driver = bring_up(boot, Identity::new(macs))?;
-    let mut channel = Endpoint(handle);
-    driver.start()?;
-    let mut front = Front::start(&mut channel, macs.device)?;
-    let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
-    sys::channel_bind(handle, wake, CHANNEL_BIT).map_err(|_| Error::ChannelClosed)?;
-    println!("dwc3d: running as {:02x?}, host {:02x?}", macs.device, macs.host);
-    let mut restarts = 0;
-    let result = loop {
-        let moved = driver.poll().and_then(|events| Ok(front.poll(&mut driver, &mut channel)? | events));
-        match moved {
-            Ok(true) => restarts = 0,
-            Ok(false) => {
-                let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
-            }
-            Err(error) if error.is_recoverable() && restarts < RESTARTS => {
-                println!("dwc3d: restarting after {error:?}");
-                restarts += 1;
-                if let Err(error) = driver.restart() {
-                    break Err(error);
-                }
-            }
-            Err(error) => break Err(error),
-        }
-    };
-    let counters = driver.counters();
-    println!(
-        "dwc3d: stopped after rx {} tx {}, {} and {} errors",
-        counters.received, counters.sent, counters.receive_errors, counters.send_errors
-    );
-    if !driver.stop() {
-        println!("dwc3d: the controller wouldn't halt, so its DMA memory stays mapped");
-    }
-    match result {
-        Err(Error::ChannelClosed) => Ok(()),
-        other => other,
     }
 }

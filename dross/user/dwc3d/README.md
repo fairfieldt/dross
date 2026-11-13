@@ -1,7 +1,9 @@
 # dwc3d
 
-USB device-mode driver for the OnePlus 6: a DWC_usb3 at high speed presenting one function, either a CDC-ACM serial console
-carrying the kernel log (1209:0002) or CDC-ECM to `unix-netd` over OETH (1209:0001). Build and test:
+USB device-mode driver for the OnePlus 6: a DWC_usb3 at high speed presenting a CDC-ACM serial console carrying the kernel log
+(1209:0002), CDC-ECM to `unix-netd` over OETH (1209:0001), or both as one composite device (1209:0003: the console at
+interfaces 0-1, the network at 2-3, each behind an interface association descriptor, device class EF/02/01). It is the console
+when given `resource/system` and the network when given an `ethernet` channel. Build and test:
 
 ```
 cargo test --manifest-path dross/Cargo.toml -p dwc3d
@@ -60,7 +62,9 @@ line, provided nothing else in it holds the USB or (unless the UFS grants are le
 boot clock (at most 13000, before the probe watchdog's bark) it gives the host 300 ms to read what is queued, leaves the bus and
 exits. Lines on the screen start `usb:`; the last is `usb: PASS console ...` or `usb: FAIL ...` with what the host did.
 
-On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot. It waits for 1209:0002, opens its
+On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot; with the network, also
+`python3 dross/phone/usb_host.py --key IMAGE/phone-client --out FILE.json`, which records the interface macOS makes, when it
+gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.254.64.2. It waits for 1209:0002, opens its
 `/dev/cu.usbmodem*` with DTR set and saves the text. It needs no administrator rights.
 
 ## Choices that need a phone to confirm

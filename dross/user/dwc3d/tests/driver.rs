@@ -1040,7 +1040,7 @@ mod the_fake_notices {
         let mut world = enumerated();
         world.turn();
         // Every receive TRB is with the controller.
-        fake::Dma(world.memory.clone()).write(layout::RX_RING + 20, &[1]);
+        fake::Dma(world.memory.clone()).write(layout::area(0) + layout::RX_RING + 20, &[1]);
     }
 
     #[test]
@@ -1154,7 +1154,7 @@ mod console {
         assert!(got == expected, "the console reordered or lost bytes");
         assert_eq!(world.console.as_ref().unwrap().0.totals.sent, expected.len() as u64);
         assert!(world.console.as_ref().unwrap().0.drained());
-        assert_eq!(world.driver.send_backlog(), 0);
+        assert_eq!(world.driver.send_backlog(dwc3d::descriptors::Class::Acm), 0);
     }
 
     #[test]
@@ -1165,7 +1165,7 @@ mod console {
         world.log("\n");
         let got = world.read_console();
         assert_eq!(got.len(), 512);
-        assert_eq!(world.driver.send_backlog(), 0);
+        assert_eq!(world.driver.send_backlog(dwc3d::descriptors::Class::Acm), 0);
     }
 
     #[test]
@@ -1251,5 +1251,117 @@ mod console {
         world.send_frame(b"ls\r", Ending::ZeroLengthPacket).unwrap();
         world.turns(2);
         assert_eq!(world.console.as_ref().unwrap().0.totals.received, 3);
+    }
+}
+
+/// Both functions in one configuration, as the stage 6 image runs them: the console at interfaces 0-1, the network at 2-3.
+mod composite {
+    use super::*;
+    use dwc3d::descriptors::{Class, PRODUCT_CONSOLE_AND_NETWORK};
+
+    fn ready() -> World {
+        let mut world = World::composite();
+        world.enumerate_composite().unwrap();
+        world.turn();
+        world
+    }
+
+    #[test]
+    fn it_is_an_iad_composite_of_acm_then_ecm() {
+        let mut world = World::composite();
+        let bytes = world.enumerate_console().unwrap();
+        let device = world.get_descriptor(1, 0, 18).unwrap();
+        assert_eq!(device[4..7], [0xef, 2, 1], "Miscellaneous/Common/IAD, which AppleUSBCDC's composite driver matches");
+        assert_eq!(u16::from_le_bytes([device[10], device[11]]), PRODUCT_CONSOLE_AND_NETWORK);
+        let (mut at, mut iads, mut interfaces, mut endpoints, mut unions) = (0, vec![], vec![], vec![], vec![]);
+        while at < bytes.len() {
+            let d = &bytes[at..at + bytes[at] as usize];
+            match d[1] {
+                0x0b => iads.push(d[2..7].to_vec()),
+                4 => interfaces.push((d[2], d[3], d[4], d[5], d[6], d[7])),
+                5 => endpoints.push(d[2]),
+                0x24 if d[2] == 6 => unions.push((d[3], d[4])),
+                _ => {}
+            }
+            at += d.len();
+        }
+        assert_eq!(at, u16::from_le_bytes([bytes[2], bytes[3]]) as usize);
+        assert_eq!(bytes[4], 4, "four interfaces");
+        assert_eq!(iads, [vec![0, 2, 2, 2, 1], vec![2, 2, 2, 6, 0]], "f_acm's and f_ecm's association descriptors");
+        assert_eq!(
+            interfaces,
+            [(0, 0, 1, 2, 2, 1), (1, 0, 2, 10, 0, 0), (2, 0, 1, 2, 6, 0), (3, 0, 0, 10, 0, 0), (3, 1, 2, 10, 0, 0)]
+        );
+        assert_eq!(endpoints, [0x82, 0x81, 0x01, 0x84, 0x83, 0x03]);
+        assert_eq!(unions, [(0, 1), (2, 3)]);
+        assert!(bytes.windows(4).any(|w| w == [13, 0x24, 15, 4]), "ECM's iMACAddress is string 4");
+        assert_eq!(world.get_descriptor(3, 4, 255).unwrap()[..2], [26, 3]);
+    }
+
+    #[test]
+    fn the_console_and_frames_move_at_once_on_their_own_endpoints() {
+        let mut world = ready();
+        world.netd_take();
+        assert_eq!(world.driver.link(), UP);
+        assert!(world.driver.console_open());
+        world.log("console line\n");
+        let frame = pattern(600, 3);
+        world.netd_send(&frame);
+        assert_eq!(world.receive_frame().unwrap(), frame);
+        assert_eq!(world.read_console(), b"console line\n");
+        let from_host = pattern(1514, 9);
+        world.send_frame(&from_host, Ending::ZeroLengthPacket).unwrap();
+        assert_eq!(world.netd_frames(), [from_host]);
+        assert_eq!(world.driver.counters_of(Class::Ecm).unwrap().received, 1);
+        assert_eq!(world.driver.counters_of(Class::Acm).unwrap().received, 0);
+        // Physical endpoints 6, 7 and 9 for the network.
+        let hw = world.fake.borrow();
+        assert!(hw.endpoint_enabled(6) && hw.endpoint_enabled(7) && hw.endpoint_enabled(9));
+        assert_eq!(hw.endpoint_packet(7), Some(512));
+    }
+
+    #[test]
+    fn the_network_notifications_name_interface_2() {
+        let mut world = World::composite();
+        world.enumerate_console().unwrap();
+        world.set_interface(3, 1).unwrap();
+        let connection = world.poll_notify().unwrap();
+        assert_eq!(connection[..6], [0xa1, 0x00, 1, 0, 2, 0]);
+    }
+
+    #[test]
+    fn each_class_request_goes_only_to_its_own_function() {
+        let mut world = World::composite();
+        world.enumerate_console().unwrap();
+        // ACM's requests at ECM's control interface, and the reverse, stall.
+        assert_eq!(world.control([0x21, 0x22, 3, 0, 2, 0, 0, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0xa1, 0x21, 0, 0, 2, 0, 7, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0x21, 0x20, 0, 0, 2, 0, 7, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0x21, 0x43, 0x0e, 0, 0, 0, 0, 0]), Err(HostError::Stall));
+        assert_eq!(world.control([0x21, 0x43, 0x0e, 0, 2, 0, 0, 0]), Ok(vec![]));
+        assert_eq!(world.set_interface(1, 1), Err(HostError::Stall), "ACM's data interface has one setting");
+        assert_eq!(world.set_interface(4, 0), Err(HostError::Stall), "there is no interface 4");
+        assert_eq!(world.control([0x81, 10, 0, 0, 3, 0, 1, 0]).unwrap(), [0]);
+        world.set_interface(3, 1).unwrap();
+        assert_eq!(world.control([0x81, 10, 0, 0, 3, 0, 1, 0]).unwrap(), [1]);
+        assert_eq!(world.control([0x81, 0, 0, 0, 3, 0, 2, 0]).unwrap(), [0, 0], "GET_STATUS of interface 3");
+        assert_eq!(world.control([0x81, 0, 0, 0, 4, 0, 2, 0]), Err(HostError::Stall));
+    }
+
+    #[test]
+    fn closing_the_network_leaves_the_console_open() {
+        let mut world = ready();
+        world.set_interface(3, 0).unwrap();
+        assert_eq!(world.driver.link(), DOWN);
+        assert!(world.driver.console_open());
+        world.log("still talking\n");
+        assert_eq!(world.read_console(), b"still talking\n");
+        // A halt cleared on the network's bulk IN restarts that endpoint only.
+        world.set_interface(3, 1).unwrap();
+        let console_index = world.hw().endpoint_index(3);
+        let network_index = world.hw().endpoint_index(7);
+        world.control([0x02, 1, 0, 0, 0x83, 0, 0, 0]).unwrap();
+        assert_eq!(world.hw().endpoint_index(3), console_index);
+        assert_ne!(world.hw().endpoint_index(7), network_index);
     }
 }
