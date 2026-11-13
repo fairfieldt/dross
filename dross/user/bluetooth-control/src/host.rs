@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use bt_host::{
     Address, Host, HostEvent,
     hci::PacketType,
-    host::{Config, DiscoveryConfig, State},
+    host::{Config, DiscoveryConfig, Failure, FailureKind, State, Step},
 };
 
 /// Unframed HCI packets to and from a started controller. Neither call blocks.
@@ -16,6 +16,12 @@ pub trait Link {
     fn recv(&mut self) -> Option<(PacketType, Vec<u8>)>;
     /// Random bytes, for the private address used while scanning.
     fn random(&mut self, out: &mut [u8]);
+    /// The link is gone for good (its transport failed): nothing sent will arrive and nothing
+    /// more will be received. [`HostBackend::poll`] then treats the host as broken without
+    /// waiting for its timeouts and stops using the link.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 /// What the owner should know about, beyond the service's own state.
@@ -43,6 +49,8 @@ pub struct HostBackend<L: Link> {
     notices: Vec<Notice>,
     /// What each discovery runs.
     discovery: DiscoveryConfig,
+    /// [`Link::failed`] was seen and reported; the link is no longer used.
+    link_failed: bool,
 }
 
 fn device(d: &bt_host::Device) -> Device {
@@ -78,6 +86,7 @@ impl<L: Link> HostBackend<L> {
             wanted: false,
             notices: Vec::new(),
             discovery: DiscoveryConfig::new(),
+            link_failed: false,
         }
     }
     /// Discoveries run with `config` instead of [`DiscoveryConfig::new`] (an active LE scan,
@@ -95,17 +104,58 @@ impl<L: Link> HostBackend<L> {
     }
     /// True while a procedure runs, so the owner polls sooner.
     pub fn busy(&self) -> bool {
-        !matches!(self.host.state(), State::Ready | State::Connected)
+        !self.link_failed && !matches!(self.host.state(), State::Ready | State::Connected)
     }
 
-    /// Moves packets both ways and advances the host. `now` is monotonic ns.
+    /// The controller's state is unknown: what a broken host leaves (see [`HostEvent::Failed`]).
+    fn lost(&mut self) {
+        self.ready = false;
+        self.power = Power::Unknown;
+        if self.state == DiscoveryState::Running {
+            self.state = DiscoveryState::Failed;
+        }
+        self.wanted = false;
+    }
+
+    /// True once [`Link::failed`] has said so. The first time, the backend is left as a broken
+    /// host leaves it and one [`Notice::Failed`] is queued. Its step is what the backend knows
+    /// (a running discovery, a start-up or reset, or idle); its kind is a timeout, as the host
+    /// would report it once its bound passed with no answer.
+    fn link_down(&mut self) -> bool {
+        if self.link_failed {
+            return true;
+        }
+        if !self.link.failed() {
+            return false;
+        }
+        self.link_failed = true;
+        let step = if self.state == DiscoveryState::Running {
+            Step::DiscoveryScanning
+        } else if !self.ready {
+            Step::Reset
+        } else {
+            Step::Idle
+        };
+        self.lost();
+        self.notices.push(Notice::Failed(Failure { step, kind: FailureKind::Timeout }));
+        true
+    }
+
+    /// Moves packets both ways and advances the host. `now` is monotonic ns. Does nothing once
+    /// the link has failed.
     pub fn poll(&mut self, now: u64) {
+        if self.link_down() {
+            return;
+        }
         let ms = now / 1_000_000;
         if matches!(self.host.state(), State::Off | State::Broken) && self.power != self.target {
             let _ = self.host.start(ms);
         }
         while let Some((kind, packet)) = self.link.recv() {
             let _ = self.host.handle_packet(ms, kind, &packet);
+        }
+        if self.link_down() {
+            return;
         }
         self.host.tick(ms);
         while let Some(event) = self.host.poll_event() {
@@ -132,12 +182,7 @@ impl<L: Link> HostBackend<L> {
                 HostEvent::Failed(failure) => {
                     if self.host.state() == State::Broken {
                         // The controller's state is unknown: start again from HCI_Reset.
-                        self.ready = false;
-                        self.power = Power::Unknown;
-                        if self.state == DiscoveryState::Running {
-                            self.state = DiscoveryState::Failed;
-                        }
-                        self.wanted = false;
+                        self.lost();
                     }
                     self.notices.push(Notice::Failed(failure));
                 }
@@ -154,12 +199,13 @@ impl<L: Link> HostBackend<L> {
         while let Some(out) = self.host.poll_transmit() {
             self.link.send(out.kind, &out.bytes);
         }
+        self.link_down();
     }
 }
 
 impl<L: Link> Backend for HostBackend<L> {
     fn description(&self) -> Description {
-        let ready = self.ready && self.host.state() != State::Broken;
+        let ready = self.ready && !self.link_failed && self.host.state() != State::Broken;
         Description {
             backend: self.kind,
             readiness: if ready { Readiness::Ready } else { Readiness::Unavailable },
@@ -179,6 +225,9 @@ impl<L: Link> Backend for HostBackend<L> {
     /// after start-up. (Cutting the radio's supply is the platform's power policy, not this.)
     fn set_power(&mut self, on: bool, now: u64) -> Result<()> {
         let target = if on { Power::On } else { Power::Off };
+        if self.link_failed {
+            return Err(Error::Unavailable);
+        }
         if self.power == target && self.target == target {
             return Ok(());
         }
@@ -242,9 +291,17 @@ mod tests {
         /// LE_Scan_Type of the last LE_Set_Scan_Parameters: 0 passive, 1 active.
         scan_type: Option<u8>,
         mute: bool,
+        /// The transport under the link has failed.
+        fail: bool,
+        /// Calls of send and recv after `fail` was set.
+        used_after_fail: u32,
     }
     impl Link for Script {
         fn send(&mut self, kind: PacketType, p: &[u8]) -> bool {
+            if self.fail {
+                self.used_after_fail += 1;
+                return false;
+            }
             assert_eq!(kind, PacketType::Command);
             let opcode = u16::from_le_bytes([p[0], p[1]]);
             self.commands.push(opcode);
@@ -290,10 +347,17 @@ mod tests {
             true
         }
         fn recv(&mut self) -> Option<(PacketType, Vec<u8>)> {
+            if self.fail {
+                self.used_after_fail += 1;
+                return None;
+            }
             self.to_host.pop_front().map(|e| (PacketType::Event, e))
         }
         fn random(&mut self, out: &mut [u8]) {
             out.fill(0x5A);
+        }
+        fn failed(&self) -> bool {
+            self.fail
         }
     }
 
@@ -383,5 +447,38 @@ mod tests {
         // Event mask, scan parameters, enable, disable; nothing else.
         assert_eq!(c.backend().link().commands[start..], [0x0C01, 0x200B, 0x200C, 0x200C]);
         assert_eq!(c.backend().link().scan_type, Some(0));
+    }
+
+    #[test]
+    fn a_link_that_fails_mid_discovery_is_a_broken_host_reported_once() {
+        let mut c = Controller::new(HostBackend::new(Script::default(), BackendKind::QualcommWcn3990, None));
+        let mut now = 5_000 * MS;
+        settle(&mut c, &mut now, 200);
+        assert!(matches!(c.backend().notices().as_slice(), [Notice::Ready(_)]));
+        assert_eq!(discover(&mut c, 0, now).unwrap().state, DiscoveryState::Running);
+        settle(&mut c, &mut now, 1000);
+        assert_eq!(c.status().discovery, DiscoveryState::Running);
+        assert!(c.backend().notices().is_empty());
+        let sent = c.backend().link().commands.len();
+
+        c.backend().link().fail = true;
+        // Long past every bound of the host: the link is not used again and nothing restarts.
+        settle(&mut c, &mut now, 20_000);
+        assert_eq!(
+            c.backend().notices(),
+            [Notice::Failed(Failure { step: Step::DiscoveryScanning, kind: FailureKind::Timeout })]
+        );
+        let status = c.status();
+        assert_eq!((status.power, status.discovery), (Power::Unknown, DiscoveryState::Failed));
+        let d = c.backend().description();
+        assert_eq!((d.readiness, d.operations), (Readiness::Unavailable, 0));
+        assert!(!c.backend().busy());
+        assert_eq!(discover(&mut c, 0, now), Err(Error::Unavailable));
+        assert_eq!(c.handle(Authority::Manage, Request::SetPower(true), now), Err(Error::Unavailable));
+        assert_eq!(c.backend().set_power(true, now), Err(Error::Unavailable));
+        settle(&mut c, &mut now, 1000);
+        assert!(c.backend().notices().is_empty());
+        assert_eq!(c.backend().link().commands.len(), sent);
+        assert_eq!(c.backend().link().used_after_fail, 0);
     }
 }

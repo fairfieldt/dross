@@ -28,7 +28,7 @@ use bt_host::{
 };
 use oscar_bluetooth_control::{
     BackendKind, DiscoverRequest, DiscoveryState, MAX_DISCOVERED, Power, Transport,
-    host::{self, HostBackend, Notice},
+    host::{self, HostBackend, Link as _, Notice},
     service::{Authority, Backend, Controller},
     wire::{Reply, Request},
 };
@@ -116,7 +116,8 @@ where
     pub fn now_ns(&mut self) -> u64 {
         self.link.port().now_us().saturating_mul(1000)
     }
-    fn failed(&mut self, e: LinkError<P::Error>) {
+    /// Keeps the first error; from then on the link is not used and [`host::Link::failed`] is true.
+    fn latch(&mut self, e: LinkError<P::Error>) {
         if self.counts.error.is_none() {
             self.counts.error = Some(format!("{e:?}"));
         }
@@ -154,7 +155,7 @@ where
                 false
             }
             Err(e) => {
-                self.failed(e);
+                self.latch(e);
                 false
             }
         }
@@ -173,7 +174,7 @@ where
                 // Nothing else is for the host.
                 Ok(Some(_)) => {}
                 Ok(None) => return None,
-                Err(e) => self.failed(e),
+                Err(e) => self.latch(e),
             }
         }
         None
@@ -184,6 +185,10 @@ where
             // All zeros: no random static address can be made of it, so none is set.
             out.fill(0);
         }
+    }
+    /// The latched link or UART error.
+    fn failed(&self) -> bool {
+        self.counts.error.is_some()
     }
 }
 
@@ -306,9 +311,12 @@ where
                 // The power-off's start-up.
                 Notice::Ready(_) => {}
                 Notice::Discovered { le, classic } => discovered = Some((le, classic)),
+                // A failed link is reported below with its error.
                 Notice::Failed(f) => {
-                    env.line(&format!("host failed at {:?}: {:?}", f.step, f.kind));
-                    out.failed.get_or_insert("host");
+                    if !c.backend().link().failed() {
+                        env.line(&format!("host failed at {:?}: {:?}", f.step, f.kind));
+                        out.failed.get_or_insert("host");
+                    }
                     fatal = true;
                 }
             }

@@ -5,7 +5,6 @@ extern crate std;
 use super::*;
 use alloc::{string::ToString, vec};
 use bt_host::hci::op;
-use oscar_bluetooth_control::host::Link as _;
 use qca_bt::{
     fake::{self, FakePort, Knobs, Record},
     startup::{Config, Shutdown, ShutdownReport, Startup, Step},
@@ -266,4 +265,31 @@ fn only_receive_only_commands_reach_the_controller() {
     assert!(!heard.iter().any(|(o, p)| [op::INQUIRY, op::LE_CREATE_CONNECTION, 0x200A].contains(o)
         || (*o == op::LE_SET_SCAN_PARAMETERS && p[0] != 0)));
     assert!(!link.port().chip.log.iter().any(|r| matches!(r, Record::Acl(_))));
+}
+
+#[test]
+fn a_latched_link_error_surfaces_through_failed() {
+    let (mut link, _) = started(room);
+    let mut phone = PhoneLink::new(&mut link, |_: &mut [u8]| true);
+    assert!(!phone.failed());
+    // Queue full is not an error of the link: the host's timeout handles it.
+    phone.counts.queue_full += 1;
+    assert!(!phone.failed());
+    phone.latch(LinkError::Frame(qca_bt::h4::FrameError::Length));
+    phone.latch(LinkError::Frame(qca_bt::h4::FrameError::TooLong));
+    assert!(phone.failed());
+    assert_eq!(phone.counts.error.as_deref(), Some("Frame(Length)"));
+    // Neither direction is used again.
+    assert!(!phone.send(HciType::Command, &[0x03, 0x0C, 0]));
+    assert_eq!(phone.recv(), None);
+
+    // bluetooth-control then treats the host as broken: unavailable, one failure notice.
+    let mut backend = HostBackend::new(phone, BackendKind::QualcommWcn3990, None).with_discovery(passive());
+    let now = backend.link().now_ns();
+    backend.poll(now);
+    assert_eq!(backend.description().readiness, oscar_bluetooth_control::Readiness::Unavailable);
+    assert_eq!(backend.power(), Power::Unknown);
+    assert!(matches!(backend.notices().as_slice(), [Notice::Failed(_)]));
+    backend.poll(now + 10_000 * MS);
+    assert!(backend.notices().is_empty());
 }
