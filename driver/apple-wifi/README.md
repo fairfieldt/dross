@@ -8,14 +8,20 @@ the PCIe2 watchdog reset, CR4 RAM sizing, firmware/NVRAM/random-seed download,
 CR4 start, the shared area, the five common rings with DMA indices, polled
 MSGbuf ioctls and events, CLM/txcap/calibration upload, escan, a
 firmware-supplicant join (open, WPA2-PSK, WPA3-SAE) and a TX flow ring.
-Interrupts are not used; completion rings are polled. `src/pcie_tests.rs`
-runs the whole sequence against a CPU model of the chip and firmware.
+Bring-up polls. Once running, the owner unmasks the D2H doorbells
+(`enable_interrupts`) and sleeps on the function's MSI, clearing doorbell
+status (`acknowledge_interrupt`) before each drain of the completion rings.
+`src/pcie_tests.rs` runs the whole sequence against a CPU model of the chip
+and firmware.
 
 The hardware owner is `apple-pcie-link %mode=wifi`
 (`dross/user/pcid/src/apple/link/native_wifi.rs`). After the cold link, BAR
 assignment and the retained DART domain, it maps one 1 MiB DMA region at IOVA
 `0x100000`, enables bus mastering on the root port and Wi-Fi function, and runs
-the driver over whole-BAR0 and BAR2 windows granted by the kernel. With an
+the driver over whole-BAR0 and BAR2 windows granted by the kernel. The kernel
+also grants the first PCIe MSI vector (AIC 793), bound under the PCIe fault
+scope so that a link fault masks it; the owner points the port's MSI doorbell
+(0xfffff000, 32 vectors from base 0) and the function's MSI capability at it. With an
 `ethernet` channel and bundled credentials it joins and serves OETH to a
 second `unix-netd` running DHCP.
 
