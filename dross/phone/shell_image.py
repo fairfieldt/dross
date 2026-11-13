@@ -18,6 +18,11 @@ run in this checkout. The image's own key for root is --out/phone-client:
 To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
 Holding power for about 12 s resets it when it answers neither.
 
+Programs and files go on a disk mounted at /disk, with /oscar on it as on a desktop's root disk, so ship.py's
+paths are the same everywhere and the launcher lists what is shipped. The disk is in memory for now (ramdiskd),
+made new at each boot: what is shipped lasts until the restart. The phone's own storage takes its place, on the
+same block protocol, when its driver writes.
+
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
 
@@ -86,6 +91,10 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
          '%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes', '@resource/qcom-mss-power=resource/qcom-mss-power',
          '@resource/qcom-mss-start=resource/qcom-mss-start',
          '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
+# The disk's block device, on channel `disk`: fsd asks it as `@disk=block`. In memory until the phone's storage
+# driver serves the same protocol; this line is all that changes then.
+DISK = 'native ramdiskd @disk=disk %megabytes=128'
+DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
 
@@ -110,12 +119,14 @@ def configuration(board, probe_ms, bluetooth=False):
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
         'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
+        'channel disk', 'channel fsadmin', 'channel fsready', 'mount root /disk',
         # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
         # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
         # registers on its own admin end.
-        'broker @locadmin=admin/location @services=view/desktop '
-        + ('@btadmin=admin/bluetooth %rules/desktop=location/control:location,bluetooth/control:bluetooth'
-           if bluetooth else '%rules/desktop=location/control:location'),
+        'broker @locadmin=admin/location @fsadmin=admin/files @services=view/desktop '
+        + ('@btadmin=admin/bluetooth ' if bluetooth else '')
+        + '%rules/desktop=location/control:location,files:files,programs:files'
+        + (',bluetooth/control:bluetooth' if bluetooth else ''),
         # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
         'native phone-modemd @locadmin=services ' + ' '.join(MODEM),
         'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
@@ -125,6 +136,11 @@ def configuration(board, probe_ms, bluetooth=False):
            '@module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 '
            f'%bt-patch-bytes={BT_FIRMWARE["crbtfw21"][1]} %bt-nvm-bytes={BT_FIRMWARE["crnv21"][1]} '
            f'%session-ms={session_ms}'] if bluetooth else []),
+        # The disk: formatted the first time it is found without a filesystem, then people's files under /home and
+        # shipped programs under /oscar, which the launcher reads as `programs`.
+        DISK,
+        'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %format=1 '
+        f'%uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch',
         # The phone's fixed link-local address on the cable; nothing is routed beyond it.
         'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
         '@tcp6=native/network',
@@ -147,6 +163,8 @@ def configuration(board, probe_ms, bluetooth=False):
         'wait netready 5000',
         'native tcp6-relay @tcp6=network %port=22',
         'start /bin/busybox sh /etc/phone-sshd.sh',
+        'wait fsready 20000',
+        'check /bin/busybox 0 sh /etc/phone-disk.sh',
         *end])
 
 
@@ -221,6 +239,8 @@ def main():
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
         run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
+        run([*cargo, '-p', 'ramdiskd', '--features', 'native', '--target-dir', str(user)])
+        run([*cargo, '-p', 'fsd', '--bin', 'fsd', '--target-dir', str(user)])
         # BusyBox, Dropbear and this image's own host and client keys.
         import stage_unix
         stage_unix.stage(unix, out)
@@ -245,6 +265,8 @@ def main():
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
                    module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
+                   module(user / 'aarch64-unknown-none/release/ramdiskd', 'ramdiskd'),
+                   module(user / 'aarch64-unknown-none/release/fsd', 'fsd'),
                    module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
                    f'rootfs.tar={out / "rootfs.tar"}',
                    *([module(out / 'cargo-btd/aarch64-unknown-none/release/phone-btd', 'btd'),
@@ -262,7 +284,7 @@ def main():
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
              'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-modemd.elf', 'bdwlan.bundle', 'phone-buttonsd.elf',
-             'tcp6-relay.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
+             'tcp6-relay.elf', 'ramdiskd.elf', 'fsd.elf', 'unixd.elf', 'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP],
              *(['btd.elf', *BT_FIRMWARE] if a.bluetooth else [])]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
@@ -289,12 +311,13 @@ def main():
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
                     'this image asks yet. ' if a.bluetooth else '')
-                 + 'No GPU, no Wi-Fi association; storage is the read-only modem partition and the NV snapshot.',
+                 + 'A 128 MiB disk in memory, formatted at boot, for people\'s files and shipped programs. '
+                 + 'No GPU, no Wi-Fi association; the phone\'s storage is read only: the modem partition and the NV snapshot.',
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
             'dwc3d across an unplug and a replug',
-            'phone-modemd and GPS beside the Unix side and btd'] if a.probe is None else []),
+            'fsd, the disk in memory and ship.py against a phone'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')
