@@ -648,7 +648,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
         | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
-        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START => 1,
+        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE | sys::ADSP_START
+        | sys::MEM_SEAL_FIRMWARE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -2116,8 +2117,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let source=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Memory,rights::READ)?;
                 let (sealed,pin)=Memory::seal_firmware(&source,a[1],p.account.clone())
                     .inspect_err(|e|crate::println!("seal-firmware: refused {} bytes {e:?}",a[1]))?;
+                // The pin is claimed last, with the handle installed: if the claim fails the handle is removed, and
+                // nothing that fails before it (no output slot, a closed table) leaves the file claimed.
+                let handle=incoming.one_guarded(
+                    Entry::with_rights(Object::Memory(Arc::new(sealed)),rights::READ|rights::MAP|rights::DUPLICATE|rights::TRANSFER),
+                    ||Memory::claim_firmware(pin),
+                ).inspect_err(|e|crate::println!("seal-firmware: {pin:?} not handed out {e:?}"))?;
                 crate::println!("seal-firmware: {pin:?}");
-                incoming.one(Entry::with_rights(Object::Memory(Arc::new(sealed)),rights::READ|rights::MAP|rights::DUPLICATE|rights::TRANSFER))
+                Ok(handle)
             }
             #[cfg(not(target_arch="aarch64"))]
             {Err(Error::NotSupported)}

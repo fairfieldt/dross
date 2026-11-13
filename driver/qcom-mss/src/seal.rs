@@ -234,6 +234,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_before_the_claim_uses_the_file_up() {
+        // The kernel hands out the handle and claims last (one_guarded). A
+        // failure between identify and claim - no output slot, as on the first
+        // phone runs, or a handle table gone - leaves the file sealable.
+        let file = test_pins();
+        let n = file.len() as u64;
+        let mut ledger = Ledger::new();
+        check_in(&table(), &ledger, n).unwrap();
+        let pin = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
+        // ...the handle could not be installed: no claim.
+        assert!(!ledger.sealed(pin));
+        assert_eq!(check_in(&table(), &ledger, n), Ok(()));
+        let again = identify_in(&table(), n, &mut Bytes(file.clone()), &mut Bytes(Vec::new())).unwrap();
+        assert_eq!(ledger.claim(again), Ok(()));
+        assert_eq!(check_in(&table(), &ledger, n), Err(Error::State));
+    }
+
+    #[test]
     fn two_seals_of_one_file_racing_outside_the_lock_claim_it_once() {
         // Both pass the check, both copy and hash without the ledger, and only
         // the first claim is kept: the second caller discards its copy.
