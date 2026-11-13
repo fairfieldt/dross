@@ -3,7 +3,7 @@
 import argparse,json,subprocess,hashlib,os
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--asset',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args();root=Path(__file__).resolve().parents[3];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
-asset=a.asset.resolve();b=asset.read_bytes();assert len(b)==3035876 and hashlib.sha256(b).hexdigest()=='6c1490cd0af190f61622ffba6a74060fb81b7dafbe022d87e0fc3bb30a506265'
+asset=a.asset.resolve();b=asset.read_bytes();assert len(b)==3035876 and hashlib.sha256(b).hexdigest() in ('6c1490cd0af190f61622ffba6a74060fb81b7dafbe022d87e0fc3bb30a506265','0f81800262f534dc9ef7e9d28232ce3e9619d8424f8e4747d818cabbe03dc63a')
 (out/'Cargo.toml').write_text('[package]\nname="wlan-asset-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nprotocol={package="wcn3990",path='+json.dumps(str(root/'driver/wcn3990'))+'}\nsha2={version="=0.10.9",default-features=false}\ndross-abi={path="/Users/fairfieldt/.local/state/dross/worktrees/oneplus-6t-device-20261111/dross/abi"}\n[lib]\npath="lib.rs"\n')
 s='#![no_std]\nextern crate alloc;\nextern crate self as wcn3990;pub use protocol::*;\n#[path='+json.dumps(str(root/'driver/wcn3990/src/wlan_asset.rs'))+']pub mod wlan_asset;\n'
 s+=r'''

@@ -161,6 +161,32 @@ fn milliseconds() -> u64 {
     sys::clock() / 1_000_000
 }
 
+/// How long to wait for another process's Apps/UFS domain, such as a UFS checker started beside the console.
+const BANK_WAIT_MS: u64 = 5000;
+
+/// The controller's private bank. It goes beside the Apps/UFS domain, and the kernel answers Busy until that domain is
+/// installed. When another process installs it (this one was given no UFS grants), ask again for a bounded time.
+fn usb_bank(usb_dma: Handle, group: u64, wait: bool) -> Result<DmaSpace, Error> {
+    let until = milliseconds() + if wait { BANK_WAIT_MS } else { 0 };
+    let mut said = false;
+    loop {
+        match DmaSpace::platform(usb_dma, group, 4096) {
+            Ok(space) => return Ok(space),
+            Err(dross_rt::abi::Error::Busy) if milliseconds() < until => {
+                if !said {
+                    println!("usb: waiting for the Apps/UFS domain");
+                    said = true;
+                }
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+            }
+            Err(error) => {
+                println!("usb: SMMU bank {error:?}");
+                return Err(Error::Power("USB SMMU bank"));
+            }
+        }
+    }
+}
+
 /// Names the step, runs it, and on failure says which step and why.
 fn step<T>(name: &str, result: Result<T, Error>) -> Result<T, Error> {
     result.inspect_err(|error| println!("usb: FAIL at {name}: {error:?}"))
@@ -177,6 +203,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
         boot.value("qcom-usb-phy-seq").and_then(PhyTable::parse).ok_or(Error::Power("qcom-usb-phy-seq")),
     )?;
     // The Apps/UFS domain first, if this process is the one to install it: the USB bank goes beside it.
+    let ufs_here = boot.handle("resource/qcom-ufs-power").is_some();
     if let (Some(power), Some(dma), Some(group)) =
         (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
     {
@@ -199,7 +226,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<Driver<Region, NcDma
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", DmaSpace::platform(usb_dma, group, 4096).map_err(|_| Error::Power("USB SMMU bank")))?;
+    let mut space = step("USB SMMU bank", usb_bank(usb_dma, group, !ufs_here))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);

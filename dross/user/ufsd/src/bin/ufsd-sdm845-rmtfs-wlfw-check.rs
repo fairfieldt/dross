@@ -10,6 +10,16 @@ fn retain_until_reset() -> ! {
     }
 }
 #[cfg(target_arch = "aarch64")]
+/// `%hold-until-ms`: keep this process, and the Apps/UFS domain it installed, until that boot-clock time, because a USB
+/// console's SMMU bank sits beside that domain. At most 14 s, so it ends before the probe watchdog's bark.
+fn hold(boot: &dross_rt::bootstrap::Bootstrap) {
+    if let Some(ms) = boot.value_u64("hold-until-ms").filter(|&ms| ms <= 14_000) {
+        while sys::clock() / 1_000_000 < ms {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
 fn main(handle: Handle) -> i32 {
     use dross_rt::bootstrap::Bootstrap;
     use ufsd::{
@@ -121,6 +131,7 @@ fn main(handle: Handle) -> i32 {
         let time = boot.value_u64("gps-epoch-s").zip(boot.value_u64("gps-time-unc-ms"));
         let code = gps::run(session, ms, time);
         println!("RMTFS GPS {code} elapsed_ns={}", sys::clock().saturating_sub(start));
+        hold(&boot);
         return code;
     }
     // Copy engines, HTC and WMI in their own watchdog window after mission mode.
@@ -133,6 +144,7 @@ fn main(handle: Handle) -> i32 {
     match started {
         Ok(_) => {
             let _ = sys::close(session);
+            hold(&boot);
             0
         }
         // The copy engines may own retained buffers: keep everything until reset.

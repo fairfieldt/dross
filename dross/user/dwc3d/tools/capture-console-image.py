@@ -37,7 +37,13 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
+p.add_argument('--ufs-check', choices=['nv-inventory'],
+               help='a read-only UFS checker beside the console (ufsd-sdm845-nv-inventory: LUN5 GPT identity). It '
+                    'installs the Apps/UFS domain; dwc3d, given no UFS grants, waits for it and puts the USB bank beside '
+                    'it, and the checker keeps the domain until the console closes')
 a = p.parse_args()
+if a.ufs_check and a.unix:
+    raise SystemExit('--ufs-check runs beside the plain console, not --unix')
 if a.network and not a.unix:
     raise SystemExit('--network needs --unix')
 if a.session_ms is not None:
@@ -150,6 +156,9 @@ args = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-
         '@resource/system=resource/system', f'%usb-until-ms={a.until_ms}']
 if a.session_ms is not None:
     args.append(f'%usb-session-ms={a.session_ms}')
+if a.ufs_check:
+    # The checker owns the Apps/UFS domain; dwc3d gets no UFS grants and waits for that domain.
+    args = args[3:]
 # dwc3d stops itself at --until-ms; the check timeout only backs that up. The final sleep leaves its last
 # screen lines up before the reboot, which still comes before the bark (15 s after arming, later than t=0).
 if unix:
@@ -175,6 +184,15 @@ if unix:
         'start /bin/busybox sh /etc/phone-sshd.sh\n'
         'check-timeout 7000\ncheck /bin/busybox 0 sh /etc/phone-ssh-check.sh\n'
         f'wait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
+elif a.ufs_check:
+    # dwc3d starts first and waits for the checker's domain; the checker holds it until the console has closed.
+    ufs = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-regs=resource/qcom-ufs-regs',
+           '@resource/qcom-ufs-dma=resource/qcom-ufs-dma', '%qcom-ufs-dma-group=$qcom-ufs-dma-group',
+           '%qcom-ufs-dma-granule=$qcom-ufs-dma-granule', f'%hold-until-ms={a.until_ms}']
+    (out / 'input.conf').write_text(f'channel usbdone\ncheck-timeout {a.until_ms + 1500}\n'
+                                    'native dwc3d @usbdone=done ' + ' '.join(args) + '\n'
+                                    'native-check ufscheck 0 ' + ' '.join(ufs) + '\n'
+                                    f'wait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
 else:
     (out / 'input.conf').write_text(f'check-timeout {a.until_ms + 1500}\nnative-check dwc3d 0 ' + ' '.join(args)
                                     + '\nsleep 500\nreboot\n')
@@ -196,6 +214,13 @@ with (out / 'build.log').open('w') as log:
         run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release/tcp6-relay'),
              str(out / 'tcp6-relay.elf')], root / 'dross')
         extra += ['--module', 'tcp6-relay=' + str(out / 'tcp6-relay.elf'), '--usb-session-ms', str(a.session_ms)]
+    if a.ufs_check:
+        checker = {'nv-inventory': 'ufsd-sdm845-nv-inventory'}[a.ufs_check]
+        run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'ufsd',
+             '--features', 'native', '--bin', checker, '--target-dir', str(out / 'cargo-dwc3d')], root / 'dross')
+        run(['python3', 'rv64/module.py', str(out / 'cargo-dwc3d/aarch64-unknown-none/release' / checker),
+             str(out / 'ufs-check.elf')], root / 'dross')
+        extra += ['--module', 'ufscheck=' + str(out / 'ufs-check.elf')]
     if unix:
         extra += ['--module', 'unixd=' + str(out / 'unixd'), '--module', 'unix-netd=' + str(out / 'unix-netd'),
                   '--module', 'rootfs.tar=' + str(out / 'rootfs.tar')]
@@ -238,7 +263,7 @@ for k, f in inputs.items():
         changed.append(describe(f))
 names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.elf', 'input.conf', 'init.conf',
          'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
-        + (['tcp6-relay.elf'] if a.session_ms is not None else [])
+        + (['tcp6-relay.elf'] if a.session_ms is not None else []) + (['ufs-check.elf'] if a.ufs_check else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
