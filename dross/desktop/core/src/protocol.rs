@@ -80,6 +80,11 @@ pub enum Key {
     Back,
     /// The mouse's forward button.
     Forward,
+    /// The phone's volume keys, as the keyboard page's Volume Up and Down usages (`0x80`, `0x81`).
+    VolumeUp,
+    VolumeDown,
+    /// The power key (keyboard page usage `0x66`). The shell decides what it does; nothing here switches anything off.
+    Power,
     CapsLock,
     NumLock,
     Shift,
@@ -1199,6 +1204,9 @@ pub(crate) fn key_code(key: Key) -> u32 {
         Key::Unidentified => 0x110019,
         Key::Back => 0x11001a,
         Key::Forward => 0x11001b,
+        Key::VolumeUp => 0x11001c,
+        Key::VolumeDown => 0x11001d,
+        Key::Power => 0x11001e,
         Key::Function(n) => FUNCTION_KEYS + n as u32,
     }
 }
@@ -1232,6 +1240,9 @@ pub(crate) fn decode_key(n: u32) -> Result<Key, Fault> {
         0x110019 => Key::Unidentified,
         0x11001a => Key::Back,
         0x11001b => Key::Forward,
+        0x11001c => Key::VolumeUp,
+        0x11001d => Key::VolumeDown,
+        0x11001e => Key::Power,
         n if (FUNCTION_KEYS + 1..=FUNCTION_KEYS + 24).contains(&n) => {
             Key::Function((n - FUNCTION_KEYS) as u8)
         }

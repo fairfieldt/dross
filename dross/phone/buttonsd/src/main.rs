@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! `buttonsd`: the phone's key worker (plan dross/phone/plans/buttons-stage7.md). It polls the power key (PON `0x0810`) and
+//! volume keys (PM8998 GPIO5 and GPIO6) every 10 ms and watches the alert slider through its TLMM pin interrupts (SPI 240,
+//! pins 24, 52 and 126), and sends `qcom_buttons::ipc` records. Reads only: no PMIC or pin write except the kernel's named
+//! interrupt arming of the three slider pins. The logic is `qcom_buttons::worker` and is host-tested; this file is the
+//! hardware and the channel.
+//!
+//! With a `keys` channel handle it is the worker of a supervisor that owns the desktop seat: records go to that channel
+//! and nothing is printed per event. Without one (`mode selftest`) it is its own supervisor: each record goes through
+//! `ipc::Receiver` and the seat key it would send is printed, so a person can check the path on the phone.
+//!
+//! The session lasts `session-ms` (default 30000, at most 55000) and steps the kernel's finite-boot guard
+//! (`KEY_WAIT_STEP`) every 100 ms, which is what lets a person act inside the probe watchdog's span.
+#![no_std]
+#![no_main]
+use core::fmt::Write;
+use dross_rt::{Error, Handle, abi::{pmic, pmic::control as ctl, vm}, bootstrap::Bootstrap, sys};
+use qcom_buttons::{
+    Edge, Key, Raw,
+    ipc::{Output, Payload, Receiver, Record, SliderState},
+    worker::{MAX_PER_POLL, Worker},
+};
+dross_rt::main!(run);
+
+fn line(args: core::fmt::Arguments<'_>) {
+    struct Text {
+        bytes: [u8; 160],
+        len: usize,
+    }
+    impl Write for Text {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let n = s.floor_char_boundary(self.bytes.len() - self.len);
+            self.bytes[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    let mut text = Text { bytes: [0; 160], len: 0 };
+    let _ = text.write_fmt(args);
+    sys::log(core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("buttonsd: text"));
+}
+macro_rules! out { ($($a:tt)*) => { line(format_args!($($a)*)) }; }
+
+const PINS: [u64; 4] = [24, 52, 124, 126];
+/// Kernel interrupt source numbers of the slider pins (`pmic::control::PROFILE_KEYS_IRQ`): TLMM 24, 52, 126.
+const SLIDER_SOURCES: [u64; 3] = [3, 4, 6];
+const POLL_MS: u64 = 10;
+const STEP_EVERY_MS: u32 = 100;
+
+struct Hw {
+    pon: Handle,
+    keys: Handle,
+    pages: [u64; 4],
+    failed: bool,
+}
+impl Hw {
+    fn rd(&mut self, h: Handle, flat: u64) -> u8 {
+        match sys::pmic(h, pmic::READ, flat, 1) {
+            Ok(v) => v as u8,
+            Err(e) => {
+                if !self.failed {
+                    out!("buttonsd: ERR read {flat:05x} {e:?}");
+                }
+                self.failed = true;
+                0xff
+            }
+        }
+    }
+    fn raw(&mut self) -> Raw {
+        let (pon, keys) = (self.pon, self.keys);
+        Raw { pon_status: self.rd(pon, 0x0810), gpio_vol_down: self.rd(keys, 0xc410), gpio_vol_up: self.rd(keys, 0xc510) }
+    }
+    /// Levels of TLMM 126, 52, 24 (true = high).
+    fn pins(&self) -> (bool, bool, bool) {
+        let level = |i: usize| unsafe { core::ptr::read_volatile((self.pages[i] + 4) as *const u32) } & 1 != 0;
+        (level(3), level(1), level(0))
+    }
+}
+
+/// Slider interrupt custody: one notification bound to the TLMM summary interrupt and the three slider pins armed.
+struct Irq {
+    control: Handle,
+    notify: Handle,
+    bound: Handle,
+    wakes: u32,
+    masked: bool,
+}
+fn irq_setup(boot: &Bootstrap) -> Option<Irq> {
+    let control = boot.handle("resource/qcom-keys-irq-control")?;
+    let tlmm = boot.handle("resource/qcom-tlmm-irq")?;
+    let notify = sys::notify_create().ok()?;
+    let bound = sys::irq_bind(tlmm, 240, notify, 1, 0).map_err(|e| out!("buttonsd: ERR bind 240 {e:?}")).ok()?;
+    for (done, src) in SLIDER_SOURCES.into_iter().enumerate() {
+        if let Err(e) = sys::pmic_control(control, ctl::IRQ_ARM, src, 0) {
+            out!("buttonsd: ERR arm source {src} {e:?}");
+            for undo in SLIDER_SOURCES.into_iter().take(done) {
+                let _ = sys::pmic_control(control, ctl::IRQ_DISARM, undo, 0);
+            }
+            let _ = sys::close(bound);
+            return None;
+        }
+    }
+    Some(Irq { control, notify, bound, wakes: 0, masked: false })
+}
+impl Irq {
+    /// Wait up to the poll interval; an edge ends the wait early and is serviced (counted and cleared by the kernel).
+    fn pause(&mut self, end: u64) {
+        match sys::notify_wait(self.notify, end) {
+            Ok(bits) if bits & 1 != 0 => {
+                self.wakes += 1;
+                let r = sys::pmic_control(self.control, ctl::IRQ_SERVICE, 1, 0).unwrap_or(1 << 31);
+                if r & (1 << 31) != 0 {
+                    // Unexplained: leave the line masked and keep polling, as the plan says.
+                    self.masked = true;
+                } else {
+                    let _ = sys::irq_ack(self.bound);
+                }
+            }
+            _ => {}
+        }
+        if self.masked {
+            while sys::clock() < end {
+                sys::yield_now();
+            }
+        }
+    }
+    fn finish(self) -> (u32, bool) {
+        for src in SLIDER_SOURCES {
+            let _ = sys::pmic_control(self.control, ctl::IRQ_DISARM, src, 0);
+        }
+        let _ = sys::close(self.bound);
+        (self.wakes, self.masked)
+    }
+}
+
+fn pause_plain(end: u64) {
+    while sys::clock() < end {
+        sys::yield_now();
+    }
+}
+
+fn key_name(usage: u8) -> &'static str {
+    Key::ALL.into_iter().find(|k| k.usage() == usage).map_or("?", |k| k.name())
+}
+fn slider_name(state: SliderState) -> &'static str {
+    match state {
+        SliderState::Position(p) => p.name(),
+        SliderState::Unknown => "unknown",
+    }
+}
+
+/// What the supervisor does in selftest: counts for the verdict.
+#[derive(Default)]
+struct Seen {
+    press: [u32; 3],
+    release: [u32; 3],
+    slider_changes: u32,
+}
+
+fn send(sink: Option<Handle>, rx: &mut Receiver, seen: &mut Seen, record: Record) -> Result<(), Error> {
+    let bytes = record.encode().map_err(|_| Error::InvalidArgs)?;
+    if let Some(channel) = sink {
+        // A full queue is terminal: a dropped key edge would leave the seat's idea of the keys wrong.
+        return sys::channel_write(channel, &bytes, &[]);
+    }
+    match rx.accept(&bytes, 0) {
+        Ok(Output::Key { usage, pressed }) => {
+            let i = Key::ALL.into_iter().find(|k| k.usage() == usage).map_or(0, |k| k.index());
+            if pressed {
+                seen.press[i] += 1;
+            } else {
+                seen.release[i] += 1;
+            }
+            out!("seat key {} {} (usage {usage:#04x}, seq {})", key_name(usage), if pressed { "press" } else { "release" }, record.sequence);
+        }
+        Ok(Output::Slider(state)) => {
+            if record.sequence > 1 {
+                seen.slider_changes += 1;
+            }
+            out!("seat slider {} (seq {})", slider_name(state), record.sequence);
+        }
+        Ok(Output::Terminal { count, .. }) => out!("seat terminal, release {count} keys"),
+        Err(f) => {
+            out!("buttonsd: receiver refused seq {}: {f:?}", record.sequence);
+            return Err(Error::InvalidArgs);
+        }
+    }
+    Ok(())
+}
+
+fn run(handle: Handle) -> i32 {
+    let boot = match Bootstrap::read(handle) {
+        Ok(b) => b,
+        Err(e) => {
+            out!("buttonsd: bootstrap {e:?}");
+            sys::log_written();
+            return 0;
+        }
+    };
+    let sink = boot.handle("keys");
+    let selftest = sink.is_none();
+    let session_ms = boot.value_u64("session-ms").unwrap_or(30_000).min(55_000);
+    let (Some(pon), Some(keys)) = (boot.handle("resource/qcom-pmic-pon-read"), boot.handle("resource/qcom-pmic-keys-read")) else {
+        out!("buttonsd: no PMIC read grants");
+        sys::log_written();
+        return 1;
+    };
+    let mut pages = [0u64; 4];
+    for (i, pin) in PINS.into_iter().enumerate() {
+        let mut name = [0u8; 40];
+        let prefix = b"hardware/qcom-tlmm-gpio";
+        name[..prefix.len()].copy_from_slice(prefix);
+        let mut n = prefix.len();
+        for d in [pin / 100, pin / 10 % 10, pin % 10].into_iter().skip_while(|&d| d == 0) {
+            name[n] = b'0' + d as u8;
+            n += 1;
+        }
+        match boot.handle(core::str::from_utf8(&name[..n]).unwrap_or("")).map(|h| sys::vm_map(h, 0, 4096, 0, vm::READ)) {
+            Some(Ok(at)) => pages[i] = at,
+            _ => {
+                out!("buttonsd: gpio{pin} page unavailable");
+                sys::log_written();
+                return 1;
+            }
+        }
+    }
+    let mut hw = Hw { pon, keys, pages, failed: false };
+    let mut irq = irq_setup(&boot);
+    out!("buttonsd: {} session {session_ms} ms, slider interrupts {}", if selftest { "selftest" } else { "worker" },
+        if irq.is_some() { "armed" } else { "off (polling)" });
+    let start = sys::clock();
+    let now_ms = |c: u64| (c.saturating_sub(start) / 1_000_000) as u32;
+    let epoch = start | 1;
+    let (mut worker, seed) = Worker::new(epoch, hw.raw(), hw.pins(), 0, start.max(1));
+    let mut rx = Receiver::default();
+    let mut seen = Seen::default();
+    let mut failed = send(sink, &mut rx, &mut seen, seed).is_err();
+    if selftest {
+        out!("Press each key, then move the slider");
+    }
+    let mut since_step = STEP_EVERY_MS;
+    let mut stepped = true;
+    while !failed && u64::from(now_ms(sys::clock())) < session_ms {
+        if since_step >= STEP_EVERY_MS {
+            since_step = 0;
+            if let Err(e) = sys::pmic(hw.pon, pmic::KEY_WAIT_STEP, 0, 0) {
+                out!("buttonsd: ERR keystep {e:?}");
+                stepped = false;
+                break;
+            }
+        }
+        let now = sys::clock();
+        let mut records = [None; MAX_PER_POLL];
+        let n = worker.poll(hw.raw(), hw.pins(), now_ms(now), now.max(1), &mut records);
+        for r in records.into_iter().take(n).flatten() {
+            if selftest && matches!(r.payload, Payload::Slider(_)) {
+                // The raw pins behind a slider report, so an unexpected state can be read off the screen.
+                let (p126, p52, p24) = hw.pins();
+                out!("  pins 126={} 52={} 24={}", p126 as u8, p52 as u8, p24 as u8);
+            }
+            if send(sink, &mut rx, &mut seen, r).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        let end = sys::after_ms(POLL_MS);
+        match irq.as_mut() {
+            Some(i) => i.pause(end),
+            None => pause_plain(end),
+        }
+        since_step += POLL_MS as u32 + 1;
+    }
+    let terminal = worker.terminal(sys::clock().max(1));
+    let terminal_ok = send(sink, &mut rx, &mut seen, terminal).is_ok();
+    let (wakes, masked) = irq.take().map_or((0, false), |i| i.finish());
+    let ok = !failed && terminal_ok && stepped && !hw.failed;
+    if selftest {
+        out!("buttonsd: keys power {}/{} volup {}/{} voldown {}/{}; slider changes {}; irq wakes {wakes} masked {}",
+            seen.press[0], seen.release[0], seen.press[1], seen.release[1], seen.press[2], seen.release[2], seen.slider_changes, masked as u8);
+        let all = (0..3).all(|i| seen.press[i] >= 1 && seen.press[i] == seen.release[i]);
+        out!("buttonsd: DONE {}", if ok && all && seen.slider_changes >= 2 { "PASS" } else { "FAIL" });
+    } else {
+        out!("buttonsd: worker ended after {} records, irq wakes {wakes} masked {}", worker.sequence(), masked as u8);
+    }
+    let _ = (Edge::Press, Payload::Terminal);
+    sys::log_written();
+    if ok { 0 } else { 1 }
+}
