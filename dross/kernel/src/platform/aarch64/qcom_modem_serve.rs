@@ -83,6 +83,8 @@ fn step(
             process,
             rfsa: &inner.rfsa,
             file_deadline: None,
+            timing: Default::default(),
+            checked: Default::default(),
         };
         let polled = inner.protocol.poll(&mut edge);
         drop(edge);

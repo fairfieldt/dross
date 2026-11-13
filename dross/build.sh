@@ -45,6 +45,8 @@ done
 # What init starts (INIT_CONF, e.g. linux/qemu-init.conf for run-qemu.sh).
 if [ -n "${INIT_CONF:-}" ]; then
     cp "$INIT_CONF" "$esp/modules/init.conf"
+    # Fail on a channel, bootstrap or broker capacity it exceeds, before booting it.
+    python3 user/init/tools/init_conf_check.py "$esp/modules/init.conf" >&2
 fi
 # NETBOOT=1: also target/netboot/dross.efi, the loader with the kernel and modules (stripped) built in, for
 # booting over the network (README, "Network boot").
