@@ -28,7 +28,8 @@ fn endpoint<'b, 'a>(node: FdtNode<'b, 'a>) -> Option<FdtNode<'b, 'a>> {
 }
 fn grant(base: u64, size: u64) -> Entry {
     Entry::with_rights(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size })),
-        rights::READ | rights::WRITE | rights::TRANSFER)
+        // DUPLICATE: init gives a restarted service the same description again (DRIVER-RESTART.md).
+        rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE)
 }
 fn publish(name: &str, body: String, grants: Vec<Entry>, text: &mut String, handles: &mut Vec<Entry>) {
     let (producer, consumer) = ChannelEnd::pair();
