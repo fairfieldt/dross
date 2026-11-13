@@ -45,6 +45,25 @@ struct Transfer {
     plans: VecDeque<Block>,
     incoming: VecDeque<Vec<u8>>,
     done: bool,
+    /// When the last DATA block was published, when an ACK not yet acted on
+    /// arrived, and when the ACK that opened the current window arrived.
+    sent_at: u64,
+    ack_at: Option<u64>,
+    answer_from: Option<u64>,
+}
+/// Where a read transfer's time goes, in nanoseconds of the edge's clock:
+/// waiting for the modem's ACK after a window's last block, answering an ACK
+/// with the next window's first block, and waiting for a GLINK intent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TftpTiming {
+    pub blocks: u32,
+    pub acks: u32,
+    pub ack_wait_ns: u64,
+    pub ack_wait_max_ns: u64,
+    pub answer_ns: u64,
+    pub answer_max_ns: u64,
+    pub intent_requests: u32,
+    pub intent_ns: u64,
 }
 #[derive(Clone,Copy,Debug)]
 pub struct PacketMeta{pub kind:u32,pub source:Address,pub destination:Address,pub bytes:usize,pub qmi:Option<(u8,u16,u16,u16)>}
@@ -92,6 +111,7 @@ pub struct FirmwareObserved {
     pub del_client: u64,
     /// The last frame the router left alone. Read with `stray`, never instead of it.
     pub last_stray: Option<router::Stray>,
+    pub tftp: TftpTiming,
 }
 pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
@@ -107,6 +127,10 @@ pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     observed: FirmwareObserved,
     control: Option<Handshake>,
     clock: u64,
+    /// The edge's clock when the frame being handled was read, and when the
+    /// pending GLINK intent request was published.
+    rx_at: u64,
+    intent_at: Option<u64>,
 }
 impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     pub fn new(asset: Verified<S>, files: F) -> Result<Self> {
@@ -124,6 +148,8 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             observed: FirmwareObserved::default(),
             control: None,
             clock: 0,
+            rx_at: 0,
+            intent_at: None,
         })
     }
     /// Start the WLFW client on the discovered server. File services keep running.
@@ -342,7 +368,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         self.advertisement_queued = true;
         Ok(())
     }
-    fn finish(&mut self, sent: Sent) -> Result<()> {
+    fn finish(&mut self, sent: Sent, now: u64) -> Result<()> {
         match sent {
             Sent::Advertisement => self.observed.advertised = true,
             Sent::LocatorAdvertisement => self.observed.locator_advertised = true,
@@ -370,11 +396,16 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 .ok_or(Error::Missing)?
                 .sent(0)?,
             Sent::Data(i, n, bytes) => {
-                self.transfers
-                    .get_mut(i)
-                    .and_then(|t| t.reader.as_mut())
-                    .ok_or(Error::Missing)?
-                    .sent(n)?;
+                let t = self.transfers.get_mut(i).ok_or(Error::Missing)?;
+                t.reader.as_mut().ok_or(Error::Missing)?.sent(n)?;
+                t.sent_at = now;
+                let timing = &mut self.observed.tftp;
+                timing.blocks = timing.blocks.saturating_add(1);
+                if let Some(from) = t.answer_from.take() {
+                    let ns = now.saturating_sub(from);
+                    timing.answer_ns = timing.answer_ns.saturating_add(ns);
+                    timing.answer_max_ns = timing.answer_max_ns.max(ns);
+                }
                 self.observed.sent_bytes = self.observed.sent_bytes.saturating_add(bytes as u64)
             }
             Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
@@ -397,6 +428,10 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 self.observed.failure_stage="GLINK/data-prepare";
                 match self.protocol.endpoint.send(&message.bytes) {
                     Ok(frames) => {
+                        if let Some(at) = self.intent_at.take() {
+                            let timing = &mut self.observed.tftp;
+                            timing.intent_ns = timing.intent_ns.saturating_add(edge.now().saturating_sub(at));
+                        }
                         if frames.len() > QUEUE_MAX
                             || frames.iter().any(|f| f.is_empty() || f.len() > FRAME_MAX)
                         {
@@ -414,7 +449,12 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                     }
                     Err(Error::Busy) => {
                         match self.protocol.endpoint.request_intent(message.bytes.len()) {
-                            Ok(frame) => self.protocol.frames(alloc::vec![frame])?,
+                            Ok(frame) => {
+                                self.protocol.frames(alloc::vec![frame])?;
+                                let timing = &mut self.observed.tftp;
+                                timing.intent_requests = timing.intent_requests.saturating_add(1);
+                                self.intent_at.get_or_insert(edge.now());
+                            }
                             Err(Error::Busy) => {}
                             Err(e) => return Err(e),
                         }
@@ -433,7 +473,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                     self.protocol.observed.tx = self.protocol.observed.tx.saturating_add(1);
                     self.protocol.notified = false;
                     if let Some(sent) = frame.sent {
-                        self.finish(sent)?
+                        self.finish(sent, edge.now())?
                     }
                 }
                 Err(Error::Busy) => {
@@ -485,6 +525,9 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             plans: VecDeque::new(),
             incoming: VecDeque::new(),
             done: false,
+            sent_at: 0,
+            ack_at: None,
+            answer_from: None,
         });
         self.observed.requests = self.observed.requests.saturating_add(1);
         if active >= ACTIVE_LIMIT {
@@ -572,11 +615,20 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 continue;
             }
             while let Some(bytes) = self.transfers[i].incoming.pop_front() {
-                let reader = self.transfers[i]
-                    .reader
-                    .as_mut()
-                    .ok_or(Error::Correlation)?;
-                match reader.accept(&bytes)? {
+                let transfer = &mut self.transfers[i];
+                let reader = transfer.reader.as_mut().ok_or(Error::Correlation)?;
+                let ack = reader.accept(&bytes)?;
+                if let Some(at) = transfer.ack_at.take() {
+                    if !matches!(ack, Ack::Duplicate) {
+                        let ns = at.saturating_sub(transfer.sent_at);
+                        let timing = &mut self.observed.tftp;
+                        timing.acks = timing.acks.saturating_add(1);
+                        timing.ack_wait_ns = timing.ack_wait_ns.saturating_add(ns);
+                        timing.ack_wait_max_ns = timing.ack_wait_max_ns.max(ns);
+                        transfer.answer_from = matches!(ack, Ack::Next).then_some(at);
+                    }
+                }
+                match ack {
                     Ack::Duplicate => {}
                     Ack::Complete => {
                         self.transfers[i].done = true;
@@ -625,6 +677,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     }
     fn packet(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.observed.failure_stage="QRTR/parse";
+        let rx_at = self.rx_at;
         let packet = Packet::parse(&bytes)?;
         let qmi=if [files::RMTFS_PORT,files::RFSA_PORT,servreg::LISTENER].contains(&packet.destination.port){files::RequestMeta::capture(packet.destination.port,packet.source,packet.body).header}else{None};
         self.observed.last_parsed_packet=Some(PacketMeta{kind:packet.kind,source:packet.source,destination:packet.destination,bytes:packet.body.len(),qmi});
@@ -740,6 +793,9 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             {
                 return Err(Error::Correlation);
             }
+            if transfer.reader.is_some() && transfer.ack_at.is_none() {
+                transfer.ack_at = Some(rx_at);
+            }
             transfer.incoming.push_back(packet.body.to_vec());
         }
         if packet.confirm_rx {
@@ -806,6 +862,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             return Ok(None);
         }
         let bytes = edge.peek(0, size)?;
+        self.rx_at = edge.now();
         self.observed.failure_stage="GLINK/receive";
         self.observed.last_glink=Some((header.command,header.channel,header.value));
         let effects = self.protocol.endpoint.receive(&bytes)?;

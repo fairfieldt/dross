@@ -20,6 +20,10 @@ pub struct Observed {
     pub rsize: Option<u64>,
     pub seek: Option<u64>,
     pub tsize: Option<u64>,
+    /// What the requester asked for; the reply may grant less.
+    pub blksize: Option<u64>,
+    pub wsize: Option<u64>,
+    pub timeoutms: Option<u64>,
     pub options: u8,
     pub malformed: bool,
 }
@@ -93,6 +97,12 @@ pub fn inspect(bytes: &[u8]) -> Observed {
             &mut out.seek
         } else if key.eq_ignore_ascii_case(b"tsize") {
             &mut out.tsize
+        } else if key.eq_ignore_ascii_case(b"blksize") {
+            &mut out.blksize
+        } else if key.eq_ignore_ascii_case(b"wsize") {
+            &mut out.wsize
+        } else if key.eq_ignore_ascii_case(b"timeoutms") {
+            &mut out.timeoutms
         } else {
             continue;
         };
