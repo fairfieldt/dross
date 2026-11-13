@@ -27,12 +27,25 @@
 //! line (engine and pin) and the RTS pin. Those separate a TX pin that never
 //! moves, an RTS never asserted and a chip that never answers.
 //!
-//! From the baud command on it keeps the bytes received (up to 64; bytes the
-//! kernel drops with a parity or GP1 error never arrive) and prints them in hex
-//! with the error counters just before and just after the line goes to 3.2
-//! Mbaud. If no answer comes at 3.2 Mbaud, it sends the version query once at
-//! 3.2 Mbaud and, unanswered, once at 115200, and prints which rate the
-//! controller answers at and the bytes each query brought.
+//! From the baud command on it keeps the bytes received (up to 128; bytes the
+//! kernel drops with a parity or GP1 error never arrive, but are counted) and
+//! prints them in hex with the time of the first relative to the line change
+//! to 3.2 Mbaud, and the error counters at the command, just before and just
+//! after the change, and at the end. It prints the RTS pin when the command
+//! has left, and samples RTS, RX (pin) and CTS at every receive poll during
+//! the wait and after the change, as runs of RTS levels with their times, so
+//! the moment RTS goes ready shows. It times the UART_LINE call. If no answer
+//! comes, it keeps reading for 100 ms more (Linux's reply window again), then
+//! sends the version query once at 3.2 Mbaud and once at 115200, and prints
+//! each result with the bytes it brought.
+//!
+//! `%bt-baud-wait-us=N` (1000-10000, Linux's usleep_range(1000, 10000); default
+//! 10000, qca-bt BAUD_SETTLE_US) is the wait after the baud command has left,
+//! before the line change.
+//!
+//! `%bt-loopback=1` also sends 96 bytes through the internal loopback at
+//! 115200 and at 3.2 Mbaud and prints how long each took to leave (expected
+//! 8333 us and 300 us at 10 bits per byte), which measures the engine's rate.
 //!
 //! `%bt-baud=115200` (diagnostics only; the default is 3200000) stops after the
 //! version at 115200 and prints "baud stage skipped": the patch would take
@@ -58,7 +71,7 @@ use qca_bt::{
     h4::PacketType,
     link::{Link, LinkError},
     port::{Line, Port},
-    startup::{Config, Shutdown, Stage, Startup, Step},
+    startup::{BAUD_SETTLE_RANGE_US, BAUD_SETTLE_US, Config, Shutdown, Stage, Startup, Step},
     vendor::{
         EDL_PATCH_CMD_OPCODE, EDL_PATCH_VER_REQ_CMD, HCI_EV_VENDOR, POWER_OFF_PULSE, POWER_ON_PULSE,
         QCA_BAUDRATE_3200000, baud_frame,
@@ -81,11 +94,17 @@ const START_REPLY_MS: u64 = 3000;
 /// Bound on the pre-shutdown answer at shutdown.
 const REPLY_MS: u64 = 1000;
 /// Bytes kept from the baud command on, and from each rate probe.
-const CAPTURE: usize = 64;
+const CAPTURE: usize = 128;
 /// Wait for the version answer in each rate probe.
 const PROBE_MS: u64 = 200;
+/// After a baud timeout, more reading before the probes: Linux's 100 ms
+/// reply window (hci_qca.c:1538) once more.
+const LINGER_MS: u64 = 100;
 /// Loopback pattern: no 0xFC (power on) and no 0xC0 (power off).
 const PATTERN: [u8; 8] = [0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96];
+/// Bytes per loopback rate check: 24 words, below the RTS watermark (30), so
+/// the transmitter never waits for the reader.
+const LOOP_BYTES: usize = 96;
 
 fn now_ms() -> u64 {
     sys::clock() / 1_000_000
@@ -223,14 +242,69 @@ impl Capture {
         }
     }
 }
-/// The line change to 3.2 Mbaud: when, and the error counters just before and
-/// just after it.
+/// The line change to 3.2 Mbaud: when it was asked and when UART_LINE
+/// returned, and the error counters just before and just after it.
 #[derive(Clone, Copy)]
 struct Switch {
     baud_sent_ns: u64,
+    asked_ns: u64,
     at_ns: u64,
     before: Option<u64>,
     after: Option<u64>,
+}
+
+/// Line samples, one per receive poll, from a starting time: RTS pin levels as
+/// runs (level, polls, microseconds from the start to the run's first poll),
+/// RX pin low and CTS high counts.
+#[derive(Clone, Copy)]
+struct Trace {
+    from_ns: u64,
+    n: u32,
+    rts_high: u32,
+    rx_pin_low: u32,
+    cts_high: u32,
+    runs: [(u8, u32, u64); 8],
+    nruns: usize,
+    /// Polls from the start of a ninth run on, not kept as runs.
+    more: u32,
+}
+impl Trace {
+    const fn new(from_ns: u64) -> Self {
+        Self { from_ns, n: 0, rts_high: 0, rx_pin_low: 0, cts_high: 0, runs: [(0, 0, 0); 8], nruns: 0, more: 0 }
+    }
+    fn push(&mut self, word: u64, at_ns: u64) {
+        let rts = bit(word, PAD_RTS) as u8;
+        self.n += 1;
+        self.rts_high += u32::from(rts);
+        self.rx_pin_low += (bit(word, PAD_RX) == 0) as u32;
+        self.cts_high += bit(word, CTS) as u32;
+        match self.nruns {
+            _ if self.more > 0 => self.more += 1,
+            n if n > 0 && self.runs[n - 1].0 == rts => self.runs[n - 1].1 += 1,
+            n if n < self.runs.len() => {
+                self.runs[n] = (rts, 1, at_ns.saturating_sub(self.from_ns) / 1000);
+                self.nruns += 1;
+            }
+            _ => self.more = 1,
+        }
+    }
+    fn print(&self, name: &str) {
+        if self.n == 0 {
+            println!("btcheck: {name}: no poll");
+            return;
+        }
+        let mut runs = String::new();
+        for &(level, polls, us) in &self.runs[..self.nruns] {
+            runs.push_str(&format!(" {level}x{polls}@{us}us"));
+        }
+        if self.more > 0 {
+            runs.push_str(&format!(" then {} polls not shown", self.more));
+        }
+        println!(
+            "btcheck: {name}: {} polls, rts pin high {} (runs level x polls @ start:{runs}), rx pin low {}, cts high {}",
+            self.n, self.rts_high, self.rx_pin_low, self.cts_high
+        );
+    }
 }
 
 /// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
@@ -253,6 +327,17 @@ struct Uart {
     /// From the baud command on; then each probe's own.
     capture: Option<Capture>,
     baud_sent_ns: Option<u64>,
+    /// Counters as the baud command was sent.
+    baud_counters: Option<u64>,
+    /// When the transmitter was first seen empty after the baud command, and
+    /// the state word then (the RTS pin).
+    baud_left: Option<(u64, u64)>,
+    /// Receive polls between the command and the line change, and after it.
+    settle_trace: Option<Trace>,
+    reply_trace: Option<Trace>,
+    /// Sampling the line at each receive, from the baud command until the
+    /// first send after the change (the patch) or the probes.
+    tracing: bool,
     switch: Option<Switch>,
     /// The last call the kernel refused and its error.
     refused: Option<(&'static str, Error)>,
@@ -274,22 +359,59 @@ impl Uart {
             rx_first_len: 0,
             capture: None,
             baud_sent_ns: None,
+            baud_counters: None,
+            baud_left: None,
+            settle_trace: None,
+            reply_trace: None,
+            tracing: false,
             switch: None,
             refused: None,
         }
     }
-    /// The bytes after the baud command and the counters around the switch.
+    /// The bytes after the baud command, the RTS pin around it and the
+    /// counters around the switch.
     fn print_baud(&self) {
+        let Some(sent) = self.baud_sent_ns else { return };
+        match self.baud_left {
+            Some((at, word)) => println!(
+                "btcheck: baud command left {} us after its send; then rts pin {} cts {} rx pin {}",
+                (at - sent) / 1000,
+                bit(word, PAD_RTS),
+                bit(word, CTS),
+                bit(word, PAD_RX)
+            ),
+            None => println!("btcheck: baud command never seen leaving"),
+        }
+        if let Some(t) = self.settle_trace {
+            t.print("wait after the baud command");
+        }
         let Some(sw) = self.switch else { return };
         let errors = |w: Option<u64>| match w.map(counters) {
             Some([_, framing, brk, _]) => format!("framing {framing} break {brk}"),
             None => String::from("counters refused"),
         };
         println!(
-            "btcheck: 3.2 Mbaud {} us after the baud command left; before it {}, after it {}",
-            (sw.at_ns - sw.baud_sent_ns) / 1000,
+            "btcheck: 3.2 Mbaud asked {} us after the baud command's send ({} us after it left), UART_LINE took {} us; before it {}, after it {}",
+            (sw.asked_ns - sw.baud_sent_ns) / 1000,
+            self.baud_left.map_or(0, |(at, _)| sw.asked_ns.saturating_sub(at) / 1000),
+            (sw.at_ns - sw.asked_ns) / 1000,
             errors(sw.before),
             errors(sw.after)
+        );
+        if let Some(t) = self.reply_trace {
+            t.print("after the switch");
+        }
+        let delta = |a: Option<u64>, b: Option<u64>| match (a.map(counters), b.map(counters)) {
+            (Some([o0, f0, b0, p0]), Some([o1, f1, b1, p1])) => {
+                format!("overrun +{} framing +{} break +{} parity +{}", o1 - o0, f1 - f0, b1 - b0, p1 - p0)
+            }
+            _ => String::from("counters refused"),
+        };
+        let now = sys::uart_counters(self.lease).ok();
+        println!(
+            "btcheck: errors from the baud command to the switch: {}; from the switch to now: {}",
+            delta(self.baud_counters, sw.before),
+            delta(sw.after, now)
         );
         let Some(c) = self.capture else { return };
         match c.first_ns {
@@ -397,6 +519,21 @@ impl Uart {
             println!("btcheck: refused by {call}: {e:?}");
         }
     }
+    /// Keeps receiving (and sampling the line) for `ms`, into the capture.
+    fn linger(&mut self, ms: u64) {
+        let until = now_ms() + ms;
+        let mut scratch = [0u8; 64];
+        while now_ms() < until {
+            match self.recv(&mut scratch) {
+                Ok(0) => sys::yield_now(),
+                Ok(_) => {}
+                Err(_) => {
+                    self.print_refusal();
+                    return;
+                }
+            }
+        }
+    }
 }
 impl Port for Uart {
     type Error = Error;
@@ -406,6 +543,12 @@ impl Port for Uart {
         let off = self.looks[BEFORE_OFF].is_none() && self.line == Some(Line::Boot2400NoFlow) && bytes == [POWER_OFF_PULSE];
         if off {
             self.look(BEFORE_OFF)?;
+        }
+        let baud = self.baud_sent_ns.is_none()
+            && self.line == Some(Line::Init115200NoFlow)
+            && bytes.starts_with(&baud_frame(QCA_BAUDRATE_3200000)[..3]);
+        if baud {
+            self.baud_counters = sys::uart_counters(self.lease).ok();
         }
         let sent_ns = sys::clock();
         let r = sys::uart_send(self.lease, bytes);
@@ -417,16 +560,26 @@ impl Port for Uart {
             self.pulse_ms = Some(now_ms());
             self.tx_samples[1] = Some(self.sample_tx(sent_ns, SAMPLE_ON_MS)?);
         }
-        if self.baud_sent_ns.is_none()
-            && self.line == Some(Line::Init115200NoFlow)
-            && bytes.starts_with(&baud_frame(QCA_BAUDRATE_3200000)[..3])
-        {
+        if baud {
             self.baud_sent_ns = Some(sent_ns);
             self.capture = Some(Capture::new());
+            self.settle_trace = Some(Trace::new(sent_ns));
+            self.tracing = true;
+        } else if self.switch.is_some() {
+            // The first send after the change (the patch) ends the trace.
+            self.tracing = false;
         }
         Ok(taken)
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.tracing {
+            let w = self.state()?;
+            let now = sys::clock();
+            let trace = if self.switch.is_some() { &mut self.reply_trace } else { &mut self.settle_trace };
+            if let Some(t) = trace.as_mut() {
+                t.push(w, now);
+            }
+        }
         if self.watching {
             let w = self.state()?;
             let s = &mut self.wait;
@@ -463,8 +616,9 @@ impl Port for Uart {
             self.look(AFTER_OFF)?;
         }
         // The counters just before and after the first change to 3.2 Mbaud.
-        let switching = line == Line::Run3200000Flow && self.switch.is_none();
+        let switching = line == Line::Run3200000Flow && self.switch.is_none() && self.baud_sent_ns.is_some();
         let before = if switching { sys::uart_counters(self.lease).ok() } else { None };
+        let asked_ns = sys::clock();
         // The kernel refuses a line change while a byte is still leaving;
         // give the transmitter up to 5 ms, then ask once more.
         let mut r = sys::uart_line(self.lease, state, false);
@@ -478,7 +632,9 @@ impl Port for Uart {
         self.check(call, r)?;
         if switching && let Some(baud_sent_ns) = self.baud_sent_ns {
             let at_ns = sys::clock();
-            self.switch = Some(Switch { baud_sent_ns, at_ns, before, after: sys::uart_counters(self.lease).ok() });
+            let after = sys::uart_counters(self.lease).ok();
+            self.switch = Some(Switch { baud_sent_ns, asked_ns, at_ns, before, after });
+            self.reply_trace = Some(Trace::new(at_ns));
         }
         self.line = Some(line);
         if line == Line::Init115200Flow && self.pulse_ms.is_some() {
@@ -494,7 +650,12 @@ impl Port for Uart {
         Ok(())
     }
     fn tx_empty(&mut self) -> Result<bool, Error> {
-        Ok(self.state()? >> 32 & 3 == 3)
+        let w = self.state()?;
+        let empty = w >> 32 & 3 == 3;
+        if empty && self.baud_sent_ns.is_some() && self.baud_left.is_none() {
+            self.baud_left = Some((sys::clock(), w));
+        }
+        Ok(empty)
     }
     /// UART_SEND with flush 1: the kernel ends an unfinished transmit.
     fn flush_tx(&mut self) -> Result<(), Error> {
@@ -503,6 +664,9 @@ impl Port for Uart {
     }
     fn now_ms(&mut self) -> u64 {
         now_ms()
+    }
+    fn now_us(&mut self) -> u64 {
+        sys::clock() / 1000
     }
 }
 
@@ -530,6 +694,15 @@ fn stage3(boot: &Bootstrap) -> i32 {
         Some(115_200) => true,
         Some(n) => {
             println!("btcheck: stage 3 FAIL at config: bt-baud={n} (115200 or 3200000)");
+            return 1;
+        }
+    };
+    // %bt-baud-wait-us: the wait after the baud command, within Linux's range.
+    let baud_wait_us = match boot.value_u64("bt-baud-wait-us") {
+        None => BAUD_SETTLE_US,
+        Some(n) if BAUD_SETTLE_RANGE_US.contains(&n) => n,
+        Some(n) => {
+            println!("btcheck: stage 3 FAIL at config: bt-baud-wait-us={n} (1000-10000)");
             return 1;
         }
     };
@@ -581,14 +754,14 @@ fn stage3(boot: &Bootstrap) -> i32 {
     }
     if boot.value_u64("bt-loopback") == Some(1) {
         match loopback(lease) {
-            Ok(()) => println!("btcheck: loopback 115200 {} bytes OK", PATTERN.len()),
+            Ok(()) => println!("btcheck: loopback 115200 and 3.2 Mbaud OK"),
             Err(why) => {
                 println!("btcheck: loopback FAIL: {why}");
                 v.fail("loopback");
             }
         }
     }
-    let ok = controller(lease, patch, &mut nvm, &mut v, version_only);
+    let ok = controller(lease, patch, &mut nvm, &mut v, version_only, baud_wait_us);
     match sys::uart_counters(lease) {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
@@ -619,7 +792,13 @@ fn stage3(boot: &Bootstrap) -> i32 {
 /// transmitter state and the CTS/RX levels.
 fn loopback(lease: Handle) -> Result<(), String> {
     sys::uart_line(lease, 2, true).map_err(|e| format!("{} loopback on: {e:?}", LINE_CALLS[2]))?;
-    let result = loop_bytes(lease);
+    let mut result = loop_bytes(lease);
+    if result.is_ok() {
+        result = loop_timed(lease, 2, 8_333).and_then(|()| {
+            sys::uart_line(lease, 3, true).map_err(|e| format!("{} loopback on: {e:?}", LINE_CALLS[3]))?;
+            loop_timed(lease, 3, 300)
+        });
+    }
     if result.is_err() {
         match sys::uart_send(lease, &[]) {
             Ok(w) => println!(
@@ -638,6 +817,46 @@ fn loopback(lease: Handle) -> Result<(), String> {
         (Err(why), Ok(())) => Err(why),
         (Err(why), Err(off)) => Err(format!("{why}; {off}")),
     }
+}
+/// LOOP_BYTES through the loopback on line `state`: the time from the send
+/// until the transmitter is idle (expected `expect_us`, 10 bits per byte), and
+/// the bytes back.
+fn loop_timed(lease: Handle, state: u64, expect_us: u64) -> Result<(), String> {
+    let rate = if state == 3 { "3.2 Mbaud" } else { "115200" };
+    let mut bytes = [0u8; LOOP_BYTES];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = PATTERN[i % PATTERN.len()];
+    }
+    let sent = sys::clock();
+    let taken = sys::uart_send(lease, &bytes).map_err(|e| format!("UART_SEND: {e:?}"))? & 0xffff_ffff;
+    if taken != LOOP_BYTES as u64 {
+        return Err(format!("UART_SEND took {taken} of {LOOP_BYTES} bytes at {rate}"));
+    }
+    let until = sent + 50_000_000;
+    let mut left_us = None;
+    let mut polls = 0u32;
+    while sys::clock() < until {
+        let w = sys::uart_send(lease, &[]).map_err(|e| format!("UART_SEND state: {e:?}"))?;
+        polls += 1;
+        if w >> 32 & 1 == 1 {
+            left_us = Some((sys::clock() - sent) / 1000);
+            break;
+        }
+    }
+    let mut got = [0u8; LOOP_BYTES];
+    let mut have = 0;
+    let until = now_ms() + 20;
+    while have < got.len() && now_ms() < until {
+        have += sys::uart_recv(lease, &mut got[have..]).map_err(|e| format!("UART_RECV: {e:?}"))?;
+    }
+    match left_us {
+        Some(us) => println!("btcheck: loopback {rate}: {LOOP_BYTES} bytes left in {us} us ({expect_us} expected), {polls} polls, {have} back"),
+        None => println!("btcheck: loopback {rate}: {LOOP_BYTES} bytes not gone in 50 ms, {have} back"),
+    }
+    if have != got.len() || got != bytes {
+        return Err(format!("{rate}: {have} of {LOOP_BYTES} bytes back{}", if have == got.len() { ", differing" } else { "" }));
+    }
+    Ok(())
 }
 fn loop_bytes(lease: Handle) -> Result<(), String> {
     let recv_refused = |e| format!("UART_RECV: {e:?}");
@@ -683,9 +902,24 @@ fn stage_name(stage: Stage) -> &'static str {
 /// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
 /// With `version_only`, the start-up stops once the version is read: no baud
 /// switch, no download, the power-off byte only.
-fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict, version_only: bool) -> bool {
+fn controller(
+    lease: Handle,
+    patch: &'static [u8],
+    nvm: &mut [u8],
+    v: &mut Verdict,
+    version_only: bool,
+    baud_wait_us: u64,
+) -> bool {
     let uart = Uart::new(lease);
-    let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
+    let config = Config {
+        reply_timeout_ms: START_REPLY_MS,
+        patch_product: 0x000a,
+        patch_version: None,
+        baud_settle_us: baud_wait_us,
+    };
+    if !version_only {
+        println!("btcheck: baud wait {baud_wait_us} us");
+    }
     let mut s = Startup::new(uart, config);
     let begin = now_ms();
     let deadline = begin + START_BUDGET_MS;
@@ -748,6 +982,7 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                     E::TxStuck(st) | E::Timeout(st) | E::Link(st) | E::Segment { stage: st, .. } => stage_name(st),
                     E::Version(_) => "version",
                     E::Patch(_) | E::Nvm(_) | E::Unexpected => "files",
+                    E::Config => "config",
                     E::CommandStatus { .. } => "vendor command",
                     E::ResetStatus(_) => "HCI reset",
                     E::Port(_) => "uart",
@@ -755,6 +990,9 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                 println!("btcheck: start-up failed at {stage}: {e:?}");
                 let u = s.port();
                 u.print_refusal();
+                if matches!(e, E::Timeout(Stage::Baud)) {
+                    u.linger(LINGER_MS);
+                }
                 if u.look(STOPPED).is_err() {
                     u.print_refusal();
                 }
@@ -845,13 +1083,15 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
     started && ready && v.first.is_none()
 }
 
-/// After the baud switch timed out: the version query once at 3.2 Mbaud (the
-/// line as left) and, unanswered, once at 115200 with flow, each waiting
-/// PROBE_MS for a vendor event. One line per query says whether it was
-/// answered, with the bytes it brought and the error counters it added.
-/// Separates a controller still at 115200, one at 3.2 Mbaud whose first
-/// answer was lost, and a host 3.2 Mbaud that the controller cannot hear.
+/// After the baud switch timed out (and LINGER_MS more of reading): the
+/// version query once at 3.2 Mbaud (the line as left) and once at 115200 with
+/// flow, each waiting PROBE_MS for a vendor event. One line per query says
+/// whether it was answered, with the bytes it brought and the error counters
+/// it added. Separates a controller still at 115200, one at 3.2 Mbaud whose
+/// first answer was lost, and a host 3.2 Mbaud that the controller cannot
+/// hear.
 fn probe_rates(link: &mut Link<Uart>) {
+    link.port().tracing = false;
     for line in [Line::Run3200000Flow, Line::Init115200Flow] {
         let rate = if line == Line::Run3200000Flow { "3.2 Mbaud" } else { "115200" };
         let u = link.port();
@@ -895,9 +1135,6 @@ fn probe_rates(link: &mut Link<Uart>) {
             c.total
         );
         c.print_hex();
-        if answered {
-            return;
-        }
     }
 }
 
