@@ -12,6 +12,15 @@ microbenchmark win is insufficient.
 
 Code comments cite measurements as `results/...`; those archives are kept outside this branch.
 
+# Develop on top of Dross
+
+Bringing up a new system is different, but once a target boots Dross well enough to run its desktop or phone
+shell (as the phones do now), build tests, examples and hardware features as ordinary apps and services on
+that running OS, not as one-off boot images with their own screens, tethers or keep-alives. It should be quick
+to write a test or example app and run it: ship it to an already running Dross when possible (preferred), or
+add it to the image. Interactive sessions run like a normal OS; strict boot-time guards such as the phones'
+progress-gated probe watchdog belong only in automated test images.
+
 # GPU job length
 
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so
