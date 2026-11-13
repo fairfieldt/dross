@@ -279,7 +279,6 @@ impl<P: PinCtrl> Native<P> {
         let bar2_window = windows.pop().unwrap();
         let config = Mapped::map(windows.pop().unwrap(), BT_WINDOWS[0].1, BT_WINDOWS[0].2)?.address;
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
-        self.bt_config = Some(config);
         let bus = BluetoothBus {
             config,
             bar2: Mapped::map(bar2_window, BT_WINDOWS[1].1, BT_WINDOWS[1].2)?,
@@ -356,6 +355,17 @@ fn run(bus: BluetoothBus, (port, root): (u64, u64), va: usize, loader: Loader, s
         chip.set_wanted(Function::Bluetooth, false);
         return;
     }
+    // After a chip power cycle the power owner re-applies this set-up before releasing us.
+    chip.on_restore(
+        |config, port, root| match configure(config, port, root) {
+            Ok(()) => true,
+            Err(error) => {
+                println!("apple-pcie-link: Bluetooth set-up after power cycle failed {error:?}");
+                false
+            }
+        },
+        bus.config,
+    );
     let mut server = match services.map(Server::register) {
         Some(Ok(server)) => {
             println!("apple-pcie-link: Bluetooth serving bluetooth/control");
