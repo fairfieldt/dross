@@ -15,16 +15,14 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use apple_aop::{Shared, admac as ad, afk, audio, bootargs, epic, level};
 use apple_rtkit::Rtkit;
-use audiod::capture::{self, Captures, Endpoint as Kind};
+use audiod::capture::{self, server::Server};
 use dross_abi::{dma, io, vm};
 use dross_rt::{
     Handle,
     bootstrap::Bootstrap,
-    deadline::{Deadline, Duration},
-    owned::{self, Channel, OwnedHandle},
     pci::{DmaBuffer, DmaSpace},
     println,
-    protocol::{directory, schema},
+    service::Service,
     sys,
 };
 dross_rt::main!(main);
@@ -51,6 +49,7 @@ struct Endpoint {
     rx: Option<afk::Ring>,
     tx: Option<afk::Ring>,
     started: bool,
+    stopped: bool,
 }
 impl Endpoint {
     fn shared(&self) -> Option<Shared> {
@@ -95,14 +94,18 @@ impl Aop {
         match afk::opcode(message) {
             afk::OP_INIT => self.rt.send(ep, afk::INIT_ACK),
             afk::OP_GET_BUF => {
-                if self.endpoints[index].buffer.is_some() {
+                if self.endpoints[index].rx.is_some() || self.endpoints[index].tx.is_some() {
                     fail!("endpoint {ep:#x} asked for a second buffer")
                 }
                 let size = afk::buffer_size(message);
                 if size == 0 || size > 1 << 20 {
                     fail!("endpoint {ep:#x} asked for {size} bytes")
                 }
-                let buffer = self.rt.allocate(size, dma::READ | dma::WRITE);
+                // After a stop and start the firmware asks again: the buffer it had serves, if it is big enough.
+                let buffer = match self.endpoints[index].buffer.take() {
+                    Some(old) if old.len >= size => old,
+                    _ => self.rt.allocate(size, dma::READ | dma::WRITE),
+                };
                 // SAFETY: the new mapping, `len` bytes long.
                 unsafe { core::ptr::write_bytes(buffer.ptr as *mut u8, 0, buffer.len) };
                 io::dma_release();
@@ -123,7 +126,8 @@ impl Aop {
                 }
             }
             afk::OP_START_ACK => self.endpoints[index].started = true,
-            afk::OP_INIT_UNK | afk::OP_SHUTDOWN_ACK => {}
+            afk::OP_SHUTDOWN_ACK => self.endpoints[index].stopped = true,
+            afk::OP_INIT_UNK => {}
             afk::OP_RECV => {
                 let endpoint = &self.endpoints[index];
                 let (Some(shared), Some(ring)) = (endpoint.shared(), endpoint.rx) else {
@@ -232,6 +236,52 @@ impl Aop {
             }
             pause();
         }
+    }
+    /// Stops the AOP as iBoot left it: microphones off, every endpoint shut down, RTKit asleep, the
+    /// processor halted. After this `boot` starts it again, in this process or the next owner's.
+    fn shutdown(&mut self, asc: u64) -> Result<()> {
+        if self.streaming {
+            self.stop();
+        }
+        for index in 0..afk::ENDPOINTS {
+            let ep = afk::FIRST_ENDPOINT + index;
+            if !self.endpoints[index as usize].started {
+                continue;
+            }
+            self.rt.send(ep, afk::SHUTDOWN);
+            let until = sys::after_ms(500);
+            while !self.endpoints[index as usize].stopped {
+                if sys::clock() >= until {
+                    fail!("endpoint {ep:#x} did not shut down")
+                }
+                self.work()?;
+                pause();
+            }
+        }
+        // The AP side quiesced, then the AOP asleep (Linux apple_rtkit_shutdown).
+        for (kind, state, name) in [(0xbu64, 0x10u16, "AP"), (6, 0x01, "AOP")] {
+            self.rt.send(0, (kind << 52) | state as u64);
+            let until = sys::after_ms(1000);
+            while (if kind == 6 { self.rt.iop } else { self.rt.ap }) != state {
+                if sys::clock() >= until {
+                    fail!("RTKit did not take the {name} power state {state:#x}")
+                }
+                self.rt.work();
+                pause();
+            }
+        }
+        w(asc, 0x44, r(asc, 0x44) & !0x10);
+        if r(asc, 0x44) & 0x10 != 0 {
+            fail!("the AOP did not halt")
+        }
+        for endpoint in &mut self.endpoints {
+            (endpoint.rx, endpoint.tx, endpoint.started, endpoint.stopped) = (None, None, false, false);
+        }
+        self.audio = None;
+        self.services.clear();
+        self.reply = None;
+        self.rt.restarted();
+        Ok(())
     }
     fn configure(&mut self) -> Result<()> {
         for (name, device) in [("pdm0", audio::PDM0), ("hpai", audio::HPAI), ("lpai", audio::LPAI)] {
@@ -355,102 +405,15 @@ impl Aop {
     }
 }
 
-/// The `microphone` (capture) and `microphone/state` (monitor) broker services.
-struct Service {
-    providers: Vec<(OwnedHandle, Kind)>,
-    clients: Vec<(u64, OwnedHandle)>,
-    captures: Captures,
-    next: u64,
-}
-impl Service {
-    fn register(admin: Handle) -> Result<Self> {
-        // SAFETY: init moved this channel end to this process alone.
-        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
-        let mut providers = Vec::new();
-        for (name, kind) in [("microphone", Kind::Capture), ("microphone/state", Kind::Monitor)] {
-            let (ours, theirs) = Channel::pair().map_err(|e| alloc::format!("{name}: {e:?}"))?;
-            admin
-                .register(name, schema::PROTOCOL_MICROPHONE, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), Deadline::from_now(Duration::from_secs(10)))
-                .map_err(|e| alloc::format!("register {name}: {e:?}"))?;
-            providers.push((ours.into_untyped(), kind));
-        }
-        // The admin connection stays open for as long as the services exist.
-        core::mem::forget(admin);
-        Ok(Self { providers, clients: Vec::new(), captures: Captures::new(audio::CHANNELS), next: 1 })
-    }
-    /// Accepts offered endpoints and answers every pending request.
-    fn poll(&mut self) {
-        for (provider, kind) in &self.providers {
-            while let Ok(message) = owned::receive(provider.as_handle(), Deadline::IMMEDIATE) {
-                let Ok(offer) = directory::decode_offer(message) else { continue };
-                let key = self.next;
-                let status = match self.captures.open(key, *kind) {
-                    Ok(()) => {
-                        self.next += 1;
-                        self.clients.push((key, offer.endpoint));
-                        0
-                    }
-                    Err(_) => schema::STATUS_LIMIT,
-                };
-                if let Ok(reply) = directory::offer_reply(offer.id, status) {
-                    let _ = owned::try_send(provider.as_handle(), reply);
-                }
-            }
-        }
-        let now = sys::clock();
-        let mut closed = Vec::new();
-        for (key, endpoint) in &self.clients {
-            let raw = endpoint.as_handle().as_raw();
-            let mut bytes = [0u8; 64];
-            let mut handles = [Handle(0); 4];
-            loop {
-                match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
-                    Ok((length, count)) => {
-                        for handle in &handles[..count] {
-                            let _ = sys::close(*handle);
-                        }
-                        let id = if length >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
-                        let reply = match capture::Request::check(&bytes[..length], count, self.captures.kind(*key), now) {
-                            Ok(request) => self.captures.handle(*key, request),
-                            Err(error) => Some(self.captures.refuse(id, error)),
-                        };
-                        if reply.is_some_and(|reply| sys::channel_write(raw, &reply, &[]).is_err()) {
-                            closed.push(*key);
-                            break;
-                        }
-                    }
-                    Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
-                    Err(_) => {
-                        closed.push(*key);
-                        break;
-                    }
-                }
-            }
-        }
-        for key in closed {
-            self.close(key);
-        }
-        self.watches();
-    }
-    fn watches(&mut self) {
-        for (key, reply) in self.captures.watches(sys::clock()) {
-            let failed = self.clients.iter().find(|c| c.0 == key).is_some_and(|c| sys::channel_write(c.1.as_handle().as_raw(), &reply, &[]).is_err());
-            if failed {
-                self.close(key);
-            }
-        }
-    }
-    fn close(&mut self, key: u64) {
-        self.captures.close(key);
-        self.clients.retain(|c| c.0 != key);
-    }
-}
-
 /// Serves capture for the machine's life: the microphones are on exactly while a session captures.
-fn serve(aop: &mut Aop, service: &mut Service) -> ! {
+/// Returns when init asks this run to stop.
+fn serve(aop: &mut Aop, service: &mut Server, supervisor: &Service) {
     let mut samples = Vec::new();
     let mut failed = false;
     loop {
+        if supervisor.stop_requested() {
+            return;
+        }
         service.poll();
         let wanted = service.captures.capturing() > 0;
         if wanted && !aop.streaming {
@@ -562,7 +525,7 @@ fn run(boot: &Bootstrap) -> Result<()> {
     rt.syslog = verbose;
     let mut aop = Aop {
         rt,
-        endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false }).collect(),
+        endpoints: (0..afk::ENDPOINTS).map(|_| Endpoint { buffer: None, rx: None, tx: None, started: false, stopped: false }).collect(),
         audio: None,
         services: Vec::new(),
         seq: 0,
@@ -580,7 +543,9 @@ fn run(boot: &Bootstrap) -> Result<()> {
     println!("aop: running, {} services, audio ready after {} ms", aop.services.len(), (sys::clock() - start) / 1_000_000);
     aop.configure()?;
     println!("aop: microphones configured, off");
-    if boot.value("mode") == Some("check") {
+    let supervisor = Service::from(boot);
+    // The checks run once a boot, not again after each restart.
+    if boot.value("mode") == Some("check") && supervisor.start() <= 1 {
         let ms = boot.value_u64("ms").unwrap_or(2000).min(5000);
         let mut meter = level::Meter::new();
         let start = sys::clock();
@@ -588,26 +553,55 @@ fn run(boot: &Bootstrap) -> Result<()> {
         report(&meter, (sys::clock() - start) / 1_000_000);
         result?;
         println!("mic: capture check passed; microphones off");
+        if boot.value_u64("restart-check") == Some(1) {
+            // What a driver restart does, without leaving the process: a clean stop, then a cold start.
+            let start = sys::clock();
+            aop.shutdown(asc)?;
+            let stopped = sys::clock();
+            aop.boot(asc)?;
+            aop.configure()?;
+            println!(
+                "aop: stopped in {} ms and started again in {} ms, {} services",
+                (stopped - start) / 1_000_000,
+                (sys::clock() - stopped) / 1_000_000,
+                aop.services.len()
+            );
+            let mut meter = level::Meter::new();
+            let start = sys::clock();
+            let result = aop.capture(ms, &mut meter);
+            report(&meter, (sys::clock() - start) / 1_000_000);
+            result?;
+            println!("mic: capture after restart passed; microphones off");
+        }
     }
     match boot.handle("services") {
         Some(admin) => {
-            let mut service = Service::register(admin)?;
-            println!("mic: capture service registered");
-            serve(&mut aop, &mut service)
+            let mut service = Server::register(admin, audio::CHANNELS, supervisor.start() > 1).map_err(|e| alloc::format!("register: {e:?}"))?;
+            println!("mic: capture service registered (start {})", supervisor.start());
+            serve(&mut aop, &mut service, &supervisor);
         }
-        None => loop {
-            aop.work()?;
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
-        },
+        None => {
+            while !supervisor.stop_requested() {
+                aop.work()?;
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+            }
+        }
     }
+    // Init asked this run to stop: leave the AOP halted, as the next run expects to find it.
+    let start = sys::clock();
+    aop.shutdown(asc)?;
+    println!("aop: stopped for a restart in {} ms", (sys::clock() - start) / 1_000_000);
+    Ok(())
 }
 
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("AOP bootstrap");
-    if let Err(error) = run(&boot) {
-        println!("aop: stopped: {error}");
+    match run(&boot) {
+        // A clean stop: exit, and init starts the next run with the same grants.
+        Ok(()) => return 0,
+        Err(error) => println!("aop: stopped: {error}"),
     }
-    // The grants stay with this process: nothing else may restart the AOP in this boot.
+    // A failure keeps the grants with this process: the AOP's state is unknown, and nothing else may start it.
     loop {
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
     }

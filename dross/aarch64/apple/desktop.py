@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
+from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
 from firmware import FIRMWARE_SHA256
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
@@ -53,6 +53,9 @@ WIFI_ROOT = '/dross-m2/wifi'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
 PROGRAMS_ROOT = '/dross-m2/oscar'
+# With --tailscale, Rag connects to its server by the server's MagicDNS name: tailscaled's SOCKS proxy resolves tailnet
+# names but not rd.tdf.sh, which only the tailnet's split DNS knows. TLS still verifies rd.tdf.sh (Rag's `rag-at`).
+RAG_TAILNET_ADDRESS = 'rd.camel-vibes.ts.net:443'
 PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
                  'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifistore',
@@ -82,7 +85,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
+                  mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False):
     # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
     driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
@@ -100,7 +103,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel wifinetservice', 'channel wifinetready'] if separate else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
-        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
+        + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else []) \
+        + (['channel miccheck2'] if mic_restart else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
@@ -187,6 +191,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if mic_check is not None:
                 line += (' @miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone'
                          ' @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network')
+            if mic_restart:
+                line += ' @miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone'
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
@@ -223,14 +229,21 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if mic:
                 # The sole AOP owner. The microphones are powered only while a capture session runs.
                 # Moved (@!): the grant has one owner and cannot be duplicated.
-                owner = 'native apple-aop @!hardware/apple-aop=hardware @micadmin=services'
+                owner = 'service apple-aop @hardware/apple-aop=hardware @micadmin=services'
                 if mic_check is not None:
                     # It first measures the microphones itself; then a client does the same through the service,
                     # with the indicator state checked around it. Both log levels and a spectrum and keep no audio.
-                    owner += f' %mode=check %ms={mic_check} %verbose=1'
+                    owner += f' %mode=check %ms={mic_check} %verbose=1' + (' %restart-check=1' if mic_restart else '')
                 result.append(owner)
                 if mic_check is not None:
                     result.append(f'native mic-service-check @miccheck=view @micdenied=denied %ms={mic_check}')
+                    if mic_restart:
+                        # Then a restart as ship.py --restart does it: the same build shipped, init stops the
+                        # running owner and starts the shipped one, and a second client measures again.
+                        result += ['check /bin/busybox 0 sleep 16', 'check /bin/busybox 0 mkdir -p /tmp/services',
+                                   f'check /bin/busybox 0 cp /{PREFIX}apple-aop /tmp/services/apple-aop',
+                                   'check /bin/busybox 0 sleep 8',
+                                   f'native mic-service-check @miccheck2=view %ms={mic_check}']
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        # With Wi-Fi, also on its address: wired SSH is slow and lossy once Wi-Fi is up
@@ -267,6 +280,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             # With --tailscale, tailscaled's SOCKS proxy reaches tailnet-only servers (webb3, Rag's rd.tdf.sh).
             line = (line if tailscale else line.replace(' %proxy=127.0.0.1:1055', '')) + ' @powermenu=power-menu'
+            if mic:
+                # A program started from a shell that opens /dev/microphone asks the user here (init's unix-grants).
+                line += ' @unix-grants=shell-grants'
+            if tailscale and '%rag=' in line:
+                line += f' %rag-at={RAG_TAILNET_ADDRESS}'
             # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
             line = line.replace(' %gpu-software=1', '')
             if agx:
@@ -344,6 +362,8 @@ def main():
     parser.add_argument('--mic', action='store_true',
                         help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
                              'whose apps.conf line has microphone reach')
+    parser.add_argument('--mic-restart-check', action='store_true',
+                        help='with --mic-check: also stop the always-on processor cleanly, start it again and measure once more')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
@@ -367,6 +387,8 @@ def main():
         parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
     if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
         parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
+    if args.mic_restart_check and args.mic_check is None:
+        parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
     if args.gateway not in args.address.network:
@@ -494,8 +516,15 @@ def main():
     helper = out / 'kmsg'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    if mic:
+        # The shell's microphone meter: it opens /dev/microphone, which asks the user.
+        meter = out / 'mic-level'
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         archive.add(helper, arcname='usr/bin/kmsg')
+        if mic:
+            archive.add(meter, arcname='usr/bin/mic-level')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
@@ -514,7 +543,7 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check,
                                   quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale))

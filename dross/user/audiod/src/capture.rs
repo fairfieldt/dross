@@ -286,6 +286,115 @@ pub fn s16(sample: f32) -> i16 {
     }
 }
 
+/// The `microphone` (capture) and `microphone/state` (monitor) broker services over a `Captures`.
+/// The hardware owner calls `poll`, powers its microphones while `captures.capturing()` is nonzero and feeds
+/// `captures.push`.
+#[cfg(any(feature = "client", feature = "native"))]
+pub mod server {
+    use super::*;
+    use dross_rt::{
+        Handle,
+        deadline::{Deadline, Duration},
+        owned::{self, Channel, OwnedHandle},
+        protocol::{directory, schema},
+        sys,
+    };
+
+    pub struct Server {
+        providers: Vec<(OwnedHandle, Endpoint)>,
+        clients: Vec<(u64, OwnedHandle)>,
+        pub captures: Captures,
+        next: u64,
+    }
+    impl Server {
+        /// Registers both names on the broker admin connection `admin`, which this takes.
+        /// `resumed`: an earlier run of this program registered on the same connection (an init `service`).
+        pub fn register(admin: Handle, channels: usize, resumed: bool) -> Result<Self, Error> {
+            // SAFETY: init gave this channel end to this process alone.
+            let admin = unsafe { OwnedHandle::from_raw(admin) };
+            let mut admin = if resumed { directory::Client::resumed(admin) } else { directory::Client::new(admin) };
+            let mut providers = Vec::new();
+            for (name, kind) in [("microphone", Endpoint::Capture), ("microphone/state", Endpoint::Monitor)] {
+                let (ours, theirs) = Channel::pair()?;
+                admin
+                    .register(name, schema::PROTOCOL_MICROPHONE, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), Deadline::from_now(Duration::from_secs(10)))
+                    .map_err(|_| Error::NotFound)?;
+                providers.push((ours.into_untyped(), kind));
+            }
+            // The admin connection stays open for as long as the services exist.
+            core::mem::forget(admin);
+            Ok(Self { providers, clients: Vec::new(), captures: Captures::new(channels), next: 1 })
+        }
+        /// Accepts offered endpoints and answers every pending request.
+        pub fn poll(&mut self) {
+            for (provider, kind) in &self.providers {
+                while let Ok(message) = owned::receive(provider.as_handle(), Deadline::IMMEDIATE) {
+                    let Ok(offer) = directory::decode_offer(message) else { continue };
+                    let key = self.next;
+                    let status = match self.captures.open(key, *kind) {
+                        Ok(()) => {
+                            self.next += 1;
+                            self.clients.push((key, offer.endpoint));
+                            0
+                        }
+                        Err(_) => schema::STATUS_LIMIT,
+                    };
+                    if let Ok(reply) = directory::offer_reply(offer.id, status) {
+                        let _ = owned::try_send(provider.as_handle(), reply);
+                    }
+                }
+            }
+            let now = sys::clock();
+            let mut closed = Vec::new();
+            for (key, endpoint) in &self.clients {
+                let raw = endpoint.as_handle().as_raw();
+                let mut bytes = [0u8; 64];
+                let mut handles = [Handle(0); 4];
+                loop {
+                    match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
+                        Ok((length, count)) => {
+                            for handle in &handles[..count] {
+                                let _ = sys::close(*handle);
+                            }
+                            let id = if length >= 16 { u64::from_le_bytes(bytes[8..16].try_into().unwrap()) } else { 0 };
+                            let reply = match Request::check(&bytes[..length], count, self.captures.kind(*key), now) {
+                                Ok(request) => self.captures.handle(*key, request),
+                                Err(error) => Some(self.captures.refuse(id, error)),
+                            };
+                            if reply.is_some_and(|reply| sys::channel_write(raw, &reply, &[]).is_err()) {
+                                closed.push(*key);
+                                break;
+                            }
+                        }
+                        Err(Error::ShouldWait | Error::TimedOut) => break,
+                        Err(_) => {
+                            closed.push(*key);
+                            break;
+                        }
+                    }
+                }
+            }
+            for key in closed {
+                self.close(key);
+            }
+            self.watches();
+        }
+        /// Sends the watch replies now due.
+        pub fn watches(&mut self) {
+            for (key, reply) in self.captures.watches(sys::clock()) {
+                let failed = self.clients.iter().find(|c| c.0 == key).is_some_and(|c| sys::channel_write(c.1.as_handle().as_raw(), &reply, &[]).is_err());
+                if failed {
+                    self.close(key);
+                }
+            }
+        }
+        fn close(&mut self, key: u64) {
+            self.captures.close(key);
+            self.clients.retain(|c| c.0 != key);
+        }
+    }
+}
+
 /// A program's side of a capture or monitor endpoint. One call at a time per endpoint.
 #[cfg(any(feature = "client", feature = "native"))]
 pub mod client {

@@ -118,6 +118,57 @@ fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
     Some((reach, folder))
 }
 
+/// One reach word, as a program started from a shell names what it asks for.
+pub fn reach_word(word: &str) -> Option<Reach> {
+    reach(word).filter(|(reach, folder)| reach.len() == 1 && folder.is_none()).map(|(mut reach, _)| reach.remove(0))
+}
+
+/// What the user says to a program asking for a reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Deny,
+    Once,
+    Always,
+}
+
+pub const PERMISSION_WIDTH: u32 = 420;
+pub const PERMISSION_HEIGHT: u32 = 120;
+
+/// The question a program started from a shell puts to the user. No button is the default: Enter in a
+/// window that just appeared must not grant anything. Escape and the close box refuse.
+pub struct Permission {
+    deny: oscar_ui::Id<oscar_ui::widgets::Button>,
+    once: oscar_ui::Id<oscar_ui::widgets::Button>,
+    always: oscar_ui::Id<oscar_ui::widgets::Button>,
+}
+impl Permission {
+    /// `command` is what the program calls itself. None for a reach the user can't be asked about.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, reach: &Reach, command: &str) -> Option<Self> {
+        use oscar_ui::widgets::{Button, Column, Label, Row};
+        let message = match reach {
+            Reach::Microphone => m::permission_microphone(command),
+            _ => return None,
+        };
+        let root = ui.root();
+        let page = ui.add(root, Column::new().padding(12).gap(12));
+        ui.add(page, Label::new(message));
+        let row = ui.add(page, Row::new().gap(8).at_end());
+        let deny = ui.add(row, Button::new(m::dont_allow()).cancel());
+        let once = ui.add(row, Button::new(m::allow_once()));
+        let always = ui.add(row, Button::new(m::allow_always()));
+        Some(Self { deny, once, always })
+    }
+    pub fn handle(&self, event: &Event) -> Option<Decision> {
+        match *event {
+            Event::Activated(id) if id == self.once => Some(Decision::Once),
+            Event::Activated(id) if id == self.always => Some(Decision::Always),
+            Event::Activated(id) if id == self.deny => Some(Decision::Deny),
+            Event::CloseRequested => Some(Decision::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
 pub fn app_line(line: &str) -> Option<AppLine> {
     let mut words = line.split_whitespace();

@@ -28,6 +28,50 @@ fn end_session(reason: &str, power_off: bool) {
         let _ = dross_rt::sys::park(&word, 0, dross_rt::FOREVER);
     }
 }
+/// The user's session, for a program that opens a reach's device node (dross_rt::shell_grant).
+static GRANT_REQUEST: AtomicU32 = AtomicU32::new(0);
+static GRANT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+/// One question to the user at a time; a second asker is refused, not queued behind a prompt.
+static GRANT_TURN: spin::Mutex<()> = spin::Mutex::new(());
+pub fn initialize_grants(channel: dross_rt::Handle) {
+    assert_eq!(GRANT_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
+}
+/// Asks the user's session for `reach` on behalf of a Linux program, and waits for the answer: a standing
+/// grant, or the user's reply to a prompt, for at most `shell_grant::ANSWER_MS`. The connection on success.
+/// No session, a refusal and no answer in time are all a refusal here.
+pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::Handle> {
+    use dross_rt::{shell_grant, sys};
+    let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let _turn = GRANT_TURN.try_lock()?;
+    let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
+    let request = shell_grant::Request { id, pid, reach: reach.into(), command: command.into() };
+    sys::channel_write(channel, &request.encode(), &[]).ok()?;
+    let until = sys::after_ms(shell_grant::ANSWER_MS);
+    loop {
+        let mut bytes = [0u8; 16];
+        let mut handles = [dross_rt::Handle(0); 2];
+        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        let answer = shell_grant::decode_reply(&bytes[..length]);
+        match (answer, count) {
+            (Some((got, 0)), 1) if got == id => return Some(handles[0]),
+            (Some((got, _)), _) if got == id => {
+                for handle in &handles[..count] {
+                    let _ = sys::close(*handle);
+                }
+                return None;
+            }
+            // An answer to a request this side gave up on.
+            _ => {
+                for handle in &handles[..count] {
+                    let _ = sys::close(*handle);
+                }
+            }
+        }
+    }
+}
 /// Power off: through powerd's session end; otherwise as a reset.
 pub fn power_off(reason: &str) -> ! {
     end_session(reason, true);

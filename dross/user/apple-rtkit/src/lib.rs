@@ -297,6 +297,16 @@ impl Rtkit {
             endpoints: [0; 8],
         }
     }
+    /// Forget a boot that has ended (the owner stopped the coprocessor), ready for the next one.
+    /// Buffers stay: a firmware that asks again for the same ones gets the same ones.
+    pub fn restarted(&mut self) {
+        self.ap = 0;
+        self.iop = 0;
+        self.started = 0;
+        self.endpoints = [0; 8];
+        self.syslog_layout = None;
+        self.messages.clear();
+    }
     /// The allocator's domain and next free device address, for a restart handoff.
     pub fn space(&self) -> Option<(dross_rt::Handle, u64)> {
         self.allocator.as_ref()?.space()
