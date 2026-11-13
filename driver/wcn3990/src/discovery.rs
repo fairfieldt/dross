@@ -25,6 +25,11 @@ pub trait Edge {
     fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>>;
     fn consume(&mut self, bytes: usize) -> Result<()>;
     fn kick(&mut self) -> Result<()>;
+    /// Nanoseconds on a monotonic clock, for timing diagnostics only; nothing
+    /// is decided on it. An edge without a clock reports 0.
+    fn now(&self) -> u64 {
+        0
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
