@@ -96,7 +96,7 @@ Built, not yet run on hardware: the fixed CPU window, the handoff of blocks, UAT
 owner's state, the stop (owner_service.rs) and the adopting start (preflight_adopted, firmware::adopt).
 Host checks: check-uat-allocation.py (14 tests) and execution/check.py (101 tests), apple-rtkit's tests.
 
-Before the first `ship.py --restart apple-agxd` on hallow:
+agxd starts from a `service` line (aarch64/apple/desktop.py), and a stop closes the mailbox interrupt's
+binding before the handoff. Before the first `ship.py --restart apple-agxd` on hallow:
 
-- agxd starts from a `service` line (aarch64/apple/desktop.py).
 - oscar-windowd-gpu reconnects when its GPU connection closes. Today it exits, and with it the desktop.
