@@ -619,3 +619,16 @@ fn cs42l84_is_identified_by_its_packed_device_id_and_revision() {
     let mut c = ready(Bus::I2c3, fake);
     assert_eq!(jack::identify(&mut c), Err(jack::Error::WrongChip(0x42a54)));
 }
+#[test]
+fn tip_state_decodes_like_linux() {
+    assert_eq!(jack::tip(0b1100), Some(true));
+    assert_eq!(jack::tip(0b0000), Some(false));
+    assert_eq!(jack::tip(0b0100), None);
+    assert_eq!(jack::tip(0b1111), Some(true));
+    let fake = Fake::new();
+    fake.0.borrow_mut().wide = true;
+    fake.0.borrow_mut().wide_values = std::vec![(0x1288, 0x0c), (0x1283, 0x9b), (0x1473, 0xc0), (0x1802, 0x10)];
+    let mut c = ready(Bus::I2c3, fake.clone());
+    assert_eq!(jack::observe(&mut c), Ok([0x0c, 0x9b, 0xc0, 0x10]));
+    assert!(fake.tx().chunks(5).all(|w| w.len() == 5 && w[4] == 0x601));
+}

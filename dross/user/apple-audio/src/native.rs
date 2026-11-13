@@ -357,6 +357,13 @@ impl Owner {
                 // Read-only, and first: a NACK poisons the bus for the amplifiers after it.
                 let result = crate::jack::identify(&mut self.controllers[index]);
                 dross_rt::println!("audio: {bus:?} headphone codec {:#04x} identity {result:x?}", crate::jack::ADDRESS);
+                if result.is_ok() {
+                    let observed = crate::jack::observe(&mut self.controllers[index]);
+                    let tip = observed.as_ref().ok().map(|v| crate::jack::tip(v[0]));
+                    dross_rt::println!(
+                        "audio: headphone plug status/tip-sense/tip-sense2/block-en3 {observed:x?}; tip plugged {tip:?}"
+                    );
+                }
                 if self.controllers[index].poisoned() {
                     continue;
                 }

@@ -10,6 +10,13 @@ pub const ADDRESS: u8 = Bus::JACK_CODEC;
 pub const DEVID: u16 = 0x0000;
 pub const REVID: u16 = 0x73fe;
 pub const CHIP_ID: u32 = 0x42a84;
+/// Debounced plug state: bits 3:2 tip (3 plugged, 0 unplugged), bits 1:0 ring.
+pub const TSRS_PLUG_STATUS: u16 = 0x1288;
+pub const TIP_SENSE_CTL: u16 = 0x1283;
+pub const TIP_SENSE_CTL2: u16 = 0x1473;
+pub const MSM_BLOCK_EN3: u16 = 0x1802;
+/// Read without side effects (not the read-to-clear interrupt status at 0x0400).
+pub const OBSERVED: [u16; 4] = [TSRS_PLUG_STATUS, TIP_SENSE_CTL, TIP_SENSE_CTL2, MSM_BLOCK_EN3];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -37,4 +44,22 @@ pub fn identify<R: Registers>(bus: &mut Controller<R>) -> Result<Identity, Error
     }
     let revision = bus.read_byte16(ADDRESS, REVID).map_err(Error::Transport)?;
     Ok(Identity { devid, revision })
+}
+
+/// Tip state from TSRS_PLUG_STATUS, as Linux decodes it: Some(true) plugged, Some(false) unplugged,
+/// None in transition.
+pub const fn tip(status: u8) -> Option<bool> {
+    match (status >> 2) & 3 {
+        3 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+/// The plug-detect registers as left by firmware, in `OBSERVED` order.
+pub fn observe<R: Registers>(bus: &mut Controller<R>) -> Result<[u8; 4], Error> {
+    let mut values = [0u8; 4];
+    for (value, register) in values.iter_mut().zip(OBSERVED) {
+        *value = bus.read_byte16(ADDRESS, register).map_err(Error::Transport)?;
+    }
+    Ok(values)
 }
