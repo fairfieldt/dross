@@ -1,1 +1,4 @@
-# Rag keeps every word a person can see here. Wording is fixed by SPEC.md Part 1.
+# Rag keeps every word a person can see here. The wording is fixed by SPEC.md Part 1.
+
+# The link a hidden passage of a post or a comment stands behind, until it is opened (1.7).
+spoiler = {{Spoiler}}

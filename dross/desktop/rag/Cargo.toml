@@ -24,5 +24,8 @@ dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }
 
+# Reddit's Markdown, read for where code and links are.
+pulldown-cmark = { path = "../vendor/pulldown-cmark" }
+
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }

@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod api;
+pub mod reddit;
 pub mod request;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
