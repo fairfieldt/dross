@@ -39,10 +39,15 @@ pub struct GptReport {
     pub partitions: Vec<Partition>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataLun { Os, Modem }
+enum MetadataLun { Os, Modem, Firmware }
 impl MetadataLun {
-    fn number(self) -> u8 { match self { Self::Os => 0, Self::Modem => 5 } }
+    fn number(self) -> u8 { match self { Self::Os => 0, Self::Modem => 5, Self::Firmware => FIRMWARE_LUN } }
 }
+/// The logical unit holding the A/B firmware partitions, `modem_a`/`modem_b` among them.
+pub const FIRMWARE_LUN: u8 = crate::safety::MODEM_FIRMWARE_EXCEPTION.0;
+/// Reading the modem's files (about 64 MB, one 4 KiB block per command) is
+/// slower than metadata, and gets its own bound instead of WHOLE_MS.
+const FIRMWARE_MS: u64 = 60_000;
 /// Separate fixed inventory of the Android-proven modem-state LUN. This does
 /// not expose a partition/data-read interface or change PhoneDisk admission.
 pub struct NvInventory<H: Hardware, C: DmaMemory>(Probe<H, C>);
@@ -92,6 +97,113 @@ impl<H: Hardware, C: DmaMemory> NvInventory<H, C> {
     }
     pub fn finish(&mut self) -> Result<()> { self.0.finish() }
 }
+/// The active slot's modem partition on LUN 4, for phone-modemd, read the way a
+/// normal OS reads its modem firmware. The one exception to the storage rules'
+/// refusal of LUN 4 (see `safety::MODEM_FIRMWARE_EXCEPTION`): the probe can only
+/// issue its fixed read-only commands (no write, unmap, format or any other
+/// data-changing SCSI or UFS command exists here), it reads LUN 4's GPT once,
+/// and from then on every read outside `modem_<active slot>` is refused.
+pub struct ModemFirmware<H: Hardware, C: DmaMemory> {
+    probe: Probe<H, C>,
+    first: u64,
+    blocks: u64,
+    block_bytes: u32,
+    slot: char,
+    cached: Option<(u64, Vec<u8>)>,
+}
+impl<H: Hardware, C: DmaMemory> ModemFirmware<H, C> {
+    /// Identify LUN 4, read and check both copies of its GPT, choose the active
+    /// slot from boot_a/boot_b and fence every later read to `modem_<slot>`.
+    /// On a refusal after attaching, the probe is finished before returning, so
+    /// the transfer list is stopped and the next probe can attach; if it cannot
+    /// be stopped, its DMA memory is kept rather than freed under a running list.
+    pub fn open(hci: Hci<H>, control: C) -> Result<Self> {
+        let mut probe = Probe::attach_bounded(hci, control, MetadataLun::Firmware, FIRMWARE_MS)?;
+        match Self::select(&mut probe) {
+            Ok((first, end, block_bytes, slot)) => {
+                probe.read_fence = Some((first, end));
+                Ok(Self { probe, first, blocks: end - first, block_bytes, slot, cached: None })
+            }
+            Err(error) => {
+                if probe.finish().is_err() {
+                    core::mem::forget(probe);
+                }
+                Err(error)
+            }
+        }
+    }
+    /// The active slot's modem partition: (first block, end block, block size, slot).
+    fn select(probe: &mut Probe<H, C>) -> Result<(u64, u64, u32, char)> {
+        let id = probe.identify_metadata()?;
+        let (table, entries) = probe.read_metadata_gpt_entries()?;
+        let attributes: Vec<u64> = entries[..table.header.entry_count as usize * gpt::ENTRY_BYTES as usize]
+            .chunks_exact(gpt::ENTRY_BYTES as usize)
+            .filter(|entry| entry[..16].iter().any(|&b| b != 0))
+            .map(|entry| u64::from_le_bytes(entry[48..56].try_into().unwrap()))
+            .collect();
+        if attributes.len() != table.partitions.len() {
+            return Err(Error::Malformed);
+        }
+        let named: Vec<(alloc::string::String, u64)> =
+            table.partitions.iter().zip(&attributes).map(|(p, a)| (p.name.clone(), *a)).collect();
+        let slot = crate::modem_fat::active_slot(&named).ok_or(Error::Refused(Refusal::Gate))?;
+        // The one partition the exception names, in the active slot.
+        let (lun, base) = crate::safety::MODEM_FIRMWARE_EXCEPTION;
+        if probe.lun.number() != lun {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        let name = alloc::format!("{base}_{slot}");
+        let mut matches = table.partitions.iter().filter(|p| p.name == name);
+        let part = matches.next().ok_or(Error::Refused(Refusal::Gate))?;
+        if matches.next().is_some() {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        let end = part.last.checked_add(1).ok_or(Error::OutOfRange)?;
+        Ok((part.first, end, id.block_bytes, slot))
+    }
+    pub fn slot(&self) -> char {
+        self.slot
+    }
+    /// The partition's length in bytes.
+    pub fn len(&self) -> u64 {
+        self.blocks * self.block_bytes as u64
+    }
+    /// Stop the transfer engine, as every probe ends. If it cannot be stopped,
+    /// the probe and its DMA memory are kept, never freed under a running list.
+    pub fn finish(mut self) -> Result<()> {
+        let result = self.probe.finish();
+        if result.is_err() {
+            core::mem::forget(self);
+        }
+        result
+    }
+}
+impl<H: Hardware, C: DmaMemory> crate::modem_fat::Bytes for ModemFirmware<H, C> {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> crate::modem_fat::Result<()> {
+        use crate::modem_fat::FatError;
+        let size = self.block_bytes as u64;
+        let end = offset.checked_add(out.len() as u64).ok_or(FatError::Range)?;
+        if end > self.len() {
+            return Err(FatError::Range);
+        }
+        let mut done = 0usize;
+        while done < out.len() {
+            let at = offset + done as u64;
+            let block = at / size;
+            if self.cached.as_ref().is_none_or(|(b, _)| *b != block) {
+                let bytes = self.probe.read_one(self.first + block).map_err(|_| FatError::Read)?;
+                self.cached = Some((block, bytes));
+            }
+            let (_, bytes) = self.cached.as_ref().unwrap();
+            let from = (at % size) as usize;
+            let n = (bytes.len() - from).min(out.len() - done);
+            out[done..done + n].copy_from_slice(&bytes[from..from + n]);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
 pub struct Probe<H: Hardware, C: DmaMemory> {
     hci: Hci<H>,
     control: C,
@@ -117,6 +229,9 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         Self::attach_metadata(hci, control, MetadataLun::Os)
     }
     fn attach_metadata(hci: Hci<H>, control: C, lun: MetadataLun) -> Result<Self> {
+        Self::attach_bounded(hci, control, lun, WHOLE_MS)
+    }
+    fn attach_bounded(hci: Hci<H>, control: C, lun: MetadataLun, budget_ms: u64) -> Result<Self> {
         let end = control
             .device_address()
             .checked_add(control.len() as u64)
@@ -139,7 +254,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         {
             return Err(Error::NotRunning);
         }
-        let deadline = hci.deadline(WHOLE_MS);
+        let deadline = hci.deadline(budget_ms);
         let mut p = Self {
             hci,
             control,
@@ -993,6 +1108,151 @@ mod tests {
         let w=CpuTestWindow(Rc::new(RefCell::new(alloc::vec![0;65535])));
         let (mut p,e)=PhoneDisk::open(p,w,OsPartition::SystemA).err().unwrap();
         assert_eq!(e,Error::BadMemory);assert_eq!(r.fake.borrow().doorbells,doors);p.finish().unwrap();
+    }
+    const ACTIVE: u64 = 1 << 50;
+    /// LUN 4 as the phones have it: bootloader-level firmware beside the A/B
+    /// boot and modem partitions.
+    fn firmware_rig(boot_a: u64, boot_b: u64) -> Rig {
+        let r = rig();
+        r.fake.borrow_mut().luns.insert(FIRMWARE_LUN, fake::Lu::new(4096, 128).with_attributed_table(&[
+            ("abl_a", 6, 9, 0), ("tz_a", 10, 13, 0), ("boot_a", 14, 23, boot_a), ("boot_b", 24, 33, boot_b),
+            ("modem_a", 34, 73, 0), ("modem_b", 74, 113, 0),
+        ]));
+        r
+    }
+    fn lun4_reads(r: &Rig) -> Vec<u64> {
+        reads(r).into_iter().map(|(lun, lba, count)| { assert_eq!((lun, count), (FIRMWARE_LUN, 1)); lba }).collect()
+    }
+    #[test]
+    fn modem_firmware_reads_the_active_slots_partition_and_nothing_else() {
+        use crate::modem_fat::Bytes;
+        for (boot_a, boot_b, slot, first) in [(ACTIVE, 0, 'a', 34u64), (0, ACTIVE | 1 << 54, 'b', 74)] {
+            let r = firmware_rig(boot_a, boot_b);
+            let before = r.fake.borrow().luns[&FIRMWARE_LUN].data.clone();
+            let mut m = ModemFirmware::open(r.hci(), r.control.clone()).unwrap();
+            assert_eq!((m.slot(), m.len()), (slot, 40 * 4096));
+            let gpt = lun4_reads(&r);
+            let mut out = alloc::vec![0u8; 3 * 4096 + 100];
+            m.read(4096 - 50, &mut out).unwrap();
+            assert_eq!(out[..], before[(first as usize * 4096 + 4096 - 50)..][..out.len()]);
+            assert_eq!(m.read(m.len() - 10, &mut [0u8; 11]), Err(crate::modem_fat::FatError::Range));
+            // Every other block of LUN 4 - its GPT, abl, tz, boot, the other slot - is now refused.
+            for lba in (0..128u64).filter(|b| !(first..first + 40).contains(b)) {
+                assert_eq!(m.probe.read_one(lba), Err(Error::OutOfRange), "LUN 4 block {lba}");
+            }
+            let data_reads: Vec<u64> = lun4_reads(&r)[gpt.len()..].to_vec();
+            assert!(data_reads.iter().all(|b| (first..first + 40).contains(b)), "{data_reads:?}");
+            m.finish().unwrap();
+            assert_eq!(r.fake.borrow().luns[&FIRMWARE_LUN].data, before, "nothing on LUN 4 changed");
+            for e in &r.fake.borrow().log {
+                if let Event::Scsi { lun, opcode, .. } = e {
+                    assert_eq!(*lun, FIRMWARE_LUN);
+                    assert!([scsi::TEST_UNIT_READY, scsi::REQUEST_SENSE, scsi::INQUIRY, scsi::READ_CAPACITY_10, scsi::READ_10].contains(opcode));
+                }
+            }
+            r.assert_clean();
+        }
+    }
+    #[test]
+    fn modem_firmware_can_issue_no_write_unmap_format_or_other_command() {
+        let r = firmware_rig(ACTIVE, 0);
+        let mut m = ModemFirmware::open(r.hci(), r.control.clone()).unwrap();
+        let doors = r.fake.borrow().doorbells;
+        let mut cdbs = alloc::vec![
+            scsi::read_write_10(scsi::WRITE_10, 40, 1).unwrap(),
+            scsi::read_write_10(scsi::READ_10, 40, 1).unwrap(), // not the pending read
+        ];
+        // UNMAP, FORMAT UNIT, SYNCHRONIZE CACHE, WRITE SAME, WRITE(16), START STOP UNIT, SECURITY OUT.
+        for opcode in [0x42u8, 0x04, scsi::SYNCHRONIZE_CACHE_10, 0x41, 0x8a, 0x1b, 0xb5] {
+            let mut cdb = [0u8; 16];
+            cdb[0] = opcode;
+            cdbs.push(cdb);
+        }
+        for cdb in cdbs {
+            for bytes in [0usize, 4096] {
+                assert_eq!(m.probe.scsi_raw(&cdb, bytes), Err(Error::Refused(Refusal::Gate)), "{:#x}", cdb[0]);
+            }
+        }
+        assert_eq!(m.probe.query(upiu::OP_SET_FLAG, upiu::FLAG_DEVICE_INIT, 0), Err(Error::Refused(Refusal::Gate)));
+        assert_eq!(r.fake.borrow().doorbells, doors, "nothing reached the controller");
+        m.finish().unwrap();
+    }
+    #[test]
+    fn modem_firmware_refuses_without_exactly_one_active_slot() {
+        for (a, b) in [(0, 0), (ACTIVE, ACTIVE)] {
+            let r = firmware_rig(a, b);
+            assert!(matches!(ModemFirmware::open(r.hci(), r.control.clone()), Err(Error::Refused(Refusal::Gate))));
+        }
+    }
+    /// After a refusal the transfer list is stopped: the next probe attaches,
+    /// which it cannot while a list still runs over freed memory.
+    fn assert_stopped_and_reopens(r: &Rig) {
+        assert_eq!(r.hci().read(reg::UTRLRSR), 0, "the refused probe stopped its list");
+        r.assert_clean();
+        let mut again = Probe::attach(r.hci(), r.control.clone()).expect("a later probe attaches");
+        again.finish().unwrap();
+    }
+    #[test]
+    fn a_refused_open_stops_its_probe() {
+        let r = firmware_rig(0, 0);
+        assert!(ModemFirmware::open(r.hci(), r.control.clone()).is_err());
+        assert_stopped_and_reopens(&r);
+    }
+    #[test]
+    fn a_duplicated_boot_partition_is_refused_and_the_probe_stopped() {
+        let r = rig();
+        r.fake.borrow_mut().luns.insert(FIRMWARE_LUN, fake::Lu::new(4096, 128).with_attributed_table(&[
+            ("boot_a", 14, 23, ACTIVE), ("boot_b", 24, 33, 0), ("boot_a", 114, 115, 0),
+            ("modem_a", 34, 73, 0), ("modem_b", 74, 113, 0),
+        ]));
+        assert!(matches!(ModemFirmware::open(r.hci(), r.control.clone()), Err(Error::Refused(Refusal::Gate))));
+        assert_stopped_and_reopens(&r);
+    }
+    #[test]
+    fn a_lun4_backup_entry_array_with_a_bad_crc_is_refused_and_the_probe_stopped() {
+        let r = firmware_rig(ACTIVE, 0);
+        // Change one byte of the backup entry array (it sits just before the last block); its CRC no longer holds.
+        {
+            let mut f = r.fake.borrow_mut();
+            let lu = f.luns.get_mut(&FIRMWARE_LUN).unwrap();
+            let at = (128 - 1 - 4) * 4096 + 56;
+            lu.data[at] ^= 1;
+        }
+        assert_eq!(
+            ModemFirmware::open(r.hci(), r.control.clone()).err(),
+            Some(Error::Refused(Refusal::BadGpt(gpt::GptError::EntriesCrc)))
+        );
+        assert_stopped_and_reopens(&r);
+    }
+    #[test]
+    fn two_valid_lun4_gpt_copies_that_disagree_are_refused_and_the_probe_stopped() {
+        let r = firmware_rig(ACTIVE, 0);
+        // A backup that is sound on its own - entry array and header CRCs recomputed - but names modem_a's first
+        // block differently from the primary: only the comparison of the two copies can refuse it.
+        {
+            let mut f = r.fake.borrow_mut();
+            let lu = f.luns.get_mut(&FIRMWARE_LUN).unwrap();
+            let entries = (128 - 1 - 4) * 4096;
+            let modem_a = entries + 4 * 128; // the fifth entry
+            lu.data[modem_a + 32] ^= 1;
+            let crc = gpt::crc32(&lu.data[entries..entries + 128 * 128]);
+            let header = 127 * 4096;
+            lu.data[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+            gpt::image::reseal(&mut lu.data[header..header + 92]);
+        }
+        assert_eq!(
+            ModemFirmware::open(r.hci(), r.control.clone()).err(),
+            Some(Error::Refused(Refusal::BadGpt(gpt::GptError::BackupMismatch)))
+        );
+        assert_stopped_and_reopens(&r);
+    }
+    #[test]
+    fn the_partition_read_is_the_one_the_storage_exception_names() {
+        assert_eq!(FIRMWARE_LUN, crate::safety::MODEM_FIRMWARE_EXCEPTION.0);
+        let r = firmware_rig(ACTIVE, 0);
+        let m = ModemFirmware::open(r.hci(), r.control.clone()).unwrap();
+        assert_eq!(m.probe.read_fence, Some((34, 74)), "modem_a, named from the exception's base and the slot");
+        m.finish().unwrap();
     }
     #[test]
     fn sealed_os_partition_cannot_be_replaced_or_read_outside_its_lba_range() {

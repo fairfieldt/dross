@@ -20,6 +20,55 @@ Short names for sources used throughout (full list in section 12):
 Marks: **verified** = I read it in the named source. **reported** = someone says so.
 **unconfirmed** = not established for this phone.
 
+## Status
+
+2026-11-12, branch `phone/battery`. Round 1 is read-only PMIC state over SPMI, on both phones, ahead of the
+I2C gauge (stage 2), and covers stage 1's charger decode and stage 3's reads.
+
+| Piece | State |
+|---|---|
+| `driver/pmi8998-battery` (replaces the planned `driver/qcom-smb2`) | Done, host-tested (18 tests, one replaying the OnePlus 6's boot). 32 reads, 81 registers on slave 2: REVID, PMIC fuel gauge (BATT_SOC `0x4000`, BATT_INFO `0x4100`), charger CHGR, USBIN, MISC. Decodes as R11 does. `tools/check-sources.py`: 302 values against pinned R11 and L612 files, 0 mismatches. `PROVENANCE.md` cites each. No writes, no gauge SRAM |
+| Grants | Done. `resource/qcom-pmic-revid-read` (`0x0100`), `-charger-read` (`0x1000-0x16ff`, section 6), `-fg-read` (`0x4000-0x41ff`), read only; `qcom-spmi` tests every battery read against them |
+| dwc3d `%ufs-check=battery` | Built for both phones (`capture-console-image.py --ufs-check battery`); three samples a second apart over the USB console. Booted once on each phone (below); the 6 lost its verdict line, now fixed by running the samples on the console thread |
+| Shell battery | `pmi8998_battery::status::Poller` answers `StatusSource::battery` (cached, 30 s); not merged into `oscar/phone-shell` |
+| I2C gauge, soak, powerd, writes | Not started |
+
+The percent printed here is the **PMIC gauge's**, not the TI gauge Android shows. Stock marks the PMIC gauge
+`oem,use_external_fg` but still loads its profile (`qcom,fg-force-load-profile`, OVL:2351-2353; R11
+`qpnp-fg-gen3.c:5526-5528` only changes which gauge answers), so it keeps running across the reboot into Dross.
+The 6T's overlay (DTBO entry 21) carries the same profile data under the name `OP_3700mAh`; whether the PMIC
+estimate tracks Android's level on either phone is for the first boots to show.
+
+**First boots, 2026-11-12** (`results/oneplus-6/battery-20261112/console-1.log`,
+`results/oneplus-6t/battery-20261112/console-1.log`). Both phones: PMI8998 v2.1, every read answered, the
+samples steady over 2 s.
+
+| | OnePlus 6 | 6T |
+|---|---|---|
+| Gauge | 100 % (raw `ff`, ready), 4331 mV, 97 mA out, 25.0 C | 100 %, 4326 mV, 161 mA out, 25.0 C |
+| USB | SDP, Type-C 1.5 A advertised, online | the same |
+| Input limit | 500 mA in force; `USBIN_ICL_OPTIONS` `03` (register mode), `USBIN_CURRENT_LIMIT_CFG` `0x14` | the same |
+| Charger | taper phase, enabled; **fast-charge current setting 0** (`0x1061 = 00`, post-JEITA current `0x100a = 00`); pre-charge 250 mA; float 4350 mV; hard JEITA on, soft limits on, 1000 mA cold/hot reduction | the same |
+| Watchdog | off (`WD_CFG 00`); timeouts `0f` (bark 128 s, bite 8 s); `WDOG_STATUS` bit 0 (`BARK_BITE_STATUS`) set | the same |
+| Errors | none | none |
+
+What follows from them, unconfirmed until a lower charge level is seen:
+
+- The battery takes no charge under Dross: the fast-charge current is 0 and both phones gave current out while
+  the charger said taper. Which side left it at 0 (Android at full, its shutdown path, or the bootloader) is not
+  known; a boot below 100 % settles whether it stays 0. If it does, a long session drains the battery even on a
+  charger, and stage 5 needs a charge-current write, not only the input limit.
+- The current sign is the stock driver's: positive out of the battery (R11 `qpnp-fg-gen3.c:3562` negates it for
+  time-to-full; `:3748-3751` uses it as is for time-to-empty), and with no charge current allowed a nonzero
+  current can only be out.
+- Both phones read exactly 298.0 K (`0x4150 = a8 04`). That may be a default rather than a thermistor reading;
+  stock takes temperature from the TI gauge. Compare with `dumpsys battery` before trusting it.
+- `Poller` shows charging only with the stock state *and* a fast-charge current above zero, so these phones show
+  100 % without a charging mark.
+- A line one thread logs while another reads the log ring is dropped from the ring (`log_ring::user_line` uses
+  `try_lock`); that is the likely loss of the 6's verdict. dwc3d now samples on the thread that reads the log.
+  Any program that logs from a second thread beside the USB console can lose lines the same way.
+
 ## 1. Summary
 
 The OnePlus 6 has a 3300 mAh single-cell battery. Three separate pieces of hardware look after it:
@@ -239,7 +288,7 @@ session that drains past that leaves a phone that does not return to Android by 
 | Bus profile | `dross/kernel/src/platform/aarch64/qcom_i2c_bus.rs`, `qcom_power.rs`, `qcom.rs` | new, changed | One fixed profile per bus: check the handed tree, hold clocks, set the two pins, run the read-only controller inventory, then release that bus's register range and interrupt to one process |
 | Bus server | `dross/user/qcom-i2cd/` | new | Owns one bus through `qcom_geni::i2c::Controller`; serves one channel per device with a fixed address and transfer policy |
 | Gauge crate | `driver/bq27xxx/` | new | Both register maps, decoding, plausibility checks, fake device, provenance |
-| Charger crate | `driver/qcom-smb2/` | new | PMI8998 charger register decode; later the bounded write encoders |
+| PMIC crate | `driver/pmi8998-battery/` | done (read only) | PMI8998 charger and PMIC fuel-gauge register reads and decode; later, in a separate module, the bounded write encoders |
 | Provider | `dross/user/qcom-battery/` | new | Samples gauge and charger, applies guards, answers powerd's `SPQ1`; check programs for each stage |
 | powerd | `dross/user/powerd/src/main.rs`, `wire.rs` | changed | Accept a source handle not named `smc`; platform value for the phone; neutral start line |
 | Host tools | `dross/phone/battery_reference.py` (new), `record_boot.py` (changed) | | Stage 0 collector; battery reading before and after every run; level gate; long-session frames |
@@ -316,6 +365,8 @@ tolerances of section 2 item 1, twice in a row. Update 11.1 with the map the pho
 **Stage 3: read-only charger. 3 boots. Depends on the buttons, vibration, LED plan: the stage that
 delivers SPMI register read to a named user grant.**
 Read the registers in 11.2 twice, 1 s apart, and print them decoded.
+Image: `capture-console-image.py --ufs-check battery` (round 1, both phones) reads every register in 11.2 and
+prints it raw and decoded, three times a second apart.
 Exit: a table of inherited values in `results/`, the same in 3 boots, and a written answer to each
 question: float voltage at or below 4400 mV? charge current? hard temperature limits enabled? watchdog
 enabled? input limit and what the Type-C port advertises? any error bit set?
@@ -386,7 +437,7 @@ table. Evidence goes under `results/oneplus-6/battery-<date>/` in the primary ch
 
 | Risk | How it shows | What separates it | Response |
 |---|---|---|---|
-| Engine 10 has no I2C firmware or its clock is off | Inventory protocol is not 3, or a read faults | Stage 2 boot 1 does no I2C | Stop. Firmware loading is not implemented. Fall back to reading voltage from the PMIC gauge over SPMI (registers not researched here) |
+| Engine 10 has no I2C firmware or its clock is off | Inventory protocol is not 3, or a read faults | Stage 2 boot 1 does no I2C | Stop. Firmware loading is not implemented. Fall back to the PMIC gauge over SPMI (`driver/pmi8998-battery`, see Status) |
 | Gauge is the other part | Device type `0x0541` | Type read comes first | Crate carries both maps |
 | No answer at 0x55 | NACK | Pin readback: both high means addressing; a line low means a stuck bus or unpowered pull-ups | Stop; do not clock the bus free |
 | Microcontroller drives the bus | Arbitration errors | They would come and go | Back off 1 s, count, report; never retry at once |

@@ -702,6 +702,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
                 0x0123_4567 => {
                     crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300)
                 }
+                // LINUX_REBOOT_CMD_POWER_OFF
+                0x4321_fedc => crate::qemu::power_off(&alloc::format!("poweroff by {}", p.name)),
                 0x89ab_cdef | 0 => Ok(0),
                 _ => Err(EINVAL),
             }

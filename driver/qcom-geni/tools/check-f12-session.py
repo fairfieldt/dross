@@ -88,7 +88,7 @@ text += r"""
  use qcom_geni::rmi4::{Frame,reporting::Report};use dross_abi::touch;
  let mut contact=Frame::default();contact.count=2;contact.contacts[0]=qcom_geni::rmi4::Contact{id:0,x:1079,y:2279,pressure:9};contact.contacts[1]=qcom_geni::rmi4::Contact{id:9,x:1,y:2,pressure:0};
  for (op,frame,seed)in[(1,Some(Frame::default()),true),(2,None,false),(2,Some(Frame::default()),false),(2,Some(contact),false)]{
- let r=Report{frame,status:1,seed};let b=actual_encode::encode_report(&r,7,op,123);let decoded=touch::Report::decode(&b,op).unwrap();assert_eq!(decoded.frame.is_some(),frame.is_some());assert_eq!(decoded.seed,seed);assert_eq!(decoded.time_ns,123);
+ let r=Report{max:(1079,2279),frame,status:1,seed};let b=actual_encode::encode_report(&r,7,op,123);let decoded=touch::Report::decode(&b,op).unwrap();assert_eq!(decoded.frame.is_some(),frame.is_some());assert_eq!(decoded.seed,seed);assert_eq!(decoded.time_ns,123);
  for (at,value)in[(31,11),(28,0x81),(28,0x40),(4095,1),(24,0)]{let mut bad=b;bad[at]=value;assert!(touch::Report::decode(&bad,op).is_err());}
  assert!(touch::Report::decode(&b[..4095],op).is_err());
  }

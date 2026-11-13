@@ -594,7 +594,16 @@ under the run's primary results.
 - [ ] Headphone output, jack detection/routing and volume.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
-- [ ] Internal microphone capture and the AOP/processing path.
+- [x] Internal microphone capture through the AOP. `apple-aop` holds the on-request `apple-aop` capsule (the AOP's
+  ASC, mailbox, boot-argument SRAM and its own ADMAC and DART, none shared with the speaker path), boots RTKit 12
+  and configures the three PDM microphones as Asahi's `aop_audio.rs` does. Mic run 2: iBoot leaves the AOP stopped
+  and its DART free; `aop-audio` is ready 114 ms after start; a 2 s capture is 96,000 frames of three-channel `f32`
+  at 48 kHz, RMS -68.8/-68.5/-68.7 dBFS in a quiet room with no implausible samples. The same through the broker's
+  `microphone` service (S16, 0 dropped), with `microphone/state` reading 0, 1, 0 around it; a view without the
+  microphone rule is refused. The microphones are powered only while a session captures; checks log levels and a
+  spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
+  [the owner's notes](../../user/apple-aop/README.md).
+- [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
 - [ ] Capture, cancellation and latency. Playback, mixing and application
   streams are done (above).
 

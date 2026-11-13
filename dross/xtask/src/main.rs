@@ -24,9 +24,10 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
            --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
            --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
-           internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
+           internal display service, --mic for the internal microphones' capture service, --mic-check [MS] to
+           also measure them at startup); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
            composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
-           at boot
+           at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake)
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
 
@@ -53,6 +54,7 @@ struct Options {
     browser_roots: Option<PathBuf>,
     gpu_compositor: bool,
     gpu_check: bool,
+    quake_timedemo: bool,
     test: bool,
     rest: Vec<String>,
 }
@@ -60,7 +62,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, gpu_check: false, test: false,
+                          quake_data: None, browser: None, browser_roots: None, gpu_compositor: false, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -86,6 +88,11 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "--gpu-check" => {
                 o.gpu_check = true;
+                i += 1;
+                continue;
+            }
+            "--quake-timedemo" => {
+                o.quake_timedemo = true;
                 i += 1;
                 continue;
             }
@@ -342,6 +349,9 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
                                                              "--browser-roots".into(), roots.display().to_string()]),
         (None, None) => {}
         _ => return Err("--browser and --browser-roots go together".into()),
+    }
+    if b.o.quake_timedemo {
+        desktop_args.push("--quake-timedemo".into());
     }
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;

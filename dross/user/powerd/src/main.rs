@@ -102,14 +102,18 @@ fn main(boot: Handle) -> i32 {
     let events = b.handle("events");
     let mut session = b.handle("session");
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
-    let menu = b.handle("power-menu");
+    // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
+    let menus: alloc::vec::Vec<Handle> = b.handles.iter()
+        .filter(|(name, _)| name == "power-menu" || name.starts_with("power-menu/"))
+        .map(|(_, h)| *h)
+        .collect();
     let mut participants = Participants(
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in [events, menu].into_iter().flatten() {
+    for channel in events.into_iter().chain(menus.iter().copied()) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -136,7 +140,7 @@ fn main(boot: Handle) -> i32 {
     });
     assert!(
         provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
-            || events.is_some() || menu.is_some(),
+            || events.is_some() || !menus.is_empty(),
         "power endpoint required"
     );
     if let Some(provider) = &provider {
@@ -217,7 +221,7 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
-        if let Some(channel) = menu {
+        for &channel in &menus {
             let mut bytes = [0u8; 5];
             while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
                 let action = match &bytes[..4] {
@@ -225,11 +229,14 @@ fn main(boot: Handle) -> i32 {
                     b"poff" => powerd::system::Action::PowerOff,
                     _ => continue,
                 };
-                if let (Some(system), Some(end)) = (&mut system, session.take()) {
-                    println!("powerd: {action:?} chosen from the desktop");
+                let Some(system) = &mut system else { continue };
+                if let Some(end) = session.take() {
+                    println!("powerd: {action:?} requested");
                     system.choose(action);
                     let _ = sys::channel_write(end, b"done", &[]);
                 }
+                // The session is ending (now or already): the requester need not end the run itself.
+                let _ = sys::channel_write(channel, b"ok", &[]);
             }
         }
         let now = sys::clock();

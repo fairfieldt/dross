@@ -2,11 +2,11 @@
 //! The fixed read table of the PMIC inventory, and the packing of its answers. Kept here, away from the kernel
 //! adapter, so host tests cover exactly what the kernel enforces. Registers: plan buttons-vibration-led.md
 //! sections 4 and 11 (R11 `qpnp-power-on.c`, `leds-qpnp-haptics.c`; Linux v6.12 `pinctrl-spmi-gpio.c`,
-//! `leds-qcom-lpg.c`).
+//! `leds-qcom-lpg.c`), and the battery rows from driver/pmi8998-battery (plan battery-charging.md).
 use crate::{Entry, Error};
 
 /// Readable ranges: (grant name, slave, first address, length). A flat address is `slave << 16 | address`.
-pub const READ_GRANTS: [(&str, u8, u16, u16); 5] = [
+pub const READ_GRANTS: [(&str, u8, u16, u16); 8] = [
     // PM8998 PON: type, status, reset configuration and reason registers, read only.
     ("qcom-pmic-pon-read", 0, 0x0800, 0x100),
     // PM8998 GPIO5 and GPIO6 (volume down, volume up).
@@ -17,6 +17,11 @@ pub const READ_GRANTS: [(&str, u8, u16, u16); 5] = [
     ("qcom-pmic-lpg-read", 3, 0xb300, 0x300),
     // PMI8998 TRILED.
     ("qcom-pmic-triled-read", 3, 0xd000, 0x100),
+    // PMI8998 REVID, SMB2 charger (CHGR, OTG, BATIF, USBIN, DCIN, Qnovo, MISC) and fuel gauge (BATT_SOC, BATT_INFO);
+    // the battery reads are driver/pmi8998-battery's READS, read only (plan battery-charging.md section 11.2).
+    ("qcom-pmic-revid-read", 2, 0x0100, 0x100),
+    ("qcom-pmic-charger-read", 2, 0x1000, 0x700),
+    ("qcom-pmic-fg-read", 2, 0x4000, 0x200),
 ];
 
 pub const fn flat(slave: u8, address: u16) -> u64 {

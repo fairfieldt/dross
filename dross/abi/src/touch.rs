@@ -18,6 +18,9 @@ pub const NO_FRAME: u8 = 0;
 pub const FRAME: u8 = 1;
 // Reporting records: version4,epoch8,time16,maxX24,maxY26,status28,
 // seed29,kind30,count31; ten8-byte contacts start32 (id,pressure,xLE,yLE,0,0).
+/// The sensor maxima a report may carry: the OnePlus 6's 1080x2280 panel and
+/// the 6T's 1080x2340 (qcom_geni::rmi4::reporting::PANELS).
+pub const PANELS: [(u16, u16); 2] = [(1079, 2279), (1079, 2339)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Contact {
@@ -33,6 +36,9 @@ pub struct Contacts {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// The sensor's maximum x and y, one of PANELS; contacts lie within them.
+    pub max_x: u16,
+    pub max_y: u16,
     pub epoch: u64,
     pub time_ns: u64,
     pub status: u8,
@@ -56,9 +62,11 @@ impl Report {
         }
         let epoch = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let time_ns = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let max_x = u16::from_le_bytes([bytes[24], bytes[25]]);
+        let max_y = u16::from_le_bytes([bytes[26], bytes[27]]);
         if epoch == 0
             || time_ns == 0
-            || bytes[24..28] != [0x37, 4, 0xe7, 8]
+            || !PANELS.contains(&(max_x, max_y))
             || bytes[28] & 0xc0 != 0
             || bytes[28] & 15 > 1
             || bytes[29] != u8::from(operation == CONFIGURE)
@@ -78,8 +86,8 @@ impl Report {
             let y = u16::from_le_bytes([bytes[at + 4], bytes[at + 5]]);
             if id >= 10
                 || ids & (1 << id) != 0
-                || x > 1079
-                || y > 2279
+                || x > max_x
+                || y > max_y
                 || bytes[at + 6..at + 8] != [0, 0]
             {
                 return Err(bad);
@@ -99,6 +107,8 @@ impl Report {
             return Err(bad);
         }
         Ok(Self {
+            max_x,
+            max_y,
             epoch,
             time_ns,
             status: bytes[28],

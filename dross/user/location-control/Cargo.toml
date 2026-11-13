@@ -1,0 +1,12 @@
+[package]
+name = "oscar-location-control"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Location control: start and stop the GNSS receiver and read its state, never the position"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+
+[features]
+native = ["dross-rt/runtime"]

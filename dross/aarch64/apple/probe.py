@@ -25,6 +25,8 @@ def main():
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--initrd', type=Path, help='DROSSRV1 RAM-loaded application bundle')
     parser.add_argument('--runtime', type=int, default=0, help='interactive watchdog session in seconds; requires apple-watchdog in the desktop')
+    parser.add_argument('--open-session', action='store_true',
+                        help='feed the watchdog until the session is ended on the machine (launcher, power button, reboot)')
     parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
@@ -33,6 +35,9 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
+    if args.open_session and (args.runtime or args.restart_qualification or args.urgent_low_qualification
+                              or args.agx_held_observation or args.agx_observed_reset):
+        parser.error('--open-session takes no --runtime or qualification profile')
     tools = args.tools.resolve()
     image = args.image.resolve()
     header = image.read_bytes()[:64]
@@ -100,7 +105,7 @@ def main():
             subprocess.run(['fdtput', '-tx', str(boot_dtb), '/chosen', name,
                             f'{value >> 32:x}', f'{value & 0xffffffff:x}'], check=True)
         chosen('dross,boot-epoch', 1)
-        chosen('dross,watchdog-seconds', args.runtime)
+        chosen('dross,watchdog-seconds', 2**64 - 1 if args.open_session else args.runtime)
         if observed_reset:
             chosen('dross,recovery-watchdog-seconds',60)
             subprocess.run(['fdtput','-ts',str(boot_dtb),'/chosen','dross,restart-qualification',MARKER.decode()],check=True)

@@ -1,6 +1,7 @@
 //! oscar-tray: the taskbar's status icons. The launcher starts it. Bootstrap: `tray`, its private channel to the
 //! window server (`ICON`, `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power`, `net/connect` and `files`; optionally `wifi`, a view holding `wifi/control` alone, asked first;
+//! `wifi/control`, `power`, `net/connect` and `files`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
+//! endpoint;
 //! fonts as `file/NAME`; value `locale`.
 //!
 //! A press on the clock opens the time zone list. What's set there goes to the window server at once (`ZONE`) and
@@ -32,8 +33,12 @@ use oscar_text::TextSystem;
 use oscar_text_native::map_font;
 use oscar_tray::{
     icons, m,
-    model::{self, BATTERY_ICON, Battery, WIFI_ICON, WIRED_ICON, Wired},
-    panel::{BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE, ZonePanel},
+    model::{self, BATTERY_ICON, Battery, VOLUME_ICON, WIFI_ICON, WIRED_ICON, Wired},
+    panel::{
+        BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, VOLUME_SIZE, VolumePanel, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE,
+        ZonePanel,
+    },
+    volume::{self, Volume},
     settings::{self, Settings},
 };
 use oscar_desktop::{server::CLOCK_PRESS, timezone};
@@ -43,6 +48,8 @@ use oscar_wifi_control::{Status, client, wire::{Reply, Request}};
 
 /// The window server's messages wake the loop through this bit, which no window uses.
 const TRAY_BIT: u64 = 63;
+/// And the audio service's answers through this one.
+const VOLUME_BIT: u64 = 62;
 /// How often the services are asked, with no panel open and with one.
 const IDLE_POLL_MS: u64 = 3000;
 const OPEN_POLL_MS: u64 = 1000;
@@ -73,8 +80,10 @@ impl Wifi for WifiService {
             Request::ListNetworks => self.client.list(until).map(Reply::Networks),
             Request::ForgetNetwork(id) => self.client.forget(id, until).map(|()| Reply::Forgotten),
         };
-        // The client lets go of its connection after an exchange it can't trust.
-        if matches!(reply, Err(oscar_wifi_control::Error::Unavailable | oscar_wifi_control::Error::TimedOut)) {
+        // The client lets go of its connection after an exchange it can't trust. An error the service itself
+        // answers with, as for a scan the radio refused, is no reason to drop it.
+        if self.client.retired() && !self.failed {
+            println!("tray: wifi connection lost on {:?}", reply.as_ref().err());
             self.failed = true;
         }
         reply
@@ -89,13 +98,46 @@ struct Services {
     wifi: Option<WifiService>,
     power: Option<powerd::client::Client>,
     network: Option<Network>,
+    /// The audio service's control endpoint, until it closes: it does when the speakers can't be used.
+    volume: Option<Handle>,
+    volume_client: volume::Client,
     /// The user's files, for the desktop's settings.
     files: Option<Directory>,
     /// The files have just been reached, so the settings are to be read.
     files_new: bool,
     next_connect: u64,
+    next_volume: u64,
 }
 impl Services {
+    /// Takes the audio service's answers, and asks again if nothing is awaited: for the volume, or to set it.
+    fn volume(&mut self, set: Option<Volume>) -> Option<Volume> {
+        let channel = self.volume?;
+        let mut bytes = [0u8; 64];
+        loop {
+            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                Ok((n, 0)) => {
+                    self.volume_client.answer(&bytes[..n]);
+                }
+                Ok(_) => {}
+                Err(Error::ShouldWait | Error::TimedOut) => break,
+                Err(_) => {
+                    // The service has let go: no speakers to set a volume for.
+                    println!("tray: volume service closed");
+                    let _ = sys::close(channel);
+                    self.volume = None;
+                    self.volume_client = volume::Client::default();
+                    return None;
+                }
+            }
+        }
+        let now = sys::clock();
+        if set.is_some() || self.volume_client.idle(now) && now >= self.next_volume {
+            let request = self.volume_client.request(set, now);
+            let _ = sys::channel_write(channel, &request, &[]);
+            self.next_volume = sys::after_ms(1000);
+        }
+        self.volume_client.volume()
+    }
     /// The desktop's settings as the user's files have them. None while there are no files to ask.
     fn settings(&mut self) -> Option<Settings> {
         let files = self.files.as_mut()?;
@@ -232,6 +274,7 @@ enum Panel {
     Battery(BatteryPanel),
     Network(NetworkPanel),
     Zone(ZonePanel),
+    Volume(VolumePanel),
 }
 struct Open {
     icon: u32,
@@ -250,6 +293,7 @@ struct Tray {
     wifi: Option<Status>,
     battery: Option<Battery>,
     wired: Option<Wired>,
+    volume: Option<Volume>,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
     settings: Settings,
 }
@@ -289,6 +333,7 @@ impl Tray {
 
     /// A press on an icon opens its panel, closes it if it's the one open, and otherwise changes panels.
     fn pressed(&mut self, icon: u32) {
+        println!("tray: press {icon}");
         let was = self.open.take().map(|open| open.icon);
         if was == Some(icon) {
             return;
@@ -311,6 +356,11 @@ impl Tray {
                     Open { icon, ui, panel: Panel::Zone(panel) }
                 })
             }
+            VOLUME_ICON => self.volume.and_then(|volume| {
+                let mut ui = self.window(VOLUME_SIZE, m::volume_title()).ok()?;
+                let panel = VolumePanel::build(&mut ui, volume);
+                Some(Open { icon, ui, panel: Panel::Volume(panel) })
+            }),
             WIRED_ICON => self.wired.and_then(|_| {
                 let mut ui = self.window(NETWORK_SIZE, m::network_title()).ok()?;
                 let panel = NetworkPanel::build(&mut ui);
@@ -371,6 +421,7 @@ impl Tray {
         self.shown.set(self.tray, WIFI_ICON, self.wifi.as_ref().map(|status| icons::wifi(model::wifi_glyph(status))));
         self.shown.set(self.tray, BATTERY_ICON, self.battery.map(icons::battery));
         self.shown.set(self.tray, WIRED_ICON, self.wired.map(icons::wired));
+        self.show_volume(None);
         // A panel whose icon went away has nothing left to show.
         let gone = match &mut self.open {
             Some(Open { panel: Panel::Wifi(_), .. }) => self.services.wifi.is_none(),
@@ -388,10 +439,25 @@ impl Tray {
                 }
                 None => true,
             },
+            Some(Open { panel: Panel::Volume(_), .. }) => self.volume.is_none(),
             Some(Open { panel: Panel::Zone(_), .. }) | None => false,
         };
         if gone {
+            println!("tray: panel closed, its service is gone");
             self.open = None;
+        }
+    }
+
+    /// Takes the audio service's answers, sets the volume if asked, and brings its icon and panel up to date.
+    fn show_volume(&mut self, set: Option<Volume>) {
+        let volume = self.services.volume(set);
+        if volume != self.volume {
+            println!("tray: volume {volume:?}");
+            self.volume = volume;
+        }
+        self.shown.set(self.tray, VOLUME_ICON, volume.map(icons::volume));
+        if let (Some(Open { ui, panel: Panel::Volume(panel), .. }), Some(volume)) = (&mut self.open, volume) {
+            panel.show(ui, volume);
         }
     }
 
@@ -420,19 +486,35 @@ impl Tray {
                 Some(open) => match open.ui.wait(next_poll) {
                     Ok(Event::Timeout | Event::Ready(_)) => {}
                     Ok(event) => {
+                        let event_name = match event {
+                            Event::CloseRequested => 0,
+                            Event::WindowFocus(false) => 1,
+                            _ => 2,
+                        };
                         let outcome = match (&mut open.panel, &mut self.services.wifi) {
                             (Panel::Wifi(panel), Some(wifi)) => panel.handle(&mut open.ui, wifi, event, sys::clock()),
                             (Panel::Wifi(_), None) => Outcome::Close,
                             (Panel::Battery(panel), _) => panel.handle(event),
                             (Panel::Network(panel), _) => panel.handle(event),
                             (Panel::Zone(panel), _) => panel.handle(&mut open.ui, event),
+                            (Panel::Volume(panel), _) => panel.handle(&mut open.ui, event),
                         };
                         close = outcome == Outcome::Close;
+                        if close {
+                            println!("tray: panel closed on {}", match event_name {
+                                0 => "its close box",
+                                1 => "another window taking the keyboard",
+                                _ => "its own action",
+                            });
+                        }
                         if matches!(&open.panel, Panel::Wifi(panel) if panel.wants_refresh()) {
                             next_poll = 0;
                         }
                     }
-                    Err(_) => close = true,
+                    Err(error) => {
+                        println!("tray: panel closed, its window failed: {error:?}");
+                        close = true;
+                    }
                 },
                 None => match sys::notify_wait(self.notify, next_poll) {
                     Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
@@ -448,6 +530,14 @@ impl Tray {
                 self.open = None;
                 // What the panel changed shows in the icon at once.
                 next_poll = 0;
+            }
+            // What the slider was moved to goes out at once; the service's answers come in as they arrive.
+            let wanted = match &mut self.open {
+                Some(Open { panel: Panel::Volume(panel), .. }) => panel.take_wanted(),
+                _ => None,
+            };
+            if self.services.volume.is_some() {
+                self.show_volume(wanted);
             }
             if !self.presses() {
                 return;
@@ -480,15 +570,19 @@ fn main(bootstrap: Handle) -> i32 {
             wifi: None,
             power: None,
             network: None,
+            volume: b.handle("volume").filter(|volume| sys::channel_bind(*volume, notify, 1 << VOLUME_BIT).is_ok()),
+            volume_client: volume::Client::default(),
             files: None,
             files_new: false,
             next_connect: 0,
+            next_volume: 0,
         },
         shown: Shown::default(),
         open: None,
         wifi: None,
         battery: None,
         wired: None,
+        volume: None,
         said: (None, None, None),
         settings: Settings::default(),
     };

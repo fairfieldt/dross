@@ -5,9 +5,11 @@ use dross_rt::protocol::network::Links;
 use oscar_wifi_control::{Bss, Link, Radio, Security, Ssid, Status, profile::ProfileId, wire::SavedNetwork};
 use powerd::battery::{self, Snapshot};
 
-/// The icons' numbers, which is their order from the left. 30 is kept for volume, once the speakers play.
+/// The icons' numbers, which is their order from the left. 34 and 36 are kept for the camera and the microphone
+/// while they're in use.
 pub const WIRED_ICON: u32 = 10;
 pub const WIFI_ICON: u32 = 20;
+pub const VOLUME_ICON: u32 = 30;
 pub const BATTERY_ICON: u32 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
