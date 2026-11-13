@@ -54,6 +54,23 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
     Some(source)
 }
 
+/// The interrupt a node names `name` in `interrupt-names`, as `interrupt_of` gives its first.
+pub fn interrupt_named(node: &fdt::node::FdtNode<'_, '_>, name: &str) -> Option<u32> {
+    let names = node.property("interrupt-names")?.value;
+    let index = names.split(|&b| b == 0).position(|n| n == name.as_bytes())?;
+    let cells = node.property("interrupts")?.value;
+    let word = |at: usize| Some(u32::from_be_bytes(cells.get(at..at + 4)?.try_into().ok()?));
+    let at = index * 12;
+    if word(at)? != 0 {
+        return None;
+    }
+    let apple = node.interrupt_parent().and_then(|parent| parent.compatible())
+        .is_some_and(|c| c.all().any(|s| s == "apple,aic2"));
+    let source = word(at + 4)?.checked_add(if apple { 0 } else { 32 })?;
+    crate::irq::configure(source, word(at + 8)? & 3 != 0);
+    Some(source)
+}
+
 #[path = "display.rs"]
 mod display;
 const GPU_DEVICE: u32 = 16;
