@@ -284,7 +284,7 @@ impl Xhci {
         n.poll(self);
         self.network = Some(n);
         println!(
-            "CDC-ECM slot {slot}: MAC {:02x?}, configuration {}, route {:#x}",
+            "CDC-ECM slot {slot}: MAC {:02x?}, configuration {}, route {:#x}, speed {speed}",
             mac, c.value, path.route
         );
         true
