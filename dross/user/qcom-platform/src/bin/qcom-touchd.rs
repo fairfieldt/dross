@@ -32,24 +32,38 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
     let at = sys::vm_map(output, 0, touch::SNAPSHOT_BYTES, 0, vm::READ)?;
     // At most 10 min, the longest a USB session may keep the boot alive.
     let session = boot.value_u64("session-ms").map(|ms| ms.min(600_000) * 1_000_000);
-    // The watchdog serves one operation at a time. In a session another holder's step is a few milliseconds.
+    // The watchdog serves one operation at a time, and the power coordinator one acquisition. In a session
+    // another holder's turn is a few milliseconds: a USB session step, or the console taking its own power as
+    // this starts (Busy, 0.38 s into results/phone-shell/oneplus6-boot-1).
     let unshared = |operation: &dyn Fn() -> Result<(), Error>| -> Result<(), Error> {
         let give_up = sys::clock().saturating_add(1_000_000_000);
         loop {
             match operation() {
-                Err(Error::ShouldWait) if session.is_some() && sys::clock() < give_up => {
+                Err(Error::ShouldWait | Error::Busy) if session.is_some() && sys::clock() < give_up => {
                     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(2_000_000));
                 }
                 result => return result,
             }
         }
     };
-    let lease = sys::platform_power_acquire(authority)?;
+    let lease = {
+        let give_up = sys::clock().saturating_add(3_000_000_000);
+        loop {
+            match sys::platform_power_acquire(authority) {
+                Err(Error::ShouldWait | Error::Busy) if session.is_some() && sys::clock() < give_up => {
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+                }
+                result => break result?,
+            }
+        }
+    };
+    println!("qcom-touchd: sensor power held");
     unshared(&|| sys::touch_discover(lease, output).map(|_| ()))?;
     unshared(&|| sys::touch_configure(lease, output).map(|_| ()))?;
     let seed = snapshot(at, touch::CONFIGURE)?;
     let record = Record::from_report(seed, 1)?.ok_or(Error::InvalidArgs)?;
     send(frames, record)?;
+    println!("qcom-touchd: sensor configured; polling");
     let mut sequence = 1u64;
     let mut time = seed.time_ns;
     // Thirty seconds for a person to reach the screen; the stream ends half a

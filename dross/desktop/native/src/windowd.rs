@@ -964,6 +964,10 @@ fn run_common(
         dross_abi::vm::READ | dross_abi::vm::WRITE,
     )
     .expect("map framebuffer");
+    dross_rt::println!(
+        "windowd: display {width}x{height} stride {stride} px, offset {offset}, {} at {at:#x}, {len} bytes",
+        b.value("format").unwrap_or("?")
+    );
     let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
         present: b.handle("present"),
@@ -1028,6 +1032,7 @@ fn run_common(
         server.set_launcher();
     }
     let mut next_connection = connections.len() as u32 + 1;
+    let mut presented = false;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
     loop {
@@ -1062,10 +1067,17 @@ fn run_common(
                                 queue(&mut connections, server.input(input))
                             });
                         }
-                        _ => return 1,
+                        _ => {
+                            dross_rt::println!("windowd: the seat sent what isn't input; ending");
+                            return 1;
+                        }
                     },
                     Err(e) if idle(e) => break,
-                    Err(_) => return 1,
+                    Err(error) => {
+                        // Whoever owns the seat owns this server's life: it must hold the channel open.
+                        dross_rt::println!("windowd: seat {error:?}; ending");
+                        return 1;
+                    }
                 }
             }
         }
@@ -1369,8 +1381,14 @@ fn run_common(
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
         server.poll_status(&mut status);
+        let first = server.is_dirty() && !presented;
         if render(&mut server, &mut display).is_err() {
+            dross_rt::println!("windowd: a frame failed; ending");
             return 1;
+        }
+        if first {
+            presented = true;
+            dross_rt::println!("windowd: first frame on the display at {} ms", sys::clock() / 1_000_000);
         }
         let done = core::mem::take(&mut display.frames.done);
         queue(&mut connections, done);

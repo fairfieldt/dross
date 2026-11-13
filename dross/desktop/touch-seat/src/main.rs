@@ -1,8 +1,8 @@
 //! The phone's seat: takes `qcom-touchd`'s complete contact records and writes them to the window server's
 //! trusted seat as touch frames. It holds no device authority; the worker has the sensor and this has the seat.
 //! Bootstrap: `frames`, the worker's records; `seat`, the session's input channel.
-//! When the worker ends or sends something wrong, the contacts in flight are cancelled, never lifted, and this
-//! exits: the session goes on without touch.
+//! When the worker ends or sends something wrong, the contacts in flight are cancelled, never lifted, and the
+//! session goes on without touch. This stays, holding the seat: the window server ends when its seat closes.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -33,6 +33,7 @@ fn run(boot: &Bootstrap) -> Result<u64, Error> {
     let seat = boot.handle("seat").ok_or(Error::BadHandle)?;
     let mut bridge = touch::Bridge::default();
     let mut sent = 0u64;
+    let mut touched = false;
     let outcome = loop {
         let mut bytes = [0; qcom_platform::touch_ipc::BYTES];
         let mut handles = [Handle(0); 1];
@@ -48,6 +49,10 @@ fn run(boot: &Bootstrap) -> Result<u64, Error> {
             break Err(error);
         }
         sent += 1;
+        if !touched && matches!(input, Input::TouchFrame { count, cancel: false, .. } if count > 0) {
+            touched = true;
+            println!("touch-seat: first contact reached the seat");
+        }
         if bridge.cancelled() {
             // The worker's own last record: its span is over.
             break Ok(sent);
@@ -64,13 +69,10 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = sys::close(bootstrap);
     println!("touch-seat: ready");
     match run(&boot) {
-        Ok(sent) => {
-            println!("touch-seat: worker ended after {sent} frames; touch is off");
-            0
-        }
-        Err(error) => {
-            println!("touch-seat: {error:?}; contacts cancelled, touch is off");
-            1
-        }
+        Ok(sent) => println!("touch-seat: worker ended after {sent} frames; touch is off, the seat stays open"),
+        Err(error) => println!("touch-seat: {error:?}; contacts cancelled, touch is off, the seat stays open"),
+    }
+    loop {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(3600));
     }
 }
