@@ -22,12 +22,16 @@
 //! failure leaves the amplifier disabled as far as the bus still allows.
 //!
 //! The OnePlus 6T has a TFA9894 at 0x34 on the same bus and reset pad
-//! (stock DTBO entry 21, tfa98xx@34, beside a disabled max98927@3a). For it
-//! only the identity read exists: reset pulse as stock tfa98xx_ext_reset
-//! (GPIO69 high 1 ms, then low 1 ms; RST is active high), the same GENI
-//! set-up, one read of REVISIONNUMBER through qcom_audio::speaker_bus's TFA
-//! fence, then GPIO69 high again: the amplifier is never written and is held
-//! in reset until the reboot.
+//! (stock DTBO entry 21, tfa98xx@34, beside a disabled max98927@3a), fed by
+//! the same QUAT MI2S RX (stock sdm845.c's tfa98xx dailink on
+//! msm-dai-q6-mi2s.3; DTBO 21 gives dai_mi2s3 the same lines and pins as the
+//! 6). Reset pulse as stock tfa98xx_ext_reset (GPIO69 high 1 ms, then low
+//! 1 ms; RST is active high), the same GENI set-up, then either the identity
+//! read alone (ADSP_SPEAKER_PROBE) or qcom_audio::tfa9894's DSP-bypass
+//! start-up with the amplifier powered down, disabled and its boost off
+//! (the tone); either way through qcom_audio::speaker_bus's TFA fence. Off is
+//! the amplifier disabled and powered down over I2C (if written) and GPIO69
+//! high, in reset until the reboot.
 use alloc::sync::Arc;
 use core::cell::Cell;
 use dross_abi::{Error, io};
@@ -230,6 +234,8 @@ struct Held {
     irq: crate::irq::MaskedInterrupt,
     /// None until the controller attached: no amplifier register was written.
     protocol: Option<i2c::ControllerState>,
+    /// TFA9894: the bypass start-up began, so registers may have been written.
+    written: bool,
     /// CTL and IO of GPIO58, 59, 61 before qua_mi2s.
     i2s: [[u32; 2]; 3],
 }
@@ -377,8 +383,10 @@ fn with_bus<T>(
     let state = protocol.as_mut().ok_or(Fault { error: qcom_audio::Error::Busy, access: None, transfer: 0 })?;
     let mut bus = max98927::Traced::new(state.with_io(Pio::new(check, irq, &refused)));
     let result = f(&mut bus);
+    // Traced names accesses in the MAX98927's 16-bit register shape.
+    let access = if amp() == Some(Amp::Max98927) { bus.last } else { None };
     result.map_err(|error| {
-        let fault = Fault { error, access: bus.last, transfer: bus.accesses };
+        let fault = Fault { error, access, transfer: bus.accesses };
         crate::println!("speaker-amp: bus {fault}, refused access {:x?}", refused.get());
         fault
     })
@@ -403,9 +411,14 @@ impl I2c for Dyn<'_> {
 }
 
 /// Speaker power, pads, reset pulse, GENI controller, then the muted R11
-/// setup (MAX98927) or the identity read only (TFA9894). Once per boot, under
+/// setup (MAX98927), or for the TFA9894 the identity read and, with `tone`,
+/// the DSP-bypass start-up powered down and disabled. Once per boot, under
 /// the process's ADSP lease and the caller's guard. The refusal names the step.
-pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<Prepared, Refusal> {
+pub(super) fn prepare(
+    process: &Arc<crate::process::Process>,
+    check: &dyn Fn() -> Result<(), Error>,
+    tone: bool,
+) -> Result<Prepared, Refusal> {
     let Some(amp) = amp() else {
         return Err(Error::NotSupported).at("FDT admission");
     };
@@ -438,6 +451,7 @@ pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -
     let held = Arc::new(Mutex::new(Held {
         irq,
         protocol: None,
+        written: false,
         i2s: [[pads[3][0], pads[3][1]], [pads[4][0], pads[4][1]], [pads[5][0], pads[5][1]]],
     }));
     *HELD.lock() = Some(held.clone());
@@ -517,6 +531,15 @@ pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -
             if !tfa9894::is_tfa9894(revision) {
                 return Err(Error::NotSupported).at("TFA9894 identity (low byte 0x94)");
             }
+            if tone {
+                if revision != tfa9894::REVISION_1A94 {
+                    return Err(Error::NotSupported).at("TFA9894 init table (rev 0x1a94 only)");
+                }
+                h.written = true;
+                with_bus(&mut h, check, |bus| tfa9894::prepare_bypass(&mut Dyn(bus)))
+                    .map_err(|f| f.kernel())
+                    .at("TFA9894 bypass start-up")?;
+            }
             revision
         }
     };
@@ -554,24 +577,47 @@ const POWER_UP_MS: u64 = 10;
 const CHECK_ATTEMPTS: u32 = 3;
 const RETRY_MS: u64 = 5;
 #[derive(Clone, Copy, Debug)]
-pub(super) struct On {
-    /// Interrupt_Raw_1..3 before SPK_EN and after the check.
-    pub before: [u8; 3],
-    pub after: [u8; 3],
-    /// Checks NACKed and recovered before one read back.
-    pub retries: u32,
+pub(super) enum On {
+    Max98927 {
+        /// Interrupt_Raw_1..3 before SPK_EN and after the check.
+        before: [u8; 3],
+        after: [u8; 3],
+        /// Checks NACKed and recovered before one read back.
+        retries: u32,
+    },
+    Tfa9894(tfa9894::Running),
 }
-/// Interrupt_Raw_1..3 (clock start/stop, power-up done/fail), SPK_EN then
-/// GLOBAL_EN as R11 (max98927::enable), the power-up wait, then both enables
-/// and the gains read back, recovering the engine after a NACKed check.
+impl core::fmt::Display for On {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            On::Max98927 { before, after, retries } => write!(
+                f,
+                "enables and gains read back after {retries} recoveries; raw status before {before:02x?} after {after:02x?}"
+            ),
+            On::Tfa9894(r) => write!(
+                f,
+                "TFA9894 out of powerdown, clocks stable after {} reads, AMPE 1 and DCA 0 read back; status {:#06x} MANSTATE {}",
+                r.clock_polls, r.status, r.manstate
+            ),
+        }
+    }
+}
+/// MAX98927: Interrupt_Raw_1..3 (clock start/stop, power-up done/fail),
+/// SPK_EN then GLOBAL_EN as R11 (max98927::enable), the power-up wait, then
+/// both enables and the gains read back, recovering the engine after a
+/// NACKed check. TFA9894: qcom_audio::tfa9894::enable, the I2S clocks running.
 pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<On, Fault> {
     let none = |error| Fault { error, access: None, transfer: 0 };
-    if amp() != Some(Amp::Max98927) {
-        return Err(none(qcom_audio::Error::Unsupported));
-    }
     let held = held().map_err(|_| none(qcom_audio::Error::Busy))?;
     super::qcom_power::verify_adsp_speaker(process).map_err(|_| none(qcom_audio::Error::Poisoned))?;
     let mut h = held.lock();
+    match amp() {
+        Some(Amp::Max98927) => {}
+        Some(Amp::Tfa9894) if h.written => {
+            return with_bus(&mut h, check, |bus| tfa9894::enable(&mut Dyn(bus))).map(On::Tfa9894);
+        }
+        _ => return Err(none(qcom_audio::Error::Unsupported)),
+    }
     let before = with_bus(&mut h, check, |bus| max98927::raw_status(&mut Dyn(bus)))?;
     with_bus(&mut h, check, |bus| max98927::enable(&mut Dyn(bus)))?;
     delay(POWER_UP_MS, check).map_err(|_| none(qcom_audio::Error::Timeout))?;
@@ -581,7 +627,7 @@ pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() ->
             max98927::enabled(&mut Dyn(bus))?;
             max98927::raw_status(&mut Dyn(bus))
         }) {
-            Ok(after) => return Ok(On { before, after, retries }),
+            Ok(after) => return Ok(On::Max98927 { before, after, retries }),
             Err(fault) if matches!(fault.error, qcom_audio::Error::Transport(_)) && retries + 1 < CHECK_ATTEMPTS => {
                 retries += 1;
                 recover(&mut h, check).map_err(|_| fault)?;
@@ -632,7 +678,10 @@ impl Off {
 impl core::fmt::Display for Off {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.bus {
-            Bus::Disabled => f.write_str("enables 0 read back")?,
+            Bus::Disabled => f.write_str(match self.amp {
+                Amp::Max98927 => "enables 0 read back",
+                Amp::Tfa9894 => "AMPE 0 and PWDN 1 read back",
+            })?,
             Bus::NeverWritten => f.write_str("bus never attached, amp never written")?,
             Bus::ReadOnly => f.write_str("identity read only, amp never written")?,
             Bus::DisabledOnRetry(first) => write!(f, "enables 0 read back on the retry after recovery (first: {first})")?,
@@ -647,7 +696,8 @@ impl core::fmt::Display for Off {
     }
 }
 /// MAX98927: GLOBAL_EN then SPK_EN cleared and read back (if the bus ever
-/// attached), then GPIO69 driven low. TFA9894: nothing on the bus, GPIO69
+/// attached), then GPIO69 driven low. TFA9894: AMPE 0, PWDN 1 and the
+/// oscillator off, read back (if the start-up wrote anything), then GPIO69
 /// driven high. The pad is read back whatever the bus did.
 pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Off {
     let amp = amp().unwrap_or_default();
@@ -659,19 +709,23 @@ pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() 
     }
     let bus = {
         let mut h = held.lock();
+        let disable = |h: &mut Held| match amp {
+            Amp::Max98927 => with_bus(h, check, |bus| max98927::disable(&mut Dyn(bus))),
+            Amp::Tfa9894 => with_bus(h, check, |bus| tfa9894::disable(&mut Dyn(bus))),
+        };
         if h.protocol.is_none() {
             Bus::NeverWritten
-        } else if amp == Amp::Tfa9894 {
+        } else if amp == Amp::Tfa9894 && !h.written {
             Bus::ReadOnly
         } else {
-            match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
+            match disable(&mut h) {
                 Ok(()) => Bus::Disabled,
                 // Linux geni i2c: a NACK leaves the engine usable after the
                 // command ends; recover it and retry the disable once.
                 Err(first) => {
                     let _ = recover(&mut h, check);
                     let _ = delay(RETRY_MS, check);
-                    match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
+                    match disable(&mut h) {
                         Ok(()) => Bus::DisabledOnRetry(first),
                         Err(second) => Bus::Failed(second),
                     }

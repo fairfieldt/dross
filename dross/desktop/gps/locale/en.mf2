@@ -1,0 +1,15 @@
+title = {{GPS}}
+start = {{Start}}
+stop = {{Stop}}
+in_view = {{Satellites in view}}
+heard = {{Satellites heard}}
+best = {{Best signal}}
+fix = {{Fix}}
+yes = {{Yes}}
+no = {{No}}
+signal = {{{$strength} dB-Hz}}
+none = {{None}}
+starting = {{Starting the receiver}}
+searching = {{Searching}}
+failed = {{The receiver did not start.}}
+unavailable = {{No GPS receiver.}}

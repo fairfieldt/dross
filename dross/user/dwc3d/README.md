@@ -32,7 +32,9 @@ driver, so a pass shows the driver agrees with that reading, and no more. Source
 The kernel's USB power profile (7, `qcom_platform::usb`) votes the rails and bus, powers the domain, pulses the controller and PHY
 resets, sets the rates and turns the branches on. Then `native.rs`:
 
-1. installs the Apps/UFS SMMU domain if it was given the UFS grants (the USB bank goes beside it);
+1. installs the Apps/UFS SMMU domain if it was given the UFS grants (the USB bank goes beside it). With
+   `%ufs-domain=OWNER` another process installs it instead (phone-modemd in the shell): step 3 waits up to 5 s for it,
+   then installs it here with the same grants, so the console comes up even when that process does not;
 2. takes the USB lease, maps the core, wrapper and PHY pages (the kernel refuses them without the lease);
 3. creates the controller's private Apps SMMU bank for stream 0x740 (the kernel requires the lease and a halted core) and one
    Normal non-cacheable allocation for everything the controller reads or writes, so there is no cache maintenance to get wrong;
@@ -66,6 +68,13 @@ On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot;
 `python3 dross/phone/usb_host.py --key IMAGE/phone-client --out FILE.json`, which records the interface macOS makes, when it
 gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.254.64.2. It waits for 1209:0002, opens its
 `/dev/cu.usbmodem*` with DTR set and saves the text. It needs no administrator rights.
+
+## Normal use
+
+`%usb-stay=1` is for a phone in normal use (`phone/WATCHDOG.md`, "Normal use"): no `usb-until-ms` and no USB session, since nothing has to keep the boot alive. The
+device stays on the bus for as long as the phone is up, serves the console to whichever host opens it, and restarts
+after a recoverable error without a limit. With no VBUS sensing an unplug looks like a suspend and a replug starts with
+a USB reset, so a host that comes back enumerates the device again. That path has only run against the fake.
 
 ## A dev session
 

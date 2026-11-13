@@ -315,6 +315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-driver-module"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-host"
 version = "0.1.0"
 dependencies = [
@@ -343,17 +350,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dross-native-mesa"
-version = "0.1.0"
-dependencies = [
- "ash",
- "dross-abi",
- "dross-c-runtime",
- "dross-host",
- "dross-rt",
-]
-
-[[package]]
 name = "dross-native-turnip"
 version = "0.1.0"
 dependencies = [
@@ -372,8 +368,8 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "dross-c-runtime",
+ "dross-driver-module",
  "dross-host",
- "dross-native-honeykrisp",
  "dross-native-turnip",
  "dross-rt",
 ]
@@ -1473,9 +1469,11 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-intl",
+ "oscar-keyboard",
  "oscar-msgc",
  "oscar-text",
  "oscar-ui",
+ "png",
 ]
 
 [[package]]
@@ -1519,7 +1517,6 @@ dependencies = [
  "ash",
  "dross-abi",
  "dross-c-runtime",
- "dross-native-mesa",
  "dross-native-turnip",
  "dross-native-vulkan",
  "dross-rt",
@@ -1568,6 +1565,20 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "oscar-desktop-native",
+]
+
+[[package]]
+name = "oscar-gps"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-location-control",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
@@ -1649,6 +1660,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-msgc"
 version = "0.1.0"
 
@@ -1682,6 +1700,8 @@ dependencies = [
  "audiod",
  "cc",
  "dross-abi",
+ "dross-c-runtime",
+ "dross-native-vulkan",
  "dross-rt",
  "miniz_oxide 0.8.9",
  "oscar-desktop",
@@ -1794,6 +1814,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-touch-seat"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "phone-buttons-bridge",
+ "pmi8998-battery",
+ "qcom-platform",
+]
+
+[[package]]
 name = "oscar-trash"
 version = "0.1.0"
 dependencies = [
@@ -1897,7 +1929,6 @@ dependencies = [
  "ash",
  "dross-abi",
  "dross-native-honeykrisp",
- "dross-native-mesa",
  "dross-native-vulkan",
  "dross-rt",
  "oscar-desktop",
@@ -2056,6 +2087,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phone-buttons-bridge"
+version = "0.1.0"
+dependencies = [
+ "oscar-desktop",
+ "qcom-buttons",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2072,6 +2111,10 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "pmi8998-battery"
+version = "0.1.0"
 
 [[package]]
 name = "png"
@@ -2182,6 +2225,10 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qcom-buttons"
+version = "0.1.0"
 
 [[package]]
 name = "qcom-platform"

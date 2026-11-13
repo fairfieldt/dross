@@ -3,8 +3,10 @@
 //! controller set-up the qcom-geni engine performs (inventory, Linux FIFO-mode
 //! selection, attach), then per amplifier: for the OnePlus 6's MAX98927 at
 //! 0x3a, 2-byte register pointers the tone path reads and 3-byte writes from
-//! `max98927::tone_write_allowed`; for the 6T's TFA9894 at 0x34, the 1-byte
-//! pointer of REVISIONNUMBER and a 2-byte read, nothing else. Pure; the
+//! `max98927::tone_write_allowed`; for the 6T's TFA9894 at 0x34, 1-byte
+//! register pointers of `tfa9894::read_allowed`, 2-byte reads, and 3-byte
+//! writes `tfa9894::Shadow::write_allowed` admits against the values this
+//! fence saw read or written. Pure; the
 //! kernel's register adapter asks it before every access. `tests/
 //! speaker_bus.rs` runs the real qcom-geni engine through it.
 use crate::{max98927, tfa9894};
@@ -30,13 +32,12 @@ pub enum Amp {
 const fn command(opcode: u32, address: u8, hold: bool) -> u32 {
     opcode << 27 | (address as u32) << 9 | if hold { 1 << 2 } else { 0 }
 }
-fn fifo_word(amp: Amp, value: u32, tx: u32) -> bool {
+fn max98927_word(value: u32, tx: u32) -> bool {
     let [hi, lo, data, top] = value.to_le_bytes();
     let register = u16::from_be_bytes([hi, lo]);
-    match (amp, tx) {
-        (Amp::Max98927, 2) => data == 0 && top == 0 && max98927::tone_read_allowed(register),
-        (Amp::Max98927, 3) => top == 0 && max98927::tone_write_allowed(register, data),
-        (Amp::Tfa9894, 1) => lo == 0 && data == 0 && top == 0 && tfa9894::probe_read_allowed(hi),
+    match tx {
+        2 => data == 0 && top == 0 && max98927::tone_read_allowed(register),
+        3 => top == 0 && max98927::tone_write_allowed(register, data),
         _ => false,
     }
 }
@@ -45,6 +46,9 @@ fn fifo_word(amp: Amp, value: u32, tx: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fence {
     amp: Amp,
+    /// TFA9894: the register pointer last sent, and the register values seen.
+    pointer: Option<u8>,
+    shadow: tfa9894::Shadow,
     tx: u32,
     rx: u32,
     cgc: Option<u32>,
@@ -58,6 +62,13 @@ impl Fence {
     /// Record a completed read.
     pub fn read(&mut self, offset: u32, value: u32) {
         match offset {
+            // A TFA9894 register value, as the engine unpacks it: the first two bytes received, big-endian.
+            0x780 if self.amp == Amp::Tfa9894 && self.rx == 2 => {
+                if let Some(register) = self.pointer {
+                    let [hi, lo, ..] = value.to_le_bytes();
+                    self.shadow.seen(register, u16::from_be_bytes([hi, lo]));
+                }
+            }
             0x28 => self.cgc = Some(value),
             0xe30 => self.dma_gating = Some(value),
             DMA_MODE => self.dma_mode = Some(value),
@@ -83,7 +94,7 @@ impl Fence {
             0x278 => value == 5 << 20 | 12 << 10 | 24,
             0x26c => match self.amp {
                 Amp::Max98927 => value == 2 || value == 3,
-                Amp::Tfa9894 => value == 1,
+                Amp::Tfa9894 => value == 1 || value == 3,
             },
             0x270 => value == if self.amp == Amp::Tfa9894 { 2 } else { 1 },
             0x80c => value <= 1,
@@ -103,10 +114,29 @@ impl Fence {
                 }
                 Amp::Tfa9894 => {
                     value == command(1, tfa9894::ADDRESS, true) && tx == 1
+                        || value == command(1, tfa9894::ADDRESS, false) && tx == 3
                         || value == command(2, tfa9894::ADDRESS, false) && rx == 2
                 }
             },
-            0x700 => fifo_word(self.amp, value, tx),
+            0x700 => match self.amp {
+                Amp::Max98927 => max98927_word(value, tx),
+                Amp::Tfa9894 => {
+                    let [register, hi, lo, top] = value.to_le_bytes();
+                    let word = u16::from_be_bytes([hi, lo]);
+                    match tx {
+                        1 if word == 0 && top == 0 && tfa9894::read_allowed(register) => {
+                            self.pointer = Some(register);
+                            true
+                        }
+                        3 if top == 0 && self.shadow.write_allowed(register, word) => {
+                            self.shadow.wrote(register, word);
+                            self.pointer = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+            },
             _ => false,
         };
         if allowed {

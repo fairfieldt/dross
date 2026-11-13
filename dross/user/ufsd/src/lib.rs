@@ -8,6 +8,7 @@ use alloc::string::String;
 
 pub mod block;
 pub mod gpt;
+pub mod modem_fat;
 pub mod hci;
 pub mod qcom;
 pub mod probe;
@@ -26,6 +27,8 @@ pub mod native;
 pub mod inventory;
 #[cfg(all(feature = "native", target_arch = "aarch64"))]
 pub mod rfsa;
+#[cfg(all(feature = "native", target_arch = "aarch64"))]
+pub mod modem_load;
 
 #[cfg(test)]
 mod fake;

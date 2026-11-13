@@ -161,13 +161,20 @@ pub mod image {
     pub const FIRST_USABLE: u64 = 6;
 
     pub fn entries(partitions: &[(&str, u64, u64)]) -> Vec<u8> {
+        let attributed: Vec<(&str, u64, u64, u64)> = partitions.iter().map(|&(n, f, l)| (n, f, l, 0)).collect();
+        entries_attributed(&attributed)
+    }
+
+    /// As `entries`, with each partition's attribute bits.
+    pub fn entries_attributed(partitions: &[(&str, u64, u64, u64)]) -> Vec<u8> {
         let mut table = alloc::vec![0; 128 * ENTRY_BYTES as usize];
-        for (index, &(name, first, last)) in partitions.iter().enumerate() {
+        for (index, &(name, first, last, attributes)) in partitions.iter().enumerate() {
             let entry = &mut table[index * ENTRY_BYTES as usize..][..ENTRY_BYTES as usize];
             entry[0] = 0xaf;
             entry[16] = index as u8 + 1;
             entry[32..40].copy_from_slice(&first.to_le_bytes());
             entry[40..48].copy_from_slice(&last.to_le_bytes());
+            entry[48..56].copy_from_slice(&attributes.to_le_bytes());
             for (at, unit) in name.encode_utf16().enumerate() {
                 entry[56 + at * 2..][..2].copy_from_slice(&unit.to_le_bytes());
             }
@@ -202,8 +209,14 @@ pub mod image {
 
     /// Writes both copies into a logical unit's bytes.
     pub fn write(data: &mut [u8], block_size: usize, partitions: &[(&str, u64, u64)]) {
+        let attributed: Vec<(&str, u64, u64, u64)> = partitions.iter().map(|&(n, f, l)| (n, f, l, 0)).collect();
+        write_attributed(data, block_size, &attributed)
+    }
+
+    /// As `write`, with each partition's attribute bits.
+    pub fn write_attributed(data: &mut [u8], block_size: usize, partitions: &[(&str, u64, u64, u64)]) {
         let blocks = (data.len() / block_size) as u64;
-        let table = entries(partitions);
+        let table = entries_attributed(partitions);
         let table_blocks = (table.len().div_ceil(block_size)) as u64;
         let backup_entries = blocks - 1 - table_blocks;
         let last_usable = backup_entries - 1;

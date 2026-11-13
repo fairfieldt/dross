@@ -24,7 +24,7 @@ def full_configuration():
                  and any(isinstance(t, ast.Name) and t.id == 'conf' for t in node.targets))
     return eval(compile(ast.Expression(value), '<full desktop configuration>', 'eval'),
                 {'grants': '@module/oscar-python=module/oscar-python @module/oscar-six=module/oscar-six',
-                 'font_args': '@font=file/font', 'args': SimpleNamespace(source_sha='a' * 40)})
+                 'font_args': '@font=file/font', 'args': SimpleNamespace(source_sha='a' * 40, browser=None), 'browser': ''})
 
 
 class ProfileTests(unittest.TestCase):
@@ -51,8 +51,9 @@ class ProfileTests(unittest.TestCase):
                       '%files-root=/home', '%source-root=/home/src', '%source-path=/disk/home/src',
                       '@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt',
                       '@module/webb3-ca=grant/oscar-webb3/ca', '%epoch=$boot-epoch',
-                      '/disk/.tailscale', '%mobile=1', '%start=notepad']:
+                      '/disk/.tailscale', '%mobile=1', '%start=notepad', '%cutout=150x96', '%touch=1']:
             self.assertIn(token, config)
+        self.assertNotIn('%cutout', phone_configuration(original, geometry('landscape')))
 
     def test_invalid_or_duplicate_keyboard_bootstrap_is_rejected(self):
         with self.assertRaises(ValueError): geometry('invalid')

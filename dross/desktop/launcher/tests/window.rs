@@ -207,6 +207,14 @@ fn the_list_of_programs_says_how_to_start_each() {
     let recorder = oscar_launcher::app_line("recorder oscar-recorder native 400x300 files,microphone Recorder").unwrap();
     assert_eq!(recorder.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Microphone]);
     assert!(!line.reach.contains(&oscar_launcher::Reach::Microphone));
+    let quake = oscar_launcher::app_line("quake oscar-quake native 960x600 gpu,audio,folder:Quake Quake (classic)").unwrap();
+    assert_eq!(quake.reach, [oscar_launcher::Reach::Gpu, oscar_launcher::Reach::Audio]);
+    assert_eq!(quake.folder.as_deref(), Some("Quake"));
+    assert_eq!(quake.name, "Quake (classic)");
+    assert_eq!(oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap().folder, None);
+    for bad in ["folder:", "folder:..", "folder:.", "folder:a/b", "folder:Quake,folder:Doom", "files,folder:Quake"] {
+        assert!(oscar_launcher::app_line(&format!("quake oscar-quake native 960x600 {bad} Quake")).is_none(), "{bad}");
+    }
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 source,source Six").is_none());
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 linus Six").is_none());
     for bad in [
@@ -224,4 +232,28 @@ fn the_list_of_programs_says_how_to_start_each() {
     ] {
         assert!(oscar_launcher::app_line(bad).is_none(), "{bad}");
     }
+}
+
+#[test]
+fn a_touch_session_gets_a_field_and_rows_a_finger_can_hit() {
+    use oscar_launcher::TOUCH_ROW;
+    let (mut ui, mut l) = opened();
+    let menu = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let field = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    let before = menu(&mut ui);
+    assert!(before.h / 4 < TOUCH_ROW && field(&mut ui).h < TOUCH_ROW);
+    l.finger_sized(&mut ui);
+    ui.frame().unwrap();
+    assert_eq!(menu(&mut ui).h, 4 * TOUCH_ROW);
+    assert!(field(&mut ui).h >= TOUCH_ROW);
+    // The third row is where a finger expects it, and typing still narrows the list.
+    let rect = menu(&mut ui);
+    let (x, y) = (rect.x + 20, rect.y + (TOUCH_ROW * 2 + TOUCH_ROW / 2) as i32);
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+    assert_eq!(settle(&mut ui, &mut l), Outcome::Launch(2));
+    typed(&mut ui, "do");
+    settle(&mut ui, &mut l);
+    assert_eq!(menu(&mut ui).h, TOUCH_ROW);
+    assert_eq!(shown(&mut ui), "Doom");
 }

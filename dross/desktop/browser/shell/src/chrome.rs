@@ -9,8 +9,8 @@ use oscar_desktop::protocol::{
 };
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::widgets::{Icon, Label, Row, TabBar, TextArea, ToolButton};
-use oscar_ui::{BackendError, BackendEvent, Event as UiEvent, Id, Rect, Ui, UiOptions};
+use oscar_ui::widgets::{Button, Column, Icon, Label, Row, Scroll, TabBar, TextArea, ToolButton};
+use oscar_ui::{AnyId, BackendError, BackendEvent, Event as UiEvent, Id, Rect, Ui, UiOptions};
 
 use crate::pixels::{PixelError, RowOrder, rgba_to_xrgb};
 use backend::CanvasBackend;
@@ -18,7 +18,13 @@ use backend::CanvasBackend;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub const CHROME_HEIGHT: u32 = 88;
+/// A window narrower than this gets the phone layout: the address above a row of finger-sized buttons, and the tabs
+/// on a sheet over the page instead of in a strip.
 pub const MIN_WIDTH: u32 = 440;
+/// What the phone layout's controls take from the top of the window.
+pub const PHONE_CHROME_HEIGHT: u32 = 100;
+/// What a control is at least high and wide for a finger, as the touch shell's are (`oscar_desktop::server::TOUCH`).
+pub const TOUCH: u32 = oscar_desktop::server::TOUCH;
 pub const MIN_HEIGHT: u32 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,9 +122,118 @@ struct Navigation {
     admitted: bool,
 }
 
+/// What only the phone layout has.
+struct Phone {
+    buttons: Id<Row>,
+    tabs: Id<Button>,
+    bar: Id<Column>,
+    sheet: Id<Column>,
+    list: Id<Column>,
+    new_tab: Id<Button>,
+    done: Id<Button>,
+    /// A row of the sheet for each tab: the button that shows it, and the one that closes it.
+    rows: Vec<(TabId, Id<Row>, Id<Button>, Id<ToolButton>)>,
+}
+
+struct Controls {
+    top: Vec<AnyId>,
+    tabs_widget: Id<TabBar>,
+    address: Id<TextArea>,
+    error: Id<Label>,
+    back: Id<ToolButton>,
+    forward: Id<ToolButton>,
+    reload: Id<ToolButton>,
+    phone: Option<Phone>,
+}
+
+fn address_field() -> TextArea {
+    TextArea::field()
+        .label(m::address())
+        .content_type(ContentType::Text)
+        .submit_on_enter()
+        .input_options(input::InputOptions {
+            purpose: input::Purpose::Url,
+            action: input::EnterAction::Go,
+            ..Default::default()
+        })
+}
+
+/// Puts the controls in an empty window, for a desk or for a phone.
+fn build(ui: &mut Ui<CanvasBackend>, phone: bool) -> Controls {
+    let root = ui.root();
+    let face = ui.theme().face;
+    ui.update(root, |column, _| {
+        *column = Column::new().background(face).gap(if phone { 4 } else { 3 }).padding(4);
+    });
+    let tabs_widget = ui.add(root, TabBar::new().with_new_button(m::new_tab()));
+    if !phone {
+        let row = ui.add(root, Row::new().gap(4));
+        let back = ui.add(row, ToolButton::new(BACK, m::back()).mirrors());
+        let forward = ui.add(row, ToolButton::new(FORWARD, m::forward()).mirrors());
+        let reload = ui.add(row, ToolButton::new(RELOAD, m::reload()));
+        let address = ui.add(row, address_field());
+        ui.set_flex(address, 1);
+        let error = ui.add(root, Label::new(m::invalid_address()).size(12).color(0x9b2020));
+        return Controls {
+            top: vec![tabs_widget.into(), row.into(), error.into()],
+            tabs_widget, address, error, back, forward, reload, phone: None,
+        };
+    }
+    // The strip keeps the list of tabs for the keyboard's shortcuts. A phone shows the sheet instead.
+    ui.set_visible(tabs_widget, false);
+    let bar = ui.add(root, Column::new().gap(4));
+    let address = ui.add(bar, address_field());
+    ui.set_min_size(address, 0, TOUCH);
+    let buttons = ui.add(bar, Row::new().gap(4));
+    let back = ui.add(buttons, ToolButton::new(BACK, m::back()).mirrors());
+    let forward = ui.add(buttons, ToolButton::new(FORWARD, m::forward()).mirrors());
+    let reload = ui.add(buttons, ToolButton::new(RELOAD, m::reload()));
+    let tabs = ui.add(buttons, Button::new(m::tabs()));
+    for id in [AnyId::from(back), forward.into(), reload.into(), tabs.into()] {
+        ui.set_min_size(id, TOUCH, TOUCH);
+        ui.set_flex(id, 1);
+    }
+    let error = ui.add(bar, Label::new(m::invalid_address()).color(0x9b2020));
+    ui.set_min_size(error, 0, TOUCH);
+    let sheet = ui.add(root, Column::new().gap(4));
+    ui.set_flex(sheet, 1);
+    let scroll = ui.add(sheet, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let list = ui.add(scroll, Column::new().gap(4));
+    let foot = ui.add(sheet, Row::new().gap(4));
+    let new_tab = ui.add(foot, Button::new(m::new_tab()));
+    let done = ui.add(foot, Button::new(m::done()));
+    for id in [new_tab, done] {
+        ui.set_min_size(id, TOUCH, TOUCH);
+        ui.set_flex(id, 1);
+    }
+    ui.set_visible(sheet, false);
+    Controls {
+        top: vec![tabs_widget.into(), bar.into(), sheet.into()],
+        tabs_widget, address, error, back, forward, reload,
+        phone: Some(Phone { buttons, tabs, bar, sheet, list, new_tab, done, rows: Vec::new() }),
+    }
+}
+
+/// What a tab is called where there's room for a line: its title, or failing that its address.
+fn tab_label<'a>(tab: &'a Tab, fallback: &'a str) -> &'a str {
+    let label = if !tab.title.is_empty() {
+        &tab.title
+    } else if tab.url == "about:blank" || tab.url.is_empty() {
+        fallback
+    } else {
+        &tab.url
+    };
+    &label[..oscar_text::clean::snap_to_grapheme(label, oscar_desktop::protocol::MAX_TITLE)]
+}
+
 /// One native window's chrome. Stable TabIds keep callbacks separate from indices.
 pub struct Chrome {
     ui: Ui<CanvasBackend>,
+    top: Vec<AnyId>,
+    phone: Option<Phone>,
+    /// The phone layout's sheet of tabs is over the page.
+    sheet: bool,
     tabs_widget: Id<TabBar>,
     address: Id<TextArea>,
     error: Id<Label>,
@@ -152,6 +267,15 @@ const FORWARD: Icon = Icon([
     0, 0, 0x0010, 0x0018, 0x001c, 0x001e, 0x7fff, 0x7fff, 0x001e, 0x001c, 0x0018, 0x0010, 0, 0, 0,
     0,
 ]);
+const CLOSE: Icon = Icon({
+    let mut rows = [0u16; 16];
+    let mut row = 3;
+    while row < 13 {
+        rows[row] = (0xc000 >> row) | (0xc000 >> (14 - row));
+        row += 1;
+    }
+    rows
+});
 const RELOAD: Icon = Icon([
     0, 0x07e0, 0x0c30, 0x1818, 0x300c, 0x2004, 0x2004, 0x0004, 0x0004, 0x2004, 0x300c, 0x1818,
     0x0c30, 0x07e0, 0, 0,
@@ -169,36 +293,7 @@ impl Chrome {
                 intl,
             },
         )?;
-        let root = ui.root();
-        let face = ui.theme().face;
-        ui.update(root, |column, _| {
-            *column = oscar_ui::widgets::Column::new()
-                .background(face)
-                .gap(3)
-                .padding(4);
-        });
-        let tabs_widget = ui.add(root, TabBar::new().with_new_button(m::new_tab()));
-        let row = ui.add(root, Row::new().gap(4));
-        let back = ui.add(row, ToolButton::new(BACK, m::back()).mirrors());
-        let forward = ui.add(row, ToolButton::new(FORWARD, m::forward()).mirrors());
-        let reload = ui.add(row, ToolButton::new(RELOAD, m::reload()));
-        let address = ui.add(
-            row,
-            TextArea::field()
-                .label(m::address())
-                .content_type(ContentType::Text)
-                .submit_on_enter()
-                .input_options(input::InputOptions {
-                    purpose: input::Purpose::Url,
-                    action: input::EnterAction::Go,
-                    ..Default::default()
-                }),
-        );
-        ui.set_flex(address, 1);
-        let error = ui.add(
-            root,
-            Label::new(m::invalid_address()).size(12).color(0x9b2020),
-        );
+        let Controls { top, tabs_widget, address, error, back, forward, reload, phone } = build(&mut ui, false);
         ui.set_visible(error, false);
         ui.set_enabled(back, false);
         ui.set_enabled(forward, false);
@@ -208,6 +303,9 @@ impl Chrome {
             .push_back(BackendEvent::Focus(false));
         Ok(Self {
             ui,
+            top,
+            phone,
+            sheet: false,
             tabs_widget,
             address,
             error,
@@ -234,13 +332,86 @@ impl Chrome {
         })
     }
 
+    /// Where the page is. Opening the phone layout's sheet covers it and doesn't move it.
     pub fn viewport(&self) -> Rect {
-        Rect::new(
-            0,
-            CHROME_HEIGHT.min(self.height) as i32,
-            self.width,
-            self.height.saturating_sub(CHROME_HEIGHT),
-        )
+        let chrome = self.chrome_height();
+        Rect::new(0, chrome.min(self.height) as i32, self.width, self.height.saturating_sub(chrome))
+    }
+    pub fn chrome_height(&self) -> u32 {
+        if self.phone.is_some() { PHONE_CHROME_HEIGHT } else { CHROME_HEIGHT }
+    }
+    /// Whether this window has the phone layout.
+    pub fn is_phone(&self) -> bool {
+        self.phone.is_some()
+    }
+    /// Whether the phone layout's sheet of tabs is open.
+    pub fn sheet_open(&self) -> bool {
+        self.sheet
+    }
+    /// How much of the window the controls draw: their band, or all of it under the sheet.
+    fn canvas_height(&self) -> u32 {
+        if self.sheet { self.height } else { self.chrome_height() }
+    }
+    /// What takes the page's input: nothing while the sheet is over it.
+    fn page_rect(&self) -> Rect {
+        if self.sheet { Rect::default() } else { self.viewport() }
+    }
+    fn show_error(&mut self, visible: bool) {
+        self.ui.set_visible(self.error, visible);
+        // A phone has room for the message or the buttons. The message goes when the address is edited.
+        if let Some(phone) = &self.phone {
+            self.ui.set_visible(phone.buttons, !visible);
+        }
+    }
+    fn set_sheet(&mut self, open: bool) {
+        let Some(phone) = &self.phone else { return };
+        let (bar, sheet, done) = (phone.bar, phone.sheet, phone.done);
+        self.sheet = open;
+        self.ui.set_visible(bar, !open);
+        self.ui.set_visible(sheet, open);
+        let (width, height) = (self.width, self.canvas_height());
+        self.enqueue(BackendEvent::Resize { width, height });
+        if open {
+            if self.page_focus {
+                self.commands.push(Command::PageFocus(false));
+            }
+            self.page_focus = false;
+            self.enqueue(BackendEvent::Focus(self.window_focus));
+            self.ui.focus(done);
+        } else {
+            self.focus_page();
+        }
+        self.redraw = true;
+    }
+    /// Changes between the two layouts, keeping the tabs, what's typed and which has the keys.
+    fn relayout(&mut self, phone: bool) {
+        self.remember_draft();
+        self.cancel_paste();
+        for id in std::mem::take(&mut self.top) {
+            self.ui.remove(id);
+        }
+        let controls = build(&mut self.ui, phone);
+        self.top = controls.top;
+        self.tabs_widget = controls.tabs_widget;
+        self.address = controls.address;
+        self.error = controls.error;
+        self.back = controls.back;
+        self.forward = controls.forward;
+        self.reload = controls.reload;
+        self.phone = controls.phone;
+        self.sheet = false;
+        let draft = self.drafts.iter().find(|d| Some(d.id) == self.active);
+        let (text, invalid) = draft.map_or((String::new(), false), |d| (d.text.clone(), d.invalid));
+        self.ui.update(self.address, |field, cx| field.set_text(cx, &text));
+        self.show_error(invalid);
+        let tab = self.tabs.iter().find(|t| Some(t.id) == self.active);
+        let (back, forward) = tab.map_or((false, false), |t| (t.can_go_back, t.can_go_forward));
+        self.ui.set_enabled(self.back, back);
+        self.ui.set_enabled(self.forward, forward);
+        self.ui.report_focus(self.address);
+        if !self.page_focus {
+            self.ui.focus(self.address);
+        }
     }
     pub fn page_focused(&self) -> bool {
         self.page_focus && self.window_focus
@@ -258,18 +429,21 @@ impl Chrome {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<Effects, BackendError> {
-        if width == 0 || height <= CHROME_HEIGHT || width > 4096 || height > 4096 {
+        let phone = width < MIN_WIDTH;
+        let chrome = if phone { PHONE_CHROME_HEIGHT } else { CHROME_HEIGHT };
+        if width == 0 || height <= chrome || width > 4096 || height > 4096 {
             return Err(BackendError::Protocol);
+        }
+        if phone != self.phone.is_some() {
+            self.relayout(phone);
         }
         self.width = width;
         self.height = height;
+        let height = self.canvas_height();
         self.ui
             .backend_mut()
             .pending
-            .push_back(BackendEvent::Resize {
-                width,
-                height: CHROME_HEIGHT,
-            });
+            .push_back(BackendEvent::Resize { width, height });
         self.rebuild_tabs();
         self.redraw = true;
         self.pump()
@@ -337,7 +511,7 @@ impl Chrome {
             self.ui
                 .update(self.address, |field, cx| field.set_text(cx, &text));
         }
-        self.ui.set_visible(self.error, draft.invalid);
+        self.show_error(draft.invalid);
         let tab = tabs.iter().find(|t| t.id == active).unwrap();
         self.ui.set_enabled(self.back, tab.can_go_back);
         self.ui.set_enabled(self.forward, tab.can_go_forward);
@@ -412,7 +586,7 @@ impl Chrome {
         if reset && self.active == Some(tab) {
             self.ui
                 .update(self.address, |field, cx| field.set_text(cx, &url));
-            self.ui.set_visible(self.error, false);
+            self.show_error(false);
             self.redraw = true;
         }
     }
@@ -455,7 +629,7 @@ impl Chrome {
         if committed && self.active == Some(tab) {
             self.ui
                 .update(self.address, |field, cx| field.set_text(cx, url));
-            self.ui.set_visible(self.error, false);
+            self.show_error(false);
             self.redraw = true;
         }
     }
@@ -468,7 +642,7 @@ impl Chrome {
             draft.edited = true;
         }
         if self.active == Some(tab) {
-            self.ui.set_visible(self.error, true);
+            self.show_error(true);
             self.focus_address(false);
         }
         self.pump()
@@ -567,21 +741,21 @@ impl Chrome {
         out.resize(self.width as usize * self.height as usize, 0xffff_ffff);
         out.fill(0xffff_ffff);
         let chrome = self.ui.canvas().pixels();
-        if chrome.len() != self.width as usize * CHROME_HEIGHT as usize {
+        if chrome.len() != self.width as usize * self.canvas_height() as usize {
             return Err(ChromeError::Geometry);
         }
-        out[..chrome.len()].copy_from_slice(chrome);
-        if let Some(page) = page {
+        if let Some(page) = page.filter(|_| !self.sheet) {
             rgba_to_xrgb(
                 page.rgba,
                 viewport.w as usize,
                 viewport.h as usize,
                 viewport.w as usize * 4,
                 RowOrder::TopDown,
-                &mut out[chrome.len()..],
+                &mut out[self.width as usize * viewport.y as usize..],
             )
             .map_err(ChromeError::Pixels)?;
         }
+        out[..chrome.len()].copy_from_slice(chrome);
         Ok(())
     }
 
@@ -645,22 +819,26 @@ impl Chrome {
                 bar.remove(bar.len() - 1);
             }
             for tab in &shown {
-                let label = if !tab.title.is_empty() {
-                    &tab.title
-                } else if tab.url == "about:blank" || tab.url.is_empty() {
-                    &fallback
-                } else {
-                    &tab.url
-                };
-                bar.push(
-                    &label[..oscar_text::clean::snap_to_grapheme(
-                        label,
-                        oscar_desktop::protocol::MAX_TITLE,
-                    )],
-                );
+                bar.push(tab_label(tab, &fallback));
             }
             bar.select(selected);
         });
+        let Some(phone) = &mut self.phone else { return };
+        for (_, row, _, _) in phone.rows.drain(..) {
+            self.ui.remove(row);
+        }
+        for tab in &self.tabs {
+            // The tab that's showing has the yellow of an active window's title tab around it.
+            let row = Row::new().gap(4).padding(3);
+            let row = if Some(tab.id) == self.active { row.background(oscar_desktop::theme::Theme::TAB) } else { row };
+            let row = self.ui.add(phone.list, row);
+            let show = self.ui.add(row, Button::plain(tab_label(tab, &fallback)));
+            let close = self.ui.add(row, ToolButton::new(CLOSE, m::close_tab()));
+            self.ui.set_flex(show, 1);
+            self.ui.set_min_size(show, 0, TOUCH);
+            self.ui.set_min_size(close, TOUCH, TOUCH);
+            phone.rows.push((tab.id, row, show, close));
+        }
     }
     fn route_input(&mut self, input: Input, out: &mut Effects) {
         // Windowd can deliver activation input before its coalesced focus notification.
@@ -678,7 +856,7 @@ impl Chrome {
         }
         match input {
             Input::Pointer { x, y, down } => {
-                let hit = if self.viewport().contains(x, y) {
+                let hit = if self.page_rect().contains(x, y) {
                     Target::Page
                 } else {
                     Target::Chrome
@@ -713,7 +891,7 @@ impl Chrome {
                 self.pointer_down = down;
             }
             Input::Wheel { x, y, delta } => {
-                if self.viewport().contains(x, y) {
+                if self.page_rect().contains(x, y) {
                     out.page_events.push(PageEvent::Input(Input::Wheel {
                         x: x.saturating_sub(self.viewport().x),
                         y: y.saturating_sub(self.viewport().y),
@@ -724,7 +902,7 @@ impl Chrome {
                 }
             }
             Input::SecondaryPress { x, y } => {
-                if self.viewport().contains(x, y) {
+                if self.page_rect().contains(x, y) {
                     self.focus_page();
                     out.page_events
                         .push(PageEvent::Input(Input::SecondaryPress {
@@ -834,7 +1012,7 @@ impl Chrome {
                 draft.pending_from = None;
                 draft.navigation = None;
             }
-            self.ui.set_visible(self.error, false);
+            self.show_error(false);
             self.focus_page();
             return true;
         }
@@ -860,7 +1038,7 @@ impl Chrome {
                                 .find(|t| t.id == active)
                                 .map(|t| t.url.clone());
                         }
-                        self.ui.set_visible(self.error, false);
+                        self.show_error(false);
                         out.actions.push(Action::Navigate {
                             tab: active,
                             url: text,
@@ -876,9 +1054,25 @@ impl Chrome {
                         d.pending_from = None;
                         d.navigation = None;
                     }
-                    self.ui.set_visible(self.error, false);
+                    self.show_error(false);
                 }
                 UiEvent::FocusChanged(id, false) if id == self.address => self.cancel_paste(),
+                UiEvent::Activated(id) if self.phone.as_ref().is_some_and(|phone| id == phone.tabs) => self.set_sheet(true),
+                UiEvent::Activated(id) if self.phone.as_ref().is_some_and(|phone| id == phone.done) => self.set_sheet(false),
+                UiEvent::Activated(id) if self.phone.as_ref().is_some_and(|phone| id == phone.new_tab) => {
+                    self.set_sheet(false);
+                    self.new_tab_focus = true;
+                    out.actions.push(Action::NewTab);
+                }
+                UiEvent::Activated(id) if self.phone.as_ref().is_some_and(|phone| phone.rows.iter().any(|row| id == row.2)) => {
+                    let tab = self.phone.as_ref().and_then(|phone| phone.rows.iter().find(|row| id == row.2)).map(|row| row.0);
+                    self.set_sheet(false);
+                    out.actions.extend(tab.map(Action::Activate));
+                }
+                UiEvent::Activated(id) if self.phone.as_ref().is_some_and(|phone| phone.rows.iter().any(|row| id == row.3)) => {
+                    let tab = self.phone.as_ref().and_then(|phone| phone.rows.iter().find(|row| id == row.3)).map(|row| row.0);
+                    out.actions.extend(tab.map(Action::Close));
+                }
                 UiEvent::Activated(id) => {
                     if let Some(active) = self.active {
                         if id == self.back {

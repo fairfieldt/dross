@@ -1,45 +1,119 @@
 #!/usr/bin/env python3
-"""Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md."""
+"""Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md.
+
+The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
+at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
+fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
 import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 desktop = Path(__file__).resolve().parents[1]
 dross = desktop.parent
-native = desktop / 'target/x86_64-unknown-none/release'
-musl = desktop / 'target/x86_64-unknown-linux-musl/release'
-NONE = ('--target', 'x86_64-unknown-none')
-MUSL = ('--target', 'x86_64-unknown-linux-musl')
-MUSL_ENV = {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
-            'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
-# Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built elsewhere.
-PROGRAMS = {
-    'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
-    'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
-    'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
-    'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
-    'oscar-lichess': (('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess', *NONE), native),
-    'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
-    'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
-    'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
-    'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
-    'oscar-doom': (None, musl),
-    'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
-    'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
-    'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
-    'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
-    'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
-    'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
-    # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
-    'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
-}
+# The machines' architectures, by what `uname -m` says there.
+ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
+# What a build needs in its environment for the architecture: the musl linker, and a C compiler for native AArch64.
+MUSL_ENV = {}
+# Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built
+# elsewhere. One table for every machine: `use_architecture` fills these two for the one being shipped to.
+PROGRAMS = {}
 # The desktop itself: a new one runs after a reboot.
-CORE = {
-    'oscar-session': (DESKTOP, native),
-    'oscar-keyboard': (('-p', 'oscar-keyboard', '--features', 'native', '--bins', *NONE), native),
-    'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
-    'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
-}
+CORE = {}
+# What this tool can't build for an architecture yet, and why. Asking for one says so.
+UNBUILT = {}
+
+
+def tables(arch):
+    """The program table for an architecture: the same programs, built for its targets."""
+    none, linux = f'{arch}-unknown-none', f'{arch}-unknown-linux-musl'
+    native, musl = desktop / f'target/{none}/release', desktop / f'target/{linux}/release'
+    NONE, MUSL = ('--target', none), ('--target', linux)
+    linker = f'CARGO_TARGET_{linux.upper().replace("-", "_")}'
+    musl_env = {f'{linker}_LINKER': 'rust-lld', f'{linker}_RUSTFLAGS': '-C link-self-contained=yes'}
+    if arch == 'aarch64':
+        # The C in the TLS programs' dependencies, as aarch64/build-desktop.py compiles it for a native AArch64 program.
+        musl_env.update({'CC_aarch64_unknown_none': str(desktop / 'tools/cc-native-aarch64'),
+                         'AR_aarch64_unknown_none': str(desktop / 'tools/ar-native')})
+    DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
+    programs = {
+        'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
+        'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
+        'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
+        'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
+        'oscar-lichess': (('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess', *NONE), native),
+        'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
+        'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
+        'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
+        'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
+        'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
+        'oscar-doom': (None, musl),
+        'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
+        'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
+        'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
+        'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
+        'oscar-python': (dross / 'user/python/build.py', dross / f'target/micropython/cargo/{none}/release'),
+        'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
+        # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
+        'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
+    }
+    # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
+    # program it starts from then on, in place of the one in the image.
+    modules = dross / f'toolchain/target/modules/{arch}'
+    if arch == 'aarch64':
+        programs['vulkan-honeykrisp'] = (desktop / 'gpu/build-m2.py', modules)
+    else:
+        programs['vulkan-radv'] = (desktop / 'gpu/build-native.py', modules)
+    core = {
+        'oscar-session': (DESKTOP, native),
+        'oscar-windowd': (DESKTOP, native),
+        'oscar-keyboard': (('-p', 'oscar-keyboard', '--features', 'native', '--bins', *NONE), native),
+        'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
+        'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
+    }
+    unbuilt = {}
+    if arch != 'x86_64':
+        # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
+        # image (aarch64/build-desktop.py) builds Doom, Quake and Python for itself on a Linux host; nothing here does.
+        for name, why in [('oscar-doom', 'built outside this tool, for x86_64'),
+                          ('oscar-quake', 'quake/build-musl.sh builds for x86_64'),
+                          ('oscar-quake-wgpu', 'quake-wgpu/build-native.py builds for x86_64'),
+                          ('oscar-quake-session', 'built with oscar-quake-wgpu, for x86_64'),
+                          ('oscar-quakeserver', 'quake-wgpu/server/build-musl.sh builds for x86_64'),
+                          ('oscar-python', 'user/python/build.py is run here without its architecture argument'),
+                          ('oscar-windowd-gpu', 'gpu/build-musl.sh builds the Radeon window server, for x86_64')]:
+            unbuilt[name] = why
+    return programs, core, musl_env, unbuilt
+
+
+def use_architecture(arch):
+    """Fills the tables for a machine's architecture, in place: other tools hold these dictionaries."""
+    programs, core, musl_env, unbuilt = tables(arch)
+    for target, source in [(PROGRAMS, programs), (CORE, core), (MUSL_ENV, musl_env), (UNBUILT, unbuilt)]:
+        target.clear()
+        target.update(source)
+
+
+def native_programs(arch):
+    """The programs of the table that are one native ELF built by cargo: what a boot image can carry for a machine with
+    no root to ship to yet. Linux programs need unixd and a root."""
+    programs, _, _, unbuilt = tables(arch)
+    return {name: recipe for name, recipe in programs.items()
+            if name not in unbuilt and isinstance(recipe[0], tuple) and f'{arch}-unknown-none' in recipe[0]}
+
+
+def image_apps(arch):
+    """For a boot image of a machine with no root to ship to yet: the native programs of the table, in the order the
+    launcher lists them, and the files the launcher grants them. One list for every such image."""
+    source = (desktop / 'launcher/src/bin/oscar-launcher.rs').read_text()
+    order = re.findall(r'module: "module/([a-z0-9-]+)"', source)
+    programs = native_programs(arch)
+    listed = [name for name in dict.fromkeys(order) if name in programs]
+    grants = {'en-words.txt': 'grant/oscar-scrawl/file/en-words.txt', 'webb3-ca.pem': 'grant/oscar-webb3/ca',
+              'lichess-ca.pem': 'grant/oscar-lichess/ca'}
+    environment = {key: value for key, value in tables(arch)[2].items() if key.startswith(('CC_', 'AR_'))}
+    return listed, programs, {name: (DATA[name], handle) for name, handle in grants.items()}, environment
+
+
+use_architecture('x86_64')
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
@@ -89,7 +163,9 @@ def built(name, build, directory, *, env=None):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                       env={**(os.environ if env is None else env), **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
+                       env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
+                                                                        if key.startswith(('CC_', 'AR_')) or build[-1].endswith('musl')}},
+                       check=True, stderr=subprocess.DEVNULL)
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
     with tempfile.NamedTemporaryFile() as stripped:
@@ -313,6 +389,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
+                        "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
@@ -325,12 +403,23 @@ def main():
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
+    if args.key:
+        ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
     if not (args.program or args.apps or args.system or args.tools or args.restart):
         parser.error('name a program, or use --apps, --system, --tools or --restart')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
         sys.exit(f'{args.host} is running {running.strip()}, not dross')
+    machine = remote(args.host, 'uname -m', capture_output=True, text=True).stdout.strip()
+    if machine not in ARCHITECTURES:
+        sys.exit(f'{args.host} is {machine}: no program table for it')
+    use_architecture(ARCHITECTURES[machine])
+    if args.program in UNBUILT and not (args.rollback or args.remove):
+        sys.exit(f'{args.program} is not built for {ARCHITECTURES[machine]} yet: {UNBUILT[args.program]}')
+    if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
+        sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
+                 'ship programs to this machine one at a time')
     if args.system:
         ship_system(args.host, args.system)
         return
@@ -349,7 +438,9 @@ def main():
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = 'Reboot to use it.' if args.program in CORE else 'Close it and open it again to use it.'
+    after = ('Reboot to use it.' if args.program in CORE else
+             'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
+             'Close it and open it again to use it.')
     if args.rollback:
         remote(args.host, f'test -e {previous} && mv {previous} {path} && sync')
         print(f'{args.program} rolled back. {after}')
