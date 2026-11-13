@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod client;
+pub mod counts;
 pub mod fake;
 pub mod host;
 pub mod server;
