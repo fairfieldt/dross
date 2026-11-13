@@ -607,6 +607,13 @@ name = "oscar-ethernet"
 version = "0.1.0"
 
 [[package]]
+name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-wifi-control"
 version = "0.1.0"
 dependencies = [
