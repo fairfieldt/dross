@@ -14,7 +14,7 @@ def phone_configuration(configuration, display):
     """Add trusted input to the complete ARM service graph, keeping every app grant."""
     lines = configuration.splitlines()
     sessions = [i for i, line in enumerate(lines) if line.startswith('native oscar-session ')]
-    launchers = [i for i, line in enumerate(lines) if line.startswith('native oscar-launcher ')]
+    launchers = [i for i, line in enumerate(lines) if line.startswith(('native oscar-launcher ', 'service oscar-launcher '))]
     if len(sessions) != 1 or len(launchers) != 1 or any('client/keyboard' in line for line in lines):
         raise ValueError('expected one unmodified desktop session and launcher')
     index = sessions[0]
@@ -23,6 +23,8 @@ def phone_configuration(configuration, display):
     if display['orientation'] == 'portrait':
         lines[index] += ' %cutout=150x96'
     lines[launchers[0]] += ' %touch=1'
+    # A touch shell has no taskbar for the tray to show icons on.
+    lines = [line for line in lines if not line.startswith('service oscar-tray ')]
     lines.insert(index, 'channel keyboard')
     lines.insert(index + 2, 'native oscar-keyboard @keyboard=window '
                  f"%width={display['logical_width']} %screen-height={display['logical_height']}")

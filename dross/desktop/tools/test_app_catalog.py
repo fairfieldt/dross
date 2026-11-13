@@ -31,12 +31,29 @@ def bundle(modules):
     return data.getvalue()
 
 
-def image(name, inputs=(), launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps'):
+RECEIVES = ['native fsd @disk=block %files-root=/home %programs-root=/oscar',
+            'broker @services=view/desktop %rules/desktop=programs:files,files:files',
+            'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/hostkey']
+
+
+def root(names):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w') as tar:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            if name == 'oscar':
+                info.type, info.linkname = tarfile.SYMTYPE, '/disk/oscar'
+            tar.addfile(info, io.BytesIO(b''))
+    return data.getvalue()
+
+
+def image(name, inputs=(), launcher='service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @launch=windowd @module/apps.conf=apps'):
     shipped = app_catalog.platform(name, inputs)
     modules = {program: b'\x7fELF fixture' for program in shipped.programs}
+    modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
     modules.update({module: path.read_bytes() for module, path in shipped.grant_files.items()})
     modules.update({'oscar-launcher': b'\x7fELF launcher', 'apps.conf': app_catalog.apps_conf(name, inputs),
-                    'init.conf': f'{launcher} %start=terminal\n'.encode()})
+                    'init.conf': '\n'.join([*RECEIVES, f'{launcher} %start=terminal']).encode() + b'\n'})
     return modules
 
 
@@ -287,6 +304,32 @@ class Grants(unittest.TestCase):
             tar.addfile(info, io.BytesIO(data))
         modules['rootfs.tar'] = root.getvalue()
         self.assertEqual(app_catalog.check('deck', modules), [])
+
+
+class Ship(unittest.TestCase):
+    def test_image_takes_ship_py(self):
+        self.assertEqual(app_catalog.ship_problems(image('aarch64')), [])
+
+    def test_each_missing_piece_is_named(self):
+        for drop, problem in [(0, 'programs folder'), (1, '`programs` rule'), (2, 'SSH')]:
+            modules = image('aarch64')
+            lines = modules['init.conf'].decode().splitlines()
+            del lines[drop]
+            modules['init.conf'] = '\n'.join(lines).encode()
+            self.assertTrue(any(problem in p for p in app_catalog.check('aarch64', modules)), (problem, app_catalog.check('aarch64', modules)))
+        modules = image('aarch64', launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps')
+        self.assertIn('ship.py: the launcher is not a service with a %shipped build', app_catalog.check('aarch64', modules))
+        modules = image('aarch64')
+        modules['rootfs.tar'] = root(['etc/dross-platform'])
+        self.assertIn('ship.py: the root has no /oscar', app_catalog.check('aarch64', modules))
+
+    def test_virt_graph_takes_ship_py(self):
+        import desktop_graph
+        conf = desktop_graph.init_conf('aarch64', source_sha='a' * 40, fonts='@/f=file/f')
+        modules = image('aarch64')
+        modules['init.conf'] = conf.encode()
+        self.assertEqual(app_catalog.ship_problems(modules), [])
+        self.assertEqual(app_catalog.check('aarch64', modules), [])
 
 
 class LogCheck(unittest.TestCase):

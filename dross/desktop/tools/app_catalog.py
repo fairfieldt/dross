@@ -31,7 +31,7 @@ DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone', 'location', 'linux')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions'}
+PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -532,7 +532,31 @@ def root_files(archive):
 
 def launcher_lines(modules):
     conf = modules.get('init.conf', b'').decode(errors='replace')
-    return [line for line in conf.splitlines() if line.split()[:2] in (['native', 'oscar-launcher'], ['start', 'oscar-launcher'])]
+    return [line for line in conf.splitlines()
+            if line.split()[:2] in (['native', 'oscar-launcher'], ['start', 'oscar-launcher'], ['service', 'oscar-launcher'])]
+
+
+def ship_problems(modules):
+    """What an image lacks to take tools/ship.py on the running machine: a programs folder served to the launcher, the
+    launcher as a service a shipped build replaces, SSH, and the root's /oscar and /etc/dross-platform."""
+    conf = [line.split() for line in modules.get('init.conf', b'').decode(errors='replace').splitlines() if line.strip()]
+    problems = []
+    if not any(w[:2] == ['native', 'fsd'] and any(x.startswith('%programs-root=') for x in w) for w in conf):
+        problems.append('fsd serves no programs folder (%programs-root)')
+    if not any(w[0] == 'broker' and any(x.startswith('%rules/desktop=') and 'programs:' in x for x in w) for w in conf):
+        problems.append('the desktop view has no `programs` rule')
+    if not any(w[:2] == ['service', 'oscar-launcher'] and any(x.startswith('%shipped=') for x in w) for w in conf):
+        problems.append('the launcher is not a service with a %shipped build')
+    if not any(w[0] == 'start' and any('dropbear' in x for x in w[1:2]) for w in conf):
+        problems.append('no SSH (dropbear) for ship.py')
+    root = root_files(modules.get('rootfs.tar'))
+    if 'etc/dross-platform' not in root:
+        problems.append('the root has no /etc/dross-platform')
+    if modules.get('rootfs.tar'):
+        with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as archive:
+            if not any(m.name.removeprefix('./') == 'oscar' for m in archive):
+                problems.append('the root has no /oscar')
+    return [f'ship.py: {problem}' for problem in problems]
 
 
 def check(name, modules):
@@ -570,6 +594,8 @@ def check(name, modules):
             root = root_files(modules.get('rootfs.tar'))
         if root.get(f'usr/share/dross/apps/{grant.module}') != grant.file.read_bytes():
             problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
+    if not load()['platforms'][name].get('ship-exception'):
+        problems += ship_problems(modules)
     if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
         problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.
