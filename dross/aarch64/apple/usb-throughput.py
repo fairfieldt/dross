@@ -91,11 +91,15 @@ $b wget -q -O /dev/null {url}
 printf 'USBT net-status %s\\n' $?
 stamp net1
 '''
+    # Round trips from this host first: a receive or transmit path that waits on a timer shows here at once.
+    ping = subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', 'ping', '-c', '20', '-i', '0.2', '-W', '2000', GUEST],
+                          capture_output=True, text=True, timeout=120).stdout
     started = time.time()
     result = ssh(args.ticket, script, 300)
     server.shutdown()
     text = result.stdout
     record = {'megabytes': args.megabytes, 'host_seconds': time.time() - started, 'ssh_status': result.returncode,
+              'ping': {'summary': ping.strip().splitlines()[-2:], 'milliseconds': [float(t) for t in re.findall(r'time=([0-9.]+) ms', ping)]},
               'guest_output': text, 'guest_errors': result.stderr[-2000:], 'url': url}
     for name, status in (('net', 'net-status'), ('disk', 'disk-status')):
         seconds = interval(text, name)
@@ -110,7 +114,7 @@ stamp net1
     record['passed'] = 'net' in record and ('disk' in record or not args.disk_file)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(record, indent=2) + '\n')
-    print(json.dumps({k: record.get(k) for k in ('net', 'disk', 'passed')}, indent=2))
+    print(json.dumps({k: record.get(k) for k in ('ping', 'net', 'disk', 'passed')}, indent=2))
     raise SystemExit(0 if record['passed'] else 1)
 
 
