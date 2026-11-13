@@ -157,6 +157,52 @@ pub struct ComputeKick {
     pub is_new: bool,
 }
 impl Graph {
+    /// For the next run (RESTART.md): each buffer by its GPU address, and where the rings stand.
+    pub(crate) fn export(&self, out: &mut dross_rt::service::Writer) {
+        for buffer in self.buffers() {
+            out.u64(buffer.gpu_address());
+        }
+        for channel in &self.channels {
+            out.u64(channel.state.gpu_address()).u64(channel.ring.gpu_address());
+        }
+        for pointer in self.tx_wptr {
+            out.u64(pointer.into());
+        }
+        out.u64(self.event_rptr.into()).u64(self.fwctl_wptr.into()).u64(self.submission_vote.into());
+    }
+    /// The previous run's graph, its buffers found in the adopted UAT. Nothing is written to the firmware.
+    pub(crate) fn adopt(memory: &Uat, from: &mut dross_rt::service::Reader) -> Result<Self, Error> {
+        let mut field = || from.u64().ok_or(Error::InvalidArgs);
+        let buffer = |address: u64| memory.recorded(address);
+        let mut buffers = [None; 9];
+        for slot in &mut buffers {
+            *slot = Some(buffer(field()?)?);
+        }
+        let [initdata, runtime, status, globals, calibration_a, calibration_b, stats_vertex, stats_fragment, stats_compute] =
+            buffers.map(Option::unwrap);
+        let mut channels = Vec::new();
+        channels.try_reserve_exact(18).map_err(|_| Error::NoMemory)?;
+        for index in 0..18 {
+            let (state, ring) = (buffer(field()?)?, buffer(field()?)?);
+            channels.push(Channel { state, ring, id: protocol(wire::ChannelId::new(index))? });
+        }
+        let channels: [Channel; 18] = channels.try_into().map_err(|_| Error::InvalidArgs)?;
+        let pointer = |value: u64| u32::try_from(value).map_err(|_| Error::InvalidArgs);
+        let mut tx_wptr = [0; 13];
+        for slot in &mut tx_wptr {
+            *slot = pointer(field()?)?;
+        }
+        let (event_rptr, fwctl_wptr) = (pointer(field()?)?, pointer(field()?)?);
+        let submission_vote = match field()? { 0 => false, 1 => true, _ => return Err(Error::InvalidArgs) };
+        Ok(Self {
+            initdata, runtime, status, globals, calibration_a, calibration_b, stats_vertex, stats_fragment,
+            stats_compute, channels, tx_wptr, event_rptr, fwctl_wptr, submission_vote,
+        })
+    }
+    fn buffers(&self) -> [Buffer; 9] {
+        [self.initdata, self.runtime, self.status, self.globals, self.calibration_a, self.calibration_b,
+         self.stats_vertex, self.stats_fragment, self.stats_compute]
+    }
     pub fn build(memory: &mut Uat, b: &Bootstrap) -> Result<Self, Error> {
         Self::build_with(memory, b)
     }

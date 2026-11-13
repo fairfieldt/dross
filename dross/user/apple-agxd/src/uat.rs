@@ -1239,6 +1239,11 @@ impl Uat {
             clients,
         })
     }
+    /// A firmware buffer this UAT recorded, by its GPU address: how the graph and RTKit find theirs again in
+    /// an adopted UAT.
+    pub(crate) fn recorded(&self, address: u64) -> Result<Buffer, Error> {
+        self.buffers.iter().find(|buffer| buffer.address.raw() == address).copied().ok_or(Error::InvalidArgs)
+    }
     pub fn published(&self) -> bool {
         self.published
     }
