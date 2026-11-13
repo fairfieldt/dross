@@ -19,6 +19,13 @@ path = "src/main.rs"
 test = false
 bench = false
 
+# The long-lived owner for a session; shares src/phone.rs with btcheck.
+[[bin]]
+name = "phone-btd"
+path = "src/btd.rs"
+test = false
+bench = false
+
 [profile.release]
 panic = "abort"
 lto = true

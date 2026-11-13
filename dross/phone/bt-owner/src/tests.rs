@@ -2,6 +2,8 @@
 //! controller behind it for the standard HCI commands and a room of three advertisers.
 extern crate std;
 
+mod radio;
+
 use super::*;
 use alloc::{string::ToString, vec};
 use bt_host::hci::op;
