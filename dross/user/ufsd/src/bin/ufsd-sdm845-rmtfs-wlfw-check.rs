@@ -423,6 +423,47 @@ mod gps {
         }
     }
 
+    /// Read the modem's operating mode (DMS, service 2, GET_OPERATING_MODE 0x2D):
+    /// read-only, so a run says whether the modem is online, in low-power mode or
+    /// offline while the location service runs. Nothing here changes the mode.
+    fn operating_mode(session: Handle, tx: Handle, tx_at: *mut u8, rx: Handle, rx_at: *const u8) {
+        use wcn3990::qmi::{Builder, Kind, Message};
+        let Ok(port) = sys::qrtr_open(session, 2) else {
+            println!("gps: no DMS port");
+            return;
+        };
+        let request = Builder::new(Kind::Request, 1, 0x2d).finish();
+        // SAFETY: tx_at maps a page of this process's own Memory.
+        unsafe { core::ptr::copy_nonoverlapping(request.as_ptr(), tx_at, request.len()) };
+        if let Err(e) = sys::qrtr_send(session, port, tx, request.len()) {
+            println!("gps: DMS send {e:?}");
+            return;
+        }
+        let end = sys::clock() + 1_000_000_000;
+        while sys::clock() < end {
+            if serve(session).is_err() {
+                return;
+            }
+            let Ok(n) = sys::qrtr_recv(session, port, rx) else { return };
+            if n == 0 {
+                continue;
+            }
+            // SAFETY: rx_at maps a page of this process's own Memory; n <= 4096.
+            let body = unsafe { core::slice::from_raw_parts(rx_at, n.min(PAGE as usize)) };
+            let Ok(m) = Message::parse(body) else { continue };
+            if m.kind != Kind::Response || m.id != 0x2d {
+                continue;
+            }
+            let result = m.field(2).ok().flatten().map(|r| r.to_vec());
+            let mode = m.field(1).ok().flatten().and_then(|v| v.first().copied());
+            let reason = m.field(0x10).ok().flatten().map(|v| v.to_vec());
+            let restricted = m.field(0x11).ok().flatten().and_then(|v| v.first().copied());
+            println!("gps: modem operating mode {mode:?} offline-reason={reason:x?} hw-restricted={restricted:?} result={result:x?}");
+            return;
+        }
+        println!("gps: DMS operating mode not answered in 1 s");
+    }
+
     fn serve(session: Handle) -> Result<u64, Error> {
         sys::modem_serve(session, STEP_NS).inspect_err(|e| println!("gps: serve {e:?}"))
     }
@@ -457,6 +498,7 @@ mod gps {
         };
         let (tx, tx_at) = page()?;
         let (rx, rx_at) = page()?;
+        operating_mode(session, tx, tx_at as *mut u8, rx, rx_at as *const u8);
         let port = Port { session, number, tx, tx_at: tx_at as *mut u8, rx, rx_at: rx_at as *const u8 };
         let server = Server { service: ids::SERVICE, instance: u32::from(ids::VERSION), address: SERVER };
         let mut client =
