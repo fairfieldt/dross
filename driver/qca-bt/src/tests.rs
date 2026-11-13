@@ -1,0 +1,695 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::fake::{self, FakePort, Knobs, Record};
+use crate::h4::{self, IbsByte, Item, PacketType, Receiver, RxError};
+use crate::ibs::{self, Ibs, Rx, Tx};
+use crate::link::Link;
+use crate::port::{Line, Port};
+use crate::startup::{Config, Error, Shutdown, ShutdownReport, Stage, Startup, Step};
+use crate::tlv::{self, PatchExpect, PatchHeader, TlvError};
+use crate::vendor::{self, ReplyError, SocVersion};
+
+const SMALL_BODY: usize = 1000;
+
+fn patch(body: usize, mode: u8) -> Vec<u8> {
+    fake::patch_file(body, mode, 0x000a, 0x0201, 0x0002)
+}
+
+fn start(
+    knobs: Knobs,
+    config: Config,
+    patch: &[u8],
+    nvm: &mut [u8],
+) -> (Result<crate::startup::Report, Error<core::convert::Infallible>>, Link<FakePort>) {
+    let mut s = Startup::new(FakePort::new(knobs), config);
+    let r = fake::run(&mut s, patch, nvm);
+    (r, s.into_link())
+}
+
+fn run_shutdown(sd: &mut Shutdown<FakePort>) -> ShutdownReport {
+    loop {
+        match sd.step().unwrap() {
+            Step::Busy => {}
+            Step::Wait(t) => fake::wait_until(sd.port(), t),
+            Step::Done => return sd.report().unwrap(),
+            Step::NeedFiles(_) => unreachable!(),
+        }
+    }
+}
+
+// ---- H4 ----
+
+#[test]
+fn command_frames() {
+    let mut out = [0; 8];
+    let n = h4::command(0xFC00, &[0x19], &mut out).unwrap();
+    assert_eq!(&out[..n], [0x01, 0x00, 0xFC, 0x01, 0x19]);
+    assert_eq!(h4::command(0x0C03, &[], &mut out).unwrap(), 4);
+    assert_eq!(&out[..4], [0x01, 0x03, 0x0C, 0x00]);
+    assert_eq!(vendor::baud_frame(17), [0x01, 0x48, 0xFC, 0x01, 0x11]);
+    assert_eq!(h4::command(1, &[0; 5], &mut out), Err(h4::FrameError::Space));
+    assert_eq!(h4::command(1, &[0; 256], &mut [0; 300]), Err(h4::FrameError::TooLong));
+    assert_eq!(h4::check(PacketType::Acl, &[1, 0, 2, 0, 9, 9]), Ok(()));
+    assert_eq!(h4::check(PacketType::Acl, &[1, 0, 2, 0, 9]), Err(h4::FrameError::Length));
+}
+
+fn feed(r: &mut Receiver, bytes: &[u8]) -> Vec<Result<Item, RxError>> {
+    let mut out = Vec::new();
+    for &b in bytes {
+        match r.push(b) {
+            Ok(Some(i)) => out.push(Ok(i)),
+            Ok(None) => {}
+            Err(e) => out.push(Err(e)),
+        }
+    }
+    out
+}
+
+#[test]
+fn receiver_frames_and_sleep_bytes() {
+    let mut r = Receiver::new();
+    // Wake, an event whose payload holds 0xFD and 0xFC, sleep, an ACL packet.
+    let got = feed(&mut r, &[0xFD, 0x04, 0x0E, 0x03, 0xFD, 0xFC, 0xFE]);
+    assert_eq!(got, [Ok(Item::Ibs(IbsByte::Wake)), Ok(Item::Packet(PacketType::Event))]);
+    assert_eq!(r.packet(), [0x0E, 0x03, 0xFD, 0xFC, 0xFE]);
+    assert!(!r.in_packet());
+    let got = feed(&mut r, &[0xFE, 0x02, 0x01, 0x20, 0x02, 0x00]);
+    assert_eq!(got, [Ok(Item::Ibs(IbsByte::Sleep))]);
+    assert!(r.in_packet());
+    let got = feed(&mut r, &[0xAA, 0xBB, 0xFC]);
+    assert_eq!(got, [Ok(Item::Packet(PacketType::Acl)), Ok(Item::Ibs(IbsByte::WakeAck))]);
+    // Zero-length event completes on its header.
+    assert_eq!(feed(&mut r, &[0x04, 0x10, 0x00]), [Ok(Item::Packet(PacketType::Event))]);
+    assert_eq!(r.packet(), [0x10, 0x00]);
+}
+
+#[test]
+fn receiver_errors_and_resync() {
+    let mut r = Receiver::new();
+    // A command from the controller and an unknown byte are refused; the next packet is fine.
+    let got = feed(&mut r, &[0x01, 0x00, 0x04, 0x0F, 0x04, 0x00, 0x01, 0x03, 0x0C]);
+    assert_eq!(got, [Err(RxError::UnknownType(1)), Err(RxError::UnknownType(0)), Ok(Item::Packet(PacketType::Event))]);
+    // ACL longer than the buffer.
+    let got = feed(&mut r, &[0x02, 0x01, 0x00, 0x01, 0x04]);
+    assert_eq!(got, [Err(RxError::TooLong { kind: PacketType::Acl, len: 4 + 0x401 })]);
+    assert!(!r.in_packet());
+    // The controller side takes commands and refuses events.
+    let mut c = Receiver::controller();
+    assert_eq!(feed(&mut c, &[0x01, 0x03, 0x0C, 0x00]), [Ok(Item::Packet(PacketType::Command))]);
+    assert_eq!(feed(&mut c, &[0x04]), [Err(RxError::UnknownType(4))]);
+    assert_eq!(h4::event(&[0x0E, 0x01, 0x05]), Some((0x0E, &[5u8][..])));
+    assert_eq!(h4::event(&[0x0E, 0x02, 0x05]), None);
+}
+
+// ---- In-band sleep ----
+
+#[test]
+fn ibs_host_side() {
+    let mut s = Ibs::new();
+    assert_eq!((s.tx(), s.rx()), (Tx::Asleep, Rx::Asleep));
+    assert_eq!(s.deadline(), None);
+    // First packet: wake, hold.
+    let e = s.enqueue(1000);
+    assert_eq!((e.send_now, e.ibs), (false, Some(h4::IBS_WAKE)));
+    assert_eq!(s.tx(), Tx::Waking { retransmit_at: 1100 });
+    assert_eq!(s.enqueue(1010).ibs, None);
+    assert_eq!(s.poll(1099), None);
+    assert_eq!(s.poll(1100), Some(h4::IBS_WAKE));
+    assert_eq!(s.poll(1250), Some(h4::IBS_WAKE));
+    assert_eq!(s.deadline(), Some(1350));
+    // Wake ack releases and starts the idle timer.
+    let r = s.received(IbsByte::WakeAck, 1300);
+    assert_eq!((r.reply, r.release), (None, true));
+    assert_eq!(s.tx(), Tx::Awake { idle_at: 1300 + ibs::HOST_TX_IDLE_MS });
+    assert_eq!(s.received(IbsByte::WakeAck, 1301), Default::default());
+    // Awake: send now, idle timer restarted.
+    assert!(s.enqueue(2000).send_now);
+    assert_eq!(s.poll(3999), None);
+    assert_eq!(s.poll(4000), Some(h4::IBS_SLEEP));
+    assert_eq!(s.tx(), Tx::Asleep);
+    // Controller wakes: always acknowledged.
+    assert_eq!(s.received(IbsByte::Wake, 4100).reply, Some(h4::IBS_WAKE_ACK));
+    assert_eq!(s.rx(), Rx::Awake);
+    assert_eq!(s.received(IbsByte::Wake, 4101).reply, Some(h4::IBS_WAKE_ACK));
+    assert_eq!(s.received(IbsByte::Sleep, 4200).reply, None);
+    assert_eq!(s.rx(), Rx::Asleep);
+    // Ack while asleep: counted, nothing else.
+    assert_eq!(s.received(IbsByte::WakeAck, 4300), Default::default());
+    let c = s.counters();
+    assert_eq!(
+        (c.sent_wakes, c.sent_wake_acks, c.sent_sleeps, c.received_wakes, c.received_wake_acks, c.received_sleeps),
+        (3, 2, 1, 2, 3, 1)
+    );
+    assert_eq!(c.spurious_wake_acks, 1);
+}
+
+// ---- Vendor protocol ----
+
+#[test]
+fn version_reply() {
+    let v = SocVersion { product_id: 0x0a, patch_ver: 2, rom_ver: 0x0201, soc_id: 0x4001_0214 };
+    let b = v.encode();
+    assert_eq!(b, [0, 2, 0x0a, 0, 0, 0, 2, 0, 0x01, 0x02, 0x14, 0x02, 0x01, 0x40]);
+    assert_eq!(SocVersion::parse(&b), Ok(v));
+    assert_eq!(SocVersion::parse(&b[..13]), Err(ReplyError::Length { got: 13, want: 14 }));
+    let mut bad = b;
+    bad[0] = 1;
+    assert_eq!(SocVersion::parse(&bad), Err(ReplyError::WrongPacket { cresp: 1, rtype: 2 }));
+    bad = b;
+    bad[1] = 0x19;
+    assert_eq!(SocVersion::parse(&bad), Err(ReplyError::WrongPacket { cresp: 0, rtype: 0x19 }));
+    bad = b;
+    bad[10..14].fill(0);
+    assert_eq!(SocVersion::parse(&bad), Err(ReplyError::ZeroVersion));
+    bad = b;
+    bad[8..10].fill(0);
+    assert_eq!(SocVersion::parse(&bad), Err(ReplyError::ZeroVersion));
+}
+
+#[test]
+fn file_names() {
+    let v = |rom, soc| SocVersion { product_id: 0x0a, patch_ver: 2, rom_ver: rom, soc_id: soc };
+    let n = v(0x0201, 0x4001_0214).file_names();
+    assert_eq!((n.patch.as_str(), n.nvm.as_str()), ("qca/crbtfw21.tlv", "qca/crnv21.bin"));
+    assert_eq!((n.patch.file(), n.nvm.file()), ("crbtfw21.tlv", "crnv21.bin"));
+    assert_eq!(v(0x0200, 1).file_names().patch.file(), "crbtfw20.tlv");
+    assert_eq!(v(0x0101, 1).file_names().nvm.file(), "crnv11.bin");
+    assert_eq!(v(0x0f3a, 1).file_names().patch.file(), "crbtfwfa.tlv");
+    assert_eq!(v(0x0201, vendor::QCA_WCN3991_SOC_ID).file_names().nvm.file(), "crnv21u.bin");
+}
+
+#[test]
+fn segment_reply() {
+    assert_eq!(vendor::parse_segment_reply(&[0, 4, 0]), Ok(()));
+    assert_eq!(vendor::parse_segment_reply(&[0, 4]), Err(ReplyError::Length { got: 2, want: 3 }));
+    assert_eq!(vendor::parse_segment_reply(&[1, 4, 0]), Err(ReplyError::WrongPacket { cresp: 1, rtype: 4 }));
+    assert_eq!(vendor::parse_segment_reply(&[0, 4, 0x42]), Err(ReplyError::SegmentResult(0x42)));
+}
+
+// ---- TLV files ----
+
+#[test]
+fn patch_header() {
+    let f = patch(SMALL_BODY, 3);
+    let h = PatchHeader::parse(&f).unwrap();
+    assert_eq!(
+        h,
+        PatchHeader {
+            tlv_type: 1,
+            length: 24 + SMALL_BODY as u32,
+            total_size: 28 + SMALL_BODY as u32,
+            data_length: SMALL_BODY as u32,
+            format_version: 2,
+            signature: 3,
+            download_mode: 3,
+            product_id: 0x000a,
+            rom_build: 0x0201,
+            patch_version: 2,
+            entry: 0x0001_2345,
+        }
+    );
+    assert!(h.skips_replies());
+    assert_eq!(PatchHeader::parse(&f[..27]), Err(TlvError::TooShort { len: 27 }));
+    assert!(PatchHeader::parse(&f[..28]).is_ok());
+
+    let ok = PatchExpect { product_id: 0x000a, rom_build: 0x0201, patch_version: Some(2) };
+    assert!(tlv::check_patch(&f, &ok).is_ok());
+    let e = |x: PatchExpect| tlv::check_patch(&f, &x).unwrap_err();
+    assert_eq!(e(PatchExpect { product_id: 0x0b, ..ok }), TlvError::Product { file: 0x0a, want: 0x0b });
+    assert_eq!(e(PatchExpect { rom_build: 0x0200, ..ok }), TlvError::Rom { file: 0x0201, controller: 0x0200 });
+    assert_eq!(e(PatchExpect { patch_version: Some(1), ..ok }), TlvError::PatchVersion { file: 2, want: 1 });
+    let mut g = f.clone();
+    g[0] = 2;
+    assert_eq!(tlv::check_patch(&g, &ok), Err(TlvError::NotPatch { tlv_type: 2 }));
+    g = f.clone();
+    g[14] = 4;
+    assert_eq!(tlv::check_patch(&g, &ok), Err(TlvError::DownloadMode(4)));
+}
+
+fn shape(data: &[u8], mode: u8) -> Vec<(usize, bool)> {
+    tlv::segments(data, mode).map(|s| (s.data.len(), s.reply)).collect()
+}
+
+#[test]
+fn segmenting() {
+    let f = patch(SMALL_BODY, 3); // 1028 bytes
+    assert_eq!(shape(&f, 3), [(243, false), (243, false), (243, false), (243, false), (56, true)]);
+    assert_eq!(shape(&f, 1), shape(&f, 3));
+    assert!(shape(&f, 0).iter().all(|&(_, r)| r));
+    assert!(shape(&f, 2).iter().all(|&(_, r)| r));
+    // An exact multiple: the last full segment is answered.
+    let g = patch(3 * 243 - 28, 3);
+    assert_eq!(shape(&g, 3), [(243, false), (243, false), (243, true)]);
+    // Segments cover the file in order.
+    let joined: Vec<u8> = tlv::segments(&f, 3).flat_map(|s| s.data.iter().copied()).collect();
+    assert_eq!(joined, f);
+    assert_eq!(tlv::segments(&f, 3).last().unwrap().offset, 4 * 243);
+    let mut params = [0; 245];
+    let n = vendor::segment_params(&f[..243], &mut params);
+    assert_eq!((n, params[0], params[1], &params[2..n]), (245, 0x1E, 243, &f[..243]));
+    // The OTA patch's size gives the plan's 896 segments.
+    assert_eq!(tlv::segments(&vec![0; 217_676], 3).count(), 896);
+}
+
+#[test]
+fn nvm_edits_when_unset() {
+    let mut f = fake::nvm_unset();
+    let before = f.clone();
+    let e = tlv::edit_nvm(&mut f, vendor::QCA_BAUDRATE_3200000).unwrap();
+    // Linux's loop stops one tag header before the end, so the final empty tag is not visited.
+    assert_eq!((e.tlv_type, e.tags), (2, 4));
+    assert_eq!(e.bd_addr, Some(fake::SYNTHETIC_BD_ADDR));
+    let (ibs, baud, deep) = (e.ibs.unwrap(), e.baud.unwrap(), e.deep_sleep.unwrap());
+    assert_eq!((ibs.before, ibs.after, baud.before, baud.after, deep.before, deep.after), (0x02, 0x82, 0, 17, 0, 1));
+    assert_eq!(e.changed(), 3);
+    // Tag 17 data starts after the file header, tag 2 (12 + 6) and its own header.
+    assert_eq!(ibs.offset, 4 + 18 + 12);
+    let diff: Vec<usize> = (0..f.len()).filter(|&i| f[i] != before[i]).collect();
+    assert_eq!(diff, [ibs.offset, baud.offset, deep.offset]);
+    // Editing again changes nothing.
+    let again = f.clone();
+    assert_eq!(tlv::edit_nvm(&mut f, 17).unwrap().changed(), 0);
+    assert_eq!(f, again);
+}
+
+#[test]
+fn nvm_already_set_is_untouched() {
+    let mut f = fake::nvm_set();
+    let before = f.clone();
+    let e = tlv::edit_nvm(&mut f, vendor::QCA_BAUDRATE_3200000).unwrap();
+    assert_eq!(e.changed(), 0);
+    assert!(e.ibs.is_some() && e.baud.is_some() && e.deep_sleep.is_some());
+    assert_eq!(f, before);
+}
+
+#[test]
+fn nvm_enclosing_header_and_other_types() {
+    let mut f = fake::nvm_sets(&fake::nvm_unset());
+    let e = tlv::edit_nvm(&mut f, 17).unwrap();
+    assert_eq!(e.changed(), 3);
+    assert_eq!(e.ibs.unwrap().offset, 4 + 4 + 18 + 12);
+    // A set of another type is sent unedited.
+    let mut inner = fake::nvm_unset();
+    inner[0] = 3;
+    let mut g = fake::nvm_sets(&inner);
+    let before = g.clone();
+    assert_eq!(tlv::edit_nvm(&mut g, 17).unwrap().tlv_type, 3);
+    assert_eq!(g, before);
+}
+
+#[test]
+fn nvm_length_errors() {
+    let mut f = fake::nvm_unset();
+    let len = f.len();
+    assert_eq!(tlv::edit_nvm(&mut f[..len - 1], 17), Err(TlvError::NvmLength { length: len - 4, file: len - 1 }));
+    assert_eq!(tlv::edit_nvm(&mut [2, 0, 0], 17), Err(TlvError::TooShort { len: 3 }));
+    assert_eq!(tlv::edit_nvm(&mut [4, 0, 0, 0, 2, 0], 17), Err(TlvError::TooShort { len: 6 }));
+    // A tag running past the set.
+    let mut g = fake::nvm_file(&[(40, &[1, 2, 3])]);
+    g[6] = 4; // tag length 4 in a 15-byte set
+    assert_eq!(tlv::edit_nvm(&mut g, 17), Err(TlvError::TagLength { tag: 40, len: 4 }));
+    // A set shorter than one tag header.
+    // Type 2, length 8, then 16 bytes so the tag header Linux reads lies inside the file.
+    let mut h = vec![2, 8, 0, 0, 40, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(matches!(tlv::edit_nvm(&mut h, 17), Err(TlvError::TagLength { .. })));
+    // Tags Linux edits must have the sizes it writes.
+    for (tag, data) in [(2u16, &[0u8; 5][..]), (17, &[0x02, 0x01][..]), (27, &[][..])] {
+        let mut t = fake::nvm_file(&[(tag, data), (40, &[0])]);
+        assert_eq!(tlv::edit_nvm(&mut t, 17), Err(TlvError::TagLength { tag, len: data.len() as u16 }));
+    }
+    // A trailing partial tag shorter than a tag header is ignored, as by Linux.
+    let mut k = fake::nvm_file(&[(27, &[0])]);
+    k.extend_from_slice(&[0xAA; 12]);
+    let n = (k.len() - 4) as u32;
+    k[..4].copy_from_slice(&(2 | n << 8).to_le_bytes());
+    let e = tlv::edit_nvm(&mut k, 17).unwrap();
+    assert_eq!((e.tags, e.changed()), (1, 1));
+}
+
+// ---- Fake controller rules ----
+
+#[test]
+fn fake_ignores_everything_before_power_on() {
+    let mut p = FakePort::new(Knobs::default());
+    p.set_line(Line::Init115200Flow).unwrap();
+    p.send(&[0x01, 0x00, 0xFC, 0x01, 0x19]).unwrap();
+    // 0xFC with flow control on does not boot it either.
+    p.send(&[0xFC]).unwrap();
+    p.advance_to_ms(500);
+    let mut buf = [0; 16];
+    assert_eq!(p.recv(&mut buf).unwrap(), 0);
+    assert!(!p.chip.powered());
+    // Changing the line while bytes are in flight confuses it.
+    p.set_line(Line::Boot2400NoFlow).unwrap();
+    p.send(&[0xC0]).unwrap();
+    p.set_line(Line::Init115200NoFlow).unwrap();
+    assert_eq!(p.busy_line_changes, 1);
+    assert!(p.chip.confused);
+}
+
+// ---- Start-up ----
+
+#[test]
+fn startup_whole_sequence() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_unset();
+    let mut edited = nvm.clone();
+    tlv::edit_nvm(&mut edited, 17).unwrap();
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    let r = r.unwrap();
+    let port = link.port();
+    let chip = &port.chip;
+
+    // Power pulses, in order, flow control off.
+    let pulses: Vec<_> = chip.log.iter().filter(|r| matches!(r, Record::Pulse { .. })).cloned().collect();
+    assert_eq!(
+        pulses,
+        [
+            Record::Pulse { byte: 0xC0, baud: 2400, flow: false },
+            Record::Pulse { byte: 0xFC, baud: 115_200, flow: false }
+        ]
+    );
+    let lines: Vec<Line> = port.lines.iter().map(|&(_, l)| l).collect();
+    assert_eq!(
+        lines,
+        [
+            Line::Boot2400NoFlow,
+            Line::Init115200NoFlow,
+            Line::Init115200Flow,
+            Line::Init115200NoFlow,
+            Line::Run3200000Flow
+        ]
+    );
+    assert_eq!(port.busy_line_changes, 0);
+    assert!(!chip.confused);
+    // 100 ms between the power-on pulse and the version query.
+    let on = port.lines[2].0 - port.lines[1].0;
+    assert!(on >= 100_000, "{on}");
+    // The baud command left at 115200 with flow off; the switch came 1-10 ms after it had left.
+    let baud_sent = port.sent.iter().find(|&&(_, l, b)| l == Line::Init115200NoFlow && b == 0x48).unwrap().0;
+    let gap = port.lines[4].0 - baud_sent;
+    assert!((1_000..=10_000 + 5 * 87).contains(&gap), "{gap}");
+
+    let cmds: Vec<(u16, Vec<u8>, bool)> = chip.commands().map(|(o, p, r)| (o, p.to_vec(), r)).collect();
+    assert_eq!(cmds[0], (0xFC00, vec![0x19], true));
+    assert_eq!(cmds[1], (0xFC48, vec![17], true));
+    let patch_cmds = &cmds[2..7];
+    assert_eq!(patch_cmds.iter().map(|c| c.2).collect::<Vec<_>>(), [false, false, false, false, true]);
+    let nvm_cmds = &cmds[7..cmds.len() - 1];
+    assert!(nvm_cmds.iter().all(|c| c.0 == 0xFC00 && c.1[0] == 0x1E && c.2));
+    assert_eq!(cmds.last().unwrap().0, 0x0C03);
+    assert_eq!(chip.patch, f);
+    assert_eq!(chip.nvm, edited);
+    assert!(!chip.log.iter().any(|r| matches!(r, Record::DroppedAsleep(_))));
+
+    assert_eq!(r.version, Knobs::default().version);
+    assert_eq!((r.names.patch.file(), r.names.nvm.file()), ("crbtfw21.tlv", "crnv21.bin"));
+    assert_eq!((r.patch_segments, r.patch_replies, r.nvm_segments), (5, 1, nvm_cmds.len() as u32));
+    assert_eq!(r.nvm.changed(), 3);
+    assert!(r.events_dropped >= 1, "baud reply dropped");
+    assert!(r.timings.power_on >= 110 && r.timings.reset >= r.timings.nvm && r.timings.nvm > r.timings.patch);
+
+    // In-band sleep: the reset's answer came behind a controller wake that the host acknowledged.
+    assert!(link.ibs_enabled());
+    let c = link.ibs().counters();
+    assert_eq!((c.received_wakes, c.sent_wake_acks), (1, 1));
+    assert!(link.port().chip.ibs_active());
+}
+
+#[test]
+fn startup_full_size_patch_timing() {
+    let f = patch(217_676 - 28, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    let r = r.unwrap();
+    assert_eq!((r.patch_segments, r.patch_replies), (896, 1));
+    // About 223 kB on the wire at 3.2 Mbaud: 0.7 s.
+    let patch_ms = r.timings.patch - r.timings.baud;
+    assert!((690..800).contains(&patch_ms), "{patch_ms}");
+    assert_eq!(r.nvm.changed(), 0);
+    assert_eq!(link.into_port().chip.patch.len(), 217_676);
+}
+
+#[test]
+fn startup_waits_for_files() {
+    let mut s = Startup::new(FakePort::new(Knobs::default()), Config::default());
+    let names = loop {
+        match s.step().unwrap() {
+            Step::NeedFiles(n) => break n,
+            Step::Wait(t) => fake::wait_until(s.port(), t),
+            _ => {}
+        }
+    };
+    assert_eq!(names.patch.file(), "crbtfw21.tlv");
+    s.port().advance_to_ms(5_000);
+    assert_eq!(s.step(), Ok(Step::NeedFiles(names)));
+    assert!(!s.port().chip.commands().any(|(o, _, _)| o == 0xFC48));
+    let f = patch(10, 0);
+    let mut nvm = fake::nvm_set();
+    s.provide_files(&f, &mut nvm).unwrap();
+    assert_eq!(s.provide_files(&f, &mut []), Err(Error::Unexpected));
+}
+
+#[test]
+fn silent_chip() {
+    let config = Config { reply_timeout_ms: 1_000, ..Config::default() };
+    let mut nvm = fake::nvm_set();
+    let f = patch(10, 3);
+    let (r, mut link) = start(Knobs { boots: false, ..Knobs::default() }, config, &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Timeout(Stage::Version));
+    let now = link.port().now_us();
+    assert!((1_110_000..1_200_000).contains(&now), "{now}");
+    // A failed start-up still powers the chip off.
+    let mut sd = Shutdown::new(link, false, 1_000);
+    let rep = run_shutdown(&mut sd);
+    assert_eq!(rep, ShutdownReport { pre_shutdown_answered: false, pulse_sent: true });
+    assert_eq!(sd.into_port().chip.log.last(), Some(&Record::Pulse { byte: 0xC0, baud: 2400, flow: false }));
+}
+
+#[test]
+fn wrong_product_or_rom() {
+    let mut nvm = fake::nvm_set();
+    let f = fake::patch_file(500, 3, 0x000b, 0x0201, 2);
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Patch(TlvError::Product { file: 0x0b, want: 0x0a }));
+    assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48), "stopped before the baud switch");
+
+    let mut nvm = fake::nvm_set();
+    let knobs = Knobs { version: SocVersion { rom_ver: 0x0200, ..Knobs::default().version }, ..Knobs::default() };
+    let f = patch(500, 3);
+    let mut s = Startup::new(FakePort::new(knobs), Config::default());
+    let r = fake::run(&mut s, &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Patch(TlvError::Rom { file: 0x0201, controller: 0x0200 }));
+    assert_eq!(s.version().unwrap().file_names().patch.file(), "crbtfw20.tlv");
+
+    let mut nvm = fake::nvm_set();
+    let config = Config { patch_version: Some(3), ..Config::default() };
+    let (r, _) = start(Knobs::default(), config, &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Patch(TlvError::PatchVersion { file: 2, want: 3 }));
+}
+
+#[test]
+fn bad_tlv_lengths() {
+    let mut nvm = fake::nvm_set();
+    let f = patch(500, 3);
+    let (r, _) = start(Knobs::default(), Config::default(), &f[..20], &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Patch(TlvError::TooShort { len: 20 }));
+
+    let mut nvm = fake::nvm_file(&[(17, &[0x02, 0x01, 0x00])]);
+    nvm[6] = 9; // tag 17 claims 9 bytes
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Nvm(TlvError::TagLength { tag: 17, len: 9 }));
+    assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48));
+}
+
+#[test]
+fn baud_reply_at_wrong_speed() {
+    let mut nvm = fake::nvm_set();
+    let f = patch(500, 3);
+    let knobs = Knobs { baud_reply_at_old_speed: true, ..Knobs::default() };
+    let (r, mut link) = start(knobs, Config::default(), &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Timeout(Stage::Baud));
+    let chip = &link.port().chip;
+    assert!(chip.lost > 0);
+    assert_eq!(chip.baud(), 3_200_000);
+    assert!(chip.patch.is_empty());
+}
+
+#[test]
+fn segment_error_codes() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, _) = start(Knobs { patch_result: 0x11, ..Knobs::default() }, Config::default(), &f, &mut nvm);
+    assert_eq!(
+        r.unwrap_err(),
+        Error::Segment { stage: Stage::Patch, index: 4, error: ReplyError::SegmentResult(0x11) }
+    );
+
+    let mut nvm = fake::nvm_file(&[(40, &[7; 300])]);
+    let (r, mut link) =
+        start(Knobs { nvm_result: Some((1, 0x22)), ..Knobs::default() }, Config::default(), &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Segment { stage: Stage::Nvm, index: 1, error: ReplyError::SegmentResult(0x22) });
+    assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0x0C03), "no reset after a refused segment");
+}
+
+#[test]
+fn version_reply_errors() {
+    let f = patch(10, 3);
+    for (reply, want) in [
+        (vec![0, 2, 1], ReplyError::Length { got: 3, want: 14 }),
+        ([vec![0, 3], vec![1; 12]].concat(), ReplyError::WrongPacket { cresp: 0, rtype: 3 }),
+        ([vec![0, 2], vec![1; 8], vec![0; 4]].concat(), ReplyError::ZeroVersion),
+    ] {
+        let mut nvm = fake::nvm_set();
+        let (r, _) = start(Knobs { version_reply: Some(reply), ..Knobs::default() }, Config::default(), &f, &mut nvm);
+        assert_eq!(r.unwrap_err(), Error::Version(want));
+    }
+}
+
+#[test]
+fn ibs_after_reset() {
+    let f = patch(300, 3);
+    let mut nvm = fake::nvm_unset();
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    r.unwrap();
+    let t0 = link.port().now_us() / 1000;
+    // The controller goes to sleep after its own idle time.
+    fake::pump(&mut link, t0 + 300);
+    assert_eq!(link.ibs().rx(), Rx::Asleep);
+    assert_eq!(link.port().chip.ibs_counts.sent_sleeps, 1);
+
+    // Read_Local_Version: the host wakes the controller first.
+    link.send_command(0x1001, &[]).unwrap();
+    let got = fake::pump(&mut link, t0 + 350);
+    assert_eq!(got, [(PacketType::Event, vec![0x0E, 4, 1, 0x01, 0x10, 0])]);
+    let c = link.ibs().counters();
+    assert_eq!((c.sent_wakes, c.received_wake_acks, c.received_wakes, c.sent_wake_acks), (1, 1, 2, 2));
+    assert!(matches!(link.ibs().tx(), Tx::Awake { .. }));
+    // Host idle 2 s: sleep.
+    fake::pump(&mut link, t0 + 300 + 2_100);
+    assert_eq!(link.ibs().counters().sent_sleeps, 1);
+    assert_eq!(link.ibs().tx(), Tx::Asleep);
+    assert_eq!(link.port().chip.ibs_counts.received_sleeps, 1);
+    // And again.
+    link.send_command(0x1009, &[]).unwrap();
+    let got = fake::pump(&mut link, t0 + 2_500);
+    assert_eq!(got.len(), 1);
+    assert_eq!(link.ibs().counters().sent_wakes, 2);
+    assert!(!link.port().chip.log.iter().any(|r| matches!(r, Record::DroppedAsleep(_))));
+}
+
+#[test]
+fn ibs_wake_retransmit() {
+    let f = patch(300, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, mut link) = start(Knobs { ignore_wakes: 1, ..Knobs::default() }, Config::default(), &f, &mut nvm);
+    r.unwrap();
+    let t0 = link.port().now_us() / 1000;
+    link.send_command(0x1001, &[]).unwrap();
+    let got = fake::pump(&mut link, t0 + 99);
+    assert!(got.is_empty());
+    let got = fake::pump(&mut link, t0 + 150);
+    assert_eq!(got.len(), 1);
+    assert_eq!(link.ibs().counters().sent_wakes, 2);
+    assert_eq!(link.port().chip.ibs_counts.ignored_wakes, 1);
+}
+
+#[test]
+fn packets_without_wake_are_dropped_by_the_chip() {
+    let f = patch(300, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    r.unwrap();
+    let t0 = link.port().now_us() / 1000;
+    link.set_ibs(false);
+    link.send_command(0x1001, &[]).unwrap();
+    assert!(fake::pump(&mut link, t0 + 300).is_empty());
+    assert!(link.port().chip.log.iter().any(|r| matches!(r, Record::DroppedAsleep(_))));
+}
+
+#[test]
+fn shutdown_after_startup() {
+    let f = patch(300, 3);
+    let mut nvm = fake::nvm_set();
+    let (r, link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    r.unwrap();
+    let mut sd = Shutdown::new(link, true, 1_000);
+    let rep = run_shutdown(&mut sd);
+    assert_eq!(rep, ShutdownReport { pre_shutdown_answered: true, pulse_sent: true });
+    let port = sd.into_port();
+    assert!(!port.chip.powered());
+    assert_eq!(port.chip.commands().last().map(|c| c.0), Some(0xFC08));
+    assert_eq!(port.chip.log.last(), Some(&Record::Pulse { byte: 0xC0, baud: 2400, flow: false }));
+    assert_eq!(port.lines.last().map(|l| l.1), Some(Line::Boot2400NoFlow));
+    assert_eq!(port.busy_line_changes, 0);
+}
+
+// ---- Link queues ----
+
+/// A port whose transmitter can be blocked, with injected input and a set clock.
+#[derive(Default)]
+struct TestPort {
+    now: u64,
+    blocked: bool,
+    inbox: alloc::collections::VecDeque<u8>,
+    sent: Vec<u8>,
+}
+
+impl Port for TestPort {
+    type Error = ();
+    fn send(&mut self, bytes: &[u8]) -> Result<usize, ()> {
+        if self.blocked {
+            return Ok(0);
+        }
+        self.sent.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        let n = buf.len().min(self.inbox.len());
+        for (slot, b) in buf.iter_mut().zip(self.inbox.drain(..n)) {
+            *slot = b;
+        }
+        Ok(n)
+    }
+    fn set_line(&mut self, _: Line) -> Result<(), ()> {
+        Ok(())
+    }
+    fn tx_empty(&mut self) -> Result<bool, ()> {
+        Ok(!self.blocked)
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.now
+    }
+}
+
+#[test]
+fn link_holds_packets_and_keeps_room_for_sleep_bytes() {
+    let mut link = Link::new(TestPort { blocked: true, ..TestPort::default() });
+    link.set_ibs(true);
+    let params = [0x5A; 200];
+    let mut queued = 0;
+    while link.send_command(0xFC00, &params).is_ok() {
+        queued += 1;
+    }
+    assert_eq!(queued, 9);
+    assert_eq!(link.send_command(0xFC00, &params), Err(crate::link::LinkError::QueueFull));
+    // The controller wakes while the queues are full: the acknowledgement still fits.
+    link.port().inbox.extend([h4::IBS_WAKE, 0x04, 0x0E, 0x00]);
+    assert_eq!(link.poll().unwrap().map(|p| p.kind), Some(PacketType::Event));
+    link.port().blocked = false;
+    link.port().now = 50;
+    assert!(link.poll().unwrap().is_none());
+    // Wake first, then the acknowledgement; the packets stay held until the wake is answered.
+    assert_eq!(core::mem::take(&mut link.port().sent), [h4::IBS_WAKE, h4::IBS_WAKE_ACK]);
+    link.port().inbox.push_back(h4::IBS_WAKE_ACK);
+    assert!(link.poll().unwrap().is_none());
+    let sent = core::mem::take(&mut link.port().sent);
+    assert_eq!(sent.len(), queued * 204);
+    assert!(sent.chunks(204).all(|f| f[..4] == [1, 0, 0xFC, 200] && f[4..] == params));
+    assert!(link.idle());
+    // A byte that starts no packet is counted and skipped.
+    link.port().inbox.extend([0x07, 0x04, 0x0E, 0x00]);
+    assert!(link.poll().unwrap().is_some());
+    assert_eq!(link.stats().framing_errors, 1);
+}
