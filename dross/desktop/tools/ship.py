@@ -16,6 +16,10 @@ dross = desktop.parent
 ARCHITECTURES = {'x86_64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}
 PLATFORMS = {'x86_64': 'indite', 'aarch64': 'hallow'}
 PLATFORM = 'indite'
+# The build inputs a platform's machines have (desktop/oscar/catalog.toml, `unless`): hallow's desktops run the AGX
+# owner, so their Quake is the native one.
+INPUTS = {'hallow': {'agx'}}
+WITH = set()
 # What a build needs in its environment for the architecture: the musl linker, and Zig for C in native programs.
 MUSL_ENV = {}
 # Program: what builds it and where it lands, for every app and helper the catalog (desktop/oscar/catalog.toml) ships
@@ -237,7 +241,7 @@ def restart_service(host, name, file):
 def ship_launcher_for_apps(host):
     """A launcher leaves out what it can't read in the list of programs, and only one from since `files,network` can read
     that. Sends the new one along. It runs after a reboot, so until then those programs aren't listed."""
-    lines = app_catalog.apps_conf(PLATFORM).decode().splitlines()
+    lines = app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())).decode().splitlines()
     fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
     if not any(',' in words[4] for words in fields):
         return False
@@ -295,7 +299,7 @@ def ship_system(host, machine):
     for name, path in DATA.items():
         changed += put(host, f'/oscar/data/{name}', path.read_bytes())
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
-    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM))
+    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
     for name, content in tailscale_binaries():
         changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
@@ -384,6 +388,8 @@ def main():
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
+    parser.add_argument('--with', dest='inputs', action='append', default=[], metavar='INPUT',
+                        help='a build input the machine\'s image had, for --apps (agx, browser); default: the platform\'s usual')
     parser.add_argument('--platform', help="the catalog platform whose list of programs --apps sends (default: hallow for "
                         "an AArch64 machine, indite for an x86_64 one; `phone` for a phone)")
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
@@ -412,6 +418,7 @@ def main():
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
         PLATFORM = args.platform
+    WITH.update(args.inputs)
     if args.program in UNBUILT and not (args.rollback or args.remove):
         sys.exit(f'{args.program} is not built for {ARCHITECTURES[machine]} yet: {UNBUILT[args.program]}')
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
@@ -428,7 +435,7 @@ def main():
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)
-        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM))
+        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
             print('A new launcher went with it, as the list needs one. Reboot to use it.')
