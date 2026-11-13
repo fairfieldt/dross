@@ -294,11 +294,28 @@ impl<P: PinCtrl> Native<P> {
             Ok(seen)
         })();
         let seen = result.as_ref().map(|s| s.as_slice()).unwrap_or(&[]);
-        let networks = saved_networks(module.part(7), self.store.take());
-        let joined = match &result {
-            Ok(_) => join_best(&mut device, &networks, &seen),
+        let mut store = self.store.take().map(dross_rt::protocol::directory::Client::new);
+        let networks = saved_networks(module.part(7), store.as_mut());
+        let mut joined = match &result {
+            Ok(_) => join_best(&mut device, &networks, seen),
             Err(_) => false,
         };
+        // Not connected: look for newly saved networks every 10 s.
+        while result.is_ok() && !joined && store.is_some() {
+            for _ in 0..50 {
+                let _ = device.poll();
+                device.console();
+                dross_rt::thread::sleep(Duration::from_millis(200));
+            }
+            let networks = saved_networks(None, store.as_mut());
+            if networks.is_empty() {
+                continue;
+            }
+            match pcie::escan(&mut device, 15_000_000_000) {
+                Ok(seen) => joined = join_best(&mut device, &networks, &seen),
+                Err(e) => println!("apple-pcie-link: Wi-Fi rescan {e:?}"),
+            }
+        }
         device.console();
         println!("apple-pcie-link: Wi-Fi result {result:?}; events {}", device.events.len());
         for e in device.events.iter().filter(|e| e.kind != 69).take(32) {
@@ -321,7 +338,7 @@ impl<P: PinCtrl> Native<P> {
 /// Credentials part: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
 /// Saved networks: a test packet's bundled part, else the device's private
 /// Wi-Fi store (fsd `wifi` service through the broker view).
-fn saved_networks(part: Option<&[u8]>, store: Option<OwnedHandle>) -> Vec<oscar_wifi_control::store::Network> {
+fn saved_networks(part: Option<&[u8]>, store: Option<&mut dross_rt::protocol::directory::Client>) -> Vec<oscar_wifi_control::store::Network> {
     use oscar_wifi_control::store::{self, Kind, Network};
     if let Some(credentials) = part {
         let mut lines = credentials.split(|&b| b == b'\n');
@@ -330,10 +347,9 @@ fn saved_networks(part: Option<&[u8]>, store: Option<OwnedHandle>) -> Vec<oscar_
             return alloc::vec![Network { kind, ssid: ssid.to_vec(), secret: secret.to_vec() }];
         }
     }
-    let Some(view) = store else { return Vec::new() };
+    let Some(broker) = store else { return Vec::new() };
     use dross_rt::protocol::{directory, filesystem::{Directory, open_flags}, schema::PROTOCOL_FILES};
     let deadline = Deadline::from_now(Duration::from_secs(10));
-    let mut broker = directory::Client::new(view);
     let result = broker
         .connect("wifi", PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, deadline)
         .map_err(|e| alloc::format!("broker {e:?}"))

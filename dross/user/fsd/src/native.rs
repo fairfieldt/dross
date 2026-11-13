@@ -741,7 +741,17 @@ impl Objects {
         let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
         let assets = assets.map(|assets| ("assets", assets.trim_end_matches('/'), false));
         // Private Wi-Fi network store, outside the Files root; only the Wi-Fi
-        // owner's broker rules name it. Absent directory: no service.
+        // owner's broker rules name it. A writable disk gets it created (0700);
+        // on a read-only disk an absent directory means no service.
+        if let Some(path) = wifi.filter(|_| writable) {
+            if CString::new(path).is_ok_and(|name| stat_mode(&name).is_err()) {
+                let mut create = 3u32.to_le_bytes().to_vec();
+                create.extend_from_slice(&(S_IFDIR | 0o700).to_le_bytes());
+                create.extend_from_slice(&[0; 8]);
+                create.extend_from_slice(path.as_bytes());
+                let _ = mount_op(&create, false, &mut []);
+            }
+        }
         let wifi = wifi
             .filter(|path| CString::new(*path).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR)))
             .map(|path| ("wifi", path.trim_end_matches('/'), writable));
