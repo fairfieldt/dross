@@ -178,11 +178,12 @@ fn main(bootstrap: Handle) -> i32 {
             tries += 1;
             // A small fetch where the server sizes it; else the first full one.
             let first = if source.path.is_none() { 1024 } else { bytes };
+            let at = sys::clock();
             match fetch(&mut c, &source, first) {
                 Ok(_) => break,
                 Err(e) if sys::clock() < until => {
-                    if tries % 5 == 1 {
-                        log(&format!("attempt {tries}: {e}"));
+                    if tries <= 20 {
+                        log(&format!("attempt {tries} at {} s took {} ms: {e}", at / 1_000_000_000, ms(at, sys::clock())));
                     }
                     dross_rt::thread::sleep(deadline::Duration::from_millis(2000));
                 }
