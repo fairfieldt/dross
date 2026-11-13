@@ -124,6 +124,7 @@ class Machine:
         if self.qemu.poll() is None:
             self.qemu.kill()
             self.qemu.wait()
+        self.monitor.unlink(missing_ok=True)
 
 
 def checks(server, extra):
