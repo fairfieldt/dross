@@ -149,6 +149,7 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
                 broker.backend_mut().diagnostics()
             );
             println!("agx service: broker timing {:?}", broker.timings());
+            println!("agx service: publish phases {:?}", crate::broker::diagnostics::phases());
         }
         // Endpoints wake this wait when a call arrives. GPU completion is still
         // polled, so poll sooner while work is outstanding. Every pass remains

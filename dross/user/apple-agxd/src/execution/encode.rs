@@ -1137,6 +1137,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         return Err(error);
     }
     let result = (|| {
+        let t = crate::broker::diagnostics::clock();
         let mut q = job.queue.borrow_mut();
         job.running.as_mut().unwrap().vm_use = Some(engine.space.borrow_mut().begin_use(q.vm)?);
         let mut wanted = 8;
@@ -1152,11 +1153,15 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         if grow(engine, &mut q, wanted, false)? {
             q.memory.as_mut().unwrap().tvb.initialized = false;
         }
+        crate::broker::diagnostics::phase(0, t);
+        let t = crate::broker::diagnostics::clock();
         for (cmd, times) in job.plan.commands().iter().zip(job.times.iter().copied()) {
             let run = job.running.as_mut().unwrap();
             let image = one_command(engine, &mut q, cmd, times, &mut run.metadata)?;
             run.images.push(image);
         }
+        crate::broker::diagnostics::phase(1, t);
+        let t = crate::broker::diagnostics::clock();
         let run = job.running.as_mut().unwrap();
         let mut ids: Vec<MappingId> = Vec::new();
         ids.try_reserve_exact(run.metadata.buffers.len() + job.times.len() * 4)
@@ -1176,6 +1181,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         if !ids.is_empty() {
             run.owner_use = Some(engine.space.borrow_mut().begin_owner_use(&ids)?);
         }
+        crate::broker::diagnostics::phase(2, t);
         // No notifier threshold changes here: later images are not exposed
         // until the preceding event/stamp completes. start_image counts only
         // the image it is about to expose after all preparation succeeds.
@@ -1195,10 +1201,12 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         } else {
             start_image
         };
+        let t = crate::broker::diagnostics::clock();
         if let Err(error) = start(engine, job) {
             job.phase = JobPhase::Unknown;
             return Err(engine.unknown(error));
         }
+        crate::broker::diagnostics::phase(3, t);
     }
     Ok(Publish::Published)
 }
