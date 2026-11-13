@@ -1,0 +1,23 @@
+[package]
+name = "boot-slots"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[lib]
+test = true
+
+[[bin]]
+name = "boot-slots-host"
+path = "src/bin/boot-slots-host.rs"
+required-features = ["host"]
+test = false
+
+[features]
+# The host tool for tests: a disk image file as the block device.
+host = []
+
+[dependencies]
+# The FAT reader stage 1 m1n1 chainloads with, at the same revision, so both agree on what they read.
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "4eccb50d011146fbed20e133d33b22f3c27292e7", default-features = false, features = ["lfn", "alloc"] }
+sha2 = { version = "0.10.9", default-features = false }

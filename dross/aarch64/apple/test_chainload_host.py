@@ -63,6 +63,10 @@ class ChainloadHostTests(unittest.TestCase):
         subprocess.run(['cargo', 'build', '--offline', '--quiet', '--manifest-path', str(HERE / 'chainload-host/Cargo.toml')],
                        env=env, check=True)
         cls.host = ROOT / 'target/chainload-host' / TOOLS.name / 'debug/chainload-host'
+        built = subprocess.run(['cargo', 'build', '--quiet', '-p', 'boot-slots', '--features', 'host', '--bin', 'boot-slots-host',
+                                '--target', 'aarch64-apple-darwin'], cwd=ROOT / 'dross')
+        tool = ROOT / 'dross/target/aarch64-apple-darwin/debug/boot-slots-host'
+        cls.slots_tool = tool if built.returncode == 0 and tool.exists() else None
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=self.work))
@@ -156,6 +160,48 @@ class ChainloadHostTests(unittest.TestCase):
         self.publish()
         loaded, log = self.load(f'{self.guid};dross/boot.bin')
         self.assertEqual(loaded, (self.tmp / 'full.bin').read_bytes(), info + log)
+
+    def slots(self, *args):
+        """boot-slots (user/boot-slots), the slot writer the running dross uses, on this image's FAT partition."""
+        result = subprocess.run([self.slots_tool, self.disk, str(FAT_FIRST * BLOCK), str(FAT_BLOCKS), *map(str, args)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def fsck(self):
+        """macOS's own FAT check finds nothing to repair after boot-slots wrote the volume."""
+        if not shutil.which('fsck_msdos'):
+            return
+        part = self.tmp / 'part.img'
+        with open(self.disk, 'rb') as disk, open(part, 'wb') as out:
+            disk.seek(FAT_FIRST * BLOCK)
+            out.write(disk.read(FAT_BLOCKS * BLOCK))
+        result = subprocess.run(['fsck_msdos', '-n', str(part)], capture_output=True, text=True)
+        part.unlink()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_boot_slots_writes_what_m1n1_loads(self):
+        if not self.slots_tool:
+            self.skipTest('boot-slots-host not built')
+        first = self.make('first.bin', 40 << 20, 11)
+        second = self.make('second.bin', 7 << 20, 12)
+        self.slots('install', first)
+        self.slots('install', second)
+        self.fsck()
+        self.assertEqual(self.load(self.spec())[0], second.read_bytes())
+        self.slots('rollback')
+        loaded, log = self.load(self.spec())
+        self.assertEqual(loaded, first.read_bytes())
+        self.assertIn('Rollback marker dross/rollback present', log)
+        self.slots('clear')
+        self.assertEqual(self.load(self.spec())[0], second.read_bytes())
+        # A failed trial: revert makes the old image current again.
+        third = self.make('third.bin', 5 << 20, 13)
+        self.assertIn('trial: true', self.slots('install', third, '--trial'))
+        self.assertEqual(self.load(self.spec())[0], third.read_bytes())
+        self.assertIn('trial: false', self.slots('revert'))
+        self.assertEqual(self.load(self.spec())[0], second.read_bytes())
+        self.fsck()
 
     def test_rollback_needs_a_previous_image(self):
         with self.assertRaises(SystemExit):
