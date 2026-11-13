@@ -189,6 +189,9 @@ impl Port for ScriptPort {
     fn tx_empty(&mut self) -> Result<bool, ()> {
         Ok(true)
     }
+    fn flush_tx(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
     fn now_ms(&mut self) -> u64 {
         self.now
     }

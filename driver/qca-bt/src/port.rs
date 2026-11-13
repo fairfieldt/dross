@@ -51,4 +51,10 @@ pub trait Port {
 
     /// Monotonic time in milliseconds.
     fn now_ms(&mut self) -> u64;
+
+    /// Monotonic time in microseconds, for the wait after the baud command. A port without a
+    /// finer clock gives its milliseconds.
+    fn now_us(&mut self) -> u64 {
+        self.now_ms() * 1000
+    }
 }

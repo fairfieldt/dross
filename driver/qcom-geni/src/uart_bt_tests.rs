@@ -63,6 +63,9 @@ impl<R: Registers> bt::Port for Uart<R> {
     fn now_ms(&mut self) -> u64 {
         self.fake.borrow().pauses as u64 * STEP_US / 1000
     }
+    fn now_us(&mut self) -> u64 {
+        self.fake.borrow().pauses as u64 * STEP_US
+    }
 }
 
 /// The pre-fix read: the same driver, but every read started with parameter
@@ -87,9 +90,16 @@ impl Registers for ReadWithoutRfrOpen {
 /// The engine attached as on the phone (manual RFR 0 at hand-off), the
 /// controller on its pins, every engine step moving bytes both ways.
 fn wired<R: Registers>(wrap: impl Fn(Io) -> R) -> (Uart<R>, Rc<RefCell<FakeChip>>, Rc<RefCell<Fake>>) {
+    wired_with(Knobs::default(), wrap)
+}
+fn wired_with<R: Registers>(
+    knobs: Knobs,
+    wrap: impl Fn(Io) -> R,
+) -> (Uart<R>, Rc<RefCell<FakeChip>>, Rc<RefCell<Fake>>) {
     let f = Rc::new(RefCell::new(Fake::ready(DEPTH)));
     f.borrow_mut().step_words = 2;
-    let chip = Rc::new(RefCell::new(FakeChip::new(Knobs::default())));
+    f.borrow_mut().peer_ignores_rts = knobs.ignores_host_rts;
+    let chip = Rc::new(RefCell::new(FakeChip::new(knobs)));
     let line = Rc::new(Cell::new(Line::Init115200Flow));
     let (c, l) = (chip.clone(), line.clone());
     f.borrow_mut().peer = Some(Box::new(move |f: &mut Fake| {
@@ -170,4 +180,42 @@ fn without_rfr_open_the_controller_never_answers_the_version_query() {
 
 fn writes_to_all(f: &Fake, o: u32) -> Vec<u32> {
     f.writes.iter().filter(|w| w.0 == o).map(|w| w.1).collect()
+}
+
+/// Both ends of Linux's 1-10 ms wait after the baud command reach HCI ready
+/// over the engine: the controller answers at the new rate once it has
+/// switched and RTS is ready (the read restarted with RFR_OPEN at 3.2 Mbaud).
+#[test]
+fn the_baud_switch_works_over_the_engine_at_both_ends_of_the_wait() {
+    for settle_us in [2_000, 10_000] {
+        let patch = fake::patch_file(300, 3, 0x000a, 0x0201, 0x0002);
+        let mut nvm = fake::nvm_set();
+        let config = Config { reply_timeout_ms: 1_000, baud_settle_us: settle_us, ..Config::default() };
+        let (uart, chip, f) = wired(|io| io);
+        let mut s = Startup::new(uart, config);
+        run(&mut s, &patch, &mut nvm).unwrap();
+        assert!(!s.baud_answered_early());
+        assert_eq!(chip.borrow().lost, 0);
+        assert!(f.borrow().rts_ready());
+    }
+}
+
+/// A controller that answers the baud command at once, at 115200 and
+/// whatever our RTS says: the answer reaches the engine during the settle,
+/// the start-up reads it there (Linux's receive path runs with
+/// QCA_DROP_VENDOR_EVENT set from before the command), and the line change
+/// that follows loses nothing.
+#[test]
+fn an_answer_during_the_settle_is_read_before_the_line_change() {
+    let patch = fake::patch_file(300, 3, 0x000a, 0x0201, 0x0002);
+    let mut nvm = fake::nvm_set();
+    let config = Config { reply_timeout_ms: 1_000, ..Config::default() };
+    let knobs = Knobs { baud_reply_at_old_speed: true, ignores_host_rts: true, ..Knobs::default() };
+    let (uart, chip, _) = wired_with(knobs, |io| io);
+    let mut s = Startup::new(uart, config);
+    run(&mut s, &patch, &mut nvm).unwrap();
+    assert!(s.baud_answered_early());
+    assert_eq!(chip.borrow().lost, 0);
+    let c = s.port().port.counters();
+    assert_eq!((c.framing, c.dropped, c.overrun), (0, 0, 0));
 }

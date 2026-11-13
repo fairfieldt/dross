@@ -11,9 +11,12 @@
 //! 2. `qca_read_soc_version`: vendor command `0xFC00` `[0x19]`, answered by a vendor event.
 //! 3. The caller supplies the files named after the ROM version (`qca_uart_setup` names).
 //! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off (RTS not ready), `01 48 FC 01 11`, wait until
-//!    sent, 1-10 ms (Dross 10), 3.2 Mbaud, flow on, then up to 100 ms for the controller's vendor
-//!    event at the new speed; every event in that window is dropped. The controller's answer
-//!    waits for RTS, so it leaves at whatever rate the controller's UART has reached by then.
+//!    sent, 1-10 ms ([`Config::baud_settle_us`], default 10 ms), 3.2 Mbaud, flow on, then up to
+//!    100 ms for the controller's vendor event at the new speed. Linux sets
+//!    `QCA_DROP_VENDOR_EVENT` before the command goes and its receive path runs throughout, so
+//!    every event from the command on is dropped and the first vendor event ends the wait, even
+//!    one that arrives before the host has changed rate (`hci_qca.c:1499-1503`, `:1197-1215`,
+//!    `:1536-1545`). Dross reads the port during the settle too, for the same reason.
 //! 5. `qca_uart_setup`: the patch in segments (`qca_download_firmware`), 10 ms, the NVM file in
 //!    segments, every one answered, then `HCI_Reset`.
 //!
@@ -41,15 +44,18 @@ pub const TX_EMPTY_TIMEOUT_MS: u64 = 100;
 pub const POWER_ON_SETTLE_MS: u64 = 100;
 /// After the power-off pulse: Linux `usleep_range(1000, 10000)`; Dross takes the upper end.
 pub const POWER_OFF_SETTLE_MS: u64 = 10;
-/// After the baud command has left, with RTS held not ready: Linux `usleep_range(1000, 10000)`
-/// (`qca_set_baudrate`, hci_qca.c:1351-1365), then two `set_termios` before RTS is ready again
-/// (`host_set_baudrate`, then flow on: :1515, :1526). Dross takes the upper end. The controller
-/// can only answer once RTS is ready, at the rate its UART runs then: with 2 ms (bt-stage3-7)
-/// 16 bytes came in at 3.2 Mbaud with a framing error and a break, and no vendor event; a reply
-/// leaving at 115200 would look like that, though the bytes were not printed to prove it
-/// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-7).
-/// Being at the new rate early buys nothing: nothing can arrive before RTS is ready.
-pub const BAUD_SETTLE_MS: u64 = 10;
+/// Default wait, in microseconds, after the baud command has left, with RTS held not ready:
+/// Linux `usleep_range(1000, 10000)` (`qca_set_baudrate`, hci_qca.c:1351-1365), then two
+/// `set_termios` before RTS is ready again (`host_set_baudrate`, then flow on: :1515, :1526).
+/// An hrtimer range sleep is programmed for its upper end and ends earlier only if another
+/// interrupt runs the timer queue after the lower end (kernel/time/timer.c:2802-2814,
+/// hrtimer.c:527, :1752), so on an idle CPU Linux waits close to 10 ms. Neither end worked on
+/// the phone: 2 ms brought bytes with a framing error and a break and no vendor event
+/// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-7); 10 ms (11.9 ms from the send to
+/// the switch) brought nothing (bt-stage3-boot-8).
+pub const BAUD_SETTLE_US: u64 = 10_000;
+/// The range Linux's `usleep_range(1000, 10000)` allows.
+pub const BAUD_SETTLE_RANGE_US: core::ops::RangeInclusive<u64> = 1_000..=10_000;
 /// `wait_for_completion_timeout(&qca->drop_ev_comp, msecs_to_jiffies(100))`.
 pub const BAUD_REPLY_TIMEOUT_MS: u64 = 100;
 /// `msleep(10)` between patch and NVM.
@@ -67,11 +73,19 @@ pub struct Config {
     pub patch_product: u16,
     /// Patch version the patch header must carry, if any.
     pub patch_version: Option<u16>,
+    /// Wait after the baud command has left, in microseconds, within
+    /// [`BAUD_SETTLE_RANGE_US`]. Default [`BAUD_SETTLE_US`].
+    pub baud_settle_us: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { reply_timeout_ms: HCI_INIT_TIMEOUT_MS, patch_product: 0x000a, patch_version: None }
+        Self {
+            reply_timeout_ms: HCI_INIT_TIMEOUT_MS,
+            patch_product: 0x000a,
+            patch_version: None,
+            baud_settle_us: BAUD_SETTLE_US,
+        }
     }
 }
 
@@ -112,6 +126,8 @@ pub enum Error<E> {
     ResetStatus(u8),
     /// Files supplied when the start-up was not asking for them.
     Unexpected,
+    /// [`Config::baud_settle_us`] outside [`BAUD_SETTLE_RANGE_US`].
+    Config,
     /// A queue or frame error from the link; does not happen with the sizes used here.
     Link(Stage),
 }
@@ -212,7 +228,7 @@ enum State {
     Files,
     BaudStart,
     BaudDrain { deadline: u64 },
-    BaudSettle { until: u64 },
+    BaudSettle { until_us: u64 },
     BaudReply { deadline: u64 },
     Patch,
     NvmPause { until: u64 },
@@ -235,6 +251,8 @@ pub struct Startup<'a, P> {
     awaiting: Option<(usize, u64)>,
     counts: [u32; 3],
     events_dropped: u32,
+    /// A vendor event came between the baud command and the host's line change.
+    baud_answered_early: bool,
     timings: Timings,
 }
 
@@ -253,6 +271,7 @@ impl<'a, P: Port> Startup<'a, P> {
             awaiting: None,
             counts: [0; 3],
             events_dropped: 0,
+            baud_answered_early: false,
             timings: Timings::default(),
         }
     }
@@ -272,6 +291,11 @@ impl<'a, P: Port> Startup<'a, P> {
 
     pub fn version(&self) -> Option<SocVersion> {
         self.version
+    }
+
+    /// The baud command's answer came before the host changed rate (held RTS notwithstanding).
+    pub fn baud_answered_early(&self) -> bool {
+        self.baud_answered_early
     }
 
     pub fn report(&self) -> Option<Report> {
@@ -303,6 +327,10 @@ impl<'a, P: Port> Startup<'a, P> {
             rom_build: v.rom_ver,
             patch_version: self.config.patch_version,
         };
+        if !BAUD_SETTLE_RANGE_US.contains(&self.config.baud_settle_us) {
+            self.state = State::Failed;
+            return Err(Error::Config);
+        }
         let header = tlv::check_patch(patch, &expect).map_err(|e| {
             self.state = State::Failed;
             Error::Patch(e)
@@ -345,6 +373,26 @@ impl<'a, P: Port> Startup<'a, P> {
 
     fn wait(&self, until: u64) -> Step {
         Step::Wait(self.link.deadline().map_or(until, |d| d.min(until)))
+    }
+
+    /// `qca_recv_event` with `QCA_DROP_VENDOR_EVENT` set, between the baud command and the line
+    /// change: every event is dropped; a vendor event completes the wait.
+    fn baud_listen(&mut self) -> Result<(), Error<P::Error>> {
+        while let Some(e) = next_event(&mut self.link, Stage::Baud)? {
+            self.events_dropped += 1;
+            if e.code == HCI_EV_VENDOR {
+                self.baud_answered_early = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_patch(&mut self, now: u64) -> Result<Step, Error<P::Error>> {
+        self.timings.baud = self.elapsed(now);
+        let (patch, header) = self.patch.ok_or(Error::Unexpected)?;
+        self.segments = Some(tlv::segments(patch, header.download_mode));
+        self.state = State::Patch;
+        Ok(Step::Busy)
     }
 
     fn advance(&mut self) -> Result<Step, Error<P::Error>> {
@@ -425,36 +473,43 @@ impl<'a, P: Port> Startup<'a, P> {
                 Ok(Step::Busy)
             }
             State::BaudDrain { deadline } => {
-                if !drained(&mut self.link, Stage::Baud, now, deadline)? {
+                let done = drained(&mut self.link, Stage::Baud, now, deadline)?;
+                self.baud_listen()?;
+                if !done {
                     return Ok(Step::Wait(now + 1));
                 }
-                self.state = State::BaudSettle { until: now + BAUD_SETTLE_MS };
+                let until_us = self.link.port().now_us() + self.config.baud_settle_us;
+                self.state = State::BaudSettle { until_us };
                 Ok(Step::Busy)
             }
-            State::BaudSettle { until } => {
-                if now < until {
-                    return Ok(Step::Wait(until));
+            State::BaudSettle { until_us } => {
+                self.baud_listen()?;
+                if self.link.port().now_us() < until_us {
+                    // The millisecond it ends in: the caller may step again before it is over.
+                    return Ok(Step::Wait(until_us / 1000));
                 }
                 // host_set_baudrate, then flow control on: one line change here.
                 self.set_line(Line::Run3200000Flow)?;
                 self.state = State::BaudReply { deadline: now + BAUD_REPLY_TIMEOUT_MS };
                 Ok(Step::Busy)
             }
-            State::BaudReply { deadline } => match next_event(&mut self.link, Stage::Baud)? {
-                Some(e) => {
-                    // QCA_DROP_VENDOR_EVENT: every event is dropped; a vendor event ends the wait.
-                    self.events_dropped += 1;
-                    if e.code == HCI_EV_VENDOR {
-                        self.timings.baud = self.elapsed(now);
-                        let (patch, header) = self.patch.ok_or(Error::Unexpected)?;
-                        self.segments = Some(tlv::segments(patch, header.download_mode));
-                        self.state = State::Patch;
-                    }
-                    Ok(Step::Busy)
+            State::BaudReply { deadline } => {
+                if self.baud_answered_early {
+                    return self.start_patch(now);
                 }
-                None if now >= deadline => Err(Error::Timeout(Stage::Baud)),
-                None => Ok(self.wait(deadline)),
-            },
+                match next_event(&mut self.link, Stage::Baud)? {
+                    Some(e) => {
+                        // QCA_DROP_VENDOR_EVENT: every event is dropped; a vendor event ends the wait.
+                        self.events_dropped += 1;
+                        if e.code == HCI_EV_VENDOR {
+                            return self.start_patch(now);
+                        }
+                        Ok(Step::Busy)
+                    }
+                    None if now >= deadline => Err(Error::Timeout(Stage::Baud)),
+                    None => Ok(self.wait(deadline)),
+                }
+            }
             State::Patch => {
                 if let Some(step) = self.download(now, Stage::Patch)? {
                     return Ok(step);

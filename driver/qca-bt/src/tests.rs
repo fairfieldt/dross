@@ -391,15 +391,17 @@ fn startup_whole_sequence() {
     let on = port.lines[4].0 - port.lines[2].0;
     assert!(on >= 100_000, "{on}");
     // The baud command left at 115200 with flow off (RTS not ready); 3.2 Mbaud with flow came
-    // BAUD_SETTLE_MS (Linux's upper bound, 10 ms) after it had left, plus at most one 1 ms poll
-    // of the transmitter (the fake's millisecond clock).
+    // BAUD_SETTLE_US (Linux's upper bound, 10 ms) after it had left, on the microsecond clock.
     let frame = vendor::baud_frame(17);
     let baud: Vec<_> = port.sent.iter().filter(|&&(_, l, _)| l == Line::Init115200NoFlow).skip(1).collect();
     assert_eq!(baud.iter().map(|&&(_, _, b)| b).collect::<Vec<_>>(), frame);
     let left = baud[0].0 + 5 * 87;
     let gap = port.lines[6].0 - left;
-    assert!((startup::BAUD_SETTLE_MS * 1000 - 1000..=startup::BAUD_SETTLE_MS * 1000 + 1000).contains(&gap), "{gap}");
+    assert!((startup::BAUD_SETTLE_US..=startup::BAUD_SETTLE_US + 50).contains(&gap), "{gap}");
     assert_eq!(chip.lost, 0, "the baud reply came at 3.2 Mbaud");
+    // Held for RTS, it arrived after the line change.
+    let reply_at = port.received.iter().find(|r| r.1 == Line::Run3200000Flow).unwrap().0;
+    assert!(reply_at >= port.lines[6].0);
 
     let cmds: Vec<(u16, Vec<u8>, bool)> = chip.commands().map(|(o, p, r)| (o, p.to_vec(), r)).collect();
     assert_eq!(cmds[0], (0xFC00, vec![0x19], true));
@@ -601,13 +603,13 @@ fn bad_tlv_lengths() {
     assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48));
 }
 
-/// The baud command's answer waits for the host's RTS and leaves at the rate the chip's UART
-/// runs then. RTS ready again 2 ms after the command (bt-stage3-7's settle) reaches a chip still
-/// at 115200 here (its switch takes 5 ms in this fake): the answer is lost at 3.2 Mbaud. At
-/// BAUD_SETTLE_MS, Linux's 10 ms bound, the chip has switched and the answer arrives whole.
+/// The baud command's answer leaves at the new rate once the chip has switched (5 ms in this
+/// fake) and the host's RTS is ready. RTS ready 2 ms after the command (bt-stage3-7's settle)
+/// comes before the chip's switch: the answer still arrives, at 3.2 Mbaud, when the chip is
+/// ready. At 10 ms it is waiting and arrives at once.
 #[test]
-fn the_baud_answer_leaves_at_the_rate_the_chip_has_when_rts_is_ready() {
-    for (settle_us, arrives) in [(2_000, false), (startup::BAUD_SETTLE_MS * 1000, true)] {
+fn the_baud_answer_leaves_at_the_new_rate_once_switched_and_rts_is_ready() {
+    for settle_us in [2_000, startup::BAUD_SETTLE_US] {
         let mut p = FakePort::new(Knobs::default());
         p.set_line(Line::Init115200NoFlow).unwrap();
         p.send(&[0xFC]).unwrap();
@@ -618,36 +620,81 @@ fn the_baud_answer_leaves_at_the_rate_the_chip_has_when_rts_is_ready() {
         let left = p.now_us() + 5 * 87;
         p.send(&vendor::baud_frame(17)).unwrap();
         p.advance_to_us(left + settle_us);
-        assert!(p.chip.waiting() > 0, "the answer waits for RTS");
+        assert!(p.chip.waiting() > 0, "the answer waits for the switch and RTS");
         p.set_line(Line::Run3200000Flow).unwrap();
-        p.advance_to_us(left + settle_us + 1_000);
+        p.advance_to_us(left + 6_000);
+        p.advance_to_us(p.now_us() + 100);
         let mut buf = [0; 16];
         let n = p.recv(&mut buf).unwrap();
         assert_eq!((p.busy_line_changes, p.chip.confused), (0, false));
-        if arrives {
-            assert_eq!(buf[..n], [h4::EVENT, vendor::HCI_EV_VENDOR, 2, 0x00, vendor::EDL_SET_BAUDRATE_RSP_EVT]);
-            assert_eq!(p.chip.lost, 0);
-        } else {
-            assert_eq!((n, p.chip.lost), (0, 5), "sent at 115200, heard at 3.2 Mbaud");
-        }
-        p.advance_to_us(left + 20_000);
+        assert_eq!(buf[..n], [h4::EVENT, vendor::HCI_EV_VENDOR, 2, 0x00, vendor::EDL_SET_BAUDRATE_RSP_EVT]);
+        assert_eq!(p.chip.lost, 0);
         assert_eq!(p.chip.baud(), 3_200_000);
     }
 }
 
-/// A chip whose UART takes longer than BAUD_SETTLE_MS to switch answers at 115200 into the
-/// host's 3.2 Mbaud: the start-up stops at the baud switch, as bt-stage3-7 did with 2 ms.
+/// The settle is a start-up setting in microseconds, within Linux's 1-10 ms. Both ends reach
+/// HCI ready against the fake, each with its own gap from the command's last bit to 3.2 Mbaud.
 #[test]
-fn a_chip_slower_than_the_settle_fails_the_baud_switch() {
+fn the_baud_settle_is_configurable_within_linux_range() {
+    for settle_us in [2_000, 10_000] {
+        let mut nvm = fake::nvm_set();
+        let f = patch(500, 3);
+        let config = Config { baud_settle_us: settle_us, ..Config::default() };
+        let (r, mut link) = start(Knobs::default(), config, &f, &mut nvm);
+        r.unwrap();
+        let port = link.port();
+        let baud = port.sent.iter().find(|&&(_, l, b)| l == Line::Init115200NoFlow && b == 0x01).unwrap().0;
+        let switch = port.lines.iter().find(|&&(_, l)| l == Line::Run3200000Flow).unwrap().0;
+        let gap = switch - (baud + 5 * 87);
+        assert!((settle_us..=settle_us + 50).contains(&gap), "{settle_us}: {gap}");
+    }
+    for settle_us in [999, 10_001] {
+        let mut nvm = fake::nvm_set();
+        let f = patch(500, 3);
+        let config = Config { baud_settle_us: settle_us, ..Config::default() };
+        let (r, mut link) = start(Knobs::default(), config, &f, &mut nvm);
+        assert_eq!(r.unwrap_err(), Error::Config);
+        assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48), "refused before the command");
+    }
+}
+
+/// A controller that answers the baud command at once and at the old rate, ignoring the host's
+/// RTS: the answer arrives during the settle. Linux's receive path runs then with
+/// QCA_DROP_VENDOR_EVENT already set, so that vendor event completes the wait
+/// (hci_qca.c:1499-1503, :1197-1211); the start-up reads it during the settle, changes rate as
+/// usual and goes on without waiting for another.
+#[test]
+fn a_vendor_event_before_the_line_change_completes_the_baud_wait() {
     let mut nvm = fake::nvm_set();
     let f = patch(500, 3);
-    let knobs = Knobs { baud_switch_us: startup::BAUD_SETTLE_MS * 1000 + 2_000, ..Knobs::default() };
+    let knobs = Knobs { baud_reply_at_old_speed: true, ignores_host_rts: true, ..Knobs::default() };
+    let mut s = Startup::new(FakePort::new(knobs), Config::default());
+    let r = fake::run(&mut s, &f, &mut nvm).unwrap();
+    assert!(s.baud_answered_early());
+    let port = s.port();
+    let switch = port.lines.iter().find(|&&(_, l)| l == Line::Run3200000Flow).unwrap().0;
+    let early: Vec<_> = port.received.iter().filter(|r| r.1 == Line::Init115200NoFlow && r.0 < switch).collect();
+    assert_eq!(early.iter().map(|r| r.2).sum::<usize>(), 5, "{:?}", port.received);
+    assert_eq!(port.chip.lost, 0);
+    // The patch followed the line change without a 100 ms wait.
+    let first_patch = port.sent.iter().find(|&&(t, l, _)| l == Line::Run3200000Flow && t >= switch).unwrap().0;
+    assert!(first_patch - switch < 1_000, "{}", first_patch - switch);
+    assert!(r.events_dropped >= 1);
+}
+
+/// A controller still switching after the settle and the 100 ms reply window: start-up stops at
+/// the baud switch, as Linux's wait_for_completion_timeout does (hci_qca.c:1536-1542).
+#[test]
+fn a_chip_that_switches_after_the_reply_window_fails_the_baud_switch() {
+    let mut nvm = fake::nvm_set();
+    let f = patch(500, 3);
+    let knobs = Knobs { baud_switch_us: startup::BAUD_SETTLE_US + 120_000, ..Knobs::default() };
     let (r, mut link) = start(knobs, Config::default(), &f, &mut nvm);
     assert_eq!(r.unwrap_err(), Error::Timeout(Stage::Baud));
     let chip = &link.port().chip;
-    assert_eq!(chip.lost, 5);
-    assert_eq!(chip.baud(), 3_200_000);
     assert!(chip.patch.is_empty());
+    assert!(chip.waiting() > 0, "its answer not yet sent");
 }
 
 #[test]
