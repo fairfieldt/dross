@@ -100,9 +100,28 @@ pub fn kmsg_line(record: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// How long after Run/Stop a side check (`ufs-check`) waits for the host to open the console before it runs anyway.
+pub const SIDE_CHECK_FALLBACK_MS: u64 = 4000;
+
+/// A side check runs once, after the console is up: when the host has opened it, so its lines stream live, or, if the
+/// host never opens it, `SIDE_CHECK_FALLBACK_MS` after Run/Stop, so the lines are at least in the kernel log.
+/// Never before Run/Stop: with the check before the console, a failure in the check would leave no output at all.
+pub fn side_check_due(done: bool, running: bool, opened: bool, since_running_ms: u64) -> bool {
+    !done && running && (opened || since_running_ms >= SIDE_CHECK_FALLBACK_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_side_check_waits_for_the_console_and_runs_once() {
+        assert!(!side_check_due(false, false, false, 10_000), "not before Run/Stop");
+        assert!(!side_check_due(false, true, false, 100), "not before the host or the fallback");
+        assert!(side_check_due(false, true, true, 100), "as soon as the host opens the console");
+        assert!(side_check_due(false, true, false, SIDE_CHECK_FALLBACK_MS), "or at the fallback");
+        assert!(!side_check_due(true, true, true, 10_000), "once");
+    }
 
     #[test]
     fn kernel_records_read_as_dmesg_lines() {

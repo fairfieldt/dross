@@ -235,3 +235,31 @@ fn second_modem_port_opens_and_is_answered_on_its_own_port() {
     s.sent(p.ticket).unwrap();
     assert!(s.drained());
 }
+/// The OnePlus 6T modem's first RW_IOVEC (results/oneplus-6t/port-20261112/console-8.log): one entry, sector 2,
+/// region-relative address 0x400, 0xffe sectors, a read that ends exactly at the 2 MiB modemst1 image and buffer.
+/// The model and geometry admit it, and it moves the whole range through the shared memory in 64 KiB pieces.
+#[test]
+fn the_6t_modem_first_read_of_modemst1_is_admitted_end_to_end() {
+    let mut s = Service::new(
+        Geometry::new(0x90001000).unwrap(),
+        Images::new(core::array::from_fn(|i| (0..2 << 20).map(|b| (b / 512 + i) as u8).collect())).unwrap(),
+    )
+    .unwrap();
+    s.bind(0).unwrap();
+    let mut r = Ram::new();
+    let c = caller(&mut s, &mut r);
+    let mut entry = vec![1];
+    for n in [2u32, 0x400, 0xffe] {
+        entry.extend(n.to_le_bytes())
+    }
+    let b = req(2, 3, &[(1, &c.to_le_bytes()), (2, &[0]), (3, &entry), (4, &[1])]);
+    let reply = execute(&mut s, &mut r, &b);
+    let m = Message::parse(&reply).unwrap();
+    assert_eq!(m.required(2).unwrap()[..4], [0, 0, 0, 0], "a success result");
+    for sector in [2usize, 3, 0x7ff, 0xfff] {
+        assert!(r.data[sector * 512..(sector + 1) * 512].iter().all(|&b| b == sector as u8), "sector {sector:#x}");
+    }
+    let writes: Vec<_> = r.ops.iter().filter(|o| o.0).collect();
+    assert_eq!(writes.len(), 32);
+    assert_eq!(*writes.last().unwrap(), &(true, 0x1f0400, 0xfc00));
+}
