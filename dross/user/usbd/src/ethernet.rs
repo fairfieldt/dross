@@ -32,7 +32,23 @@ pub(crate) struct Network {
     resumed_rx: bool,
     resumed_tx: bool,
     resumed_notify: bool,
+    stats: Stats,
 }
+
+/// Five-second traffic counters and the longest pause between services, logged while there
+/// is traffic or a stall. One RX transfer is in flight at a time, so a pause is a receive stall.
+#[derive(Default)]
+struct Stats {
+    since: u64,
+    last_poll: u64,
+    max_gap: u64,
+    rx: u64,
+    tx: u64,
+    dropped_full: u64,
+    dropped_length: u64,
+}
+const REPORT_NS: u64 = 5_000_000_000;
+const STALL_NS: u64 = 250_000_000;
 
 fn context(x: &Xhci, slot: u8, endpoint: u8) -> (u8, u64) {
     let Some(c) = x.contexts.get(slot as usize).and_then(|c| c.as_ref()) else {
@@ -248,6 +264,7 @@ impl Xhci {
             resumed_rx: false,
             resumed_tx: false,
             resumed_notify: false,
+            stats: Stats::default(),
         };
         n.received.push_back(
             encode(Packet::Info(Info {
@@ -471,7 +488,13 @@ impl Network {
         }
         if dci == self.rx.dci {
             if let Some(len) = 2048usize.checked_sub((ev[2] & 0xff_ffff) as usize) {
+                if !(14..=1514).contains(&len) {
+                    self.stats.dropped_length += 1;
+                } else if self.received.len() >= 32 {
+                    self.stats.dropped_full += 1;
+                }
                 if (14..=1514).contains(&len) && self.received.len() < 32 {
+                    self.stats.rx += 1;
                     if self.resumed_rx {
                         println!(
                             "CDC-ECM PM slot {}: first RX after resume, {len} bytes",
@@ -533,6 +556,7 @@ impl Network {
         if !self.alive || self.paused {
             return;
         }
+        self.report(sys::clock());
         while let Some(packet) = self.received.front() {
             match sys::channel_write(self.channel, packet, &[]) {
                 Ok(()) => {
@@ -600,7 +624,31 @@ impl Network {
                     at
                 });
                 x.doorbell(self.slot, self.tx.dci);
+                self.stats.tx += 1;
             }
+        }
+    }
+
+    fn report(&mut self, now: u64) {
+        let s = &mut self.stats;
+        if s.since == 0 {
+            (s.since, s.last_poll) = (now, now);
+        }
+        let gap = now.saturating_sub(s.last_poll);
+        s.last_poll = now;
+        s.max_gap = s.max_gap.max(gap);
+        if gap > STALL_NS {
+            println!("CDC-ECM slot {}: not serviced for {} ms", self.slot, gap / 1_000_000);
+        }
+        if now.saturating_sub(s.since) >= REPORT_NS {
+            if s.rx + s.tx + s.dropped_full + s.dropped_length != 0 {
+                println!(
+                    "CDC-ECM slot {}: {} ms: rx {} tx {} dropped full {} length {} max-gap {} ms",
+                    self.slot, now.saturating_sub(s.since) / 1_000_000, s.rx, s.tx,
+                    s.dropped_full, s.dropped_length, s.max_gap / 1_000_000
+                );
+            }
+            *s = Stats { since: now, last_poll: now, ..Stats::default() };
         }
     }
 }

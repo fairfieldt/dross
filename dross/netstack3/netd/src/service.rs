@@ -878,7 +878,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             }
             batch.clear();
             crate::query::refresh_all(&mut daemon);
-            deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
+            deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX).min(nic.deadline());
             if let Some(manager) = &manager {
                 deadline = deadline.min(manager.deadline());
             }
