@@ -4,7 +4,15 @@ import struct
 import sys
 import unittest
 import ans_qualify_filtered as m
-DTB=None
+import hashlib
+import os
+
+HERE = Path(__file__).resolve().parent
+# The pinned J413 DTB from a host-setup.py build (or DROSS_J413_DTB); used only if it hashes to m.DTB.
+CANDIDATES = [os.environ.get('DROSS_J413_DTB'), HERE.parents[1] / 'target/independent-tools/t8112-j413.dtb',
+              HERE.parents[2] / 'target/apple-m2/t8112-j413.dtb']
+DTB = next((data for data in (Path(c).read_bytes() for c in CANDIDATES if c and Path(c).is_file())
+            if hashlib.sha256(data).hexdigest() == m.DTB), None)
 
 def cells(*v):return struct.pack('<'+'I'*len(v),*v).hex()
 def regs(*v):return b''.join(struct.pack('<QQ',*r) for r in v).hex()
@@ -24,6 +32,11 @@ def fixture():
       'nodes':nodes,'claimed_snapshot_sha256':'a'*64}
 
 class Qualifier(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if DTB is None:
+            raise unittest.SkipTest('needs the pinned J413 DTB (host-setup.py output, or DROSS_J413_DTB)')
+
     def test_source_roles_and_extent_intersections_are_not_live_admission(self):
         r=m.qualify(fixture(),DTB)
         self.assertEqual(r['roles']['nvme'],(0x27bcc0000,0x60000))
