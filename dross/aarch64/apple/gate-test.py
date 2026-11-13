@@ -7,6 +7,8 @@ desktop). Each case RAM-loads it through the installed proxy with ram_payload_cl
              SSH; the watchdog then brings hallow back, and this claims the gate
   claimed    this claims the gate as its ports appear: they stay, the proxy answers, and it is the v4 build; the
              watchdog then brings hallow back, claimed again
+  chained    with --chained-boot: RAM-boots that boot.bin itself (the bytes DROSSBOOT is to get; chained marker,
+             no gate) and checks the desktop over SSH, then restarts it over SSH and claims the gate
 Read-only on the internal SSD. Under a hallow lease. Usage: gate-test.py --payload P --chain-tools T --out DIR
 """
 import argparse
@@ -118,11 +120,30 @@ def claimed(args, out, proxyclient):
     return record
 
 
+def chained(args, out, proxyclient):
+    record = {'case': 'chained', 'boot_bin_sha256': hashlib.sha256(args.chained_boot.read_bytes()).hexdigest()}
+    armed = dispatch(args.tools, args.chained_boot, out)
+    for _ in range(30):
+        result = ssh('cat /proc/uptime; uname -a; /usr/bin/kmsg /tmp/gate-k.log; grep -a -m2 -i "watchdog:" /tmp/gate-k.log')
+        if result is not None and result.returncode == 0:
+            record['ssh_seconds'] = round(time.monotonic() - armed, 2)
+            record['ssh'] = result.stdout.decode(errors='replace')
+            break
+        time.sleep(2)
+    if 'ssh_seconds' in record:
+        ssh('reboot', timeout=20)
+        record['restart_requested_seconds'] = round(time.monotonic() - armed, 2)
+    recover(record, proxyclient, armed)
+    record['passed'] = 'ssh_seconds' in record
+    return record
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--tools', type=Path, default=ROOT / 'target/independent-tools', help='dispatching host tools')
     p.add_argument('--chain-tools', type=Path, required=True, help='the v4 chainloading build in PAYLOAD')
     p.add_argument('--payload', type=Path, required=True)
+    p.add_argument('--chained-boot', type=Path, help='a chained boot.bin to RAM-boot as a third case')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     if args.out.exists() or 'results' not in args.out.parts:
@@ -132,7 +153,8 @@ def main():
     args.out.mkdir(parents=True)
     ensure_proxy(proxyclient)
     summary = []
-    for name, case in (('unclaimed', unclaimed), ('claimed', claimed)):
+    cases = [('unclaimed', unclaimed), ('claimed', claimed)] + ([('chained', chained)] if args.chained_boot else [])
+    for name, case in cases:
         out = args.out / name
         out.mkdir()
         try:
@@ -145,7 +167,7 @@ def main():
         if 'stopped' in record:
             break
     (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, default=str) + '\n')
-    sys.exit(0 if all(r.get('passed') for r in summary) and len(summary) == 2 else 1)
+    sys.exit(0 if all(r.get('passed') for r in summary) and len(summary) == len(cases) else 1)
 
 
 if __name__ == '__main__':
