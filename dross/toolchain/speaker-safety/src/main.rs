@@ -26,27 +26,57 @@ fn main() {
 #[cfg(target_os = "dross")]
 fn serve(handle: dross_rt::Handle) -> ! {
     use apple_audio::feedback as fb;
+    use dross_rt::deadline::Deadline;
     let channel = unsafe { dross_rt::owned::Channel::from_raw(handle) };
-    let deadline = dross_rt::deadline::Deadline::at_monotonic_ns(dross_rt::sys::clock() + 30_000_000_000);
-    let setup = channel.receive(deadline).ok().and_then(|m| fb::decode_setup(m.bytes(), m.handle_count()).ok());
-    let Some((epoch, origin, config)) = setup else {
-        println!("speaker-model: setup refused");
-        dross_rt::sys::exit(2);
-    };
-    let mut service = match dross_speaker_model::modeled_service(config, epoch, origin) {
-        Ok(s) => s,
-        Err(e) => {
-            println!("speaker-model: model unavailable {e:?}");
-            dross_rt::sys::exit(3);
-        }
-    };
-    println!("speaker-model: serving epoch {epoch}, amp gains {:?} mB", config.amp_gain_mb());
+    // One protection epoch at a time. The owner's setup starts one, always from
+    // the upstream warm-start estimate; when the owner stops answering (it
+    // stopped or was restarted), the epoch ends and its next setup starts another.
+    let mut current = None;
     let mut served = 0u64;
     loop {
-        if let Err(e) = service.serve_one(&channel) {
-            println!("speaker-model: stopped after {served} decisions: {e:?}");
-            dross_rt::sys::exit(if served > 0 { 0 } else { 4 });
+        let deadline = match &current {
+            Some(s) => match fb::service::Service::deadline(s) {
+                Ok(d) => d,
+                Err(_) => u64::MAX,
+            },
+            None => dross_rt::sys::clock().saturating_add(3_600_000_000_000),
+        };
+        let message = match channel.receive(Deadline::at_monotonic_ns(deadline)) {
+            Ok(m) => m,
+            Err(dross_rt::Error::PeerClosed) => {
+                println!("speaker-model: owner channel closed after {served} decisions");
+                dross_rt::sys::exit(0);
+            }
+            Err(_) => {
+                if current.take().is_some() {
+                    println!("speaker-model: epoch ended after {served} decisions: no request in time");
+                }
+                continue;
+            }
+        };
+        if let Ok((epoch, origin, config)) = fb::decode_setup(message.bytes(), message.handle_count()) {
+            match dross_speaker_model::modeled_service(config, epoch, origin) {
+                Ok(s) => {
+                    println!("speaker-model: serving epoch {epoch}, amp gains {:?} mB", config.amp_gain_mb());
+                    current = Some(s);
+                    served = 0;
+                }
+                Err(e) => {
+                    println!("speaker-model: model unavailable {e:?}");
+                    current = None;
+                }
+            }
+            continue;
         }
-        served += 1;
+        // A request with no epoch (a stopped owner's last one) is dropped unanswered.
+        if let Some(s) = current.as_mut() {
+            match s.serve_message(&channel, message) {
+                Ok(()) => served += 1,
+                Err(e) => {
+                    println!("speaker-model: epoch stopped after {served} decisions: {e:?}");
+                    current = None;
+                }
+            }
+        }
     }
 }
