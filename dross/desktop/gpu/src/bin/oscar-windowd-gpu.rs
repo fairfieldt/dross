@@ -35,7 +35,15 @@ fn main() {
         assert!(b.handle("scanout").is_none(), "TU currently presents through the firmware display capability");
     }
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
-    dross_native_vulkan::initialize(&b).expect("native compositor GPU connection");
+    if let Err(error) = dross_native_vulkan::initialize(&b) {
+        #[cfg(feature = "turnip")]
+        {
+            hand_back(&b);
+            hold_uncertain(format_args!("GPU initialization failed: {error}"));
+        }
+        #[cfg(not(feature = "turnip"))]
+        panic!("native compositor GPU connection: {error}");
+    }
     let width = b
         .value_u64("width")
         .and_then(|v| u32::try_from(v).ok())
@@ -63,7 +71,10 @@ fn main() {
         Err(e) => {
             eprintln!("windowd graphics: {e:#}");
             #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
-            hold_uncertain("renderer initialization failed");
+            {
+                hand_back(&b);
+                hold_uncertain("renderer initialization failed");
+            }
             #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
             std::process::exit(1);
         }
@@ -181,6 +192,30 @@ fn main() {
         }
     }
     std::process::exit(code);
+}
+
+/// Before the window protocol starts: give the session back the window server's own handles (display, seat,
+/// control, clients) on `fallback`, so it can start the CPU window server with them. The GPU and everything this
+/// process may have left it holding stay here.
+#[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+fn hand_back(b: &dross_rt::bootstrap::Bootstrap) {
+    let Some(fallback) = b.handle("fallback") else { return };
+    let mut text = String::from("FALLBACK");
+    let mut handles = Vec::new();
+    for (name, handle) in &b.handles {
+        let window = matches!(name.as_str(), "display" | "input" | "control" | "launcher" | "status" | "power" | "scanout")
+            || name.starts_with("client/");
+        // A message carries at most 64 handles (dross_abi::MSG_HANDLES) and the session reads 512 bytes.
+        if window && handles.len() < 64 && text.len() + name.len() < 500 {
+            text.push('\n');
+            text.push_str(name);
+            handles.push(*handle);
+        }
+    }
+    match dross_rt::sys::channel_write(fallback, text.as_bytes(), &handles) {
+        Ok(()) => dross_rt::sys::log("windowd: window handles handed back for the CPU window server\n"),
+        Err(_) => dross_rt::sys::log("windowd: window handles could not be handed back\n"),
+    }
 }
 
 #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]

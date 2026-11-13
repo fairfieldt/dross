@@ -52,7 +52,11 @@ fn main(bootstrap: Handle) -> i32 {
     // x86 uses the native static RADV compositor, and M2 (`windowd=native`) the
     // native static Honeykrisp one. Other architectures retain their supported
     // platform adapter and the same window capabilities.
-    let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
+    let windowd = if let (Some(image), true) =
+        (b.handle("module/oscar-windowd-gpu"), b.handle(PHONE_GPU_OWNER).is_some())
+    {
+        phone_gpu_windowd(&b, image, wb)
+    } else if let Some(image) = b.handle("module/oscar-windowd-gpu") {
         let native = cfg!(target_arch = "x86_64") || b.value("windowd") == Some("native");
         let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
         let process = if native {
@@ -164,6 +168,115 @@ fn main(bootstrap: Handle) -> i32 {
     );
     acknowledge(&b, code as i64);
     code
+}
+
+/// The phone's GPU owner grants (driver/adreno630, the 6's gpu-compositor-1 grant line): the session passes them
+/// to the native Turnip window server it starts, and holds none itself.
+const PHONE_GPU_OWNER: &str = "resource/qcom-gpu-power";
+const PHONE_GPU_HANDLES: &[&str] = &[
+    "resource/qcom-gpu-power",
+    "resource/qcom-adreno-gmu-dma",
+    "resource/qcom-adreno-gmu-regs",
+    "resource/qcom-adreno-gpu-regs",
+    "resource/qcom-adreno-pdc",
+    "resource/qcom-adreno-pdc-seq",
+    "hardware/qcom-cmd-db",
+    "resource/qcom-adreno-gpu-dma",
+    "resource/qcom-adreno-zap-auth",
+    "gmu",
+    "sqe",
+    "zap",
+];
+const PHONE_GPU_VALUES: &[&str] = &[
+    "gmu-bytes",
+    "sqe-bytes",
+    "qcom-adreno-gmu-dma-group",
+    "qcom-adreno-gmu-dma-granule",
+    "qcom-adreno-gpu-dma-group",
+    "qcom-adreno-gpu-dma-granule",
+    "qcom-adreno-chip-id",
+    "qcom-cmd-db-bytes",
+];
+/// How long the GPU window server gets to show its first frame before the session stops waiting for word from it.
+const FIRST_FRAME_MS: u64 = 30_000;
+
+/// The phone's GPU route: the Turnip window server with the GPU owner grants. If it cannot start the GPU, it hands
+/// the window server's own handles (display, seat, control, clients) back on `fallback`, keeps the GPU it may have
+/// left uncertain, and the session starts the CPU window server with them. Once it has shown a frame
+/// (`compositor-ready`), the GPU route is the session's.
+fn phone_gpu_windowd(b: &Bootstrap, image: Handle, mut wb: Builder) -> Handle {
+    // The CPU window server's values, kept for a fallback.
+    let values: alloc::vec::Vec<(&str, &str)> = [
+        "width", "height", "stride", "format", "offset", "rotation", "layout", "scale", "mobile", "boot-epoch",
+        "cutout", "wifi", "battery",
+    ]
+    .iter()
+    .filter_map(|name| b.value(name).map(|value| (*name, value)))
+    .collect();
+    for name in PHONE_GPU_HANDLES {
+        if let Some(handle) = b.handle(name) {
+            wb = wb.handle(name, handle);
+        }
+    }
+    for name in PHONE_GPU_VALUES {
+        if let Some(value) = b.value(name) {
+            wb = wb.value(name, value);
+        }
+    }
+    let (ready, ready_here) = sys::channel_create().expect("compositor ready");
+    let (fallback, fallback_here) = sys::channel_create().expect("window server fallback");
+    wb = wb.handle("compositor-ready", ready).handle("fallback", fallback);
+    let gpu = bootstrap::spawn(image, "oscar-windowd-gpu", wb, u64::MAX).expect("spawn GPU windowd");
+    let deadline = sys::after_ms(FIRST_FRAME_MS);
+    loop {
+        let mut bytes = [0u8; 512];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        if let Ok((n, _)) = sys::channel_read(ready_here, &mut bytes, &mut [], 0) {
+            if n >= 4 && &bytes[..4] == b"CPRD" {
+                dross_rt::println!("session: GPU window server showed its first frame");
+                break;
+            }
+        }
+        match sys::channel_read(fallback_here, &mut bytes, &mut handles, 0) {
+            Ok((n, count)) => {
+                let text = core::str::from_utf8(&bytes[..n]).unwrap_or("");
+                let mut names = text.lines();
+                if names.next() != Some("FALLBACK") {
+                    break;
+                }
+                let mut cb = Builder::default();
+                for (name, handle) in names.zip(handles[..count].iter()) {
+                    cb = cb.handle(name, *handle);
+                }
+                for (name, value) in &values {
+                    cb = cb.value(name, value);
+                }
+                dross_rt::println!("session: GPU window server could not start the GPU; starting the CPU window server");
+                let _ = sys::close(ready_here);
+                let _ = sys::close(fallback_here);
+                return bootstrap::spawn(
+                    b.handle("module/oscar-windowd").expect("CPU windowd image"),
+                    "oscar-windowd",
+                    cb,
+                    u64::MAX,
+                )
+                .expect("spawn windowd");
+            }
+            Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
+            Err(_) => break,
+        }
+        if sys::clock() >= deadline {
+            dross_rt::println!("session: no word from the GPU window server in {} ms; keeping it", FIRST_FRAME_MS);
+            break;
+        }
+        // A GPU window server that ended has nothing more to say.
+        if sys::process_wait(gpu, sys::after_ms(50)).is_ok() {
+            break;
+        }
+    }
+    let _ = sys::close(ready_here);
+    let _ = sys::close(fallback_here);
+    gpu
 }
 
 fn wait_controlled(b: &Bootstrap, process: Handle, lifetime: Handle, closed: &core::cell::Cell<bool>) -> Result<i64, dross_rt::Error> {

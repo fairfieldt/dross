@@ -1,0 +1,11 @@
+{
+ "about": "Adreno 630 firmware for the phone shell's GPU route, from each phone's OxygenOS 11.1.2.2 /vendor/firmware. The GMU and SQE images are the same on both phones; each phone's ZAP is its own signed image (results/oneplus-6t/port-20261112/gpu/gpu-firmware.txt, results/oneplus-6/port-20261111/graphics/compositor1-native-acceptance.json).",
+ "shared": {
+  "a630_gmu.bin": {"module": "gmu", "bytes": 32768, "sha256": "b07f90299ff2ae33948fcfd6ed67f53fbd287b5bf85ff2d43db11d4d32c1621f"},
+  "a630_sqe.fw": {"module": "sqe", "bytes": 32136, "sha256": "36298bd53ea3666413d288a3a3f5266f67fcb6db038a0a481af5869d1c17859c"}
+ },
+ "zap": {
+  "enchilada": {"bytes": 14256, "sha256": "e08cc351435812ae2e4fcdeaef4371f36a000e97f0cd598745b2fc615d94f057"},
+  "fajita": {"bytes": 14256, "sha256": "cc0ff46fa77f82152626f437ed8df4ccec68249f2ef8f761031f5b5812b67c65"}
+ }
+}

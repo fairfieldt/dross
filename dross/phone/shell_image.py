@@ -18,6 +18,12 @@ run in this checkout. The image's own key for root is --out/phone-client:
 To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
 Holding power for about 12 s resets it when it answers neither.
 
+--gpu FIRMWARE_DIR --gpu-windowd ELF adds the GPU route: the session starts the native Turnip window server
+(oscar-windowd-gpu, built for aarch64-unknown-dross against a Turnip SDK from driver/adreno630/tools/build-turnip.py)
+with the GPU owner grants and the board's firmware from gpu-firmware.json: the GMU and SQE images both phones share
+and the phone's own signed ZAP, each checked against its pin. If the GPU does not start, the GPU window server hands
+the session back its handles and the session starts the CPU window server, which the image always carries.
+
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
 
@@ -88,10 +94,39 @@ MODEM = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs
          '@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery', '@module/bdwlan=firmware/bdwlan']
 # dwc3d's SESSION_TAIL_MS: the console stops this long after the session's span.
 TAIL_MS = 11_000
+GPU_FIRMWARE = json.loads((ROOT / 'phone/gpu-firmware.json').read_text())
+# The GPU owner grants, as the 6's gpu-compositor-1 gave them to its window server
+# (results/oneplus-6/port-20261111/graphics/compositor1-native-acceptance.json); oscar-session passes them on.
+GPU = ['@resource/qcom-gpu-power=resource/qcom-gpu-power', '@resource/qcom-adreno-gmu-dma=resource/qcom-adreno-gmu-dma',
+       '@resource/qcom-adreno-gmu-regs=resource/qcom-adreno-gmu-regs',
+       '@resource/qcom-adreno-gpu-regs=resource/qcom-adreno-gpu-regs', '@resource/qcom-adreno-pdc=resource/qcom-adreno-pdc',
+       '@resource/qcom-adreno-pdc-seq=resource/qcom-adreno-pdc-seq', '@hardware/qcom-cmd-db=hardware/qcom-cmd-db',
+       '%qcom-adreno-gmu-dma-group=$qcom-adreno-gmu-dma-group',
+       '%qcom-adreno-gmu-dma-granule=$qcom-adreno-gmu-dma-granule', '%qcom-adreno-chip-id=$qcom-adreno-chip-id',
+       '%qcom-cmd-db-bytes=$qcom-cmd-db-bytes', '@resource/qcom-adreno-gpu-dma=resource/qcom-adreno-gpu-dma',
+       '%qcom-adreno-gpu-dma-group=$qcom-adreno-gpu-dma-group',
+       '%qcom-adreno-gpu-dma-granule=$qcom-adreno-gpu-dma-granule',
+       '@resource/qcom-adreno-zap-auth=resource/qcom-adreno-zap-auth',
+       '@module/gmu=gmu', '@module/sqe=sqe', '@module/zap=zap', '@module/oscar-windowd-gpu=module/oscar-windowd-gpu']
 
 
-def configuration(board, probe_ms, bluetooth=False):
-    """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
+def gpu_firmware(board, directory):
+    """The board's GPU firmware in `directory`, each file checked against its pin: (module name, path) pairs."""
+    pins = {**GPU_FIRMWARE['shared'], 'a630_zap.elf': {'module': 'zap', **GPU_FIRMWARE['zap'][board]}}
+    found = []
+    for name, pin in pins.items():
+        path = (directory / name).resolve()
+        if path.stat().st_size != pin['bytes'] or sha(path) != pin['sha256']:
+            raise SystemExit(f'{path}: not the {board} {name} gpu-firmware.json pins')
+        found.append((pin['module'], path))
+    return found
+
+
+def configuration(board, probe_ms, bluetooth=False, gpu=False):
+    """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog; with `gpu`
+    the session gets the GPU route as well as the CPU window server."""
+    gmu, sqe = (GPU_FIRMWARE['shared'][n]['bytes'] for n in ['a630_gmu.bin', 'a630_sqe.fw'])
+    gpu_grants = ' ' + ' '.join([*GPU, f'%gmu-bytes={gmu}', f'%sqe-bytes={sqe}']) if gpu else ''
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
@@ -110,6 +145,7 @@ def configuration(board, probe_ms, bluetooth=False):
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
         'channel tcp6', 'netservice netservice', *(['channel btadmin', 'channel btdone'] if bluetooth else []),
+        *(['channel usbup'] if gpu else []),
         # The service broker. Programs reach what a machine has through it: GPS finds location/control, which
         # phone-modemd registers and serves; the modem starts the first time GPS asks for it. Bluetooth's owner
         # registers on its own admin end.
@@ -118,7 +154,10 @@ def configuration(board, probe_ms, bluetooth=False):
            if bluetooth else '%rules/desktop=location/control:location'),
         # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
         'native phone-modemd @locadmin=services ' + ' '.join(MODEM),
-        'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
+        'native dwc3d @usbdone=done @ethernet=ethernet ' + ('@usbup=up ' if gpu else '') + ' '.join(USB) + ' ' + usb,
+        # The GPU's start takes the power coordinator and the boot guard for seconds: the console holds its power and
+        # runs first, so whatever the GPU route does is seen over USB.
+        *(['wait usbup 10000'] if gpu else []),
         # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
         # nothing until something asks for power.
         *(['native btd @btadmin=services @btdone=done @resource/qcom-bt-power=resource/qcom-bt-power '
@@ -131,7 +170,7 @@ def configuration(board, probe_ms, bluetooth=False):
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
-        f'%offset=$display-offset %format=$display-format %scale={SCALE}',
+        f'%offset=$display-offset %format=$display-format %scale={SCALE}' + gpu_grants,
         f'native oscar-keyboard @keyboard=window %width={width // SCALE} %screen-height={height // SCALE}',
         f'native oscar-launcher @launch=windowd @services=services {apps} {fonts} %max-width={width // SCALE - 12} '
         f'%max-height={height // SCALE - 28} %touch=1',
@@ -165,9 +204,16 @@ def main():
                         'patch and configuration from it, checked against their pinned hashes')
     p.add_argument('--board-dir', type=Path, required=True,
                    help="the phone's bdwlan.* files (driver/wcn3990/BOARD-DATA.json), packed for phone-modemd")
+    p.add_argument('--gpu', type=Path, metavar='FIRMWARE_DIR',
+                   help="the GPU route: a directory with this phone's a630_gmu.bin, a630_sqe.fw and a630_zap.elf")
+    p.add_argument('--gpu-windowd', type=Path, metavar='ELF',
+                   help='with --gpu: oscar-windowd-gpu built with the Turnip SDK (feature turnip), compacted by '
+                        'rv64/module.py')
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
+    if (a.gpu is None) != (a.gpu_windowd is None):
+        p.error('--gpu and --gpu-windowd go together')
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
         p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
     out, record = a.out.resolve(), a.record.resolve()
@@ -187,6 +233,10 @@ def main():
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
+    firmware = gpu_firmware(board, a.gpu) if a.gpu else []
+    if a.gpu:
+        inputs['oscar-windowd-gpu'] = a.gpu_windowd.resolve()
+        inputs.update({module: path for module, path in firmware})
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
@@ -203,7 +253,7 @@ def main():
                 subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
-    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), gpu=bool(a.gpu)))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -253,7 +303,9 @@ def main():
                    f'bdwlan={out / "bdwlan.bundle"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
-                   *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
+                   *[f'{name}={path}' for name, (path, _) in GRANTS.items()],
+                   *([f'oscar-windowd-gpu={inputs["oscar-windowd-gpu"]}'] if a.gpu else []),
+                   *[f'{module}={path}' for module, path in firmware]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
              *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
@@ -274,7 +326,11 @@ def main():
         'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},
         'artifacts': {n: {'bytes': (out / n).stat().st_size, 'sha256': sha(out / n)} for n in names},
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
-        'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
+        'gpu': {'firmware': {module: sha(path) for module, path in firmware},
+                'windowd': sha(inputs['oscar-windowd-gpu'])} if a.gpu else None,
+        'scope': ('The Turnip oscar-windowd-gpu with the GPU owner grants and the board\'s pinned firmware, the CPU '
+                  'oscar-windowd as its fallback; ' if a.gpu else 'CPU oscar-windowd; ')
+                 + 'on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
                  ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
@@ -289,8 +345,9 @@ def main():
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
                     'this image asks yet. ' if a.bluetooth else '')
-                 + 'No GPU, no Wi-Fi association; storage is the read-only modem partition and the NV snapshot.',
+                 + ('No Wi-Fi association' if a.gpu else 'No GPU, no Wi-Fi association') + '; storage is the read-only modem partition and the NV snapshot.',
         'unverified': ['the cutout estimate']
+        + (['the GPU route in the shell, and its fallback to the CPU window server'] if a.gpu else [])
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
             'dwc3d across an unplug and a replug',

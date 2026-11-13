@@ -684,6 +684,11 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
     let mut console = Console::new();
     let wake = sys::notify_create().map_err(|_| Error::Power("notification"))?;
     step("run", driver.start())?;
+    // `@CHANNEL=up` lets init start what would compete for power (the GPU) only once the console holds its own.
+    if let Some(up) = boot.handle("up") {
+        let _ = sys::channel_write(up, b"up", &[]);
+        let _ = sys::close(up);
+    }
     let mut network = match ethernet {
         Some(handle) => {
             let mut channel = Endpoint(handle);

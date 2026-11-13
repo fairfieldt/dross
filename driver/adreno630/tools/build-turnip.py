@@ -36,7 +36,9 @@ def sources(root,out):
  return records
 
 def main():
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--build-root',type=Path,required=True);parser.add_argument('--out',type=Path,required=True);parser.add_argument('--jobs',type=int,default=4);args=parser.parse_args()
+ parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--build-root',type=Path,required=True);parser.add_argument('--out',type=Path,required=True);parser.add_argument('--jobs',type=int,default=4)
+ # llvm-objcopy/llvm-nm for the namespace rewrite: Homebrew's LLVM 20 on the Mac, the distribution's on a Linux build host.
+ parser.add_argument('--objcopy',type=Path,default=next((p for p in [Path('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy'),Path('/usr/bin/llvm-objcopy')]if p.exists()),None));args=parser.parse_args()
  root,out=args.build_root.resolve(),args.out.resolve()
  if 'target' not in root.parts or 'target' in out.parts or args.jobs<1:parser.error('private target build root, persistent new evidence and positive jobs required')
  root.mkdir(parents=True,exist_ok=True);out.mkdir(parents=True,exist_ok=False);record={'hardware_operations':0,'bootable_application':False,'transport':'native tu_knl over actual CP owner; archive build supplies no GPU owner or completion'}
@@ -54,7 +56,7 @@ def main():
   for name in ['glslang','glslangValidator']:
    link=bins/name;link.unlink(missing_ok=True);link.symlink_to(glslang/'StandAlone/glslang')
   env=tools.host_environment(root);env['PATH']=str(bins)+':'+str(venv/'bin')+':'+env['PATH'];record['glslang_sha256']=tools.sha(glslang/'StandAlone/glslang')
-  objcopy=tools.objcopy_tool('/opt/homebrew/opt/llvm@20/bin/llvm-objcopy');canonical_mapping=SDK/'native-gpu/symbols.map';mapping=root/'turnip-symbols.map';mapping.write_text(canonical_mapping.read_text()+'fileno dross_gpu_fileno\nisatty dross_gpu_isatty\nreaddir dross_gpu_readdir\n');compiler=MESA/'compiler.py';command=[str(compiler),'--dross-arch=aarch64','--dross-runtime-archive='+str(runtime),'--dross-gpu-namespace='+str(mapping),'--dross-gpu-objcopy='+str(objcopy)]
+  objcopy=tools.objcopy_tool(args.objcopy);canonical_mapping=SDK/'native-gpu/symbols.map';mapping=root/'turnip-symbols.map';mapping.write_text(canonical_mapping.read_text()+'fileno dross_gpu_fileno\nisatty dross_gpu_isatty\nreaddir dross_gpu_readdir\n');compiler=MESA/'compiler.py';command=[str(compiler),'--dross-arch=aarch64','--dross-runtime-archive='+str(runtime),'--dross-gpu-namespace='+str(mapping),'--dross-gpu-objcopy='+str(objcopy)]
   record['namespace']={'canonical_sha256':tools.sha(canonical_mapping),'generated_sha256':tools.sha(mapping)}
   identity=hashlib.sha256(json.dumps({'sources':record['sources'],'runtime':tools.sha(runtime),'compiler':tools.sha(compiler),'namespace':tools.sha(mapping)},sort_keys=True).encode()).hexdigest();record['native_build_identity']=identity
   cross=root/'cross.ini';cross.write_text(f'''[binaries]
