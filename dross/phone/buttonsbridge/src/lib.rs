@@ -8,6 +8,9 @@
 //!   they do (media volume; power for screen off later).
 //! - The slider is a state, not keys: it is kept here (`slider()`) for the shell and produces no input.
 //! - A worker that ends, fails or vanishes produces a release for every key still down, so no key is left stuck.
+//! - A new run of the worker on the same channel (init restarts it as a `service`, dross/DRIVER-RESTART.md) starts with
+//!   a seed record: sequence 1 under a new epoch. That ends the old run, releasing its keys if it never sent its
+//!   terminal record, and the bridge takes the new run's records from there.
 //!
 //! Wiring, as for touch (the supervisor spawns the worker with a `keys` channel and drains it each frame):
 //!
@@ -29,9 +32,9 @@
 //! ```
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use oscar_desktop::protocol::{Input, KeyState};
-use qcom_buttons::ipc::{BYTES, Fault, Output, Receiver, SliderState};
+use qcom_buttons::ipc::{BYTES, Fault, Output, Receiver, Record, SliderState};
 
 /// The seat message for one key edge. Modifiers are always clear: these keys have none.
 pub fn seat_key(usage: u8, pressed: bool) -> Input {
@@ -42,24 +45,51 @@ pub fn seat_key(usage: u8, pressed: bool) -> Input {
 pub struct Bridge {
     receiver: Receiver,
     finished: bool,
+    /// Worker runs seen, counting the first.
+    runs: u64,
 }
 
 impl Bridge {
     /// One message from the worker's channel: its bytes and the handles it carried (none are allowed).
     /// Returns the seat inputs to send, in order. After an error the worker is finished and `abandon` gives the releases.
+    /// A seed record of a new worker run releases what the old run held first.
     pub fn accept(&mut self, bytes: &[u8], handles: usize) -> Result<Vec<Input>, Fault> {
+        let mut inputs = Vec::new();
+        if self.new_run(bytes, handles) {
+            inputs = self.abandon();
+            self.receiver = Receiver::default();
+            self.finished = false;
+            self.runs += 1;
+        }
         if self.finished {
             return Err(Fault::Closed);
         }
         match self.receiver.accept(bytes, handles) {
-            Ok(Output::Key { usage, pressed }) => Ok(vec![seat_key(usage, pressed)]),
-            Ok(Output::Slider(_)) => Ok(Vec::new()),
+            Ok(Output::Key { usage, pressed }) => inputs.push(seat_key(usage, pressed)),
+            Ok(Output::Slider(_)) => {}
             Ok(Output::Terminal { release, count }) => {
                 self.finished = true;
-                Ok(release[..count].iter().map(|&u| seat_key(u, false)).collect())
+                inputs.extend(release[..count].iter().map(|&u| seat_key(u, false)));
             }
-            Err(f) => Err(f),
+            Err(f) => return Err(f),
         }
+        if self.runs == 0 {
+            self.runs = 1;
+        }
+        Ok(inputs)
+    }
+
+    /// The first record of a run other than the one being received.
+    fn new_run(&self, bytes: &[u8], handles: usize) -> bool {
+        handles == 0
+            && Record::decode(bytes).is_ok_and(|r| {
+                r.sequence == 1 && (self.finished || self.receiver.epoch().is_some_and(|epoch| epoch != r.epoch))
+            })
+    }
+
+    /// Worker runs whose first record was accepted.
+    pub fn runs(&self) -> u64 {
+        self.runs
     }
 
     /// The worker ended without a terminal record, or sent something the receiver refused: release what it held.
