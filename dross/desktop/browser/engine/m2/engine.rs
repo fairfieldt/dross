@@ -157,6 +157,10 @@ impl Timings {
             timing.report(stage);
         }
         self.details.report();
+        #[cfg(target_os = "dross")]
+        for (op, count, total, max) in dross_native_honeykrisp::owner_call_timings() {
+            println!("browser: timing agx={op} count={count} total_ns={total} max_ns={max}");
+        }
         println!("browser: timing engine_loops={}", self.loops);
     }
 }
