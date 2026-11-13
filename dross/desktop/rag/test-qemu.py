@@ -37,6 +37,7 @@ START_TIMEOUT = 120
 sys.path.insert(0, str(AARCH))
 sys.path.insert(0, str(HERE / 'tests'))
 from guest import Guest, VIRTIOD  # noqa: E402  (the module is beside the kernel's own build scripts)
+import delay_proxy  # noqa: E402
 import fake_qoi  # noqa: E402
 
 
@@ -182,6 +183,12 @@ def main():
     parser.add_argument('--keys', action='store_true', help='drive it after the first screen')
     parser.add_argument('--anon', action='store_true', help='answer /api/me with no account')
     parser.add_argument(
+        '--delay',
+        type=float,
+        metavar='MS',
+        help='put this much delay on every turn of the link, through tests/delay_proxy.py',
+    )
+    parser.add_argument(
         '--close',
         action='store_true',
         help='have the server hang up after every answer, as qoi does today',
@@ -202,6 +209,14 @@ def main():
     server, _ = fake_qoi.start(0, args.anon, log, args.close)
     port = server.server_address[1]
     print(f'fake qoi on 127.0.0.1:{port}', flush=True)
+    # A link that costs something, when the run is about what a link costs. Everything
+    # else about the run is the same: the guest's own stack, the same client, the same
+    # answers.
+    link = None
+    if args.delay:
+        link = delay_proxy.Proxy(('127.0.0.1', port), args.delay).start()
+        port = link.port
+        print(f'{args.delay}ms per turn in front of it on {link.address}', flush=True)
 
     # Short, because macOS's Unix socket paths are limited to 104 bytes.
     socket_path = Path(tempfile.gettempdir()) / f'dross-rag-{os.getpid()}.sock'
@@ -253,6 +268,10 @@ def main():
         socket_path.unlink(missing_ok=True)
         server.shutdown()
         server.server_close()
+        if link is not None:
+            # The number a client that keeps connections is supposed to keep small.
+            print(f'the link carried {link.connections} connections', flush=True)
+            link.stop()
         # Nothing is left behind that a run can't make again.
         for image in out.glob('*.img'):
             image.unlink()
