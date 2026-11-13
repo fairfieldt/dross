@@ -343,6 +343,29 @@ fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8], ap: Op
             }
         }
     }
+    // Check the key itself: the PMKID in the AP's message 1 is
+    // HMAC-SHA1(PMK, "PMK Name" | AA | SPA). Only the comparison is logged.
+    if kind == b"wpa2" {
+        match pcie::eapol_probe(device, ssid, ap, 5_000_000_000) {
+            Ok(Some(m1)) => {
+                let mut aa = [0u8; 6];
+                aa.copy_from_slice(&m1[6..12]);
+                let spa = device.mac;
+                let info = m1.get(19..21).map(|b| u16::from_be_bytes([b[0], b[1]])).unwrap_or(0);
+                match apple_wifi::pmk::eapol_m1_pmkid(&m1) {
+                    Some(theirs) => {
+                        let mut pmk = apple_wifi::pmk::wpa2_pmk(secret, ssid);
+                        let ours = apple_wifi::pmk::pmkid(&pmk, &aa, &spa);
+                        pmk.fill(0);
+                        println!("apple-pcie-link: Wi-Fi M1 key info {info:#06x}; PMKID matches our PMK: {}", ours == theirs);
+                    }
+                    None => println!("apple-pcie-link: Wi-Fi M1 key info {info:#06x} ({} bytes) has no PMKID", m1.len()),
+                }
+            }
+            Ok(None) => println!("apple-pcie-link: Wi-Fi EAPOL probe saw no message 1"),
+            Err(e) => println!("apple-pcie-link: Wi-Fi EAPOL probe {e:?}"),
+        }
+    }
     false
 }
 

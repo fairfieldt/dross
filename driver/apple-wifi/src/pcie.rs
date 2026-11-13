@@ -1427,6 +1427,46 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
 }
 
 /// One-line summary without the network name.
+/// Associate with the host supplicant selected (firmware supplicant off) and
+/// return the first EAPOL frame the AP sends, then disassociate. Used to
+/// check the PMK against message 1's PMKID.
+pub fn eapol_probe<B: Bus>(dev: &mut Device<B>, ssid: &[u8], ap: Option<&Rsn>, timeout_ns: u64) -> Result<Option<Vec<u8>>> {
+    let ap_caps = ap.map(|r| r.caps).unwrap_or(0);
+    let mfp: u32 = if ap_caps & 0x40 != 0 { 2 } else if ap_caps & 0x80 != 0 { 1 } else { 0 };
+    let caps: u16 = match mfp { 2 => 0xc0, 1 => 0x80, _ => 0 };
+    let mut ie = alloc::vec![48u8, 0, 1, 0];
+    ie.extend_from_slice(&ap.map(|r| r.group).unwrap_or(SUITE_CCMP).to_be_bytes());
+    ie.extend_from_slice(&1u16.to_le_bytes());
+    ie.extend_from_slice(&SUITE_CCMP.to_be_bytes());
+    ie.extend_from_slice(&1u16.to_le_bytes());
+    ie.extend_from_slice(&AKM_PSK.to_be_bytes());
+    ie.extend_from_slice(&caps.to_le_bytes());
+    ie[1] = (ie.len() - 2) as u8;
+    let _ = dev.set_var("wpaie", &ie);
+    dev.set_var("wpa_auth", &0x80u32.to_le_bytes())?;
+    dev.set_var("auth", &0u32.to_le_bytes())?;
+    dev.set_var("wsec", &4u32.to_le_bytes())?;
+    let _ = dev.set_var("mfp", &mfp.to_le_bytes());
+    dev.set_var("sup_wpa", &0u32.to_le_bytes())?;
+    let mut params = [0u8; 48];
+    params[..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
+    params[4..4 + ssid.len()].copy_from_slice(ssid);
+    params[36..42].fill(0xff);
+    dev.rx_frames.clear();
+    dev.ioctl(0, C_SET_SSID, &params, 0)?;
+    let start = dev.bus.now_ns();
+    let mut found = None;
+    while found.is_none() && dev.bus.now_ns() - start < timeout_ns {
+        dev.poll()?;
+        found = dev.rx_frames.iter().find(|f| f.get(12..14) == Some(&[0x88, 0x8e][..])).cloned();
+        dev.bus.sleep_us(1000);
+    }
+    let other = dev.rx_frames.len();
+    log!(dev.bus, "wifi: EAPOL probe: {} received frames, EAPOL {}", other, found.is_some());
+    let _ = dev.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
+    Ok(found)
+}
+
 pub fn describe(seen: &Seen) -> String {
     format!("ssid_len={} rssi={} chanspec={:#06x} cap={:#06x} security={:?}",
         seen.ssid.len(), seen.rssi, seen.chanspec, seen.capability, seen.security)
