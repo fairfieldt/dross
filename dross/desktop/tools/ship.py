@@ -382,6 +382,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
                         "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
@@ -404,6 +405,8 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
+    if args.port:
+        ssh_options.extend(['-p', str(args.port)])
     if not (args.program or args.apps or args.system or args.tools or args.restart):
         parser.error('name a program, or use --apps, --system, --tools or --restart')
     # The same address may be the machine's Linux.
@@ -416,6 +419,8 @@ def main():
     use_architecture(ARCHITECTURES[machine])
     # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
     record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+    # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
+    replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
     if record.strip() and not args.platform:
         known = json.loads(record)
         PLATFORM = known['platform']
@@ -444,11 +449,11 @@ def main():
         put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
-            print('A new launcher went with it, as the list needs one. Reboot to use it.')
+            print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = ('Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:

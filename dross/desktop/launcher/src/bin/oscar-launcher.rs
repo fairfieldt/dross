@@ -1353,10 +1353,12 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
-        // SAFETY: the bootstrap's handle, which only this uses.
-        services: b
-            .handle("services")
-            .map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
+        // SAFETY: the bootstrap's handle, which only this uses. Run as a service, a later run reuses the same view,
+        // whose request IDs must go on rising past the earlier run's (Client::resumed).
+        services: b.handle("services").map(|h| {
+            let endpoint = unsafe { OwnedHandle::from_raw(h) };
+            if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
+        }),
         windowd,
         font_bytes,
         tags,
