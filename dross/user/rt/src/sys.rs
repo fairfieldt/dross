@@ -91,6 +91,8 @@ pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLE
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemMemoryInfo {
     pub physical_free: u64,
+    /// The kernel heap's physical footprint: its segments and the tables mapping them. Segments come and go
+    /// as allocations move between them; free memory changes by exactly as much.
     pub heap_committed: u64,
     pub heap_used: u64,
     pub stack_tables: u64,

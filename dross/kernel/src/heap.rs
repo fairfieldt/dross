@@ -133,12 +133,14 @@ pub fn init() {
     crate::println!("heap: {} MiB initial reserve", INITIAL_BYTES >> 20);
 }
 pub fn has_retired() -> bool { RETIRED.load(Ordering::Acquire) }
-/// Committed bytes, occupied allocator bytes, and whether reclamation is pending.
-/// Sampling allocates nothing and never holds the frame allocator lock.
+/// Committed bytes (segment frames and the tables mapping them: the heap's whole physical footprint), occupied
+/// allocator bytes, and whether reclamation is pending. When it isn't, a segment leaving or joining the heap moves
+/// exactly its committed bytes to or from free memory. Sampling allocates nothing and never holds the frame
+/// allocator lock.
 pub fn stats() -> (u64, u64, bool) {
     drain_classes();
     let segments = HEAP.0.lock();
-    let committed = segments.iter().map(|s| s.bytes as u64).sum();
+    let committed = segments.iter().map(|s| s.bytes as u64).sum::<u64>() + crate::mem::heap_table_bytes();
     let used = segments.iter().filter(|s| s.bytes != 0).map(|s| s.heap.used() as u64).sum();
     let pending = RETIRED.load(Ordering::Acquire) || COLLECTING.load(Ordering::Acquire)
         || DIRTY_TABLES.load(Ordering::Acquire);
@@ -177,14 +179,20 @@ pub fn audit_test() {
     // Segments earlier audits emptied (65530 mappings' tree nodes) would otherwise come back during this one.
     while has_retired() { reap_deferred(); }
     let before = crate::mem::free_bytes();
+    let (committed, _, _) = stats();
+    let tables = crate::mem::heap_table_bytes();
     let mut large = alloc::vec::Vec::<u8>::new();
     large.try_reserve_exact(80 << 20).unwrap();
     large.resize(80 << 20, 0x5a);
     assert_eq!(large[0], 0x5a); assert_eq!(large[large.len() - 1], 0x5a);
     assert!(crate::mem::free_bytes() < before - (64 << 20));
+    // The new segment's tables are part of the footprint: free memory went exactly where committed did.
+    assert!(crate::mem::heap_table_bytes() > tables);
+    assert_eq!(crate::mem::free_bytes() + stats().0, before + committed);
     drop(large);
     while has_retired() { reap_deferred(); }
     assert_eq!(crate::mem::free_bytes(), before);
+    assert_eq!((stats().0, crate::mem::heap_table_bytes()), (committed, tables));
     crate::println!("heap: growth beyond 64 MiB and empty-segment reclaim passed");
 }
 
