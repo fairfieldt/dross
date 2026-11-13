@@ -151,6 +151,10 @@ def main():
         shot('battery-closed', battery)
         shot('network-panel', wired)
         shot('network-closed', wired)
+        # The clock, in local time, and its list of time zones.
+        clock = (width - 36, height - 16)
+        shot('time-zones', clock)
+        shot('time-zones-closed', clock)
         say(f'steps done {time.monotonic() - started:.0f} s after start')
     def guarded():
         try:
