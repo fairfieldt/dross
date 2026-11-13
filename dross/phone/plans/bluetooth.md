@@ -120,13 +120,16 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | UART | Engine 6, wrapper 0: `0x00898000+0x4000`; wrapper `0x008c0000+0x6000` | Stock overlaid tree `qcom,qup_uart@0x898000`, `status = "ok"`; v6.12 `sdm845.dtsi:1659-1673` | verified |
 | Interrupt | GIC SPI 607 (INTID 639); stock also names TLMM GPIO48 as a wake interrupt | same nodes | verified |
 | Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX, GPIO48 RX, function `qup6` | v6.12 `sdm845.dtsi:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` | verified |
-| Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified; state at hand-off unconfirmed |
+| Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified |
+| Pin state at hand-off (stage 2) | Not routed to `qup6`. GPIO45, 46 and 48: CTL `0x1` (function 0, pull-down, 2 mA); GPIO47: CTL `0x3` (function 0, pull-up, 2 mA). The kernel must write all four | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
 | Pin register pages | GPIO45-48 are in the EAST tile: `0x0352d000`, `0x0352e000`, `0x0352f000`, `0x03530000` | R11 `pinctrl-sdm845-v2.c:28-31`, `:1492-1495`; same rule as the tested GPIO88 page | derived |
 | Engine clock | `GCC_QUPV3_WRAP0_S6_CLK`: vote register GCC `0x5200c` bit 16, halt `0x17750`, rate generator `0x17754` | v6.12 `gcc-sdm845.c:556-563`, `:2265-2281` | verified |
 | Wrapper bus clocks | Same vote register, bits 6 and 7; halt `0x17004`, `0x17008` | v6.12 `gcc-sdm845.c:2446-2470` | verified |
 | Rates the engine clock can take | 7.3728, 14.7456, 19.2, 29.4912, 32, 48, 64, 80, 96, 100, 102.4, 112, 117.9648, 120, 128 MHz | v6.12 `gcc-sdm845.c:434-451`; R11 `msm_geni_serial.c:1869-1891` | verified |
-| Oversampling | 32 clocks per bit; 16 only on wrapper hardware 2.5 or later | v6.12 `qcom_geni_serial.c:75`, `:1292-1296`; R11 `:106` | verified; this wrapper's version unconfirmed |
-| DFS on this engine | Unknown. Under DFS neither clock driver programs the rate; the engine selects a bank through its own register `0x7c`. v6.12's serial driver never writes that register; current mainline does | v6.12 `clk-rcg2.c:1519-1540`; R11 `clk-rcg2.c:395-397`; mainline `qcom_geni_serial.c` at `4dd10fbbeb9c` (`geni_serial_set_rate`) | unconfirmed |
+| Oversampling | 32 clocks per bit; 16 only on wrapper hardware 2.5 or later | v6.12 `qcom_geni_serial.c:75`, `:1292-1296`; R11 `:106` | verified |
+| Wrapper version (stage 2) | `0x10010000` (below 2.5): 32 clocks per bit | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
+| Engine 6 at hand-off (stage 2) | Firmware revision `0x202`: protocol 2 (UART). FIFO interface on, DMA mode off, GSI events 0. TX and RX FIFOs 32 words of 32 bits. No command active | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md` | measured |
+| DFS on this engine | Off. DFS control `0x17768` reads `0x20` (bit 0 clear). The rate generator reads CMD `0`, CFG `0x00100000` (source XO, no divider, M/N off): 19.2 MHz. All eight banks read 0 (19.2 MHz). So clock path (c): the kernel writes the rate generator. Under DFS neither clock driver would program the rate; the engine would select a bank through its own register `0x7c` | `results/oneplus-6/bluetooth-20261112/bt-stage2-boot-1/reading.md`; v6.12 `clk-rcg2.c:1519-1540`; R11 `clk-rcg2.c:395-397` | measured |
 | Baud rates | 2400 and 115200 for start-up; 3,200,000 in use (`max-speed`) | v6.12 `sdm845-oneplus-common.dtsi:734`; `hci_qca.c` `qca_proto.init_speed` | verified |
 | Rails, stock | S3A 1.352 V, S5A 2.04 V, L7A 1.8 V, L17A 1.304 V, L25A 3.312 V; each "current-level 1" | overlay entry 5, node `bt_wcn3990`; R11 `sdm845-mtp.dtsi:25-41` | verified |
 | Rails, mainline | S4A 1.8 V (always on), L7A 1.8 V, L17A 1.3 V, L25A 3.3 V | v6.12 `sdm845-oneplus-common.dtsi:730-733` | verified |
@@ -136,6 +139,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | Reference and sleep clocks | Neither tree gives the Bluetooth node a clock. Wi-Fi's node votes `rfclka2` | both trees; `wlan.rs:23` | verified absence; whether Bluetooth runs without the vote is unconfirmed |
 | Firmware location | Partition `bluetooth_a`/`_b`, FAT16, mounted by Android at `/vendor/bt_firmware` | `results/oneplus-6/boot-20261111/partitions.log`, `getprop.log:74`, `:548` | verified |
 | Firmware in the public OTA | Partition `bluetooth`, 765,952 bytes, SHA-256 `a01be531d8f9bcab42beda4c84032492bedbb3c9896902111311420e14fe5721`, extracted with all hash checks from the 11.1.2.2 OTA (payload SHA-256 `9318a11e...`). Directory `image/` holds `crbtfw11/20/21.tlv`, `crnv11/20/21.bin`, `apbtfw10/11.tlv`, `apnv10/11.bin` | extracted for this plan to a temporary directory and deleted; repeat in stage 1 | verified |
+| Firmware used from stage 3 | The 6T 11.1.2.2 OTA's `bluetooth.img` (`results/oneplus-6t/firmware/extracted/11.1.2.2/bluetooth.img`). The partition image differs from the enchilada one (SHA-256 `f3c4aa635001f432d8defb91e48394c18c5567458559994123c5cad4f6800ea1`, not `a01be531...`), but `image/crbtfw21.tlv` and `image/crnv21.bin` match the two hashes below byte for byte. The user accepted these copies on 2026-11-12 | `mcopy` of the two files, SHA-256 checked | decided |
 | Patch file | `crbtfw21.tlv`, 217,676 bytes, SHA-256 `d2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862`. Header: type 1, product `0x000a`, ROM build `0x0201`, patch version `0x0002`, download mode 3 (no reply per segment) | parsed from that file with the v6.12 `btqca.h` layout | verified |
 | Configuration file | `crnv21.bin`, 4,619 bytes, SHA-256 `12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b`. 45 tags. Tag 17 starts `82 01 11`: in-band sleep on, baud index 17 = 3.2 Mbaud. Tag 27 is 1: deep sleep on. Tag 2 is a default address | same | verified |
 | File names Linux would pick | `crbtfw%02x.tlv` and `crnv%02x.bin` with ROM version `0x21` for ROM build `0x0201` | v6.12 `btqca.c` `qca_uart_setup` | verified; the chip's own answer is unconfirmed until stage 4 |
@@ -191,7 +195,8 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
   address is the user's; it stays in `~/.config/dross/` and in the boot image, not in Git.
 - **The phone's own identity.** Dross never uses the factory address or the shared default from
   the configuration file on air. It sets a fresh random static address each boot.
-- **Firmware** comes only from the verified enchilada OTA. No 6T files. The configuration file
+- **Firmware** comes only from the verified enchilada OTA, or a copy whose files hash the same
+  (the user accepted the 6T OTA's `bluetooth.img` files on 2026-11-12; section 4). The configuration file
   holds RF calibration and is sent unmodified unless a baud fallback forces the one-byte change
   Linux also makes.
 - **Stock Android must return** with Bluetooth unchanged. Nothing is written to any partition.
@@ -236,6 +241,7 @@ from the chip's list (921600 needs 29.4912 MHz, 1 M 32, 2 M 64, 3 M 96, 4 M 128)
 baud byte in tag 17 as Linux does; even 921600 downloads in 2.4 s. (c) DFS is off: the kernel
 profile writes the rate generator with the two table rows for 7.3728 and 102.4 MHz
 (`gcc-sdm845.c:435`, `:445`), nothing else. Decide from the measurement; build only the one path.
+Stage 2 measured DFS off: path (c) is the one built.
 
 **In-band sleep.** Implement it. It is what both Linux and stock run with this configuration
 file, it is three byte values and two small state machines, and the alternative (clearing the
@@ -411,9 +417,9 @@ data, and the frame is checked for that before it is kept.
 
 | Risk | How it shows | What separates it from the alternatives | Response |
 |---|---|---|---|
-| Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time |
+| Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time. Stage 2: DFS off, so the kernel programs the 102.4 MHz row itself (path c); the rate is read back after the write |
 | Engine 6 has no UART firmware at hand-off | Stage 2 protocol field is not 2 | Direct read | Stop and replan (engine firmware loading from `qupfw`) |
-| Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile |
+| Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
 | Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; loopback already proved the UART | In order, one change per boot: add `rfclka2` (word already in `wlan.rs`), then S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
 | Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
@@ -422,8 +428,10 @@ data, and the frame is checked for that before it is kept.
 | Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |
 | Controller state disturbs Android | Bluetooth fails under Android after a batch | Stage 0 check repeated | Reset and power-off byte before reboot; rails return at reset |
 
-Open questions for the task (all unconfirmed here): DFS state and bank rates of engine 6; wrapper
-hardware version and FIFO depth; pin state at hand-off; whether loopback drives the TX pin;
+Answered by stage 2 (section 4): DFS is off and every bank reads 19.2 MHz; wrapper version
+`0x10010000` (32 clocks per bit), FIFOs 32 words; the pins are not routed to `qup6`.
+
+Open questions for the task (all unconfirmed here): whether loopback drives the TX pin;
 whether `rfclka2` or S5A must be voted; what Android's `dumpsys` and log show; where stock keeps
 the phone's public address; whether the Wi-Fi firmware expects coexistence configuration.
 
