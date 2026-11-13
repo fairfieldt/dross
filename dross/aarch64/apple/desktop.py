@@ -64,7 +64,7 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, vkcheck=False):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -166,6 +166,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
+                if vkcheck:
+                    # The renderer's correctness checks on this GPU, before any compositor uses it.
+                    result.append('native-check oscar-vkcheck 0 @+agx=gpu')
             if browser_url and 'browser' in start.split(','):
                 # netd is ready before the USB Ethernet link comes up (about 4 s later on hallow); a page
                 # the browser opens at boot would fail as unreachable (results/apple-m2/servo-network/hw-tls-lan-1).
@@ -188,7 +191,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
             or text.count('@powermenu=power-menu') != 2
-            or (windowd_gpu and not agx)
+            or ((windowd_gpu or vkcheck) and not agx)
             or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
@@ -212,6 +215,8 @@ def main():
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--vkcheck', type=Path, metavar='FILE',
+                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
@@ -225,8 +230,8 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    if args.windowd_gpu and not args.agx:
-        parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
+    if (args.windowd_gpu or args.vkcheck) and not args.agx:
+        parser.error('--windowd-gpu and --vkcheck need --agx: they render through the AGX owner.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -284,13 +289,15 @@ def main():
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target
-    if args.windowd_gpu:
-        payload = args.windowd_gpu.read_bytes()
+    for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck')]:
+        if not option:
+            continue
+        payload = option.read_bytes()
         if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (2, 183):
-            parser.error('--windowd-gpu: expected a static AArch64 executable')
-        target = directory / 'oscar-windowd-gpu'
+            parser.error(f'{name}: expected a static AArch64 executable')
+        target = directory / name
         target.write_bytes(compact(payload))
-        modules['oscar-windowd-gpu'] = target
+        modules[name] = target
     if args.screenshot_port:
         subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
                         '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
@@ -318,7 +325,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
+                                  bool(args.vkcheck)))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
