@@ -9,7 +9,9 @@ dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("nic bootstrap");
     let channel = b.handle("ethernet").expect("Ethernet channel");
-    let mut nic = e1000::Nic::new(Pci::new(b.handle("pci").expect("PCI")));
+    // `index`: which e1000, for a machine with more than one link.
+    let index = b.value_u64("index").unwrap_or(0);
+    let mut nic = e1000::Nic::new(Pci::new(b.handle("pci").expect("PCI")), index);
     let mut link = nic.link();
     sys::channel_write(
         channel,

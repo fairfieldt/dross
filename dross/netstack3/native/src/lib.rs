@@ -66,6 +66,10 @@ use packet::{Buf, BufferMut};
 use zerocopy::SplitByteSlice;
 
 pub const MAX_FRAMES: usize = 64;
+/// External links an engine can have: Ethernet or IP first, and a second Ethernet one.
+pub const LINKS: usize = 2;
+/// The identifier that marks a device as the second external link; its frames go to their own queue.
+pub const SECOND_LINK: NonZeroU64 = NonZeroU64::new(3).unwrap();
 pub const MAX_FRAME_BYTES: usize = 2048;
 pub const MAX_TIMERS: usize = 8192;
 const MAX_DEFERRED: usize = 64;
@@ -137,7 +141,8 @@ pub enum Output {
 struct State {
     now: AtomicU64,
     timers: Arc<Mutex<TimerPool>>,
-    frames: Mutex<VecDeque<Output>>,
+    /// One queue for each external link, so that a link that can't take its frames doesn't hold up the other.
+    frames: [Mutex<VecDeque<Output>>; LINKS],
     frame_high_water: AtomicU64,
     deferred: Mutex<Vec<Completion>>,
     events: AtomicU64,
@@ -170,7 +175,10 @@ impl Bindings {
                     entries: Vec::with_capacity(MAX_TIMERS),
                     high_water: 0,
                 })),
-                frames: Mutex::new(VecDeque::with_capacity(MAX_FRAMES)),
+                frames: [
+                    Mutex::new(VecDeque::with_capacity(MAX_FRAMES)),
+                    Mutex::new(VecDeque::new()),
+                ],
                 frame_high_water: AtomicU64::new(0),
                 deferred: Mutex::new(Vec::with_capacity(MAX_DEFERRED)),
                 events: AtomicU64::new(0),
@@ -211,13 +219,20 @@ impl Bindings {
         Some((entry.dispatch, entry.id))
     }
     pub fn pop_output(&mut self) -> Option<Output> {
-        self.state.frames.lock().pop_front()
+        self.state.frames[0].lock().pop_front()
     }
     pub fn clear_output(&mut self) {
-        self.state.frames.lock().clear();
+        self.clear_output_on(0);
+    }
+    pub fn clear_output_on(&mut self, link: usize) {
+        self.state.frames[link].lock().clear();
     }
     pub fn pop_frame(&mut self) -> Option<FrameBytes> {
-        match self.pop_output()? {
+        self.pop_frame_on(0)
+    }
+    /// The next Ethernet frame for one link: 0 for the first, 1 for the device named `SECOND_LINK`.
+    pub fn pop_frame_on(&mut self, link: usize) -> Option<FrameBytes> {
+        match self.state.frames[link].lock().pop_front()? {
             Output::Ethernet(b) => Some(FrameBytes(b)),
             Output::Ip(..) => {
                 self.mark_failed();
@@ -244,7 +259,7 @@ impl Bindings {
         self.state.rx_pending.swap(false, Ordering::AcqRel)
     }
     pub fn frame_count(&self) -> usize {
-        self.state.frames.lock().len()
+        self.state.frames.iter().map(|q| q.lock().len()).sum()
     }
     pub fn timer_count(&self) -> usize {
         self.state.timers.lock().entries.len()
@@ -554,13 +569,14 @@ impl DeviceLayerEventDispatcher for Bindings {
     type DequeueContext = ();
     fn send_ethernet_frame(
         &mut self,
-        _device: &EthernetDeviceId<Self>,
+        device: &EthernetDeviceId<Self>,
         frame: Buf<Vec<u8>>,
         _dequeue: Option<&mut ()>,
         _offload: Option<netstack3_base::ChecksumOffloadResult>,
     ) -> Result<(), DeviceSendFrameError> {
-        let mut queue = self.state.frames.lock();
-        if queue.len() >= MAX_FRAMES || frame.as_ref().len() > MAX_FRAME_BYTES {
+        let link = usize::from(device.bindings_id().0 == SECOND_LINK);
+        let mut queue = self.state.frames[link].lock();
+        if queue.try_reserve(1).is_err() || queue.len() >= MAX_FRAMES || frame.as_ref().len() > MAX_FRAME_BYTES {
             return Err(DeviceSendFrameError::NoBuffers);
         }
         queue.push_back(Output::Ethernet(frame.into_inner()));
@@ -577,7 +593,7 @@ impl DeviceLayerEventDispatcher for Bindings {
         _dequeue: Option<&mut ()>,
         _offload: Option<netstack3_base::ChecksumOffloadResult>,
     ) -> Result<(), DeviceSendFrameError> {
-        let mut queue = self.state.frames.lock();
+        let mut queue = self.state.frames[0].lock();
         if queue.len() >= MAX_FRAMES || packet.as_ref().len() > MAX_FRAME_BYTES {
             return Err(DeviceSendFrameError::NoBuffers);
         }
