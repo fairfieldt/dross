@@ -6,9 +6,17 @@ notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power
 phone is up, and oscar-touch-seat passes their contacts and keys to the window server's seat.
 oscar-phone-status reads the battery from the PMIC for the status bar.
 
-The phone runs until it is reset: no cable, no session and no end. The hardware watchdog is not armed and
-guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). dwc3d offers the USB console (the kernel log, 1209:0002) whenever a host is
-plugged in. To reset the phone, hold power for about 12 s.
+The phone runs until it is restarted: no cable, no session and no end. The hardware watchdog is not armed and
+guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). Whenever a
+host is plugged in, dwc3d offers it the USB console (the kernel log) and a network (1209:0003), with Dropbear
+behind it on the phone's link-local address: the Unix side of unix/build.py --arch aarch64, which must have been
+run in this checkout. The image's own key for root is --out/phone-client:
+
+    python3 dross/phone/usb_host.py --key OUT/phone-client --out NEW.json --shell
+    python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key OUT/phone-client PROGRAM
+
+To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
+Holding power for about 12 s resets it when it answers neither.
 
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
 bus, and a reboot at the end of the session.
@@ -70,9 +78,10 @@ def configuration(board, probe_ms):
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
     if probe_ms is None:
-        # 0 is no end, to both workers. init has nothing more to do: it sleeps (ten years) rather than exit.
+        # 0 is no end, to both workers. init has nothing more to do but wait (ten years) for the console to say
+        # the host asked for a restart, which is the only thing dwc3d says in normal use.
         usb, session_ms = '%usb-stay=1', 0
-        end = ['sleep 315360000000', 'reboot', '']
+        end = ['wait usbdone 315360000000', 'sleep 300', 'reboot', '']
     else:
         until = probe_ms + TAIL_MS
         usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
@@ -82,12 +91,16 @@ def configuration(board, probe_ms):
                      *[f'@module/{name}={handle}' for name, (_, handle) in GRANTS.items()]])
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
-        'channel keyboard', 'channel locadmin', 'channel services',
+        'channel keyboard', 'channel locadmin', 'channel services', 'channel ethernet', 'channel netready',
+        'channel tcp6', 'netservice netservice',
         # The service broker. Programs reach what a machine has through it; here the location service's place is
         # kept for the modem owner (phone-modemd @locadmin=services), which is not in this image yet, so GPS says
         # there is no receiver.
         'broker @locadmin=admin/location @services=view/desktop %rules/desktop=location/control:location',
-        'native dwc3d @usbdone=done ' + ' '.join(USB) + ' ' + usb,
+        'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
+        # The phone's fixed link-local address on the cable; nothing is routed beyond it.
+        'native unix-netd @ethernet=ethernet %ip=169.254.64.2 %prefix=16 @netservice=service @netready=ready '
+        '@tcp6=native/network',
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
@@ -103,6 +116,10 @@ def configuration(board, probe_ms):
         + f' %session-ms={session_ms} %guard-steps=0',
         'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
         'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
+        # The shell is up by here whatever the network does. Then SSH, for a host on the cable.
+        'wait netready 5000',
+        'native tcp6-relay @tcp6=network %port=22',
+        'start /bin/busybox sh /etc/phone-sshd.sh',
         *end])
 
 
@@ -125,6 +142,13 @@ def main():
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
     inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+    unix = ROOT / 'unix/target/aarch64'
+    built = {'unixd': unix / 'kernel/aarch64-unknown-none/release/unixd',
+             'unix-netd': unix / 'native/aarch64-unknown-none/release/unix-netd',
+             'unix-build-manifest': unix / 'build-manifest.json'}
+    if not all(path.is_file() for path in built.values()):
+        p.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
+    inputs.update(built)
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
@@ -148,6 +172,10 @@ def main():
         run([*cargo, '-p', 'dwc3d', '--features', 'native', '--bin', 'dwc3d', '--target-dir', str(user)])
         run([*cargo, '-p', 'qcom-platform', '--features', 'native', '--bin', 'qcom-touchd', '--target-dir', str(user)])
         run([*cargo, '-p', 'dross-serviced', '--target-dir', str(user)])
+        run([*cargo, '-p', 'tcp6-relay', '--bin', 'tcp6-relay', '--target-dir', str(user)])
+        # BusyBox, Dropbear and this image's own host and client keys.
+        import stage_unix
+        stage_unix.stage(unix, out)
         desktop = out / 'cargo-desktop'
         run([*cargo, '--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(desktop),
              '-p', 'oscar-desktop-native', '-p', 'oscar-touch-seat', '-p', 'oscar-launcher', '-p', 'oscar-keyboard',
@@ -162,6 +190,9 @@ def main():
                    module(out / 'cargo-buttonsd/aarch64-unknown-none/release/phone-buttonsd', 'phone-buttonsd'),
                    module(user / 'aarch64-unknown-none/release/qcom-touchd', 'qcom-touchd'),
                    module(user / 'aarch64-unknown-none/release/serviced', 'serviced'),
+                   module(user / 'aarch64-unknown-none/release/tcp6-relay', 'tcp6-relay'),
+                   module(built['unixd'], 'unixd'), module(built['unix-netd'], 'unix-netd'),
+                   f'rootfs.tar={out / "rootfs.tar"}',
                    *[module(desktop / 'aarch64-unknown-none/release' / name, name) for name in DESKTOP],
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS],
                    *[f'{name}={path}' for name, (path, _) in GRANTS.items()]]
@@ -172,7 +203,8 @@ def main():
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
-             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-buttonsd.elf', *[f'{name}.elf' for name in DESKTOP]]
+             'dwc3d.elf', 'qcom-touchd.elf', 'serviced.elf', 'phone-buttonsd.elf', 'tcp6-relay.elf', 'unixd.elf',
+             'unix-netd.elf', 'rootfs.tar', *[f'{name}.elf' for name in DESKTOP]]
     result = {
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
@@ -187,8 +219,8 @@ def main():
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
                  ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
-                 'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
-                 'them. '
+                 'dwc3d as the USB console and network with the UFS grants and USB power profile 7, as the session '
+                 'image has them; unixd with BusyBox and Dropbear, unix-netd at 169.254.64.2 and tcp6-relay to port 22. '
                  + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
                     'kernel renews. Nothing ends the boot but a reset (hold power about 12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
@@ -196,7 +228,8 @@ def main():
         'unverified': ['the cutout estimate']
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
-            'dwc3d across an unplug and a replug'] if a.probe is None else []),
+            'dwc3d across an unplug and a replug',
+            'the restart request over the console, and the Unix side beside the shell'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')

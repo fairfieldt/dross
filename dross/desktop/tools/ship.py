@@ -315,6 +315,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
+                        "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
@@ -324,6 +326,8 @@ def main():
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
+    if args.key:
+        ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
     if not (args.program or args.apps or args.system or args.tools):
         parser.error('name a program, or use --apps, --system or --tools')
     # The same address may be the machine's Linux.

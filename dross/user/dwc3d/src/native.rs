@@ -575,6 +575,12 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         if until.is_some_and(|until| milliseconds() >= until) {
             break Ok(());
         }
+        // A phone in normal use restarts when the host on the cable asks: the console closes as at a deadline, and
+        // init, which waits on `done`, restarts the machine.
+        if stay && console.restart {
+            println!("usb: the host asked for a restart");
+            break Ok(());
+        }
         let moved = driver.poll().and_then(|events| {
             let mut moved = events;
             if let Some(log) = log.as_mut() {
@@ -709,6 +715,11 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         Ok(()) => Err(Error::Run),
         Err(error) => Err(error),
     }
+}
+
+/// `usb-stay`: the console has no deadline, so its end is the host's restart request and nothing else.
+pub fn stays(boot: &Bootstrap) -> bool {
+    boot.value_u64("usb-stay") == Some(1)
 }
 
 /// Gives the host up to DRAIN_MS to read what is queued, the source's newest lines included.

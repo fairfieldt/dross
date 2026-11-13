@@ -5,6 +5,7 @@ import json
 import subprocess
 import os
 import pty
+import select
 import tempfile
 import threading
 import time
@@ -159,6 +160,29 @@ class Test(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(self.out.read_bytes(), b'line\n')
         self.assertEqual(self.record()['ioreg_failures'], 3)
+
+    def test_restart_writes_the_request_and_waits_for_the_device_to_leave(self):
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        heard = []
+
+        def lister():
+            # The phone leaves the bus once it has read the request.
+            ready, _, _ = select.select([master], [], [], 0)
+            if ready:
+                heard.append(os.read(master, 64))
+            return tree(None)[:1] if heard else tree(path)
+
+        status = usb_console.main(['--restart', '--poll', '0.01'], lister=lister)
+        os.close(slave)
+        os.close(master)
+        self.assertEqual(status, 0)
+        self.assertEqual(b''.join(heard), b'dross: restart\n')
+        self.assertFalse(self.out.exists())
+
+    def test_restart_with_no_device_is_status_2_and_writes_nothing(self):
+        status = usb_console.main(['--restart', '--wait', '0.2', '--poll', '0.01'], lister=lambda: tree()[:1])
+        self.assertEqual(status, 2)
 
     def test_never_overwrites_a_record(self):
         self.out.write_text('kept')
