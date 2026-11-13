@@ -394,6 +394,8 @@ struct Desktop<'a> {
     hidden: String,
     /// This run, when init runs the launcher as a service a shipped build replaces.
     service: dross_rt::service::Service,
+    /// Shipped files retired because this image is newer than what they were built from, logged once each.
+    retired: Vec<String>,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -577,7 +579,8 @@ impl Desktop<'_> {
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let bytes = self.read_shipped(&format!("bin/{VERSION}/{program}"))?;
+        let own = self.b.handle(&format!("module/{program}")).is_some();
+        let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
         let at = sys::vm_map(
@@ -613,6 +616,30 @@ impl Desktop<'_> {
             return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
         }
         Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
+    /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
+    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// record, or an older one, is retired, and the log says so once.
+    fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
+        let bytes = self.read_shipped(path)?;
+        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
+            return Some(bytes);
+        };
+        let record = self.read_shipped(&format!("{path}.source")).and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| {
+            let (sha, time) = text.trim().split_once(' ')?;
+            Some((String::from(sha), time.parse::<u64>().ok()?))
+        });
+        let why = match record {
+            None => String::from("no record of what it was built from"),
+            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
+            Some(_) => return Some(bytes),
+        };
+        if !self.retired.iter().any(|retired| retired == path) {
+            println!("launcher: the shipped {path} ({why}) is retired; using the image's");
+            self.retired.push(String::from(path));
+        }
+        None
     }
 
     /// A file from the `programs` service, if it's there.
@@ -652,8 +679,9 @@ impl Desktop<'_> {
     fn load(&mut self) {
         // A list shipped to the running machine (tools/ship.py --apps) comes first, so a new app shows without a new
         // image; then the one a full image supplies with its program modules.
+        let own = self.b.handle("apps").is_some();
         let shipped = self
-            .read_shipped("apps.conf")
+            .current_shipped("apps.conf", own)
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let bundled = || self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
@@ -1531,6 +1559,7 @@ fn main(bootstrap: Handle) -> i32 {
         listed: String::new(),
         hidden: String::new(),
         service: dross_rt::service::Service::from(&b),
+        retired: Vec::new(),
     };
     desktop.refresh();
     desktop.publish();

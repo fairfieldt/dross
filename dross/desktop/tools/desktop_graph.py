@@ -131,6 +131,14 @@ def unix_tools(arch, out):
     return tools
 
 
+def source_time(sha):
+    """The commit time (seconds) of the image's source, which init and the launcher compare with a shipped build's
+    (ship.py's NAME.source): a shipped build older than the image is retired. None where git can't tell."""
+    result = subprocess.run(['git', 'show', '-s', '--format=%ct', sha], cwd=app_catalog.DESKTOP.parent,
+                            capture_output=True, text=True)
+    return int(result.stdout) if result.returncode == 0 and result.stdout.strip().isdigit() else None
+
+
 def record(name, inputs=(), features=(), data=None):
     """/etc/dross-platform: what tools/ship.py needs to know of a machine, from the machine."""
     files, programs = FILES_ROOT, PROGRAMS_ROOT
@@ -149,6 +157,9 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
+    # A shipped launcher, tray, program or app list older than this image's source gives way to the image's own.
+    when = source_time(source_sha)
+    image_time = f'%image-time={when}' if when else ''
     unlisted = {e.program for e in shipped.entries if not e.listed}
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
@@ -184,14 +195,14 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
-        joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}',
+        joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
                # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
                # gives unixd the other end.
                '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(), shipped.launcher_values(),
                f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra),
-        joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray @tray=tray @trayview=services', fonts,
+        joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
                words(selected, 'tray', values)),
         *lines(selected, 'after-session', values),
         f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',

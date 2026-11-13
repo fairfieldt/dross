@@ -169,8 +169,18 @@ def built(name, build, directory, *, env=None):
         return Path(stripped.name).read_bytes()
 
 
-def put(host, path, content, keep=False, mode=None):
-    """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
+def source_record():
+    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
+    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
+    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
+    dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
+    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+
+
+def put(host, path, content, keep=False, mode=None, record=False):
+    """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same.
+    `record`: write what it was built from beside it (NAME.source), kept and rolled back with it."""
     digest = hashlib.sha256(content).hexdigest()
     # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
     # the launcher reads the file it names.
@@ -181,6 +191,9 @@ def put(host, path, content, keep=False, mode=None):
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
     if there and there[0] == digest:
+        if record:
+            # The same bytes, perhaps from a newer commit: the record says so, so a newer image doesn't retire it.
+            remote(host, f'cat > {path}.source.new && mv {path}.source.new {path}.source && sync', input=source_record())
         return False
     remote(host, f'mkdir -p {folder} && cat > {new}', input=content)
     arrived = remote(host, f'sha256sum {new}', capture_output=True, text=True).stdout.split()[0]
@@ -188,8 +201,13 @@ def put(host, path, content, keep=False, mode=None):
         remote(host, f'rm -f {new}')
         sys.exit(f'the copy of {path} on {host} differs: {arrived}, not {digest}')
     keeping = f'{{ ! test -e {path} || ln -f {path} {previous}; }} && ' if keep else ''
+    if keep and record:
+        keeping += f'{{ ! test -e {path}.source || ln -f {path}.source {path}.source.prev; }} && '
     chmod = f'chmod {mode} {new} && ' if mode else ''
-    remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
+    if record:
+        remote(host, f'cat > {path}.source.new', input=source_record())
+    # The record goes first: init and the launcher judge a new file by the record beside it.
+    remote(host, f'{chmod}sync && {keeping}' + (f'mv {path}.source.new {path}.source && ' if record else '') + f'mv {new} {path} && sync')
     return True
 
 
@@ -283,7 +301,8 @@ def ship_launcher_for_apps(host):
     fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
     if not any(',' in words[4] for words in fields):
         return False
-    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True)
+    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True,
+               record=True)
 
 
 def gpud_client():
@@ -329,7 +348,7 @@ def ship_system(host, machine):
         sys.exit(f'missing: {" ".join(missing)}')
     changed = 0
     for name, (build, directory) in {**CORE, **PROGRAMS}.items():
-        changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True)
+        changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True, record=True)
     changed += put(host, '/oscar/bin/gpud', (dross / 'target/linux/gpud').read_bytes(), keep=True)
     changed += put(host, '/usr/lib/libgpud-new.so', gpud_client(), keep=True)
     for font in FONTS:
@@ -337,7 +356,7 @@ def ship_system(host, machine):
     for name, path in DATA.items():
         changed += put(host, f'/oscar/data/{name}', path.read_bytes())
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
-    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
+    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
     for name, content in tailscale_binaries():
         changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
@@ -517,7 +536,7 @@ def main():
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)
-        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
+        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
             print(f'A new launcher went with it, as the list needs one. {replaced}')
@@ -528,14 +547,15 @@ def main():
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:
-        remote(args.host, f'test -e {previous} && mv {previous} {path} && sync')
+        remote(args.host, f'test -e {previous} && mv {previous} {path} && '
+                          f'{{ ! test -e {path}.source.prev || mv {path}.source.prev {path}.source; }} && sync')
         print(f'{args.program} rolled back. {after}')
     elif args.remove:
-        remote(args.host, f'rm -f {path} {previous} && sync')
+        remote(args.host, f'rm -f {path} {previous} {path}.source {path}.source.prev && sync')
         print(f'{args.program} removed. {after}')
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
-        put(args.host, path, content, keep=True)
+        put(args.host, path, content, keep=True, record=True)
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
 
 

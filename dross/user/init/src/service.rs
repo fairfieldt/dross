@@ -16,6 +16,11 @@
 //! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
 //! duplicates of its handles, so the program reads it as before.
 //!
+//! With `%image-time=SECONDS` (passed on: the launcher reads it too), a shipped file is used only if what it was
+//! built from is no older than the image: tools/ship.py writes `PATH.source` beside it, the commit and its time. A
+//! shipped file with an older record, or none, is retired: the built-in runs, and the log says so once. Shipping a
+//! newer build brings it back.
+//!
 //! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
 //! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
 //! cannot read `service/stop`: a stop ends it once `%stop-ms` has passed, with no handoff.
@@ -125,6 +130,10 @@ pub struct Service {
     pub cpu: u64,
     /// For a Unix program: its argv, and unixd's endpoint to start it through.
     pub unix: Option<Unix>,
+    /// The image's source time (`%image-time`): a shipped build from an older source is retired.
+    pub image_time: Option<u64>,
+    /// The shipped build last retired, so the log says so once.
+    pub retired: Option<Build>,
 }
 // SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
 unsafe impl Send for Service {}
@@ -180,14 +189,52 @@ fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, [u8; 32]
     }
 }
 
+/// What a shipped file was built from: `PATH.source`, the commit and its time, as tools/ship.py writes it.
+fn source_record(system: Option<Handle>, path: &str) -> Option<(String, u64)> {
+    let (memory, length) = sys::unix_image_len(system?, &format!("{path}.source")).ok()?;
+    let pages = sys::mem_size(memory).unwrap_or(0).max(4096);
+    let record = sys::vm_map(memory, 0, pages, 0, dross_abi::vm::READ).ok().and_then(|at| {
+        // SAFETY: mapped just now for `pages` bytes; at most the file's length, and no more than 256, is read.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, length.unwrap_or(0).min(pages).min(256) as usize) };
+        let record = core::str::from_utf8(bytes).ok().and_then(|text| {
+            let (sha, time) = text.trim().split_once(' ')?;
+            Some((String::from(sha), time.parse().ok()?))
+        });
+        let _ = sys::vm_unmap(at, pages);
+        record
+    });
+    let _ = sys::close(memory);
+    record
+}
+
 impl Service {
+    /// Why the shipped file at `path` is older than the image, if it is: then the built-in runs instead.
+    fn older_than_image(&self, path: &str) -> Option<String> {
+        let image = self.image_time?;
+        self.built_in?;
+        match source_record(self.system, path) {
+            None => Some(String::from("no record of what it was built from")),
+            Some((sha, time)) if time < image => Some(format!("built from {sha}, older than this image")),
+            Some(_) => None,
+        }
+    }
+
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
     fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<Build>)> {
         // A shipped build that is not this machine's program, or that failed at its start, is passed over until
         // another is shipped: the built-in runs instead.
-        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
-            if valid && self.failed != Some((size, sum)) { return Some((memory, size, sum)); }
+        let shipped = self.shipped.clone().and_then(|path| identity(self.system, &path).map(|found| (path, found)))
+            .and_then(|(path, (memory, size, sum, valid))| {
+            if valid && self.failed != Some((size, sum)) {
+                let Some(why) = self.older_than_image(&path) else { return Some((memory, size, sum)) };
+                if self.retired != Some((size, sum)) {
+                    println!("service {}: the shipped {path} ({why}) is retired; running the image's", self.name);
+                    self.retired = Some((size, sum));
+                }
+                let _ = sys::close(memory);
+                return None;
+            }
             let _ = sys::close(memory);
             if !valid && self.failed != Some((size, sum)) {
                 println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
@@ -285,6 +332,15 @@ impl Service {
                         });
                         // A file that has gone leaves the running program alone.
                         if now.is_none() || now == running || now == self.failed { continue; }
+                        // A shipped file older than the image is not swapped in; its record may yet be renewed.
+                        if let Some(why) = self.shipped.as_deref().and_then(|path| self.older_than_image(path)) {
+                            if self.retired != now {
+                                println!("service {}: a shipped file ({why}) is retired; the running one stays", self.name);
+                                self.retired = now;
+                            }
+                            continue;
+                        }
+                        self.retired = None;
                         println!("service {}: a new program was shipped; stopping the old one", self.name);
                         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
                         let deadline = sys::after_ms(self.stop_ms);
