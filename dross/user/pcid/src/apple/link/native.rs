@@ -26,6 +26,8 @@ mod retained_topology;
 mod progress;
 #[path = "native_wifi.rs"]
 mod wifi;
+#[path = "chip_power.rs"]
+pub(super) mod chip_power;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {

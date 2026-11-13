@@ -301,6 +301,8 @@ impl Wake {
 /// and drops the rail; on retrains the link, restores the functions and
 /// starts the firmware again.
 pub(super) trait Chip<B: Bus> {
+    /// Another function (Bluetooth) needs the chip powered.
+    fn shared(&self) -> bool;
     fn power_off(&mut self, device: pcie::Device<B>) -> Result<(), alloc::string::String>;
     fn power_on(&mut self) -> Result<pcie::Device<B>, alloc::string::String>;
 }
@@ -424,7 +426,7 @@ pub(super) fn run<B: Bus>(
         // The chip is powered while the radio is wanted and the machine is awake.
         let backend = controller.backend_mut();
         let wanted = backend.radio && !suspended;
-        if !wanted && backend.device.is_some() && !suspended {
+        if !wanted && backend.device.is_some() && !suspended && !chip.shared() {
             let device = backend.device.take().unwrap();
             backend.joined = None;
             let started = sys::clock();

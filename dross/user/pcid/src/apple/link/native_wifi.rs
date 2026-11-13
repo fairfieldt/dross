@@ -346,6 +346,7 @@ impl<P: PinCtrl> Native<P> {
             dma: view.address() as usize,
             fw: &fw,
             root_saved: [0; 4],
+            generation: 1,
             native: self,
         };
         service::run(controller, store, server, ethernet, wake, power, chip)
@@ -386,12 +387,22 @@ struct WifiChip<'a, P: PinCtrl> {
     dma: usize,
     fw: &'a pcie::Firmware<'a>,
     root_saved: [u32; 4],
+    generation: u32,
 }
+/// The chip's power state shared with the Bluetooth function's thread.
+pub(super) static CHIP: super::chip_power::ChipPower = super::chip_power::ChipPower::new();
+
 impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
+    fn shared(&self) -> bool {
+        CHIP.wanted(super::chip_power::Function::Bluetooth)
+    }
     fn power_off(&mut self, mut device: pcie::Device<WifiBus<'a>>) -> Result<(), alloc::string::String> {
         let _ = device.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
         let _ = device.set_int(pcie::C_DOWN, 1);
         drop(device);
+        // Bluetooth (on suspend) stops its DMA first; at most 1 s.
+        let bluetooth = CHIP.wanted(super::chip_power::Function::Bluetooth);
+        self.generation = CHIP.begin_cycle(bluetooth, sys::clock() + 1_000_000_000);
         // No endpoint access from here until the link is back.
         // SAFETY: the owned Wi-Fi ECAM page; bus mastering off before reset.
         unsafe { command_store(self.config + 4, 2) };
@@ -454,6 +465,8 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         let dma = unsafe { pcie::Dma::new(self.dma, DMA_IOVA, DMA_BYTES as usize) };
         let mut device = pcie::start(bus, dma, self.fw).map_err(|e| alloc::format!("start {e:?}"))?;
         firmware_up(&mut device, self.fw).map_err(|e| alloc::format!("firmware {e:?}"))?;
+        // Bluetooth restarts after Wi-Fi's firmware is up.
+        CHIP.powered(self.generation);
         println!(
             "apple-pcie-link: Wi-Fi power on: link {} ms, firmware up {} ms after rail",
             link_ns / 1_000_000,
