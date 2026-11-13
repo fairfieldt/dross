@@ -15,8 +15,9 @@ struct Cue {
 }
 impl Cue {
     fn admit(boot: &Bootstrap) -> Result<(Handle, touch_cue::Layout, u64), Error> {
+        // The OnePlus 6's panel or the 6T's.
         if boot.value_u64("width") != Some(1080)
-            || boot.value_u64("height") != Some(2280)
+            || !matches!(boot.value_u64("height"), Some(2280 | 2340))
             || boot.value("format") != Some("bgr")
         {
             return Err(Error::InvalidArgs);
@@ -50,6 +51,25 @@ impl Cue {
     }
 }
 dross_rt::main!(main);
+/// The human window, from the moment the green cue is fully painted.
+const CAPTURE_NS: u64 = 30_000_000_000;
+const POLL_NS: u64 = 12_500_000;
+/// A poll refused because another guarded operation (a USB session step)
+/// holds the probe watchdog's one slot is tried again this often, this many times.
+const BUSY_RETRY_NS: u64 = 2_000_000;
+const BUSY_RETRIES: u32 = 10;
+fn poll(lease: Handle, output: Handle, busy: &mut u32) -> Result<(), Error> {
+    for _ in 0..BUSY_RETRIES {
+        match sys::touch_poll(lease, output) {
+            Err(Error::Busy) => {
+                *busy += 1;
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(BUSY_RETRY_NS));
+            }
+            other => return other,
+        }
+    }
+    Err(Error::Busy)
+}
 fn copied(at: u64) -> [u8; 4096] {
     let mut b = [0; 4096];
     for (i, v) in b.iter_mut().enumerate() {
@@ -58,10 +78,18 @@ fn copied(at: u64) -> [u8; 4096] {
     }
     b
 }
+/// Every down and lift is printed, and one move in MOVE_EVERY, up to ROWS lines.
+const ROWS: u32 = 160;
+const MOVE_EVERY: u32 = 8;
 fn changes(c: &Change, rows: &mut u32) {
     for id in 0..10 {
         let bit = 1 << id;
-        if (c.down | c.moved | c.lift) & bit == 0 || *rows >= 24 {
+        if (c.down | c.moved | c.lift) & bit == 0 || *rows >= ROWS * MOVE_EVERY {
+            continue;
+        }
+        let is_move = c.down & bit == 0 && c.lift & bit == 0;
+        *rows += if is_move { 1 } else { MOVE_EVERY };
+        if is_move && *rows % MOVE_EVERY != 0 {
             continue;
         }
         if c.lift & bit != 0 {
@@ -73,7 +101,6 @@ fn changes(c: &Change, rows: &mut u32) {
             let kind = if c.down & bit != 0 { "down" } else { "move" };
             println!("touch-contact: {kind} id{id} x{} y{}", p.x, p.y);
         }
-        *rows += 1;
     }
 }
 fn summary(c: &Capture) {
@@ -102,26 +129,35 @@ fn run(boot: Bootstrap) -> Result<bool, Error> {
     let lease = sys::platform_power_acquire(authority)?;
     sys::touch_discover(lease, output)?;
     sys::touch_configure(lease, output)?;
-    let (mut c, seed) = Capture::seed(touch::Report::decode(&copied(at), touch::CONFIGURE)?)?;
-    println!("TOUCH SCREEN NOW: drag one finger, then lift.");
-    println!("touch-contact: capture8 seconds; coordinates1080x2280");
+    let report = touch::Report::decode(&copied(at), touch::CONFIGURE)?;
+    let (mut c, seed) = Capture::seed(report)?;
+    println!(
+        "touch-contact: sensor {}x{}, display {}x{}",
+        u32::from(report.max_x) + 1,
+        u32::from(report.max_y) + 1,
+        layout.width(),
+        layout.height()
+    );
+    println!("TOUCH SCREEN NOW: drag one finger from top-left to bottom-right, lift, then tap the centre.");
+    println!("touch-contact: capture {} seconds", CAPTURE_NS / 1_000_000_000);
     let cue = Cue::show(display, layout, display_bytes)?;
     let mut rows = 0;
+    let mut busy = 0;
     changes(&seed, &mut rows);
     let result = (|| {
         // The human window begins only after the green cue is fully painted.
         let until = sys::clock()
-            .checked_add(8_000_000_000)
+            .checked_add(CAPTURE_NS)
             .ok_or(Error::InvalidArgs)?;
-        for _ in 0..640 {
+        for _ in 0..CAPTURE_NS / POLL_NS {
             if sys::clock() >= until {
                 break;
             }
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(12_500_000));
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(POLL_NS));
             if sys::clock() >= until {
                 break;
             }
-            sys::touch_poll(lease, output)?;
+            poll(lease, output, &mut busy)?;
             let r = touch::Report::decode(&copied(at), touch::POLL)?;
             if let Some(change) = c.poll(r)? {
                 changes(&change, &mut rows)
@@ -140,6 +176,7 @@ fn run(boot: Bootstrap) -> Result<bool, Error> {
     returned?;
     let complete = c.complete_gesture();
     summary(&c);
+    println!("touch-contact: polls retried after Busy {busy}");
     if c.held() != 0 {
         c.cancel();
         println!("touch-contact: capture ended with held contacts; local cancel1");

@@ -49,6 +49,9 @@ for name in ['mba', 'bundle', 'wlan']:
     p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
                    'wlanmdsp.mbn')
 p.add_argument('--board-dir', type=Path, help='with --ufs-check wifi-gate: the bdwlan.* files of BOARD-DATA.json')
+p.add_argument('--touch', action='store_true',
+               help='with --session-ms: qcom-touch-contact-check beside the console, a 30 s human touch capture on the '
+                    'green cue, its lines over USB')
 p.add_argument('--adsp', type=Path, help='with --ufs-check adsp-start, amp-probe or tone: the directory with adsp.mdt and '
                'adsp.b02..b13')
 a = p.parse_args()
@@ -57,14 +60,16 @@ if wifi != all(getattr(a, n) is not None for n in ['mba', 'bundle', 'wlan', 'boa
     raise SystemExit('--ufs-check wifi-gate takes --mba, --bundle, --wlan and --board-dir, and only it does')
 if (a.ufs_check in ('adsp-start', 'amp-probe', 'tone')) != (a.adsp is not None):
     raise SystemExit('--ufs-check adsp-start, amp-probe and tone take --adsp, and only they do')
+if a.touch and (a.ufs_check or a.unix or a.session_ms is None):
+    raise SystemExit('--touch runs beside the plain console with --session-ms and no other check')
 if a.ufs_check and a.unix:
     raise SystemExit('--ufs-check runs beside the plain console, not --unix')
 if a.network and not a.unix:
     raise SystemExit('--network needs --unix')
 if a.session_ms is not None:
     # A console-only session (--ufs-check) is fed by the host's frames on the link alone, with no network function.
-    if not (a.network or a.ufs_check) or not 10_000 <= a.session_ms <= 600_000:
-        raise SystemExit('--session-ms needs --network or --ufs-check, and 10000..600000 ms')
+    if not (a.network or a.ufs_check or a.touch) or not 10_000 <= a.session_ms <= 600_000:
+        raise SystemExit('--session-ms needs --network, --ufs-check or --touch, and 10000..600000 ms')
     # dwc3d's SESSION_TAIL_MS: the last pet is up to 2 s before the span ends and the bark 15 s after it.
     a.until_ms = a.session_ms + 11_000
 elif not 3000 <= a.until_ms <= 13000:
@@ -230,6 +235,16 @@ if unix:
         'start /bin/busybox sh /etc/phone-sshd.sh\n'
         'check-timeout 7000\ncheck /bin/busybox 0 sh /etc/phone-ssh-check.sh\n'
         f'wait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
+elif a.touch:
+    # The console runs beside the touch capture; init waits for it to leave the bus before the reboot. The capture's
+    # grants are those of the 6's contact cue image (results/oneplus-6/port-20261111/touch/ownership/
+    # touch-contact-cue-native-manifest-2.json).
+    touch = ['@resource/qcom-touch-cold-power=resource/qcom-touch-cold-power', '@display=display',
+             '%width=$display-width', '%height=$display-height', '%stride=$display-stride',
+             '%offset=$display-offset', '%format=$display-format']
+    (out / 'input.conf').write_text('channel usbdone\nnative dwc3d @usbdone=done ' + ' '.join(args) + '\n'
+                                    'check-timeout 40000\nnative-check qcom-touch-contact-check 0 ' + ' '.join(touch)
+                                    + f'\nwait usbdone {a.until_ms + 1000}\nsleep 300\nreboot\n')
 else:
     (out / 'input.conf').write_text(f'check-timeout {a.until_ms + 1500}\nnative-check dwc3d 0 ' + ' '.join(args)
                                     + '\nsleep 500\nreboot\n')
@@ -257,6 +272,14 @@ with (out / 'build.log').open('w') as log:
              '--out', str(out / 'bdwlan.bundle')], root / 'dross')
         extra += ['--module', 'mba=' + str(out / 'mba.mbn'), '--module', 'modem=' + str(out / 'modem.bundle'),
                   '--module', 'wlan=' + str(out / 'wlanmdsp.mbn'), '--module', 'bdwlan=' + str(out / 'bdwlan.bundle')]
+    if a.touch:
+        run(['cargo', 'build', '--offline', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p',
+             'qcom-platform', '--features', 'native', '--bin', 'qcom-touch-contact-check', '--target-dir',
+             str(out / 'cargo-dwc3d')], root / 'dross')
+        run(['python3', 'rv64/module.py',
+             str(out / 'cargo-dwc3d/aarch64-unknown-none/release/qcom-touch-contact-check'),
+             str(out / 'qcom-touch-contact-check.elf')], root / 'dross')
+        extra += ['--module', 'qcom-touch-contact-check=' + str(out / 'qcom-touch-contact-check.elf')]
     if a.session_ms is not None and not a.network:
         extra += ['--usb-session-ms', str(a.session_ms)]
     if a.session_ms is not None and a.network:
@@ -309,7 +332,8 @@ names = ['kernel.elf', 'dross.Image', 'init.elf', f'dross-{board}.dtb', 'dwc3d.e
          'native.bundle', f'dross-{board}.img', 'build.log'] + (['unixd', 'unix-netd', 'rootfs.tar'] if unix else []) \
         + (['tcp6-relay.elf'] if a.session_ms is not None and a.network else []) \
         + (['mba.mbn', 'modem.bundle', 'wlanmdsp.mbn', 'bdwlan.bundle'] if wifi else []) \
-        + (['adsp.mdt', 'adsp-loads.bin'] if adsp else [])
+        + (['adsp.mdt', 'adsp-loads.bin'] if adsp else []) \
+        + (['qcom-touch-contact-check.elf'] if a.touch else [])
 artifacts = {n: describe(out / n) for n in names}
 git = lambda *c: subprocess.check_output(['git', *c], cwd=root, text=True).strip()
 x = {
@@ -345,7 +369,10 @@ x = {
                 'GENI FIFO controller) and one read of the TFA9894 REVISIONNUMBER (0x03 at 0x34); GPIO69 then held '
                 'high, the amplifier in reset and never written.' if a.ufs_check == 'amp-probe' else '')
              + (' Then the kernel\'s fixed speaker test tone (ADSP_SPEAKER_TONE) on the board\'s admitted amplifier, '
-                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else ''),
+                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else '')
+             + (' Beside it, qcom-touch-contact-check: touch cold power, Synaptics discovery and configure, a green '
+                'cue on the panel, then 30 s of 12.5 ms polls whose contacts are printed (moves one in eight).'
+                if a.touch else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')

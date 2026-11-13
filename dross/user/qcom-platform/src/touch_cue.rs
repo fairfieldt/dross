@@ -25,6 +25,12 @@ impl Layout {
             offset: (offset / 4).try_into().ok()?,
         })
     }
+    pub fn width(self) -> usize {
+        self.width
+    }
+    pub fn height(self) -> usize {
+        self.height
+    }
     /// Write only active pixels, preserving prefix and scanout row padding.
     pub fn paint(self, mut write: impl FnMut(usize, u32)) {
         for y in 0..self.height {
