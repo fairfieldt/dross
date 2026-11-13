@@ -246,7 +246,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(camera_service(camera_test))
             if camera_check is not None:
                 # One client with camera authority and one view without: streams, then checks the camera went off.
-                result.append(f'native camera-check @camcheck=view @camdenied=denied {camera_check}'.rstrip())
+                # A service that checks only when shipped (camera-check %run-from-start): the image boots without
+                # touching the camera, and `ship.py --restart camera-check` runs the check on the running machine.
+                result.append(f'service camera-check @camcheck=view @camdenied=denied %run-from-start=2 {camera_check}'.rstrip())
             line += ' %offset=$display-offset %scale=2'
             if windowd_gpu:
                 # oscar-windowd-gpu composes on the AGX through its own renderer connection.

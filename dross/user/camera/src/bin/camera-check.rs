@@ -4,6 +4,8 @@
 //! view without `camera`, which must be refused. `%frames=N` (default 8), `%mode=N` (default 0).
 //! `%save=NAME`, with `files:files` in the view, writes the last frame to that file as raw NV12.
 //! Logs frame statistics, never frame content.
+//! Run from an init `service` line with `%run-from-start=N`, it waits until init's Nth start of it, then checks once
+//! and waits for good: on a shared machine, shipping it (`ship.py --restart camera-check`) is what runs the check.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -119,9 +121,30 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Waits, doing nothing, until init asks it to stop.
+fn idle(service: &dross_rt::service::Service) -> i32 {
+    let pause = sys::notify_create().expect("notification");
+    while !service.stop_requested() {
+        let _ = sys::notify_wait(pause, sys::after_ms(1_000));
+    }
+    0
+}
+
 fn main(handle: Handle) -> i32 {
     let b = Bootstrap::read(handle).expect("camera-check bootstrap");
-    match run(&b) {
+    let service = dross_rt::service::Service::from(&b);
+    let from = b.value_u64("run-from-start").unwrap_or(1);
+    if service.supervised() && service.start() < from {
+        println!("camera-check: waiting; ship camera-check to run the check");
+        return idle(&service);
+    }
+    let code = check(&b);
+    if service.supervised() && from > 1 { idle(&service); }
+    code
+}
+
+fn check(b: &Bootstrap) -> i32 {
+    match run(b) {
         Ok(()) => {
             println!("camera-check: pass");
             0

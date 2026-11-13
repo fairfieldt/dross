@@ -58,8 +58,8 @@ class Camera(unittest.TestCase):
         broker = line(text, 'broker ')
         self.assertIn(' @camcheck=view/camcheck %rules/camcheck=camera:camera,camera/status:camera', broker)
         self.assertIn(' @camdenied=view/camdenied %rules/camdenied=camera/status:camera', broker)
-        self.assertEqual(line(text, 'native camera-check '), 'native camera-check @camcheck=view @camdenied=denied %frames=60')
-        self.assertLess(text.index('service apple-isp '), text.index('native camera-check '))
+        self.assertEqual(line(text, 'service camera-check '), 'service camera-check @camcheck=view @camdenied=denied %run-from-start=2 %frames=60')
+        self.assertLess(text.index('service apple-isp '), text.index('service camera-check '))
 
     def test_check_reaches_files_only_with_writable_storage(self):
         text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/dross-m2/home',
