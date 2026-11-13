@@ -25,14 +25,15 @@ p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
 p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB')
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
-MODES = {'unattended': 'buttonscheck', 'keys': 'buttonscheck', 'slider': 'buttonscheck', 'irq-quiet': 'buttonscheck',
-         'irq-keys': 'buttonscheck', 'irq-slider': 'buttonscheck', 'led': 'indicatorcheck', 'vibra': 'indicatorcheck'}
+SPEC = json.loads((Path(__file__).resolve().parent / 'grants.json').read_text())
+MODES = SPEC['program']
 p.add_argument('--mode', choices=sorted(MODES), required=True)
+p.add_argument('--config-only', action='store_true', help='print the init configuration and exit; builds nothing')
 p.add_argument('--hold-ms', type=int, default=5000, help='console hold before the reboot')
 a = p.parse_args()
 root = Path(__file__).resolve().parents[3]
 out, record = a.out.resolve(), a.record.resolve()
-if out.exists() or record.exists():
+if not a.config_only and (out.exists() or record.exists()):
     raise SystemExit('Fresh --out and --record required; never replace an artifact that was booted')
 if not 1000 <= a.hold_ms <= 8000:
     raise SystemExit('--hold-ms must keep the whole boot well inside the 15 s bark')
@@ -94,25 +95,23 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
+metadata.add(Path(__file__).resolve().parent / 'grants.json')
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
 input_before = {k: describe(f) for k, f in inputs.items()}
-out.mkdir(parents=True)
-shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
-shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
-if PROGRAM == 'buttonscheck':
-    grants = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read'] + [f'hardware/qcom-tlmm-gpio{n}' for n in [24, 52, 124, 126]]
-    if a.mode.startswith('irq-'):
-        grants += ['resource/qcom-keys-irq-control', 'resource/qcom-spmi-irq', 'resource/qcom-tlmm-irq']
-elif a.mode == 'led':
-    grants = ['resource/qcom-led-control', 'resource/qcom-pmic-lpg-read', 'resource/qcom-pmic-triled-read']
-else:
-    grants = ['resource/qcom-vibra-control', 'resource/qcom-pmic-haptics-read']
+grants = SPEC['grants'][a.mode]
 args = [f'%mode={a.mode}'] + [f'@{g}={g}' for g in grants]
 # The checker always exits 0 after its verdict line. init holds the console, then reboots to Android; the
 # probe watchdog (bark 15 s, bite 18 s) resets the phone if anything stalls before that.
-(out / 'input.conf').write_text(f'check-timeout {55000 if a.mode in ("keys", "slider", "irq-keys", "irq-slider") else 12000}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+CONFIG = (f'check-timeout {55000 if a.mode in ("keys", "slider", "irq-keys", "irq-slider") else 12000}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+if a.config_only:
+    print(CONFIG, end='')
+    raise SystemExit(0)
+out.mkdir(parents=True)
+(out / 'input.conf').write_text(CONFIG)
+shutil.copyfile(inputs['stock'], out / 'stock-input.dtb')
+shutil.copyfile(inputs['mainline'], out / 'mainline-input.dtb')
 env = dict(os.environ, CARGO_NET_OFFLINE='true')
 commands = []
 began = time.time_ns()

@@ -9,4 +9,7 @@ description = "Qualcomm SPMI PMIC arbiter (version 5) engine over a register tra
 # The fake arbiter and PMIC, for host tests of other crates.
 fake = []
 
+[dev-dependencies]
+qcom-tlmm = { path = "../qcom-tlmm" }
+
 [workspace]

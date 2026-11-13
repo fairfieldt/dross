@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "qcom-spmi"
 version = "0.1.0"
+dependencies = [
+ "qcom-tlmm",
+]
+
+[[package]]
+name = "qcom-tlmm"
+version = "0.1.0"

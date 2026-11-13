@@ -1,0 +1,22 @@
+{
+  "program": {
+    "unattended": "buttonscheck",
+    "keys": "buttonscheck",
+    "slider": "buttonscheck",
+    "irq-quiet": "buttonscheck",
+    "irq-keys": "buttonscheck",
+    "irq-slider": "buttonscheck",
+    "led": "indicatorcheck",
+    "vibra": "indicatorcheck"
+  },
+  "grants": {
+    "unattended": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"],
+    "keys": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"],
+    "slider": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126"],
+    "irq-quiet": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-spmi-irq", "resource/qcom-tlmm-irq"],
+    "irq-keys": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-spmi-irq", "resource/qcom-tlmm-irq"],
+    "irq-slider": ["resource/qcom-pmic-pon-read", "resource/qcom-pmic-keys-read", "hardware/qcom-tlmm-gpio24", "hardware/qcom-tlmm-gpio52", "hardware/qcom-tlmm-gpio124", "hardware/qcom-tlmm-gpio126", "resource/qcom-keys-irq-control", "resource/qcom-spmi-irq", "resource/qcom-tlmm-irq"],
+    "led": ["resource/qcom-led-control", "resource/qcom-pmic-lpg-read", "resource/qcom-pmic-triled-read"],
+    "vibra": ["resource/qcom-vibra-control", "resource/qcom-pmic-haptics-read"]
+  }
+}

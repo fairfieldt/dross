@@ -15,10 +15,13 @@ extern crate std;
 pub mod fake;
 pub mod inventory;
 pub mod controls;
+pub mod grants;
 #[cfg(test)]
 mod inventory_tests;
 #[cfg(test)]
 mod controls_tests;
+#[cfg(test)]
+mod grants_tests;
 #[cfg(test)]
 mod tests;
 
