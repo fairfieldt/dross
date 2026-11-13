@@ -369,6 +369,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
             args.extend(["--vkcheck".into(), built.join("oscar-vkcheck").display().to_string()]);
         }
         args.extend(["--quake".into(), built.join("oscar-quake").display().to_string()]);
+        if b.o.quake_timedemo {
+            // The native Quake's data is the user's own folder, not the image's autoexec.cfg: the launcher tells it.
+            args.extend(["--quake-demo".into(), "demo1".into()]);
+        }
         if !b.o.rest.iter().any(|a| a == "--agx") {
             args.push("--agx".into());
         }

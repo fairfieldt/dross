@@ -1,36 +1,14 @@
 /*
  * What vkQuake needs of a C library that the native runtime doesn't give, for the native build (__dross__).
  *
- * - Files: the player's data comes as read-only Memory the launcher grants (main.rs registers each with oq_vfs_add under
- *   the data directory). Reads of those are served from the mapping here, with as many streams open at once as the
- *   engine wants: it opens the pak again for every file it reads from it. Every other stream is the runtime's. Writing
- *   (config.cfg, saves) fails as it would on a read-only disk.
- * - Directories and stat over the granted files, so the engine finds id1 and lists demos and maps.
+ * - Files: the player's data, saves and config.cfg are in the folder the launcher grants as `files` (folder:Quake),
+ *   which the runtime's streams and Rust's std::fs reach. stat, directories, mkdir and rename go to std::fs through
+ *   main.rs (oq_fs_*); the stream calls the runtime lacks are made of the ones it has.
  * - Semaphores, which sdl.c's SDL_sem is made of.
  * - Network, processes and users: there are none here. The engine runs with -noudp; these fail as on a machine without.
  * - Vulkan: the engine calls vk* functions directly, as against a loader. There's no loader: each is a jump through a
  *   pointer that vkCreateInstance fills in from Honeykrisp's vkGetInstanceProcAddr, which also hands out device functions.
  */
-#undef fopen
-#undef freopen
-#undef fclose
-#undef fread
-#undef fseek
-#undef fseeko
-#undef ftell
-#undef ftello
-#undef fgetc
-#undef getc
-#undef fgets
-#undef getline
-#undef ungetc
-#undef feof
-#undef ferror
-#undef clearerr
-#undef fileno
-#undef fscanf
-#undef setvbuf
-
 #include <dirent.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -53,442 +31,100 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-/* ---- The granted files ---- */
+/* ---- Files, by way of std::fs (main.rs) ---- */
 
-#define ENTRIES 32
-#define PATH_BYTES 256
-struct entry {
-	char path[PATH_BYTES];
-	const unsigned char *data;
-	size_t size;
-};
-static struct entry entries[ENTRIES];
-static int entry_count;
+/* Each returns 0 or an errno. kind: 1 a file, 2 a directory. */
+extern int oq_fs_stat (const char *path, uint64_t *size, int *kind);
+extern int oq_fs_list (const char *path, void *context, void (*emit) (void *context, const char *name, size_t length, int kind));
+extern int oq_fs_mkdir (const char *path);
+extern int oq_fs_rename (const char *from, const char *to);
 
-/* `path` without repeated or trailing slashes, in `out`. Zero if it doesn't fit. */
-static int normalize (const char *path, char *out)
+static int failed (int error)
 {
-	size_t n = 0;
-	for (const char *p = path; *p; ++p)
-	{
-		if (*p == '/' && n && out[n - 1] == '/')
-			continue;
-		if (*p == '.' && n && out[n - 1] == '/' && (p[1] == '/' || !p[1]))
-		{
-			if (p[1])
-				++p;
-			continue;
-		}
-		if (n + 1 >= PATH_BYTES)
-			return 0;
-		out[n++] = *p;
-	}
-	while (n > 1 && out[n - 1] == '/')
-		--n;
-	out[n] = 0;
-	return 1;
-}
-
-/* From main.rs, before the engine starts: the file at `path` is these bytes, for the life of the process. */
-int oq_vfs_add (const char *path, const unsigned char *data, size_t size)
-{
-	if (entry_count == ENTRIES || !normalize (path, entries[entry_count].path))
-		return -1;
-	entries[entry_count].data = data;
-	entries[entry_count].size = size;
-	++entry_count;
-	return 0;
-}
-
-static const struct entry *find (const char *path)
-{
-	char wanted[PATH_BYTES];
-	if (!normalize (path, wanted))
-		return NULL;
-	for (int i = 0; i < entry_count; ++i)
-		if (!strcmp (entries[i].path, wanted))
-			return &entries[i];
-	return NULL;
-}
-
-/* Whether some granted file is below `path`, which is then a directory. */
-static int directory (const char *path)
-{
-	char wanted[PATH_BYTES];
-	if (!normalize (path, wanted))
-		return 0;
-	size_t n = strlen (wanted);
-	for (int i = 0; i < entry_count; ++i)
-		if (!strncmp (entries[i].path, wanted, n) && (entries[i].path[n] == '/' || (n == 1 && wanted[0] == '/')))
-			return 1;
-	return 0;
-}
-
-/* ---- Streams over them ---- */
-
-#define STREAMS 64
-struct stream {
-	const struct entry *file; /* null: free */
-	size_t at;
-	int pushed; /* ungetc's byte, or -1 */
-	int eof;
-};
-static struct stream streams[STREAMS];
-static pthread_mutex_t streams_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static struct stream *ours (FILE *f)
-{
-	struct stream *s = (struct stream *)(void *)f;
-	return s >= streams && s < streams + STREAMS ? s : NULL;
-}
-
-FILE *oq_fopen (const char *path, const char *mode)
-{
-	const struct entry *file = find (path);
-	if (!file)
-	{
-		if (directory (path) || (strchr (mode, 'w') || strchr (mode, 'a') || strchr (mode, '+')))
-		{
-			/* Nothing here is writable; a write would otherwise go to the runtime's absent `files`. */
-			if (strchr (mode, 'r') && !strchr (mode, '+'))
-				errno = EISDIR;
-			else
-				errno = EROFS;
-			return NULL;
-		}
-		errno = ENOENT;
-		return NULL;
-	}
-	if (strchr (mode, 'w') || strchr (mode, 'a') || strchr (mode, '+'))
-	{
-		errno = EROFS;
-		return NULL;
-	}
-	pthread_mutex_lock (&streams_lock);
-	for (int i = 0; i < STREAMS; ++i)
-		if (!streams[i].file)
-		{
-			streams[i] = (struct stream){file, 0, -1, 0};
-			pthread_mutex_unlock (&streams_lock);
-			return (FILE *)(void *)&streams[i];
-		}
-	pthread_mutex_unlock (&streams_lock);
-	errno = EMFILE;
-	return NULL;
-}
-
-FILE *oq_freopen (const char *path, const char *mode, FILE *stream)
-{
-	(void)path;
-	(void)mode;
-	(void)stream;
-	errno = ENOSYS;
-	return NULL;
-}
-
-int oq_fclose (FILE *f)
-{
-	struct stream *s = ours (f);
-	if (!s)
-		return fclose (f);
-	pthread_mutex_lock (&streams_lock);
-	s->file = NULL;
-	pthread_mutex_unlock (&streams_lock);
-	return 0;
-}
-
-size_t oq_fread (void *out, size_t size, size_t count, FILE *f)
-{
-	struct stream *s = ours (f);
-	if (!s)
-		return fread (out, size, count, f);
-	if (!size || !count)
-		return 0;
-	unsigned char *to = out;
-	size_t wanted = size * count, got = 0;
-	if (s->pushed >= 0 && wanted)
-	{
-		to[got++] = (unsigned char)s->pushed;
-		s->pushed = -1;
-	}
-	size_t left = s->file->size - s->at;
-	size_t n = wanted - got < left ? wanted - got : left;
-	memcpy (to + got, s->file->data + s->at, n);
-	s->at += n;
-	got += n;
-	if (got < wanted)
-		s->eof = 1;
-	return got / size;
-}
-
-static int seek (struct stream *s, long long offset, int whence)
-{
-	long long base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (long long)s->at - (s->pushed >= 0) : (long long)s->file->size;
-	if ((whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) || base + offset < 0)
-	{
-		errno = EINVAL;
-		return -1;
-	}
-	s->at = (size_t)(base + offset) > s->file->size ? s->file->size : (size_t)(base + offset);
-	s->pushed = -1;
-	s->eof = 0;
-	return 0;
-}
-
-int oq_fseek (FILE *f, long offset, int whence)
-{
-	struct stream *s = ours (f);
-	return s ? seek (s, offset, whence) : fseek (f, offset, whence);
-}
-
-int oq_fseeko (FILE *f, off_t offset, int whence)
-{
-	struct stream *s = ours (f);
-	return s ? seek (s, offset, whence) : fseeko (f, offset, whence);
-}
-
-long oq_ftell (FILE *f)
-{
-	struct stream *s = ours (f);
-	return s ? (long)s->at - (s->pushed >= 0) : ftell (f);
-}
-
-off_t oq_ftello (FILE *f)
-{
-	struct stream *s = ours (f);
-	return s ? (off_t)s->at - (s->pushed >= 0) : ftello (f);
-}
-
-int oq_fgetc (FILE *f)
-{
-	struct stream *s = ours (f);
-	if (!s)
-		return fgetc (f);
-	if (s->pushed >= 0)
-	{
-		int c = s->pushed;
-		s->pushed = -1;
-		return c;
-	}
-	if (s->at >= s->file->size)
-	{
-		s->eof = 1;
-		return EOF;
-	}
-	return s->file->data[s->at++];
-}
-
-char *oq_fgets (char *out, int size, FILE *f)
-{
-	if (size <= 0)
-		return NULL;
-	int n = 0;
-	while (n < size - 1)
-	{
-		int c = oq_fgetc (f);
-		if (c == EOF)
-			break;
-		out[n++] = (char)c;
-		if (c == '\n')
-			break;
-	}
-	if (!n)
-		return NULL;
-	out[n] = 0;
-	return out;
-}
-
-ssize_t oq_getline (char **line, size_t *capacity, FILE *f)
-{
-	size_t n = 0;
-	for (;;)
-	{
-		int c = oq_fgetc (f);
-		if (c == EOF && !n)
-			return -1;
-		if (n + 2 > *capacity || !*line)
-		{
-			size_t grown = *capacity < 64 ? 128 : *capacity * 2;
-			char *bigger = realloc (*line, grown);
-			if (!bigger)
-			{
-				errno = ENOMEM;
-				return -1;
-			}
-			*line = bigger;
-			*capacity = grown;
-		}
-		if (c == EOF)
-			break;
-		(*line)[n++] = (char)c;
-		if (c == '\n')
-			break;
-	}
-	(*line)[n] = 0;
-	return (ssize_t)n;
-}
-
-int oq_ungetc (int c, FILE *f)
-{
-	struct stream *s = ours (f);
-	if (!s)
-		return ungetc (c, f);
-	if (c == EOF || s->pushed >= 0)
-		return EOF;
-	s->pushed = (unsigned char)c;
-	s->eof = 0;
-	return (unsigned char)c;
-}
-
-int oq_feof (FILE *f)
-{
-	struct stream *s = ours (f);
-	return s ? s->eof : feof (f);
-}
-
-int oq_ferror (FILE *f)
-{
-	return ours (f) ? 0 : ferror (f);
-}
-
-void oq_clearerr (FILE *f)
-{
-	struct stream *s = ours (f);
-	if (s)
-		s->eof = 0;
-	else
-		clearerr (f);
-}
-
-/* Descriptors 100 and up stand for the granted streams, for fstat. */
-#define STREAM_FD 100
-int oq_fileno (FILE *f)
-{
-	struct stream *s = ours (f);
-	if (s)
-		return STREAM_FD + (int)(s - streams);
-	if (f == stdin)
-		return 0;
-	if (f == stdout)
-		return 1;
-	if (f == stderr)
-		return 2;
-	errno = EBADF;
+	errno = error;
 	return -1;
 }
 
-/* Only what reading a demo asks of a granted stream: one "%i" (cl_demo.c). Writable files, the other use, aren't here. */
-int oq_fscanf (FILE *f, const char *format, ...)
-{
-	struct stream *s = ours (f);
-	if (!s || strcmp (format, "%i"))
-		return EOF;
-	char digits[32];
-	int c, n = 0;
-	while ((c = oq_fgetc (f)) != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r'))
-		;
-	while (c != EOF && n < (int)sizeof digits - 1 &&
-		   ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X' ||
-			((c == '-' || c == '+') && !n)))
-	{
-		digits[n++] = (char)c;
-		c = oq_fgetc (f);
-	}
-	if (c != EOF)
-		oq_ungetc (c, f);
-	digits[n] = 0;
-	if (!n)
-		return c == EOF ? EOF : 0;
-	char *end;
-	long value = strtol (digits, &end, 0);
-	if (end == digits)
-		return 0;
-	/* Give back what strtol didn't take, as fscanf would leave it unread. */
-	seek (s, -(long long)strlen (end), SEEK_CUR);
-	va_list ap;
-	va_start (ap, format);
-	*va_arg (ap, int *) = (int)value;
-	va_end (ap);
-	return 1;
-}
-
-int oq_setvbuf (FILE *f, char *buffer, int mode, size_t size)
-{
-	return ours (f) ? 0 : setvbuf (f, buffer, mode, size);
-}
-
-/* ---- Directories and file status ---- */
-
 int stat (const char *path, struct stat *out)
 {
-	const struct entry *file = find (path);
-	if (!file && !directory (path))
-	{
-		errno = ENOENT;
-		return -1;
-	}
+	uint64_t size = 0;
+	int kind = 0, error = oq_fs_stat (path, &size, &kind);
+	if (error)
+		return failed (error);
 	memset (out, 0, sizeof *out);
-	out->st_mode = file ? S_IFREG | 0444 : S_IFDIR | 0555;
+	out->st_mode = kind == 2 ? S_IFDIR | 0755 : S_IFREG | 0644;
 	out->st_nlink = 1;
-	out->st_size = file ? (off_t)file->size : 0;
-	out->st_ino = file ? (ino_t)(file - entries) + 1 : 0;
+	out->st_size = (off_t)size;
 	out->st_blksize = 4096;
 	return 0;
 }
 
+/* Sys_SameFile's question can't be asked of a runtime stream; it answers "not the same". */
 int fstat (int fd, struct stat *out)
 {
-	if (fd < STREAM_FD || fd >= STREAM_FD + STREAMS || !streams[fd - STREAM_FD].file)
-	{
-		errno = EBADF;
-		return -1;
-	}
-	const struct entry *file = streams[fd - STREAM_FD].file;
-	memset (out, 0, sizeof *out);
-	out->st_mode = S_IFREG | 0444;
-	out->st_nlink = 1;
-	out->st_size = (off_t)file->size;
-	out->st_ino = (ino_t)(file - entries) + 1;
-	out->st_blksize = 4096;
-	return 0;
+	(void)fd;
+	(void)out;
+	return failed (EBADF);
+}
+
+int fileno (FILE *f)
+{
+	(void)f;
+	return failed (EBADF);
+}
+
+int mkdir (const char *path, mode_t mode)
+{
+	(void)mode;
+	int error = oq_fs_mkdir (path);
+	return error ? failed (error) : 0;
+}
+
+int rename (const char *from, const char *to)
+{
+	int error = oq_fs_rename (from, to);
+	return error ? failed (error) : 0;
 }
 
 struct __dirstream {
-	int count, next;
-	struct dirent names[ENTRIES];
+	int count, next, capacity;
+	struct dirent *names;
 };
+
+static void listed (void *context, const char *name, size_t length, int kind)
+{
+	DIR *d = context;
+	if (length >= sizeof d->names[0].d_name)
+		return;
+	if (d->count == d->capacity)
+	{
+		int grown = d->capacity ? d->capacity * 2 : 32;
+		struct dirent *bigger = realloc (d->names, (size_t)grown * sizeof *bigger);
+		if (!bigger)
+			return;
+		d->names = bigger;
+		d->capacity = grown;
+	}
+	struct dirent *e = &d->names[d->count++];
+	memset (e, 0, sizeof *e);
+	memcpy (e->d_name, name, length);
+	e->d_type = kind == 2 ? DT_DIR : DT_REG;
+	e->d_ino = (ino_t)d->count;
+	e->d_reclen = sizeof *e;
+}
 
 DIR *opendir (const char *path)
 {
-	char base[PATH_BYTES];
-	if (!normalize (path, base) || !directory (base))
-	{
-		errno = ENOENT;
-		return NULL;
-	}
 	DIR *d = calloc (1, sizeof *d);
 	if (!d)
 		return NULL;
-	size_t n = strlen (base);
-	for (int i = 0; i < entry_count; ++i)
+	int error = oq_fs_list (path, d, listed);
+	if (error)
 	{
-		const char *rest = entries[i].path + n;
-		if (strncmp (entries[i].path, base, n) || *rest != '/')
-			continue;
-		++rest;
-		const char *slash = strchr (rest, '/');
-		size_t length = slash ? (size_t)(slash - rest) : strlen (rest);
-		int seen = 0;
-		for (int j = 0; j < d->count; ++j)
-			seen |= strlen (d->names[j].d_name) == length && !strncmp (d->names[j].d_name, rest, length);
-		if (seen || length >= sizeof d->names[0].d_name)
-			continue;
-		struct dirent *e = &d->names[d->count++];
-		memcpy (e->d_name, rest, length);
-		e->d_name[length] = 0;
-		e->d_type = slash ? DT_DIR : DT_REG;
-		e->d_ino = (ino_t)i + 1;
-		e->d_reclen = sizeof *e;
+		free (d->names);
+		free (d);
+		errno = error;
+		return NULL;
 	}
 	return d;
 }
@@ -500,17 +136,12 @@ struct dirent *readdir (DIR *d)
 
 int closedir (DIR *d)
 {
+	free (d->names);
 	free (d);
 	return 0;
 }
 
-int mkdir (const char *path, mode_t mode)
-{
-	(void)mode;
-	errno = directory (path) ? EEXIST : EROFS;
-	return -1;
-}
-
+/* The folder's root is the engine's base directory. */
 char *getcwd (char *out, size_t size)
 {
 	if (size < 2)
@@ -527,16 +158,161 @@ ssize_t readlink (const char *path, char *out, size_t size)
 	(void)path;
 	(void)out;
 	(void)size;
-	errno = EINVAL;
-	return -1;
+	return failed (EINVAL);
 }
 
-int rename (const char *from, const char *to)
+/* The stream calls the runtime doesn't have, made of fgetc and ungetc. */
+char *fgets (char *out, int size, FILE *f)
 {
-	(void)from;
-	(void)to;
-	errno = EROFS;
-	return -1;
+	if (size <= 0)
+		return NULL;
+	int n = 0;
+	while (n < size - 1)
+	{
+		int c = fgetc (f);
+		if (c == EOF)
+			break;
+		out[n++] = (char)c;
+		if (c == '\n')
+			break;
+	}
+	if (!n)
+		return NULL;
+	out[n] = 0;
+	return out;
+}
+
+ssize_t getline (char **line, size_t *capacity, FILE *f)
+{
+	size_t n = 0;
+	for (;;)
+	{
+		int c = fgetc (f);
+		if (c == EOF && !n)
+			return -1;
+		if (!*line || n + 2 > *capacity)
+		{
+			size_t grown = *capacity < 64 ? 128 : *capacity * 2;
+			char *bigger = realloc (*line, grown);
+			if (!bigger)
+				return failed (ENOMEM);
+			*line = bigger;
+			*capacity = grown;
+		}
+		if (c == EOF)
+			break;
+		(*line)[n++] = (char)c;
+		if (c == '\n')
+			break;
+	}
+	(*line)[n] = 0;
+	return (ssize_t)n;
+}
+
+static int space (int c)
+{
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+/* The formats the engine reads with: %i and %d, %s with an optional width and *, and whitespace (cl_demo.c's CD
+ * track, menu.c's save headers). Anything else ends the scan as a mismatch. */
+int fscanf (FILE *f, const char *format, ...)
+{
+	va_list ap;
+	va_start (ap, format);
+	int assigned = 0, c = 0, any = 0;
+	for (const char *p = format; *p; ++p)
+	{
+		if (space ((unsigned char)*p))
+		{
+			while ((c = fgetc (f)) != EOF && space (c))
+				;
+			if (c != EOF)
+				ungetc (c, f);
+			continue;
+		}
+		if (*p != '%')
+		{
+			if ((c = fgetc (f)) != (unsigned char)*p)
+			{
+				if (c != EOF)
+					ungetc (c, f);
+				break;
+			}
+			continue;
+		}
+		int skip = *++p == '*';
+		if (skip)
+			++p;
+		size_t width = 0;
+		while (*p >= '0' && *p <= '9')
+			width = width * 10 + (size_t)(*p++ - '0');
+		while ((c = fgetc (f)) != EOF && space (c))
+			;
+		if (c == EOF)
+		{
+			va_end (ap);
+			return assigned || any ? assigned : EOF;
+		}
+		any = 1;
+		if (*p == 's')
+		{
+			char *out = skip ? NULL : va_arg (ap, char *);
+			size_t n = 0;
+			while (c != EOF && !space (c) && (!width || n < width))
+			{
+				if (out)
+					out[n] = (char)c;
+				++n;
+				c = fgetc (f);
+			}
+			if (c != EOF)
+				ungetc (c, f);
+			if (out)
+			{
+				out[n] = 0;
+				++assigned;
+			}
+		}
+		else if (*p == 'i' || *p == 'd')
+		{
+			char digits[32];
+			size_t n = 0;
+			if (c == '-' || c == '+')
+			{
+				digits[n++] = (char)c;
+				c = fgetc (f);
+			}
+			while (c != EOF && c >= '0' && c <= '9' && n < sizeof digits - 1)
+			{
+				digits[n++] = (char)c;
+				c = fgetc (f);
+			}
+			if (c != EOF)
+				ungetc (c, f);
+			digits[n] = 0;
+			if (!n || (n == 1 && (digits[0] == '-' || digits[0] == '+')))
+				break;
+			if (!skip)
+			{
+				*va_arg (ap, int *) = (int)strtol (digits, NULL, 10);
+				++assigned;
+			}
+		}
+		else
+			break;
+	}
+	va_end (ap);
+	return assigned;
+}
+
+FILE *freopen (const char *path, const char *mode, FILE *stream)
+{
+	(void)path;
+	(void)mode;
+	(void)stream;
+	errno = ENOSYS;
+	return NULL;
 }
 
 /* The console's input (sys_sdl_unix.c reads stdin for a dedicated server); there is none. */
@@ -551,16 +327,14 @@ ssize_t read (int fd, void *out, size_t count)
 int close (int fd)
 {
 	(void)fd;
-	errno = EBADF;
-	return -1;
+	return failed (EBADF);
 }
 
 int ioctl (int fd, int request, ...)
 {
 	(void)fd;
 	(void)request;
-	errno = ENOTTY;
-	return -1;
+	return failed (ENOTTY);
 }
 
 /* ---- Semaphores: the runtime has mutexes and conditions ---- */

@@ -203,6 +203,14 @@ fn the_list_of_programs_says_how_to_start_each() {
     let quake = oscar_launcher::app_line("quake-wgpu oscar-quake-session native 640x400 assets,datagram Quake wgpu").unwrap();
     assert!(quake.native);
     assert_eq!(quake.reach, [oscar_launcher::Reach::Assets, oscar_launcher::Reach::Datagram]);
+    let quake = oscar_launcher::app_line("quake oscar-quake native 960x600 gpu,audio,folder:Quake Quake (classic)").unwrap();
+    assert_eq!(quake.reach, [oscar_launcher::Reach::Gpu, oscar_launcher::Reach::Audio]);
+    assert_eq!(quake.folder.as_deref(), Some("Quake"));
+    assert_eq!(quake.name, "Quake (classic)");
+    assert_eq!(oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap().folder, None);
+    for bad in ["folder:", "folder:..", "folder:.", "folder:a/b", "folder:Quake,folder:Doom", "files,folder:Quake"] {
+        assert!(oscar_launcher::app_line(&format!("quake oscar-quake native 960x600 {bad} Quake")).is_none(), "{bad}");
+    }
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 source,source Six").is_none());
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 linus Six").is_none());
     for bad in [

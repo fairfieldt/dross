@@ -62,6 +62,8 @@ struct Entry {
     helper: Option<&'static str>,
     /// It gets its own playback stream, when the launcher has the audio service.
     audio: bool,
+    /// Its folder at the root of the user's files, passed alone as `files` (`folder:NAME` in apps.conf).
+    folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -80,6 +82,7 @@ const ENTRIES: &[Entry] = &[
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
         services: &[], helper: None, audio: false,
+        folder: None,
     },
     Entry {
         command: "terminal",
@@ -91,6 +94,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "notepad",
@@ -102,6 +106,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "six",
@@ -113,6 +118,7 @@ const ENTRIES: &[Entry] = &[
         services: &[SOURCE],
         helper: Some("six-run"),
         audio: false,
+        folder: None,
     },
     Entry {
         command: "scrawl",
@@ -124,6 +130,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "oscar chat",
@@ -135,6 +142,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "doom",
@@ -146,9 +154,10 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
-    // vkQuake. On AArch64 (the M2) it is native, on the AGX owner's static Honeykrisp, with its data granted as
-    // `grant/oscar-quake/quake/PATH`; elsewhere a Linux program on gpud's Mesa: desktop/quake/README.md.
+    // vkQuake. On AArch64 (the M2) it is native, on the AGX owner's static Honeykrisp, with the player's data, saves
+    // and settings in the folder Quake of their files; elsewhere a Linux program on gpud's Mesa: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
@@ -159,6 +168,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: true,
+        folder: if cfg!(target_arch = "aarch64") { Some("Quake") } else { None },
     },
     Entry {
         command: "quake-wgpu",
@@ -170,6 +180,7 @@ const ENTRIES: &[Entry] = &[
         services: &[ASSETS, DATAGRAM],
         helper: None,
         audio: false,
+        folder: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -183,6 +194,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: true,
+        folder: None,
     },
     Entry {
         command: "lichess",
@@ -194,6 +206,7 @@ const ENTRIES: &[Entry] = &[
         services: &[NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "webb3",
@@ -205,6 +218,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES, NETWORK],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "python",
@@ -216,6 +230,7 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
         helper: None,
         audio: false,
+        folder: None,
     },
     Entry {
         command: "controls",
@@ -227,6 +242,7 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
         audio: false,
+        folder: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -241,6 +257,7 @@ struct App {
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
     audio: bool,
+    folder: Option<String>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -254,6 +271,7 @@ impl App {
             services: entry.services.to_vec(),
             helper: entry.helper,
             audio: entry.audio,
+            folder: entry.folder.map(String::from),
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -284,6 +302,7 @@ impl App {
                 .collect(),
             helper,
             audio: line.reach.contains(&Reach::Audio),
+            folder: line.folder,
         }
     }
 }
@@ -764,6 +783,36 @@ impl Desktop<'_> {
 
     /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
     /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    /// `folder`, at the root of the user's files, made if it isn't there, as a directory capability for one program:
+    /// writable where the user's files are. None without a files service, or where it can't be made or opened.
+    fn user_folder(&mut self, folder: &str) -> Option<OwnedHandle> {
+        if !oscar_launcher::folder_name(folder) {
+            return None;
+        }
+        let broker = self.services.as_mut()?;
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let opened = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                // On a read-only disk only an existing folder can be opened, and only for reading.
+                match root.create_directory(folder, until) {
+                    Ok(()) | Err(FileError::Exists) => {}
+                    Err(error) => println!("launcher: folder {folder}: {error:?}"),
+                }
+                root.open_directory_endpoint(folder, true, until)
+                    .or_else(|_| root.open_directory_endpoint(folder, false, until))
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match opened {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                println!("launcher: folder {folder}: {error}");
+                None
+            }
+        }
+    }
+
     fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
         let Some(broker) = self.services.as_mut() else { return Ok(None) };
         let until = Deadline::from_now(Duration::from_secs(10));
@@ -950,6 +999,16 @@ impl Desktop<'_> {
             let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
             boot = boot.handle("gpu", owner.as_handle().as_raw());
             renderer.push(owner);
+        }
+        // Its folder in the user's files, as its `files`. The AGX route keeps custody until the bootstrap moves it;
+        // the others give it to the bootstrap now (a start that fails before sending it leaves it open).
+        if let Some(directory) = entry.folder.as_deref().and_then(|name| self.user_folder(name)) {
+            boot = boot.handle("files", directory.as_handle().as_raw());
+            if graphics.native_agx {
+                renderer.push(directory);
+            } else {
+                let _ = directory.into_raw();
+            }
         }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;

@@ -3,10 +3,12 @@
 //! swapchain whose frames land in the window's native Memory. Bootstrap: `window`, and values `width` and `height`.
 //! The argument `-basedir` says where the player's data is. An `audio` stream from the launcher gives it sound.
 //!
-//! The M2 build is native, on static Honeykrisp (`gpu`: the launcher's renderer connection to the AGX owner). Its data
-//! comes as read-only Memory the launcher grants, `quake/PATH` for each file below the value `quake` (default
-//! `/root/quake`); `platform/native.c` serves those to the engine.
+//! The M2 build is native, on static Honeykrisp (`gpu`: the launcher's renderer connection to the AGX owner). Its data,
+//! saves and config.cfg are in the folder the launcher grants as `files` (`folder:Quake`, the user's Quake folder),
+//! which is the engine's base directory, `/`; `files.rs` gives `platform/native.c` that folder's directories.
 mod audio;
+#[cfg(target_os = "dross")]
+mod files;
 mod platform;
 mod wsi;
 
@@ -41,7 +43,11 @@ fn bootstrap() -> Bootstrap {
 fn arguments(b: &Bootstrap, width: u32, height: u32) -> (Vec<String>, String) {
     let mut argv: Vec<String> = std::env::args().collect();
     if cfg!(target_os = "dross") {
-        argv.extend(["-basedir".to_string(), b.value("quake").unwrap_or(data::DEFAULT_DIRECTORY).to_string()]);
+        argv.extend(["-basedir".to_string(), "/".to_string()]);
+        // A timedemo the desktop asks for (desktop.py --quake-demo).
+        if let Some(demo) = b.value("demo") {
+            argv.extend(["+timedemo".to_string(), demo.to_string()]);
+        }
     }
     data::engine_arguments(&argv, width, height, audio::available())
 }
@@ -51,34 +57,18 @@ fn prepare(_: &Bootstrap, directory: &str) -> Result<(), String> {
     data::missing(directory).map_or(Ok(()), Err)
 }
 
-/// Admits the GPU, then maps each granted file and hands it to `native.c` under `directory`.
+/// Admits the GPU, and checks the data is in the folder.
 #[cfg(target_os = "dross")]
-fn prepare(b: &Bootstrap, directory: &str) -> Result<(), String> {
-    use dross_rt::sys;
-    unsafe extern "C" {
-        fn oq_vfs_add(path: *const c_char, data: *const u8, size: usize) -> c_int;
-    }
+fn prepare(b: &Bootstrap, _: &str) -> Result<(), String> {
     dross_c_runtime::link();
     if let Err(error) = dross_native_vulkan::initialize(b) {
         println!("oscar-quake: GPU: {error}");
-        return Err(String::from("Quake needs the GPU, which this desktop doesn't give it."));
+        return Err(String::from("Quake can't use the GPU."));
     }
-    let mut pak = false;
-    for (name, handle) in &b.handles {
-        let Some(path) = name.strip_prefix("quake/") else { continue };
-        let Ok(size) = sys::mem_size(*handle) else { continue };
-        let Ok(at) = sys::vm_map(*handle, 0, size, 0, dross_abi::vm::READ) else { continue };
-        // Granted Memory is whole pages; a text file's tail is zeros.
-        // SAFETY: the read-only mapping just made, kept for the life of the process.
-        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) };
-        let length = if path.ends_with(".pak") { bytes.len() } else { bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1) };
-        let Ok(full) = CString::new(format!("{directory}/{path}")) else { continue };
-        // SAFETY: a C string and the mapping above, which outlives the engine.
-        if unsafe { oq_vfs_add(full.as_ptr(), bytes.as_ptr(), length) } == 0 {
-            pak |= path == "id1/pak0.pak";
-        }
+    if !std::fs::metadata("/id1/pak0.pak").is_ok_and(|m| m.is_file()) {
+        return Err(String::from("Quake data not found. Copy pak0.pak to Quake/id1 in your files."));
     }
-    if pak { Ok(()) } else { Err(String::from("Quake data not found. This desktop was built without pak0.pak.")) }
+    Ok(())
 }
 
 fn main() {
