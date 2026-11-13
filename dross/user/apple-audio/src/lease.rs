@@ -23,6 +23,10 @@ const UNMUTE_DVC: u8 = 0x28;
 const TONE_AMPLITUDE: f64 = 0.1;
 /// Continuous model-gated lease length, then a planned stop and kernel cut.
 const LEASE_NS: u64 = 120_000_000_000;
+/// Bounds on how far captures may lag their nominal stamps before the NCO
+/// switches rate (window minimum over LOG_EVERY periods, about 4 s).
+const LATE_HIGH_NS: u64 = 4_000_000;
+const LATE_LOW_NS: u64 = 1_000_000;
 /// The tone plays for this many periods (about 2 s), then silence while the
 /// amplifiers stay active and the model keeps deciding.
 const TONE_PERIODS: u64 = 24;
@@ -367,10 +371,17 @@ impl Owner {
             return say(&alloc::format!("AudioDma {e:?}"));
         }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
-        let Ok(image) = crate::nco::Image::for_j413_rate(sp::NCO_HZ) else { return say("NCO rate") };
-        for (i, v) in image.words().into_iter().enumerate() {
+        let (Ok(nominal), Ok(slow)) =
+            (crate::nco::Image::for_j413_rate(sp::BCLK_HZ), crate::nco::Image::for_j413_rate(sp::NCO_HZ))
+        else {
+            return say("NCO rate");
+        };
+        // Start at the nominal rate; the loop below keeps the captures' lag behind
+        // their nominal stamps between LATE_LOW_NS and LATE_HIGH_NS.
+        for (i, v) in nominal.words().into_iter().enumerate() {
             w(n, 4 + 4 * i as u64, v);
         }
+        let mut nco_slow = false;
         m(n, 0, 1 << 31, 1 << 31);
         for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
             if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
@@ -670,6 +681,23 @@ impl Owner {
                     dross_rt::println!(
                         "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
                     );
+                    // Rate-match the sample clock to the system clock: each stamp is
+                    // nominal, so a lag that only grew (slow clock) would reach the
+                    // model's 20 ms decision budget after about two hours, and a lead
+                    // (fast clock) the 30 ms bound after about six. The rate words
+                    // change in place; the divider and enable stay as they are.
+                    let switch = if nco_slow { min_late > LATE_HIGH_NS } else { min_late < LATE_LOW_NS };
+                    if switch {
+                        nco_slow = !nco_slow;
+                        let image = if nco_slow { slow } else { nominal };
+                        for (i, v) in image.words().into_iter().enumerate().take(3) {
+                            w(n, 4 + 4 * i as u64, v);
+                        }
+                        dross_rt::println!(
+                            "audio-lease: period {k} NCO {} (lag {min_late} ns)",
+                            if nco_slow { "trimmed slow" } else { "back to nominal" }
+                        );
+                    }
                     min_late = u64::MAX;
                 }
                 if verbose { dross_rt::println!(

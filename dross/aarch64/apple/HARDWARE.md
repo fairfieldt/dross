@@ -584,9 +584,13 @@ under the run's primary results.
   hours. In a daily-driver run, QuakeGL streams through the launcher's audio
   factory (1,679+ writes). Sense RMS rises from an idle 6–9 to 51–114 at DVC
   −20 dB and system volume 50, and every period renews. The speaker owner
-  sleeps between polls. The NCO is trimmed 4.4 ppm slow, so capture stamps lag
-  the hardware by a measured 2.3 ppm and never lead it. At that rate renewal
-  lasts about 19 hours, where the fast clock stopped it after about 6. Evidence:
+  sleeps between polls. At its nominal rate the NCO runs 1.4–2.1 ppm fast
+  against the system clock; trimmed 4.4 ppm slow it runs 2.3 ppm slow. Either
+  way the lag of each capture behind its nominal stamp drifts without bound:
+  fast, the 30 ms lead bound stops renewal after about 6 hours; slow, the
+  model's 20 ms decision budget does after about 2. The owner therefore switches
+  between the two rates to keep the lag between 1 and 4 ms (hardware check
+  pending). Evidence:
   `audio/quake-daily-b869dfc6/acceptance.json`
   (run `daily-driver/hallow-b869dfc6-test-1/`).
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
