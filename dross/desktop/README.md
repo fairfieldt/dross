@@ -50,7 +50,9 @@ on the right in local time (or `--:--` when unavailable): `core/src/timezone.rs`
 that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
 trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
 
-`tray/` is the tray: `oscar-tray`, which the launcher starts where its image is present. It draws a Wi-Fi icon from
+`tray/` is the tray: `oscar-tray`, which init runs as a `service` line (user/init/src/service.rs) with the window
+server's `tray` channel, a broker view of its own (`%rules/tray`), and where a machine has them a `wifi` view and the
+audio `volume` endpoint. `ship.py --restart oscar-tray` replaces it on a running desktop. It draws a Wi-Fi icon from
 `wifi/control`, a battery icon from powerd's `power` and a wired-network icon from netd's `NETWORK_LINKS`, each only
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window

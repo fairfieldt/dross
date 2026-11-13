@@ -158,12 +158,16 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
             # such as the tray's battery icon find it through their view.
             line = line.replace('%rules/desktop=', '%rules/desktop=power:power,') + ' @poweradmin=admin/power'
+            # The tray's own view: the battery from powerd.
+            line = line.replace('%rules/tray=', '%rules/tray=power:power,')
             if writable_root:
                 line = line.replace('%rules/desktop=', '%rules/desktop=programs:files,')
         if mic and line.startswith('broker '):
             # apple-aop registers `microphone` (capture) and `microphone/state` (whether capture runs, never audio).
             # The launcher connects `microphone` only for a program whose apps.conf line has microphone reach.
             line = line.replace('%rules/desktop=', '%rules/desktop=microphone:microphone,microphone/state:microphone,')
+            # The tray's in-use indicator: whether a capture runs, never audio.
+            line = line.replace('%rules/tray=', '%rules/tray=microphone/state:microphone,')
             line += ' @micadmin=admin/microphone'
             if mic_check is not None:
                 line += (' @miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone'
@@ -238,10 +242,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += ' @+agx=gpu'
             if browser_url:
                 line += f' %browser-url={browser_url}'
+            if audio:
+                line += ' @audiofactory=audio'
+        if line.startswith('service oscar-tray '):
+            # The tray, which init runs as a service: Wi-Fi control through its own view, the system volume.
             if wifi:
                 line += ' @wifiui=wifi'
             if audio:
-                line += ' @audiofactory=audio @audiocontrol=volume'
+                line += ' @audiocontrol=volume'
         result.append(line)
         result += after
         after.clear()
