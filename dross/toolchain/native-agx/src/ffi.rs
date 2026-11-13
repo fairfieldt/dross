@@ -71,22 +71,18 @@ pub unsafe extern "C" fn dross_agx_initialize(channel: u32) -> i32 {
 }
 
 /// Gives the adapter the factory it reconnects through when the owner restarted (apple-agxd RESTART.md): after
-/// that, opening a device on the lost anchor CONNECTs through `factory` for a fresh connection. Without it the
-/// first connection is the program's only one.
-///
-/// # Safety
-/// `factory` must name a channel to the owner's factory that stays open for the life of the process. The
-/// adapter only writes CONNECT requests on it and never closes it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dross_agx_set_factory(factory: u32) -> i32 {
-    let factory = dross_rt::sys::Handle(factory);
+/// that, opening a device on the lost anchor CONNECTs through `channel` for a fresh connection. Without it the
+/// first connection is the program's only one. The adapter owns `channel` from the call on, keeps it for the
+/// life of the process and only writes CONNECT requests on it.
+pub fn hold_factory(channel: u32) -> Result<()> {
+    let factory = dross_rt::sys::Handle(channel);
     FILES.lock().unwrap().set_reconnect(Box::new(move || {
         let channel = dross_rt::protocol::gpu::connect(factory).map_err(|_| Error::NO_DEVICE)?;
         // SAFETY: CONNECT's reply moved this new channel to us alone.
         let channel = unsafe { channel_from_raw(channel.0)? };
         Connection::admit(NativeTransport::new(channel))
     }));
-    0
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
