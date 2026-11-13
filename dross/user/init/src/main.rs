@@ -6,6 +6,7 @@ extern crate alloc;
 mod graphics;
 mod vfct;
 mod platform;
+mod service;
 mod terminal;
 mod terminal_retained;
 mod terminal_observed;
@@ -214,6 +215,9 @@ fn main(boot: Handle) -> i32 {
         if matches!(words[0], "start" | "native") {
             ok &= start(&mut b, &mut channels, words, ends[li].take());
         }
+        if words[0] == "service" {
+            ok &= start_service(&mut b, &mut channels, words);
+        }
         li += matches!(words[0], "start" | "native" | "check" | "native-check") as usize;
     }
 
@@ -349,6 +353,7 @@ fn main(boot: Handle) -> i32 {
                 ok &= start(&mut b, &mut channels, words, ends[li].take());
                 li += 1;
             }
+            "service" if i > early => ok &= start_service(&mut b, &mut channels, words),
             "sleep" => sleep(words),
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" | "poweroff" if words.len() <= 2 => {
@@ -374,6 +379,7 @@ fn main(boot: Handle) -> i32 {
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
             "start" | "native" => li += 1,
+            "service" => {}
             "check" | "native-check" => {
                 let end = ends[li].take();
                 li += 1;
@@ -571,6 +577,27 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
     started
 }
 
+/// A `service` line: a native program init starts again whenever it exits (service.rs).
+fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
+    let mut args = take_ends(b, channels, &words[1..]);
+    if !args.moves.get_mut().is_empty() {
+        println!("init.conf: service {}: a move-only grant cannot be given to a program that restarts", words.get(1).unwrap_or(&""));
+        return false;
+    }
+    let Some(name) = args.argv.first().cloned() else {
+        println!("init.conf: service: no program");
+        return false;
+    };
+    let shipped = args.values.iter().position(|(key, _)| key == "shipped").map(|at| args.values.remove(at).1);
+    let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
+    let name = name.rsplit('/').next().unwrap_or(&name).into();
+    let system = b.handle("resource/system").and_then(|system| sys::dup(system, rights::ALL).ok());
+    args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
+    service::start(service::Service { name, built_in, shipped, system, handles: core::mem::take(&mut args.handles),
+        values: core::mem::take(&mut args.values), cpu })
+}
+
 /// `wait CHANNEL [MS]`: false if nothing came.
 fn wait(channels: &mut Channels, words: &[&str]) -> bool {
     let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
@@ -636,6 +663,7 @@ fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
                 channels.push((words[1], alloc::vec![b, a]));
             }
             Some("start" | "native") => ok &= start(b, channels, &words, None),
+            Some("service") => ok &= start_service(b, channels, &words),
             Some("wait") => ok &= wait(channels, &words),
             Some("sleep") => sleep(&words),
             _ => {

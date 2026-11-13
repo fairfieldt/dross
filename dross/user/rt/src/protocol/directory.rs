@@ -219,6 +219,12 @@ impl Client {
             next_id: 1,
         }
     }
+    /// For a program init restarts as a `service`: `endpoint` is the same connection an earlier run of the
+    /// program used. The directory answers only request IDs above the last it saw on a connection, so this
+    /// one starts from the clock, which is past anything an earlier run counted to.
+    pub fn resumed(endpoint: OwnedHandle) -> Self {
+        Self { endpoint: Some(endpoint), next_id: sys::clock().max(1) }
+    }
     pub fn is_retired(&self) -> bool {
         self.endpoint.is_none()
     }
