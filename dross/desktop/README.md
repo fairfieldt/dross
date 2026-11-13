@@ -55,7 +55,8 @@ trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a p
 while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
 list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
 server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
-Icon number 30 is kept for volume. A press on the clock lists the time zones; the one set is shown at once and kept
+Icon number 30 is the system volume, where the launcher was given the audio service's control endpoint as `volume`: a
+slider and a mute box, and no icon once that endpoint closes. 34 and 36 are kept for the camera and the microphone while in use. A press on the clock lists the time zones; the one set is shown at once and kept
 as `timezone NAME` in `.oscar/settings` in the user's files, where the tray reads it at the next start. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar

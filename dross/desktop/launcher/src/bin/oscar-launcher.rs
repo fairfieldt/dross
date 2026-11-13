@@ -11,7 +11,8 @@
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
 //! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
-//! status services of its `services` view and an optional `wifi` view holding `wifi/control`.
+//! status services of its `services` view, an optional `wifi` view holding `wifi/control`, and an optional `volume`, the
+//! audio service's control endpoint.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -301,6 +302,8 @@ struct Desktop<'a> {
     grants: Vec<(String, Handle)>,
     /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
     grants_wifi: Option<Handle>,
+    /// The system volume's control endpoint, where the session gives one, until the tray has it.
+    grants_volume: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -1057,7 +1060,9 @@ impl Desktop<'_> {
         }
         // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
         let wifi = self.grants_wifi.take();
-        if view.is_none() && wifi.is_none() {
+        // The audio service's control endpoint, which sets the system volume and nothing else.
+        let volume = self.grants_volume.take();
+        if view.is_none() && wifi.is_none() && volume.is_none() {
             return Ok(());
         }
         let (ours, theirs) = sys::channel_create()?;
@@ -1072,6 +1077,9 @@ impl Desktop<'_> {
         }
         if let Some(wifi) = wifi {
             boot = boot.handle("wifi", wifi);
+        }
+        if let Some(volume) = volume {
+            boot = boot.handle("volume", volume);
         }
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
@@ -1222,6 +1230,7 @@ fn main(bootstrap: Handle) -> i32 {
         b: &b,
         grants,
         grants_wifi: b.handle("wifi"),
+        grants_volume: b.handle("volume"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")
