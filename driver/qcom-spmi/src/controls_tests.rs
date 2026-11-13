@@ -298,7 +298,7 @@ fn led_set_follows_the_r11_sequence_for_the_lpg_lite_channel() {
     assert_eq!(r.triled, 0x80);
     assert_eq!(r.ctl & 0x04, 0x04);
     let f = a.into_regs();
-    assert_eq!(f.get(3, 0xb541), 0x33, "9-bit size, 19.2 MHz clock select");
+    assert_eq!(f.get(3, 0xb541), 0x13, "9-bit size (bit 4), 19.2 MHz clock select");
     assert_eq!(f.get(3, 0xb542), 0x05);
     assert_eq!(f.get(3, 0xb544), 128);
     assert_eq!(f.get(3, 0xb545), 0);

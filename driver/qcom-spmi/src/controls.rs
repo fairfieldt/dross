@@ -217,9 +217,12 @@ const PWM_SYNC: u16 = 0x47;
 /// R11 `QPNP_EN_GLITCH_REMOVAL_MASK`. R11 sets it to enable glitch removal after the PWM runs and clears it while
 /// configuring; Linux v6.12 names the same bit the other way round. This phone runs R11.
 const GLITCH_BIT: u8 = 1 << 5;
-/// R11 `QPNP_SET_PWM_CLK` for a 9-bit PWM on clock 19.2 MHz (select `clk + 1 = 3`): size field `(9 - 6) << 4`.
+/// R11 `QPNP_SET_PWM_CLK` for a 9-bit PWM on clock 19.2 MHz writes `3 | (9 - 6) << 4 = 0x33` (stock `qcom,supported-sizes`
+/// are 6 and 9). Bit 5 does not exist on this LPG-lite channel (led-4, results/oneplus-6/port-20261111/buttons/led-4: `0x33`
+/// read back `0x13`; the channel reports type 0x13, subtype 0x11); the size field is bit 4 alone, as Linux v6.12 writes for
+/// `LPG_SUBTYPE_LPG_LITE`. `0x13` is what the hardware latches from R11's value, so it is written directly and verified.
 /// Pre-divider 1 and exponent 5 give 512 * 32 / 19.2 MHz = 0.853 ms, the largest period not above 1 ms.
-const SIZE_CLK: u8 = 3 | 3 << 4;
+const SIZE_CLK: u8 = 3 | 1 << 4;
 const PREDIV_EXP: u8 = 5;
 /// R11 `qpnp_set_control`: for this LPG-lite subtype (`QPNP_LPG_S_CHAN_SUB_TYPE`, 0x11) the output bit 5 is not used;
 /// enabled PWM mode is high (bit 7), low (bit 6) and PWM source (bit 2); disabled is the source bit alone.

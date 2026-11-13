@@ -65,7 +65,12 @@ check('R11 control bits', rconst('CTL_ON'), pdef('QPNP_EN_PWM_HIGH_MASK') | pdef
 check('R11 disabled control is the source bit', rconst('CTL_OFF'), pdef('QPNP_PWM_SRC_SELECT_MASK'))
 check('R11 control macro: hi, lo, out, src, ramp', True, 'QPNP_ENABLE_PWM_MODE(chip) \\\n\tqpnp_set_control((chip), 1, 1, 1, 1, 0)' in pwm and 'QPNP_DISABLE_PWM_MODE(chip) \\\n\tqpnp_set_control((chip), 0, 0, 0, 1, 0)' in pwm)
 check('R11 output bit not used for S_CHAN', True, 'if (chip->sub_type != QPNP_LPG_S_CHAN_SUB_TYPE)\n\t\tvalue |= (pwm_out << QPNP_EN_PWM_OUTPUT_SHIFT);' in pwm)
-check('R11 size field 5:4 = size - 6, clk select clk + 1', rconst('SIZE_CLK'), 3 | ((9 - 6) << 4) if all(x in pwm for x in ['QPNP_PWM_SIZE_SHIFT\t\t\t4', 'QPNP_PWM_SIZE_MASK\t\t\t0x30', 'val = (clk + 1) & QPNP_PWM_FREQ_CLK_SELECT_MASK;', '(pwm_size - QPNP_MIN_PWM_BIT_SIZE)']) else -1)
+r11_size_clk = 3 | ((9 - 6) << 4) if all(x in pwm for x in ['QPNP_PWM_SIZE_SHIFT\t\t\t4', 'QPNP_PWM_SIZE_MASK\t\t\t0x30', 'val = (clk + 1) & QPNP_PWM_FREQ_CLK_SELECT_MASK;', '(pwm_size - QPNP_MIN_PWM_BIT_SIZE)']) else -1
+check('R11 writes 0x33 for 9-bit on 19.2 MHz', 0x33, r11_size_clk)
+# Bit 5 does not exist on the LPG-lite channel (led-4 read 0x33 back as 0x13): the crate writes what the hardware latches,
+# which is also Linux v6.12's value for LPG_SUBTYPE_LPG_LITE (clock select | BIT(4)).
+check('crate size/clock is R11 value without the absent bit 5', rconst('SIZE_CLK'), r11_size_clk & ~0x20)
+check('Linux v6.12 lite size bit', True, bool(re.search(r'case LPG_SUBTYPE_LPG_LITE:\s*default:\s*val \|= BIT\(4\);', lpg)))
 check('R11 prediv field 6:5, exponent 2:0', True, all(x in pwm for x in ['QPNP_PWM_FREQ_PRE_DIVIDE_MASK\t\t0x60', 'QPNP_PWM_FREQ_EXP_MASK\t\t\t0x07']))
 check('R11 sync written after the value for S_CHAN', True, 'chip->sub_type == QPNP_LPG_S_CHAN_SUB_TYPE) {\n\t\tvalue = QPNP_PWM_SYNC_VALUE & QPNP_PWM_SYNC_MASK;' in pwm)
 check('R11 value written again after enable', True, 'if (state == QPNP_PWM_ENABLE)\n\t\treturn qpnp_lpg_save_pwm_value(chip);' in pwm)
