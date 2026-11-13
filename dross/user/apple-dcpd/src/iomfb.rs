@@ -99,7 +99,9 @@ impl Iomfb {
             buffers: Vec::new(),
             piodma: None,
             piodma_device: b.handle("piodma-dma").zip(b.value_u64("piodma-device")),
-            descriptors: 0,
+            // Descriptor IDs start at 1: the DCP takes 0 as a failed allocation (Asahi dcp.c
+            // reserves it; results/apple-m2/m2-dcp/probe-3f/run-1).
+            descriptors: 1,
             chunks: Vec::new(),
             modes: Vec::new(),
             scale: 0,
