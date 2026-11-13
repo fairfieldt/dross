@@ -433,6 +433,10 @@ pub const TRAY_CONNECT: &[u8] = b"CONN";
 /// What the tray's program hears when an icon is pressed: then the icon's number (u32).
 pub const TRAY_PRESSED: &[u8] = b"PRES";
 const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
+/// What the holder of the optional `screenshot` channel sends for a picture of the screen, and what the answer starts
+/// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
+/// first. It's the scene as the server composes it, pointer and all, whatever draws the display. For tests.
+pub const SCREENSHOT: &[u8] = b"SHOT";
 /// What a tray message asks for.
 enum TrayRequest {
     Icon(u32, Option<Canvas>),
@@ -1022,6 +1026,10 @@ fn run_common(
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
     }
+    let screenshot = b.handle("screenshot");
+    if let Some(channel) = screenshot {
+        sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
+    }
     // The status tray's program, once the launcher has started one.
     let mut tray: Option<Handle> = None;
     let mut next_connection = connections.len() as u32 + 1;
@@ -1133,6 +1141,27 @@ fn run_common(
                     }
                     Err(e) if idle(e) => break,
                     Err(_) => break,
+                }
+            }
+        }
+        if let Some(channel) = screenshot
+            && let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0)
+            && bytes[..4] == *SCREENSHOT
+        {
+            let (width, height) = server.dimensions();
+            if let Ok(mut scene) = Canvas::new(width, height) {
+                server.paint_reference(&mut scene);
+                let pixels = scene.pixels();
+                // SAFETY: a u32 slice read as the same memory's bytes.
+                let raw = unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
+                if let Some(memory) = memory_with(raw) {
+                    let mut answer = [0; 12];
+                    answer[..4].copy_from_slice(SCREENSHOT);
+                    answer[4..8].copy_from_slice(&width.to_le_bytes());
+                    answer[8..].copy_from_slice(&height.to_le_bytes());
+                    if sys::channel_write(channel, &answer, &[memory]).is_err() {
+                        let _ = sys::close(memory);
+                    }
                 }
             }
         }

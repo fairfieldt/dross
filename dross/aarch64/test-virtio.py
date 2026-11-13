@@ -482,29 +482,34 @@ def tray(work, accel):
     qmp_path.unlink(missing_ok=True)
     session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
-            'channel ethernet\nchannel netready\n'
+            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\n'
             'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @services=view/desktop '
             '%rules/desktop=wifi/control:wifi,power:power,net/connect:network\n'
             + VIRTIOD.format(extra='@seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
-            'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dhcp=1\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
+            'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
             f'native oscar-launcher @launch=windowd @services=services @module/oscar-tray=module/oscar-tray {fonts}\n'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake']],
+                                                     'tray-power-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                              '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
-                             '-netdev', 'user,id=wired', '-device', 'virtio-net-device,netdev=wired'])
+                             '-netdev', f'user,id=wired,hostfwd=tcp:127.0.0.1:{port}-:5999',
+                             '-device', 'virtio-net-device,netdev=wired'])
     shots = []
     def shot(name):
         width, height, pixels = screen(socket_path, work, 'shot')
@@ -567,6 +572,16 @@ def tray(work, accel):
         click(qmp_path, *BATTERY)
         closed = settle('the battery panel closing', battery)
         print('ok battery: its panel opens and closes', flush=True)
+        # The guest's own picture of its screen, as hardware tests take one, is what QEMU shows.
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
+            own = b''
+            while chunk := client.recv(1 << 20):
+                own += chunk
+        magic, width, height, maximum, own = own.split(maxsplit=4)
+        (work / 'screenshot-from-guest.ppm').write_bytes(b'P6\n%s %s\n255\n' % (width, height) + own)
+        if (magic, int(width), int(height), maximum) != (b'P6', 1280, 800, b'255') or own != screen(socket_path, work, 'settle')[2]:
+            raise RuntimeError('oscar-screenshot does not match the display')
+        print('ok oscar-screenshot: the guest\'s own picture matches the display', flush=True)
         # Wired: its panel, then the cable out and back.
         click(qmp_path, *WIRED)
         wired = settle('the network panel', closed)
