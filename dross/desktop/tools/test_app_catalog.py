@@ -333,6 +333,17 @@ class Ship(unittest.TestCase):
         self.assertEqual(app_catalog.check('aarch64', modules), [])
 
 
+    def test_graph_keeps_the_kernel_log_once_the_disk_is_ready(self):
+        import desktop_graph
+        sys.path.insert(0, str(app_catalog.DESKTOP.parent / 'user/init/tools'))
+        import init_conf_check
+        conf = desktop_graph.init_conf('aarch64', source_sha='a' * 40, fonts='@/f=file/f')
+        lines = conf.splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
+        self.assertLess(lines.index(desktop_graph.READY), logd)
+        self.assertEqual([e for e in init_conf_check.check(conf) if 'logd' in e], [])
+
+
 class LogCheck(unittest.TestCase):
     def test_listed_apps(self):
         want = ' '.join(row[0] for row in app_catalog.entries(app_catalog.apps_conf('aarch64')))

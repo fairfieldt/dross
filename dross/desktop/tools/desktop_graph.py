@@ -13,6 +13,8 @@ The Linux side sees the data disk at /disk, so the user's files are /disk/home a
 from pathlib import Path
 import hashlib
 import json
+import os
+import subprocess
 import tomllib
 
 import app_catalog
@@ -20,6 +22,8 @@ import app_catalog
 PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
 # On the data disk, as fsd serves them: the user's files and the programs folder ship.py writes.
 FILES_ROOT, PROGRAMS_ROOT = '/home', '/oscar'
+# The kernel log of this boot and the three before it (unix/probe/logd.c), on the data disk.
+LOG_ROOT = '/log'
 READY = 'require fsready 60000 7265616479'
 # A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
 LAUNCHER_STOP_MS = 25000
@@ -62,7 +66,7 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'files-root', 'programs-root', 'writable'}
+    unknown = set(data) - {'arch', 'base', 'features', 'files-root', 'programs-root', 'log-root', 'writable'}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
     if unknown:
@@ -121,6 +125,22 @@ def paths(data):
     return data.get('files-root', FILES_ROOT), data.get('programs-root', PROGRAMS_ROOT)
 
 
+def log_root(data):
+    return data.get('log-root', LOG_ROOT)
+
+
+def unix_tools(arch, out):
+    """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}."""
+    root = app_catalog.DESKTOP.parent
+    tools = {}
+    for tool in ['logd']:
+        target = Path(out) / tool
+        subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)
+        tools[f'usr/bin/{tool}'] = target
+    return tools
+
+
 def record(name, inputs=(), features=(), data=None):
     """/etc/dross-platform: what tools/ship.py needs to know of a machine, from the machine."""
     files, programs = paths(platform_data(data or name))
@@ -158,6 +178,8 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
             f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
+            # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
+            *([f'service /usr/bin/logd %unix=1 /disk{log_root(data)}'] if writable else []),
             *lines(selected, 'services', values),
             'require netready 30000 7265616479',
             # SSH on every address, for tools/ship.py and a shell: the root's host key, converted for Dropbear.

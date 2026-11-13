@@ -15,6 +15,10 @@
 //! stays open across restarts. A hardware capsule (`@hardware/...=NAME`) is a channel holding one message that
 //! its reader consumes: init reads it once and gives each start a new channel holding the same bytes and
 //! duplicates of its handles, so the program reads it as before.
+//!
+//! With `%unix=1` (not passed on) the program is a Unix one, started like a `start` line: its arguments are its
+//! argv, and the line's handles and values its bootstrap. Everything above holds, except that a Unix program
+//! cannot read `service/stop`: a stop ends it once `%stop-ms` has passed, with no handoff.
 use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
@@ -119,9 +123,25 @@ pub struct Service {
     pub failed: Option<Build>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
+    /// For a Unix program: its argv, and unixd's endpoint to start it through.
+    pub unix: Option<Unix>,
 }
 // SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
 unsafe impl Send for Service {}
+
+pub struct Unix {
+    pub argv: Vec<String>,
+    pub personality: Option<Handle>,
+}
+impl Unix {
+    fn spawn(&self, image: Handle, boot: Handle) -> sys::Result<Handle> {
+        let argv: Vec<&str> = self.argv.iter().map(String::as_str).collect();
+        match self.personality {
+            Some(endpoint) => sys::spawn_linux_served(endpoint, image, &argv, &crate::LINUX_ENV, Some(boot), None),
+            None => sys::spawn_linux(image, &argv, &crate::LINUX_ENV, Some(boot)),
+        }
+    }
+}
 
 /// This machine's ELF e_machine.
 #[cfg(target_arch = "aarch64")]
@@ -218,7 +238,10 @@ impl Service {
         }
         if !self.values.iter().any(|(key, _)| key == "program") { boot = boot.value("program", &self.name); }
         let process = boot.value("service-start", &format!("{start}")).send().and_then(|channel| {
-            sys::spawn(image, &self.name, Some(channel), self.cpu).inspect_err(|_| { let _ = sys::close(channel); })
+            match &self.unix {
+                Some(unix) => unix.spawn(image, channel),
+                None => sys::spawn(image, &self.name, Some(channel), self.cpu),
+            }.inspect_err(|_| { let _ = sys::close(channel); })
         });
         if let Some((memory, ..)) = shipped { let _ = sys::close(memory); }
         match process {

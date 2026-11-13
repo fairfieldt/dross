@@ -326,10 +326,10 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from camera_calibration import calibration
         camera_calibration, camera_record = calibration(args.camera_daemon)
-    # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
-    helper = out / 'kmsg'
-    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
+    # A nonblocking snapshot is also usable from SSH after windowd owns the screen; logd keeps the log on the disk.
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(out / 'kmsg')],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    tools = {'usr/bin/kmsg': out / 'kmsg', **desktop_graph.unix_tools('aarch64', out)}
     if mic:
         # The shell's microphone meter: it opens /dev/microphone, which asks the user.
         meter = out / 'mic-level'
@@ -348,7 +348,8 @@ def main():
         new.addfile(entry, io.BytesIO(identity))
     modules['rootfs.tar'].write_bytes(root.getvalue())
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
-        archive.add(helper, arcname='usr/bin/kmsg')
+        for name, path in tools.items():
+            archive.add(path, arcname=name)
         if mic:
             archive.add(meter, arcname='usr/bin/mic-level')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()

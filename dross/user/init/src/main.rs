@@ -600,7 +600,7 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
     started
 }
 
-/// A `service` line: a native program init starts again whenever it exits (service.rs).
+/// A `service` line: a native program, or with `%unix=1` a Unix one, init starts again whenever it exits (service.rs).
 /// `pci`: its pcid connection, which init keeps so the runs share it, and releases between them (service.rs).
 fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let mut args = take_ends(b, channels, &words[1..]);
@@ -616,6 +616,10 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
         .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
+        args.values.remove(at);
+        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
+    });
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // Every service can be replaced by shipping a build: ship.py --restart NAME writes this path.
@@ -641,7 +645,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
     }
     service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu })
+        values: core::mem::take(&mut args.values), cpu, unix })
 }
 
 /// `wait CHANNEL [MS]`: false if nothing came.
@@ -940,10 +944,9 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             return None;
         }
     };
-    let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
     let process = if let Some(endpoint) = b.handle("personality") {
-        sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
-    } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
+        sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None)
+    } else { sys::spawn_linux(img, &argv, &LINUX_ENV, Some(boot)) };
     match process {
         Ok(p) => {
             terminal_observed::record(&args.argv[0], p);
@@ -961,6 +964,9 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
         }
     }
 }
+
+/// The environment of a Unix program init starts.
+pub const LINUX_ENV: [&str; 5] = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
 
 /// A path is a file on the root; anything else a boot module.
 fn image(b: &Bootstrap, program: &str) -> Option<Handle> {

@@ -5,6 +5,7 @@ arch = "aarch64"
 # The USB disk's layout, from before the graph: the user's files and the programs folder under /dross-m2.
 files-root = "/dross-m2/home"
 programs-root = "/dross-m2/oscar"
+log-root = "/dross-m2/log"
 
 [base]
 channels = [

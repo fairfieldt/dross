@@ -88,6 +88,13 @@ class BootUpdate(unittest.TestCase):
     def test_without_it_the_internal_disk_is_unowned(self):
         self.assertNotIn('apple-ans', configure())
 
+    def test_a_writable_disk_keeps_the_kernel_log(self):
+        lines = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735').splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/dross-m2/log')
+        self.assertLess(lines.index('require fsready 60000 7265616479'), logd)
+        # Every hallow image has the writable disk (the one desktop graph), so every one keeps the log.
+        self.assertIn('service /usr/bin/logd %unix=1 /disk/dross-m2/log', configure().splitlines())
+
 
 if __name__ == '__main__':
     unittest.main()
