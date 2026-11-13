@@ -7,9 +7,12 @@
 //! chip's power, and this one asks it over the `owner` channel
 //! (`apple_bluetooth::owner`).
 //!
-//! Bootstrap: `hardware` (the kernel's `hardware/apple-bluetooth` capsule),
-//! `owner`, `firmware` (the module from `bluetooth_firmware.py`) and, optionally,
-//! `services` (the broker admin connection).
+//! Bootstrap: `cfg`, `bar2`, `bar0` (the kernel's `resource/apple-bluetooth-*`
+//! windows), `data` (the loader's address and calibration), `owner`, `firmware`
+//! (the module from `bluetooth_firmware.py`) and, optionally, `services` (the
+//! broker admin connection). All of them can be given again, so init can run
+//! this as a `service` and restart it with the same grants; `service/stop`
+//! asks it to leave the function quiet and exit.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -24,7 +27,7 @@ use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
     deadline::{Deadline, Duration},
-    owned::{self, Memory, OwnedHandle},
+    owned::{Memory, OwnedHandle},
     println, sys,
 };
 use oscar_bluetooth_control::{
@@ -39,18 +42,12 @@ const IDENTITY: u32 = 0x5f71_14e4;
 /// The log reader takes a snapshot about every second.
 const STEP_PAUSE_MS: u64 = 2200;
 const WINDOWS: [(&str, u64, u64); 3] =
-    [("btcfg", 0x690101000, 0x1000), ("btbar2", 0x6c2000000, 0x1000000), ("btbar0", 0x6c3000000, 0x100000)];
+    [("cfg", 0x690101000, 0x1000), ("bar2", 0x6c2000000, 0x1000000), ("bar0", 0x6c3000000, 0x100000)];
 
 fn info(handle: Handle) -> Result<[u64; 6], Error> {
     let mut words = [0; 6];
     sys::raw(number::OBJECT_INFO, [handle.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0])?;
     Ok(words)
-}
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 /// Announces a bring-up step and waits long enough for the wired log reader to record it, so a
 /// stall or reset in the step still leaves its name (results/apple-m2/bluetooth/run-3 ended with
@@ -73,6 +70,44 @@ fn receive(owner: Handle, deadline: u64) -> Result<(u32, u32), Error> {
     }
     owner::parse(&bytes[..n]).ok_or(Error::InvalidArgs)
 }
+/// init's `service/stop` channel, if init runs this as a `service`.
+static STOP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The function's ECAM page, so a stop can turn bus mastering off from anywhere.
+static CONFIG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// If init has asked this service to stop: leave the function with bus mastering off, so the next
+/// instance (a new build, shipped to the running system) finds it quiet, and exit.
+fn stop_if_asked() {
+    let channel = STOP.load(core::sync::atomic::Ordering::Relaxed);
+    if channel == 0 {
+        return;
+    }
+    let mut bytes = [0u8; 8];
+    let mut handles = [Handle(0); 1];
+    if let Ok((n, _)) = sys::channel_read(Handle(channel), &mut bytes, &mut handles, 0) {
+        if &bytes[..n] == b"stop" {
+            let config = CONFIG.load(core::sync::atomic::Ordering::Relaxed);
+            if config != 0 {
+                // SAFETY: COMMAND in the owned ECAM page; memory decoding stays, bus mastering goes.
+                unsafe { store16(config + 4, 2 | 1 << 10) };
+            }
+            println!("apple-bluetoothd: stopping for a restart; bus mastering off");
+            sys::exit(0);
+        }
+    }
+}
+
+/// The next message from the owner, answering a stop request while it waits.
+fn receive_or_stop(owner: Handle) -> Result<(u32, u32), Error> {
+    loop {
+        stop_if_asked();
+        match receive(owner, sys::clock() + 500_000_000) {
+            Err(Error::TimedOut | Error::ShouldWait) => {}
+            other => return other,
+        }
+    }
+}
+
 /// A pending request to stop for a power cycle, without waiting.
 fn quiesce_request(owner: Handle) -> Option<u32> {
     loop {
@@ -330,6 +365,7 @@ fn session(
     };
     let mut wanted = true;
     loop {
+        stop_if_asked();
         // The owner asks us to stop before the chip loses power.
         if let Some(generation) = quiesce_request(owner) {
             return Some(generation);
@@ -374,9 +410,36 @@ struct Loader {
     bf_calibration: Vec<u8>,
     address: Option<[u8; 6]>,
 }
+impl Loader {
+    /// The kernel's `DBTDATA1` object: flags, address, the two calibration lengths, then the blobs.
+    fn read(code: &'static [u8], ptb: &'static [u8], data: Option<Handle>) -> Result<Self, Error> {
+        let mut loader = Self { code, ptb, calibration: Vec::new(), bf_calibration: Vec::new(), address: None };
+        let Some(data) = data else { return Ok(loader) };
+        // SAFETY: the bootstrap's handle, used only here.
+        let memory = unsafe { Memory::from_raw(data) };
+        let size = sys::mem_size(memory.as_handle().as_raw())?;
+        let map = memory.map(0, size, vm::READ)?;
+        // SAFETY: mapped just now, read-only, for `size` bytes; copied out below.
+        let b = unsafe { core::slice::from_raw_parts(map.address() as *const u8, size as usize) };
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        if b.len() < 28 || &b[..8] != b"DBTDATA1" || 28 + word(20) + word(24) > b.len() {
+            return Err(Error::InvalidArgs);
+        }
+        if word(8) & 1 != 0 {
+            loader.address = b[12..18].try_into().ok();
+        }
+        loader.calibration = b[28..28 + word(20)].to_vec();
+        loader.bf_calibration = b[28 + word(20)..28 + word(20) + word(24)].to_vec();
+        Ok(loader)
+    }
+}
 
 fn run(b: &Bootstrap) -> Result<(), Error> {
     let owner = b.handle("owner").ok_or(Error::NotFound)?;
+    if let Some(stop) = b.handle("service/stop") {
+        STOP.store(stop.0, core::sync::atomic::Ordering::Relaxed);
+    }
+    println!("apple-bluetoothd: start {}", b.value("service-start").unwrap_or("1"));
     // The firmware module, mapped for the life of the process.
     // SAFETY: init passes the module as a Memory handle we now own.
     let memory = unsafe { Memory::from_raw(b.handle("firmware").ok_or(Error::NotFound)?) };
@@ -389,30 +452,20 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         println!("apple-bluetoothd: firmware module incomplete");
         return Err(Error::InvalidArgs);
     };
-    // The kernel's capsule: the function's ECAM page and BAR room, and the loader's data.
-    // SAFETY: the bootstrap's handle, used only here.
-    let capsule = unsafe { OwnedHandle::from_raw(b.handle("hardware").ok_or(Error::NotFound)?) };
-    let mut message = owned::receive(capsule.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-    let meta = Bootstrap::parse(message.bytes(), &alloc::vec![Handle(0); message.handle_count()]);
+    // The function's ECAM page and BAR room, and the loader's data.
     let mut windows = Vec::new();
-    for (at, (name, base, size)) in WINDOWS.iter().enumerate() {
-        if meta.handles.get(at).map(|h| h.0.as_str()) != Some(*name) {
-            return Err(Error::InvalidArgs);
-        }
-        windows.push(Mapped::map(message.take_handle(at).ok_or(Error::BadHandle)?, *base, *size)?);
+    for (name, base, size) in WINDOWS {
+        // SAFETY: the bootstrap's handle, used only here; the mapping is kept for the process's life.
+        let resource = unsafe { OwnedHandle::from_raw(b.handle(name).ok_or(Error::NotFound)?) };
+        windows.push(Mapped::map(resource, base, size)?);
     }
-    let loader = Loader {
-        code,
-        ptb,
-        calibration: meta.value("bt-cal").and_then(unhex).unwrap_or_default(),
-        bf_calibration: meta.value("bt-bf-cal").and_then(unhex).unwrap_or_default(),
-        address: meta.value("bt-addr").and_then(unhex).and_then(|v| v.try_into().ok()),
-    };
+    let loader = Loader::read(code, ptb, b.handle("data"))?;
     println!(
         "apple-bluetoothd: firmware code={} ptb={} calibration={} beamforming={} address={}",
         code.len(), ptb.len(), loader.calibration.len(), loader.bf_calibration.len(), loader.address.is_some()
     );
     let bus = BluetoothBus { config: windows[0].address, bar2: windows[1], bar0: windows[2] };
+    CONFIG.store(bus.config, core::sync::atomic::Ordering::Relaxed);
     // The DMA region belongs to the owner, which mapped it for the device before any bus
     // mastering; it lends it to us (and to any later instance of this process).
     send(owner, owner::MAP, 0);
@@ -445,7 +498,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let va = va.unwrap_or(0);
     // Then the owner brings Wi-Fi up and opens the root port before telling us to go.
     loop {
-        if let (owner::GO, _) = receive(owner, Deadline::from_now(Duration::from_secs(120)).as_monotonic_ns())? {
+        if let (owner::GO, _) = receive_or_stop(owner)? {
             break;
         }
     }
@@ -477,7 +530,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         let generation = match stopping {
             Some(generation) => generation,
             None => loop {
-                if let (owner::QUIESCE, g) = receive(owner, dross_rt::FOREVER)? {
+                if let (owner::QUIESCE, g) = receive_or_stop(owner)? {
                     break g;
                 }
             },
@@ -488,7 +541,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         send(owner, owner::QUIESCED, generation);
         println!("apple-bluetoothd: quiesced for power cycle {generation}");
         loop {
-            if let (owner::GO, g) = receive(owner, dross_rt::FOREVER)? {
+            if let (owner::GO, g) = receive_or_stop(owner)? {
                 println!("apple-bluetoothd: restarting after power cycle {g}");
                 break;
             }

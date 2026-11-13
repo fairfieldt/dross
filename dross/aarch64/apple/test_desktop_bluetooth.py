@@ -49,8 +49,10 @@ class Bluetooth(unittest.TestCase):
         self.assertEqual(owner(wifi=True, bluetooth=True), owner(wifi=True) + ' @btowner=bluetooth')
         text = configure(wifi=True, bluetooth=True)
         daemon = line(text, 'native apple-bluetoothd ')
-        self.assertEqual(daemon.split()[2:], ['@hardware/apple-bluetooth=hardware', '@btowner=owner',
-                                              '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware', '@btadmin=services'])
+        self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
+                                              '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
+                                              '@btowner=owner', '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware',
+                                              '@btadmin=services'])
         lines = text.splitlines()
         self.assertEqual(lines.index(daemon) + 1, lines.index(line(text, 'native apple-pcie-link ')))
 

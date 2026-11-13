@@ -62,7 +62,8 @@ WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=har
 # mapping, the root port, chip power), and serves the shared Bluetooth control API; the launcher's view
 # of that is `bluetooth`.
 BLUETOOTH_OWNER = ' @btowner=bluetooth'
-BLUETOOTH_SERVICE = ('native apple-bluetoothd @hardware/apple-bluetooth=hardware @btowner=owner '
+BLUETOOTH_SERVICE = ('native apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 '
+                     '@resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner '
                      '@/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services')
 BLUETOOTH_CHANNELS = ['channel btowner', 'channel btadmin', 'channel btui']
 BLUETOOTH_BROKER = ' @btadmin=admin/bluetooth @btui=view/btui %rules/btui=bluetooth/control:bluetooth'
