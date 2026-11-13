@@ -73,6 +73,11 @@ class GpuCompositor(unittest.TestCase):
         with self.assertRaises(ValueError):
             configure(vkcheck=True)
 
+    def test_observe_keeps_the_machine_up_after_the_session(self):
+        text = configure(observe=20)
+        self.assertTrue(text.endswith('reboot powersystem\nsleep 20000\n'))
+        self.assertTrue(configure().endswith('reboot powersystem\n'))
+
     def test_the_gpu_compositor_needs_the_agx_owner(self):
         with self.assertRaises(ValueError):
             configure(windowd_gpu=True)
