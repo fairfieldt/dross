@@ -208,6 +208,13 @@ for label, base in bases:
         elif row != before[f]:
             changed.append(row)
     graphs[label] = rows
+    # unixd and unix-netd come prebuilt from unix/build.py: one older than a source in its graph wasn't built from
+    # what this record lists (a rebase can do that), so it is refused too.
+    binary = {'unixd': inputs.get('unixd'), 'unix-netd': inputs.get('unix-netd')}.get(label)
+    if binary is not None:
+        newer = [row for row in rows if (root / row['path']).stat().st_mtime > binary.stat().st_mtime]
+        for row in newer:
+            changed.append(dict(row, stale_binary=label))
 for f in metadata:
     if describe(f) != before[f]:
         changed.append(describe(f))
