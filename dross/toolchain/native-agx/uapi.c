@@ -138,6 +138,15 @@ static int bo_create(const struct dross_agx_call *fd, void *argument)
     CHECK(rpc(fd,AGX_BO_CREATE,body,16,reply,12));
     a.handle=get32(reply); a.size=get64(reply+4); STORE();
 }
+static int import_host(const struct dross_agx_call *fd, void *argument)
+{
+    LOAD(dross_asahi_gem_import_host);
+    if (a.pad || !a.size || (a.addr|a.size)&16383u || a.addr>UINT64_MAX-a.size) return -EINVAL;
+    if (a.flags&~3u) return -ENOTSUP;
+    if (!(a.flags&DRM_ASAHI_GEM_VM_PRIVATE) && a.vm_id) return -EINVAL;
+    CHECK(dross_agx_call_import_host(fd,a.addr,a.size,a.flags,a.vm_id,&a.handle));
+    STORE();
+}
 static int bo_offset(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_gem_mmap_offset); if (a.flags) return -EINVAL;
@@ -291,6 +300,7 @@ int dross_agx_uapi_project(const struct dross_agx_call *fd, uint32_t request, vo
     case DRM_IOCTL_ASAHI_VM_DESTROY: return vm_destroy(fd,argument);
     case DRM_IOCTL_ASAHI_VM_BIND: return vm_bind(fd,argument);
     case DRM_IOCTL_ASAHI_GEM_CREATE: return bo_create(fd,argument);
+    case DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST: return import_host(fd,argument);
     case DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET: return bo_offset(fd,argument);
     case DRM_IOCTL_ASAHI_GEM_BIND_OBJECT: return object_bind(fd,argument);
     case DRM_IOCTL_GEM_CLOSE: return bo_close(fd,argument);

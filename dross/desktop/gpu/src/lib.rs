@@ -306,13 +306,31 @@ impl NativeMapping {
             let _ = sys::close(memory);
             bail!("native import exceeds the original mapping");
         }
-        match sys::vm_map(
-            memory,
-            offset,
-            bytes,
-            0,
-            dross_abi::vm::READ | dross_abi::vm::WRITE,
-        ) {
+        // Host-pointer imports need a granule-aligned address (16 KiB on Apple
+        // GPUs). Map anywhere, then move to the aligned address just above or
+        // below, which overlaps the range just freed.
+        const GRANULE: u64 = 16384;
+        let flags = dross_abi::vm::READ | dross_abi::vm::WRITE;
+        let at = match sys::vm_map(memory, offset, bytes, 0, flags) {
+            Ok(at) => at,
+            Err(error) => {
+                let _ = sys::close(memory);
+                bail!("native import alias: {error:?}");
+            }
+        };
+        if at % GRANULE == 0 {
+            return Ok(Self { memory, at, bytes });
+        }
+        let _ = sys::vm_unmap(at, bytes);
+        for aligned in [at.next_multiple_of(GRANULE), at - at % GRANULE] {
+            if let Ok(placed) = sys::vm_map(memory, offset, bytes, aligned, flags) {
+                if placed == aligned {
+                    return Ok(Self { memory, at: placed, bytes });
+                }
+                let _ = sys::vm_unmap(placed, bytes);
+            }
+        }
+        match sys::vm_map(memory, offset, bytes, 0, flags) {
             Ok(at) => Ok(Self { memory, at, bytes }),
             Err(error) => {
                 let _ = sys::close(memory);
@@ -401,8 +419,8 @@ impl Renderer {
         };
         #[cfg(target_os = "dross")]
         let entry = {
-            ensure!(library.is_none(), "native compositor uses static RADV");
-            dross_native_mesa::entry()
+            ensure!(library.is_none(), "native compositor uses a static driver");
+            provider::entry()?
         };
         let mut extensions = Vec::new();
         let mut flags = vk::InstanceCreateFlags::empty();
@@ -1602,5 +1620,28 @@ mod tests {
         let mut frame = Frame::new(4096, 2048).unwrap();
         server.paint(&mut frame).unwrap();
         frame.check().unwrap();
+    }
+}
+
+/// The static Vulkan driver this native compositor links: RADV on the D700
+/// machines, Honeykrisp over the AGX owner on AArch64.
+#[cfg(target_os = "dross")]
+pub mod provider {
+    use dross_rt::bootstrap::Bootstrap;
+    #[cfg(not(target_arch = "aarch64"))]
+    use dross_native_mesa as driver;
+    #[cfg(target_arch = "aarch64")]
+    use dross_native_honeykrisp as driver;
+    pub fn take_bootstrap() -> Option<Bootstrap> {
+        driver::take_bootstrap()
+    }
+    pub fn initialize(boot: &Bootstrap) -> Result<(), String> {
+        driver::initialize(boot)
+    }
+    pub fn entry() -> anyhow::Result<ash::Entry> {
+        #[cfg(not(target_arch = "aarch64"))]
+        return Ok(driver::entry());
+        #[cfg(target_arch = "aarch64")]
+        return driver::entry().map_err(anyhow::Error::msg);
     }
 }

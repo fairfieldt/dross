@@ -41,8 +41,58 @@ pub const BOP_CFG0: u8 = 0x1d;
 /// AP11 handler; this owner has none, so every amplifier interrupt stays masked
 /// and faults are read from the latches (`faults`) instead.
 pub const INT_MASKS: [(u8, u8); 5] = [(0x3b, 0xff), (0x3c, 0xff), (0x40, 0xff), (0x41, 0xff), (0x3d, 0xff)];
-/// INT_LTCH0..4: latched fault flags (over-current, over-temperature, clock, ...).
-pub const INT_LATCHES: [u8; 5] = [0x49, 0x4a, 0x4f, 0x50, 0x51];
+/// INT_LTCH0, INT_LTCH1, INT_LTCH1_0, INT_LTCH2, INT_LTCH3, INT_LTCH4
+/// (TI SLOS998A §8.9.73-8.9.78), the six registers Linux reads on AP11.
+pub const INT_LATCHES: [u8; 6] = [0x49, 0x4a, 0x4b, 0x4f, 0x50, 0x51];
+/// Documented fault bits per latch: LTCH0 over-temperature, over-current, TDM
+/// clock error, BOP infinite hold, BOP mute; LTCH1 OTP CRC and the open/short
+/// load-diagnostic code; LTCH1_0 PLL clock error and VBAT1S UVLO; LTCH2 the
+/// 105-135 °C steps, LDO under/over-voltage/over-load and PVDD UVLO; LTCH3 the
+/// thermal detection thresholds and PVDD-VBAT1S below threshold.
+pub const FAULT_BITS: [u8; 6] = [0xc7, 0x58, 0xa0, 0xff, 0xe0, 0x00];
+/// Limiter and BOP activity (LTCH0 bits 5-3, LTCH3 bits 4-0), load-diagnostic
+/// completion (LTCH1 bit 5) and the TDM clock-error type (LTCH4 bits 2-0):
+/// reported, not faults by themselves.
+pub const NOTICE_BITS: [u8; 6] = [0x38, 0x20, 0x00, 0x00, 0x1f, 0x07];
+/// Everything else is Reserved in the TI datasheet: LTCH1 bits 7 and 2-0,
+/// LTCH1_0 bits 6 and 4-0, LTCH4 bits 7-3. SN012776 sets LTCH1 bit 1 from
+/// before the first period on every amplifier; it is logged, never a pass.
+pub const fn reserved_bits() -> [u8; 6] {
+    let mut r = [0u8; 6];
+    let mut i = 0;
+    while i < 6 {
+        r[i] = !(FAULT_BITS[i] | NOTICE_BITS[i]);
+        i += 1;
+    }
+    r
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Latches {
+    pub raw: [u8; 6],
+}
+impl Latches {
+    pub fn faults(self) -> [u8; 6] {
+        let mut f = [0; 6];
+        for i in 0..6 {
+            f[i] = self.raw[i] & FAULT_BITS[i];
+        }
+        f
+    }
+    pub fn faulted(self) -> bool {
+        self.faults().iter().any(|&b| b != 0)
+    }
+    pub fn reserved(self) -> [u8; 6] {
+        let r = reserved_bits();
+        let mut out = [0; 6];
+        for i in 0..6 {
+            out[i] = self.raw[i] & r[i];
+        }
+        out
+    }
+}
+/// INT_CLK_CFG: IRQZ_CLR (bit 2, self-clearing) clears every latch.
+pub const INT_CLK_CFG: u8 = 0x5c;
+pub const IRQZ_CLR: u8 = 1 << 2;
 pub const BOP_PRESETS: [u8; 24] = [
     0x01, 0x32, 0x02, 0x22, 0x83, 0x2d, 0x80, 0x02, 0x06, 0x32, 0x46, 0x30, 0x02, 0x06, 0x38, 0x40,
     0x30, 0x02, 0x06, 0x3e, 0x37, 0x30, 0xff, 0xe6,
@@ -281,14 +331,54 @@ pub fn mute<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
     }
     Ok(read)
 }
+/// J413 machine settings from Linux macaudio (`macaudio_j413_cfg`,
+/// `macaudio_set_speaker`): amplifier level 15 (18.5 dBV, the model's
+/// 1850 mB), mono left ASI source, DC-block corner 2 Hz on woofers and
+/// 800 Hz on tweeters, over-current retry. TI SLOS998A §8.9.7/8/10/14.
+pub const AMP_LEVEL: u8 = 15;
+pub const AMP_GAIN_MB: i32 = 1100 + 50 * AMP_LEVEL as i32;
+pub const DC_BLK0: u8 = 0x04;
+pub const MISC_CFG1: u8 = 0x06;
+pub const fn tweeter(address: u8) -> bool {
+    matches!(address, 0x39 | 0x3c)
+}
+/// Returns CHNL_0, DC_BLK0, MISC_CFG1, TDM_CFG2 as read back.
+pub fn speaker_settings<A: Access>(io: &mut A, address: u8) -> Result<[u8; 4], Error> {
+    playback_slot(address).ok_or(Error::UnknownAddress)?;
+    let hpf = if tweeter(address) { 6 } else { 1 };
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    let chnl = c.update(CHNL_0, 0x3e, AMP_LEVEL << 1)?;
+    let dc = c.update(DC_BLK0, 0x07, hpf)?;
+    let misc = c.update(MISC_CFG1, 1 << 5, 1 << 5)?;
+    let cfg2 = c.update(TDM_CFG2, 0x30, 0x10)?;
+    let read = [c.read(0, CHNL_0)?, c.read(0, DC_BLK0)?, c.read(0, MISC_CFG1)?, c.read(0, TDM_CFG2)?];
+    for (i, (offset, want)) in [(CHNL_0, chnl), (DC_BLK0, dc), (MISC_CFG1, misc), (TDM_CFG2, cfg2)].into_iter().enumerate() {
+        if read[i] != want {
+            return Err(Error::Readback(0, offset, want, read[i]));
+        }
+    }
+    Ok(read)
+}
+/// Set the digital volume, 0.5 dB per step below 0 dB (0x00..0xc8), and read it back.
+pub fn set_volume<A: Access>(io: &mut A, address: u8, dvc: u8) -> Result<(), Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    c.write(0, DVC, dvc)?;
+    c.expect(0, DVC, dvc)
+}
 /// DVC 0xc9: digital volume at mute (0 dB is 0x00, 0.5 dB steps).
 pub const DVC_MUTE: u8 = 0xc9;
 /// Active mode with the digital volume at mute, so I/V sense runs while no
 /// sample can reach the speaker. Only the protected lease owner calls this.
 pub fn activate_digitally_muted<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
+    activate(io, address, DVC_MUTE)
+}
+/// Active mode at a set digital volume (read back before the mode changes),
+/// V/I sense kept powered. Only the protected lease owner calls this, under a
+/// renewed kernel lease and a model decision.
+pub fn activate<A: Access>(io: &mut A, address: u8, dvc: u8) -> Result<u8, Error> {
     let mut c = Paged { io, address, page: 0, report: Report::default() };
-    c.write(0, DVC, DVC_MUTE)?;
-    c.expect(0, DVC, DVC_MUTE)?;
+    c.write(0, DVC, dvc)?;
+    c.expect(0, DVC, dvc)?;
     let p = c.update(PWR_CTRL, PWR_CTRL_MODE, 0)?;
     let read = c.read(0, PWR_CTRL)?;
     if read != p || read & PWR_CTRL_MODE != 0 {
@@ -296,15 +386,20 @@ pub fn activate_digitally_muted<A: Access>(io: &mut A, address: u8) -> Result<u8
     }
     Ok(read)
 }
-/// Latched fault flags as read now (reading does not clear them on SN012776
-/// without INT_CLK_CFG's clear bit, which this owner never writes).
-pub fn faults<A: Access>(io: &mut A, address: u8) -> Result<[u8; 5], Error> {
+/// The six latches as read now. Reading does not clear them.
+pub fn latches<A: Access>(io: &mut A, address: u8) -> Result<Latches, Error> {
     let mut c = Paged { io, address, page: 0, report: Report::default() };
-    let mut out = [0; 5];
+    let mut raw = [0; 6];
     for (i, offset) in INT_LATCHES.into_iter().enumerate() {
-        out[i] = c.read(0, offset)?;
+        raw[i] = c.read(0, offset)?;
     }
-    Ok(out)
+    Ok(Latches { raw })
+}
+/// Clear every latch (IRQZ_CLR), keeping the other INT_CLK_CFG fields.
+pub fn clear_latches<A: Access>(io: &mut A, address: u8) -> Result<(), Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    let cfg = c.read(0, INT_CLK_CFG)?;
+    c.write(0, INT_CLK_CFG, cfg | IRQZ_CLR)
 }
 /// DVC (digital volume) and CHNL_0 (amplifier gain) as read now.
 pub fn gains<A: Access>(io: &mut A, address: u8) -> Result<(u8, u8), Error> {

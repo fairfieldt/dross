@@ -7,11 +7,14 @@ description = "TLS 1.3 between oscar-http and any Transport"
 
 [features]
 # The random source on dross.
-native = ["dep:dross-rt", "oscar-http/native"]
+native = ["dep:dross-rt", "dep:dross-abi", "oscar-http/native"]
+# The check program: native plus the runtime entry, heap and panic handler.
+check = ["native", "dross-rt/runtime"]
 
 [dependencies]
 oscar-http = { path = "../http" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # ring's bare-metal random source calls the hook this crate registers, with sys::random behind it.
 ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
@@ -20,3 +23,11 @@ getrandom = { version = "0.2", default-features = false, features = ["custom"] }
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# Measured HTTPS download through a broker view of one network service.
+[[bin]]
+name = "tls-download-check"
+path = "src/bin/tls-download-check.rs"
+required-features = ["check"]
+test = false
+bench = false

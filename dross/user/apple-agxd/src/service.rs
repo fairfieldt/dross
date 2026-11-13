@@ -63,6 +63,14 @@ pub(crate) enum Create<'a, R> {
         flags: u32,
         vm: Option<(Id, &'a R)>,
     },
+    /// A BO over `bytes` of the request's Memory from `offset`.
+    BoImport {
+        memory: dross_rt::Handle,
+        offset: u64,
+        bytes: u64,
+        flags: u32,
+        vm: Option<(Id, &'a R)>,
+    },
     Queue {
         vm: Id,
         resource: &'a R,
@@ -300,6 +308,12 @@ enum Data {
     Direct(RequestPacket),
 }
 impl Data {
+    fn import_memory(&self) -> Option<dross_rt::Handle> {
+        match self {
+            Self::Native(r) => r.import_memory(),
+            Self::Direct(_) => None,
+        }
+    }
     fn id(&self) -> u64 {
         match self {
             Self::Native(r) => r.id(),
@@ -899,7 +913,12 @@ impl<B: Backend> Connection<B> {
         }
         Ok(())
     }
-    fn create(&mut self, backend: &mut B, request: &Request) -> Result<Reply, Errno> {
+    fn create(
+        &mut self,
+        backend: &mut B,
+        request: &Request,
+        import: Option<dross_rt::Handle>,
+    ) -> Result<Reply, Errno> {
         let (kind, prepared) = match request {
             Request::VmCreate {
                 kernel_start,
@@ -935,6 +954,40 @@ impl<B: Backend> Connection<B> {
                         self.realm,
                         Create::Bo {
                             bytes,
+                            flags: *flags,
+                            vm: private,
+                        },
+                    ),
+                )
+            }
+            Request::BoImport {
+                offset,
+                size,
+                flags,
+                vm,
+            } => {
+                let memory = import.ok_or(INVALID)?;
+                if self
+                    .client
+                    .allocation_bytes()
+                    .checked_add(*size)
+                    .is_none_or(|n| n > self.contract.limits.allocation_budget)
+                {
+                    return Err(NO_MEMORY);
+                }
+                let private = if flags & 2 != 0 {
+                    Some((Id::from_raw(*vm), self.resources().vm(Id::from_raw(*vm))?))
+                } else {
+                    None
+                };
+                (
+                    ObjectKind::Bo,
+                    backend.prepare_create(
+                        self.realm,
+                        Create::BoImport {
+                            memory,
+                            offset: *offset,
+                            bytes: *size,
                             flags: *flags,
                             vm: private,
                         },
@@ -994,7 +1047,10 @@ impl<B: Backend> Connection<B> {
             } => self
                 .client
                 .owner_publish_vm(*kernel_start, *kernel_end, lease),
-            Request::BoCreate { size, flags, vm } => self.client.owner_publish_bo(
+            Request::BoCreate { size, flags, vm }
+            | Request::BoImport {
+                size, flags, vm, ..
+            } => self.client.owner_publish_bo(
                 *size,
                 *flags,
                 (*flags & 2 != 0).then(|| Id::from_raw(*vm)),
@@ -1369,6 +1425,7 @@ impl<B: Backend> Connection<B> {
             Request::GetTime => backend.gpu_time().map(Reply::Time),
             Request::VmCreate { .. }
             | Request::BoCreate { .. }
+            | Request::BoImport { .. }
             | Request::QueueCreate { .. }
             | Request::ObjectBind { .. } => {
                 let blocked = match request {
@@ -1378,13 +1435,17 @@ impl<B: Backend> Connection<B> {
                     Request::QueueCreate { vm, .. }
                     | Request::BoCreate {
                         vm, flags: 2..=3, ..
+                    }
+                    | Request::BoImport {
+                        vm, flags: 2..=3, ..
                     } => self.gated(Id::from_raw(*vm), pending.token.sequence),
                     _ => false,
                 };
                 if blocked {
                     return self.defer(pending, now);
                 }
-                self.create(backend, request)
+                let import = pending.call.data.import_memory();
+                self.create(backend, request, import)
             }
             Request::VmBind { vm, binds } => {
                 if self.gated(Id::from_raw(*vm), pending.token.sequence) {

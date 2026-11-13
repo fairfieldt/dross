@@ -91,6 +91,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     usb_resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
+    dcp_resources(fdt, text, handles);
     smc_resources(fdt, text, handles);
     super::pmgr::resources(fdt, text, handles);
     super::pcie_inventory::resources(fdt, text, handles);
@@ -264,6 +265,84 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&format!("@resource/apple-mtp-irq\n@resource/apple-mtp-dma\napple-mtp-irq {irq}\napple-mtp-dma {group}\napple-mtp-granule 16384\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+}
+
+/// The top of the DCP's device-address window the kernel keeps for display registers.
+const DCP_REGISTERS: u64 = 32 << 20;
+/// The internal display coprocessor iBoot left running: its ASC and mailbox, and
+/// its DART streams adopted on iBoot's tables. Device addresses stay within the
+/// window m1n1 allocates from (vm-base 0x8_0000_0000 + 0x1000_0000..0x2000_0000).
+fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let Some(dcp) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-dcp"))
+        && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
+    let mailbox = dcp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("DCP mailbox phandle");
+    assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
+    let asc = dcp.reg().and_then(|mut r| r.next()).expect("DCP ASC");
+    // The coprocessor's stream, the display pipe's and PIODMA's; each is adopted on its own iBoot root.
+    let iommu = dcp.property("iommus").expect("DCP DART").value;
+    assert_eq!(iommu.len(), 24);
+    let window = (0x8_1000_0000, 0x8_2000_0000);
+    let mut groups = [0; 3];
+    let mut boot_surface = None;
+    let mut registers = String::new();
+    for (index, (group, cells)) in groups.iter_mut().zip(iommu.chunks_exact(8)).enumerate() {
+        let dart = fdt.find_phandle(u32::from_be_bytes(cells[..4].try_into().unwrap())).expect("DCP DART phandle");
+        assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
+        let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
+        let sid = u32::from_be_bytes(cells[4..].try_into().unwrap());
+        let mut devices = Vec::new();
+        // Where the display pipe reads iBoot's framebuffer: the surface to put back when a compositor lets go.
+        if index == 1 {
+            boot_surface = super::board::framebuffer(fdt)
+                .and_then(|fb| crate::iommu::find_adopted(dart_base, sid, fb.base, fb.size));
+        } else if index == 0 {
+            // The display registers the DCP asks for by index (IOMFB map_reg), and the device
+            // address it reaches each at. iBoot's tables map none of them on hallow
+            // (results/apple-m2/m2-dcp/probe-2b), so the kernel maps those itself, uncached,
+            // in the window's top 32 MiB when apple-dcpd adopts the stream. Zero: unreachable.
+            let mut next = window.1 - DCP_REGISTERS;
+            for (n, reg) in dcp.reg().into_iter().flatten().skip(1).enumerate() {
+                let (base, size) = (reg.starting_address as u64, reg.size.unwrap_or(0) as u64);
+                let span = size.next_multiple_of(16384);
+                let iova = match crate::iommu::find_adopted(dart_base, sid, base, size) {
+                    Some(iova) => iova,
+                    None if base % 16384 == 0 && size != 0 && next + span <= window.1 => {
+                        devices.push((base, span, next));
+                        next += span;
+                        next - span
+                    }
+                    None => 0,
+                };
+                crate::println!("dcp: disp-{n} {base:#x}+{size:#x} at device address {iova:#x}");
+                registers.push_str(&format!("apple-dcp-disp-{n}-base {base}\napple-dcp-disp-{n}-size {size}\napple-dcp-disp-{n}-iova {iova}\n"));
+            }
+        }
+        *group = match crate::iommu::register_adopted_asc(asc.starting_address as u64 + 0x44, (dart_base, sid),
+            interrupt_of(&dart).expect("DCP DART fault IRQ"), window, devices) {
+            Ok(group) => group,
+            Err(error) => { crate::println!("dcp: no DART group: {error:?}"); return; }
+        };
+    }
+    let [group, display, piodma] = groups;
+    let mut physical = |name: &str, base: u64, size: u64| {
+        assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-dcp-{name}\napple-dcp-{name}-base {base}\napple-dcp-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    };
+    physical("asc", asc.starting_address as u64, asc.size.unwrap() as u64);
+    let mailbox = mailbox.reg().unwrap().next().unwrap();
+    physical("mailbox", mailbox.starting_address as u64, mailbox.size.unwrap() as u64);
+    text.push_str(&format!("@resource/apple-dcp-dma\napple-dcp-dma {group}\napple-dcp-granule 16384\napple-dcp-iova {}\napple-dcp-iova-end {}\n", window.0, window.1 - DCP_REGISTERS));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+    text.push_str(&format!("@resource/apple-dcp-display-dma\napple-dcp-display-dma {display}\n"));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: display, size: 1 }))));
+    text.push_str(&format!("@resource/apple-dcp-piodma-dma\napple-dcp-piodma-dma {piodma}\n"));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: piodma, size: 1 }))));
+    // Zero when unknown: apple-dcpd then refuses to hand scanout to a compositor it could not restore from.
+    if boot_surface.is_none() { crate::println!("dcp: iBoot framebuffer not found in the display DART"); }
+    text.push_str(&format!("apple-dcp-boot-surface {}\n", boot_surface.unwrap_or(0)));
+    text.push_str(&registers);
 }
 
 const ANS_GRANTS: usize = 4;

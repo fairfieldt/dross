@@ -28,7 +28,12 @@ AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio
                        '@!hardware/apple-audio-playback=playback %cpu=0'),
          # Muted amplifiers, sense capture and kernel lease renewal, then a planned cut.
          'lease': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback %cpu=0')}
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback %cpu=0'),
+         # The lease under the Asahi thermal model, with a low-level unmuted tone.
+         'model': ('native dross-speaker-model @speakermodel=feedback\n'
+                   'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
+                   '@speakermodel=model %cpu=0')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
           ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr'), ('apple-watchdog', 'apple-watchdog'),
           ('apple-smc', 'apple-smc'), ('powerd', 'powerd')]
@@ -67,8 +72,8 @@ reboot powersystem
 
 
 def configuration(mode):
-    lines = BASE.splitlines()
-    lines.insert(lines.index(LOW) + 1, AUDIO[mode])
+    lines = (['channel speakermodel'] if mode == 'model' else []) + BASE.splitlines()
+    lines[lines.index(LOW) + 1:lines.index(LOW) + 1] = AUDIO[mode].split('\n')
     text = '\n'.join(lines) + '\n'
     for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'fsd', 'disk'):
         assert word not in text.lower(), word
@@ -92,6 +97,8 @@ def main():
     ap.add_argument('--work', type=Path, default=ROOT / 'target/audio-muted-init')
     ap.add_argument('--out', type=Path, required=True, help='new inputs directory under target/')
     ap.add_argument('--mode', choices=sorted(AUDIO), default='codec')
+    ap.add_argument('--model', type=Path,
+                    help='dross-speaker-model built per toolchain/speaker-safety (required for --mode model)')
     a = ap.parse_args()
     out = a.out.resolve()
     assert out.is_relative_to(ROOT / 'target') and not out.exists(), 'fresh --out under target/'
@@ -109,7 +116,7 @@ def main():
     for package, name in ACTORS:
         command += ['-p', package, '--bin', name]
     run(command)
-    run(common + ['-p', 'apple-audio', '--features', 'native', '--bin', 'apple-audio'])
+    run(common + ['-p', 'apple-audio', '--features', 'native,feedback-native', '--bin', 'apple-audio'])
     run(common + ['--manifest-path', DROSS / 'user/apple-pinctrl/Cargo.toml', '--features', 'native',
                   '--bin', 'apple-pinctrl'])
     run(common + ['--manifest-path', DROSS / 'user/apple-audio/tools/cutoff-low-check/native/Cargo.toml',
@@ -119,6 +126,10 @@ def main():
     for name in names:
         (modules / name).write_bytes(compact((release / name).read_bytes()))
     (modules / 'unix-netd').write_bytes(compact(a.netd.read_bytes()))
+    if a.mode == 'model':
+        assert a.model, '--mode model needs --model'
+        (modules / 'dross-speaker-model').write_bytes(compact(a.model.read_bytes()))
+        names.append('dross-speaker-model')
     run(['cargo', 'build', '--locked', '--release', '--config', 'profile.release.debug=0',
          '--target', 'aarch64-unknown-none-softfloat', '--target-dir', work / 'kernel', '-p', 'dross'],
         env=dict(env, DROSS_A64_INIT=str(modules / 'init')))

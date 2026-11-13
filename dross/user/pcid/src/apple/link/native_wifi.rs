@@ -83,10 +83,18 @@ impl Module {
 
 struct WifiBus<'a> {
     config: u64,
+    /// The root port's registers, for its MSI doorbell; None leaves MSI off.
+    msi_port: Option<u64>,
     regs: &'a Window,
     tcm: &'a Window,
 }
 impl Bus for WifiBus<'_> {
+    fn enable_msi(&mut self) {
+        if let Some(port) = self.msi_port {
+            // SAFETY: the owned port page and Wi-Fi ECAM page.
+            unsafe { enable_msi(port, self.config) };
+        }
+    }
     fn cfg_read32(&mut self, offset: u16) -> u32 {
         io::device_fence();
         let v = io::read32(self.config + offset as u64);
@@ -266,7 +274,8 @@ impl<P: PinCtrl> Native<P> {
             io::read32(root + 4) & 0xffff,
             io::read32(wifi + 4) & 0xffff
         );
-        let bus = WifiBus { config: wifi, regs: &regs, tcm: &tcm };
+        let msi_port = self.wifi_irq.is_some().then_some(port);
+        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -327,10 +336,65 @@ impl<P: PinCtrl> Native<P> {
             }
             None => None,
         };
+        let ethernet = self.ethernet.take();
+        let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref());
         // Never returns, so the device, its DMA region and windows stay mapped.
         let _keep = (&view, &memory, &module);
-        service::run(controller, store, server, self.ethernet.take())
+        service::run(controller, store, server, ethernet, wake)
     }
+}
+
+/// pcie-apple.c apple_pcie_setup_port (t8103 layout, which T8112 uses): MSIs
+/// written to the doorbell become AIC sources 793 + data; then the Wi-Fi
+/// function's MSI capability sends data 0 there, with INTx off.
+unsafe fn enable_msi(port: u64, function: u64) {
+    const PORT_MSICFG: u64 = 0x124;
+    const PORT_MSIBASE: u64 = 0x128;
+    const PORT_MSIADDR: u64 = 0x168;
+    const DOORBELL: u32 = 0xffff_f000;
+    println!(
+        "apple-pcie-link: Wi-Fi port MSI before: cfg={:#x} base={:#x} addr={:#x}",
+        io::read32(port + PORT_MSICFG),
+        io::read32(port + PORT_MSIBASE),
+        io::read32(port + PORT_MSIADDR)
+    );
+    io::write32(port + PORT_MSIADDR, DOORBELL);
+    io::write32(port + PORT_MSIBASE, 0);
+    io::write32(port + PORT_MSICFG, (5 << 4) | 1); // 32 vectors, enabled
+    io::device_fence();
+    // Find the MSI capability (ID 5) in the function's list.
+    let mut at = io::read32(function + 0x34) & 0xfc;
+    let mut hops = 0;
+    while at != 0 && hops < 48 && io::read32(function + at as u64) & 0xff != 5 {
+        at = (io::read32(function + at as u64) >> 8) & 0xfc;
+        hops += 1;
+    }
+    if at == 0 || hops == 48 {
+        println!("apple-pcie-link: Wi-Fi has no MSI capability");
+        return;
+    }
+    let cap = function + at as u64;
+    let control = io::read32(cap) >> 16;
+    let wide = control & 0x80 != 0;
+    io::write32(cap + 4, DOORBELL);
+    if wide {
+        io::write32(cap + 8, 0);
+    }
+    let data = cap + if wide { 12 } else { 8 };
+    io::write32(data, io::read32(data) & 0xffff_0000);
+    // One vector (MME 0), enabled.
+    io::write32(cap, (io::read32(cap) & !(0x71 << 16)) | (1 << 16));
+    // Command: keep MSE and BME, disable INTx.
+    unsafe { command_store(function + 4, 6 | (1 << 10)) };
+    io::device_fence();
+    println!(
+        "apple-pcie-link: Wi-Fi MSI at {at:#x}: control={:#x} address={:#x} data={:#x}; port cfg={:#x} addr={:#x}",
+        io::read32(cap) >> 16,
+        io::read32(cap + 4),
+        io::read32(data) & 0xffff,
+        io::read32(port + PORT_MSICFG),
+        io::read32(port + PORT_MSIADDR)
+    );
 }
 
 /// A test packet's bundled network: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.

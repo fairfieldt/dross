@@ -72,6 +72,54 @@ fn owner(
     memory.publish_owner(buffer, 0, buffer.len())?;
     Ok(buffer)
 }
+/// Per-command metadata. A completed job's buffers stay mapped in their queue's
+/// spare pool (see `Metadata::recycle`); a request of the same role and size takes
+/// one back, zeroed, instead of mapping fresh backing.
+fn meta(
+    memory: &mut Uat,
+    spare: &mut Vec<Spare>,
+    all: &mut Metadata,
+    vm: VmId,
+    bytes: u64,
+    role: OwnerRole,
+) -> Result<OwnerBuffer, Error> {
+    all.buffers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    all.keys.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    let buffer = match spare
+        .iter()
+        .position(|s| s.role == role && s.bytes == bytes)
+    {
+        Some(index) => {
+            let buffer = spare.swap_remove(index).buffer;
+            let zero = [0u8; 4096];
+            let mut offset = 0;
+            while offset < buffer.len() {
+                let n = (buffer.len() - offset).min(zero.len() as u64);
+                if let Err(error) = memory.write_owner(buffer, offset, &zero[..n as usize]) {
+                    // Still mapped and idle: leave it for queue retirement to unmap.
+                    spare.push(Spare {
+                        role,
+                        bytes,
+                        buffer,
+                    });
+                    return Err(error);
+                }
+                offset += n;
+            }
+            buffer
+        }
+        None => match role {
+            OwnerRole::GpuShared | OwnerRole::GpuFirmwareCached => {
+                memory.allocate_owner(vm, bytes, LOWER_ALIGN, role)?
+            }
+            _ => memory.allocate_firmware_owner(bytes, UPPER_ALIGN, role)?,
+        },
+    };
+    all.buffers.push(buffer);
+    all.keys.push((role, bytes));
+    memory.publish_owner(buffer, 0, buffer.len())?;
+    Ok(buffer)
+}
 fn upload(memory: &mut Uat, buffer: OwnerBuffer, bytes: &[u8]) -> Result<(), Error> {
     memory.write_owner(buffer, 0, bytes)?;
     memory.publish_owner(buffer, 0, bytes.len() as u64)
@@ -152,6 +200,7 @@ fn pipe(
         wptr: 0,
         stamp: slot.initial_stamp(),
         sequence: 0,
+        pending: 0,
         new: true,
     })
 }
@@ -345,6 +394,7 @@ fn make_queue(
             initialized: false,
         },
         buffers,
+        spare: Vec::new(),
         leases: alloc::vec![lease],
         threshold_value: 0,
         counter: 0,
@@ -354,7 +404,7 @@ pub(super) fn materialize(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Progr
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if engine.active.is_some() {
+    if engine.active.is_some() || !engine.jobs.is_empty() {
         return Ok(Progress::Pending);
     }
     {
@@ -512,6 +562,7 @@ fn add_image(
         target: p.stamp,
         wptr: end,
         seen: false,
+        mark: 0,
         last_index: last,
     });
     image.rings.push(RingEntries {
@@ -520,6 +571,10 @@ fn add_image(
         pointers,
     });
     p.wptr = end;
+    p.pending = p
+        .pending
+        .checked_add(image.rings.last().unwrap().pointers.len() as u32)
+        .ok_or(Error::OutOfRange)?;
     Ok((p.stamp, sequence))
 }
 fn stage<'a>(
@@ -552,7 +607,7 @@ fn one_command(
     q: &mut Queue,
     command: &submission::Command,
     times: ResolvedCommandTimes,
-    metadata: &mut Vec<OwnerBuffer>,
+    metadata: &mut Metadata,
 ) -> Result<CommandImage, Error> {
     use OwnerRole::*;
     let vm = q.vm;
@@ -587,29 +642,33 @@ fn one_command(
             // Source queue/compute.rs allocates a fresh zeroed preemption
             // image per command; completed GPU state is never reused as a
             // later command's initial image.
-            let preempt = owner(
+            let preempt = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::PREEMPT_BYTES as u64,
                 GpuShared,
             )?;
-            let cmd = owner(
+            let cmd = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let micro = owner(
+            let micro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let timestamp = owner(
+            let timestamp = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::TIMESTAMP_BYTES as u64,
@@ -665,80 +724,105 @@ fn one_command(
             },
         ) => {
             let plan = render::TilePlan::new(&parameters).map_err(|_| Error::InvalidArgs)?;
-            let v = owner(
+            let v = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::VERTEX_COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let f = owner(
+            let f = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::FRAGMENT_COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let vmicro = owner(
+            let vmicro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::VERTEX_MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let fmicro = owner(
+            let fmicro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::FRAGMENT_MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let barrier = owner(
+            let barrier = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::RENDER_BARRIER_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let timestamp = owner(&mut memory, metadata, vm, 32, FirmwareShared)?;
-            let scene = owner(
+            let timestamp = meta(
                 &mut memory,
+                &mut data.spare,
+                metadata,
+                vm,
+                32,
+                FirmwareShared,
+            )?;
+            let scene = meta(
+                &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::SCENE_RECORD_BYTES as u64,
                 FirmwareShared,
             )?;
-            let user = owner(
+            let user = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::SCENE_USER_BYTES as u64,
                 GpuShared,
             )?;
-            let tilemap = owner(&mut memory, metadata, vm, plan.tilemap_bytes, GpuShared)?;
-            let heap = owner(
+            let tilemap = meta(
                 &mut memory,
+                &mut data.spare,
+                metadata,
+                vm,
+                plan.tilemap_bytes,
+                GpuShared,
+            )?;
+            let heap = meta(
+                &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 plan.heapmeta_bytes as u64,
                 GpuShared,
             )?;
-            let tpc = owner(
+            let tpc = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 plan.tpc_allocation_bytes,
                 GpuFirmwareCached,
             )?;
-            let preempt = owner(
+            let preempt = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::RENDER_PREEMPT_BYTES as u64,
                 GpuShared,
             )?;
-            let aux = owner(
+            let aux = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::AUX_FB_BYTES as u64,
@@ -751,8 +835,9 @@ fn one_command(
                     .map_err(|_| Error::InvalidArgs)?,
             )?;
             let init = if !data.tvb.initialized {
-                Some(owner(
+                Some(meta(
                     &mut memory,
+                    &mut data.spare,
                     metadata,
                     vm,
                     render::INIT_BUFFER_BYTES as u64,
@@ -896,6 +981,7 @@ pub(super) fn start_image(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), 
             .filter(|target| target.pipe == pipe)
         {
             target.seen = false;
+            target.mark = engine.fired[data.pipes[target.pipe].slot.number() as usize];
             let p = &mut data.pipes[target.pipe];
             memory.write_owner32(p.state, 0x40, target.wptr)?;
             memory.publish_owner(p.state, 0x40, 4)?;
@@ -925,20 +1011,105 @@ pub(super) fn start_image(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), 
     engine.kit.send(kick.endpoint(), kick.word());
     Ok(())
 }
+/// Whether a job's images may be exposed together: several, all compute.
+pub(super) fn batchable(images: &[CommandImage]) -> bool {
+    images.len() > 1
+        && images
+            .iter()
+            .all(|image| matches!(image.targets.as_slice(), [target] if target.pipe == 2))
+}
+/// Expose every image of a compute-only job with one write pointer, one
+/// notifier threshold covering all of them and one doorbell.
+pub(super) fn start_batch(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), Error> {
+    let mut q = job.queue.borrow_mut();
+    let priority = q.priority;
+    let data = q.memory.as_mut().ok_or(Error::Busy)?;
+    let run = job.running.as_mut().ok_or(Error::Busy)?;
+    let layout = protocol(queue::RingLayout::new(RING_ENTRIES))?;
+    let mut memory = engine.space.borrow_mut();
+    let mut threshold = data.threshold_value;
+    for image in &run.images {
+        if !matches!(image.targets.as_slice(), [target] if target.pipe == 2) {
+            return Err(Error::InvalidArgs);
+        }
+        for entries in &image.rings {
+            let p = &data.pipes[entries.pipe];
+            let mut cursor = entries.start;
+            for pointer in &entries.pointers {
+                let offset = protocol(layout.entry_offset(cursor))?;
+                memory.write_owner(p.ring, offset, &pointer.to_le_bytes())?;
+                memory.publish_owner(p.ring, offset, 8)?;
+                cursor = protocol(layout.next(cursor))?;
+            }
+        }
+        threshold = notifier_target(threshold, image)?;
+    }
+    memory.write_owner64(data.threshold, 0, threshold)?;
+    memory.publish_owner(data.threshold, 0, 8)?;
+    data.threshold_value = threshold;
+    run.next = run.images.len() - 1;
+    run.batched = true;
+    let last = &mut run.images[run.next].targets[0];
+    last.seen = false;
+    last.mark = engine.fired[data.pipes[2].slot.number() as usize];
+    let p = &mut data.pipes[2];
+    memory.write_owner32(p.state, 0x40, last.wptr)?;
+    memory.publish_owner(p.state, 0x40, 4)?;
+    engine.graph.queue_pipeline(
+        &mut memory,
+        crate::bootstrap::QueueKick {
+            kind: p.kind,
+            info: p.info.region()?,
+            layout,
+            priority,
+            write_pointer: last.wptr,
+            event: p.slot,
+            is_new: p.new,
+        },
+    )?;
+    p.new = false;
+    drop(memory);
+    drop(q);
+    let bell = protocol(mailbox::queue_doorbell(priority.index(), PIPE_KINDS[2]))?;
+    engine.kit.send(bell.endpoint(), bell.word());
+    let kick = mailbox::kick_firmware();
+    engine.kit.send(kick.endpoint(), kick.word());
+    Ok(())
+}
 pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish, Failure> {
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if engine.active.is_some() {
+    if !engine.can_publish() {
         return Ok(Publish::Busy);
     }
     if job.phase != JobPhase::Prepared {
         return Err(Failure::Rejected(Error::Busy));
     }
+    let compute = job
+        .plan
+        .commands()
+        .iter()
+        .all(|cmd| matches!(cmd.operation(), Operation::Compute { .. }));
+    let queue = Rc::as_ptr(&job.queue) as usize;
     {
         let q = job.queue.borrow();
-        if q.closing || q.retired || q.memory.is_none() {
+        let Some(data) = q.memory.as_ref() else {
             return Err(Failure::Rejected(Error::Busy));
+        };
+        if q.closing || q.retired {
+            return Err(Failure::Rejected(Error::Busy));
+        }
+        // Each command takes at most two entries per pipe. Wait rather than
+        // let jobs in flight wrap a ring onto entries the firmware has not read.
+        let needed = 2 * job.plan.commands().len() as u32 + 2;
+        if data
+            .pipes
+            .iter()
+            .any(|p| p.pending + needed >= RING_ENTRIES - 16)
+            || !admits(&engine.jobs, queue, compute)
+        {
+            return Ok(Publish::Busy);
         }
     }
     let ticket = engine.next;
@@ -949,7 +1120,8 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     let mut run = Running {
         images: Vec::new(),
         next: 0,
-        metadata: Vec::new(),
+        batched: false,
+        metadata: Metadata::default(),
         vm_use: None,
         owner_use: None,
         retirement: Retirement::new(),
@@ -960,7 +1132,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     job.ticket = ticket;
     job.phase = JobPhase::Running;
     job.running = Some(run);
-    if let Err(error) = engine.begin(OperationKey::Job(ticket)) {
+    if let Err(error) = engine.begin_job(ticket, queue, compute) {
         if matches!(error, Failure::Rejected(_)) {
             job.phase = JobPhase::Prepared;
             job.ticket = 0;
@@ -993,9 +1165,9 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         }
         let run = job.running.as_mut().unwrap();
         let mut ids: Vec<MappingId> = Vec::new();
-        ids.try_reserve_exact(run.metadata.len() + job.times.len() * 4)
+        ids.try_reserve_exact(run.metadata.buffers.len() + job.times.len() * 4)
             .map_err(|_| Error::NoMemory)?;
-        ids.extend(run.metadata.iter().map(|buffer| buffer.mapping()));
+        ids.extend(run.metadata.buffers.iter().map(|buffer| buffer.mapping()));
         for times in &job.times {
             let arrays = match times {
                 ResolvedCommandTimes::Compute(times) => [*times, [None; 2]],
@@ -1020,7 +1192,16 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         return Err(engine.unknown(error));
     }
     if !job.running.as_ref().unwrap().images.is_empty() {
-        if let Err(error) = start_image(engine, job) {
+        let images = &job.running.as_ref().unwrap().images;
+        // Compute commands on the one compute pipe run in ring order, so a
+        // compute-only job is exposed whole. Render commands share the queue's
+        // TVB and keep one image at a time.
+        let start = if batchable(images) {
+            start_batch
+        } else {
+            start_image
+        };
+        if let Err(error) = start(engine, job) {
             job.phase = JobPhase::Unknown;
             return Err(engine.unknown(error));
         }

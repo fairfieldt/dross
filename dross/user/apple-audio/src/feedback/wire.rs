@@ -257,3 +257,33 @@ pub mod native {
         Ok(samples)
     }
 }
+
+/// First message on the private owner->model channel: the hardware epoch, the
+/// sample-clock origin (capture k covers frames 4096k.. from it) and the
+/// owner's actual codec bounds. 48 bytes, no handles.
+pub const SETUP_MAGIC: [u8; 8] = *b"J413SPK1";
+pub const SETUP_BYTES: usize = 8 + 8 + 8 + 4 * 4 + 4 * 4;
+pub fn encode_setup(epoch: u64, origin_ns: u64, config: OwnerConfig) -> [u8; SETUP_BYTES] {
+    let mut b = [0; SETUP_BYTES];
+    b[..8].copy_from_slice(&SETUP_MAGIC);
+    b[8..16].copy_from_slice(&epoch.to_le_bytes());
+    b[16..24].copy_from_slice(&origin_ns.to_le_bytes());
+    for i in 0..4 {
+        b[24 + 4 * i..28 + 4 * i].copy_from_slice(&config.amp_gain_mb()[i].to_le_bytes());
+        b[40 + 4 * i..44 + 4 * i].copy_from_slice(&config.minimum_mb()[i].to_le_bytes());
+    }
+    b
+}
+pub fn decode_setup(b: &[u8], handles: usize) -> Result<(u64, u64, OwnerConfig), Error> {
+    if b.len() != SETUP_BYTES || handles != 0 || b[..8] != SETUP_MAGIC {
+        return Err(Error::Metadata);
+    }
+    let w = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let g = |at: usize| i32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let gains = core::array::from_fn(|i| g(24 + 4 * i));
+    let minimum = core::array::from_fn(|i| g(40 + 4 * i));
+    let config = OwnerConfig::j413_48k(gains, minimum).map_err(|_| Error::Metadata)?;
+    let epoch = ModeledEpoch::new(w(8), w(16), config)?;
+    let _ = epoch;
+    Ok((w(8), w(16), config))
+}

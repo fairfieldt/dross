@@ -81,6 +81,7 @@ fn actual_c_uapi_projects_into_the_frozen_service_codec() {
             reply: false,
             body_memory: false,
             bo_memory: false,
+            import_memory: op == Op::BoImport,
         }
         .encode()
         .unwrap()
