@@ -427,7 +427,7 @@ fn isp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         assert!(fault.is_none_or(|old| old == irq), "ISP DART fault group");
         fault = Some(irq);
     }
-    let Ok(group) = crate::iommu::register_isp(coproc + 0x1400044, POWER_SYS, streams, fault.unwrap(), firmware) else { return; };
+    let Ok(group) = crate::iommu::register_isp(coproc + 0x1400044, POWER_SYS, POWER_SETS, streams, fault.unwrap(), firmware) else { return; };
     let irq = interrupt_of(&isp).expect("ISP IRQ");
     let platform = isp.property("apple,platform-id").map_or(0, |p| word(p.value));
     for (name, base, size) in [("coproc", coproc, coproc_size), ("words", page, 0x4000), ("power", POWER_SETS, 0x1000)] {

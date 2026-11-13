@@ -120,19 +120,12 @@ impl LegacyDomain {
                 Master::AdoptedAsc { control, .. } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
                 }
-                Master::Isp { control, power } => {
-                    // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off; request active as
-                    // Linux's apple_pmgr_ps_set does (target in bits 3:0, actual in 7:4, flags written zero).
+                Master::Isp { control, power, .. } => {
+                    // isp_sys feeds the coprocessor and its DARTs. m1n1 leaves it off, and so does the last
+                    // owner's release.
                     let power = mem::map_mmio(power, 4);
                     let word = io::read32(power);
-                    if word >> 4 & 15 != 15 {
-                        io::write32(power, word & !(0xf | 3 << 8 | 1 << 28) | 0xf);
-                        let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
-                        while io::read32(power) >> 4 & 15 != 15 {
-                            if crate::platform::ticks() >= until { return Err(Error::TimedOut); }
-                            core::hint::spin_loop();
-                        }
-                    }
+                    if !pmgr_state(power, 0xf) { return Err(Error::TimedOut); }
                     crate::println!("dart: isp_sys power {word:#x} -> {:#x}", io::read32(power));
                     // The coprocessor's own registers are not read here: they answer only once the driver has
                     // raised the ISP's inner power domains, and a read before that never returns
@@ -326,8 +319,46 @@ impl LegacyDomain {
         Ok(())
     }
 }
+/// One PMGR power-state word: request `target` (15 active, 0 off) as Linux's apple_pmgr_ps_set does (target in
+/// bits 3:0, actual in 7:4, flags written zero), and wait up to 100 ms for the actual state to follow.
+fn pmgr_state(word: u64, target: u32) -> bool {
+    let value = io::read32(word);
+    if value >> 4 & 15 == target && value & 15 == target { return true; }
+    io::write32(word, value & !(0xf | 3 << 8 | 1 << 28) | target);
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
+    while io::read32(word) >> 4 & 15 != target {
+        if crate::platform::ticks() >= until { return false; }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+impl LegacyDomain {
+    /// The ISP's owner has gone, cleanly or not. Its coprocessor cannot run without the ISP's inner power
+    /// domains, so the kernel turns those off itself, highest first, and checks each reads off: that is the
+    /// proof the master has stopped. Only then are the streams disabled, isp_sys turned off, and the tables and
+    /// pinned memory released, so the next owner starts from the state m1n1 left. False: something stayed on.
+    fn release_isp(&mut self, power: u64, sets: u64) -> bool {
+        let sets = mem::map_mmio(sets, 0x68);
+        if !(0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off) { return false; }
+        for stream in &self.streams { stream.disable(); let _ = stream.flush(); }
+        pmgr_state(mem::map_mmio(power, 4), 0)
+    }
+}
+
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
+        if let Master::Isp { power, sets, .. } = self.group.master {
+            if self.release_isp(power, sets) {
+                // Dropping the state frees the tables and unpins every mapping.
+                *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
+                self.group.failed.store(false, Ordering::Release);
+                self.group.busy.store(false, Ordering::Release);
+                crate::println!("dart: ISP powered off and its group released");
+                return;
+            }
+            crate::println!("dart: an ISP power domain stayed on; its group stays reserved until reboot");
+        }
         // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
         if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });

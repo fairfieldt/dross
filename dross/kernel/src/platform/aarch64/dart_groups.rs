@@ -17,7 +17,7 @@ pub(super) enum Master {
     AdoptedAsc { control: u64, window: (u64, u64) },
     /// The camera ISP: stopped, with its DARTs unpowered until `power` (the
     /// isp_sys PMGR word) is raised. Its firmware segments sit at device address 0.
-    Isp { control: u64, power: u64 },
+    Isp { control: u64, power: u64, sets: u64 },
 }
 pub(super) struct Group {
     pub(super) master: Master,
@@ -94,8 +94,9 @@ pub fn register_admac(power: u64, stream: (u64, u32), irq: u32) -> Result<u64, E
 }
 /// The camera ISP's three DARTs as one group on one table. `firmware`: the loaded
 /// firmware's segments and heap (physical, length, device address), mapped when a driver takes the group.
-pub fn register_isp(control: u64, power: u64, streams: Vec<(u64, u32)>, irq: u32, firmware: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
-    register_group_full(Master::Isp { control, power }, streams, irq, Vec::new(), firmware)
+/// `power` is the isp_sys PMGR word; `sets` the first of the ISP's thirteen inner power-domain words, eight bytes apart.
+pub fn register_isp(control: u64, power: u64, sets: u64, streams: Vec<(u64, u32)>, irq: u32, firmware: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
+    register_group_full(Master::Isp { control, power, sets }, streams, irq, Vec::new(), firmware)
 }
 fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
     register_group_with(master, streams, irq, Vec::new())
