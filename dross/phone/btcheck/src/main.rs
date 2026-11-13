@@ -55,7 +55,11 @@ const ATTACHED_PORT: u64 = 1 << 11;
 /// Everything from the first UART byte to HCI ready must fit in this, well
 /// inside the 15 s boot (the download alone is about 0.7 s at 3.2 Mbaud).
 const START_BUDGET_MS: u64 = 6000;
-/// Bound on each controller answer during start-up and shutdown.
+/// Bound on each controller answer during start-up, the version reply first.
+/// Linux waits up to HCI_INIT_TIMEOUT, 10 s (btqca.c:40-41; hci.h); 3 s
+/// is what fits START_BUDGET_MS with the download after it.
+const START_REPLY_MS: u64 = 3000;
+/// Bound on the pre-shutdown answer at shutdown.
 const REPLY_MS: u64 = 1000;
 /// Loopback pattern: no 0xFC (power on) and no 0xC0 (power off).
 const PATTERN: [u8; 8] = [0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0, 0x69, 0x96];
@@ -433,7 +437,7 @@ fn stage_name(stage: Stage) -> &'static str {
 /// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
 fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict) -> bool {
     let uart = Uart::new(lease);
-    let config = Config { reply_timeout_ms: REPLY_MS, patch_product: 0x000a, patch_version: None };
+    let config = Config { reply_timeout_ms: START_REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(uart, config);
     let begin = now_ms();
     let deadline = begin + START_BUDGET_MS;
