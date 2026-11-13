@@ -1,0 +1,189 @@
+//! boot-update: the boot image slots on this machine's FAT boot partition, through a block channel from its storage
+//! driver (on hallow, apple-ans `@x=block2 %partition2=<DROSSBOOT> %writable2=1`).
+//!
+//! `%command=` picks what:
+//!   status                 logs the slots
+//!   install                copies `%image=` (a path on `files`) into the slots after checking it against
+//!                          `%sha256=`; `%trial=1` makes it a trial that must be confirmed
+//!   confirm | revert       a trial booted OK | failed: see boot-slots
+//!   rollback | clear       the manual rollback marker
+//!   check-write            writes, reads back and removes dross/write-check.txt; the slots stay as they were
+//! It logs one `boot-update: ...` result line and exits 0 on success.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String};
+use boot_slots::{BlockDevice, Outcome, Status};
+use dross_abi::vm;
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{Directory, open_flags::READ},
+    sys,
+};
+dross_rt::main!(main);
+
+/// The block protocol's client side (user/fsd/README.md, "Block channel").
+struct Channel {
+    channel: Handle,
+    window: &'static mut [u8],
+    block_bytes: usize,
+    blocks: u64,
+}
+
+impl Channel {
+    fn open(channel: Handle) -> Result<Channel, String> {
+        let mut reply = [0u8; 20];
+        let mut handles = [Handle(0); 1];
+        sys::channel_write(channel, &[0], &[]).map_err(|e| format!("block INFO: {e:?}"))?;
+        let (length, attached) = sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(120_000))
+            .map_err(|e| format!("block INFO reply: {e:?}"))?;
+        if length != 20 || attached != 1 || reply[..8] != [0; 8] {
+            return Err(format!("block INFO: status {}", i64::from_le_bytes(reply[..8].try_into().unwrap())));
+        }
+        let size = sys::mem_size(handles[0]).map_err(|e| format!("window: {e:?}"))?;
+        let at = sys::vm_map(handles[0], 0, size, 0, vm::READ | vm::WRITE).map_err(|e| format!("window: {e:?}"))?;
+        Ok(Channel {
+            channel,
+            // SAFETY: a mapping of the window that stays for the life of the program.
+            window: unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) },
+            block_bytes: u32::from_le_bytes(reply[8..12].try_into().unwrap()) as usize,
+            blocks: u64::from_le_bytes(reply[12..20].try_into().unwrap()),
+        })
+    }
+
+    fn ask(&self, request: &[u8]) -> i64 {
+        if sys::channel_write(self.channel, request, &[]).is_err() {
+            return i64::MIN;
+        }
+        let mut reply = [0u8; 8];
+        match sys::channel_read(self.channel, &mut reply, &mut [], sys::after_ms(120_000)) {
+            Ok((8, _)) => i64::from_le_bytes(reply),
+            _ => i64::MIN,
+        }
+    }
+
+    fn io(&self, operation: u8, lba: u64, count: u32) -> i64 {
+        let mut request = [0u8; 13];
+        request[0] = operation;
+        request[1..9].copy_from_slice(&lba.to_le_bytes());
+        request[9..13].copy_from_slice(&count.to_le_bytes());
+        self.ask(&request)
+    }
+}
+
+impl BlockDevice for Channel {
+    type Error = i64;
+    fn block_bytes(&self) -> usize {
+        self.block_bytes
+    }
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+    fn most_blocks(&self) -> u32 {
+        (self.window.len() / self.block_bytes) as u32
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let count = (buf.len() / self.block_bytes) as u32;
+        match self.io(1, lba, count) {
+            0 => {
+                buf.copy_from_slice(&self.window[..buf.len()]);
+                Ok(())
+            }
+            status => Err(status),
+        }
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        self.window[..buf.len()].copy_from_slice(buf);
+        match self.io(2, lba, (buf.len() / self.block_bytes) as u32) {
+            0 => Ok(()),
+            status => Err(status),
+        }
+    }
+    fn flush(&mut self) -> Result<(), i64> {
+        match self.ask(&[3]) {
+            0 => Ok(()),
+            status => Err(status),
+        }
+    }
+}
+
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(60))
+}
+
+fn sha256_of(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn install(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
+    let path = boot.value("image").ok_or("install needs %image")?;
+    let sha256 = boot.value("sha256").and_then(sha256_of).ok_or("install needs %sha256 (64 hex digits)")?;
+    let files = boot.handle("files").ok_or("install needs @files")?;
+    // SAFETY: the bootstrap's handle, used only here.
+    let mut root = Directory::new(unsafe { OwnedHandle::from_raw(files) }).map_err(|e| format!("files: {e:?}"))?;
+    let mut file = root.open(path, READ, soon()).map_err(|e| format!("{path}: {e:?}"))?;
+    let size = file.info(soon()).map_err(|e| format!("{path}: {e:?}"))?.size;
+    let mut at = 0u64;
+    let mut source = |buf: &mut [u8]| -> Outcome<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let piece = file.read(at, buf.len() - filled, soon()).map_err(|e| format!("{path} at {at}: {e:?}"))?;
+            if piece.is_empty() {
+                break;
+            }
+            buf[filled..filled + piece.len()].copy_from_slice(&piece);
+            filled += piece.len();
+            at += piece.len() as u64;
+        }
+        Ok(filled)
+    };
+    let started = sys::clock();
+    let status = boot_slots::install(fs, size, sha256, &mut source, boot.value("trial") == Some("1"))?;
+    let ms = (sys::clock() - started) / 1_000_000;
+    println!("boot-update: installed {size} bytes from {path} in {ms} ms");
+    Ok(status)
+}
+
+fn run(boot: &Bootstrap) -> Outcome<Status> {
+    let block = boot.handle("block").ok_or("no @block")?;
+    let channel = Channel::open(block)?;
+    println!("boot-update: partition of {} blocks of {} bytes", channel.blocks, channel.block_bytes);
+    let fs = boot_slots::open(channel)?;
+    let result = match boot.value("command").unwrap_or("status") {
+        "status" => Ok(boot_slots::status(&fs)),
+        "install" => install(boot, &fs),
+        "confirm" => boot_slots::confirm(&fs),
+        "revert" => boot_slots::revert(&fs),
+        "rollback" => boot_slots::rollback(&fs),
+        "clear" => boot_slots::clear(&fs),
+        "check-write" => boot_slots::check_write(&fs),
+        other => Err(format!("unknown %command={other}")),
+    };
+    fs.unmount().map_err(|e| format!("unmount: {e:?}"))?;
+    result
+}
+
+fn main(handle: Handle) -> i32 {
+    let boot = Bootstrap::read(handle).expect("boot-update bootstrap");
+    match run(&boot) {
+        Ok(status) => {
+            println!("boot-update: ok {status:?}");
+            0
+        }
+        Err(error) => {
+            println!("boot-update: failed: {error}");
+            1
+        }
+    }
+}

@@ -62,6 +62,7 @@ fn main() {
         "revert" => boot_slots::revert(&fs),
         "rollback" => boot_slots::rollback(&fs),
         "clear" => boot_slots::clear(&fs),
+        "check-write" => boot_slots::check_write(&fs),
         "status" => Ok(boot_slots::status(&fs)),
         other => panic!("unknown command {other}"),
     };

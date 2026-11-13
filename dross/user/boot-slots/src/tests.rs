@@ -170,3 +170,13 @@ fn unaligned_reads_and_writes_match_a_byte_model() {
         assert_eq!(back, model[back_at..back_at + back_len]);
     }
 }
+
+#[test]
+fn check_write_leaves_the_slots_alone() {
+    let fs = open(formatted(70000)).unwrap();
+    let one = image(300_000, 9);
+    install(&fs, one.len() as u64, sha(&one), &mut feed(&one), false).unwrap();
+    let before = status(&fs);
+    assert_eq!(check_write(&fs).unwrap(), before);
+    assert_eq!(contents(&fs, BOOT), one);
+}

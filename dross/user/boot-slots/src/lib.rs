@@ -406,6 +406,26 @@ pub fn clear<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
     Ok(status(fs))
 }
 
+/// Writes, reads back and removes dross/write-check.txt: a write test that leaves the slots as they were.
+pub fn check_write<IO: ReadWriteSeek>(fs: &FileSystem<IO>) -> Outcome<Status> {
+    const CHECK: &str = "dross/write-check.txt";
+    let text = "boot-slots write check: written, read back and removed.\n";
+    let root = fs.root_dir();
+    if root.open_dir(DIR).is_err() {
+        return Err(String::from("no dross directory"));
+    }
+    write_text(fs, CHECK, text)?;
+    let back = read_text(fs, CHECK);
+    remove_if(fs, CHECK)?;
+    if back.as_deref() != Some(text) {
+        return Err(format!("{CHECK} read back as {back:?}"));
+    }
+    if exists(fs, CHECK) {
+        return Err(format!("{CHECK} still there after removing it"));
+    }
+    Ok(status(fs))
+}
+
 /// Opens the FAT on a partition without touching access times.
 pub fn open<B: BlockDevice>(device: B) -> Outcome<FileSystem<Disk<B>>> {
     FileSystem::new(Disk::new(device), FsOptions::new().update_accessed_date(false)).map_err(fail("FAT"))

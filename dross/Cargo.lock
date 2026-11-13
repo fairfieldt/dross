@@ -225,6 +225,8 @@ dependencies = [
 name = "boot-slots"
 version = "0.1.0"
 dependencies = [
+ "dross-abi",
+ "dross-rt",
  "fatfs",
  "sha2",
 ]
