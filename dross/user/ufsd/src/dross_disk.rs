@@ -53,9 +53,8 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow> DrossDisk<H, C, W> {
         };
         let (first, last) = found;
         probe.read_fence = Some((first, last + 1));
-        for o in (0..WINDOW_BYTES).step_by(4096) {
-            window.write(o, &[0; 4096]);
-        }
+        // The window is the caller's and is left as it is: a disk opened again (after the controller was lent) may
+        // find in it the blocks of a WRITE the client has just asked for.
         let view = View { lun: 0, first, blocks: last + 1 - first, block_size: 4096, writable: true };
         Ok(Self { probe, window, view, stats: Stats::default(), dirty: false })
     }
