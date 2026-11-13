@@ -91,6 +91,7 @@ pub enum Method {
     SetDisplayDevice,
     IsMainDisplay,
     SetDigitalOutMode,
+    GetDigitalOutState,
     SetMatrix,
     GetColorRemapMode,
     SetParameter,
@@ -118,6 +119,7 @@ impl Method {
             Self::SetDisplayDevice => b"A410",
             Self::IsMainDisplay => b"A411",
             Self::SetDigitalOutMode => b"A412",
+            Self::GetDigitalOutState => b"A413",
             Self::SetMatrix => b"A422",
             Self::GetColorRemapMode => b"A426",
             Self::SetParameter => b"A441",
@@ -526,6 +528,14 @@ pub mod request {
         put(&mut out, 0, &color.to_le_bytes());
         put(&mut out, 4, &timing.to_le_bytes());
         out
+    }
+    /// get_digital_out_state (A413): an in/out word with its null flag, laid out as
+    /// get_color_remap_mode's (m1n1 proxyclient fw/dcp/ipc.py names its prototype).
+    pub const DIGITAL_OUT_STATE: [u8; 8] = [0; 8];
+    pub const DIGITAL_OUT_STATE_OUT: usize = 8;
+    /// (state, status).
+    pub fn digital_out_state(output: &[u8]) -> (u32, u32) {
+        (u32_at(output, 0), u32_at(output, 4))
     }
     /// swap_start (A407): all zero. Returns the swap ID at 0 and status at 20.
     pub const SWAP_START: [u8; 24] = [0; 24];
