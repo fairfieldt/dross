@@ -73,6 +73,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel soaknet', 'channel soakresolver'] if wifi_check == 'soak' else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
@@ -129,7 +130,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if line.startswith('native unix-netd '):
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
-            line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+            # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
+            via = '' if wifi_check == 'soak' else f' %gateway={gateway}'
+            line += f' %ip={address.ip} %prefix={address.network.prefixlen}{via} %dns-server={dns}'
+            if wifi_check == 'soak':
+                line += ' @soaknet=native/network @soakresolver=native/resolver'
             if screenshot_port:
                 line += ' @shotnet=native/listen'
             if wifi:
@@ -139,7 +144,12 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(WIFI_SERVICE)
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
-                result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
+                result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}'
+                              + (' %minutes=30' if wifi_check == 'soak' else ''))
+            if wifi_check == 'soak':
+                # Back-to-back 10 MB HTTPS downloads over Wi-Fi, one summary a minute.
+                result.append('native tls-download-check @soaknet=network @soakresolver=resolver '
+                              '@module/tls-roots.pem=ca %epoch=$boot-epoch %bytes=10000000 %rounds=0')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
@@ -210,7 +220,7 @@ def main():
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
+    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
@@ -277,6 +287,19 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+        if args.wifi_check == 'soak':
+            tools = ROOT / 'desktop/tools'
+            subprocess.run(build + ['--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(ROOT / 'desktop/target'),
+                                    '-p', 'oscar-tls', '--features', 'check', '--bin', 'tls-download-check'], cwd=ROOT, check=True,
+                           env=dict(os.environ, CC_aarch64_unknown_none=str(tools / 'cc-native-aarch64'),
+                                    AR_aarch64_unknown_none=str(tools / 'ar-native')))
+            target = directory / 'tls-download-check'
+            target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
+            modules['tls-download-check'] = target
+            # speed.cloudflare.com's root (GTS Root R4).
+            target = directory / 'tls-roots.pem'
+            target.write_bytes((ROOT / 'desktop/lichess/ca/roots.pem').read_bytes())
+            modules['tls-roots.pem'] = target
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))

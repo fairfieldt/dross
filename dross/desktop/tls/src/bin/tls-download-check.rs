@@ -1,8 +1,9 @@
 //! Measured HTTPS download through one network service: given a broker view
-//! with `net/connect`, a resolver, the `ca` PEM memory and `%epoch`, fetch
-//! `%bytes` from speed.cloudflare.com with certificate checks on, and log the
-//! time to the response head and the body rate. Retries until the network is
-//! up (DHCP) or two minutes pass.
+//! with `net/connect` (or a `network` endpoint), a resolver, the `ca` PEM
+//! memory and `%epoch`, fetch `%bytes` from speed.cloudflare.com with
+//! certificate checks on, and log the time to the response head and the body
+//! rate. Retries until the network is up (DHCP) or two minutes pass.
+//! `%rounds=0` downloads until stopped and logs one summary a minute: the soak.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -51,6 +52,9 @@ fn ms(from: u64, to: u64) -> u64 {
 
 /// One fetch on a new connection. Returns the body length.
 fn fetch(c: &mut TlsConnector<NativeNetwork>, bytes: u64) -> Result<u64, String> {
+    fetch_quiet(c, bytes, false)
+}
+fn fetch_quiet(c: &mut TlsConnector<NativeNetwork>, bytes: u64, quiet: bool) -> Result<u64, String> {
     let path = format!("/__down?bytes={bytes}");
     let start = sys::clock();
     let mut r = oscar_http::send(
@@ -74,15 +78,50 @@ fn fetch(c: &mut TlsConnector<NativeNetwork>, bytes: u64) -> Result<u64, String>
     }
     let end = sys::clock();
     let body_ms = ms(head, end).max(1);
-    log(&format!(
+    if !quiet {
+        log(&format!(
         "{bytes} requested: HTTP 200, head after {} ms, body {total} bytes in {body_ms} ms = {} kbit/s",
         ms(start, head),
         total * 8 / body_ms
-    ));
+        ));
+    }
     if total != bytes {
         return Err(format!("body {total} bytes, wanted {bytes}"));
     }
     Ok(total)
+}
+
+/// Download forever; once a minute log downloads, failures, bytes and the rate.
+fn soak(c: &mut TlsConnector<NativeNetwork>, bytes: u64) -> ! {
+    let (mut minute, mut started) = (0u64, sys::clock());
+    let (mut ok, mut failed, mut moved, mut busy_ns) = (0u64, 0u64, 0u64, 0u64);
+    let mut last_error = String::new();
+    loop {
+        let t = sys::clock();
+        match fetch_quiet(c, bytes, true) {
+            Ok(n) => {
+                ok += 1;
+                moved += n;
+                busy_ns += sys::clock() - t;
+            }
+            Err(e) => {
+                failed += 1;
+                last_error = e;
+                dross_rt::thread::sleep(deadline::Duration::from_millis(2000));
+            }
+        }
+        if sys::clock() - started >= 60_000_000_000 {
+            minute += 1;
+            let rate = if busy_ns == 0 { 0 } else { moved * 8 * 1000 / (busy_ns / 1000).max(1) };
+            log(&format!(
+                "soak minute {minute} at {} s: {ok} downloads, {failed} failed, {} MB, {rate} kbit/s while downloading{}",
+                sys::clock() / 1_000_000_000,
+                moved / 1_000_000,
+                if failed > 0 { format!("; last error {last_error}") } else { String::new() }
+            ));
+            (ok, failed, moved, busy_ns, started) = (0, 0, 0, 0, sys::clock());
+        }
+    }
 }
 
 dross_rt::main!(main);
@@ -94,24 +133,29 @@ fn main(bootstrap: Handle) -> i32 {
     let rounds = b.value_u64("rounds").unwrap_or(3);
     let result = (|| -> Result<(), String> {
         let config = oscar_tls::config(&roots(b.handle("ca").ok_or("no ca")?).ok_or("ca memory")?, now)?;
-        let mut directory = directory::Client::new(
-            // SAFETY: the bootstrap gave this program the view handle.
-            unsafe { dross_rt::owned::OwnedHandle::from_raw(b.handle("view").ok_or("no view")?) },
-        );
-        // The netd registers with the broker only once its driver says hello.
-        let until = sys::clock() + 60_000_000_000;
-        let connection = loop {
-            match directory.connect("net/connect", PROTOCOL_NETWORK, directory::ENDPOINT_RIGHTS,
-                                    Deadline::from_now(deadline::Duration::from_secs(10))) {
-                Ok(c) => break c,
-                Err(directory::ClientError::Status(_)) if sys::clock() < until => {
-                    dross_rt::thread::sleep(deadline::Duration::from_millis(1000));
+        let network = match b.handle("network") {
+            Some(network) => network,
+            None => {
+                let mut directory = directory::Client::new(
+                    // SAFETY: the bootstrap gave this program the view handle.
+                    unsafe { dross_rt::owned::OwnedHandle::from_raw(b.handle("view").ok_or("no view")?) },
+                );
+                // The netd registers with the broker only once its driver says hello.
+                let until = sys::clock() + 60_000_000_000;
+                loop {
+                    match directory.connect("net/connect", PROTOCOL_NETWORK, directory::ENDPOINT_RIGHTS,
+                                            Deadline::from_now(deadline::Duration::from_secs(10))) {
+                        Ok(c) => break c.endpoint.into_raw(),
+                        Err(directory::ClientError::Status(_)) if sys::clock() < until => {
+                            dross_rt::thread::sleep(deadline::Duration::from_millis(1000));
+                        }
+                        Err(e) => return Err(format!("broker {e:?}")),
+                    }
                 }
-                Err(e) => return Err(format!("broker {e:?}")),
             }
         };
         let mut c = TlsConnector {
-            inner: NativeNetwork::new(Some(connection.endpoint.into_raw()), b.handle("resolver")),
+            inner: NativeNetwork::new(Some(network), b.handle("resolver")),
             config,
             peer: None,
         };
@@ -130,6 +174,9 @@ fn main(bootstrap: Handle) -> i32 {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if rounds == 0 {
+            soak(&mut c, bytes);
         }
         for _ in 0..rounds {
             fetch(&mut c, bytes)?;
