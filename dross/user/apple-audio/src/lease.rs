@@ -27,6 +27,8 @@ const LEASE_NS: u64 = 120_000_000_000;
 /// switches rate (window minimum over LOG_EVERY periods, about 4 s).
 const LATE_HIGH_NS: u64 = 4_000_000;
 const LATE_LOW_NS: u64 = 1_000_000;
+/// Runs after which a timing failure no longer restarts the owner by itself.
+const RECOVERIES: u64 = 20;
 /// The tone plays for this many periods (about 2 s), then silence while the
 /// amplifiers stay active and the model keeps deciding.
 const TONE_PERIODS: u64 = 24;
@@ -599,6 +601,10 @@ impl Owner {
         let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
         let mut stopping = false;
+        // A failure of timing rather than of the speakers (a late decision, a refused
+        // renewal, a fast clock): after the cut this run ends, and init's next run
+        // takes a fresh lease. Faults, dead sense or a model limit keep them off.
+        let mut transient = false;
         loop {
             if supervisor.stop_requested() {
                 // Init restarts or replaces this driver: silence first, then the cut.
@@ -657,6 +663,7 @@ impl Owner {
                 min_late = min_late.min(detected.saturating_sub(nominal_end));
                 if early > 30_000_000 {
                     dross_rt::println!("audio-lease: sample clock {early} ns ahead of nominal at period {}; no renewal", k + 1);
+                    transient |= renewing;
                     renewing = false;
                     continue;
                 }
@@ -746,8 +753,9 @@ impl Owner {
                     other => {
                         dross_rt::println!(
                             "audio-lease: no renewal at period {k} (model {:?}, live {sensed}, faulted {faulted}, gains {gain_mask:#x}, republish {republished:?}); muting, kernel cut follows",
-                            other.map(|d| d.0.attenuation_mb)
+                            other.as_ref().map(|d| d.0.attenuation_mb)
                         );
+                        transient |= renewing && other.is_err() && sensed && !faulted && gain_mask == 15;
                         renewing = false;
                         for &(bus, address) in &AMPS {
                             let mut delay = |ms: u64| sleep(ms);
@@ -776,6 +784,7 @@ impl Owner {
                     }
                     Err(e) => {
                         dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");
+                        transient |= renewing;
                         renewing = false;
                         continue;
                     }
@@ -850,10 +859,14 @@ impl Owner {
         // A stop hands the applications' streams to the next run. After a protection
         // failure there is no speaker path: close them so clients see PeerClosed rather
         // than a service that stops answering, and wait for init to ask for a stop.
-        let streams = if stopping { service.take_opened() } else { alloc::vec::Vec::new() };
+        let recover = transient && serving && supervisor.supervised() && supervisor.start() < RECOVERIES;
+        if recover {
+            say("timing failure: ending this run for a fresh lease");
+        }
+        let streams = if stopping || recover { service.take_opened() } else { alloc::vec::Vec::new() };
         let volume = service.mixer.volume;
         drop(service);
-        while !stopping {
+        while !stopping && !recover {
             sleep(1000);
             stopping = supervisor.stop_requested();
         }

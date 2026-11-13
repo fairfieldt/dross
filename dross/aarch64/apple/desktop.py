@@ -65,8 +65,9 @@ WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=har
 # its own process. Applications get streams from the launcher's factory; the tray gets the volume control.
 AUDIO_CHANNELS = ['channel pmgraudio', 'channel speakermodel', 'channel audiofactory', 'channel audiocontrol']
 # apple-audio is a `service` (DRIVER-RESTART.md): init replays its capsules to each run and restarts it, and
-# `ship.py --restart apple-audio` replaces it; the model outlives it and serves each run's epoch in turn.
-AUDIO_OWNERS = ['native dross-speaker-model @speakermodel=feedback',
+# `ship.py --restart apple-audio` replaces it; the model outlives it and serves each run's epoch in turn. The model is
+# a service too, so a new build ships the same way (the speakers cut until apple-audio's next run, which follows).
+AUDIO_OWNERS = ['service dross-speaker-model @speakermodel=feedback',
                 'service apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                 '@hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback '
                 '@speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0']
