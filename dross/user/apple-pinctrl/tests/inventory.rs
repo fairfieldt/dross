@@ -102,17 +102,11 @@ fn fixture(change: &str) -> Vec<u8> {
     b.cells("reg", &[2, 0x3b700000, 0, 0x14000]);
     b.cells("#address-cells", &[1]);
     b.cells("#size-cells", &[1]);
-    let nodes: [(&str, u32, &[u32], bool); 9] = [
-        ("sio_busif", 0x1b0, &[], false),
-        ("sio", 0x1b8, &[1], true),
-        ("i2c1", 0x1e8, &[2], false),
-        ("i2c3", 0x1f8, &[2], false),
-        ("pcie_ref", 0x198, &[], false),
-        ("imx", 0x1a8, &[], true),
-        ("apcie", 0x348, &[6, 5], false),
-        ("apcie_gp", 0x400, &[7], true),
-        ("gpio", 0x120, &[], false),
-    ];
+    // The kernel's whole PMGR table, in its order, so phandle = index + 1 (gpio stays 9).
+    let nodes = bootinfo::apple_pmgr::NODES.map(|n| {
+        let parents: Vec<u32> = n.parents.iter().map(|&p| p as u32 + 1).collect();
+        (n.label, n.offset as u32, parents, n.always_on)
+    });
     for (i, (label, offset, parents, always)) in nodes.into_iter().enumerate() {
         b.begin(&format!("power-controller@{offset:x}"));
         b.property(
@@ -128,7 +122,7 @@ fn fixture(change: &str) -> Vec<u8> {
             b.property("apple,always-on", &[]);
         }
         if !parents.is_empty() {
-            b.cells("power-domains", parents);
+            b.cells("power-domains", &parents);
         }
         b.end();
     }
