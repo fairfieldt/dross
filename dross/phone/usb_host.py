@@ -39,6 +39,15 @@ def ioreg():
     return plistlib.loads(out.stdout) if out.stdout.strip() else []
 
 
+def listing(lister):
+    """The USB devices, or None when ioreg failed this time: it can exit 1 while a device is enumerating (a 6T boot lost
+    its whole console log to that), so a failure is one more look, not the end."""
+    try:
+        return lister()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, plistlib.InvalidFileException, ValueError, OSError):
+        return None
+
+
 def bsd_names(entry):
     """Every network interface name below an IORegistry entry."""
     found = []
@@ -130,8 +139,15 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         return status
 
     found = None
+    def look():
+        devices = listing(lister)
+        if devices is None:
+            record['ioreg_failures'] = record.get('ioreg_failures', 0) + 1
+        return devices
+
     while now() - began < a.wait:
-        found = find(lister())
+        devices = look()
+        found = find(devices) if devices is not None else None
         if found:
             break
         sleep(0.1)
@@ -142,7 +158,11 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     seen = now()
     name = None
     while now() - seen < a.duration:
-        found = find(lister())
+        devices = look()
+        if devices is None:
+            sleep(0.1)
+            continue
+        found = find(devices)
         if found is None:
             return finish(2, 'the device left before macOS made its interface')
         if found[1]:
@@ -176,8 +196,10 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
                 note('ping6 replied', target=target, phone=phone)
                 results['phone'] = phone
                 if not a.shell:
-                    session.append(threading.Thread(target=ssh, args=(phone,), daemon=True))
-                    session[-1].start()
+                    # Started before it is published: the main loop takes a published thread that isn't alive as finished.
+                    thread = threading.Thread(target=ssh, args=(phone,), daemon=True)
+                    thread.start()
+                    session.append(thread)
                 return
             sleep(0.3)
 

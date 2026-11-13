@@ -40,6 +40,15 @@ def ioreg():
     return plistlib.loads(out.stdout) if out.stdout.strip() else []
 
 
+def listing(lister):
+    """The USB devices, or None when ioreg failed this time: it can exit 1 while a device is enumerating (a 6T boot lost
+    its whole console log to that), so a failure is one more look, not the end."""
+    try:
+        return lister()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, plistlib.InvalidFileException, ValueError, OSError):
+        return None
+
+
 def callouts(entry):
     """Every /dev/cu.* below an IORegistry entry."""
     found = []
@@ -98,7 +107,12 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
 
     found = None
     while now() - began < a.wait:
-        found = find(lister())
+        devices = listing(lister)
+        if devices is None:
+            record['ioreg_failures'] = record.get('ioreg_failures', 0) + 1
+            sleep(a.poll)
+            continue
+        found = find(devices)
         if found and found[1]:
             break
         if found and 'device' not in record:

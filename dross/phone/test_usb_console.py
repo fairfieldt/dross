@@ -2,6 +2,7 @@
 """usb_console.py against a fake USB tree and a pseudo-terminal standing in for the phone's port."""
 import io
 import json
+import subprocess
 import os
 import pty
 import tempfile
@@ -133,6 +134,31 @@ class Test(unittest.TestCase):
         finally:
             usb_console.tty.setraw = real
         self.assertEqual(modes, [usb_console.termios.TCSANOW])
+
+    def test_a_failing_ioreg_is_one_more_look(self):
+        master, slave = pty.openpty()
+        path = os.ttyname(slave)
+        calls = []
+
+        def lister():
+            calls.append(1)
+            if len(calls) <= 3:
+                raise subprocess.CalledProcessError(1, ['ioreg'])
+            return tree(path, product=0x0003)
+
+        def phone():
+            time.sleep(0.3)
+            os.write(master, b'line\n')
+            time.sleep(0.2)
+            os.close(master)
+
+        threading.Thread(target=phone, daemon=True).start()
+        status = usb_console.main(['--out', str(self.out), '--wait', '5', '--read', '5', '--poll', '0.01'],
+                                  lister=lister, echo=io.StringIO())
+        os.close(slave)
+        self.assertEqual(status, 0)
+        self.assertEqual(self.out.read_bytes(), b'line\n')
+        self.assertEqual(self.record()['ioreg_failures'], 3)
 
     def test_never_overwrites_a_record(self):
         self.out.write_text('kept')

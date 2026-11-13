@@ -115,6 +115,20 @@ class Test(unittest.TestCase):
         self.assertFalse(any(c[0] == 'ssh' for c in calls), 'no scripted session')
         self.assertEqual(json.loads(self.out.read_text())['shell_status'], 0)
 
+    def test_a_failing_ioreg_is_one_more_look(self):
+        runner, _ = self.fake_runner(address_after=10 ** 9)
+        calls = []
+
+        def lister():
+            calls.append(1)
+            if len(calls) in (1, 2, 4):
+                raise subprocess.CalledProcessError(1, ['ioreg'])
+            return tree('en9' if len(calls) > 4 else None)
+
+        status = usb_host.main(['--out', str(self.out), '--key', '/k', '--hold', '5'], lister=lister, runner=runner)
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(self.out.read_text())['ioreg_failures'], 3)
+
     def test_no_device_is_status_2(self):
         clock = Clock()
         status = usb_host.main(['--out', str(self.out), '--key', '/k', '--wait', '1'], lister=lambda: tree()[:1],
