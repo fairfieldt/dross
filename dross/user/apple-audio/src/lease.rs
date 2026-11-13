@@ -351,7 +351,7 @@ impl Owner {
             return dross_rt::println!("audio-lease: AudioDma {e:?}");
         }
         let n = nco + sp::NCO_STRIDE * sp::FE as u64;
-        let Ok(image) = crate::nco::Image::for_j413_rate(sp::BCLK_HZ) else { return say("NCO rate") };
+        let Ok(image) = crate::nco::Image::for_j413_rate(sp::NCO_HZ) else { return say("NCO rate") };
         for (i, v) in image.words().into_iter().enumerate() {
             w(n, 4 + 4 * i as u64, v);
         }
@@ -532,6 +532,8 @@ impl Owner {
         let mut renewing = ready;
         let mut dvc = codec::DVC_MUTE;
         let mut max_early = 0u64;
+        // The smallest lateness of a capture's detection behind its nominal end, per log window.
+        let mut min_late = u64::MAX;
         let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
         loop {
@@ -572,11 +574,17 @@ impl Owner {
                 // capture as complete before its nominal end. Bounded; a larger
                 // drift needs the NCO trimmed and fails closed until then.
                 let nominal_end = sense::capture(anchor, k).1;
-                let early = nominal_end.saturating_sub(sys::clock());
+                let detected = sys::clock();
+                let early = nominal_end.saturating_sub(detected);
+                min_late = min_late.min(detected.saturating_sub(nominal_end));
                 if early > 30_000_000 {
                     dross_rt::println!("audio-lease: sample clock {early} ns ahead of nominal at period {}; no renewal", k + 1);
                     renewing = false;
                     continue;
+                }
+                // Sleep the bulk of a long wait; spin only the last millisecond.
+                if early > 2_000_000 {
+                    sleep((early - 1_000_000) / 1_000_000);
                 }
                 while sys::clock() < nominal_end {
                     core::hint::spin_loop();
@@ -627,7 +635,10 @@ impl Owner {
                     );
                 }
                 if k % LOG_EVERY == 0 {
-                    dross_rt::println!("audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns");
+                    dross_rt::println!(
+                        "audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns; behind by at least {min_late} ns"
+                    );
+                    min_late = u64::MAX;
                 }
                 if verbose { dross_rt::println!(
                     "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",
@@ -712,7 +723,9 @@ impl Owner {
                     renewing = false;
                 }
             }
-            spin(200_000);
+            // A period is 85 ms and the deadline follows each capture by 246 ms, so a 1 ms sleep
+            // between polls costs no margin and leaves the CPU idle for a session of hours.
+            sleep(1);
         }
         match sys::audio_cutoff_query(cutoff, epoch) {
             Ok(s) => dross_rt::println!(
