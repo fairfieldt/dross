@@ -150,6 +150,8 @@ def plan(suite):
         ('host-ethernet', ['cargo', 'test', '--locked', '--manifest-path', 'unix/Cargo.toml', '-p', 'oscar-ethernet']),
         ('host-desktop', ['cargo', 'test', '--locked', '--manifest-path', 'desktop/Cargo.toml', '-p', 'oscar-desktop', '-p', 'oscar-chat']),
     ]
+    # init.conf capacities (channel ends, bootstrap messages, broker seed) checked at build time, not on hardware.
+    steps.append(('host-init-conf', [sys.executable, 'user/init/tools/test_init_conf_check.py']))
     for script in ['check.py', 'check_network.py', 'check_network_extensions.py']:
         steps.append(('codec-' + Path(script).stem, [sys.executable, 'protocol/tests/' + script]))
     if suite == 'host':
