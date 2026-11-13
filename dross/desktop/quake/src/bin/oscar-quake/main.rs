@@ -3,9 +3,10 @@
 //! swapchain whose frames land in the window's native Memory. Bootstrap: `window`, and values `width` and `height`.
 //! The argument `-basedir` says where the player's data is. An `audio` stream from the launcher gives it sound.
 //!
-//! The M2 build is native, on static Honeykrisp (`gpu`: the launcher's renderer connection to the AGX owner). Its data,
-//! saves and config.cfg are in the folder the launcher grants as `files` (`folder:Quake`, the user's Quake folder),
-//! which is the engine's base directory, `/`; `files.rs` gives `platform/native.c` that folder's directories.
+//! The native build links no driver: it loads the Vulkan driver module the platform grants (`vulkan-driver`, with its
+//! `gpu` connections) through dross-native-vulkan, one binary per CPU architecture. Its data, saves and config.cfg are
+//! in the folder the launcher grants as `files` (`folder:Quake`, the user's Quake folder), which is the engine's base
+//! directory, `/`; `files.rs` gives `platform/native.c` that folder's directories. The Linux build is the older one.
 mod audio;
 #[cfg(target_os = "dross")]
 mod files;

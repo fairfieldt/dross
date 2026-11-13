@@ -18,8 +18,9 @@ audiod = { path = "../../user/audiod", default-features = false, optional = true
 oscar-desktop = { path = "../core", optional = true }
 oscar-desktop-native = { path = "../native", optional = true }
 
-# The M2 build is native, on static Honeykrisp: desktop/gpu/build-m2.py --quake.
-[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+# The native build (desktop/gpu/build-m2.py --quake on the M2) links no driver: it loads the Vulkan driver module the
+# platform grants (toolchain/driver-module), so one binary per CPU architecture runs on any GPU.
+[target.'cfg(target_os = "dross")'.dependencies]
 dross-native-vulkan = { path = "../../toolchain/native-vulkan", optional = true }
 dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
 

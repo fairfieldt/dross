@@ -180,7 +180,7 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    // Native AArch64 (M2): static Honeykrisp through dross-native-vulkan and the native C runtime, with no loader.
+    // Native: the native C runtime, and the Vulkan driver module the platform grants (dross-native-vulkan), no loader.
     let native = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("dross");
     let headers = env::var("OSCAR_VULKAN_HEADERS").expect("Build this with build-musl.sh or desktop/gpu/build-m2.py --quake");
     let vulkan = (!native).then(|| env::var("OSCAR_VULKAN_LIBRARY").expect("Build this with build-musl.sh"));
@@ -240,7 +240,7 @@ fn main() {
 /// the native runtime's pthread layout, and no Linux runtime. cc is told the musl triple only to pick its flags.
 fn native_compiler(build: &mut cc::Build, out: &Path) {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    assert_eq!(arch, "aarch64", "the native Quake is for the M2's Honeykrisp");
+    assert!(arch == "aarch64" || arch == "x86_64", "the native Quake is for AArch64 and x86_64");
     let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolchain/mesa/compiler.py").canonicalize().unwrap();
     println!("cargo:rerun-if-changed={}", compiler.display());
     let wrapper = out.join("native-cc");
@@ -255,8 +255,10 @@ fn native_compiler(build: &mut cc::Build, out: &Path) {
     build
         .compiler(&wrapper)
         .archiver(&archiver)
-        .target("aarch64-unknown-linux-musl")
+        .target(&format!("{arch}-unknown-linux-musl"))
         .host(&env::var("HOST").unwrap())
-        .flag("-mno-outline-atomics")
         .define("OSCAR_NATIVE", None);
+    if arch == "aarch64" {
+        build.flag("-mno-outline-atomics");
+    }
 }

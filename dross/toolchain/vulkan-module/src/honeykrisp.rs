@@ -1,0 +1,37 @@
+//! Mesa's Honeykrisp on the M2's AGX, through agxd: one renderer connection, admitted by native-agx.
+use std::ffi::{CStr, c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const NAME: &CStr = c"honeykrisp";
+pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
+
+static ADMITTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn hk_GetInstanceProcAddr(instance: *mut c_void, name: *const c_char) -> *const c_void;
+}
+
+/// The program's one `gpu` handle is its agxd renderer connection.
+pub fn initialize(gpus: &[u32]) -> i32 {
+    let [gpu] = gpus else {
+        for &g in gpus {
+            let _ = dross_rt::sys::close(dross_rt::sys::Handle(g));
+        }
+        return 22;
+    };
+    // SAFETY: the module owns this handle; native-agx consumes it on every path.
+    match unsafe { dross_native_agx::initialize_channel(*gpu) } {
+        Ok(()) => {
+            ADMITTED.store(true, Ordering::Release);
+            0
+        }
+        Err(e) => e.0.max(1),
+    }
+}
+
+pub unsafe extern "C" fn get_instance_proc_addr(instance: *mut c_void, name: *const c_char) -> *const c_void {
+    if !ADMITTED.load(Ordering::Acquire) {
+        return std::ptr::null();
+    }
+    unsafe { hk_GetInstanceProcAddr(instance, name) }
+}

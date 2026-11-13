@@ -22,6 +22,8 @@ parser.add_argument('--audit', action='store_true', help='Run kernel allocation,
 parser.add_argument('--program', type=Path, help='Run this native executable instead of the standard fixture')
 parser.add_argument('--marker', help='Required success text for --program')
 parser.add_argument('--arg', action='append', default=[], help='Bootstrap argument for --program (one word)')
+parser.add_argument('--grant', action='append', default=[], metavar='NAME=PATH:HANDLE',
+                    help='Boot with PATH as module NAME and give it to --program as HANDLE (for example a driver module)')
 parser.add_argument('--fixture', type=Path, help='Copy these files into the delegated filesystem root')
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--filesystem', action='store_true')
@@ -34,6 +36,10 @@ if args.fixture and not args.filesystem:
     parser.error('--fixture requires --filesystem')
 if args.arg and (not args.program or any(not a or any(c.isspace() for c in a) for a in args.arg)):
     parser.error('--arg requires --program and a nonempty argument without whitespace')
+grants = [g.partition('=')[::2] for g in args.grant]
+grants = [(name, *rest.rpartition(':')[::2]) for name, rest in grants]
+if grants and (not args.program or any(not all(g) for g in grants)):
+    parser.error('--grant requires --program and NAME=PATH:HANDLE')
 args.out = args.out.resolve()
 args.out.mkdir(parents=True, exist_ok=True)
 vm = HERE / 'target/vm'
@@ -45,7 +51,9 @@ extra_devices = []
 name = 'dross-std-window' if args.window else 'dross-std-smoke'
 if args.program:
     name = args.program.stem
-    conf = f'check-timeout 30000\nnative-check {name} 0'+''.join(f' %arg={a}' for a in args.arg)+'\nreboot\n'
+    conf = (f'check-timeout 30000\nnative-check {name} 0'+''.join(f' %arg={a}' for a in args.arg)
+            +''.join(f' @module/{n}={h}' for n, _, h in grants)+'\nreboot\n')
+    extra_modules = [a for n, path, _ in grants for a in ['--module', f'{n}={Path(path).resolve()}']]
 if args.window:
     subprocess.run(['cargo', 'build', '--release', '--manifest-path', str(DROSS / 'desktop/Cargo.toml'),
                     '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-session', '--bin', 'oscar-windowd',

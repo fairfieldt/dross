@@ -72,7 +72,9 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  quake=False, quake_demo=None):
+                  quake=False, quake_demo=None, vulkan_driver=False):
+    # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
+    driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -176,7 +178,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line += ' %offset=$display-offset %scale=2'
             if windowd_gpu:
                 # oscar-windowd-gpu composes on the AGX through its own renderer connection.
-                line += ' @module/oscar-windowd-gpu=module/oscar-windowd-gpu @+agx=gpu %windowd=native'
+                line += ' @module/oscar-windowd-gpu=module/oscar-windowd-gpu @+agx=gpu %windowd=native' + driver
                 if dcp is not None:
                     line += ' @scanout=scanout'
             if screenshot_port:
@@ -188,7 +190,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
                 if vkcheck:
                     # The renderer's correctness checks on this GPU, before any compositor uses it.
-                    result.append('native-check oscar-vkcheck 0 @+agx=gpu')
+                    result.append('native-check oscar-vkcheck 0 @+agx=gpu' + driver)
             if browser_url and 'browser' in start.split(','):
                 # netd is ready before the USB Ethernet link comes up (about 4 s later on hallow); a page
                 # the browser opens at boot would fail as unreachable (results/apple-m2/servo-network/hw-tls-lan-1).
@@ -199,7 +201,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
             line = line.replace(' %gpu-software=1', '')
             if agx:
-                line += ' @+agx=gpu'
+                line += ' @+agx=gpu' + driver
             if browser_url:
                 line += f' %browser-url={browser_url}'
             if wifi:
@@ -246,6 +248,9 @@ def main():
                              'and with --dcp it draws into the DCP scanout surface')
     parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
                         help='keep the network and log up this long after the session ends, before the restart')
+    parser.add_argument('--vulkan-driver', type=Path, metavar='FILE',
+                        help='the Vulkan driver module (toolchain/vulkan-module/build.py --family honeykrisp), given to '
+                             'GPU programs with their AGX connections; needs --agx')
     parser.add_argument('--vkcheck', type=Path, metavar='FILE',
                         help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
     parser.add_argument('--quake', type=Path, metavar='FILE',
@@ -269,8 +274,10 @@ def main():
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
         parser.error('--quake-demo takes a demo name and needs --quake')
-    if (args.windowd_gpu or args.vkcheck or args.quake) and not args.agx:
-        parser.error('--windowd-gpu, --vkcheck and --quake need --agx: they render through the AGX owner.')
+    if (args.windowd_gpu or args.vkcheck or args.quake or args.vulkan_driver) and not args.agx:
+        parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
+    if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
+        parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -348,6 +355,13 @@ def main():
         target = directory / name
         target.write_bytes(compact(payload))
         modules[name] = target
+    if args.vulkan_driver:
+        payload = args.vulkan_driver.read_bytes()
+        if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (3, 183):
+            parser.error('--vulkan-driver: expected an AArch64 driver module (ET_DYN)')
+        target = directory / 'vulkan-honeykrisp'
+        target.write_bytes(payload)
+        modules['vulkan-honeykrisp'] = target
     if args.screenshot_port:
         subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
                         '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
@@ -376,7 +390,8 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, quake=bool(args.quake), quake_demo=args.quake_demo))
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe,
+                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver)))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

@@ -29,7 +29,7 @@ const SURFACE: u64 = 0x05ca_0001;
 const SWAPCHAIN: u64 = 0x05ca_0002;
 
 unsafe extern "system" {
-    /// Natively there's no loader: Honeykrisp's own, behind the GPU owner's admission (dross-native-vulkan).
+    /// Natively there's no loader: the granted driver module's, once dross-native-vulkan has loaded and admitted it.
     #[cfg_attr(target_os = "dross", link_name = "dross_native_vkGetInstanceProcAddr")]
     fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
 }

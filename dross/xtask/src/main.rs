@@ -358,10 +358,12 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
                         "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
     if b.o.gpu_compositor || b.o.gpu_check || b.o.rest.iter().any(|a| a == "--agx") {
-        // Honeykrisp, the compositor, its check and the native Quake, built in this checkout; all need the AGX owner.
-        // With it, the launcher's Quake is the native vkQuake on the GPU rather than QuakeGL on softpipe.
+        // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout; all
+        // need the AGX owner. With it, the launcher's Quake is the native vkQuake on the GPU, not QuakeGL on softpipe.
         b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
         let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
+        let module = b.root.join("toolchain/target/modules/aarch64/vulkan-honeykrisp");
+        args.extend(["--vulkan-driver".into(), module.display().to_string()]);
         if b.o.gpu_compositor {
             args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
         }

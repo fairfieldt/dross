@@ -7,7 +7,8 @@
  * - Semaphores, which sdl.c's SDL_sem is made of.
  * - Network, processes and users: there are none here. The engine runs with -noudp; these fail as on a machine without.
  * - Vulkan: the engine calls vk* functions directly, as against a loader. There's no loader: each is a jump through a
- *   pointer that vkCreateInstance fills in from Honeykrisp's vkGetInstanceProcAddr, which also hands out device functions.
+ *   pointer that vkCreateInstance fills in from the driver module's vkGetInstanceProcAddr (dross-native-vulkan), which also
+ *   hands out device functions.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -604,10 +605,18 @@ static void **const VK_POINTERS[] = {
 	T (vkEnumerateDeviceExtensionProperties)
 #undef T
 };
+#if defined(__aarch64__)
 #define T(name)                                                                                                           \
 	__asm__ (".pushsection .text\n.globl " #name "\n.type " #name ", @function\n" #name                                 \
 			 ":\n\tadrp x16, :got:oscar_vk_" #name "\n\tldr x16, [x16, :got_lo12:oscar_vk_" #name "]\n\tldr x16, [x16]\n" \
 			 "\tbr x16\n.size " #name ", .-" #name "\n.popsection\n");
+#elif defined(__x86_64__)
+#define T(name)                                                                                                           \
+	__asm__ (".pushsection .text\n.globl " #name "\n.type " #name ", @function\n" #name                                 \
+			 ":\n\tjmp *oscar_vk_" #name "(%rip)\n.size " #name ", .-" #name "\n.popsection\n");
+#else
+#error Unsupported native Quake architecture
+#endif
 #include "vulkan-functions.h"
 #undef T
 
@@ -629,7 +638,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties (const cha
 }
 
 /* The device's extensions and VK_KHR_swapchain, which the engine requires: wsi.rs implements it, and takes it out of
- * the list again before Honeykrisp creates the device (oscar_quake_create_device). */
+ * the list again before the driver creates the device (oscar_quake_create_device). */
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties (VkPhysicalDevice physical, const char *layer, uint32_t *count,
 																   VkExtensionProperties *out)
 {

@@ -156,19 +156,19 @@ const ENTRIES: &[Entry] = &[
         audio: false,
         folder: None,
     },
-    // vkQuake. On AArch64 (the M2) it is native, on the AGX owner's static Honeykrisp, with the player's data, saves
-    // and settings in the folder Quake of their files; elsewhere a Linux program on gpud's Mesa: desktop/quake/README.md.
+    // vkQuake, native, on the Vulkan driver module the platform grants, with the player's data, saves and settings in
+    // the folder Quake of their files: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
         name: m::quake,
         size: (960, 600),
-        environment: if cfg!(target_arch = "aarch64") { Environment::Native } else { Environment::Linux },
-        gpu: cfg!(target_arch = "aarch64"),
+        environment: Environment::Native,
+        gpu: true,
         services: &[],
         helper: None,
         audio: true,
-        folder: if cfg!(target_arch = "aarch64") { Some("Quake") } else { None },
+        folder: Some("Quake"),
     },
     Entry {
         command: "quake-wgpu",

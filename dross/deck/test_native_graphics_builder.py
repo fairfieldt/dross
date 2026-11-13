@@ -26,6 +26,21 @@ class NativeGraphicsBuilder(unittest.TestCase):
             with self.assertRaises(ValueError):
                 builder.mac_trashcan_enabled(args(trashcan_in_place=True, **overrides))
 
+    def test_native_gpu_programs_get_the_driver_module(self):
+        grant = ' @module/vulkan-radv=vulkan-driver'
+        conf = ['check-timeout 240000',
+                'native oscar-session @display=display @gpu1-session=gpu @module/oscar-windowd-gpu=module/oscar-windowd-gpu',
+                'native oscar-launcher @gpu1-launcher=gpu %gpu-bus=6',
+                'native-check oscar-vkcheck-native 0 @gpu1-nvkcheck=gpu',
+                'check oscar-scanoutcheck 0 @display=display @gpu-scanoutcheck=gpu @module/oscar-windowd-gpu=windowd-gpu',
+                'check busybox 0 @gpu1-vkcheck=gpu env LD_PRELOAD=/usr/lib/libgpud_drm.so /usr/bin/oscar-vkcheck',
+                'start busybox env @gpu0-trash=gpu trashcan',
+                'native gpud serve 0000:06:00.0 @gpu1-session=client',
+                'native usbd @seat=seat']
+        granted = builder.grant_vulkan_driver(conf)
+        self.assertEqual([line.endswith(grant) for line in granted],
+                         [False, True, True, True, True, False, False, False, False])
+
     def test_model_server_owns_its_bootstrap_and_private_stop_contract(self):
         environment = 'LD_LIBRARY_PATH=/usr/lib LD_PRELOAD=/usr/lib/libgpud_drm.so GPUD_CHANNEL=bootstrap'
         line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', '192.168.0.66')

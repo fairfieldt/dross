@@ -12,14 +12,8 @@ pub fn supports_native_import(device: &wgpu::Device) -> bool {
     })
 }
 
-/// Native applications own one gpud capability and execute static RADV directly.
-#[cfg(all(target_os = "dross", target_arch = "x86_64"))]
-pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
-    dross_native_mesa::initialize(boot).map_err(|e| anyhow!(e))
-}
-
-/// Admit the build-selected provider's explicitly delegated GPU owner.
-#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+/// Load the Vulkan driver the platform granted and admit this program's GPU connections through it.
+#[cfg(target_os = "dross")]
 pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
     dross_native_vulkan::initialize(boot).map_err(|e| anyhow!(e))
 }

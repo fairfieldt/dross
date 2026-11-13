@@ -165,6 +165,14 @@ fn main() {
     sources.push(root.join("c/locale.c"));
     sources.push(root.join("c/clock.c"));
     let mut objects = Vec::new();
+    // A driver module builds everything position-independent (vulkan-module/build.py); programs stay static.
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let pic = if flags.split('\x1f').any(|f| f.trim_start_matches("-C") == "relocation-model=pic") {
+        "-fPIC"
+    } else {
+        "-fno-pic"
+    };
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     for (index, src) in sources.iter().enumerate() {
         let object = out.join(format!("native-{index}.o"));
         let mut cmd = Command::new("zig");
@@ -176,7 +184,7 @@ fn main() {
             "-fno-builtin",
             "-ffreestanding",
             "-fno-stack-protector",
-            "-fno-pic",
+            pic,
             "-femulated-tls",
             "-ffunction-sections",
             "-fdata-sections",
