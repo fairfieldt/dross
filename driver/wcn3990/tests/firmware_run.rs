@@ -32,6 +32,8 @@ const MODEM_NODE: u32 = 0;
 const BLKSIZE: usize = 7680;
 const WSIZE: usize = 10;
 const WLFW_PORT: u32 = 82;
+/// The location service, at the port the census gives service 16.
+const LOC_PORT: u32 = 0x4000 + 16;
 
 fn byte(i: u64) -> u8 {
     (i.wrapping_mul(2_654_435_761) >> 13) as u8
@@ -271,6 +273,7 @@ struct Modem {
     firmware_bytes: u64,
     wlfw_announced: bool,
     wlfw_requests: usize,
+    loc_requests: usize,
     resumes: usize,
     read_frames: usize,
     sent_frames: usize,
@@ -304,6 +307,7 @@ impl Modem {
             firmware_bytes: 0,
             wlfw_announced: false,
             wlfw_requests: 0,
+            loc_requests: 0,
             resumes: 0,
             read_frames: 0,
             sent_frames: 0,
@@ -399,8 +403,9 @@ impl Modem {
     fn packet(&mut self, bytes: &[u8]) {
         let p = qrtr::Packet::parse(bytes).unwrap();
         match p.kind {
-            2 => {}
-            10 if !self.censused => {
+            // The modem answers our HELLO with its whole server list; it has
+            // no NEW_LOOKUP case, and we never send one (discovery.rs).
+            2 if !self.censused => {
                 self.censused = true;
                 // The census gate 8 read (stageB.md), WLFW held back until the
                 // firmware is loaded, as the modem does.
@@ -427,6 +432,19 @@ impl Modem {
         if from == handshake::CLIENT_PORT {
             assert_eq!(to, WLFW_PORT, "a WLFW request goes to the announced port");
             self.wlfw_requests += 1;
+            return;
+        }
+        if to == LOC_PORT {
+            // The location service answers a request twice, as two-stage LOC
+            // requests do: the response, then an indication with the status.
+            let request = qmi::Message::parse(body).expect("a LOC request is a QMI message");
+            self.loc_requests += 1;
+            let mut response = qmi::Builder::new(qmi::Kind::Response, request.transaction, request.id);
+            response.field(2, &[0, 0, 0, 0]).unwrap();
+            let mut answer = qmi::Builder::new(qmi::Kind::Indication, 0, request.id);
+            answer.field(1, &0u32.to_le_bytes()).unwrap();
+            self.packets.push_back(datagram(LOC_PORT, from, &response.finish()));
+            self.packets.push_back(datagram(LOC_PORT, from, &answer.finish()));
             return;
         }
         if self.waiting == Some(to) && [servreg::LISTENER, file_service::RMTFS_PORT, file_service::RFSA_PORT].contains(&from) {
@@ -744,5 +762,41 @@ fn a_run_without_back_pressure_finds_wlfw_and_starts_the_handshake() {
             f.failure_stage,
             f.raw
         );
+    }
+}
+
+/// After WLFW is found the same session carries a client port to the location
+/// service (QRTR_OPEN/SEND/RECV over MODEM_SERVE): the request goes out behind
+/// the file services, and the response and indication come back on the port,
+/// under back-pressure, while the modem keeps being served.
+#[test]
+fn a_client_port_reaches_the_location_service_on_the_same_session() {
+    for seed in [1u64, 0x2035] {
+        let mut o = drive(seed, false);
+        assert!(o.found_at.is_some(), "seed {seed:#x}: {}", report(&o));
+        start_handshake(&mut o).unwrap();
+        assert_eq!(o.run.open_port(0x7777), Err(Error::Missing), "an unannounced service has no port");
+        let port = o.run.open_port(qrtr::LOC_SERVICE).unwrap();
+        assert!(port >= router::FIRST_CLIENT_PORT);
+        let mut request = qmi::Builder::new(qmi::Kind::Request, 1, 0x32);
+        request.field(0x10, &[0]).unwrap();
+        o.run.send_port(port, &request.finish()).unwrap();
+        let mut got = Vec::new();
+        for step in 0..5_000u64 {
+            o.run.handshake_next(10_000 + step).unwrap();
+            o.run.poll(&mut o.pipe).unwrap();
+            o.modem.tick(&mut o.pipe);
+            while let Some(body) = o.run.receive_port(port).unwrap() {
+                got.push(qmi::Message::parse(&body).unwrap().kind);
+            }
+            if got.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(o.modem.loc_requests, 1, "seed {seed:#x}");
+        assert_eq!(got, [qmi::Kind::Response, qmi::Kind::Indication], "seed {seed:#x}");
+        let f = o.run.firmware_observed();
+        assert_eq!((f.client_sent, f.client_received), (1, 2), "seed {seed:#x}");
+        assert!(o.modem.resumes > 71, "seed {seed:#x}: the router answered confirm_rx on the client port");
     }
 }
