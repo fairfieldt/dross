@@ -100,6 +100,8 @@ else
     if [ "$link" = tun ]; then
         sed -i -e 's/--tun=userspace-networking/--tun=tailscale0/' -e 's/ --socks5-server=127.0.0.1:1055//' "$source_root/etc/tailscale.sh"
         touch "$source_root/etc/tailnet-tun"
+        # tailscaled keeps the resolver it finds as MagicDNS's upstream, and won't take over a missing resolv.conf.
+        printf 'nameserver 10.0.2.2\n' > "$source_root/etc/resolv.conf"
         cp "$nettools/curl" "$nettools/iperf3" "$nettools/netbox" "$source_root/usr/local/bin/"
         # A native program with no proxy: netd's resolver sends the MagicDNS name to 100.100.100.100 through tailscale0.
         resolver=' @tailnetresolve=native/resolver %dns-server=10.0.2.2'
