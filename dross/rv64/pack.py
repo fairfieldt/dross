@@ -61,9 +61,11 @@ def check_init_conf(entries):
                 raise ValueError('init.conf exceeds a fixed capacity:\n  ' + '\n  '.join(errors))
 
 
-def encode(entries):
+def encode(entries, *, check_capacity=True):
+    """check_capacity=False only for test fixtures that are invalid on purpose."""
     entries = list(entries)
-    check_init_conf(entries)
+    if check_capacity:
+        check_init_conf(entries)
     if not 0 < len(entries) <= 48 or len({name for name, _ in entries}) != len(entries):
         raise ValueError('too many modules or duplicate names')
     header = bytearray(4096)
