@@ -3,6 +3,8 @@
 //! every step behaves. Bootstrap: `view`, a broker view with `wifi/control:wifi`;
 //! `%mode=read` only describes, scans, reads status and lists, and `%mode=cycle`
 //! turns the radio off and on and times the reconnect (both for real hardware).
+//! `%mode=power` repeats that three times with 70 s connected and 70 s off, so
+//! the SMC's 30 s power means cover each state; it logs when each state starts.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -29,10 +31,7 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
     println!("wifi-control-check: backend {:?} {:?}", desc.backend, desc.readiness);
     let page = c.scan(ScanRequest { generation: 0, cursor: 0 }, d()).map_err(|_| "scan")?;
     println!("wifi-control-check: scan {} networks", page.entries.len());
-    if b.value("mode") == Some("cycle") {
-        // Real hardware: wait for the connection, radio off, radio on, time
-        // the automatic reconnect.
-        let connected = |c: &mut Client, secs: u64| -> Result<u64, &'static str> {
+    let connected = |c: &mut Client, secs: u64| -> Result<u64, &'static str> {
             let start = sys::clock();
             while sys::clock() - start < secs * 1_000_000_000 {
                 if c.status(d()).map_err(|_| "status")?.link == Link::Authorized {
@@ -42,6 +41,29 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
             }
             Err("not connected")
         };
+    if b.value("mode") == Some("power") {
+        connected(&mut c, 90)?;
+        for cycle in 1..=3 {
+            println!("wifi-control-check: cycle {cycle} connected idle from {} ms", sys::clock() / 1_000_000);
+            dross_rt::thread::sleep(Duration::from_secs(70));
+            let off = c.set_radio(false, d()).map_err(|_| "radio off")?;
+            if off.radio != Radio::Off {
+                return Err("radio off did not take");
+            }
+            println!("wifi-control-check: cycle {cycle} radio off from {} ms", sys::clock() / 1_000_000);
+            dross_rt::thread::sleep(Duration::from_secs(70));
+            let on = sys::clock();
+            c.set_radio(true, Deadline::from_now(Duration::from_secs(30))).map_err(|_| "radio on")?;
+            connected(&mut c, 60)?;
+            let s = c.status(d()).map_err(|_| "status")?;
+            println!("wifi-control-check: cycle {cycle} radio on at {} ms: reconnected after {} ms, signal {:?}",
+                on / 1_000_000, (sys::clock() - on) / 1_000_000, s.signal_dbm);
+        }
+        return Ok(());
+    }
+    if b.value("mode") == Some("cycle") {
+        // Real hardware: wait for the connection, radio off, radio on, time
+        // the automatic reconnect.
         connected(&mut c, 90)?;
         let off = c.set_radio(false, d()).map_err(|_| "radio off")?;
         println!("wifi-control-check: radio off: radio {:?} link {:?}", off.radio, off.link);

@@ -171,8 +171,7 @@ impl<B: Bus> Controller<B> {
         if self.bus.poll(DCTL, SOFT_RESET_US, |value| value & DCTL_CSFTRST == 0) { Ok(()) } else { Err(Error::SoftReset) }
     }
 
-    /// Reads up to `out.len()` events and acknowledges them. Each read covers only whole lines, so bytes the device hasn't
-    /// finished are read again next time.
+    /// Reads up to `out.len()` events and acknowledges them.
     pub fn read_events<D: DmaMemory>(&mut self, dma: &D, out: &mut [u32]) -> Result<usize, Error> {
         let raw = self.bus.read(GEVNTCOUNT);
         let count = raw & GEVNTCOUNT_MASK;
@@ -184,9 +183,9 @@ impl<B: Bus> Controller<B> {
         }
         let events = (count as usize / 4).min(out.len());
         for (index, word) in out[..events].iter_mut().enumerate() {
-            // One invalidate per line the events touch.
-            if index == 0 || self.position % crate::trb::LINE == 0 {
-                dma.invalidate(layout::EVENTS + (self.position & !(crate::trb::LINE - 1)), crate::trb::LINE);
+            // A barrier before the first read: the count was read from the device before the events were.
+            if index == 0 {
+                dma.invalidate(layout::EVENTS + self.position, 4);
             }
             let mut bytes = [0; 4];
             dma.read(layout::EVENTS + self.position, &mut bytes);
@@ -280,6 +279,25 @@ impl<B: Bus> Controller<B> {
 
     pub fn set_address(&mut self, address: u32) {
         self.bus.update(DCFG, DCFG_DEVADDR_MASK, address << DCFG_DEVADDR_SHIFT);
+    }
+
+    pub fn now_us(&mut self) -> u64 {
+        self.bus.now_us()
+    }
+
+    /// GHWPARAMS3's physical endpoints, all and IN (Linux core.h DWC3_NUM_EPS, DWC3_NUM_IN_EPS).
+    pub fn endpoint_counts(&mut self) -> (u32, u32) {
+        let params = self.bus.read(GHWPARAMS3);
+        (params >> 12 & 0x3f, params >> 18 & 0x1f)
+    }
+
+    /// DSTS, for a report: halted, link state, speed and the frame number the host's SOFs advance.
+    pub fn status(&mut self) -> u32 {
+        self.bus.read(DSTS)
+    }
+
+    pub fn identity(&mut self) -> u32 {
+        self.bus.read(GSNPSID)
     }
 
     pub fn high_speed(&mut self) -> bool {

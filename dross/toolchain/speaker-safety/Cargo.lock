@@ -110,6 +110,7 @@ dependencies = [
  "configparser",
  "dross-c-runtime",
  "dross-host",
+ "dross-rt",
  "log",
 ]
 

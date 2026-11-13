@@ -25,7 +25,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile", "boot-epoch",
+        "mobile", "boot-epoch", "timezone",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
@@ -38,6 +38,10 @@ fn main(bootstrap: Handle) -> i32 {
     // The power coordinator's private channel, to pause the window server's output across sleep (gpu/POWER.md).
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
+    }
+    // A test's channel for pictures of the screen (`oscar-screenshot`).
+    if let Some(screenshot) = b.handle("screenshot") {
+        wb = wb.handle("screenshot", screenshot);
     }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {

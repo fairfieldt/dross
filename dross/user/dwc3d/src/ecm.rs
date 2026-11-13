@@ -3,8 +3,8 @@
 //! A frame ends with a short packet. One whose length is a multiple of 512 needs a zero-length packet after it, which this
 //! sends as a TRB of its own. A host does the same, except Linux's `usbnet`, which pads such a frame by a byte instead. That
 //! byte stays: an extra trailing byte is harmless to IP, and removing it would break a real 1025-byte frame, which looks the same.
-use crate::controller::{BULK_IN, BULK_OUT, Controller, NOTIFY_IN};
-use crate::descriptors::{BULK_PACKET, CONTROL_INTERFACE, NOTIFY_INTERVAL, NOTIFY_PACKET};
+use crate::controller::Controller;
+use crate::descriptors::{BULK_PACKET, NOTIFY_INTERVAL, NOTIFY_PACKET, Ports, ports};
 use crate::regs::{STATUS_BUSERR, TYPE_BULK, TYPE_INTERRUPT};
 use crate::trb::{CSP, IOC, NORMAL, Ring};
 use crate::{Bus, Error, layout};
@@ -24,9 +24,9 @@ struct Stream {
     resource: u32,
     active: bool,
     halted: bool,
-    /// Lines the controller has finished, oldest first from the ring's dequeue point.
+    /// Slots the controller has finished, oldest first from the ring's dequeue point.
     finished: usize,
-    /// Which lines finished with a bus error, by line index.
+    /// Which slots finished with a bus error, by slot index.
     failed: u32,
     pending_update: bool,
 }
@@ -38,10 +38,10 @@ struct Finished {
 }
 
 impl Stream {
-    const fn new(ep: u8, base: usize, lines: usize) -> Stream {
+    const fn new(ep: u8, base: usize, slots: usize) -> Stream {
         Stream {
             ep,
-            ring: Ring::new(base, lines),
+            ring: Ring::new(base, slots),
             resource: 0,
             active: false,
             halted: false,
@@ -91,11 +91,11 @@ impl Stream {
             return;
         }
         if status & STATUS_BUSERR != 0 {
-            self.failed |= 1 << (self.ring.oldest_index() + self.finished) % self.ring.lines();
+            self.failed |= 1 << (self.ring.oldest_index() + self.finished) % self.ring.slots();
         }
         self.finished += 1;
     }
-    /// Takes the oldest finished line off the ring. An event for a TRB the controller still owns is left over from before an End
+    /// Takes the oldest finished slot off the ring. An event for a TRB the controller still owns is left over from before an End
     /// Transfer and is ignored, as Linux ignores it. Unless it reports a bus error: that may have stopped the write-back.
     fn pop<D: DmaMemory>(&mut self, dma: &D) -> Option<Finished> {
         while self.finished > 0 {
@@ -134,7 +134,12 @@ pub struct Counters {
     pub send_errors: u64,
 }
 
+/// One function's bulk and notification endpoints, in the k-th function's area of the DMA region.
 pub struct Ecm {
+    /// ACM: a byte stream with no frames and no notifications.
+    serial: bool,
+    ports: Ports,
+    area: usize,
     rx: Stream,
     tx: Stream,
     notify: Stream,
@@ -145,23 +150,39 @@ pub struct Ecm {
     pub counters: Counters,
 }
 
-fn receive_buffer(index: usize) -> usize {
-    layout::RX_DATA + index * layout::FRAME_BUFFER
-}
-fn send_buffer(index: usize) -> usize {
-    layout::TX_DATA + index * layout::FRAME_BUFFER
-}
 
 impl Ecm {
-    pub const fn new() -> Ecm {
+    /// The k-th function of the configuration.
+    pub const fn new(serial: bool, k: usize) -> Ecm {
+        let ports = ports(k);
+        let area = layout::area(k);
         Ecm {
-            rx: Stream::new(BULK_OUT, layout::RX_RING, layout::RX_LINES),
-            tx: Stream::new(BULK_IN, layout::TX_RING, layout::TX_LINES),
-            notify: Stream::new(NOTIFY_IN, layout::NOTIFY_RING, layout::NOTIFY_LINES),
+            serial,
+            ports,
+            area,
+            rx: Stream::new(ports.bulk_out, area + layout::RX_RING, layout::RX_SLOTS),
+            tx: Stream::new(ports.bulk_in, area + layout::TX_RING, layout::TX_SLOTS),
+            notify: Stream::new(ports.notify, area + layout::NOTIFY_RING, layout::NOTIFY_SLOTS),
             discarding: false,
             notifications: [None; 2],
             counters: Counters { received: 0, sent: 0, receive_errors: 0, send_errors: 0 },
         }
+    }
+
+    fn receive_buffer(&self, index: usize) -> usize {
+        self.area + layout::RX_DATA + index * layout::FRAME_BUFFER
+    }
+    fn send_buffer(&self, index: usize) -> usize {
+        self.area + layout::TX_DATA + index * layout::FRAME_BUFFER
+    }
+
+    /// Whether this physical endpoint is one of this function's.
+    pub fn owns(&self, ep: u8) -> bool {
+        [self.ports.bulk_out, self.ports.bulk_in, self.ports.notify].contains(&ep)
+    }
+
+    pub fn ports(&self) -> Ports {
+        self.ports
     }
 
     /// Runs when the configuration is set.
@@ -180,8 +201,10 @@ impl Ecm {
             self.offer_receive_buffer(dma);
         }
         self.rx.commit(hw);
-        self.notifications = [Some(NETWORK_CONNECTION), Some(SPEED_CHANGE)];
-        self.send_notification(hw, dma);
+        if !self.serial {
+            self.notifications = [Some(NETWORK_CONNECTION), Some(SPEED_CHANGE)];
+            self.send_notification(hw, dma);
+        }
         Ok(())
     }
 
@@ -197,12 +220,17 @@ impl Ecm {
         self.notify.stop(hw)
     }
 
+    /// Transfers to the host it hasn't taken yet.
+    pub fn send_backlog(&self) -> usize {
+        self.tx.ring.busy()
+    }
+
     pub fn is_open(&self) -> bool {
         self.rx.active
     }
 
     fn offer_receive_buffer<D: DmaMemory>(&mut self, dma: &D) {
-        let pointer = dma.device_address() + receive_buffer(self.rx.ring.next_index()) as u64;
+        let pointer = dma.device_address() + self.receive_buffer(self.rx.ring.next_index()) as u64;
         self.rx.ring.push(dma, pointer, layout::FRAME_BUFFER as u32, NORMAL | CSP | IOC);
         self.rx.pending_update = true;
     }
@@ -216,7 +244,7 @@ impl Ecm {
         let mut bytes = [0; NOTIFY_PACKET as usize];
         bytes[0] = 0xa1;
         bytes[1] = kind;
-        bytes[4..6].copy_from_slice(&CONTROL_INTERFACE.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.ports.control_interface.to_le_bytes());
         let length = match kind {
             NETWORK_CONNECTION => {
                 bytes[2] = 1;
@@ -229,9 +257,10 @@ impl Ecm {
                 16
             }
         };
-        dma.write(layout::NOTIFY_DATA, &bytes[..length]);
-        dma.flush(layout::NOTIFY_DATA, length);
-        let pointer = dma.device_address() + layout::NOTIFY_DATA as u64;
+        let at = self.area + layout::NOTIFY_DATA;
+        dma.write(at, &bytes[..length]);
+        dma.flush(at, length);
+        let pointer = dma.device_address() + at as u64;
         self.notify.ring.push(dma, pointer, length as u32, NORMAL | IOC);
         self.notify.pending_update = true;
         self.notify.commit(hw);
@@ -240,9 +269,9 @@ impl Ecm {
     /// An endpoint event for one of the three data endpoints.
     pub fn on_event<B: Bus, D: DmaMemory>(&mut self, hw: &mut Controller<B>, dma: &D, ep: u8, status: u8) -> Result<(), Error> {
         match ep {
-            BULK_OUT => self.rx.completed(status),
-            BULK_IN => self.tx.completed(status),
-            NOTIFY_IN => {
+            _ if ep == self.ports.bulk_out => self.rx.completed(status),
+            _ if ep == self.ports.bulk_in => self.tx.completed(status),
+            _ if ep == self.ports.notify => {
                 self.notify.completed(status);
                 while self.notify.pop(dma).is_some() {}
                 self.send_notification(hw, dma);
@@ -260,20 +289,21 @@ impl Ecm {
     }
 
     /// Whether a frame of this length fits on the ring now.
-    fn lines_for(length: usize) -> usize {
+    fn slots_for(length: usize) -> usize {
         if length % BULK_PACKET as usize == 0 { 2 } else { 1 }
     }
 
     pub fn can_send(&self, length: usize) -> bool {
-        self.tx.active && !self.tx.halted && self.tx.ring.free() >= Self::lines_for(length)
+        self.tx.active && !self.tx.halted && self.tx.ring.free() >= Self::slots_for(length)
     }
 
     /// Queues one frame. The caller has checked `can_send`, and calls `commit` once it has queued what it has.
     pub fn send<D: DmaMemory>(&mut self, dma: &D, frame: &[u8]) {
         let index = self.tx.ring.next_index();
-        let pointer = dma.device_address() + send_buffer(index) as u64;
-        dma.write(send_buffer(index), frame);
-        dma.flush(send_buffer(index), frame.len());
+        let buffer = self.send_buffer(index);
+        let pointer = dma.device_address() + buffer as u64;
+        dma.write(buffer, frame);
+        dma.flush(buffer, frame.len());
         self.tx.ring.push(dma, pointer, frame.len() as u32, NORMAL | IOC);
         if frame.len() % BULK_PACKET as usize == 0 {
             self.tx.ring.push(dma, pointer, 0, NORMAL | IOC);
@@ -298,12 +328,26 @@ impl Ecm {
         }
         let finished = self.rx.pop(dma)?;
         let length = layout::FRAME_BUFFER - finished.remaining as usize;
+        if self.serial {
+            // Bytes, not frames: a full buffer just means more follow.
+            if length != 0 && !finished.failed {
+                let buffer = self.receive_buffer(finished.index);
+                dma.invalidate(buffer, length);
+                out.resize(length, 0);
+                dma.read(buffer, out);
+                self.counters.received += 1;
+            } else if finished.failed {
+                self.counters.receive_errors += 1;
+            }
+            self.offer_receive_buffer(dma);
+            return Some(());
+        }
         // A full buffer has no short packet to end it, so the frame goes on into the next.
         let filled = finished.remaining == 0;
         let piece = core::mem::replace(&mut self.discarding, filled);
         if !piece && !filled && !finished.failed && (SHORTEST_FRAME..=LONGEST_FRAME).contains(&length) {
-            let buffer = receive_buffer(finished.index);
-            dma.invalidate(buffer, length.next_multiple_of(crate::trb::LINE));
+            let buffer = self.receive_buffer(finished.index);
+            dma.invalidate(buffer, length);
             out.resize(length, 0);
             dma.read(buffer, out);
             self.counters.received += 1;
@@ -316,9 +360,9 @@ impl Ecm {
 
     fn stream(&mut self, ep: u8) -> Option<&mut Stream> {
         match ep {
-            BULK_OUT if self.rx.active => Some(&mut self.rx),
-            BULK_IN if self.tx.active => Some(&mut self.tx),
-            NOTIFY_IN if self.notify.active => Some(&mut self.notify),
+            _ if ep == self.ports.bulk_out && self.rx.active => Some(&mut self.rx),
+            _ if ep == self.ports.bulk_in && self.tx.active => Some(&mut self.tx),
+            _ if ep == self.ports.notify && self.notify.active => Some(&mut self.notify),
             _ => None,
         }
     }
@@ -341,14 +385,14 @@ impl Ecm {
         let lost = stream.ring.busy();
         stream.restart(hw, dma)?;
         match ep {
-            BULK_OUT => {
+            _ if ep == self.ports.bulk_out => {
                 self.discarding = false;
                 while self.rx.ring.free() > 0 {
                     self.offer_receive_buffer(dma);
                 }
                 self.rx.commit(hw);
             }
-            BULK_IN => self.counters.send_errors += lost as u64,
+            _ if ep == self.ports.bulk_in => self.counters.send_errors += lost as u64,
             _ => self.send_notification(hw, dma),
         }
         Ok(true)
@@ -357,6 +401,6 @@ impl Ecm {
 
 impl Default for Ecm {
     fn default() -> Ecm {
-        Ecm::new()
+        Ecm::new(false, 0)
     }
 }

@@ -405,6 +405,15 @@ def load_boot_return_policy(args):
     return boot_return_policy.read_policy(path)
 
 
+def check_init_conf(data):
+    """Fail the build if init.conf exceeds a fixed capacity of init's (user/init/tools/init_conf_check.py)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'user/init/tools'))
+    import init_conf_check
+    errors = init_conf_check.check(data.decode(errors='replace'))
+    if errors:
+        sys.exit('init.conf exceeds a fixed capacity:\n  ' + '\n  '.join(errors))
+
+
 def boot_modules(args):
     data=getattr(args,'boot_return_data',None)
     if data is not None:
@@ -726,6 +735,7 @@ def stage(args, mesa, target):
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
     (OUT / 'init.conf').write_bytes(files['init.conf'])
+    check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
     package(files, target, OUT, private_names=('wifi.credentials',) if wifi else ())
 
@@ -842,6 +852,7 @@ def stage_mac(args, mesa, target):
         files['entropy.seed'] = os.urandom(32)
     files.update(boot_modules(args))
     (OUT / 'init.conf').write_bytes(files['init.conf'])
+    check_init_conf(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
     package(files, target, OUT)
 

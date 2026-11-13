@@ -1,0 +1,9 @@
+[package]
+name = "qcom-rmtfs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pure bounded Qualcomm RMTFS wire, plans and volatile image model"
+[workspace]
+[dependencies]
+wcn3990 = { path = "../wcn3990" }

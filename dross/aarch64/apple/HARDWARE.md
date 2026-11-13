@@ -395,13 +395,17 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   audio/power run timed out without output; the controlled power repeat passed
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
-  The kernel now drives both CPU clusters' performance states (Linux's
-  apple-soc-cpufreq layout): lowest state when a cluster's CPUs all halt,
-  otherwise its busiest CPU with headroom, up to 3.504 GHz on P (m1n1 left
-  1.968 GHz). A fixed eight-thread load plus SMC restart takes 30.5 s instead of
-  34.5 s, twice each. Evidence: `power-cpufreq/`. Idle power, sustained clocks,
-  deeper idle states and GPU clocks remain open.
-- [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
+  Idle cores enter Apple's deep WFI (CYC_OVRD WFI mode 3): steady idle system
+  power 9.72 W instead of 11.42 W, three boots each, wired network unaffected
+  (`power-wfi-ab/`). Clusters stay at m1n1's states (E 7, P 6). A kernel
+  governor was removed: dropping clusters on idle ran blocking IPC at the lowest
+  clock (#2026's composition frame 349 ms instead of 98 ms), and runs with it,
+  including P held at its top state, lost the wired network
+  (`power-idle-ab/`). States above m1n1's and GPU clocks remain open.
+- [x] Thermal behavior at the loader's clocks: a 5.5-minute all-core load runs
+  at constant throughput, adds about 2.4 W and levels off at 53.9 C on the
+  hottest of 112 SMC sensors (`power-soak/`). No dross thermal policy is needed
+  at these clocks; revisit if higher P states return.
 - [x] Read-only current lid state through the sole SMC owner and common OPWR
   interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
   independent clients read the open lid and reuse a connection after a consumed
@@ -553,6 +557,18 @@ under the run's primary results.
   sense dead (Native117) the gate refused renewal and the kernel cut AP88. Only
   derived sense values are logged; audio boots end with the SMC restart.
   Evidence: `audio/lease-native-5/acceptance.json`, `lease-native-2/`.
+- [x] Low-level unmuted speaker playback under the Asahi thermal model.
+  `dross-speaker-model` (pinned speakersafetyd a87e6da, qualified natively)
+  runs as its own process and receives each 4096-frame I/V block as a frozen
+  read-only copy. Native149: after a muted first period the model's limits
+  (−12.5 dB woofers, −19.6 dB tweeters at warm startup) admit −20 dB, the
+  amplifiers play a −20 dBFS 750 Hz tone, and live sense carries it (woofer
+  I/V RMS ~170/195 counts). Every period needs a model decision (3.3 ms),
+  verified gains and clean documented fault latches to renew; when the
+  four-block custody ends the kernel cuts AP88 2.3µs past the deadline.
+  INT_LTCH1 `0x02` and INT_LTCH1_0 `0x19` are TI-reserved bits present from
+  reset and unaffected by a latch clear. Evidence:
+  `audio/model-native-2/acceptance.json`, `model-native-1/`, `model-qualification-5/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -757,9 +773,33 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
 - [x] OETH/Netstack3 data path: a second `unix-netd` on the Wi-Fi link gets a
   DHCP lease, resolves example.com and fetches it over HTTP (200, page title
   checked) through its own broker view (`wifi-http-check`).
-- [ ] Interrupts instead of polling, fault containment, and the common Wi-Fi
-  control API (scan/join/disconnect/radio through `wifi-control`); WPA3-SAE
-  join on an SAE-only network; TLS and measured transfers.
+- [x] Interrupts: the kernel grants the function's MSI (AIC 793) under the
+  PCIe fault scope; the owner routes it before host-ready and sleeps on it
+  and on OETH. TLS and measured transfers: `--check tls` downloads 3 x 10 MB
+  from speed.cloudflare.com with certificate checks. Same session, one boot
+  each: polling 56-66 Mbit/s, MSI 72-76 Mbit/s (2709 interrupts).
+  Evidence `results/apple-m2/wifi-pcie/runs-14-19.md`.
+- [x] Common Wi-Fi control API (`wifi/control`): scan, join, disconnect and
+  radio off/on with automatic rejoin (5.5 s, run 13), saved networks on the
+  device.
+- [x] Power save: PM_FAST with brcmfmac's 2 s `pm2_sleep_ret` after the
+  interface comes up and after radio on (firmware default was PM_OFF).
+  Associated and idle, 9.99 W against 10.13 W with PM_OFF; HTTPS 80-90
+  Mbit/s with it on; ping median 3.7 ms. Suspend participant
+  (`power-participant`, powerd's PMQ1/PMR1): PM_MAX with the link up, then
+  PM_FAST again (PM_MAX: 9.97 W idle, 10.01 W at 1 Hz ping, ~70 ms latency).
+  Evidence `results/apple-m2/wifi-pcie/run-21.md`.
+- [x] Radio power-down: Wi-Fi off cuts the chip's rail (AP166 PERST, LTSSM
+  stop, SMC gP0d low; SMC radio `EnsureOff`), radio on retrains the link
+  (fresh PORT_INTSTAT link-up event), restores the endpoint and starts the
+  firmware again; the DART domain, port MSI and RID2SID stay. Three cycles in
+  one desktop boot: off in 126-134 ms, 9.96 W off against 10.13 W connected
+  idle (PM_FAST); firmware up 1.8 s after the rail, rejoin 7.2 s after radio
+  on. Firmware down alone (the old radio off) saved nothing over PM_FAST
+  idle. Suspend uses the same power-off (untested on hardware: needs the
+  lid). Evidence `results/apple-m2/wifi-pcie/run-22.md` .. `run-25.md`.
+- [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
+  hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
 
 The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.

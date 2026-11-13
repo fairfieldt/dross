@@ -28,6 +28,16 @@ FIRMWARE = Path('/usr/share/firmware/wifi/C-4387__s-C2')
 WIFI = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
         '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @module/wifi-4387.bin=firmware')
 FLAGS = '-C link-arg=-zmax-page-size=4096'
+WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
+            '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
+WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
+CHECKS = {
+    'http': 'native wifi-http-check @wifiview=view @wifiresolver=resolver',
+    # 1 KiB to time the handshake, then three 10 MB downloads (speed.cloudflare.com refuses over 10 MiB).
+    'tls': ('native tls-download-check @wifiview=view @wifiresolver=resolver @module/tls-roots.pem=ca '
+            '%epoch=$boot-epoch %bytes=10000000 %rounds=3'),
+}
+TLS_ROOTS = ROOT / 'dross/desktop/lichess/ca/roots.pem'  # GTS Root R4, speed.cloudflare.com's root
 
 
 def sha(path):
@@ -61,6 +71,8 @@ def main():
     ap.add_argument('--private', type=Path, required=True, help='loader capture with mac-address-wifi0.bin')
     ap.add_argument('--firmware', type=Path, default=FIRMWARE)
     ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
+    ap.add_argument('--check', choices=CHECKS, default='http',
+                    help='with --credentials: DNS and HTTP to example.com, or measured HTTPS downloads')
     a = ap.parse_args()
     out, cache = a.out.resolve(), a.cache.resolve()
     if not out.is_relative_to(ROOT / 'target') or out.exists():
@@ -103,12 +115,21 @@ def main():
     net = work / 'net'
     run(common + ['--target-dir', net, '-p', 'oscar-netd', '--bin', 'unix-netd', '--bin', 'wifi-http-check'],
         cwd=ROOT / 'dross/netstack3')
+    desktop = work / 'desktop'
+    tls = a.credentials and a.check == 'tls'
+    if tls:
+        tools = ROOT / 'dross/desktop/tools'
+        run(common + ['--target-dir', desktop, '-p', 'oscar-tls', '--features', 'check', '--bin', 'tls-download-check'],
+            cwd=ROOT / 'dross/desktop', extra={'CC_aarch64_unknown_none': str(tools / 'cc-native-aarch64'),
+                                               'AR_aarch64_unknown_none': str(tools / 'ar-native')})
     compact = load('wifi_compact', ROOT / 'dross/rv64/module.py').compact
     modules = out / 'modules'
     modules.mkdir()
-    names = (*recipe.COMMON, 'apple-pcie-link', 'powerd', *(('wifi-http-check',) if a.credentials else ()))
+    check = {'http': 'wifi-http-check', 'tls': 'tls-download-check'}[a.check]
+    names = (*recipe.COMMON, 'apple-pcie-link', 'powerd', *((check,) if a.credentials else ()))
     for name in names:
-        raw = (net if name in ('unix-netd', 'wifi-http-check') else actors) / 'aarch64-unknown-none/release' / name
+        tree = net if name in ('unix-netd', 'wifi-http-check') else desktop if name == 'tls-download-check' else actors
+        raw = tree / 'aarch64-unknown-none/release' / name
         (modules / name).write_bytes(compact(raw.read_bytes()))
     kernel = work / 'kernel'
     run(['cargo', 'build', '--locked', '--release', '--config', 'profile.release.debug=0',
@@ -133,7 +154,7 @@ def main():
                  'channel wifiview', 'channel wifiresolver', *lines, ]
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, WIFI_BROKER)
         at = lines.index(owner)
-        lines[at + 1:at + 1] = [WIFI_NET, WIFI_CHECK]
+        lines[at + 1:at + 1] = [WIFI_NET, CHECKS[a.check]]
     # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime). When the session
     # ends, init restarts through powerd and the SMC: back at m1n1 in about 27 s instead of a watchdog reset.
     lines = [l.replace('%seconds=0', '%seconds=$apple-watchdog-seconds') if l.startswith('native apple-watchdog ') else l
@@ -149,6 +170,8 @@ def main():
     selected = {name: modules / name for name in names}
     selected.update({name: cache / name for name in recipe.BASE_DATA})
     selected['wifi-4387.bin'] = modules / 'wifi-4387.bin'
+    if tls:
+        selected['tls-roots.pem'] = TLS_ROOTS
     selected['init.conf'] = out / 'init.conf'
     packer = load('wifi_pack', ROOT / 'dross/rv64/pack.py')
     packer.pack(out / 'desktop.bundle', sorted(selected.items()), include_entropy=False)

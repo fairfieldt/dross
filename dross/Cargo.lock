@@ -355,6 +355,14 @@ name = "dma-memory"
 version = "0.1.0"
 
 [[package]]
+name = "dma-synccheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "dross"
 version = "0.1.0"
 dependencies = [
@@ -367,10 +375,19 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "pmm",
+ "qcom-audio",
+ "qcom-geni",
+ "qcom-mdt",
+ "qcom-mss",
+ "qcom-platform",
+ "qcom-rmtfs",
+ "qcom-spmi",
+ "qcom-tlmm",
  "rand_chacha",
  "rand_core",
  "sha2",
  "spin",
+ "wcn3990",
  "x86_64",
 ]
 
@@ -419,6 +436,7 @@ dependencies = [
  "dma-memory",
  "dross-rt",
  "oscar-ethernet",
+ "ufsd",
 ]
 
 [[package]]
@@ -514,6 +532,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "locationd"
+version = "0.1.0"
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -590,6 +612,7 @@ dependencies = [
  "dross-rt",
  "oscar-ethernet",
  "oscar-wifi-control",
+ "powerd",
 ]
 
 [[package]]
@@ -656,6 +679,65 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "qcom-audio"
+version = "0.1.0"
+dependencies = [
+ "qcom-geni",
+ "qcom-mdt",
+ "qcom-platform",
+ "sha2",
+ "wcn3990",
+]
+
+[[package]]
+name = "qcom-geni"
+version = "0.1.0"
+dependencies = [
+ "oscar-desktop",
+]
+
+[[package]]
+name = "qcom-loc"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
+]
+
+[[package]]
+name = "qcom-mdt"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-mss"
+version = "0.1.0"
+dependencies = [
+ "qcom-mdt",
+]
+
+[[package]]
+name = "qcom-platform"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "qcom-rmtfs"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
+]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-tlmm"
+version = "0.1.0"
 
 [[package]]
 name = "quote"
@@ -926,6 +1008,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp6-relay"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -984,6 +1073,10 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
+ "qcom-loc",
+ "qcom-rmtfs",
+ "sha2",
+ "wcn3990",
 ]
 
 [[package]]
@@ -1046,6 +1139,13 @@ name = "volatile"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
+
+[[package]]
+name = "wcn3990"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
 
 [[package]]
 name = "x86_64"
