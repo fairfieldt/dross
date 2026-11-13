@@ -136,7 +136,7 @@ geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845
 | How the two agree | S3A and S5A are the inputs of L17A and L7A. Both trees enable the same three LDOs | upstream `sdm845-oneplus-common.dtsi:297-301` | verified |
 | Rails shared with Wi-Fi | L7A, L17A and L25A are also Wi-Fi's XO, RF and channel-0 rails. L5A is Wi-Fi only | `wlan.rs:5-13`; stock `qcom,icnss@18800000` | verified |
 | L25A voltage | Stock Wi-Fi allows 3.104-3.312 V and Dross votes 3.104 V. Stock Bluetooth asks 3.312 V. Mainline asks 3.3 V | stock `qcom,vdd-3.3-ch0-config`; `wlan.rs:22` | verified; needs a decision (section 6) |
-| Reference and sleep clocks | Neither tree gives the Bluetooth node a clock. Wi-Fi's node votes `rfclka2` | both trees; `wlan.rs:23` | verified absence; whether Bluetooth runs without the vote is unconfirmed |
+| Reference and sleep clocks | Neither tree gives the Bluetooth node a clock. v6.12's optional Bluetooth clock is the 32 kHz sleep clock, enabled after the regulators (`hci_qca.c:2241`, `:2408`, `:2441`; binding `qualcomm-bluetooth.yaml:40-42`). The chip's XO input is the Wi-Fi node's `cxo_ref_clk_pin`, `RPMH_RF_CLK2` = `rfclka2`, enable offset 4, value 1 (`sdm845.dtsi:5464-5465`; `clk-rpmh.c:19`, `:117-119`, `:361`), the word `wlan.rs` sends. Stock's icnss node names no clock either | both trees; `wlan.rs:23` | bt-stage3-3: chip silent without it; voted from bt-stage3-4 |
 | Firmware location | Partition `bluetooth_a`/`_b`, FAT16, mounted by Android at `/vendor/bt_firmware` | `results/oneplus-6/boot-20261111/partitions.log`, `getprop.log:74`, `:548` | verified |
 | Firmware in the public OTA | Partition `bluetooth`, 765,952 bytes, SHA-256 `a01be531d8f9bcab42beda4c84032492bedbb3c9896902111311420e14fe5721`, extracted with all hash checks from the 11.1.2.2 OTA (payload SHA-256 `9318a11e...`). Directory `image/` holds `crbtfw11/20/21.tlv`, `crnv11/20/21.bin`, `apbtfw10/11.tlv`, `apnv10/11.bin` | extracted for this plan to a temporary directory and deleted; repeat in stage 1 | verified |
 | Firmware used from stage 3 | The 6T 11.1.2.2 OTA's `bluetooth.img` (`results/oneplus-6t/firmware/extracted/11.1.2.2/bluetooth.img`). The partition image differs from the enchilada one (SHA-256 `f3c4aa635001f432d8defb91e48394c18c5567458559994123c5cad4f6800ea1`, not `a01be531...`), but `image/crbtfw21.tlv` and `image/crnv21.bin` match the two hashes below byte for byte. The user accepted these copies on 2026-11-12 | `mcopy` of the two files, SHA-256 checked | decided |
@@ -253,7 +253,8 @@ radio starts first. That is 0.2 V below what stock asks for Bluetooth on L25A. I
 for stages that do not transmit. Before stage 7, #2020 and this task settle one value for both
 radios; 3312 mV is inside both stock ranges and is what stock ends up with when both are on. It
 is one change to `wlan.rs:22` and its test, with a Wi-Fi regression boot. S3A is already held by
-the UFS profile at stock's value. S5A and `rfclka2` are added only if stage 4 shows they are
+the UFS profile at stock's value. `rfclka2` is voted from bt-stage3-4 (after bt-stage3-3's silent
+chip), with Wi-Fi's word after the rails. S5A is added only if stage 4 shows it is
 needed (section 10).
 
 **Host stack: write or adopt.** For this plan's goal the needed stack is small: about fifteen HCI
@@ -344,11 +345,37 @@ no power byte was sent. Since then, loopback off and a flush (UART_SEND flush 1,
 sends before each power byte, as `qca_send_power_pulse`) cancel an unfinished transmit, every
 refusal prints its call and reason, and the loopback check is off unless `%bt-loopback=1`.
 
+Result, bt-stage3-3 (`bt-stage3-boot-3`): profile 8 with 13 acknowledgements (rails, no
+`rfclka2`), inventory, pins and the 7.3728 MHz rate as expected; both power bytes sent; no version
+event in 1 s. RX read 0 before the power-on byte and 1 from 100 ms after it, CTS 0 throughout; all
+UART error counters 0. RX rising to idle-high after the power-on byte suggests the chip's UART
+output came up (not proven: the RX pin has no pull), but the chip never answered. Image
+bt-stage3-4 changes one thing: `rfclka2` is voted (section 10, first response). btcheck now looks at the line four times (before and after each power byte, and where
+start-up stopped): CTS/RX, transmitter empty, bytes received and error counters.
+
+Checked against the sources for bt-stage3-4 (v6.12; R11; stock overlay entry 5):
+- Rails. v6.12 asks vddio S4A (fixed, always on), vddxo L7A, vddrf L17A, vddch0 L25A, loads 15,
+  80, 300 and 450 mA (`sdm845-oneplus-common.dtsi:730-733`, `hci_qca.c:2047-2056`). Stock asks, in
+  this order, S3A 1352, S5A 2040, L7A 1800, L17A 1304, L25A 3312 mV, each set voltage, load 1 uA
+  ("LPM/PFM"), enable (`entry-09.dts:3115-3133`; R11 `sdm845-mtp.dtsi:23-42`,
+  `bluetooth-power.c:88-126`, `:260-301`). S5A is L7A's input (`sdm845-oneplus-common.dtsi:191`) and
+  is on under v6.12 through always-on L14A; under Dross, Wi-Fi runs with L7A and no S5A vote
+  (`wlan-modeon-1`), so S5A is on. Not added.
+- Nothing waits for Wi-Fi or the modem: `hci_qca.c` has no such dependency and v6.12's
+  power sequencer covers only QCA6390/WCN6855/WCN7850 (`pwrseq-qcom-wcn.c:328-336`); stock
+  `bluetooth-power.c` touches cnss only for a sysfs file under `CONFIG_CNSS_PCI` (`:32-34`,
+  `:376-401`), which the phone's kernel lacks.
+- Timing matches: 0xC0, 1-10 ms (Dross 10), 0xFC, 100 ms, reopen (`hci_qca.c:1382-1416`,
+  `:1711-1781`). Two differences: v6.12 turns flow control back on (RTS asserted) right after each
+  power byte has left, so RTS is asserted during both settles (`hci_qca.c:1408-1414`;
+  `hci_ldisc.c:316-319`); Dross keeps RTS deasserted until the reopen. And v6.12 waits up to 10 s
+  for the version reply (`btqca.c:40-41`, `HCI_INIT_TIMEOUT`); btcheck waits 1 s.
+
 ### Stage 4: first contact (3 boots)
 
 Purpose: rails, power bytes, version. Still 115200 only.
 
-Exit: 9 of 9 RPMh votes acknowledged (voltage, mode and enable for three rails); version event
+Exit: 10 of 10 RPMh votes acknowledged (voltage, mode and enable for three rails; `rfclka2`); version event
 received; product and ROM build equal the
 patch header's `0x000a` and `0x0201`; time from `0xFC` to the reply printed. On silence the
 checker prints CTS and RX levels before and after the pulse, which separates "chip not started"
@@ -429,7 +456,7 @@ data, and the frame is checked for that before it is kept.
 | Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time. Stage 2: DFS off, so the kernel programs the 102.4 MHz row itself (path c); the rate is read back after the write |
 | Engine 6 has no UART firmware at hand-off | Stage 2 protocol field is not 2 | Direct read | Stop and replan (engine firmware loading from `qupfw`) |
 | Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile. Stage 2: all four pins are GPIO function 0; the writes are needed |
-| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; loopback already proved the UART | In order, one change per boot: add `rfclka2` (word already in `wlan.rs`), then S5A 2040 mV (stock's value), then the 2400-baud byte timing |
+| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; loopback already proved the UART | In order, one change per boot: add `rfclka2` (word already in `wlan.rs`; bt-stage3-4), then RTS asserted during the settles as v6.12 does, then S5A 2040 mV (stock's value), then the 2400-baud byte timing |
 | Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
 | Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
 | IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
@@ -441,7 +468,7 @@ Answered by stage 2 (section 4): DFS is off and every bank reads 19.2 MHz; wrapp
 `0x10010000` (32 clocks per bit), FIFOs 32 words; the pins are not routed to `qup6`.
 
 Open questions for the task (all unconfirmed here): whether loopback drives the TX pin;
-whether `rfclka2` or S5A must be voted; what Android's `dumpsys` and log show; where stock keeps
+whether `rfclka2` or S5A must be voted (bt-stage3-4 tests `rfclka2`); what Android's `dumpsys` and log show; where stock keeps
 the phone's public address; whether the Wi-Fi firmware expects coexistence configuration.
 
 Decisions that are the user's:
