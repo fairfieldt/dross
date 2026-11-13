@@ -131,7 +131,12 @@ pub enum Register {
     PhyControl,
     MsiConfig,
     RootBusNumbers,
+    /// PORT_INTSTAT: link up/down events (write one to clear).
+    Interrupts,
 }
+/// PORT_INT_LINK_UP and PORT_INT_LINK_DOWN in PORT_INTSTAT.
+pub const LINK_UP_EVENT: u32 = 1 << 12;
+pub const LINK_EVENTS: u32 = (1 << 12) | (1 << 14);
 impl Register {
     pub const fn location(self) -> (Page, u16) {
         match self {
@@ -145,6 +150,7 @@ impl Register {
             Self::PhyControl => (Page::Phy, 4),
             Self::MsiConfig => (Page::Port, 0x124),
             Self::RootBusNumbers => (Page::Root, 0x18),
+            Self::Interrupts => (Page::Port, 0x100),
         }
     }
 }
@@ -165,8 +171,9 @@ pub enum Action {
     AllowAppClockGating,
     StartLtssm,
     NumberRootBus { before: u32 },
-    /// Power cycle only: stop the LTSSM.
+    /// Power cycle only: stop the LTSSM; clear the link events.
     StopLtssm,
+    ClearLinkEvents,
 }
 impl Action {
     pub const fn register(self) -> Register {
@@ -177,6 +184,7 @@ impl Action {
             Self::EnablePortRef | Self::AllowRefClockGating => Register::RefClock,
             Self::ReleasePortReset => Register::Reset,
             Self::StartLtssm | Self::StopLtssm => Register::Ltssm,
+            Self::ClearLinkEvents => Register::Interrupts,
             Self::NumberRootBus { .. } => Register::RootBusNumbers,
         }
     }
@@ -193,6 +201,7 @@ impl Action {
             Self::AllowRefClockGating | Self::AllowAppClockGating => previous & !(1 << 8),
             Self::StartLtssm => 1,
             Self::StopLtssm => 0,
+            Self::ClearLinkEvents => LINK_EVENTS,
             Self::NumberRootBus { .. } => (previous & 0xff000000) | ROOT_BUS_NUMBERS,
         }
     }
@@ -580,10 +589,27 @@ impl<H: Hardware> Engine<H> {
         self.phase = Phase::Ready;
         self.poll(Register::Status, 1, 0, READY_NS, deadline)?;
         self.phase = Phase::Training;
-        // Before the restart the link bit may still be set from the old link.
-        let _ = self.checked(deadline, |h| h.read(Register::LinkStatus))?;
-        self.apply(Action::StartLtssm, deadline)?;
-        self.poll(Register::LinkStatus, 1, 4, LINK_NS, deadline)?;
+        // The port's link bit can still show the old link (runs 23-24). As
+        // Linux's resume does, require a fresh link-up event, retrying the
+        // LTSSM on a link-down or no event, then give the functions 100 ms.
+        let mut up = false;
+        for _ in 0..3 {
+            self.apply(Action::StopLtssm, deadline)?;
+            self.apply(Action::ClearLinkEvents, deadline)?;
+            self.apply(Action::StartLtssm, deadline)?;
+            let events = self.wait_events(LINK_NS, deadline)?;
+            if events & LINK_EVENTS == LINK_UP_EVENT
+                && self.checked(deadline, |h| h.read(Register::LinkStatus))? & 5 == 1
+            {
+                up = true;
+                break;
+            }
+        }
+        if !up {
+            return Err(Fault::LiveLink);
+        }
+        self.apply(Action::ClearLinkEvents, deadline)?;
+        self.pause(CONFIG_WAIT_NS, deadline)?;
         let after = self.port(deadline)?;
         if after.block().is_some() {
             return Err(Fault::Hardware);
@@ -641,6 +667,19 @@ impl<H: Hardware> Engine<H> {
             return Err(Fault::Hardware);
         }
         Ok(())
+    }
+    /// Link events seen within `span`, or 0 when none came.
+    fn wait_events(&mut self, span: u64, deadline: u64) -> Result<u32, Fault> {
+        let until = self.time(deadline)?.saturating_add(span).min(deadline);
+        loop {
+            let events = self.checked(deadline, |h| h.read(Register::Interrupts))? & LINK_EVENTS;
+            let now = self.time(deadline)?;
+            if events != 0 || now >= until {
+                return Ok(events);
+            }
+            let next = now.saturating_add(POLL_NS).min(until);
+            self.checked(deadline, |h| h.wait_until(next))?;
+        }
     }
     fn poll(
         &mut self,
