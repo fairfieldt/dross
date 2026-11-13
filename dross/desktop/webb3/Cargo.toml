@@ -19,8 +19,8 @@ oscar-text = { path = "../text" }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 oscar-http = { path = "../http" }
 oscar-tls = { path = "../tls", optional = true }
-# Markdown in transcripts. No HTML output or command line.
-pulldown-cmark = { path = "../vendor/pulldown-cmark" }
+# Markdown in transcripts.
+oscar-markdown = { path = "../markdown" }
 oscar-image = { path = "../image" }
 # SHA-256, to check a download. It's already here for TLS.
 ring = { version = "0.17", default-features = false }

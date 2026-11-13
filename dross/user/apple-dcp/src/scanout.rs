@@ -106,6 +106,10 @@ pub struct Session {
     failed: bool,
 }
 impl Session {
+    /// A session an earlier run of the display service handed over.
+    pub fn resumed(held: bool, frame: u32) -> Self {
+        Self { held, frame, failed: false }
+    }
     pub fn frame(&self) -> u32 {
         self.frame
     }

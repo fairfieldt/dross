@@ -1,0 +1,38 @@
+{
+ "things": [
+  {
+   "id": "t1_c3",
+   "parent_id": "t1_c1",
+   "author": "other",
+   "score": 4,
+   "likes": null,
+   "created": 1762000400.0,
+   "body": "I agree.",
+   "stickied": false,
+   "distinguished": "",
+   "is_op": false
+  },
+  {
+   "more": {
+    "count": 2,
+    "ids": [
+     "c6",
+     "c7"
+    ],
+    "parent_id": "t1_c1"
+   }
+  },
+  {
+   "id": "t1_c4",
+   "parent_id": "t3_z1",
+   "author": "third",
+   "score": 0,
+   "likes": null,
+   "created": 1762000500.0,
+   "body": "Counterpoint.",
+   "stickied": false,
+   "distinguished": "",
+   "is_op": false
+  }
+ ]
+}

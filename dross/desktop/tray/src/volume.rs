@@ -25,7 +25,8 @@ impl Client {
     }
     /// The bytes of a request for the volume, or to set it. An answer to any earlier request is no longer wanted.
     pub fn request(&mut self, set: Option<Volume>, now: u64) -> [u8; MESSAGE_BYTES] {
-        self.next += 1;
+        // Numbers that only go up, across a tray that was replaced too: the endpoint outlives each tray.
+        self.next = (self.next + 1).max(now);
         let deadline = now + DEADLINE_NS;
         self.pending = Some((self.next, deadline));
         let request = match set {

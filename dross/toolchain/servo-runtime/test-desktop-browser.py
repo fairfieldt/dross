@@ -241,6 +241,63 @@ def interactive(desktop, out, base, server_log):
             'passed': all(steps.get(k) for k in ['load', 'typing', 'scroll', 'new_tab', 'first_tab_again', 'scrolled_further', 'no_panic'])}
 
 
+def sites(desktop, out, urls, seconds=20):
+    """One boot: open each real site in turn from the address bar, scroll it, and require the browser to live."""
+    process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               start_new_session=True)
+    visits, run = [], None
+    try:
+        for line in process.stdout:
+            if line.startswith('RUN_DIRECTORY='):
+                run = Path(line.split('=', 1)[1].strip())
+                break
+        command = json.loads((run/'run.json').read_text())['command']
+        serial = run/'serial.log'
+        wait_for(serial, r'launcher: \d+ programs', 120, 'launcher ready')
+        time.sleep(3)
+        qmp = Qmp(Path(command[command.index('-qmp') + 1].removeprefix('unix:').split(',')[0]))
+        qmp.key('meta_l', True); qmp.tap('spc'); qmp.key('meta_l', False)
+        time.sleep(1.5)
+        qmp.type('browser'); qmp.tap('ret')
+        wait_for(serial, r'browser: load=Complete', 90, 'Browser started from the launcher')
+        for index, url in enumerate(urls):
+            loads = serial.read_text(errors='replace').count('browser: load=Complete')
+            started = time.monotonic()
+            qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(url); qmp.tap('ret')
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline and serial.read_text(errors='replace').count('browser: load=Complete') <= loads:
+                time.sleep(.5)
+            loaded = serial.read_text(errors='replace').count('browser: load=Complete') > loads
+            took = round(time.monotonic() - started, 1)
+            qmp.command('input-send-event', {'events': [
+                {'type': 'abs', 'data': {'axis': 'x', 'value': 500 * 32767 // 1280}},
+                {'type': 'abs', 'data': {'axis': 'y', 'value': 450 * 32767 // 800}}]})
+            for _ in range(15):
+                for down in [True, False]:
+                    qmp.command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': 'wheel-down'}}]})
+                time.sleep(.2)
+            time.sleep(2)
+            qmp.command('screendump', {'filename': str(out/f'site-{index}.ppm')})
+            text = serial.read_text(errors='replace')
+            alive = 'panicked at' not in text and 'native-supervisor: child exit=' not in text
+            visits.append({'url': url, 'loaded': loaded, 'seconds': took, 'alive': alive})
+            print(f'{url}: loaded={loaded} in {took}s alive={alive}', flush=True)
+            if not alive:
+                break
+        qmp.command('quit')
+    finally:
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+        if run and (run/'serial.log').exists():
+            shutil.copyfile(run/'serial.log', out/'sites-serial.log')
+    return {'name': 'sites', 'visits': visits,
+            'passed': bool(visits) and len(visits) == len(urls) and all(v['alive'] and v['loaded'] for v in visits)}
+
+
 E2FSCK = Path('/opt/homebrew/opt/e2fsprogs/sbin/e2fsck')
 
 
@@ -295,6 +352,7 @@ def main():
     parser.add_argument('--work', type=Path, required=True, help='new directory for a copy of the desktop and its disk')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory')
     parser.add_argument('--port', type=int, default=18090)
+    parser.add_argument('--sites', nargs='+', metavar='URL', help='one boot: load each real site from the address bar, scroll, stay alive')
     parser.add_argument('--interactive', action='store_true', help='one boot: type into a page, scroll with the wheel, open and close a tab')
     parser.add_argument('--session', type=int, help='instead of typing, open the page at start and end each boot by init after this many seconds, then fsck the disk')
     a = parser.parse_args()
@@ -312,7 +370,9 @@ def main():
     base = f'http://10.0.2.2:{a.port}/storage'
     try:
         time.sleep(1)
-        if a.interactive:
+        if a.sites:
+            results = [sites(work, out, a.sites)]
+        elif a.interactive:
             results = [interactive(work, out, f'http://10.0.2.2:{a.port}', server_log)]
         elif a.session:
             results = [timed(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', a.session, server_log)]

@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
-import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, urllib.request
+import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 desktop = Path(__file__).resolve().parents[1]
@@ -46,7 +46,8 @@ def tables(arch):
         'oscar-gps': (('-p', 'oscar-gps', '--features', 'app', '--bins', *NONE), native),
         'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
         'oscar-doom': (None, musl),
-        'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
+        # Native, on the Vulkan driver module the machine grants: one binary per architecture.
+        'oscar-quake': ((desktop / 'quake/build-native.py', '--arch', arch), dross / f'toolchain/target/build/{arch}-unknown-dross/release'),
         'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
         'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
         'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
@@ -54,6 +55,8 @@ def tables(arch):
         'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
         # Not in apps.conf: the launcher starts it by itself, for the taskbar's status icons.
         'oscar-tray': (('-p', 'oscar-tray', '--features', 'native', '--bin', 'oscar-tray', *NONE), native),
+        # Servo, built by browser/tools/build-m2.py (with its Mesa provider), which leaves the latest here.
+        'oscar-browser-window': (None, desktop / 'browser/target/m2'),
     }
     # The machine's Vulkan driver module (toolchain/driver-module): the launcher gives a shipped one to each GPU
     # program it starts from then on, in place of the one in the image.
@@ -70,11 +73,12 @@ def tables(arch):
         'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
     }
     unbuilt = {}
+    if arch != 'aarch64':
+        unbuilt['oscar-browser-window'] = 'Servo is built only for AArch64 so far (browser/tools/build-m2.py)'
     if arch != 'x86_64':
         # Each of these is built by a script that names x86_64, or by another machine's build. The AArch64 desktop
         # image (aarch64/build-desktop.py) builds Doom, Quake and Python for itself on a Linux host; nothing here does.
         for name, why in [('oscar-doom', 'built outside this tool, for x86_64'),
-                          ('oscar-quake', 'quake/build-musl.sh builds for x86_64'),
                           ('oscar-quake-wgpu', 'quake-wgpu/build-native.py builds for x86_64'),
                           ('oscar-quake-session', 'built with oscar-quake-wgpu, for x86_64'),
                           ('oscar-quakeserver', 'quake-wgpu/server/build-musl.sh builds for x86_64'),
@@ -120,6 +124,17 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
         'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
+# Native services init runs from `service` lines (DRIVER-RESTART.md), when cargo's defaults (`-p NAME --bin NAME`
+# in dross/) don't build them: the manifest and extra arguments.
+SERVICES = {
+    'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
+    'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
+    'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
+}
+# What `uname -m` says, to the target a native service builds for.
+TRIPLES = {'aarch64': 'aarch64-unknown-none', 'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
+# Where init looks for a new build of a service (user/init/src/service.rs SHIPPED_DIR).
+SERVICE_DIR = '/tmp/services'
 KEY = Path.home() / '.config/oscar-webb3/key'
 # What linux/tailnet/run.sh tested. Its published checksum: https://pkgs.tailscale.com/stable/tailscale_1.104.5_amd64.tgz.sha256
 TAILSCALE_VERSION = '1.104.5'
@@ -150,6 +165,9 @@ def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if isinstance(build, Path):
         subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
+    elif build and isinstance(build[0], Path):
+        # A build script and its arguments.
+        subprocess.run([sys.executable, *map(str, build)], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                        env={**(os.environ if env is None else env), **{key: value for key, value in MUSL_ENV.items()
@@ -179,6 +197,84 @@ def put(host, path, content, keep=False, mode=None):
     chmod = f'chmod {mode} {new} && ' if mode else ''
     remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
     return True
+
+
+def user_files(host):
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`."""
+    for path in ['/disk/dross-m2/home', '/disk/home']:
+        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+            return path
+    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+
+
+def ship_data(host, folder, directory):
+    """Every file below `directory` into the user's `folder`, as the launcher grants it to the program (folder:NAME).
+    Files already there and the same are left alone; nothing there is removed."""
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', folder) or folder in ('.', '..'):
+        sys.exit(f'{folder}: one folder name of letters, digits, ".", "_" and "-"')
+    source = Path(directory).expanduser().resolve()
+    files = sorted(p for p in source.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(source).parts))
+    if not files:
+        sys.exit(f'{source}: no files')
+    root = f'{user_files(host)}/{folder}'
+    changed = 0
+    for path in files:
+        changed += put(host, f'{root}/{path.relative_to(source).as_posix()}', path.read_bytes())
+    print(f'{folder}: {changed} of {len(files)} files shipped to {root}.')
+
+
+def built_service(name, machine):
+    """A native service built for the machine's architecture, compacted as the image builders do."""
+    triple = TRIPLES.get(machine)
+    if not triple:
+        sys.exit(f'no native target for {machine}')
+    manifest, extra = SERVICES.get(name, (dross / 'Cargo.toml', ()))
+    subprocess.run(['cargo', 'build', '--manifest-path', str(manifest), '--release', '--target', triple,
+                    '--config', 'profile.release.debug=0', '-p', name, '--bin', name, *extra], cwd=dross, check=True)
+    path = manifest.parent / 'target' / triple / 'release' / name
+    if machine == 'x86_64':
+        # x86 programs ship stripped, as built() does; compact() is for the RV64 and AArch64 loaders.
+        sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+        objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+        with tempfile.NamedTemporaryFile() as stripped:
+            subprocess.run([objcopy, '--strip-all', path, stripped.name], check=True)
+            return Path(stripped.name).read_bytes()
+    sys.path.insert(0, str(dross / 'rv64'))
+    from module import compact
+    return compact(path.read_bytes())
+
+
+def service_starts(host, name):
+    """init's start lines for the service in the kernel log, as (run, shipped). None: the log can't be read now."""
+    try:
+        log = remote(host, 'test -x /usr/bin/kmsg && /usr/bin/kmsg || cat /tmp/boot.log 2>/dev/null', capture_output=True,
+                     text=True, timeout=20).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+    return [(int(run), bool(shipped)) for run, shipped in re.findall(rf'service {re.escape(name)}: start (\d+)(, shipped)?', log)]
+
+
+def restart_service(host, name, file):
+    """Ships a new build of an init service and waits for init to stop the running one and start it."""
+    machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
+    content = file.read_bytes() if file else built_service(name, machine)
+    if content[:4] != b'\x7fELF':
+        sys.exit(f'{name}: not an ELF')
+    # init logs a service's later runs; the first may have scrolled out of the log, so take the highest run seen.
+    before = max((run for run, _ in service_starts(host, name) or []), default=1)
+    if not put(host, f'{SERVICE_DIR}/{name}', content, mode='755'):
+        print(f'{name} on {host} is already this build; nothing to restart.')
+        return
+    print(f'{name} shipped, {len(content)} bytes; waiting for init to restart it.')
+    # A driver that carries the link drops this session while it restarts: keep asking until it is back.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        shipped = [run for run, new in service_starts(host, name) or [] if new and run > before]
+        if shipped:
+            print(f'{name} restarted: run {max(shipped)}.')
+            return
+    sys.exit(f'{name}: no restart seen in 90 s; check the kernel log on {host}')
 
 
 def ship_launcher_for_apps(host):
@@ -332,13 +428,19 @@ def main():
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
+    what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
+                      'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
+    parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
+    what.add_argument('--data', nargs=2, metavar=('FOLDER', 'DIRECTORY'),
+                      help="a program's data into its folder of the user's files: --data Quake ~/quake puts that "
+                           "directory's id1/pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools):
-        parser.error('name a program, or use --apps, --system or --tools')
+    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -357,6 +459,12 @@ def main():
         return
     if args.tools:
         ship_tools(args.host)
+        return
+    if args.restart:
+        restart_service(args.host, args.restart, args.file)
+        return
+    if args.data:
+        ship_data(args.host, *args.data)
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

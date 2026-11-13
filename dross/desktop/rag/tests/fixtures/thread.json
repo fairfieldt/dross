@@ -1,0 +1,101 @@
+{
+ "post": {
+  "id": "t3_z1",
+  "link_id": "z1",
+  "title": "How to borrow without copying",
+  "author": "seaofbroccoli",
+  "sub": "rust",
+  "score": 42,
+  "likes": true,
+  "comments": 7,
+  "created": 1762000000.0,
+  "permalink": "https://reddit.com/r/rust/comments/z1/how_to_borrow_without_copying/",
+  "path": "/r/rust/comments/z1/how_to_borrow_without_copying/",
+  "domain": "self.rust",
+  "url": "https://reddit.com/r/rust/comments/z1/",
+  "over18": false,
+  "stickied": false,
+  "distinguished": "",
+  "hint": "text",
+  "media": {
+   "kind": "text",
+   "src": null,
+   "width": null,
+   "height": null,
+   "poster": null
+  },
+  "thumb": null,
+  "full": null,
+  "gallery": null,
+  "gallery_thumbs": null,
+  "video": null,
+  "video_width": null,
+  "video_height": null,
+  "yt": null,
+  "selftext": "Borrowing.",
+  "selftext_html": null,
+  "subscribers": 250000
+ },
+ "comments": [
+  {
+   "id": "t1_c1",
+   "parent_id": "t3_z1",
+   "author": "seaofbroccoli",
+   "score": 9,
+   "likes": null,
+   "created": 1762000300.0,
+   "body_html": null,
+   "body": "Borrow it.",
+   "stickied": true,
+   "distinguished": "moderator",
+   "is_op": true,
+   "children": [
+    {
+     "id": "t1_c2",
+     "parent_id": "t1_c1",
+     "author": "seaofbroccoli",
+     "score": 2,
+     "likes": false,
+     "created": 1762000300.0,
+     "body_html": null,
+     "body": "Or move it.",
+     "stickied": false,
+     "distinguished": "",
+     "is_op": false,
+     "children": []
+    }
+   ],
+   "more": {
+    "count": 3,
+    "ids": [
+     "c9"
+    ],
+    "parent_id": "t1_c1"
+   }
+  },
+  {
+   "more": {
+    "count": 12,
+    "ids": [
+     "c3",
+     "c4"
+    ],
+    "parent_id": "t3_z1"
+   }
+  },
+  {
+   "id": "t1_c5",
+   "parent_id": "t3_z1",
+   "author": "seaofbroccoli",
+   "score": 1,
+   "likes": null,
+   "created": 1762000300.0,
+   "body_html": null,
+   "body": "This is the whole post.",
+   "stickied": false,
+   "distinguished": "",
+   "is_op": false,
+   "children": []
+  }
+ ]
+}

@@ -77,6 +77,9 @@ pub struct Block {
     pub rule: bool,
     /// Logical pixels of space above.
     pub above: u32,
+    /// Stands this tall even when its text is shorter, so that what comes after it doesn't move
+    /// when something of a known size appears in its place.
+    pub min_height: u32,
     pub align: Align,
     pub cell: Option<Cell>,
     /// Shows this instead of the text, which stays what's named and copied.
@@ -229,6 +232,9 @@ pub struct Document {
     scroll_target: Option<ScrollTarget>,
     /// How many blocks have been shaped, to show what a long document costs.
     shaped: u64,
+    /// The most room a picture takes, in logical pixels. A thumbnail is what a document has
+    /// always shown, and what every existing layout was made with.
+    picture: (u32, u32),
 }
 
 impl Document {
@@ -258,6 +264,7 @@ impl Document {
             view_top: 0,
             scroll_target: None,
             shaped: 0,
+            picture: (THUMB_WIDTH, THUMB_HEIGHT),
         }
     }
     pub fn padding(mut self, padding: u32) -> Self {
@@ -268,6 +275,13 @@ impl Document {
     /// Keeps lines to this length, as a long line is hard to read: in a wider view, the text keeps to the middle.
     pub fn most_width(mut self, width: u32) -> Self {
         self.most_width = Some(width);
+        self
+    }
+    /// Lets a picture be shown this large. The default is [THUMB_WIDTH]×[THUMB_HEIGHT]; a
+    /// document whose pictures are its content asks for the room they need. Nothing is ever
+    /// drawn larger than it is.
+    pub fn picture_bounds(mut self, width: u32, height: u32) -> Self {
+        self.picture = (width.max(1), height.max(1));
         self
     }
 
@@ -713,6 +727,7 @@ impl Document {
             self.margin.max(width.saturating_sub(most) / 2)
         });
         let padding = self.padding;
+        let (picture_w, picture_h) = self.picture;
         let mirrored = cx.direction() == Dir::Rtl;
         let mut y = self.margin;
         for section in &mut self.sections {
@@ -773,7 +788,7 @@ impl Document {
                 let text_height = if block.one_line { layout.height_of(1) } else { layout.height() };
                 let mut content = (text_height.div_ceil(scale)).max(if beside != 0 { copy_h } else { 0 });
                 if let Some(picture) = &block.image {
-                    let (w, h) = picture.fit(room.saturating_sub(2).clamp(1, THUMB_WIDTH), THUMB_HEIGHT);
+                    let (w, h) = picture.fit(room.saturating_sub(2).clamp(1, picture_w), picture_h);
                     let (pw, ph) = (w.saturating_mul(scale), h.saturating_mul(scale));
                     if laid.scaled.as_ref().is_none_or(|c| (c.width(), c.height()) != (pw, ph)) {
                         laid.scaled = scaled_canvas(picture, pw, ph);
@@ -799,7 +814,7 @@ impl Document {
                     }
                     continue;
                 }
-                laid.height = laid.text_y + content + boxed_y;
+                laid.height = (laid.text_y + content + boxed_y).max(block.min_height);
                 inner += laid.height;
             }
             section.height = inner;
