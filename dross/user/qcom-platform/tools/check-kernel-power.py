@@ -18,7 +18,9 @@ started again after them with UART_PARAM_RFR_OPEN (S_CMD0 only ever
 read ignoring cancel and abort poisons the port (bt-rx-stuck); that
 UART_SEND/RECV stay inside one FIFO per call; and
 that a transmit that never finishes is cancelled by UART_SEND's flush, after
-which the 2400 line and the power-off byte still go. The native AOP mapping boundary is
+which the 2400 line and the power-off byte still go; and that an acquisition whose guard
+borrow meets another guarded operation in flight is refused ShouldWait with no write and no
+quarantine, and succeeds when asked again (bt-guard-busy). The native AOP mapping boundary is
 redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
@@ -150,7 +152,9 @@ source+=r'''
   fn verify_deadline(&self,now:u64,deadline:u64)->Result<(),Error>{let actual=crate::time::now_ns();if now>actual||deadline>self.deadline{return Err(Error::InvalidArgs)}if actual>=self.deadline{return Err(Error::TimedOut)}Ok(())}
   fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail")||std::env::var("MSS_CASE").unwrap_or_default().ends_with("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
  }
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB&&profile!=p::BT{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+ /// bt-guard-busy: the first borrow meets another guarded operation in flight (a USB session step, a touch poll).
+ static BUSY_ONCE:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(true);
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if std::env::var("MSS_CASE").as_deref()==Ok("bt-guard-busy")&&BUSY_ONCE.swap(false,core::sync::atomic::Ordering::AcqRel){return Err(Error::Busy)}if profile!=p::MSS&&profile!=p::ADSP&&profile!=p::USB&&profile!=p::BT{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
 fn adsp_database()->Vec<u8> {
     let cx:&[u8]=&[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
     let xo:&[u8]=&[0,0,32,0,80,0,128,0];
@@ -306,6 +310,11 @@ fn adsp_database()->Vec<u8> {
   let case=std::env::var("MSS_CASE").unwrap();
   if case=="bt-clock-off"{model().lock().unwrap().words.insert(0x117750,1<<31);}
   unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  if case=="bt-guard-busy"{
+   // The borrow failed before anything was armed or written: refused ShouldWait, not quarantined, and asked again it succeeds.
+   assert!(matches!(p::acquire(&process,&authority),Err(Error::ShouldWait)));assert!(model().lock().unwrap().writes.is_empty());
+   assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);
+  }
   if case=="bt-clock-off"{
    assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();
    assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
@@ -547,7 +556,7 @@ for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power',
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi','bt-rx-stuck','bt-guard-busy']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)

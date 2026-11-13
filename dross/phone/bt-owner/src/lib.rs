@@ -15,6 +15,9 @@
 //!
 //! Either way the caller then shuts the chip down (pre-shutdown command and power-off byte).
 //!
+//! [`radio`] is the long-lived owner (btd): one process for a whole session, the controller
+//! powered only while Bluetooth is on, with the same service, refusals and link.
+//!
 //! Receive only, at two levels. [`Phone`] refuses Pair, Confirm, Connect and Disconnect with
 //! Denied before the host sees them, and its discovery is passive with no inquiry; no request can
 //! ask for an active scan. Under it, [`PhoneLink`] passes only the commands of start-up, the event
@@ -105,39 +108,73 @@ pub struct LinkCounts {
     pub error: Option<String>,
 }
 
+/// Where a [`PhoneLink`] finds the qca-bt link: borrowed for one finite run (btcheck), or owned for
+/// one power-on of the long-lived owner ([`radio`]), which takes it back for the shutdown.
+pub trait Hold {
+    type Port: Port;
+    /// None once the link has been taken back.
+    fn get(&mut self) -> Option<&mut Link<Self::Port>>;
+}
+impl<P: Port> Hold for &mut Link<P> {
+    type Port = P;
+    fn get(&mut self) -> Option<&mut Link<P>> {
+        Some(&mut **self)
+    }
+}
+impl<P: Port> Hold for Option<Link<P>> {
+    type Port = P;
+    fn get(&mut self) -> Option<&mut Link<P>> {
+        self.as_mut()
+    }
+}
+
 /// bluetooth-control's [`host::Link`] over the qca-bt link: packets without H4 type bytes, in-band
 /// sleep inside. Refuses every packet but the receive-only commands. `random` fills its buffer from the kernel's entropy and says whether it
 /// could.
-pub struct PhoneLink<'a, P: Port, R: FnMut(&mut [u8]) -> bool> {
-    link: &'a mut Link<P>,
+pub struct PhoneLink<K, R> {
+    link: K,
     random: R,
     pub counts: LinkCounts,
 }
 
-impl<'a, P: Port, R: FnMut(&mut [u8]) -> bool> PhoneLink<'a, P, R>
+impl<K: Hold, R> PhoneLink<K, R>
 where
-    P::Error: core::fmt::Debug,
+    <K::Port as Port>::Error: core::fmt::Debug,
 {
-    pub fn new(link: &'a mut Link<P>, random: R) -> Self {
+    pub fn new(link: K, random: R) -> Self {
         Self { link, random, counts: LinkCounts::default() }
     }
-    pub fn port(&mut self) -> &mut P {
-        self.link.port()
-    }
-    pub fn now_ns(&mut self) -> u64 {
-        self.link.port().now_us().saturating_mul(1000)
-    }
     /// Keeps the first error; from then on the link is not used and [`host::Link::failed`] is true.
-    fn latch(&mut self, e: LinkError<P::Error>) {
+    fn latch(&mut self, e: LinkError<<K::Port as Port>::Error>) {
         if self.counts.error.is_none() {
             self.counts.error = Some(format!("{e:?}"));
         }
     }
 }
 
-impl<P: Port, R: FnMut(&mut [u8]) -> bool> host::Link for PhoneLink<'_, P, R>
+impl<P: Port, R> PhoneLink<&mut Link<P>, R> {
+    pub fn port(&mut self) -> &mut P {
+        self.link.port()
+    }
+    pub fn now_ns(&mut self) -> u64 {
+        self.link.port().now_us().saturating_mul(1000)
+    }
+}
+
+impl<P: Port, R> PhoneLink<Option<Link<P>>, R> {
+    /// The port, while the link is here.
+    pub fn port(&mut self) -> Option<&mut P> {
+        self.link.as_mut().map(Link::port)
+    }
+    /// The link, for the shutdown; nothing is sent or received after this.
+    pub fn take(&mut self) -> Option<Link<P>> {
+        self.link.take()
+    }
+}
+
+impl<K: Hold, R: FnMut(&mut [u8]) -> bool> host::Link for PhoneLink<K, R>
 where
-    P::Error: core::fmt::Debug,
+    <K::Port as Port>::Error: core::fmt::Debug,
 {
     fn send(&mut self, kind: HciType, packet: &[u8]) -> bool {
         if !receive_only(kind, packet) {
@@ -154,7 +191,8 @@ where
         if self.counts.error.is_some() {
             return false;
         }
-        match self.link.send(PacketType::Command, packet) {
+        let Some(link) = self.link.get() else { return false };
+        match link.send(PacketType::Command, packet) {
             Ok(()) => {
                 if u16::from_le_bytes([packet[0], packet[1]]) == op::LE_SET_RANDOM_ADDRESS {
                     self.counts.random_address_sent = true;
@@ -173,7 +211,8 @@ where
     }
     fn recv(&mut self) -> Option<(HciType, Vec<u8>)> {
         while self.counts.error.is_none() {
-            match self.link.recv() {
+            let link = self.link.get()?;
+            match link.recv() {
                 Ok(Some((PacketType::Event, bytes))) => return Some((HciType::Event, bytes)),
                 Ok(Some((PacketType::Acl, bytes))) => return Some((HciType::Acl, bytes)),
                 // Nothing else is for the host.
@@ -223,6 +262,10 @@ impl<L: host::Link> Phone<L> {
     }
     pub fn notices(&mut self) -> Vec<Notice> {
         self.host.notices()
+    }
+    /// A procedure runs (start-up, a reset, a discovery): poll soon.
+    pub fn busy(&self) -> bool {
+        self.host.busy()
     }
     fn deny(&mut self) -> BtResult<()> {
         self.denied += 1;
@@ -350,7 +393,7 @@ struct Found {
     no_rssi: u32,
 }
 
-type PhoneController<'a, P, R> = Controller<Phone<PhoneLink<'a, P, R>>>;
+type PhoneController<'a, P, R> = Controller<Phone<PhoneLink<&'a mut Link<P>, R>>>;
 
 /// Moves packets, then reads the host's notices: prints the controller's lines at the first
 /// Ready, keeps a discovery's counts, and reports a host failure. Then checks the link: a refused
@@ -424,10 +467,10 @@ fn link_fatal<P: Port, E: Env<P>>(counts: &LinkCounts, env: &mut E, out: &mut Ou
 
 /// A completed discovery's summary from its notice and its pages; the failure, if its counts are
 /// not those of a passive LE scan that heard something.
-fn judge<P: Port, E: Env<P>>(summary: Summary, found: Found, env: &mut E) -> Option<&'static str> {
-    env.line(&summary.line());
+fn judge(summary: Summary, found: Found, mut line: impl FnMut(&str)) -> Option<&'static str> {
+    line(&summary.line());
     if found.le != summary.devices as usize || found.classic != 0 {
-        env.line(&format!("discovery notice differs: {} LE, {} BR/EDR devices", found.le, found.classic));
+        line(&format!("discovery notice differs: {} LE, {} BR/EDR devices", found.le, found.classic));
         Some("scan")
     } else if summary.classic != 0 {
         Some("scan")
@@ -515,7 +558,7 @@ where
                         no_rssi: f.no_rssi,
                         ..summary
                     };
-                    if let Some(step) = judge(summary, f, env) {
+                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
                         out.failed.get_or_insert(step);
                     }
                     out.summary = Some(summary);
@@ -623,7 +666,7 @@ where
     pub fn new(link: &'a mut Link<P>, random: R, begin_us: u64) -> Self {
         Self::with_backend(Phone::new(PhoneLink::new(link, random)), begin_us)
     }
-    fn with_backend(backend: Phone<PhoneLink<'a, P, R>>, begin_us: u64) -> Self {
+    fn with_backend(backend: Phone<PhoneLink<&'a mut Link<P>, R>>, begin_us: u64) -> Self {
         let mut c = Controller::new(backend);
         let now = c.backend().link().now_ns();
         // Before the first poll: the host's start-up ends with the radio off.
@@ -680,7 +723,7 @@ where
                         no_rssi: f.no_rssi,
                         classic: devices.len() as u32 - le,
                     };
-                    if let Some(step) = judge(summary, f, env) {
+                    if let Some(step) = judge(summary, f, |t| env.line(t)) {
                         self.out.failed.get_or_insert(step);
                     }
                     if !self.c.backend().link().counts.random_address_sent {
@@ -814,6 +857,8 @@ impl Accept<'_> {
         ]
     }
 }
+
+pub mod radio;
 
 #[cfg(test)]
 mod tests;
