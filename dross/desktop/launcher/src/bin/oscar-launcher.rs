@@ -68,6 +68,7 @@ const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
 const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
+const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +278,7 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
+                    Reach::Microphone => Some(MICROPHONE),
                     Reach::Linux | Reach::Gpu | Reach::Audio => None,
                 })
                 .collect(),

@@ -165,6 +165,8 @@ pub struct Rtkit {
     /// Print the firmware's syslog entries (entry size, count) once it publishes the layout.
     pub syslog: bool,
     syslog_layout: Option<(usize, usize)>,
+    /// The endpoints the firmware announced, one bit each.
+    pub endpoints: [u32; 8],
 }
 impl Rtkit {
     /// Radio's bounded post-start path. Legacy send/work remain unchanged.
@@ -285,7 +287,15 @@ impl Rtkit {
             messages: alloc::collections::VecDeque::new(),
             syslog: false,
             syslog_layout: None,
+            endpoints: [0; 8],
         }
+    }
+    pub fn has_endpoint(&self, endpoint: u8) -> bool {
+        self.endpoints[endpoint as usize / 32] & (1 << (endpoint % 32)) != 0
+    }
+    /// Starts an application endpoint the firmware announced.
+    pub fn start_endpoint(&self, endpoint: u8) {
+        self.send(0, (5 << 52) | ((endpoint as u64) << 32) | 2);
     }
     pub fn receive(&mut self) -> Option<(u8, u64)> {
         self.messages.pop_front()
@@ -405,6 +415,7 @@ impl Rtkit {
                         let base = (msg >> 32) & 7;
                         let last = msg & (1 << 51) != 0;
                         let bitmap = msg as u32;
+                        self.endpoints[base as usize] |= bitmap;
                         self.send(
                             0,
                             (8 << 52) | ((last as u64) << 51) | (base << 32) | (!last as u64),

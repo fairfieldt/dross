@@ -24,7 +24,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
            --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
            --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
-           internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
+           internal display service, --mic for the internal microphones' capture service, --mic-check [MS] to
+           also measure them at startup); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
            composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
            at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake)
 

@@ -794,6 +794,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
                 Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
+                Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {
