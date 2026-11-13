@@ -434,26 +434,20 @@ def ship_tools(host):
     return len(listed.splitlines())
 
 
-def ship_net_tools(host, arch):
-    """curl, iperf3 and the network applets (nslookup, ping, ping6, traceroute) into /usr/bin, sftp-server where
-    Dropbear runs it for scp and sftp, built by linux/nettools/build.py for the machine's architecture, and Mozilla's
-    roots for curl if the root has none."""
-    subprocess.run([sys.executable, dross / 'linux/nettools/build.py', '--arch', arch], check=True,
-                   stdout=subprocess.DEVNULL)
-    built_dir = dross / 'target/nettools'
-    for name in ['curl', 'iperf3', 'netbox']:
-        changed = put(host, f'/usr/bin/{name}', (built_dir / arch / 'bin' / name).read_bytes(), keep=True, mode='755')
-        print(f'{name}: {"shipped" if changed else "already there"}')
-    changed = put(host, '/usr/libexec/sftp-server', (built_dir / arch / 'bin/sftp-server').read_bytes(), keep=True,
-                  mode='755')
-    print(f'sftp-server: {"shipped" if changed else "already there"}')
-    applets = ['nslookup', 'ping', 'ping6', 'traceroute']
-    remote(host, 'cd /usr/bin && ' + ' && '.join(f'ln -sf netbox {a}' for a in applets))
-    bundle = '/etc/ssl/certs/ca-certificates.crt'
-    if remote(host, f'test -s {bundle} && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
-        put(host, bundle, (built_dir / 'ca-certificates.crt').read_bytes(), mode='644')
-        print(f'{bundle}: Mozilla roots from curl.se')
-    print('in /usr/bin: curl, iperf3, ' + ', '.join(applets))
+def ship_net_tools(host):
+    """The catalog's command-line tools for the machine's platform, as its image carries them (curl, iperf3, the
+    network applets, sftp-server for scp), built for its architecture. A root that has trusted roots keeps its own."""
+    files, links = app_catalog.tool_root(PLATFORM)
+    bundle = 'etc/ssl/certs/ca-certificates.crt'
+    if bundle in files and remote(host, f'test -s /{bundle} && echo yes || true', capture_output=True,
+                                  text=True).stdout.strip() == 'yes':
+        del files[bundle]
+    for place, (data, mode) in sorted(files.items()):
+        changed = put(host, f'/{place}', data, keep=place.startswith('usr/'), mode=f'{mode:o}')
+        print(f'/{place}: {"shipped" if changed else "already there"}')
+    if links:
+        remote(host, ' && '.join(f'ln -sf {target} /{place}' for place, target in sorted(links.items())))
+        print('links: ' + ', '.join(f'/{place}' for place in sorted(links)))
 
 
 def main():
@@ -475,7 +469,8 @@ def main():
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     what.add_argument('--net-tools', action='store_true',
-                      help='curl, iperf3, nslookup, ping and traceroute into /usr/bin, and sftp-server for scp, for any architecture')
+                      help="the catalog's command-line tools for the machine's platform (curl, iperf3, ping, nslookup, "
+                           "traceroute, sftp-server for scp)")
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
@@ -520,7 +515,7 @@ def main():
         sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
                  'ship programs to this machine one at a time')
     if args.net_tools:
-        ship_net_tools(args.host, ARCHITECTURES[machine])
+        ship_net_tools(args.host)
         return
     if args.system:
         ship_system(args.host, args.system)
