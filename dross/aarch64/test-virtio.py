@@ -492,15 +492,16 @@ def tray(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
             'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nchannel root\n'
-            'channel audiocontrol\n'
-            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files\n'
+            'channel audiocontrol\nchannel micadmin\n'
+            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
+            '@services=view/desktop %rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
             'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
+            'native tray-mic-fake @micadmin=services MICROPHONE\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
@@ -510,10 +511,11 @@ def tray(work, accel):
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake', 'tray-volume-fake', 'oscar-screenshot']],
+                                                     'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    def boot():
-        return Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+    def boot(microphone=''):
+        # In the first session nothing uses the microphone; in the second something does for a while.
+        return Guest(work, conf.replace(' MICROPHONE', microphone), accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                      arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                                 '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                                 '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
@@ -687,11 +689,26 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot()
+        guest = boot(' %start-ms=20000 %for-ms=8000')
         guest.wait_for(b'tray: time zone Asia/Kolkata', 90)
-        settle('the desktop again')
+        quiet = settle('the desktop again')
         shot('next-session')
         print('ok the time zone is kept for the next session', flush=True)
+        # The microphone indicator: there only while something captures, between volume and battery.
+        if guest.output.count(b'tray: microphone') != 1 or icon(quiet, 4).replace(face, b''):
+            raise RuntimeError('a microphone indicator with nothing capturing')
+        guest.wait_for(b'tray-mic-fake: capturing', 40)
+        guest.wait_for(b'tray: microphone in use', 10)
+        live = settle('the microphone indicator', quiet)
+        shot('microphone-in-use')
+        if icon(live, 3) == icon(quiet, 3) or icon(live, 4) != icon(quiet, 3):
+            raise RuntimeError('the microphone indicator is not between volume and battery')
+        guest.wait_for(b'tray-mic-fake: stopped', 20)
+        guest.wait_for(b'tray: microphone not in use', 10)
+        after = settle('the indicator gone', live)
+        if icon(after, 3) != icon(quiet, 3) or icon(after, 4).replace(face, b''):
+            raise RuntimeError('the microphone indicator stayed after the capture ended')
+        print('ok the microphone indicator shows only while something captures', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')

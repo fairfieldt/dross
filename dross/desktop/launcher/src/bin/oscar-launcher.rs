@@ -29,7 +29,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_POWER, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
@@ -291,7 +291,9 @@ impl App {
 /// user's files are for the desktop's settings, such as the clock's time zone.
 const TRAY: &str = "oscar-tray";
 const TRAY_SERVICES: &[(&str, u32)] =
-    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES)];
+    &[("wifi/control", PROTOCOL_WIFI_CONTROL), ("power", PROTOCOL_POWER), (NETWORK.1, PROTOCOL_NETWORK), (FILES.1, PROTOCOL_FILES),
+      // Whether a microphone is in use: the count of programs capturing, never audio.
+      ("microphone/state", PROTOCOL_MICROPHONE)];
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
