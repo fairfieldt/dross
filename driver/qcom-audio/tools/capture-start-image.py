@@ -30,13 +30,9 @@ out, record = a.out.resolve(), a.record.resolve()
 if out.exists() or record.exists():
     raise SystemExit('Fresh --out and --record required; never replace an artifact that was booted')
 sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
-BUNDLE_SHA256 = '7bdac3117d3731425c817fe983371e06934218b16e6e73da475af196caf0cb1c'  # audio/adsp-load-oracle-1.json
-MDT_SHA256 = 'cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b'
-# Each handset's exact adsp.mdt and the LOAD bundle the oracle builds from its parts: the OnePlus 6's, then the 6T's
-# own 11.1.2.2 image (results/oneplus-6t/port-20261112/wifi-inputs/image/; bundle by examples/adsp_load.rs).
-PINNED = {MDT_SHA256: BUNDLE_SHA256,
-          '8073da8bd40e1031fef87bcd0adfb18f26c62472174d2086a516a2dccdffada2':
-              'de36cd6e4d5723b79761d44c584bb22feceacab0e1e4c8bc0c4065bd23300572'}
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from adsp_pins import PINNED  # noqa: E402
 
 
 def describe(f):
@@ -92,6 +88,7 @@ metadata.update(root / n for n in ['dross/phone/build_enchilada.py', 'dross/phon
                                    'dross/phone/mkboot.py', 'dross/phone/abl_sim.py', 'dross/aarch64/image.py',
                                    'dross/rv64/module.py', 'dross/rv64/pack.py'])
 metadata.add(Path(__file__).resolve())
+metadata.add((Path(__file__).parent / 'adsp_pins.py').resolve())
 possible.update(metadata)
 before = {f: describe(f) for f in possible}
 firmware = {n: (a.firmware / n).resolve() for n in ['adsp.mdt'] + [f'adsp.b{i:02}' for i in range(2, 14)]}

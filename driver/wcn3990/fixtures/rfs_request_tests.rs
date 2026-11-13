@@ -6,6 +6,9 @@ fn fixed_stat_and_server_check_requests_are_cached_without_acceptance() {
     assert_eq!((s.opcode, s.path, s.rsize, s.tsize, s.seek), (1, Path::Firmware, Some(0), Some(0), Some(0)));
     assert!(s.octet && !s.malformed);
     assert_eq!(s.options, 3);
+    let s = inspect(b"\0\x01/readonly/firmware/image/wlanmdsp.mbn\0octet\0blksize\x007680\0wsize\x0016\0timeoutms\x001000\0rsize\x00100\0");
+    assert_eq!((s.blksize, s.wsize, s.timeoutms, s.rsize, s.options), (Some(7680), Some(16), Some(1000), Some(100), 4));
+    assert!(!s.malformed);
     let s = inspect(b"\0\x02/readwrite/server_check.txt\0octet\0tsize\x001\0");
     assert_eq!((s.opcode, s.path, s.tsize), (2, Path::ServerCheck, Some(1)));
     for (path, kind) in [

@@ -1,8 +1,9 @@
 //! The real qcom-geni engine and the MAX98927 tone set-up through the kernel's
-//! GENI4 fence, against a GENI + MAX98927 register model. tone-1 (results/
+//! GENI4 fence, against a GENI + MAX98927 register model; and the TFA9894
+//! identity read through its own fence, against a TFA9894 at 0x34. tone-1 (results/
 //! oneplus-6/port-20261111/tone-1) refused the amplifier set-up before any I2C
 //! transfer; these cases cover every register access of that path.
-use qcom_audio::{max98927, speaker_bus::Fence};
+use qcom_audio::{max98927, speaker_bus::{Amp, Fence}, tfa9894};
 use qcom_geni::{Registers, Result as GeniResult, i2c};
 use std::{
     cell::RefCell,
@@ -24,6 +25,8 @@ struct Model {
     writes: Vec<(u32, u32)>,
     /// NACK the next command, as the amplifier did on tone-2.
     nack_next: bool,
+    /// A TFA9894's 16-bit registers, answering at 0x34 instead of the MAX98927.
+    tfa: BTreeMap<u8, u16>,
 }
 impl Model {
     /// SE4 as it may be found: I2C firmware, 16-deep 32-bit FIFOs, idle.
@@ -61,6 +64,12 @@ impl Model {
                 if write {
                     self.se.insert(0x40, 1);
                     self.se.insert(0x610, 1 << 30);
+                } else if (v >> 9) & 0x7f == u32::from(tfa9894::ADDRESS) {
+                    let [hi, lo] = self.tfa.get(&(self.pointer as u8)).copied().unwrap_or(0).to_be_bytes();
+                    self.rx.push_back(u32::from_le_bytes([hi, lo, 0, 0]));
+                    self.se.insert(0x804, 1 | 1 << 31 | 2 << 28);
+                    self.se.insert(0x610, 1 << 27 | 1);
+                    self.se.insert(0x40, 0);
                 } else {
                     let value = *self.amp.get(&self.pointer).unwrap_or(&0);
                     self.rx.push_back(u32::from(value));
@@ -76,8 +85,9 @@ impl Model {
                 self.remaining = self.remaining.saturating_sub(4);
                 if self.remaining == 0 {
                     let p = &self.pending;
-                    let register = u16::from_be_bytes([p[0], p[1]]);
+                    let register = u16::from_be_bytes([p[0], *p.get(1).unwrap_or(&0)]);
                     match p.len() {
+                        1 => self.pointer = u16::from(p[0]),
                         2 => self.pointer = register,
                         3 => {
                             self.amp.insert(register, p[2]);
@@ -130,6 +140,47 @@ impl Registers for Fenced {
 }
 fn fenced(m: &Rc<RefCell<Model>>) -> Fenced {
     Fenced { model: m.clone(), fence: RefCell::new(Fence::default()) }
+}
+fn fenced_tfa(m: &Rc<RefCell<Model>>) -> Fenced {
+    Fenced { model: m.clone(), fence: RefCell::new(Fence::new(Amp::Tfa9894)) }
+}
+
+#[test]
+fn tfa9894_revision_read_passes_its_fence() {
+    for (dma, gsi) in [(0, 0), (1, 0xf)] {
+        let m = Rc::new(RefCell::new(Model::se4(dma, gsi)));
+        m.borrow_mut().tfa.insert(tfa9894::REVISION, 0x1a94);
+        i2c::select_fifo_mode(&mut fenced_tfa(&m)).unwrap();
+        let (_, mut state) = i2c::Controller::attach_powered(fenced_tfa(&m), 19_200_000).unwrap().into_parts();
+        let revision = tfa9894::revision(&mut state.with_io(fenced_tfa(&m))).unwrap();
+        assert_eq!(revision, 0x1a94);
+        assert!(tfa9894::is_tfa9894(revision));
+        let m = m.borrow();
+        assert!(m.refused.is_empty(), "fence refused {:x?}", m.refused);
+        // One pointer write held, then one 2-byte read, both at 0x34.
+        let commands: Vec<u32> = m.writes.iter().filter(|w| w.0 == 0x600).map(|w| w.1).collect();
+        assert_eq!(commands, [0x08006804, 0x10006800]);
+    }
+}
+#[test]
+fn the_tfa9894_fence_refuses_writes_other_registers_and_the_max98927() {
+    let mut f = Fence::new(Amp::Tfa9894);
+    assert!(!f.write(0x26c, 2), "a 2-byte write is a register write");
+    assert!(!f.write(0x26c, 3));
+    assert!(f.write(0x26c, 1));
+    assert!(!f.write(0x700, u32::from_le_bytes([0x00, 0, 0, 0])), "SYS_CTRL0 pointer");
+    assert!(!f.write(0x700, u32::from_le_bytes([0x03, 0x12, 0, 0])), "a write's value byte");
+    assert!(f.write(0x700, u32::from_le_bytes([0x03, 0, 0, 0])));
+    assert!(!f.write(0x600, 0x08006800), "pointer without the stop held");
+    assert!(!f.write(0x600, 0x08007404), "the MAX98927's address");
+    assert!(f.write(0x600, 0x08006804));
+    assert!(!f.write(0x270, 1));
+    assert!(f.write(0x270, 2));
+    assert!(f.write(0x600, 0x10006800));
+    // And the MAX98927 fence still refuses the TFA9894's address.
+    let mut f = Fence::default();
+    assert!(f.write(0x26c, 2));
+    assert!(!f.write(0x600, 0x08006804));
 }
 
 #[test]

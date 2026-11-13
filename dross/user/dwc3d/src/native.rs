@@ -13,6 +13,12 @@
 //! and WLAN scan the same way, on its own thread so the console keeps being served. USB session steps pause while it
 //! runs: the probe guard has one operation in flight at a time, and the flow's own windows (and WLFW's pets) are what
 //! the 6 ran under. They resume when it ends cleanly; after a failure that keeps DMA ownership, the bite ends the boot.
+//! `%ufs-check=adsp-start` (with the ADSP grants and the `mdt` and `loads` modules) starts the ADSP as
+//! phone-adsp-startcheck does - power, PAS1 init, load, auth, ready, one APR GET_STATE - on its own thread, for a phone
+//! whose console is USB. It uses no UFS; the name is the side check's. `%ufs-check=amp-probe` does the same, then reads
+//! the 6T's TFA9894 revision register (the kernel's ADSP_SPEAKER_PROBE) and leaves the amplifier in reset.
+//! `%ufs-check=tone` does the ADSP start, then the kernel's fixed speaker test tone (ADSP_SPEAKER_TONE), which needs
+//! the Apps/UFS domain this process installs.
 use crate::console::{Console, SIDE_CHECK_FALLBACK_MS, Source, kmsg_line, side_check_due};
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::descriptors::{Class, DEVICE_MAC, Identity, Macs};
@@ -265,6 +271,15 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
 fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
     let name = boot.value("ufs-check").unwrap_or("");
     println!("usb: UFS check {name} begins t={}ms", milliseconds() - started);
+    if let Some(then) = match name {
+        "adsp-start" => Some(After::Nothing),
+        "amp-probe" => Some(After::Probe),
+        "tone" => Some(After::Tone),
+        _ => None,
+    } {
+        adsp_start(boot, started, then);
+        return;
+    }
     let Some(ufs) = slot.as_mut() else { return };
     if name == "wifi-gate" {
         wifi_gate(boot, slot, started);
@@ -333,6 +348,77 @@ fn wifi_gate(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) {
             // The closure, and with it the domain, were dropped unused.
             CHECKING.store(false, Ordering::Release);
             println!("usb: UFS check wifi-gate: no thread {error:?}");
+        }
+    }
+}
+
+/// What follows a passed ADSP start.
+#[derive(Clone, Copy)]
+enum After {
+    Nothing,
+    /// The 6T's TFA9894 identity read.
+    Probe,
+    /// The kernel's fixed speaker test tone.
+    Tone,
+}
+/// The ADSP start on a thread of its own, then `then`. A failure may leave the DSP mid-start, so the thread then keeps
+/// its handles until reset, as phone-adsp-startcheck parks; on success the DSP keeps running until the reboot.
+fn adsp_start(boot: &Bootstrap, started: u64, then: After) {
+    let names = ["resource/qcom-adsp-power", "resource/qcom-adsp-prepare", "resource/qcom-adsp-start", "mdt", "loads"];
+    let mut handles = [Handle(0); 5];
+    for (slot, name) in handles.iter_mut().zip(names) {
+        let Some(handle) = boot.handle(name) else {
+            println!("usb: UFS check adsp-start: {name} missing; nothing run");
+            return;
+        };
+        *slot = handle;
+    }
+    let [power, authority, start, metadata, loads] = handles;
+    CHECKING.store(true, Ordering::Release);
+    let thread = dross_rt::thread::spawn_with(
+        dross_rt::thread::Options { stack_bytes: CHECK_STACK, ..Default::default() },
+        move || {
+            let fail = |stage: &str, error: dross_rt::Error| -> ! {
+                println!("usb: UFS check adsp-start: FAIL at {stage}: {error:?}");
+                retain_thread()
+            };
+            let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| fail("power", e));
+            let initialized = sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| fail("init image", e));
+            let running = sys::adsp_start(start, initialized, loads).unwrap_or_else(|e| fail("load/auth/ready", e));
+            let state = sys::adsp_core_state(running).unwrap_or_else(|e| fail("APR core state", e));
+            match then {
+                After::Nothing => {}
+                // The kernel holds the amplifier in reset whatever the read did; its own line says how.
+                After::Probe => match sys::adsp_speaker_probe(running) {
+                    Ok(revision) => println!("usb: UFS check amp-probe: PASS TFA9894 REVISIONNUMBER={revision:#06x}"),
+                    Err(e) => println!("usb: UFS check amp-probe: FAIL {e:?}"),
+                },
+                // The kernel turns the amplifier off on every path; its qcom-tone lines say how.
+                After::Tone => match sys::adsp_speaker_tone(running) {
+                    Ok(_) => println!("usb: UFS check tone: PASS tone played; amplifier off t={}ms", milliseconds() - started),
+                    Err(e) => println!("usb: UFS check tone: FAIL {e:?} t={}ms", milliseconds() - started),
+                },
+            }
+            // Closing the handles neither stops the DSP nor releases the kernel's custody.
+            for handle in [running, initialized, lease] {
+                if let Err(e) = sys::close(handle) {
+                    fail("close", e)
+                }
+            }
+            println!(
+                "usb: UFS check adsp-start: PASS ADSP ready, APR GET_STATE state={state:#x}; left running t={}ms",
+                milliseconds() - started
+            );
+            CHECKING.store(false, Ordering::Release);
+        },
+    );
+    match thread {
+        Ok(handle) => {
+            let _ = handle.detach();
+        }
+        Err(error) => {
+            CHECKING.store(false, Ordering::Release);
+            println!("usb: UFS check adsp-start: no thread {error:?}");
         }
     }
 }
