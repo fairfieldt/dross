@@ -13,6 +13,17 @@ if [ -f /var/lib/tailscale/test-node ]; then
     exit 0
 fi
 s=$(date +%s)
+# DIAGNOSTIC (scratch commit): CPU time of the services every 5 s.
+if [ -f /etc/tailnet-tun ]; then
+    ( while :; do
+        read -r line < /proc/stat; echo "TAILNET-CPU $line"
+        for f in /proc/[0-9]*/comm; do
+            read -r name < "$f" 2>/dev/null
+            case "$name" in unixd|netd|unix-netd|tailscaled|sbx) read -r line < "${f%comm}stat"; echo "TAILNET-CPU $line";; esac
+        done
+        sleep 5
+    done ) &
+fi
 bounded $UP --hostname=indite-oscar
 echo TAILNET-UP-TOOK $(( $(date +%s) - s ))s
 $TS ip -4

@@ -46,6 +46,18 @@ struct Attached {
 /// The attached TUN files, by name, for what rtnetlink sets on their links.
 static ATTACHED: Mutex<Vec<Weak<Attached>>> = Mutex::new(Vec::new());
 
+/// DIAGNOSTIC ONLY (scratch commit): each TUN file's counts so far and its channel's bits.
+pub fn diag() -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for a in ATTACHED.lock().iter().filter_map(Weak::upgrade) {
+        let [read, written, full, bad] = a.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let (bits, actual, waiters, watched) = a.endpoint.signals().diag();
+        out.push_str(&alloc::format!(
+            " | tun read {read} written {written} full {full} bad {bad} bits {bits:#x} actual {actual:#x} waiters {waiters} watched {watched}"
+        ));
+    }
+    out
+}
 /// What rtnetlink or an ioctl set on a link, for the TUN file that made it.
 pub fn changed(name: &[u8; 16], up: bool, _mtu: u32) {
     for attached in ATTACHED.lock().iter().filter_map(Weak::upgrade) {

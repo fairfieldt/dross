@@ -66,6 +66,12 @@ impl Signals {
             })
             .unwrap_or(dross_abi::event::PEER_CLOSED)
     }
+    /// DIAGNOSTIC: the bits as last seen, how many wait on them, and whether the monitor watches them.
+    pub fn diag(&self) -> (u64, u64, usize, bool) {
+        let actual = self.native_bits();
+        let state = self.inner.lock();
+        (state.bits, actual, state.waiters.len(), self.watched.load(Ordering::Relaxed))
+    }
     pub fn refresh(&self) {
         if self.native.is_some() {
             self.set(u64::MAX, self.native_bits());
