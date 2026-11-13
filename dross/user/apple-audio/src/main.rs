@@ -8,7 +8,12 @@ fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("audio bootstrap");
     match apple_audio::native::Owner::from_bootstrap(&boot) {
         Ok(mut owner) => {
-            owner.inventory();
+            match (boot.handle("playback"), boot.handle("cutoff")) {
+                (Some(playback), Some(cutoff)) => owner.speaker_lease(cutoff, playback),
+                (Some(descriptor), None) => owner.silent_transport(descriptor),
+                (None, Some(descriptor)) => owner.muted_inventory(descriptor),
+                (None, None) => owner.inventory(),
+            }
             owner.retain()
         }
         Err(error) => {

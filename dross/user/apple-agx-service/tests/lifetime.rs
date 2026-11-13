@@ -73,6 +73,45 @@ fn submit(q: Id, syncs: Vec<SubmitSync>) -> Request {
     }
 }
 #[test]
+fn bounded_take_keeps_unselected_accounting_and_exact_rollback_cannot_take_an_open_bo() {
+    let alive = Arc::new(AtomicUsize::new(0));
+    let mut client = Client::new(limits()).unwrap();
+    let mut ids = Vec::new();
+    for label in ["first", "second", "third"] {
+        ids.push(
+            client
+                .owner_publish_bo(GRANULE, 0, None, Lease::new(label, &alive))
+                .unwrap(),
+        );
+    }
+    assert!(client.owner_take_closed_unreferenced_bo(ids[0]).is_none());
+    for &id in &ids {
+        client.close_bo(id).unwrap();
+    }
+    assert!(
+        client
+            .owner_take_closed_unreferenced_bos_up_to(0)
+            .is_empty()
+    );
+    let selected = client.owner_take_closed_unreferenced_bos_up_to(1);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].label, "first");
+    assert_eq!(client.allocation_bytes(), 2 * GRANULE);
+    assert!(client.owner_resource(ids[1]).is_ok());
+    let exact = client.owner_take_closed_unreferenced_bo(ids[2]).unwrap();
+    assert_eq!(exact.label, "third");
+    assert_eq!(client.allocation_bytes(), GRANULE);
+    assert!(client.owner_resource(ids[1]).is_ok());
+    assert!(client.owner_take_closed_unreferenced_bo(ids[2]).is_none());
+    assert_eq!(alive.load(Ordering::SeqCst), 3);
+    drop(selected);
+    drop(exact);
+    assert_eq!(alive.load(Ordering::SeqCst), 1);
+    drop(client.owner_take_closed_unreferenced_bos());
+    assert_eq!(client.allocation_bytes(), 0);
+    assert_eq!(alive.load(Ordering::SeqCst), 0);
+}
+#[test]
 fn active_and_unknown_work_freezes_every_vm_mapping_and_retains_bo_on_close() {
     let alive = Arc::new(AtomicUsize::new(0));
     let (mut c, vm, bo, q) = mapped(&alive);

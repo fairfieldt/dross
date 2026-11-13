@@ -14,6 +14,7 @@ p.add_argument('--cpus', type=int, default=4)
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/aarch64-qemu.log')
 p.add_argument('--no-build', action='store_true')
+p.add_argument('--image', type=Path, help='Use an existing kernel Image with --no-build.')
 p.add_argument('--accel', default='hvf' if platform.system() == 'Darwin' else 'kvm')
 # cortex-a72 under TCG has no PAN and needs the data cache cleaned for instruction fetch, unlike an M3 under HVF.
 p.add_argument('--cpu', help='CPU model; by default the host, or max under TCG')
@@ -21,12 +22,14 @@ p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'b
                help='overflow a kernel stack, which must be reported: a fresh one (default), the boot CPU\'s own, '
                     'by a jump past the guard page, or by an interrupt after that jump')
 a = p.parse_args()
+if a.image and not a.no_build:
+    p.error('--image requires --no-build')
 if not a.no_build:
     subprocess.run([str(ROOT / 'aarch64/build.sh'), 'rv-smoke'], cwd=ROOT, check=True)
 cmd = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', a.accel,
        '-cpu', a.cpu or ('max' if a.accel == 'tcg' else 'host'),
        '-smp', str(a.cpus), '-m', '512M',
-       '-kernel', str(ROOT / 'target/dross-aarch64.Image'),
+       '-kernel', str(a.image.resolve() if a.image else ROOT / 'target/dross-aarch64.Image'),
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
 if a.overflow_test:
     cmd += ['-append', f'dross.overflow-test={a.overflow_test}']

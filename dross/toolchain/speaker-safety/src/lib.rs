@@ -9,7 +9,9 @@ mod upstream {
 }
 mod platform;
 mod session;
-pub use session::{ProtectionModel, qualify_boundary};
+#[cfg(target_os = "dross")]
+pub use session::qualify_ipc;
+pub use session::{ProtectionModel, modeled_service, qualify_boundary};
 
 use configparser::ini::Ini;
 use platform::Ctl;

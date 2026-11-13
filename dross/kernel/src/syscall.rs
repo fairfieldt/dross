@@ -421,10 +421,16 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
 /// Work before every return to user mode: system calls, traps, and a new thread's first entry. A thread can be killed
 /// while it waits for the CPU, where a kill neither wakes nor interrupts it, so check again after every switch.
 pub(crate) fn complete() {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::complete();
+    crate::memory::retirement_start_runtime();
     loop {
         crate::ipc::reap_deferred();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
+        // No existing locks span the finite Pages completion barrier. Recheck
+        // killed/preemption state afterwards, since its windows may schedule.
+        crate::memory::retirement_finish();
         let me = sched::current();
         if me.killed() {
             drop(me);
@@ -519,10 +525,75 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
     Ok(nb as u64 | (nh as u64) << 32 | forwarded)
 }
 
+/// Close completion waits for a fixed actuator's low/closed transition. The
+/// handle is already gone even if hardware failed; never restore uncertainty.
+pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
+    let e={let mut table=p.handles.lock();table.remove(h)?};
+    let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
+    crate::platform::sio_admac_deny_handle_closed(p,h,&e);
+    crate::platform::pmgr_handle_closed(p,h,&e);
+    crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
+    #[cfg(target_arch="aarch64")]
+    if let Object::Domain(d)=&e.object { d.close_for(p); }
+    // Optional sparse-table allocation/copy cannot precede the fixed low hook.
+    p.handles.lock().compact();
+    crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
+    cutoff.map(|_|0)
+}
+fn pcie_cold_deny(p:&Arc<Process>,a:[u64;6])->R{
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    use dross_abi::pcie_cold_deny as cold;
+    crate::platform::pcie_cold_deny_progress(p,h,a[1],a[2],a[4],cold::PROGRESS_SYSCALL_ENTRY,cold::PROGRESS_PENDING);
+    let result=crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4],a[5]);
+    crate::platform::pcie_cold_deny_progress(p,h,a[1],a[2],a[4],cold::PROGRESS_SYSCALL_RETURN,
+        result.map_or_else(|error|error as i64 as u16,|_|cold::PROGRESS_SUCCESS));
+    result
+}
+fn sio_admac_deny(p:&Arc<Process>,a:[u64;6])->R{
+    use dross_abi::sio_admac_deny as op;
+    crate::platform::sio_admac_deny_home()?;
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    if a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::QUERY{
+        if a[4]!=op::Snapshot::BYTES as u64{return Err(Error::InvalidArgs)}
+        let s=crate::platform::sio_admac_deny_query(p,h,a[2])?;
+        copy_out(p,a[3],&s.encode())?;return Ok(s.phase)
+    }
+    if a[3]!=0||a[4]!=0||!matches!(a[1],op::CLAIM|op::ADVANCE){return Err(Error::InvalidArgs)}
+    crate::platform::sio_admac_deny_request(p,h,a[1],a[2])
+}
+fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
+    use dross_abi::audio_cutoff as op;
+    // Wrong-CPU work cannot queue at the Gate, including QUERY/REVOKE. Copying
+    // and handle/process locks below also remain outside the actuator Gate.
+    crate::platform::audio_cutoff_home()?;
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    if a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::QUERY{
+        if a[4]!=op::Snapshot::BYTES as u64{return Err(Error::InvalidArgs)}
+        let s=crate::platform::audio_cutoff_query(p,h,a[2])?;
+        copy_out(p,a[3],&s.encode())?;return Ok(s.generation)
+    }
+    let feedback=if a[1]==op::RENEW{
+        if a[4]!=op::Feedback::BYTES as u64{return Err(Error::InvalidArgs)}
+        Some(op::Feedback::decode(&copy_in(p,a[3],a[4])?).ok_or(Error::InvalidArgs)?)
+    }else{
+        if a[3]!=0||a[4]!=0{return Err(Error::InvalidArgs)}None
+    };
+    if !matches!(a[1],op::CLAIM|op::BEGIN_MUTED_INIT|op::RENEW|op::REVOKE|op::LOW_CHECK|op::FIXTURE_RUN|op::FIXTURE_ARM_HIGH_CLOSE|op::FIXTURE_REPORT_HIGH_CLOSE){return Err(Error::InvalidArgs)}
+    crate::platform::audio_cutoff_request(p,h,a[1],a[2],feedback)
+}
 // Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
 #[deny(unreachable_patterns)]
 pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
-    let p = sched::current_process();
+    // Cached cold diagnostics cannot queue behind a scheduler lock before
+    // reaching their own nonwaiting principal/slot authentication.
+    let p = if n == sys::PCIE_COLD_DENY && matches!(a[1],
+        dross_abi::pcie_cold_deny::PROGRESS | dross_abi::pcie_cold_deny::PROGRESS_LOG) {
+        sched::try_current_process_nonblocking()?.ok_or(Error::AccessDenied)?
+    } else {
+        sched::current_process()
+    };
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
         sys::CHANNEL_READ => (a[4] as usize).min(MSG_HANDLES),
@@ -539,6 +610,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::MEM_PHYSICAL
         | sys::VM_MEMORY
         | sys::SPAWN
+        | sys::SPAWN_NATIVE_SUPERVISED
         | sys::SPAWN_LINUX
         | sys::SPAWN_LINUX_IN
         | sys::PROCESS_SUPERVISOR
@@ -579,8 +651,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
-            crate::log_ring::flush();
+            #[cfg(feature = "apple-restart-qualification")]
             crate::power::reset();
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                crate::power::reset();
+            }
         }
         let endpoint = get_obj!(
             t,
@@ -1075,19 +1152,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::CLOCK => Ok(time::now_ns()),
         sys::CPU_COUNT => Ok(crate::smp::online() as u64),
         sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
-        sys::HANDLE_CLOSE => {
-            let e = {
-                let mut table = p.handles.lock();
-                let entry = table.remove(a[0] as u32)?;
-                table.compact();
-                entry
-            };
-            crate::ipc::closing(&e);
-            let collected = crate::ipc::collected(&e);
-            drop(e);
-            crate::ipc::closed(collected);
-            Ok(0)
-        }
+        sys::HANDLE_CLOSE => close_handle(&p,a[0] as u32),
         sys::HANDLE_DUP => {
             let t = p.handles.lock();
             let e = t.get(a[0] as u32)?;
@@ -1133,6 +1198,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(target_arch="aarch64")]
             crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
+            #[cfg(target_arch="aarch64")]
+            if let Some(entry)=crate::board::pmgr_owner::map(&p,a[0] as u32,phys,size)? {
+                return incoming.one(entry);
+            }
             let memory = if mem::firmware_ram(phys, size)? {
                 Memory::firmware(phys, size, true)
             } else {
@@ -1228,6 +1297,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         sys::THREAD_SELF => Ok(sched::current().tid as u64),
+        sys::THREAD_STACK_BOUNDS => {
+            if a[1..].iter().any(|&value| value != 0) { return Err(Error::InvalidArgs); }
+            let bounds = sched::current().stack_bounds()?;
+            let mut bytes = bounds.limit.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&bounds.top.to_le_bytes());
+            copy_out(&p, a[0], &bytes)?;
+            Ok(0)
+        }
         sys::PROCESS_TERMINATE => {
             let child = get_obj!(
                 p.handles.lock(),
@@ -1393,6 +1470,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             drop(t);
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&child,&memory,r)?;
             let _construction = child.construction()?;
             child
                 .aspace
@@ -1450,10 +1529,38 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             {
                 return Err(Error::AccessDenied);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&p,&m,r)?;
             p.aspace
                 .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
         sys::VM_UNMAP => p.aspace.unmap(a[0], a[1]).map(|_| 0),
+        sys::VM_CONTROL => {
+            if a[4] != 0 || a[5] != 0 { return Err(Error::InvalidArgs); }
+            match a[0] {
+                dross_abi::task::UNMAP if a[3] == 0 => p.aspace.unmap_range(a[1], a[2]).map(|_| 0),
+                dross_abi::task::RESERVE if a[3] == 0 => p.aspace.reserve_native(a[2], a[1]),
+                dross_abi::task::DECOMMIT if a[3] == 0 => p.aspace.decommit_native(a[1], a[2]).map(|_| 0),
+                dross_abi::task::SYNC_ICACHE if a[3] == 0 && a[2] != 0 => {
+                    let end = a[1].checked_add(a[2]).ok_or(Error::OutOfRange)?;
+                    p.aspace.sync_icache(a[1], end).map(|_| 0)
+                }
+                dross_abi::task::SYNC_EXECUTION if a[1..4] == [0, 0, 0] => {
+                    crate::barrier::synchronize().map(|_| 0)
+                }
+                dross_abi::task::PROTECT => {
+                    let flags = a[3];
+                    if flags & !(vm::READ | vm::WRITE | vm::EXECUTE) != 0 {
+                        return Err(Error::InvalidArgs);
+                    }
+                    if flags & (vm::WRITE | vm::EXECUTE) == (vm::WRITE | vm::EXECUTE)
+                        || (flags != 0 && flags & vm::READ == 0)
+                    { return Err(Error::AccessDenied); }
+                    p.aspace.protect(a[1], a[2], flags).map(|_| 0)
+                }
+                _ => Err(Error::InvalidArgs),
+            }
+        }
         sys::VM_MEMORY => {
             let (m, offset, flags, rest, held) = mapping_window(&p, a[0])?;
             let mut out = offset.to_le_bytes().to_vec();
@@ -1480,48 +1587,76 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 };
             incoming.one(Entry::with_rights(Object::Memory(m), r & held))
         }
-        sys::SPAWN => {
-            let name = copy_in(&p, a[1], a[2].min(64))?;
+        sys::SPAWN | sys::SPAWN_NATIVE_SUPERVISED => {
+            let (image_handle, name_pointer, name_length, boot_handle, cpu_argument, account_handle, endpoint_handle) =
+                if n == sys::SPAWN_NATIVE_SUPERVISED {
+                    use dross_abi::task::NativeSpawn;
+                    if a[1] != NativeSpawn::BYTES || a[2..].iter().any(|&value| value != 0) {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let raw = copy_in(&p, a[0], NativeSpawn::BYTES)?;
+                    let words: Vec<u64> = raw.chunks_exact(8)
+                        .map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect();
+                    if words[0] != NativeSpawn::VERSION || words[1] != NativeSpawn::BYTES
+                        || words[9] != 0 || words[4] == 0 || words[4] > 64 || words[8] == 0
+                    { return Err(Error::InvalidArgs); }
+                    for &handle in &[words[2], words[5], words[7], words[8]] {
+                        u32::try_from(handle).map_err(|_| Error::BadHandle)?;
+                    }
+                    // A moved bootstrap must not consume any borrowed role,
+                    // including the private supervisor endpoint.
+                    if words[5] != 0 && [words[2], words[7], words[8]].contains(&words[5]) {
+                        return Err(Error::InvalidArgs);
+                    }
+                    (words[2], words[3], words[4], words[5], words[6], words[7], words[8])
+                } else { (a[0], a[1], a[2].min(64), a[3], a[4], a[5], 0) };
+            let name = copy_in(&p, name_pointer, name_length)?;
             let name = core::str::from_utf8(&name).map_err(|_| Error::InvalidArgs)?;
-            let cpu = if a[4] == u64::MAX {
+            let cpu = if cpu_argument == u64::MAX {
                 sched::ANY_CPU
             } else {
-                u32::try_from(a[4]).map_err(|_| Error::InvalidArgs)?
+                u32::try_from(cpu_argument).map_err(|_| Error::InvalidArgs)?
             };
             if cpu != sched::ANY_CPU && cpu >= crate::smp::online() {
                 return Err(Error::InvalidArgs);
             }
-            let selected = if a[5] == 0 {
+            let selected = if account_handle == 0 {
                 None
             } else {
                 Some(get_obj!(
                     p.handles.lock(),
-                    u32::try_from(a[5]).map_err(|_| Error::BadHandle)?,
+                    u32::try_from(account_handle).map_err(|_| Error::BadHandle)?,
                     Account,
                     rights::WRITE
                 )?)
             };
-            let (image, boot) = {
+            let (image, boot, endpoint) = {
                 let mut t = p.handles.lock();
-                let image = get_obj!(t, a[0] as u32, Memory, rights::READ)?;
-                let boot = if a[3] != 0 {
-                    let e = t.get(a[3] as u32)?;
+                let image = get_obj!(t, image_handle as u32, Memory, rights::READ)?;
+                let endpoint = if endpoint_handle == 0 { None } else {
+                    Some(get_obj!(t, endpoint_handle as u32, Channel, rights::READ | rights::WRITE)?)
+                };
+                let boot = if boot_handle != 0 {
+                    let e = t.get(boot_handle as u32)?;
                     if e.rights & rights::TRANSFER == 0 {
                         return Err(Error::AccessDenied);
                     }
-                    Some(t.reserve_transfer(a[3] as u32)?)
+                    Some(t.reserve_transfer(boot_handle as u32)?)
                 } else {
                     None
                 };
-                (image, boot)
+                (image, boot, endpoint)
             };
-            let child = process::spawn_in(
+            let bootstrap = boot.as_ref().map(|(entry, _)| entry.clone());
+            let child = if let Some(endpoint) = endpoint {
+                process::spawn_supervised_in(name, &image, cpu, bootstrap, selected, endpoint, p.account.clone())
+            } else { process::spawn_in(
                 name,
                 &image,
                 cpu,
-                boot.as_ref().map(|(entry, _)| entry.clone()),
+                bootstrap,
                 selected,
-            );
+            ) };
             if let Some((boot, token)) = boot {
                 let restore = if child.is_err() {
                     Some(boot)
@@ -1532,7 +1667,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let left = p
                     .handles
                     .lock()
-                    .finish_transfer(a[3] as u32, token, restore);
+                    .finish_transfer(boot_handle as u32, token, restore);
                 drop(left);
             }
             let child = child?;
@@ -2036,6 +2171,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         },
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
+        sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
+        sys::SIO_ADMAC_DENY => sio_admac_deny(&p,a),
+        sys::SIO_ADMAC_GUARD => {
+            use dross_abi::sio_admac_guard as g;
+            crate::platform::sio_admac_deny_home()?;
+            if a[1]!=g::Request::BYTES as u64||a[3]!=g::Reply::BYTES as u64||a[4..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
+            let request=g::Request::decode(&copy_in(&p,a[0],a[1])?).ok_or(Error::InvalidArgs)?;
+            let reply=crate::platform::sio_guard(&p,request)?;
+            if let Err(e)=copy_out(&p,a[2],&reply.encode()){crate::platform::sio_guard_output_failed();return Err(e);}
+            Ok(reply.epoch)
+        },
+        sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]
@@ -2047,7 +2194,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Some(crate::iommu::PlatformPowerProfile::Usb)=>crate::board::qcom_power::require_usb_owner(&p)?,
                     None=>{},
                 }
-                return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));
+                let domain=Domain::new_platform_for(&p,a[1])?;
+                let restricted=domain.retained_pcie();
+                let object=Object::Domain(Arc::new(domain));
+                return if restricted {incoming.one(Entry::with_rights(object,rights::READ|rights::WRITE|rights::MAP))}
+                    else {insert(&mut incoming,object)};
             }
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
@@ -2090,10 +2241,19 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             drop(t);
             // A device can't wait for a page: everything it may touch comes first. It writes frames themselves, so
             // they must be the memory's own, not shared copy-on-write.
+            #[cfg(target_arch="aarch64")]
+            if d.retained_pcie() {
+                // This path accepts only already-owned contiguous backing;
+                // it must not fault a pager or create COW/private pages first.
+                return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
+            }
             m.fault_in(a[2], a[3])?;
             if a[5] & dma::WRITE != 0 {
                 m.ensure_private(a[2], a[3])?;
             }
+            #[cfg(target_arch="aarch64")]
+            return d.map_for(&p,m,a[2],a[3],a[4],a[5]).map(|_|0);
+            #[cfg(not(target_arch="aarch64"))]
             d.map(m, a[2], a[3], a[4], a[5]).map(|_| 0)
         }
         sys::DMA_UNMAP => {
@@ -2209,10 +2369,30 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            crate::log_ring::flush();
-            println!("system: exit requested by {} with code {}", p.name, a[1]);
-            crate::supervisor::unmount();
-            crate::power::off(a[1] == 0)
+            if a[2] > 1 {
+                return Err(Error::InvalidArgs);
+            }
+            #[cfg(feature = "apple-restart-qualification")]
+            {
+                if a[2] == 1 {
+                    return Err(Error::NotSupported);
+                }
+                crate::power::off(a[1] == 0);
+            }
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
+                if a[2] == 1 {
+                    println!("system: {} finished the disks before a platform power action", p.name);
+                    crate::supervisor::unmount();
+                    crate::log_ring::flush();
+                    return Ok(0);
+                }
+                println!("system: exit requested by {} with code {}", p.name, a[1]);
+                crate::supervisor::unmount();
+                crate::power::off(a[1] == 0)
+            }
         }
         _ => Err(Error::BadSyscall),
     }

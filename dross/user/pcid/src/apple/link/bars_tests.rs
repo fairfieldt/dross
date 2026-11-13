@@ -446,6 +446,8 @@ impl BarHardware for BarsModel {
     }
 }
 
+#[path = "discovery_tests.rs"]
+mod discovery;
 #[path = "registers_tests.rs"]
 mod registers;
 
@@ -576,3 +578,9 @@ fn late_or_regressed_snapshot_never_rebases_the_write_deadline() {
         assert_eq!(e.hardware.stores, 0);
     }
 }
+
+#[path = "dart_tests.rs"]
+mod dart;
+
+#[path = "retained_map_tests.rs"]
+mod retained_mapping;

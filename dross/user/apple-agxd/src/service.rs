@@ -9,7 +9,7 @@ use apple_agx_service::{
     sync::{self, Engine, OutputTicket, OwnerFence, Snapshot},
     wire::{self, Bind, Hello, Op, Reply, ReplyPacket, Request, RequestPacket},
 };
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use dross_rt::Handle;
 
 pub(crate) type Errno = i32;
@@ -23,6 +23,11 @@ const INVALID: Errno = -22;
 const NO_MEMORY: Errno = -12;
 const TIMED_OUT: Errno = -110;
 const MAX_ERROR_REPORTS: u8 = 16;
+// One cleanup Bind may prepare, commit and initially finish; a proven BO
+// release uses one more callback. Shared across the entire connection poll,
+// including deferred cleanup finishes. See the fairness regression/evidence
+// in results/apple-m2/20261110-preflight/desktop-grouped-regression/poll-latency-review-1.
+const CLEANUP_CALLBACKS: usize = 4;
 static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
 
 /// Owner-created identity, never supplied or selected by a client packet.
@@ -255,15 +260,23 @@ pub(crate) trait Backend {
 /// One broker-owned admission authority per physical owner. Disconnected/unknown
 /// realms retain their permit until explicit verified release, even if dropped.
 pub(crate) struct Admission {
+    terminal: AtomicBool,
     clients: AtomicUsize,
     bytes: AtomicUsize,
 }
 impl Admission {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            terminal: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
         })
+    }
+    pub fn seal_terminal(&self) {
+        self.terminal.store(true, Ordering::Release);
+    }
+    pub fn terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
     }
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::Acquire)
@@ -504,6 +517,7 @@ struct MutationWork<B: Backend> {
     call: Option<MutationCall>,
     deadline: u64,
     quarantined: bool,
+    cleanup: bool,
 }
 enum MutationStart {
     Owned,
@@ -536,9 +550,13 @@ pub(crate) struct Connection<B: Backend> {
     retained_resources: Vec<Arc<B::Resource>>,
     mutations: Vec<MutationWork<B>>,
     retained_submissions: Vec<B::Submission>,
+    cleanup_callbacks_left: usize,
 }
 impl<B: Backend> Connection<B> {
     pub fn new(backend: &mut B, admission: Arc<Admission>) -> Result<Self, Errno> {
+        if admission.terminal() {
+            return Err(-16);
+        }
         let contract = backend.contract().map_err(valid_errno)?;
         contract.hello.require_mesa_contract().map_err(|_| -95)?;
         let client = Client::new(contract.limits).map_err(life_error)?;
@@ -602,6 +620,7 @@ impl<B: Backend> Connection<B> {
             retained_resources: resources,
             mutations,
             retained_submissions: submissions,
+            cleanup_callbacks_left: CLEANUP_CALLBACKS,
         })
     }
     pub fn realm(&self) -> RealmId {
@@ -623,6 +642,9 @@ impl<B: Backend> Connection<B> {
         self.pending.len()
     }
     pub fn take_answer(&mut self) -> Option<Answer<B::BoMemory>> {
+        if self.admission.terminal() {
+            return None;
+        }
         self.ready.pop_front()
     }
     fn resources(&self) -> Resources<'_, B::Resource> {
@@ -643,6 +665,9 @@ impl<B: Backend> Connection<B> {
     }
     pub fn enqueue(&mut self, call: Call, now: u64) -> Result<ReplyToken, RejectedCall> {
         let check = (|| {
+            if self.admission.terminal() {
+                return Err(-16);
+            }
             if self.lost || !self.leased {
                 return Err(LOST);
             }
@@ -699,6 +724,9 @@ impl<B: Backend> Connection<B> {
         }
     }
     pub fn finish_reply(&mut self, token: ReplyToken, delivered: bool) -> Result<(), Errno> {
+        if self.admission.terminal() {
+            return Err(-16);
+        }
         if token.realm != self.realm {
             return Err(INVALID);
         }
@@ -714,6 +742,9 @@ impl<B: Backend> Connection<B> {
         Ok(())
     }
     pub fn disconnect(&mut self, cause: Errno) {
+        if self.admission.terminal() {
+            return;
+        }
         self.lost = true;
         self.cause.get_or_insert(valid_errno(cause));
         self.client.disconnect();
@@ -787,19 +818,32 @@ impl<B: Backend> Connection<B> {
         }
         Ok(())
     }
-    fn sweep_closed(
-        &mut self,
-        backend: &mut B,
-        already_released: Option<&Arc<B::Resource>>,
-    ) -> Result<(), Errno> {
+    fn cleanup_callbacks(&mut self, count: usize) -> bool {
+        if self.cleanup_callbacks_left < count {
+            return false;
+        }
+        self.cleanup_callbacks_left -= count;
+        true
+    }
+    fn sweep_closed(&mut self, backend: &mut B) -> Result<(), Errno> {
         let mut failed = false;
-        for lease in self.client.owner_take_closed_unreferenced_bos() {
+        for lease in self
+            .client
+            .owner_take_closed_unreferenced_bos_up_to(self.cleanup_callbacks_left)
+        {
             if let Lease::Hardware(resource) = lease.as_ref() {
-                if already_released.is_none_or(|r| !Arc::ptr_eq(r, resource)) {
-                    if self.lost {
+                if self.lost {
+                    self.retained_resources.push(resource.clone());
+                    failed = true;
+                } else {
+                    // The core removed at most the reserved lease count.
+                    if !self.cleanup_callbacks(1) {
                         self.retained_resources.push(resource.clone());
+                        self.disconnect(-5);
                         failed = true;
-                    } else if self
+                        continue;
+                    }
+                    if self
                         .release_resource(backend, resource.clone(), false)
                         .is_err()
                     {
@@ -823,7 +867,14 @@ impl<B: Backend> Connection<B> {
         let removed = (|| {
             if kind == ObjectKind::Bo {
                 self.client.close_bo(id).map_err(life_error)?;
-                self.sweep_closed(backend, Some(resource))?;
+                let retired = self
+                    .client
+                    .owner_take_closed_unreferenced_bo(id)
+                    .ok_or(LOST)?;
+                match retired.as_ref() {
+                    Lease::Hardware(actual) if Arc::ptr_eq(actual, resource) => (),
+                    _ => return Err(LOST),
+                }
             } else {
                 let ticket = match kind {
                     ObjectKind::Vm => self.client.prepare_vm_destroy(id),
@@ -996,6 +1047,7 @@ impl<B: Backend> Connection<B> {
         vm: Option<Id>,
         pending: Option<Pending>,
         deadline: u64,
+        cleanup: bool,
     ) -> usize {
         let call = pending.map(|mut pending| {
             let reply = Self::context(&mut pending);
@@ -1013,6 +1065,7 @@ impl<B: Backend> Connection<B> {
             call,
             deadline,
             quarantined: false,
+            cleanup,
         });
         index
     }
@@ -1052,6 +1105,16 @@ impl<B: Backend> Connection<B> {
         pending: Option<Pending>,
         now: u64,
     ) -> MutationStart {
+        self.start_mutation(backend, ticket, pending, now, false)
+    }
+    fn start_mutation(
+        &mut self,
+        backend: &mut B,
+        ticket: Ticket,
+        pending: Option<Pending>,
+        now: u64,
+        cleanup: bool,
+    ) -> MutationStart {
         let deadline = pending
             .as_ref()
             .map_or_else(|| now.saturating_add(DRAIN_NS), |pending| pending.deadline);
@@ -1059,6 +1122,11 @@ impl<B: Backend> Connection<B> {
             return self.reject_mutation(ticket, TIMED_OUT, pending);
         }
         if self.mutations.len() >= MAX_CALLS {
+            return self.reject_mutation(ticket, -16, pending);
+        }
+        // Reserve the whole indivisible prepare/commit/initial-finish group.
+        // Rejected-unpublished cleanup also fits within these three callbacks.
+        if cleanup && !self.cleanup_callbacks(3) {
             return self.reject_mutation(ticket, -16, pending);
         }
         let view = match self.client.owner_mutation_view(ticket) {
@@ -1081,7 +1149,8 @@ impl<B: Backend> Connection<B> {
                     if let Err(errno) =
                         backend.release_unpublished_mutation(self.realm, &mut mutation)
                     {
-                        let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                        let index =
+                            self.retain_mutation(ticket, mutation, vm, pending, deadline, cleanup);
                         self.quarantine_mutation(index, errno);
                         return MutationStart::Owned;
                     }
@@ -1091,14 +1160,15 @@ impl<B: Backend> Connection<B> {
         };
         match backend.commit_mutation(self.realm, &mut mutation) {
             Decision::Committed => {
-                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
-                self.advance_mutation(backend, now, index);
+                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline, cleanup);
+                self.advance_mutation(backend, now, index, cleanup);
                 MutationStart::Owned
             }
             Decision::RejectedUnpublished(errno) => {
                 if let Err(error) = backend.release_unpublished_mutation(self.realm, &mut mutation)
                 {
-                    let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                    let index =
+                        self.retain_mutation(ticket, mutation, vm, pending, deadline, cleanup);
                     self.quarantine_mutation(index, error);
                     MutationStart::Owned
                 } else {
@@ -1106,7 +1176,7 @@ impl<B: Backend> Connection<B> {
                 }
             }
             Decision::Unknown(errno) => {
-                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline, cleanup);
                 self.quarantine_mutation(index, errno);
                 MutationStart::Owned
             }
@@ -1140,12 +1210,21 @@ impl<B: Backend> Connection<B> {
             .any(|mutation| mutation.vm.is_none_or(|owner| owner == vm))
     }
     /// Returns true only when this entry was removed after real Complete.
-    fn advance_mutation(&mut self, backend: &mut B, now: u64, index: usize) -> bool {
+    fn advance_mutation(
+        &mut self,
+        backend: &mut B,
+        now: u64,
+        index: usize,
+        cleanup_prepaid: bool,
+    ) -> bool {
         if self.mutations[index].quarantined {
             return false;
         }
         if self.lost || now >= self.mutations[index].deadline {
             self.quarantine_mutation(index, if self.lost { LOST } else { TIMED_OUT });
+            return false;
+        }
+        if self.mutations[index].cleanup && !cleanup_prepaid && !self.cleanup_callbacks(1) {
             return false;
         }
         match backend.finish_committed_mutation(self.realm, &mut self.mutations[index].mutation) {
@@ -1185,7 +1264,7 @@ impl<B: Backend> Connection<B> {
     fn drive_mutations(&mut self, backend: &mut B, now: u64) {
         let mut index = 0;
         while index < self.mutations.len() {
-            if !self.advance_mutation(backend, now, index) {
+            if !self.advance_mutation(backend, now, index, false) {
                 index += 1;
             }
         }
@@ -1637,7 +1716,10 @@ impl<B: Backend> Connection<B> {
                 .map(|n| self.closed[(start + n) % self.closed.len()].0)
                 .collect()
         };
-        for id in ids {
+        'ids: for id in ids {
+            if self.cleanup_callbacks_left < 3 {
+                break;
+            }
             let plans = (|| {
                 let mut plans = Vec::new();
                 for (vm, bindings) in self.client.owner_vm_bindings() {
@@ -1669,13 +1751,16 @@ impl<B: Backend> Connection<B> {
                 }
             };
             for (vm, unbinds) in plans {
+                if self.cleanup_callbacks_left < 3 {
+                    break 'ids;
+                }
                 if self.mutation_gated(vm) {
                     continue;
                 }
                 match self.client.prepare_bind(vm, &unbinds) {
                     Ok(ticket) => {
                         if let MutationStart::Rejected { errno, .. } =
-                            self.mutate(backend, ticket, None, now)
+                            self.start_mutation(backend, ticket, None, now, true)
                         {
                             if errno != -16 {
                                 self.disconnect(errno);
@@ -1694,7 +1779,7 @@ impl<B: Backend> Connection<B> {
                 }
             }
         }
-        let _ = self.sweep_closed(backend, None);
+        let _ = self.sweep_closed(backend);
     }
     fn drive_jobs(&mut self, backend: &mut B, now: u64) {
         let mut index = 0;
@@ -1878,6 +1963,10 @@ impl<B: Backend> Connection<B> {
     /// Bounded nonblocking progress. The caller keeps receiving and dispatching
     /// signals while waits, VM drains or dependency fences remain pending.
     pub fn poll(&mut self, backend: &mut B, now: u64) {
+        if self.admission.terminal() {
+            return;
+        }
+        self.cleanup_callbacks_left = CLEANUP_CALLBACKS;
         self.drive_jobs(backend, now);
         self.drive_mutations(backend, now);
         self.cleanup_closed(backend, now);
@@ -1893,12 +1982,15 @@ impl<B: Backend> Connection<B> {
         self.cleanup_closed(backend, now);
         self.drive_mutations(backend, now);
         if !self.lost {
-            let _ = self.sweep_closed(backend, None);
+            let _ = self.sweep_closed(backend);
         }
     }
     /// Real supervisor-only recovery path. No packet supplies this proof and
     /// no normal connection/reply close calls it. Failure retains retry state.
     pub fn owner_release_after_quiescence(&mut self, backend: &mut B) -> Result<(), Errno> {
+        if self.admission.terminal() {
+            return Err(-16);
+        }
         if !self.leased {
             return Ok(());
         }

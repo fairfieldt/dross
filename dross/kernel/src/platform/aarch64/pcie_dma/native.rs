@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Fixed J413 one-use initial-boot owner. It never exports DART/IRQ views.
+use alloc::sync::Arc;
+use core::arch::asm;
+use spin::Once;
+use dross_abi::{Error, io};
+use crate::{account, mem, memory::Memory, process::Process};
+use super::core::{self as policy, Backend, Engine, Register};
+
+use super::{owner,fault};
+use crate::board::aic_bindings::Scope;
+static IRQ_SCOPE:Scope=Scope::new(policy::SCOPE,1);
+static FAULT:Once<fault::Fault<Views>>=Once::new();
+static COLD:Once<super::cold_boundary::Controller<ColdIo>>=Once::new();
+struct Boundary;static BOUNDARY:Boundary=Boundary;
+impl owner::Boundary for Boundary{
+ fn cold_supported(&self)->bool{COLD.get().is_some()&&crate::iommu::pcie_reserved_exclusive()}
+ fn available(&self)->bool{!IRQ_SCOPE.poisoned()}
+ fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
+ fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
+ fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
+ fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
+ fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
+ fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
+ fn cold_faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.event(source,now)}}
+}
+static GROUP: Once<owner::Group<Native>> = Once::new();
+static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
+pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{
+ #[cfg(feature="cold-progress-fixture")]
+ return super::progress_fixture::request(p,h,op,epoch,arg,index,floor);
+ use dross_abi::pcie_cold_deny as abi;
+ let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);
+ if op==abi::PROGRESS_LOG {
+  let word=result?;
+  return if crate::log_ring::cold_progress(arg,word){Ok(word)}else{Err(Error::Busy)};
+ }
+ if op!=abi::PROGRESS{if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}}
+ result
+}
+pub(crate) fn cold_progress(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::boundary(p,h,op,epoch,index,stage,outcome);return}if let Some(c)=CONTROL.get(){c.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
+pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::closed(p,h,e);return}if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
+pub(super) fn register() {
+    // Device mapping allocation only. No device read or DART access here.
+    let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
+        root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),dart:mem::map_mmio(0x681008000,16384)};
+    crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
+    let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
+    // Views and source observer only. No new read, store, arming, capability
+    // or hardware action. The distinct exact factory admits the cold path.
+    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources,bar0:mem::map_mmio(0x6c1000000,4096)},&IRQ_SCOPE));}
+    let group=GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
+    CONTROL.call_once(||super::cold_control::Controller::new(group));
+    for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
+}
+pub fn present()->bool{FAULT.get().is_some()}
+pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{present()&&pa<0x68100c000&&pa.saturating_add(len)>0x681008000}
+pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)}
+pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
+pub fn process_dying(p:&Process){if let Some(g)=GROUP.get(){g.process_dying(p)}}
+pub fn handle_fault(source:u32)->bool{
+    if !owns_irq(source){return false}
+    if let Some(g)=GROUP.get(){g.fault_source(source)}else{owner::Boundary::faulted(&BOUNDARY,source)}true // AIC already masked; no ACK/unmask.
+}
+pub struct View(owner::View<Native>);
+impl View{
+    pub fn create(p:&Arc<Process>,device:u64)->Result<Self,Error>{
+        match owner::View::create_diagnosed(GROUP.get().ok_or(Error::NotFound)?,p,device){Ok(view)=>Ok(Self(view)),Err((error,trace))=>{report("create",error,trace);Err(error)}}
+    }
+    pub fn authorize(&self,p:&Process)->Result<(),Error>{self.0.authorize(p)}
+    pub fn map(&self,p:&Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match self.0.map_diagnosed(p,m,o,l,i,f){Ok(())=>Ok(()),Err((error,trace))=>{report("map",error,trace);Err(error)}}}
+    pub fn close_for(&self,p:&Process){self.0.close_for(p)}
+}
+
+pub struct Table { physical:u64,index:usize,_charge:account::Charge }
+impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
+#[derive(Clone,Copy)]
+struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
+struct Native{views:Views,fault:&'static fault::Fault<Views>}
+struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources,bar0:u64}
+impl super::cold_boundary::Io for ColdIo{
+ fn passive_store(&mut self,store:super::cold_boundary::PassiveStore)->Result<(),Error>{
+  if !store.valid(){return Err(Error::AccessDenied)}
+  // The controller checked selector, power/link and deny state under its
+  // closure gate immediately before this source-selected wrapper store.
+  io::device_fence();io::write32(self.bar0+store.offset()as u64,store.value());io::device_fence();Ok(())
+ }
+ fn topology_select(&mut self,page:super::cold_boundary::Page)->Result<(),Error>{
+  io::device_fence();io::write32(self.views.bus+0x80,page.address());io::device_fence();Ok(())
+ }
+ fn topology_read(&mut self,read:super::cold_boundary::TopologyRead)->Result<u32,Error>{
+  use super::cold_boundary::Page;
+  let offset=read.offset();
+  let allowed=match read.page(){Page::Chip=>matches!(offset,0|0xfc),Page::Erom=>offset<=4092&&offset%4==0,_=>matches!(offset,0x408|0x800)};
+  if !allowed{return Err(Error::AccessDenied)}
+  Ok(Views::read32(self.bar0+offset as u64))
+ }
+ fn now(&mut self)->u64{crate::time::now_ns()}
+ fn pending(&mut self)->Option<u32>{self.sources.asserted()}
+ fn read(&mut self,r:Register)->Result<u32,Error>{
+  let mut native=Native{views:self.views,fault:FAULT.get().ok_or(Error::NotFound)?};
+  Backend::read(&mut native,r)
+ }
+ fn store(&mut self,offset:u16,value:u32)->Result<(),Error>{
+  if !((offset>=0x1000&&offset<0x1040&&offset%4==0&&value==0)||(offset==0xc00&&value==0xffff)||(offset==0x80&&(0x100..0x110).contains(&value))){return Err(Error::AccessDenied)}
+  io::device_fence();io::write32(self.views.dart+offset as u64,value);io::device_fence();Ok(())
+ }
+}
+impl Views{fn read32(address:u64)->u32{io::device_fence();let value=io::read32(address);io::device_fence();value}}
+impl fault::Io for Views{
+ fn now(&mut self)->u64{crate::time::now_ns()}
+ fn power(&mut self,index:usize)->Result<u32,Error>{let offset=* [0x198,0x1a8,0x348,0x400].get(index).ok_or(Error::InvalidArgs)?;Ok(Self::read32(self.power+offset))}
+ fn port(&mut self,offset:u16)->Result<u32,Error>{if !matches!(offset,0x800|0x804){return Err(Error::AccessDenied)}Ok(Self::read32(self.port+offset as u64))}
+ fn dart(&mut self,offset:u16)->Result<u32,Error>{if ![0x100,0x104,0x170,0x174,0xc00,0x1000,0x1400,0x200,0x208,0x80].contains(&offset){return Err(Error::AccessDenied)}Ok(Self::read32(self.dart+offset as u64))}
+ fn store(&mut self,offset:u16,value:u32)->Result<(),Error>{if !matches!(offset,0x80|0xc00|0xc20|0x1000|0x1400){return Err(Error::AccessDenied)}io::device_fence();io::write32(self.dart+offset as u64,value);io::device_fence();Ok(())}
+}
+impl Backend for Native {
+    type Memory=Arc<Memory>;type Table=Table;type Charge=account::Charge;
+    fn now(&mut self)->u64 {crate::time::now_ns()}
+    fn read(&mut self,r:Register)->Result<u32,Error> {
+        let address=match r {
+            Register::Power(o) if [0x198,0x1a8,0x348,0x400].contains(&o)=>self.views.power+o as u64,
+            Register::Port(o) if o<4096&&o%4==0=>self.views.port+o as u64,
+            Register::Config(0,o) if o<=0xffc&&o%4==0=>self.views.root+o as u64,
+            Register::Config(rid,o) if (0x100..=0x1ff).contains(&rid)&&o<=0xffc&&o%4==0=>self.views.bus+(rid as u64-0x100)*4096+o as u64,
+            Register::Dart(o) if o<16384&&o%4==0=>self.views.dart+o as u64,
+            _=>return Err(Error::AccessDenied),
+        };
+        io::device_fence();let value=io::read32(address);io::device_fence();Ok(value)
+    }
+    fn store(&mut self,r:Register,value:u32)->Result<(),Error> {
+        let Register::Dart(o @ (0x80|0xc00|0xc20|0x1000|0x1400))=r else{return Err(Error::AccessDenied)};
+        self.fault.commit(o,value)
+    }
+    fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
+    fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
+    fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_passive1(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{super::cold_native::passive1(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_topology(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{super::cold_native::topology(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
+    fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
+        let charge=account::current().reserve(policy::GRANULE)?;
+        let physical=mem::alloc_phys(4,policy::GRANULE,ceiling).ok_or(Error::NoMemory)?;
+        mem::zero_phys(physical,4);
+        Ok(Table{physical,index,_charge:charge})
+    }
+    fn table_index(t:&Table)->usize{t.index}
+    fn table_physical(t:&Table)->u64{t.physical}
+    fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);unsafe{((mem::virt(t.physical)+index as u64*8)as*mut u64).write_volatile(value)}}
+    fn barrier(&mut self){unsafe{asm!("dsb sy",options(nostack,preserves_flags))}}
+    fn externally_blocked(&self)->bool{self.fault.closed()}
+    fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
+}
+
+/// Native callers invoke this after owner::Group's Engine guard is gone. IRQ
+/// fault/death paths never call it. One bounded line; no register reread/dump.
+fn report(operation:&str,error:Error,t:super::trace::Trace){
+    if let Some(r)=t.first{crate::println!("pcie-dma-refuse op={} error={:?} stage={:?} snap={} rule={:?} reg={:?} values={} expected={:#x} mask={:#x} observed={:#x} stores_first={} stores_total={}",operation,error,r.stage,r.snapshot,r.rule,r.register,r.values as u8,r.expected,r.mask,r.observed,r.stores,t.attempts);}
+}

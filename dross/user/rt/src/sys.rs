@@ -258,6 +258,18 @@ pub fn vm_unmap(addr: u64, len: u64) -> Result<()> {
     syscall(n::VM_UNMAP, [addr, len, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// Operate on this process's own address space, without a Process capability.
+pub fn vm_control(operation: u64, address: u64, length: u64, flags: u64) -> Result<u64> {
+    syscall(n::VM_CONTROL, [operation, address, length, flags, 0, 0])
+}
+
+/// Registered current stack allocation, excluding guards; high is exclusive.
+pub fn thread_stack_bounds() -> Result<(u64, u64)> {
+    let mut out = [0u64; 2];
+    syscall(n::THREAD_STACK_BOUNDS, [out.as_mut_ptr() as u64, 0, 0, 0, 0, 0])?;
+    Ok((out[0], out[1]))
+}
+
 /// The memory object mapped at `addr`, the address's offset in it, and how many bytes of the mapping follow.
 pub fn vm_memory(addr: u64) -> Result<(Handle, u64, u64)> {
     let mut out = [0u64; 2];
@@ -273,6 +285,27 @@ pub fn spawn(image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64) -> 
 /// Select an existing account as the child's shared/default funding account.
 pub fn spawn_in(account: Handle, image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64) -> Result<Handle> {
     syscall(n::SPAWN, [image.0 as u64, name.as_ptr() as u64, name.len() as u64, bootstrap.map_or(0, |h| h.0 as u64), cpu, account.0 as u64]).map(|h| Handle(h as u32))
+}
+
+/// Native ELF launch, with the private kernel fault endpoint installed before
+/// the first thread is published. Bootstrap moves only if launch succeeds.
+pub fn spawn_native_supervised(image: Handle, name: &str, bootstrap: Option<Handle>, cpu: u64,
+                               account: Option<Handle>, endpoint: Handle) -> Result<Handle> {
+    let request = dross_abi::task::NativeSpawn {
+        version: dross_abi::task::NativeSpawn::VERSION,
+        bytes: dross_abi::task::NativeSpawn::BYTES,
+        image: image.0 as u64,
+        name: name.as_ptr() as u64,
+        name_length: name.len() as u64,
+        bootstrap: bootstrap.map_or(0, |h| h.0 as u64),
+        cpu,
+        account: account.map_or(0, |h| h.0 as u64),
+        supervisor: endpoint.0 as u64,
+        reserved: 0,
+    };
+    syscall(n::SPAWN_NATIVE_SUPERVISED,
+            [&request as *const _ as u64, dross_abi::task::NativeSpawn::BYTES, 0, 0, 0, 0])
+        .map(|h| Handle(h as u32))
 }
 
 /// Waits for a process to end; returns its exit code.
@@ -536,6 +569,11 @@ pub fn handle_fd(h: Handle) -> Result<i32> {
     syscall(n::HANDLE_FD, [h.0 as u64, 0, 0, 0, 0, 0]).map(|fd| fd as i32)
 }
 
+/// Finishes the disks (sync and unmount) without ending the run, before a platform service restarts or powers off.
+pub fn system_prepare_exit(system: Handle) -> Result<()> {
+    syscall(n::SYSTEM_EXIT, [system.0 as u64, 0, 1, 0, 0, 0]).map(|_| ())
+}
+
 pub fn system_exit(system: Handle, code: u64) -> ! {
     let _ = syscall(n::SYSTEM_EXIT, [system.0 as u64, code, 0, 0, 0, 0]);
     exit(code as i64)
@@ -549,7 +587,10 @@ pub fn after_ms(ms: u64) -> u64 {
 /// Secure kernel entropy; ShouldWait until fresh boot entropy is available.
 /// No fallback to a clock, counter or fixed seed.
 pub fn random(bytes: &mut [u8]) -> Result<()> {
-    syscall(n::RANDOM, [bytes.as_mut_ptr() as u64, bytes.len() as u64, 0, 0, 0, 0]).map(|_| ())
+    for chunk in bytes.chunks_mut(dross_abi::MSG_BYTES) {
+        syscall(n::RANDOM, [chunk.as_mut_ptr() as u64, chunk.len() as u64, 0, 0, 0, 0])?;
+    }
+    Ok(())
 }
 
 /// Registers `service` as the kernel's network service (netd's end gets the sockets of Linux programs). Needs the
@@ -715,6 +756,90 @@ pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &
     let (reply, value) = finish.map_or((0, 0), |(reply, value)| (reply.0 as u64, value));
     let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
     Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
+}
+
+
+/// Claim the exact fixed actuator slot; successful claim removes TRANSFER.
+/// Native bootstrap currently grants low-check authority only.
+pub fn audio_cutoff_claim(h: Handle) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [h.0 as u64, dross_abi::audio_cutoff::CLAIM, 0, 0, 0, 0],
+    )
+}
+pub fn audio_cutoff_begin(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::BEGIN_MUTED_INIT,
+            epoch,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_renew(
+    h: Handle,
+    epoch: u64,
+    f: &dross_abi::audio_cutoff::Feedback,
+) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::RENEW,
+            epoch,
+            f as *const _ as u64,
+            dross_abi::audio_cutoff::Feedback::BYTES as u64,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_revoke(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [h.0 as u64, dross_abi::audio_cutoff::REVOKE, epoch, 0, 0, 0],
+    )
+}
+/// Fixed kernel100 ms same-low store/readback timing check. No high operation,
+/// selectable duration or physical speaker-mute/250 ms protection claim.
+pub fn audio_cutoff_low_check(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::LOW_CHECK,
+            epoch,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_query(h: Handle, epoch: u64) -> Result<dross_abi::audio_cutoff::Snapshot> {
+    let mut s = dross_abi::audio_cutoff::Snapshot::default();
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::QUERY,
+            epoch,
+            &mut s as *mut _ as u64,
+            dross_abi::audio_cutoff::Snapshot::BYTES as u64,
+            0,
+        ],
+    )?;
+    Ok(s)
+}
+
+/// One-use fixed initial-boot SID2 deny. No DMA, wake or power authority.
+pub fn sio_admac_deny_claim(h:Handle)->Result<u64>{syscall(n::SIO_ADMAC_DENY,[h.0 as u64,0,0,0,0,0])}
+pub fn sio_admac_deny_advance(h:Handle,epoch:u64)->Result<u64>{syscall(n::SIO_ADMAC_DENY,[h.0 as u64,1,epoch,0,0,0])}
+pub fn sio_admac_deny_query(h:Handle,epoch:u64)->Result<dross_abi::sio_admac_deny::Snapshot>{
+ let mut s=dross_abi::sio_admac_deny::Snapshot::default();
+ syscall(n::SIO_ADMAC_DENY,[h.0 as u64,2,epoch,&mut s as*mut _ as u64,dross_abi::sio_admac_deny::Snapshot::BYTES as u64,0])?;Ok(s)
 }
 
 /// Fixed read-only descriptor discovery through the actual retained Cold5 owner.

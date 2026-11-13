@@ -130,10 +130,25 @@ static void run_insert_fails(void){
     ok(oscar_close(a));ok(oscar_close(b));ok(oscar_close(filler));
     puts("extent insert failed after a run: every block back");
 }
+uint32_t oscar_replayed_blocks(void);
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]);
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
+    /* A new dross partition: lwext4's mkfs over whatever was there, then an ordinary writable session. */
+    if(!strcmp(argv[2],"format")){
+        static const uint8_t uuid[16]={0x54,0x27,0xc8,0x68,0x97,0xce,0x40,0xd8,0x8a,0xda,0x0c,0xab,0x94,0xb3,0x57,0x36};
+        ok(oscar_format(512,st.st_size/512,"dross-data",uuid));
+        ok(oscar_mount(512,st.st_size/512,0));
+        size_t n;ok(oscar_create("/home",0040755,0,0));ok(oscar_create("/home/note",0100644,0,0));
+        ok(oscar_write("/home/note",0,"formatted by fsd",16,&n));assert(n==16);
+        ok(oscar_sync());ok(oscar_unmount());puts("format: new filesystem mounted, written and unmounted");return 0;
+    }
+    if(!strcmp(argv[2],"format-refuse")){
+        static const uint8_t uuid[16]={1};
+        assert(oscar_format(512,st.st_size/512,"dross-data",uuid)==EEXIST);puts("format: existing filesystem refused");return 0;
+    }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
-    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
+    int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
     if(!strcmp(argv[2],"directory-rename")){
         ok(e);ok(oscar_create("/left",0040700,0,0));ok(oscar_create("/right",0040700,0,0));
         ok(oscar_create("/left/child",0040700,0,0));ok(oscar_create("/left/child/payload",0100600,0,0));
@@ -214,6 +229,18 @@ int main(int argc,char **argv){
         ok(oscar_create("/after",0100644,0,0));ok(oscar_write("/after",0,"after",5,&n));
         char data[5];ok(oscar_read("/after",0,data,5,&n));assert(n==5 && !memcmp(data,"after",5));
         ok(oscar_unmount());puts("huge: ok");return 0;
+    }
+    /* A committed transaction left in the journal: the session ends without a checkpoint or unmount. */
+    if(!strcmp(argv[2],"journal-crash")){
+        ok(e);size_t n;ok(oscar_create("/journaled",0100644,0,0));ok(oscar_write("/journaled",0,"replayed from the journal",25,&n));
+        ok(oscar_sync());_exit(77);
+    }
+    /* A read-only mount replays it in memory: the file is there, nothing can be written, and the disk is untouched. */
+    if(!strcmp(argv[2],"replay-readonly")){
+        ok(e);assert(oscar_replayed_blocks()>0);
+        char data[25];size_t n;ok(oscar_read("/journaled",0,data,sizeof data,&n));assert(n==25 && !memcmp(data,"replayed from the journal",25));
+        assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());
+        printf("read-only replay: %u device blocks in memory, journaled file visible\n",oscar_replayed_blocks());return 0;
     }
     if(!strcmp(argv[2],"verify-crash")){struct oscar_stat info;assert(oscar_stat("/gone",&info)==ENOENT);ok(oscar_sync());_exit(77);}
     if(!strcmp(argv[2],"reap-crash") || !strcmp(argv[2],"reap-cut")){

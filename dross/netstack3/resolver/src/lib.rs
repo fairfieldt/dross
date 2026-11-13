@@ -59,6 +59,8 @@ enum Phase {
 }
 struct Job {
     id: JobId,
+    /// Where it was sent. A job keeps its server when the service's changes.
+    server: IpEndpoint,
     question: Question,
     deadline: u64,
     socket: Option<SocketId>,
@@ -71,12 +73,30 @@ struct Job {
     result: Option<Result<Resolved, Error>>,
 }
 pub struct Resolver {
-    server: IpEndpoint,
+    /// None until a link has one to give.
+    server: Option<IpEndpoint>,
     jobs: Vec<Job>,
     next: u64,
 }
 impl Resolver {
     pub fn new(server: IpEndpoint) -> Result<Self, Error> {
+        let mut resolver = Self::without_server()?;
+        resolver.set_server(server)?;
+        Ok(resolver)
+    }
+    /// Until `set_server`, lookups fail as unreachable.
+    pub fn without_server() -> Result<Self, Error> {
+        let mut jobs = Vec::new();
+        jobs.try_reserve_exact(MAX_JOBS)
+            .map_err(|_| Error::NoResources)?;
+        Ok(Self {
+            server: None,
+            jobs,
+            next: 1,
+        })
+    }
+    /// For lookups that start from now on. Those under way finish with the server they started with.
+    pub fn set_server(&mut self, server: IpEndpoint) -> Result<(), Error> {
         let valid = match server {
             IpEndpoint::V4(e) => e.port != 0 && e.address != [0; 4] && e.address[0] < 224,
             IpEndpoint::V6(e) => {
@@ -93,16 +113,13 @@ impl Resolver {
         if !valid {
             return Err(Error::Invalid);
         }
-        let mut jobs = Vec::new();
-        jobs.try_reserve_exact(MAX_JOBS)
-            .map_err(|_| Error::NoResources)?;
-        Ok(Self {
-            server,
-            jobs,
-            next: 1,
-        })
+        self.server = Some(server);
+        Ok(())
     }
-    pub fn server(&self) -> IpEndpoint {
+    pub fn clear_server(&mut self) {
+        self.server = None;
+    }
+    pub fn server(&self) -> Option<IpEndpoint> {
         self.server
     }
     pub fn start(
@@ -119,6 +136,7 @@ impl Resolver {
         if self.jobs.len() == MAX_JOBS {
             return Err(Error::NoResources);
         }
+        let server = self.server.ok_or(Error::Unreachable)?;
         let name = Name::from_ascii(name).map_err(|_| Error::Invalid)?;
         let question = Question {
             id: engine.random_u16().map_err(net_error)?,
@@ -138,14 +156,15 @@ impl Resolver {
         history.push(name);
         let id = JobId(self.next);
         let next = self.next.checked_add(1).ok_or(Error::NoResources)?;
-        let socket = engine.create_udp(self.server.family()).map_err(net_error)?;
-        if let Err(e) = engine.udp_bind(socket, wildcard(self.server.family())) {
+        let socket = engine.create_udp(server.family()).map_err(net_error)?;
+        if let Err(e) = engine.udp_bind(socket, wildcard(server.family())) {
             let _ = engine.abort(socket);
             return Err(net_error(e));
         }
         self.next = next;
         self.jobs.push(Job {
             id,
+            server,
             question,
             deadline: deadline.min(now.saturating_add(MAX_LIFETIME_NS)),
             socket: Some(socket),
@@ -221,7 +240,7 @@ impl Resolver {
     pub fn pump(&mut self, now: u64, engine: &mut Engine) -> bool {
         let mut more = false;
         for job in &mut self.jobs {
-            more |= job.pump(self.server, now, engine);
+            more |= job.pump(now, engine);
         }
         more
     }
@@ -325,7 +344,8 @@ impl Job {
             Response::Truncated => Err(Error::InvalidResponse),
         }
     }
-    fn pump(&mut self, server: IpEndpoint, now: u64, engine: &mut Engine) -> bool {
+    fn pump(&mut self, now: u64, engine: &mut Engine) -> bool {
+        let server = self.server;
         if self.result.is_some() {
             return false;
         }

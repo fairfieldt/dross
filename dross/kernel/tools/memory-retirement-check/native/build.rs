@@ -1,0 +1,1 @@
+fn main(){let p=std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../../../user/user.ld").canonicalize().unwrap();println!("cargo:rustc-link-arg=-T{}",p.display());println!("cargo:rerun-if-changed={}",p.display());}

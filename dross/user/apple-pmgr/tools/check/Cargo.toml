@@ -7,7 +7,9 @@ license = "GPL-2.0-or-later"
 [workspace]
 
 [dependencies]
-apple-pmgr = { path = "../..", default-features = false }
+admac-muted-plan = { path = "../admac-muted-plan" }
+apple-sio-admac-deny-probe = { path = "../../../apple-audio/tools/sio-deny-probe", features = ["cpu-model"] }
+apple-pmgr = { path = "../..", default-features = false, features = ["native"] }
 dross-rt = { path = "../../../rt" }
 dross-abi = { path = "../../../../abi" }
 
@@ -19,3 +21,9 @@ bench = false
 [profile.release]
 panic = "abort"
 debug = 0
+
+[[bin]]
+name="pmgr-cache-reply-cpu"
+path="src/cache_reply.rs"
+test=false
+bench=false

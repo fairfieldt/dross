@@ -24,6 +24,71 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
+    // With nothing pending, the loop waits here for a message or its next battery query.
+    let wake = sys::notify_create().expect("power wake");
+    service.set_wake(wake);
+    // A complete, private bootstrap route is the only terminal authority. OPWR
+    // status/control/Directory requests cannot obtain or select these handles.
+    let mut restart = match (
+        b.handle("transition"),
+        b.handle("supervisor"),
+        b.handle("smc-restart"),
+    ) {
+        (None, None, None) => None,
+        (Some(control), Some(inventory), Some(smc)) => Some(
+            powerd::restart::Service::new(control, inventory, smc)
+                .expect("private terminal routes"),
+        ),
+        _ => {
+            println!("powerd: incomplete terminal authority; custody retained");
+            loop {
+                dross_rt::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    };
+    let mut retained = match (
+        b.handle("terminal-control"),
+        b.handle("retained-supervisor"),
+        b.handle("sealed-smc-restart"),
+    ) {
+        (None, None, None) => None,
+        (Some(control), Some(supervisor), Some(smc)) => Some(
+            powerd::retained::Service::with_restart(control, supervisor, smc)
+                .expect("private sealed restart route"),
+        ),
+        (Some(control), Some(supervisor), None) => Some(
+            powerd::retained::Service::new(control, supervisor).expect("private retained routes"),
+        ),
+        _ => loop {
+            dross_rt::thread::sleep(Duration::from_secs(1));
+        },
+    };
+    // End-of-session restart/power-off: init's private request, the platform owner's private route.
+    let mut system = match (b.handle("system"), b.handle("smc-system")) {
+        (None, None) => None,
+        (Some(control), Some(smc)) => {
+            sys::channel_bind(control, wake, 1).expect("system wake");
+            Some(powerd::system::Service::new(control, smc).expect("private system routes"))
+        }
+        _ => {
+            println!("powerd: incomplete system power route; restart and power-off unavailable");
+            None
+        }
+    };
+    // Power button and lid from the platform owner; a press ends the session
+    // through init's `require` on the `session` channel, once.
+    let events = b.handle("events");
+    let mut session = b.handle("session");
+    // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
+    let menu = b.handle("power-menu");
+    for channel in [events, menu].into_iter().flatten() {
+        sys::channel_bind(channel, wake, 1).expect("event wake");
+    }
+    if restart.is_some() && retained.is_some() {
+        loop {
+            dross_rt::thread::sleep(Duration::from_secs(1));
+        }
+    }
     if let Some(lid) = take(&mut b, "lid") {
         service
             .set_lid_source(lid)
@@ -42,20 +107,98 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0,
+        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
+            || events.is_some() || menu.is_some(),
         "power endpoint required"
     );
+    if let Some(provider) = &provider {
+        provider.bind(wake).expect("provider wake");
+    }
     let mut snapshot = None;
+    // Charger, charging state and percentage, logged when they change.
+    let mut reported = None;
     let mut query_at = 0;
     println!("powerd: read-only Apple state; suspend unsupported");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
     loop {
+        if let Some(retained) = &mut retained {
+            retained.step();
+            if retained.consumed() {
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(restart) = &mut restart {
+            restart.step();
+            if restart.consumed() {
+                println!(
+                    "powerd: terminal request consumed; no completion or sleep proof; custody retained"
+                );
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(system) = &mut system {
+            system.step();
+            if system.taken() {
+                // The SMC owner takes no further commands; nothing here can be reported again.
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(channel) = events {
+            let mut bytes = [0u8; powerd::platform::EVENT_BYTES + 1];
+            while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
+                println!("powerd: {event:?}");
+                if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
+                    if let Some(end) = session.take() {
+                        println!("powerd: power button ends the session");
+                        if let Some(system) = &mut system {
+                            system.choose(powerd::system::Action::PowerOff);
+                        }
+                        let _ = sys::channel_write(end, b"done", &[]);
+                    }
+                }
+            }
+        }
+        if let Some(channel) = menu {
+            let mut bytes = [0u8; 5];
+            while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let action = match &bytes[..4] {
+                    b"rest" => powerd::system::Action::Restart,
+                    b"poff" => powerd::system::Action::PowerOff,
+                    _ => continue,
+                };
+                if let (Some(system), Some(end)) = (&mut system, session.take()) {
+                    println!("powerd: {action:?} chosen from the desktop");
+                    system.choose(action);
+                    let _ = sys::channel_write(end, b"done", &[]);
+                }
+            }
+        }
         let now = sys::clock();
         if !source.lost() {
             match source.poll(now) {
                 Ok(Some(value)) => {
+                    use powerd::battery::*;
+                    let shown = (value.flags & (ADAPTER_ONLINE | SYSTEM_CHARGING | CHARGER_PRESENT), value.capacity_percent);
+                    if value.valid & (CAPACITY | CURRENT | ADAPTER_ONLINE) == CAPACITY | CURRENT | ADAPTER_ONLINE
+                        && reported != Some(shown)
+                    {
+                        reported = Some(shown);
+                        println!(
+                            "powerd: battery {}% {} mV {} mA, adapter {}, {}",
+                            value.capacity_percent, value.voltage_mv, value.current_ma,
+                            if value.flags & ADAPTER_ONLINE != 0 { "online" } else { "offline" },
+                            if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
+                        );
+                    }
                     snapshot = Some(value);
                     query_at = sys::after_ms(1000);
                 }
@@ -85,6 +228,15 @@ fn main(boot: Handle) -> i32 {
             source.retire();
         }
         // Public/provider/SMC loss never implies driver quiescence or exit.
-        dross_rt::thread::sleep(Duration::from_millis(5));
+        let idle = restart.is_none()
+            && retained.is_none()
+            && service.idle()
+            && provider.as_ref().is_none_or(|p| p.idle())
+            && !source.pending();
+        if idle {
+            let _ = sys::notify_wait(wake, query_at.max(sys::after_ms(5)).min(sys::after_ms(1000)));
+        } else {
+            dross_rt::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

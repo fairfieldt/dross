@@ -151,6 +151,7 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check` for the GPU checks | `-- ` the arguments of `deck/build-desktop.py` |
 | `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+| `hallow` | M2 MacBook Air desktop, `DIR/kernel.Image` and `DIR/desktop.bundle`, with J413's drivers and powerd; builds Mesa once per tree and fetches the trackpad firmware once | `--quake-data DIR`; `-- ` the arguments of `aarch64/apple/desktop.py` (`--address IP/PREFIX --gateway IP` and its storage options) |
 
 `--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;
 it gets the artifacts, `build.log` and `image.json`, the source and each artifact's SHA-256, which
@@ -272,6 +273,10 @@ other end of channel NAME at PATH (`unix` kernels); `%KEY=VALUE` passes a value,
 kernel's `display-width` and so on); a `native usbd` line replaces the usbd init starts by itself; then, in order, `wait CHANNEL
 [MS]` (init's end of the channel gets a message, e.g. netd's `ready`), the remaining `start` lines, `check PROG
 CODE ARGS`, `native-check PROG CODE ARGS`, `sleep MS` and `reboot`.
+Use `@!NAME=HANDLE` to transfer one bootstrap handle without duplicating it. This consumes NAME and all
+aliases of its slot before sending. A failed launch closes the owned move; the source cannot be retried.
+It does not consult named channels. `@NAME=HANDLE` and retained `@+NAME=HANDLE` keep their duplicate behavior.
+Init's `resource/system` and `resource/ioport` slots, including alternate names for those slots, cannot be moved.
 `native-check` starts a native program, waits for its exit code and supplies only
 the capabilities named on that line; it does not add a PCI connection.
 `check-timeout MS` sets the deadline for subsequent `check` and `native-check`

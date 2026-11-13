@@ -759,6 +759,8 @@ int ext4_mkfs(struct ext4_fs *fs, struct ext4_blockdev *bd,
 	info->feat_incompat &= ~EXT4_FINCOM_64BIT;
 
 	info->feat_ro_compat &= ~EXT4_FRO_COM_METADATA_CSUM;
+	/* A stored checksum seed means nothing without metadata checksums. */
+	info->feat_incompat &= ~EXT4_FINCOM_CSUM_SEED;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_GDT_CSUM;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_DIR_NLINK;
 	info->feat_ro_compat &= ~EXT4_FRO_COM_EXTRA_ISIZE;

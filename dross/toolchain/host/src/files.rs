@@ -34,14 +34,25 @@ fn error(error: FileError) -> i32 {
         _ => 10,
     }
 }
-fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result<T, i32> {
+fn root_client<T>(
+    f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>,
+) -> Result<T, FileError> {
     let mut root = ROOT.lock();
     if root.is_none() {
-        let handle = PENDING.with(Option::take).ok_or(3)?;
+        let handle = PENDING.with(Option::take).ok_or(FileError::Denied)?;
         // SAFETY: removing the runtime's pending entry transfers ownership here.
-        *root = Some(fs::Directory::new(unsafe { OwnedHandle::from_raw(handle) }).map_err(error)?);
+        *root = Some(fs::Directory::new(unsafe {
+            OwnedHandle::from_raw(handle)
+        })?);
     }
-    f(root.as_mut().unwrap()).map_err(error)
+    f(root.as_mut().unwrap())
+}
+/// A fresh client of the delegated directory, with the same root and write ceiling.
+pub fn connection(deadline: Deadline) -> Result<fs::Directory, FileError> {
+    root_client(|root| root.open_directory("", true, deadline))
+}
+fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result<T, i32> {
+    root_client(f).map_err(error)
 }
 fn native_error(code: i32) -> dross_rt::Error {
     use dross_rt::Error::*;
@@ -108,6 +119,8 @@ unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
 struct Description {
     file: fs::File,
     offset: u64,
+    readable: bool,
+    writable: bool,
 }
 unsafe fn file<'a>(id: usize) -> &'a Mutex<Description> {
     unsafe { &*(id as *const Mutex<Description>) }
@@ -131,7 +144,12 @@ unsafe extern "C" fn dross_host_file_open(
         let path = unsafe { text(path, len) }?;
         let file = root(|root| root.open(path, flags, deadline()))?;
         unsafe {
-            *out = Box::into_raw(Box::new(Mutex::new(Description { file, offset: 0 }))) as usize
+            *out = Box::into_raw(Box::new(Mutex::new(Description {
+                file,
+                offset: 0,
+                readable: flags & fs::open_flags::READ != 0,
+                writable: flags & fs::open_flags::WRITE != 0,
+            }))) as usize
         };
         Ok(())
     })();
@@ -144,6 +162,9 @@ unsafe extern "C" fn dross_host_file_close(id: usize) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_file_read(id: usize, bytes: *mut u8, len: usize) -> isize {
     let mut file = unsafe { file(id) }.lock();
+    if !file.readable {
+        return -12; // Private host ABI status: wrong open-description access mode.
+    }
     let offset = file.offset;
     match file.file.read(offset, len, deadline()) {
         Ok(data) => {
@@ -158,9 +179,41 @@ unsafe extern "C" fn dross_host_file_read(id: usize, bytes: *mut u8, len: usize)
     }
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_read_at(
+    id: usize,
+    bytes: *mut u8,
+    len: usize,
+    offset: u64,
+) -> isize {
+    if len == 0 {
+        return 0;
+    }
+    let requested = len.min(60 << 10);
+    if offset.checked_add(requested as u64).is_none() {
+        return -8;
+    }
+    let mut file = unsafe { file(id) }.lock();
+    if !file.readable {
+        return -12;
+    }
+    // The delegated filesystem protocol already reads explicit offsets. Never
+    // mutate Description::offset, including when a request returns an error.
+    match file.file.read(offset, requested, deadline()) {
+        Ok(data) if data.len() <= requested => {
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
+            data.len() as isize
+        }
+        Ok(_) => -10,
+        Err(e) => -error(e) as isize,
+    }
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usize) -> isize {
     let bytes = unsafe { slice::from_raw_parts(bytes, len) };
     let mut file = unsafe { file(id) }.lock();
+    if !file.writable {
+        return -12;
+    }
     let offset = file.offset;
     match file.file.write(offset, bytes, deadline()) {
         Ok(n) if n <= len => {

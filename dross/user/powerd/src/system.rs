@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Restart or power off at the end of a session. init finishes applications and
+//! disks first, then sends one request on its private `system` channel; powerd
+//! asks the platform backend (on Apple, the sole SMC owner) for the fixed
+//! sequence. An acknowledgement means the commands were accepted, not that the
+//! machine stopped: init keeps its kernel fallback.
+use crate::restart::{Reply, Request, Route, Status, check_channel, receipt, REQUEST_BYTES, REPLY_BYTES};
+use dross_rt::{Error, Handle, sys};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Restart,
+    PowerOff,
+}
+impl Action {
+    pub const fn route(self) -> Route {
+        match self {
+            Self::Restart => Route::SystemRestart,
+            Self::PowerOff => Route::SystemOff,
+        }
+    }
+    /// The platform backend's route for the same action.
+    pub const fn backend_route(self) -> Route {
+        match self {
+            Self::Restart => Route::Smc,
+            Self::PowerOff => Route::SmcOff,
+        }
+    }
+}
+/// A request from init, with the action its route names.
+pub fn decode(bytes: &[u8], attachments: usize, now: u64) -> Option<(Action, Request)> {
+    [Action::Restart, Action::PowerOff]
+        .into_iter()
+        .find_map(|action| Request::decode(bytes, attachments, action.route(), now).map(|r| (action, r)))
+}
+
+pub trait Backend {
+    fn now(&mut self) -> u64;
+    /// One call to the platform owner within `request.deadline`.
+    fn call(&mut self, action: Action, request: Request) -> Result<Reply, Error>;
+}
+/// One request per boot. Once a request is taken, nothing else is sent.
+#[derive(Default)]
+pub struct Engine {
+    taken: bool,
+}
+impl Engine {
+    pub const fn new() -> Self {
+        Self { taken: false }
+    }
+    pub const fn taken(&self) -> bool {
+        self.taken
+    }
+    pub fn run(&mut self, backend: &mut impl Backend, action: Action, request: Request) -> Status {
+        if self.taken {
+            return Status::Busy;
+        }
+        self.taken = true;
+        let start = backend.now();
+        if start >= request.deadline {
+            return Status::TimedOut;
+        }
+        match backend.call(action, request) {
+            Ok(reply) if reply.epoch == request.epoch => reply.status,
+            Ok(_) => Status::Invalid,
+            Err(Error::TimedOut | Error::ShouldWait) => Status::TimedOut,
+            Err(Error::InvalidArgs) => Status::Invalid,
+            Err(_) => Status::Hardware,
+        }
+    }
+}
+
+pub struct Native {
+    smc: Handle,
+}
+impl Native {
+    pub fn new(smc: Handle) -> Result<Self, Error> {
+        check_channel(smc)?;
+        Ok(Self { smc })
+    }
+}
+impl Backend for Native {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn call(&mut self, action: Action, request: Request) -> Result<Reply, Error> {
+        let route = action.backend_route();
+        sys::channel_write(self.smc, &request.encode(route), &[])?;
+        let mut bytes = [0; REPLY_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let (n, h) = sys::channel_read(self.smc, &mut bytes, &mut handles, request.deadline)?;
+        for handle in &handles[..h] {
+            let _ = sys::close(*handle);
+        }
+        Reply::decode(&bytes[..n], h, route, request, sys::clock()).ok_or(Error::InvalidArgs)
+    }
+}
+
+pub struct Service {
+    control: Option<Handle>,
+    backend: Native,
+    engine: Engine,
+    chosen: Option<Action>,
+}
+impl Service {
+    pub fn new(control: Handle, smc: Handle) -> Result<Self, Error> {
+        check_channel(control)?;
+        Ok(Self { control: Some(control), backend: Native::new(smc)?, engine: Engine::new(), chosen: None })
+    }
+    /// The user's choice from the desktop, which replaces init's configured action.
+    pub fn choose(&mut self, action: Action) {
+        self.chosen = Some(action);
+    }
+    /// After a request, powerd sends nothing more to the platform owner.
+    pub const fn taken(&self) -> bool {
+        self.engine.taken()
+    }
+    pub fn step(&mut self) {
+        let Some(channel) = self.control.filter(|_| !self.taken()) else {
+            return;
+        };
+        let mut bytes = [0; REQUEST_BYTES];
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        let request = match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+            Err(Error::TimedOut | Error::ShouldWait) => return,
+            Ok((n, h)) => {
+                for handle in &handles[..h] {
+                    let _ = sys::close(*handle);
+                }
+                decode(&bytes[..n], h, sys::clock())
+            }
+            Err(_) => None,
+        };
+        let Some((action, request)) = request else {
+            sys::log("powerd: system request invalid or init closed its end");
+            let _ = sys::close(channel);
+            self.control = None;
+            return;
+        };
+        let run = self.chosen.unwrap_or(action);
+        let status = self.engine.run(&mut self.backend, run, request);
+        receipt(format_args!("powerd: {run:?} status={status:?}"));
+        let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.route()), &[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+    struct Model {
+        now: u64,
+        calls: Vec<(Action, Request)>,
+        reply: Result<Reply, Error>,
+    }
+    impl Backend for Model {
+        fn now(&mut self) -> u64 {
+            self.now
+        }
+        fn call(&mut self, action: Action, request: Request) -> Result<Reply, Error> {
+            self.calls.push((action, request));
+            self.reply
+        }
+    }
+    const R: Request = Request { epoch: 9, deadline: 1_000 };
+    fn model(reply: Result<Reply, Error>) -> Model {
+        Model { now: 10, calls: Vec::new(), reply }
+    }
+    #[test]
+    fn routes_select_the_action_and_nothing_else_decodes() {
+        assert_eq!(decode(&R.encode(Route::SystemRestart), 0, 10), Some((Action::Restart, R)));
+        assert_eq!(decode(&R.encode(Route::SystemOff), 0, 10), Some((Action::PowerOff, R)));
+        for route in [Route::Control, Route::Inventory, Route::Smc, Route::SmcOff] {
+            assert_eq!(decode(&R.encode(route), 0, 10), None);
+        }
+        assert_eq!(decode(&R.encode(Route::SystemOff), 1, 10), None);
+        assert_eq!(decode(&R.encode(Route::SystemOff), 0, 1_000), None);
+        assert_eq!(Action::Restart.backend_route(), Route::Smc);
+        assert_eq!(Action::PowerOff.backend_route(), Route::SmcOff);
+    }
+    #[test]
+    fn one_request_reaches_the_backend_and_its_status_returns() {
+        let mut m = model(Ok(Reply { status: Status::CommandAcknowledged, epoch: 9 }));
+        let mut e = Engine::new();
+        assert_eq!(e.run(&mut m, Action::PowerOff, R), Status::CommandAcknowledged);
+        assert_eq!(e.run(&mut m, Action::Restart, R), Status::Busy);
+        assert_eq!(m.calls, [(Action::PowerOff, R)]);
+    }
+    #[test]
+    fn failures_map_to_statuses() {
+        for (reply, status) in [
+            (Ok(Reply { status: Status::Unsupported, epoch: 9 }), Status::Unsupported),
+            (Ok(Reply { status: Status::CommandAcknowledged, epoch: 8 }), Status::Invalid),
+            (Err(Error::TimedOut), Status::TimedOut),
+            (Err(Error::InvalidArgs), Status::Invalid),
+            (Err(Error::PeerClosed), Status::Hardware),
+        ] {
+            assert_eq!(Engine::new().run(&mut model(reply), Action::Restart, R), status);
+        }
+        let mut late = model(Err(Error::TimedOut));
+        late.now = 1_000;
+        assert_eq!(Engine::new().run(&mut late, Action::Restart, R), Status::TimedOut);
+        assert!(late.calls.is_empty());
+    }
+}

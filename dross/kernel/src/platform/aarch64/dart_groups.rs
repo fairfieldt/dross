@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Legacy registration and permanent SIO/PCIe exclusion share one lock. The
+//! operations in this module perform no MMIO, callbacks, or device construction.
+//! The inherited legacy fault handler in dart.rs still holds GROUPS across
+//! MMIO/logging; this module does not change that path.
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool,Ordering};
+use spin::Mutex;
+use dross_abi::Error;
+#[derive(Clone, Copy)]
+pub(super) enum Master { Usb { controller: u64, power: u64 }, Asc { control: u64 }, Admac { power: u64 } }
+pub(super) struct Group {
+    pub(super) master: Master,
+    pub(super) streams: Vec<(u64, u32)>,
+    pub(super) irq: u32,
+    pub(super) busy: AtomicBool,
+    pub(super) failed: AtomicBool,
+}
+pub(super) struct Registry {
+    pub(super) groups: Vec<Arc<Group>>,
+    sio_reserved: bool,
+    pcie_reserved: bool,
+}
+pub(super) static GROUPS: Mutex<Registry> = Mutex::new(Registry {
+    groups: Vec::new(), sio_reserved: false, pcie_reserved: false,
+});
+// Published only by reserve_pcie after exclusion is established under GROUPS.
+// Nothing clears the reservation or permits a later conflicting registration.
+static PCIE_EXCLUSIVE:AtomicBool=AtomicBool::new(false);
+fn conflicts(streams: &[(u64, u32)], irq: u32) -> bool {
+    matches!(irq, 769 | 760) || streams.iter().any(|&(base, _)|
+        base < 0x235008000 && base.saturating_add(0x4000) > 0x235004000)
+}
+pub(crate) fn sio_available() -> bool {
+    let r = GROUPS.lock();
+    !r.groups.iter().any(|g| conflicts(&g.streams, g.irq))
+}
+pub(crate) fn reserve_sio() -> bool {
+    let mut r = GROUPS.lock();
+    if r.groups.iter().any(|g| conflicts(&g.streams, g.irq)) { return false; }
+    r.sio_reserved = true;
+    true
+}
+fn conflicts_pcie(streams: &[(u64, u32)], irq: u32) -> bool {
+    matches!(irq, 781 | 782) || (793..825).contains(&irq) || streams.iter().any(|&(base, _)|
+        base < 0x68100c000 && base.saturating_add(0x4000) > 0x681008000)
+}
+pub(crate) fn pcie_available() -> bool {
+    let r = GROUPS.lock();
+    !r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))
+}
+/// Reservation is permanent; registration and lookup reject every subsequent
+/// conflicting legacy group under this same registry lock. A live cold caller
+/// must not acquire that legacy lock: its ISR also holds it across MMIO.
+pub(crate) fn pcie_reserved_exclusive()->bool{
+    PCIE_EXCLUSIVE.load(Ordering::Acquire)
+}
+pub(crate) fn reserve_pcie() -> bool {
+    let mut r = GROUPS.lock();
+    if r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq)) { return false; }
+    r.pcie_reserved = true;
+    PCIE_EXCLUSIVE.store(true,Ordering::Release);
+    true
+}
+pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> Result<u64, Error> {
+    register_group(Master::Usb { controller, power }, streams.to_vec(), irq)
+}
+pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
+    register_group(Master::Asc { control }, alloc::vec![stream], irq)
+}
+/// ADMAC on the SIO DART. `power` is the sio_adma PMGR word: translation is
+/// installed only while ADMAC is unpowered, so no inherited channel is running.
+pub fn register_admac(power: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
+    register_group(Master::Admac { power }, alloc::vec![stream], irq)
+}
+fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
+    let mut r = GROUPS.lock();
+    if r.sio_reserved && conflicts(&streams, irq) { return Err(Error::AccessDenied); }
+    if r.pcie_reserved && conflicts_pcie(&streams, irq) { return Err(Error::AccessDenied); }
+    if let Some(i) = r.groups.iter().position(|g| g.streams == streams && g.irq == irq) { return Ok(i as u64); }
+    if streams.iter().any(|s| r.groups.iter().any(|g| g.streams.contains(s))) { return Err(Error::Busy); }
+    let index = r.groups.len() as u64;
+    r.groups.push(Arc::new(Group { master, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false) }));
+    Ok(index)
+}
+pub(super) fn lookup(device: u64) -> Result<Arc<Group>, Error> {
+    let r = GROUPS.lock();
+    let group = r.groups.get(device as usize).ok_or(Error::NotFound)?;
+    if r.sio_reserved && conflicts(&group.streams, group.irq) { return Err(Error::AccessDenied); }
+    if r.pcie_reserved && conflicts_pcie(&group.streams, group.irq) { return Err(Error::AccessDenied); }
+    Ok(group.clone())
+}

@@ -30,6 +30,19 @@ fn command_db(fdt: &fdt::Fdt<'_>) -> Option<(Arc<Memory>, u64)> {
     Some((memory,size))
 }
 
+/// What ABL handed over for the display, from the tree only (no display register is read): the panel its DisplayDxe
+/// chose, as ABL's command-line words name it, and the framebuffer the board tree describes.
+fn display_handoff(fdt: &fdt::Fdt<'_>) {
+    let args = fdt.find_node("/chosen").and_then(|c| c.property("bootargs")).map(|p| p.value).unwrap_or(&[]);
+    for word in args.split(|&b| b == b' ' || b == 0).filter(|w| w.starts_with(b"msm_drm.") || w.windows(5).any(|w| w == b"panel")) {
+        crate::println!("qcom-display: abl {}", core::str::from_utf8(&word[..word.len().min(160)]).unwrap_or("?"));
+    }
+    match super::board::framebuffer(fdt) {
+        Some(fb) => crate::println!("qcom-display: framebuffer {}x{} stride {} px at {:#x}, {} bytes", fb.width, fb.height, fb.stride, fb.base, fb.size),
+        None => crate::println!("qcom-display: no framebuffer in the tree"),
+    }
+}
+
 fn compatible(n: &fdt::node::FdtNode<'_, '_>, names: &[&str]) -> bool {
     n.compatible().is_some_and(|c| c.all().any(|s| names.contains(&s)))
 }
@@ -109,6 +122,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     super::qcom_rmtfs::metadata_diagnostic(fdt);
     let Some(root) = fdt.find_node("/") else { return };
     if !compatible(&root, &["qcom,sdm845"]) { return; }
+    display_handoff(fdt);
     let gcc = fdt.all_nodes().find(|n| compatible(n, &["qcom,gcc-sdm845-v2.1", "qcom,gcc-sdm845", "qcom,sdm845-gcc"]));
     let rsc = fdt.all_nodes().find(|n| compatible(n, &["qcom,tcs-drv"])
         && n.property("qcom,drv-id").and_then(|p|p.as_usize()) == Some(2));

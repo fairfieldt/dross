@@ -1,0 +1,306 @@
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -110,7 +110,8 @@
+ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
+ use embedder_traits::{
+     AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
+-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
++    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, InputEventResult,
++    InputStateSnapshot, JSValue,
+     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
+     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
+     NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+@@ -3270,6 +3271,21 @@
+         }
+     }
+ 
++    fn reconcile_input_state_snapshot(
++        &mut self,
++        webview_id: WebViewId,
++        snapshot: InputStateSnapshot,
++    ) -> InputEventResult {
++        if !self.webviews.contains_key(&webview_id) {
++            return InputEventResult::DispatchFailed;
++        }
++        // This is authoritative state, not a key or mouse-button transition.
++        // Do not apply event heuristics or forward anything to Script.
++        self.active_keyboard_modifiers = snapshot.modifiers;
++        self.pressed_mouse_buttons = snapshot.pressed_mouse_buttons;
++        InputEventResult::Consumed
++    }
++
+     fn update_pressed_mouse_buttons(&mut self, event: &MouseButtonEvent) {
+         let Ok(buttons) = MouseButtons::try_from(event.button) else {
+             return;
+@@ -3381,6 +3397,17 @@
+         event: InputEventAndId,
+         hit_test_result: Option<PaintHitTestResult>,
+     ) {
++        if let InputEvent::StateSnapshot(snapshot) = &event.event {
++            let result = self.reconcile_input_state_snapshot(webview_id, *snapshot);
++            self.constellation_to_embedder_proxy.send(
++                ConstellationToEmbedderMsg::InputEventsHandled(
++                    webview_id,
++                    vec![InputEventOutcome { id: event.id, result }],
++                ),
++            );
++            return;
++        }
++
+         if let InputEvent::MouseButton(event) = &event.event {
+             self.update_pressed_mouse_buttons(event);
+         }
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -106,6 +106,7 @@
+                 InputEvent::MouseLeftViewport(..) => target_variant!("MouseLeftViewport"),
+                 InputEvent::Touch(..) => target_variant!("Touch"),
+                 InputEvent::Wheel(..) => target_variant!("Wheel"),
++                InputEvent::StateSnapshot(..) => target_variant!("StateSnapshot"),
+             }
+         }
+     }
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -426,6 +426,9 @@
+                     self.handle_keyboard_event(cx, keyboard_event)
+                 },
+                 InputEvent::Ime(ime_event) => self.handle_ime_event(cx, ime_event),
++                // State-only messages are consumed by the Constellation. Even
++                // an unexpected delivery must never become a document event.
++                InputEvent::StateSnapshot(_) => InputEventResult::DispatchFailed,
+                 #[cfg(feature = "gamepad")]
+                 InputEvent::Gamepad(gamepad_event) => {
+                     self.handle_gamepad_event(gamepad_event);
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -13,7 +13,7 @@
+ use dpi::PhysicalSize;
+ use embedder_traits::{
+     ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
+-    InputEvent, InputEventAndId, InputEventId, InputMethodRequest, JSValue, JavaScriptEvaluationError, LoadStatus,
++    InputEvent, InputEventAndId, InputEventId, InputMethodRequest, InputStateSnapshot, JSValue, JavaScriptEvaluationError, LoadStatus,
+     MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
+     Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+ };
+@@ -654,8 +654,9 @@
+         let webview_id = self.id();
+         let servo = &self.inner().servo;
+ 
+-        // Events with a `point` first go to `Paint` for hit testing.
+-        if event.event.point().is_some() {
++        // Point events use Paint for hit testing. State snapshots use the same
++        // forwarding path but have no point, so they never require a hit test.
++        if event.event.point().is_some() || matches!(&event.event, InputEvent::StateSnapshot(_)) {
+             if !servo.paint().notify_input_event(self.id(), event) {
+                 servo.add_pending_handled_input_event(PendingHandledInputEvent {
+                     event_id,
+@@ -672,6 +673,23 @@
+         }
+ 
+         event_id
++    }
++
++    /// Reconcile modifier and mouse-button state without dispatching DOM input,
++    /// changing focus, or granting user activation.
++    ///
++    /// Call this in input order on the embedding thread. Paint forwards the
++    /// snapshot immediately to the same Constellation queue used by keyboard
++    /// events, so it replaces state after preceding sends and before later
++    /// sends. This orders Constellation state; it does not wait for preceding
++    /// document event handlers to finish.
++    ///
++    /// The normal [`WebViewDelegate::notify_input_event_handled`] callback reports
++    /// [`crate::InputEventResult::Consumed`] when the WebView was still known and
++    /// Servo's state was reconciled, or [`crate::InputEventResult::DispatchFailed`]
++    /// if it could not be dispatched. No pending document input event is created.
++    pub fn notify_input_state(&self, snapshot: InputStateSnapshot) -> InputEventId {
++        self.notify_input_event(InputEvent::StateSnapshot(snapshot))
+     }
+ 
+     /// Notify this [`WebView`] about a media session event (e.g. play, pause, next track).
+--- a/components/shared/embedder/input_events.rs
++++ b/components/shared/embedder/input_events.rs
+@@ -6,6 +6,7 @@
+ 
+ use bitflags::bitflags;
+ use keyboard_types::{Code, CompositionEvent, Key, KeyState, Location, Modifiers};
++use malloc_size_of::malloc_size_of_is_0;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ 
+@@ -61,6 +62,8 @@
+     MouseMove(MouseMoveEvent),
+     Touch(TouchEvent),
+     Wheel(WheelEvent),
++    /// Reconcile authoritative state without dispatching a document event.
++    StateSnapshot(InputStateSnapshot),
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -76,6 +79,71 @@
+             id: InputEventId::new(),
+         }
+     }
++}
++
++bitflags! {
++    #[derive(Clone, Copy, Default, Debug, Deserialize, Eq, PartialEq, Serialize)]
++    /// <https://w3c.github.io/pointerevents/#dom-mouseevent-buttons>
++    pub struct MouseButtons: u16 {
++        /// > 1 MUST indicate the primary button of the device (in general, the left
++        /// > button or the only button on single-button devices, used to activate a user
++        /// > interface control or select text).
++        const Primary = 1;
++        /// > 2 MUST indicate the secondary button (in general, the right button, often
++        /// > used to display a context menu), if present.
++        const Secondary = 2;
++        /// > 4 MUST indicate the auxiliary button (in general, the middle button, often
++        /// > combined with a mouse wheel).
++        const Auxiliary = 4;
++        /// The 'back' button:
++        ///
++        /// > Some pointing devices provide or simulate more buttons. To represent such
++        /// > buttons, the value MUST be doubled for each successive button (in the binary
++        /// > series 8, 16, 32, ... ).
++        const Back = 8;
++        /// The 'forward' button:
++        ///
++        /// > Some pointing devices provide or simulate more buttons. To represent such
++        /// > buttons, the value MUST be doubled for each successive button (in the binary
++        /// > series 8, 16, 32, ... ).
++        const Forward = 16;
++    }
++}
++
++impl MouseButtons {
++    /// Returns whether exactly one button is pressed.
++    pub fn exactly_one_button_pressed(&self) -> bool {
++        // Exactly one button is pressed iff mouse_button_state is a power of 2
++        !self.is_empty() && (self.bits() & (self.bits() - 1)) == 0
++    }
++}
++
++malloc_size_of_is_0!(MouseButtons);
++
++impl TryFrom<MouseButton> for MouseButtons {
++    type Error = ();
++
++    fn try_from(button: MouseButton) -> Result<Self, Self::Error> {
++        match button {
++            MouseButton::Primary => Ok(Self::Primary),
++            MouseButton::Secondary => Ok(Self::Secondary),
++            MouseButton::Auxiliary => Ok(Self::Auxiliary),
++            MouseButton::Back => Ok(Self::Back),
++            MouseButton::Forward => Ok(Self::Forward),
++            MouseButton::None | MouseButton::Other(_) => Err(()),
++        }
++    }
++}
++
++/// Authoritative seat state, independent of a document's owned input gestures.
++///
++/// Applying a snapshot neither dispatches DOM input nor grants user activation.
++#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
++pub struct InputStateSnapshot {
++    /// Current modifier keys and lock states, after preceding input transitions.
++    pub modifiers: Modifiers,
++    /// Currently pressed supported mouse buttons.
++    pub pressed_mouse_buttons: MouseButtons,
+ }
+ 
+ /// A direction for an [`EditingAction`].
+@@ -143,6 +211,7 @@
+             InputEvent::MouseLeftViewport(_) => None,
+             InputEvent::Touch(event) => Some(event.point),
+             InputEvent::Wheel(event) => Some(event.point),
++            InputEvent::StateSnapshot(_) => None,
+         }
+     }
+ }
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -13,20 +13,18 @@
+ use std::fmt;
+ 
+ use accesskit::ActionRequest;
+-use bitflags::bitflags;
+ use crossbeam_channel::RecvTimeoutError;
+ #[cfg(feature = "devtools")]
+ use devtools_traits::ScriptToDevtoolsControlMsg;
+ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
+ use embedder_traits::{
+     EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
+-    JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
++    JavaScriptEvaluationId, MediaSessionActionType, PaintHitTestResult,
+     ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
+ };
+ use euclid::{Scale, Size2D};
+ use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
+ use keyboard_types::Modifiers;
+-use malloc_size_of::malloc_size_of_is_0;
+ use malloc_size_of_derive::MallocSizeOf;
+ use media::WindowGLContext;
+ use net_traits::ResourceThreads;
+@@ -377,59 +375,8 @@
+     Pending,
+ }
+ 
+-bitflags! {
+-    #[derive(Clone, Copy, Default, Debug, Deserialize, Eq, PartialEq, Serialize)]
+-    /// <https://w3c.github.io/pointerevents/#dom-mouseevent-buttons>
+-    pub struct MouseButtons: u16 {
+-        /// > 1 MUST indicate the primary button of the device (in general, the left
+-        /// > button or the only button on single-button devices, used to activate a user
+-        /// > interface control or select text).
+-        const Primary = 1;
+-        /// > 2 MUST indicate the secondary button (in general, the right button, often
+-        /// > used to display a context menu), if present.
+-        const Secondary = 2;
+-        /// > 4 MUST indicate the auxiliary button (in general, the middle button, often
+-        /// > combined with a mouse wheel).
+-        const Auxiliary = 4;
+-        /// The 'back' button:
+-        ///
+-        /// > Some pointing devices provide or simulate more buttons. To represent such
+-        /// > buttons, the value MUST be doubled for each successive button (in the binary
+-        /// > series 8, 16, 32, ... ).
+-        const Back = 8;
+-        /// The 'forward' button:
+-        ///
+-        /// > Some pointing devices provide or simulate more buttons. To represent such
+-        /// > buttons, the value MUST be doubled for each successive button (in the binary
+-        /// > series 8, 16, 32, ... ).
+-        const Forward = 16;
+-    }
+-}
+-
+-impl MouseButtons {
+-    /// Returns whether exactly one button is pressed.
+-    pub fn exactly_one_button_pressed(&self) -> bool {
+-        // Exactly one button is pressed iff mouse_button_state is a power of 2
+-        !self.is_empty() && (self.bits() & (self.bits() - 1)) == 0
+-    }
+-}
+-
+-malloc_size_of_is_0!(MouseButtons);
+-
+-impl TryFrom<MouseButton> for MouseButtons {
+-    type Error = ();
+-
+-    fn try_from(button: MouseButton) -> Result<Self, Self::Error> {
+-        match button {
+-            MouseButton::Primary => Ok(Self::Primary),
+-            MouseButton::Secondary => Ok(Self::Secondary),
+-            MouseButton::Auxiliary => Ok(Self::Auxiliary),
+-            MouseButton::Back => Ok(Self::Back),
+-            MouseButton::Forward => Ok(Self::Forward),
+-            MouseButton::None | MouseButton::Other(_) => Err(()),
+-        }
+-    }
+-}
++// Preserve the established script-traits path for the canonical public bitset.
++pub use embedder_traits::input_events::MouseButtons;
+ 
+ /// Input events from the embedder that are sent via the `Constellation`` to the `ScriptThread`.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]

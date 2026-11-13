@@ -292,3 +292,90 @@ mod tests {
         }
     }
 }
+
+impl apple_audio::feedback::Model for ProtectionModel {
+    fn decide(
+        &mut self,
+        now: u64,
+        stamp: FeedbackStamp,
+        samples: &[i16],
+    ) -> Result<ModelDecision, apple_audio::feedback::Error> {
+        ProtectionModel::decide(self, now, stamp, samples)
+            .map_err(|_| apple_audio::feedback::Error::Model)
+    }
+}
+
+/// Supervisor-provisioned private service; modeled time only. No hardware
+/// feedback stamp source or independent timer implementation is admitted.
+pub fn modeled_service(
+    config: OwnerConfig,
+    epoch: u64,
+    origin_ns: u64,
+) -> Result<apple_audio::feedback::service::Service<ProtectionModel>, apple_audio::feedback::Error>
+{
+    let session = apple_audio::feedback::ModeledEpoch::new(epoch, origin_ns, config)?;
+    let model = ProtectionModel::j413(config, epoch, origin_ns)
+        .map_err(|_| apple_audio::feedback::Error::Model)?;
+    Ok(apple_audio::feedback::service::Service::modeled(
+        session, model,
+    ))
+}
+
+#[cfg(target_os = "dross")]
+pub fn qualify_ipc() {
+    apple_audio::feedback::tests::qualify_native(|config, epoch, origin| {
+        ProtectionModel::j413(config, epoch, origin).unwrap()
+    });
+    println!(
+        "Audio feedback IPC: private channel, immutable RAM copy, RO and derived write denial, correlated Asahi decision, disconnect PASS; modeled timing only"
+    );
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+    use apple_audio::{
+        feedback::{ModeledEpoch, client::Client},
+        periods::{BACKING_BYTES, Fifo, Layout},
+    };
+    struct Ram {
+        read: usize,
+    }
+    impl Fifo for Ram {
+        fn descriptor_ring(&mut self) -> Result<u32, ()> {
+            Ok(0x100)
+        }
+        fn write_descriptor_word(&mut self, _: u32) -> Result<(), ()> {
+            Ok(())
+        }
+        fn report_ring(&mut self) -> Result<u32, ()> {
+            Ok(if self.read == 0 { 1 } else { 0x100 })
+        }
+        fn read_report_word(&mut self) -> Result<u32, ()> {
+            self.read += 1;
+            Ok(0)
+        }
+    }
+    #[test]
+    fn actual_model_over_private_bridge_keeps_stamp_and_gain_units() {
+        let config = OwnerConfig::j413_48k([1850; 4], [-10000; 4]).unwrap();
+        let epoch = ModeledEpoch::new(11, 0, config).unwrap();
+        let mut client =
+            Client::modeled(epoch, Layout::new(16384, BACKING_BYTES).unwrap()).unwrap();
+        let mut ram = Ram { read: 0 };
+        let now = 85_333_333;
+        client.publish_one(&mut ram, now).unwrap();
+        for chunk in 0..32 {
+            client.chunk(chunk * 128, &vec![0; 128 * 8], now).unwrap();
+        }
+        let request = client.prepare(&mut ram, now).unwrap();
+        let mut service = modeled_service(config, 11, 0).unwrap();
+        let reply = service
+            .process(&request.encode(), 1, client.samples(), || now)
+            .unwrap();
+        let decision = client.accept(&reply, 0, now).unwrap().0;
+        assert_eq!(decision.stamp.amp_gain_mb, [1850; 4]);
+        assert_eq!((decision.stamp.epoch, decision.stamp.sequence), (11, 1));
+        assert!(decision.attenuation_mb.iter().all(|v| *v < 0));
+    }
+}

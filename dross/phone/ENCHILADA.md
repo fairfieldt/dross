@@ -123,7 +123,7 @@ The actual FDT selects `qcom,sdm845-pinctrl-v2`. In the exact matching R11
 source, GPIO88 and 125 are EAST at 0x03558000 and 0x0357d000, respectively.
 
 The first cold probe used the wrong GPIO88 tile and stopped at its VIO latch
-readback (`touch-cold-1/`). A deferred SError followed on return from syscall120;
+readback (`touch-cold-1/`). A deferred SError followed on return from `PLATFORM_POWER_ACQUIRE` (then syscall 120);
 no PDT or sensor identity was read. Authorized Android ADB returned after 22.45 seconds.
 The source mismatch was found before a retry. Corrected source/oracles and a
 read-only inventory of all five v2 pin pages passed (`touch-v2-telemetry-1/`):

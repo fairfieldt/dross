@@ -1,0 +1,63 @@
+use super::*;
+use crate::tests::{make,memory,io_counts,disable_power};
+use crate::policy::{Phase,GRANULE};
+use ::core::sync::atomic::Ordering;
+fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
+ let(e,d,a,_)=make();(Box::leak(Box::new(Group::new(e))),Process::new(a),d)
+}
+#[test]fn event_before_publication_refuses_forever_without_device_read(){
+ let(g,p,d)=setup();g.fault();assert!(matches!(View::create(g,&p,SCOPE),Err(Error::AccessDenied)));
+ assert_eq!(io_counts(&d),(0,0));assert_eq!(p.account.stats()[0],0);
+ let q=Process::new(p.account.clone());assert!(matches!(View::create(g,&q,SCOPE),Err(Error::Busy)));
+}
+#[test]fn process_already_dying_never_publishes_or_touches_device(){
+ let(g,p,d)=setup();p.dying.store(true,Ordering::Release);
+ assert!(matches!(View::create(g,&p,SCOPE),Err(Error::AccessDenied)));assert!(g.owner.get().is_none());assert_eq!(io_counts(&d),(0,0));
+}
+#[test]fn exact_owner_cannot_be_replaced_or_poisoned_by_foreign_close(){
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let q=Process::new(p.account.clone());
+ let before=io_counts(&d);v.close_for(&q);g.process_dying(&q);
+ assert_eq!(v.authorize(&p),Ok(()));assert_eq!(v.authorize(&q),Err(Error::AccessDenied));assert_eq!(io_counts(&d),before);
+ assert!(matches!(View::create(g,&q,SCOPE),Err(Error::Busy)));v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+}
+#[test]fn callback_after_final_success_under_gate_repairs_before_return(){
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ let result=g.run(&v.lease,|e|{
+  e.map(&v.lease,m,0,GRANULE,GRANULE,3)?;let before=io_counts(&d);
+  g.process_dying(&p); // Same-thread reentrant callback sees held Gate.
+  assert_eq!(io_counts(&d),before);Ok(())
+ });
+ assert_eq!(result,Err(Error::AccessDenied));assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+}
+#[test]fn exact_handle_close_and_process_death_preserve_custody_without_restart(){
+ for via_death in [false,true]{let(g,p,_)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+  v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();let credits=p.account.stats()[0];
+  if via_death{p.dying.store(true,Ordering::Release);g.process_dying(&p)}else{v.close_for(&p)}
+  drop(v);assert_eq!(p.account.stats()[0],credits);assert!(weak.upgrade().is_some());assert_eq!(g.engine.lock().phase(),Phase::Sealed);
+  let q=Process::new(p.account.clone());assert!(matches!(View::create(g,&q,SCOPE),Err(Error::Busy)));
+ }
+}
+#[test]fn off_clock_fault_latches_without_dart_store_and_never_reopens(){
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();disable_power(&d);let(_,writes)=io_counts(&d);g.fault();
+ assert_eq!(io_counts(&d).1,writes);assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert_eq!(v.authorize(&p),Err(Error::AccessDenied));
+}
+#[test]fn permanent_process_dying_publication_excludes_actual_claim_method(){
+ let(g,p,d)=setup();let threads=p.threads.lock();
+ let q=p.clone();let worker=std::thread::spawn(move||View::create(g,&q,SCOPE).map(|_|()));
+ p.dying.store(true,Ordering::Release);drop(threads);
+ assert_eq!(worker.join().unwrap(),Err(Error::AccessDenied));assert_eq!(io_counts(&d),(0,0));assert!(g.owner.get().is_none());
+}
+#[test]fn diagnostic_reporter_runs_after_engine_unlock_without_device_rereads(){let(g,p,d)=setup();let _v=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);g.report(|trace|{assert!(g.engine.try_lock().is_some());assert!(trace.first.is_none());});assert_eq!(io_counts(&d),before);}
+
+#[test]fn rejected_owner_diagnostic_never_waits_for_same_context_engine(){
+ let(g,p,d)=setup();let _view=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);let(tx,rx)=std::sync::mpsc::channel();
+ let worker=std::thread::spawn(move||{let _held=g.engine.lock();
+  for(device,expected)in[(SCOPE,Error::Busy),(0,Error::NotFound)]{
+   let(error,trace)=View::create_diagnosed(g,&p,device).err().unwrap();assert_eq!(error,expected);let first=trace.first.unwrap();assert_eq!((first.stage,first.rule),(crate::trace::Stage::Owner,crate::trace::Rule::Unavailable));assert!(!first.values);
+  }
+  p.dying.store(true,Ordering::Release);let(error,trace)=View::create_diagnosed(g,&p,SCOPE).err().unwrap();assert_eq!(error,Error::AccessDenied);assert_eq!(trace.first.unwrap().rule,crate::trace::Rule::Unavailable);
+  g.report(|t|assert_eq!(t.first.unwrap().rule,crate::trace::Rule::Unavailable));assert_eq!(io_counts(&d),before);tx.send(()).unwrap();
+ });
+ // A deliberately blocking-report control must fail promptly, not hang Cargo.
+ rx.recv_timeout(std::time::Duration::from_millis(500)).expect("diagnostic waited for its own Engine Gate");worker.join().unwrap();
+}

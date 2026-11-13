@@ -20,7 +20,7 @@ pub enum Fault {
     ReadOnly,
 }
 
-/// The native implementation is restricted to the nine validated offsets.
+/// The native implementation is restricted to the twelve validated offsets.
 /// Tests inject delayed transitions, I/O failures and clock progression.
 pub trait Registers {
     fn now(&mut self) -> u64;
@@ -147,6 +147,35 @@ impl<R: Registers> Engine<R> {
             }
         }
         selected.ok_or(Fault::Hardware)
+    }
+
+    /// Sticky retention after a private transaction or its reply path fails.
+    pub fn retain_muted_failure(&mut self) {
+        self.poisoned = true;
+    }
+
+    /// One synchronous operation inside the sole owner event loop. Existing
+    /// Audio/Wifi/Observe wires cannot select this path or these registers.
+    pub fn muted_probe(
+        &mut self,
+        plan: &mut admac_muted_plan::Plan,
+        guards: &mut impl crate::muted::Guards,
+        deadline: u64,
+    ) -> Result<[u32; 2], admac_muted_plan::Fault> {
+        if self.poisoned {
+            return Err(admac_muted_plan::Fault::Closed);
+        }
+        let result = plan.run_until(
+            &mut crate::muted::Adapter {
+                registers: &mut self.registers,
+                guards,
+            },
+            deadline,
+        );
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 
     #[cfg(test)]

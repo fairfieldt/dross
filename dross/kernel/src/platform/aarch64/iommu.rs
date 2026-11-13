@@ -5,7 +5,11 @@ mod dart;
 mod smmu;
 use crate::memory::Memory;
 use alloc::sync::Arc;
-pub use dart::{register, register_asc};
+pub use dart::{register, register_admac, register_asc};
+pub(crate) use dart::{
+    pcie_available, pcie_process_dying, pcie_reserved_exclusive, pcie_resources, reserve_pcie, reserve_sio,
+    sio_available,
+};
 use dross_abi::Error;
 pub use smmu::{
     Domain as SmmuDomain, PlatformPowerProfile, UfsScope, apps_inventory_report, apps_stream_matches, register_adreno,
@@ -43,11 +47,24 @@ impl Domain {
     pub fn new() -> Result<Self, Error> {
         dart::Domain::new().map(Self::Dart)
     }
-    pub fn new_platform(id: u64) -> Result<Self, Error> {
+    /// SMMU IDs (bit63) make a Qualcomm bank; anything else goes to the DART side, which also
+    /// owns the retained PCIe scope.
+    pub fn new_platform_for(p: &Arc<crate::process::Process>, id: u64) -> Result<Self, Error> {
         if id & SMMU != 0 {
             smmu::Domain::new_platform(id & !SMMU).map(Self::Smmu)
         } else {
-            dart::Domain::new_platform(id).map(Self::Dart)
+            dart::Domain::new_platform_for(p, id).map(Self::Dart)
+        }
+    }
+    pub fn retained_pcie(&self) -> bool {
+        match self {
+            Self::Dart(d) => d.retained_pcie(),
+            Self::Smmu(_) => false,
+        }
+    }
+    pub fn close_for(&self, p: &crate::process::Process) {
+        if let Self::Dart(d) = self {
+            d.close_for(p)
         }
     }
     pub fn attach(&self, bdf: u16) -> Result<(), Error> {
@@ -56,8 +73,9 @@ impl Domain {
             Self::Smmu(d) => d.attach(bdf),
         }
     }
-    pub fn map(
+    pub fn map_for(
         &self,
+        p: &crate::process::Process,
         memory: Arc<Memory>,
         offset: u64,
         len: u64,
@@ -65,7 +83,7 @@ impl Domain {
         flags: u64,
     ) -> Result<(), Error> {
         match self {
-            Self::Dart(d) => d.map(memory, offset, len, iova, flags),
+            Self::Dart(d) => d.map_for(p, memory, offset, len, iova, flags),
             Self::Smmu(d) => d.map(memory, offset, len, iova, flags),
         }
     }

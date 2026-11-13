@@ -8,6 +8,10 @@ pub mod personality;
 pub mod pm;
 pub mod task;
 pub mod io;
+pub mod audio_cutoff;
+pub mod sio_admac_deny;
+pub mod sio_admac_guard;
+pub mod pcie_cold_deny;
 pub mod touch;
 pub mod pmic;
 
@@ -15,27 +19,34 @@ pub mod pmic;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    pub const SIO_ADMAC_GUARD:u64=123;
+    /// Fixed typed initial-boot SIO SID2 deny transaction; see sio_admac_deny.
+    pub const SIO_ADMAC_DENY:u64=118;
+    /// Exact trusted all-stream PCIe deny-only factory; no Domain/MAP.
+    pub const PCIE_COLD_DENY:u64=122;
+    /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
+    pub const AUDIO_CUTOFF:u64=117;
     /// (PAS13 authority, immutable OEM ELF Memory READ, 0, 0, 0, 0).
     /// Fixed GPU ZAP authentication; no caller-selected physical address or SMC.
-    pub const AUTHENTICATE_ZAP: u64 = 118;
+    pub const AUTHENTICATE_ZAP: u64 = 149;
     /// (mutable owned RAM Memory WRITE, offset, length, dma::sync operation, 0, 0).
     /// Synchronize cache-line-isolated DMA backing to/from the point of coherency.
     /// Does not allocate, expose physical addresses, or grant device access.
-    pub const DMA_CACHE_SYNC: u64 = 117;
+    pub const DMA_CACHE_SYNC: u64 = 148;
     /// Private Normal-NC RAM; requires a writable platform DMA domain. No physical address is returned.
-    pub const DMA_MEMORY_NC_CREATE: u64 = 119;
+    pub const DMA_MEMORY_NC_CREATE: u64 = 150;
     /// (exact PlatformPower authority WRITE,0,0,0,0,0) -> opaque current-process/epoch lease.
     /// The kernel retains actual acknowledged owners until reset; no raw votes or physical addresses.
-    pub const PLATFORM_POWER_ACQUIRE: u64 = 120;
+    pub const PLATFORM_POWER_ACQUIRE: u64 = 151;
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.
-    pub const GPU_GX_CONTROL:u64=121;
+    pub const GPU_GX_CONTROL:u64=152;
     /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
     /// Status only; the authenticated session remains kernel-owned until reset.
-    pub const MSS_START: u64 = 122;
+    pub const MSS_START: u64 = 153;
     /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE, sealedBacking READ|WRITE,0,0,0) -> session.
     /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
-    pub const WLFW_DISCOVER:u64=123;
+    pub const WLFW_DISCOVER:u64=154;
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
@@ -97,7 +108,7 @@ pub mod sys {
     /// attached in polled FIFO mode. Word: bits 7:0 the clock path letter,
     /// bit 8 pins were not stock, bit 9 engine idle with UART firmware,
     /// bit 10 inventory passed, bit 11 attached. No register, divider, rate
-    /// or pin operand. Numbers 137-140 are provisional.
+    /// or pin operand.
     pub const UART_ATTACH: u64 = 137;
     /// (lease, state, loopback,0,0,0) -> divider. One fixed line state: 0 2400
     /// baud and 1 115200 baud with CTS ignored and RTS held not-ready, 2 115200
@@ -134,11 +145,10 @@ pub mod sys {
     pub const USB_SESSION_STEP: u64 = 147;
     /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
     /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
-    /// address range and the kernel's fixed read table. Number provisional: #2020 assigns it at merge.
+    /// address range and the kernel's fixed read table.
     pub const PMIC: u64 = 145;
     /// (exact PmicControl resource WRITE, operation, a, b, 0, 0) -> value; operations in `pmic::control`.
     /// Named PMIC and pin control (key interrupts, vibration); no register address or value operand.
-    /// Number provisional: #2020 assigns it at merge.
     pub const PMIC_CONTROL: u64 = 146;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
@@ -264,7 +274,8 @@ pub mod sys {
     pub const MEMORY_TOTAL: u64 = 111;
     pub const MEM_SIZE: u64 = 28;
     pub const PROCESS_WAIT: u64 = 29;
-    /// (system resource, code): ends a QEMU run (0: success); halts on hardware for now. The Unix server's disks finish first.
+    /// (system resource, code, prepare): ends a QEMU run (0: success); halts on hardware for now. The Unix server's disks
+    /// finish first. With prepare 1 the disks finish and the call returns, before a platform service powers off.
     pub const SYSTEM_EXIT: u64 = 30;
     /// (image, argv, argv_len, envp, envp_len, bootstrap): starts a static Linux executable (argv and envp are
     /// NUL-separated strings); `bootstrap` (moved, 0 for none) becomes its native handle 1.
@@ -338,6 +349,18 @@ pub mod sys {
     /// (channel): how many messages the other end has read, ever, in the high 32 bits, wrapping, and how many of
     /// this end's wait for it, in the low 32. A writer can then hold back what would only go stale in the queue.
     pub const CHANNEL_PROGRESS: u64 = 112;
+    /// (operation, address, length, flags): current-address-space VM controls.
+    /// RESERVE creates sparse private anonymous VA without replacement; DECOMMIT
+    /// accepts only ranges derived from these reservations. SYNC_ICACHE validates
+    /// current executable bytes; SYNC_EXECUTION waits for the bounded CPU barrier.
+    /// No process authority is returned.
+    pub const VM_CONTROL: u64 = 119;
+    /// (&mut [low, high]): exact current native main/THREAD_START stack bounds, high exclusive.
+    /// Caller-supplied stacks without registered bounds return NotSupported.
+    pub const THREAD_STACK_BOUNDS: u64 = 120;
+    /// (&task::NativeSpawn,80): native ELF launch with supervisor installed before its first thread runs.
+    /// Bootstrap moves only on success; image/account/endpoint are borrowed.
+    pub const SPAWN_NATIVE_SUPERVISED: u64 = 121;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     /// Controllers without per-CPU routing accept CPU 0 for the controller's default routing.
     pub const IRQ_BIND: u64 = 102;

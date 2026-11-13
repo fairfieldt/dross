@@ -340,3 +340,39 @@ fn undo_is_offered_only_when_theres_something_to_undo() {
     settle(&mut ui, &mut app);
     assert!(!undo_line(&mut ui).enabled);
 }
+
+#[path = "../src/acceptance.rs"]
+mod acceptance;
+
+#[test]
+fn acceptance_drives_prompts_and_reopens_in_a_fresh_app() {
+    let mut disk = std::collections::BTreeMap::new();
+    for cycle in 0..8 {
+        let path = format!("notepadcheck-model/cycle-{cycle}.txt");
+        let text = format!("unique model cycle {cycle}\nreadback\n");
+        let mut io = |request| match request {
+            Request::Save(path, text) => { disk.insert(path, text); Ok(None) }
+            Request::Open(path) => Ok(disk.get(&path).cloned()),
+        };
+        {
+            let (mut ui, mut app) = opened();
+            acceptance::save(&mut ui, &mut app, &path, &text, &mut io).unwrap();
+        }
+        let (mut ui, mut app) = opened();
+        acceptance::open(&mut ui, &mut app, &path, &text, &mut io).unwrap();
+    }
+    assert_eq!(disk.len(), 8);
+}
+
+#[test]
+fn acceptance_rejects_denied_save_missing_stale_and_corrupted_readback() {
+    let (mut ui, mut app) = opened();
+    let mut denied = |_| Err(Failure::Other("denied".into()));
+    assert_eq!(acceptance::save(&mut ui, &mut app, "scope/note.txt", "new", &mut denied), Err("save IO"));
+    assert!(app.is_changed());
+    for reply in [None, Some("stale".into()), Some("neX".into())] {
+        let (mut ui, mut app) = opened();
+        let mut io = |_| Ok(reply.clone());
+        assert!(acceptance::open(&mut ui, &mut app, "scope/note.txt", "new", &mut io).is_err());
+    }
+}

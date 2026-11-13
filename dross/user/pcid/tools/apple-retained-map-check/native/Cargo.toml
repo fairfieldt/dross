@@ -1,0 +1,15 @@
+[package]
+name="apple-retained-map-cpucheck"
+version="0.1.0"
+edition="2024"
+license="GPL-2.0-or-later"
+publish=false
+[workspace]
+[dependencies]
+pcid={path="../../..",default-features=false}
+dross-rt={path="../../../../rt"}
+dross-abi={path="../../../../../abi"}
+apple-pmgr={path="../../../../apple-pmgr",default-features=false}
+[profile.release]
+panic="abort"
+debug="line-tables-only"

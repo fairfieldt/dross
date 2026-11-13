@@ -215,7 +215,7 @@ pub fn user_noncached_leaf(phys: u64, flags: u64) -> u64 {
 pub fn user_leaf(phys: u64, flags: u64, uncached: bool, display: bool) -> u64 {
     // Inherited scanout is normal non-cacheable memory, matching the kernel console's alias.
     let attributes = if uncached {
-        (if phys >= DEVICE_MAP_BYTES { ATTR_DEVICE_NONPOSTED } else { ATTR_DEVICE }) | UXN
+        (if phys >= DEVICE_MAP_BYTES && !crate::board::posted_mmio(phys) { ATTR_DEVICE_NONPOSTED } else { ATTR_DEVICE }) | UXN
     } else if display { ATTR_NONCACHED | UXN } else { SHAREABLE };
     phys | VALID
         | TABLE

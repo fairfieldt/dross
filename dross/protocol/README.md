@@ -84,6 +84,9 @@ one fresh server endpoint. The provider acknowledges the same request ID with an
 application status (`i32`) and no handles. Only a successful acknowledgment
 releases the client endpoint to the requester. Replacement affects future
 connections; already delivered endpoints continue to identify the old instance.
+An OFFER rejection with `STATUS_LIMIT` reaches CONNECT unchanged, so callers can
+observe admission exhaustion without replacing a healthy provider. Other
+nonzero provider statuses retain the directory's `STATUS_UNAVAILABLE` result.
 
 The Rust directory client has one outstanding call and one reader. IDs increase
 for the lifetime of its fresh connection. `NotSent` means no request was queued;
@@ -102,6 +105,41 @@ transmit an operation deadline. The broker independently expires pending handoff
 after two seconds and retires an unresponsive provider control connection. Closing
 a client ends its observation and releases its retained client endpoint; it does
 not retract an OFFER already delivered to a provider.
+
+## Native filesystem coordination
+
+FILES and FILE major version 1 retain the existing operations. Additive FILES
+ordinal 9 is `REMOVE_TREE`; FILE ordinals 7–10 are `SET_LOCKS`, `HAS_CONFLICT`,
+`SHARED_REGION` and `RELEASE_SHARED`. Requests use the existing absolute monotonic
+deadline prefix. Filesystem result codes remain a separate positive code domain:
+`BUSY=11` and `TIMED_OUT=12` extend that domain.
+
+`SET_LOCKS`/`HAS_CONFLICT` carry domain (`u32`: file 0, shared index 1), range count
+(`u32`, at most 32), then records of offset (`u64`), nonzero checked length
+(`u64`), mode (`u32`: shared 1, exclusive 2) and reserved zero (`u32`). Ranges in
+one set may not overlap. SET replaces the requesting open owner's entire domain
+set atomically; failure leaves its prior locks intact. Empty SET unlocks. Query
+returns a `u32` boolean for foreign overlap and conveys no acquisition authority.
+Index locks require a prior generation attachment, even if no page existed.
+
+`SHARED_REGION` carries region index, fixed region size, extend boolean and
+reserved zero (four `u32`s). Success returns generation (`u64`), writable boolean
+and reserved zero (two `u32`s), plus exactly one actual Memory attachment of the
+requested size. The Memory capability enforces read-only versus read/write;
+mapping it creates no Rust references to shared bytes. Missing page returns
+filesystem `NOT_FOUND`; readonly first attach can return `DENIED` with an empty
+coordination lease retained. Callers must call RELEASE_SHARED even after those
+results. Only explicit `open_flags::SHARED_WRITE=32`, admitted by a writable
+Directory, can allocate or write actual index pages. A readonly data file may
+carry that separate index authority when explicitly requested.
+
+RELEASE_SHARED has no payload, drops the owner's index locks/attachment and
+leaves its file locks intact. Final peer close releases both. All pages remain
+in the same generation while any owner is attached; last departure retires the
+whole group, so stale mappings cannot alias a new zeroed generation. REMOVE_TREE
+carries a relative path and returns no success payload; root deletion, traversal
+through a link, expired deadlines and resource limits fail explicitly. Limits
+and actual lifecycle semantics are documented in [fsd](../user/fsd/README.md).
 
 ## Native networking
 

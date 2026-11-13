@@ -36,8 +36,8 @@ const CORE_READY_STATUS: u32 = 1 << 0;
 /// The longest init sequence taken from the tree: the stock one has 18 writes.
 pub const MAX_WRITES: usize = 32;
 
-/// `qcom,qusb-phy-init-seq` of the handed tree, as (offset, value) writes in order. The kernel admits only the two sequences
-/// read in the stock trees and publishes the one this boot's tree holds (`qcom-usb-phy-seq`).
+/// `qcom,qusb-phy-init-seq` of the handed tree, as (offset, value) writes in order. The kernel admits only the sequences
+/// read in the stock trees (base, enchilada and fajita overlays) and publishes the one this boot's tree holds (`qcom-usb-phy-seq`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhyTable {
     writes: [(u32, u32); MAX_WRITES],
@@ -168,6 +168,17 @@ mod tests {
         expected.extend([Step::Write(0x210, 0x22), Step::Delay(160)]);
         assert_eq!(phy.log, expected);
         assert_eq!(phy.values[&0x198], 0x19, "OnePlus bias control 2, kept (qcom,overwrite-bias2-disable)");
+    }
+
+    /// The OnePlus fajita overlay's (results/oneplus-6t/firmware/extracted/11.1.2.2/dtbo/entry-21.dts:5302).
+    const FAJITA: &str = "23@210,03@4,7c@18c,80@2c,0a@184,19@b4,40@194,12@198,21@214,07@220,58@224,47@240,2b@244,ca@248,04@24c,03@250,00@23c,22@210";
+
+    #[test]
+    fn the_fajita_sequence_differs_only_in_bias_and_tune1() {
+        let (fajita, enchilada) = (PhyTable::parse(FAJITA).unwrap(), PhyTable::parse(OVERLAY).unwrap());
+        assert_eq!(fajita.tune1(), Some(0x47));
+        let differ: Vec<_> = fajita.writes().iter().zip(enchilada.writes()).filter(|(a, b)| a != b).map(|(a, _)| *a).collect();
+        assert_eq!(differ, [(0x198, 0x12), (0x240, 0x47)]);
     }
 
     #[test]

@@ -73,8 +73,30 @@ owned private writable memory; changes to that copy do not affect the source.
 
 Closing a handle does not undo existing mappings. Unmapping native memory releases
 the mapping's reference; an explicit memory object still retains its whole
-allocation. Linux anonymous mappings can release individual unused pages. CPU and
+allocation. Native anonymous reservations and Linux anonymous mappings can release individual unused pages. CPU and
 device translations must be invalidated before released pages are reused.
+
+`VM_CONTROL` (119) operates only on the caller's address space, without returning
+a Process capability. It takes `(operation, address, length, flags)`. `RESERVE`
+(2, flags zero) creates private sparse anonymous VA; a nonzero address is exact
+and never replaces a mapping. `PROTECT` (1) changes access while preserving each
+mapping's permission ceiling; previously reserved subranges gain demand-zero
+backing. This interface rejects simultaneous write and execute. `DECOMMIT` (3,
+flags zero) discards backing only from explicit native anonymous reservations,
+retaining VA and permission ceilings. Delegated, device and shared-copy mappings
+are rejected transactionally. Aliases retain their backing. `UNMAP` (0, flags
+zero) releases a subrange. Addresses and nonzero lengths must be page aligned;
+pages are 4096 bytes. Data backing is released only after translation retirement.
+
+The new `VM_CONTROL` protection operation rejects a simultaneous WRITE|EXECUTE
+request. This is an API-level check, not global physical W^X enforcement:
+inherited loader/map paths and writable aliases can still expose the same backing.
+A trusted image/JIT broker must control aliases and writes after publication.
+
+`THREAD_STACK_BOUNDS` (120) writes two `u64`s, low and exclusive high, for the
+current native ELF main stack or `THREAD_START` allocation. Guards are excluded.
+Raw caller-owned stacks without registered bounds return `NotSupported`. These
+are allocation metadata, not proof of the current SP or current mappings.
 
 A service protocol must define when an operation stops using a shared buffer.
 Sending its handle does not remove existing writable mappings. A service requiring
@@ -97,8 +119,29 @@ invalidation; the shared roots persist. The SDK's `reclaim_pending` field covers
 both heap and stack-table cleanup. Table bytes do not measure stack backing.
 
 See [Memory ownership and allocation](MEMORY.md) for accounting and reclamation
-details, including ancestor budgets, overhead admission charges and the absence
-of demand paging.
+details, including ancestor budgets, overhead admission charges and demand-zero
+native reservations.
+
+## Native ELF launch
+
+`SPAWN_NATIVE_SUPERVISED` (121) takes a pointer to `task::NativeSpawn` and its
+80-byte size. Version 1 has ten `u64` fields: version, size, image handle, name
+pointer, name length, optional bootstrap handle, CPU (`MAX` chooses), optional
+account handle, supervisor endpoint and zero reserved word. Extra syscall
+arguments, unknown versions/sizes, reserved bits, oversized handles and invalid
+CPU/name arguments fail before ownership changes.
+The moved bootstrap handle must differ from every borrowed image/account/endpoint
+handle; role aliasing is rejected rather than consuming a borrowed input.
+
+The image requires `READ`, the optional account requires `WRITE`, and the
+endpoint requires `READ|WRITE`. Image/account/endpoint handles remain with the
+caller. Bootstrap requires `TRANSFER` and moves only on success; preparation or
+thread-start failure restores its original handle. The native ELF loader and
+main-stack allocation are the same as `SPAWN`. The kernel installs the retained
+supervisor endpoint and the caller's service budget before publishing the first
+thread. This does not deliver the endpoint to the child. The returned Process
+capability owns the normal lifetime/control authority; a trusted fault broker
+must keep that authority and its private sender away from the child.
 
 ## Messages
 

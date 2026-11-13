@@ -187,3 +187,11 @@ pub fn audit_test() {
     assert_eq!(crate::mem::free_bytes(), before);
     crate::println!("heap: growth beyond 64 MiB and empty-segment reclaim passed");
 }
+
+/// QEMU-only cutoff-fatal fixture holds the actual allocator lock across its
+/// synchronous exception. The normal build has no caller or test switch.
+#[cfg(all(feature="audit-test", target_arch="aarch64"))]
+pub(crate) fn audit_cutoff_fault_locked(f: impl FnOnce() -> core::convert::Infallible) -> ! {
+    let _held = HEAP.0.lock();
+    match f() {}
+}

@@ -424,9 +424,14 @@ pub fn dispatch() {
         if id < 16 {
             eoi(id);
             crate::barrier::acknowledge();
+            crate::board::audio_cutoff::service_pending();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
+            let entry_ns=crate::time::now_ns();
             crate::generic_timer::fired();
+            crate::board::audio_cutoff::timer_irq(entry_ns);
+            #[cfg(feature="memory-retirement-fixture")]
+            crate::memory::fixture::timer_irq(entry_ns);
             eoi(id);
             crate::sched::timer_interrupt();
         } else if crate::iommu::owns_irq(id as u32) {

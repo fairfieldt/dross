@@ -1,7 +1,7 @@
 # Fixed OnePlus cold touchscreen probe
 
 This source adds a separate fixed `TOUCH_COLD=5` authority,
-`resource/qcom-touch-cold-power`, through existing syscall120. Profile4 remains
+`resource/qcom-touch-cold-power`, through existing syscall 151 (`PLATFORM_POWER_ACQUIRE`). Profile4 remains
 read-only. Both grades share the same Touch coordinator and lease slot; mixed
 acquisition refuses before the guard factory or hardware access. A failed or
 completed cold attempt cannot be retried through profile4.

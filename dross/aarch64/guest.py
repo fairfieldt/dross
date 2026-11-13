@@ -19,13 +19,15 @@ VIRTIOD = ('native virtiod @resource/virtio=resource/virtio @resource/virtio-irq
 class Guest:
     """A QEMU running a bundle, with its serial log kept and searched."""
 
-    def __init__(self, work, conf, disk=None, arguments=(), memory='2G', cpus=4, accel=None, modules=(), monitor='none'):
+    def __init__(self, work, conf, disk=None, arguments=(), memory='2G', cpus=4, accel=None, modules=(), monitor='none',
+                 rootfs=True):
         self.work = work
         (work / 'init.conf').write_text(conf)
         bundle = work / 'modules'
+        # Native programs alone need no Unix root filesystem.
+        unix = [('rootfs.tar', UNIX / 'esp/modules/rootfs.tar')] if rootfs else []
         pack(bundle, [('init', NATIVE / 'init'), ('unixd', NATIVE / 'unixd'), ('virtiod', NATIVE / 'virtiod'),
-                      ('fsd', NATIVE / 'fsd'), ('rootfs.tar', UNIX / 'esp/modules/rootfs.tar'),
-                      ('init.conf', work / 'init.conf'), *modules])
+                      ('fsd', NATIVE / 'fsd'), *unix, ('init.conf', work / 'init.conf'), *modules])
         accel = accel or ('hvf' if platform.system() == 'Darwin' else 'kvm')
         command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', accel,
                    '-cpu', 'max' if accel == 'tcg' else 'host', '-smp', str(cpus), '-m', memory,

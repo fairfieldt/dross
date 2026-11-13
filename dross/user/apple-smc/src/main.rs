@@ -7,7 +7,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
-use apple_smc::{lid, radio};
+use apple_smc::{lid, notify, radio, restart};
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
@@ -29,15 +29,54 @@ struct Smc {
     radio_metadata_reported: bool,
     lid_metadata_reported: bool,
     radio_clock: apple_rtkit::checked::Clock,
+    /// Notifications that arrived during any transaction, for the main loop.
+    notifications: Vec<u64>,
+    /// The PMIC's SPMI controller, mapped when the owner has its `spmi` grant; zero otherwise.
+    spmi: u64,
+}
+/// PMIC on the nub SPMI bus (t8112.dtsi pmic@e) and its cells used by Linux's macsmc-reboot.
+const PMU_SID: u32 = 0xe;
+const PMU_BOOT_STAGE: u32 = 0xf701;
+const PMU_SHUTDOWN_FLAG: (u32, u8) = (0xf70f, 1 << 3);
+impl Smc {
+    /// One SPMI extended-long command (Linux spmi-apple-controller.c): command word, data words, then a
+    /// status word and replies once the RX FIFO is not empty (STATUS bit 24 clear).
+    fn spmi(&mut self, opcode: u32, address: u32, write: Option<u8>, deadline: u64) -> Option<u8> {
+        if self.spmi == 0 {
+            return None;
+        }
+        io::write32(self.spmi + 4, opcode | PMU_SID << 8 | address << 16 | 1 << 15);
+        if let Some(value) = write {
+            io::write32(self.spmi + 4, value as u32);
+        }
+        while io::read32(self.spmi) & (1 << 24) != 0 {
+            if sys::clock() >= deadline {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+        let _status = io::read32(self.spmi + 8);
+        Some(if write.is_some() { 0 } else { io::read32(self.spmi + 8) as u8 })
+    }
 }
 impl Smc {
+    /// Keeps a notification for the main loop; true if `message` was one.
+    fn note(&mut self, message: u64) -> bool {
+        if !notify::is_notification(message) {
+            return false;
+        }
+        if self.notifications.len() < 64 {
+            self.notifications.push(message);
+        }
+        true
+    }
     fn receive(&mut self) -> u64 {
         let until = sys::after_ms(1000);
         loop {
             self.rt.work();
             if let Some((ep, msg)) = self.rt.receive() {
                 assert_eq!(ep, 0x20, "SMC endpoint");
-                if msg & 255 != 0x18 {
+                if !self.note(msg) {
                     return msg;
                 }
             }
@@ -106,7 +145,7 @@ impl Smc {
                         "SMC: radio unexpected endpoint; raw owner retained until reset",
                     );
                 }
-                if message & 255 != 0x18 {
+                if !self.note(message) {
                     return message;
                 }
             }
@@ -253,14 +292,9 @@ impl lid::Source for Smc {
                         "SMC: lid unexpected endpoint; owner retained until reset",
                     );
                 }
-                if message & 255 == 0x18 {
-                    if !lid::known_notification(message) {
-                        self.retain_radio_fault(
-                            "SMC: lid unknown notification shape; owner retained until reset",
-                        );
-                    }
-                    // Known lid event is separate from a fixed-key reply. The
-                    // query state comes only from READ_KEY; until is unchanged.
+                // A notification is separate from a fixed-key reply. The query
+                // state comes only from READ_KEY; until is unchanged.
+                if self.note(message) {
                     continue;
                 }
                 break message;
@@ -287,6 +321,94 @@ impl lid::Source for Smc {
         command.decode(self.id, reply, metadata)
     }
 }
+impl restart::Source for Smc {
+    fn pmu(&mut self, power_off: bool, deadline: u64) -> Result<(), restart::Fault> {
+        // Linux's apple_smc_enter_atomic turns notifications off before the final command.
+        io::write8(self.shared, 0);
+        io::device_fence();
+        let quiet = self.command(u32::from_be_bytes(*b"NTAP"), 0x11, 1).is_ok();
+        powerd::restart::receipt(format_args!("SMC restart: notifications off {quiet}"));
+        if self.spmi == 0 {
+            powerd::restart::receipt(format_args!("SMC restart: no PMU route; boot stage and shutdown flag unchanged"));
+            return Ok(());
+        }
+        let (flag, bit) = PMU_SHUTDOWN_FLAG;
+        let stage = self.spmi(0x30, PMU_BOOT_STAGE, Some(0), deadline);
+        let old = self.spmi(0x38, flag, None, deadline).ok_or(restart::Fault::Deadline)?;
+        let new = if power_off { old | bit } else { old & !bit };
+        let written = self.spmi(0x30, flag, Some(new), deadline);
+        let check = self.spmi(0x38, flag, None, deadline);
+        powerd::restart::receipt(format_args!(
+            "SMC restart: PMU boot stage {} flag {old:#04x}->{new:#04x} read back {check:?}",
+            if stage.is_some() { "0" } else { "unwritten" }
+        ));
+        (stage.is_some() && written.is_some() && check == Some(new)).then_some(()).ok_or(restart::Fault::Deadline)
+    }
+    fn now(&mut self) -> u64 {
+        self.radio_now()
+    }
+    fn transaction(
+        &mut self,
+        command: restart::Command,
+        deadline: u64,
+    ) -> Result<restart::Completion, restart::Fault> {
+        self.radio_check(deadline);
+        self.id = self.id.wrapping_add(1) & 15;
+        let Some(message) = command.message(self.id) else {
+            self.retain_radio_fault("SMC: invalid fixed restart command; raw owner retained");
+        };
+        let payload = command
+            .payload()
+            .map(|b| (self.shared, u32::from_le_bytes(b)));
+        // These are queued log receipts, not a delivery fence or reset proof.
+        // Keep the same absolute deadline through logging and transport.
+        powerd::restart::receipt(format_args!("SMC restart: {:?} attempt id={} message={message:#018x}", command.action(), self.id));
+        self.radio_check(deadline);
+        if let Err(error) =
+            self.rt
+                .send_checked(0x20, message, payload, &mut self.radio_clock, deadline)
+        {
+            self.radio_transport_fault(error);
+        }
+        powerd::restart::receipt(format_args!("SMC restart: {:?} mailbox posted id={}", command.action(), self.id));
+        let reply = loop {
+            self.radio_check(deadline);
+            if let Err(error) = self.rt.work_checked(&mut self.radio_clock, deadline) {
+                self.radio_transport_fault(error);
+            }
+            if let Some((ep, message)) = self.rt.receive() {
+                self.radio_check(deadline);
+                if ep != 0x20 {
+                    self.retain_radio_fault("SMC: restart unexpected endpoint; raw owner retained");
+                }
+                if self.note(message) {
+                    continue;
+                }
+                break message;
+            }
+            sleep(1);
+        };
+        if (reply >> 12) & 15 != self.id as u64 {
+            self.retain_radio_fault("SMC: restart correlation failure; raw owner retained");
+        }
+        powerd::restart::receipt(format_args!("SMC restart: {:?} response id={} raw={reply:#018x}", command.action(), self.id));
+        let metadata = if command.action() == restart::Action::Metadata && reply & 255 == 0 {
+            self.radio_check(deadline);
+            io::device_fence();
+            let info = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+            self.radio_check(deadline);
+            powerd::restart::receipt(format_args!("SMC restart: MBSE metadata raw={info:02x?}"));
+            Some(info)
+        } else {
+            None
+        };
+        self.radio_check(deadline);
+        let result = command.decode(self.id, reply, metadata);
+        powerd::restart::receipt(format_args!("SMC restart: {:?} decoded={result:?}", command.action()));
+        self.radio_check(deadline);
+        result
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
     let mailbox = mapping(&b, "mailbox");
@@ -302,7 +424,12 @@ fn main(boot: Handle) -> i32 {
         radio_metadata_reported: false,
         lid_metadata_reported: false,
         radio_clock: apple_rtkit::checked::Clock::new(),
+        notifications: Vec::new(),
+        spmi: 0,
     };
+    if b.handle("spmi").is_some() {
+        smc.spmi = mapping(&b, "spmi");
+    }
     smc.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);
     while smc.rt.ap != 0x20 || smc.rt.iop != 0x20 {
@@ -335,6 +462,19 @@ fn main(boot: Handle) -> i32 {
     let mut hottest: Option<([u8; 4], f32)> = None;
     let mut valid_temperatures = 0;
     let mut power = b.handle("power");
+    let mut restart = b.handle("restart").and_then(|channel| {
+        if !restart::profile_matches(b.value_u64("chip"), b.value("board")) {
+            let _ = sys::close(channel);
+            return None;
+        }
+        match restart::Service::new(channel) {
+            Ok(service) => Some(service),
+            Err(_) => {
+                let _ = sys::close(channel);
+                None
+            }
+        }
+    });
     let mut battery_sampler = powerd::smc::Sampler::new();
     let mut radio = b.handle("radio").and_then(|channel| {
         if !radio::profile_matches(
@@ -369,7 +509,20 @@ fn main(boot: Handle) -> i32 {
             }
         }
     });
+    // Power button and lid events for powerd. Linux's macsmc.c enables
+    // notifications with NTAP=1 at probe; without this route they stay off.
+    let events = b.handle("events").filter(|_| {
+        io::write8(smc.shared, 1);
+        io::device_fence();
+        let enabled = smc.command(u32::from_be_bytes(*b"NTAP"), 0x11, 1);
+        println!("SMC: notifications {}", if enabled.is_ok() { "enabled" } else { "refused" });
+        enabled.is_ok()
+    });
     let mut lid_last_turn = false;
+    // Total system power (PSTR, watts, as Linux's macsmc-hwmon lists it): one
+    // read a second, summarized every 30 s.
+    let mut power_at = 0;
+    let mut power_samples: (u32, f32, f32, f32) = (0, 0.0, f32::MAX, 0.0);
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
@@ -377,6 +530,26 @@ fn main(boot: Handle) -> i32 {
     let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
     loop {
         smc.rt.work();
+        while let Some((ep, message)) = smc.rt.receive() {
+            if ep != 0x20 || !smc.note(message) {
+                println!("SMC: unexpected message {message:#018x} on endpoint {ep:#x} outside a command");
+            }
+        }
+        for message in core::mem::take(&mut smc.notifications) {
+            match notify::decode(message) {
+                Some(event) => {
+                    println!("SMC: {event:?}");
+                    if let Some(channel) = events {
+                        let _ = sys::channel_write(channel, &event.encode(), &[]);
+                    }
+                }
+                None => println!("SMC: notification {:#010x}", message >> 32),
+            }
+        }
+        if let Some(restart)=&mut restart {
+            restart.step(&mut smc);
+            if restart.consumed() {smc.retain_radio_fault("SMC: terminal restart consumed; raw owner retained, no further SMC commands");}
+        }
         let mut mtp_reset = false;
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -426,6 +599,21 @@ fn main(boot: Handle) -> i32 {
             continue;
         }
         lid_last_turn = false;
+        if !mtp_reset && sys::clock() >= power_at {
+            power_at = sys::after_ms(1000);
+            if let Some(watts) = smc.read32(*b"PSTR").map(f32::from_bits).filter(|w| w.is_finite() && *w >= 0.0) {
+                let (n, sum, low, high) = &mut power_samples;
+                *n += 1;
+                *sum += watts;
+                *low = low.min(watts);
+                *high = high.max(watts);
+                if *n == 30 {
+                    println!("SMC: system power {:.2} W mean, {low:.2}-{high:.2} W over 30 s", *sum / 30.0);
+                    power_samples = (0, 0.0, f32::MAX, 0.0);
+                }
+            }
+            continue;
+        }
         if power.is_some() {
             battery::sample(&mut smc, &mut battery_sampler);
         }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Trusted, one-epoch J413 Wi-Fi/Bluetooth cold-link sequencer; no DMA/RF.
+//! Trusted J413 cold-link, retained mapping and read-only topology diagnostics.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -99,6 +99,95 @@ mod target {
             }
         }
     }
+    fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
+        apple::link::cold_progress::note(apple::link::cold_progress::Stage::FinishEntry, 0, 0);
+        if engine.custody().cold_mode() {
+            let mode = engine.custody().mode();
+            let result = engine.establish_cold_deny(deadline);
+            let (topology, passive) = if result.is_ok() {
+                engine.continue_cold_mode(mode, deadline)
+            } else { (None, None) };
+            if let Some(name) = mode.diagnostic_name() {
+                let terminal = passive.as_ref().or(topology.as_ref()).unwrap_or(&result);
+                let op = if passive.is_some() { dross_abi::pcie_cold_deny::PASSIVE1 }
+                    else if topology.is_some() { dross_abi::pcie_cold_deny::TOPOLOGY }
+                    else { dross_abi::pcie_cold_deny::CHECK };
+                apple::link::cold_progress::note(apple::link::cold_progress::Stage::DiagnosticTerminal,
+                    op, if terminal.is_ok() { 1 } else { 2 });
+                println!("apple-pcie-link: {name} terminal phase={:?} result={terminal:?} original_deadline={deadline}", engine.phase());
+            }
+            println!(
+                "apple-pcie-link: cold deny result={result:?} original_deadline={deadline}; retained, no Domain/MAP conversion"
+            );
+            if let Some(result)=passive{
+                println!("apple-pcie-link: cold passive1 result={result:?} phase={:?} original_deadline={deadline}",engine.phase());
+                engine.cold_custody().print_cold_passive_evidence();
+            }
+            if let Some(result)=topology{
+                println!("apple-pcie-link: cold topology result={result:?} phase={:?} original_deadline={deadline}",engine.phase());
+                engine.cold_custody().print_cold_topology_evidence();
+            }
+            engine.cold_custody().print_cold_evidence();
+            return;
+        }
+        match engine.map_retained_probe(deadline) {
+            Ok(proof) => println!(
+                "apple-pcie-link: retained mapping only group={:#x} IOVA={:#x} bytes={} sampled={}..{}; no BME/MSI/RID/firmware/data activation",
+                proof.group, proof.iova, proof.bytes, proof.started_ns, proof.finished_ns
+            ),
+            Err(error) => {
+                println!(
+                    "apple-pcie-link: retained mapping STOP {error:?}; no retry/unmap/reclaim; reset required"
+                );
+                return;
+            }
+        }
+        let inventory = engine.inventory_retained_topology(deadline);
+        println!(
+            "apple-pcie-link: retained topology result={inventory:?}; diagnostic inventory only"
+        );
+        // Raw diagnostics are emitted after the bounded hardware operation.
+        // They grant no passive/RAM, DMA or current kernel fault eligibility.
+        if let Some(capture) = engine.retained_topology_capture() {
+            println!(
+                "apple-pcie-link: retained topology complete={} fault={:?} parser={:?} chip={:#x} chip_sample={} map_sample={}..{} sample={}..{} deadline={} pointer={:?}->{:?} cores={:?}",
+                capture.complete,
+                capture.fault,
+                capture.parser_error,
+                capture.chip_raw,
+                capture.chip_finished_ns,
+                capture.mapping.started_ns,
+                capture.mapping.finished_ns,
+                capture.started_ns,
+                capture.finished_ns,
+                capture.deadline,
+                capture.erom_pointer,
+                capture.erom_pointer_after,
+                capture.cores
+            );
+            println!(
+                "apple-pcie-link: retained topology group before={:08x?} after={:08x?}",
+                capture.before, capture.after
+            );
+            for (name, words) in [("raw", &capture.raw), ("audit", &capture.audit)] {
+                for (index, chunk) in words.chunks(8).enumerate() {
+                    println!(
+                        "apple-pcie-link: retained topology {name} index={} words={chunk:08x?}",
+                        index * 8
+                    );
+                }
+            }
+        }
+        if inventory.is_err() {
+            return;
+        }
+        if let Err(error) = engine.custody().ready() {
+            println!("apple-pcie-link: ready delivery {error:?}; group retained");
+        }
+        if engine.custody().mode() == apple::link::cold_deny::Mode::Wifi {
+            engine.cold_custody().wifi();
+        }
+    }
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;
         let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
@@ -106,6 +195,14 @@ mod target {
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
         let hardware = Native::new(seed, Pins(pins))?;
         let mut engine = Engine::new(hardware);
+        if !engine.custody().start_progress_observer()? {
+            println!("apple-pcie-link: progress observer startup timed out; retained without admission");
+            // The observer borrows the exact factory slot. Never drop/reuse it
+            // even when startup has not completed on another CPU.
+            loop {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+            }
+        }
         let deadline = sys::clock()
             .checked_add(MAX_RUN_NS)
             .ok_or(dross_rt::Error::InvalidArgs)?;
@@ -190,11 +287,7 @@ mod target {
                                                         registers.selector_before,
                                                         registers.selector_after
                                                     );
-                                                    if let Err(error) = engine.custody().ready() {
-                                                        println!(
-                                                            "apple-pcie-link: ready delivery {error:?}; group retained"
-                                                        );
-                                                    }
+                                                    finish(&mut engine, deadline);
                                                 }
                                                 Err(error) => println!(
                                                     "apple-pcie-link: registers STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no late store, rollback, retry or DMA",

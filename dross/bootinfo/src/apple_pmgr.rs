@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Fixed T8112 PMGR inventory for the first I2C/PCIe owners. This describes
+//! Fixed T8112 PMGR inventory for the I2C/PCIe and muted ADMAC owner. This describes
 //! addresses and dependencies, not a grant to reset or power off any device.
 //! Source: Linux 067c5c24cef23d913b67eaaf71ae67e7169a6620,
 //! arch/arm64/boot/dts/apple/t8112-pmgr.dtsi (MIT alternative).
 
 pub const BASE: u64 = 0x23b700000;
 pub const PAGE_BYTES: u64 = 4096;
-pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-v1";
+pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-mca12-v4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -17,7 +17,7 @@ pub struct Node {
     pub always_on: bool,
 }
 
-pub const NODES: [Node; 9] = [
+pub const NODES: [Node; 14] = [
     Node {
         label: "sio_busif",
         offset: 0x1b0,
@@ -72,6 +72,38 @@ pub const NODES: [Node; 9] = [
         parents: &[],
         always_on: false,
     },
+    Node {
+        label: "spi_p",
+        offset: 0x208,
+        parents: &[1],
+        always_on: false,
+    },
+    Node {
+        label: "audio_p",
+        offset: 0x218,
+        parents: &[1],
+        always_on: false,
+    },
+    Node {
+        label: "sio_adma",
+        offset: 0x2a8,
+        parents: &[9, 10],
+        always_on: false,
+    },
+    // Externally clocked: enable NCO channel 1 before requesting it.
+    Node {
+        label: "mca1",
+        offset: 0x2c8,
+        parents: &[11, 10],
+        always_on: false,
+    },
+    // Speaker-sense FE: its sync generator follows the speaker port clock.
+    Node {
+        label: "mca2",
+        offset: 0x2d0,
+        parents: &[11, 10],
+        always_on: false,
+    },
 ];
 
 #[repr(u16)]
@@ -82,6 +114,12 @@ pub enum Domain {
     PcieGp = 2,
     /// Observation only; EnsureOn is never permitted for this selector.
     Gpio = 3,
+    /// ADMAC power: sio_busif, sio, spi_p, audio_p, sio_adma.
+    AudioDma = 4,
+    /// Speaker FE cluster 1, on top of the ADMAC closure.
+    Mca1 = 5,
+    /// Speaker-sense FE cluster 2, on top of the ADMAC closure.
+    Mca2 = 6,
 }
 impl Domain {
     pub const fn decode(value: u16) -> Option<Self> {
@@ -90,6 +128,9 @@ impl Domain {
             1 => Some(Self::I2c3),
             2 => Some(Self::PcieGp),
             3 => Some(Self::Gpio),
+            4 => Some(Self::AudioDma),
+            5 => Some(Self::Mca1),
+            6 => Some(Self::Mca2),
             _ => None,
         }
     }
@@ -99,6 +140,9 @@ impl Domain {
             Self::I2c3 => 3,
             Self::PcieGp => 7,
             Self::Gpio => 8,
+            Self::AudioDma => 11,
+            Self::Mca1 => 12,
+            Self::Mca2 => 13,
         }
     }
     pub const fn closure(self) -> u16 {
@@ -107,6 +151,9 @@ impl Domain {
             Self::I2c3 => 0b0000_1011,
             Self::PcieGp => 0b1111_0000,
             Self::Gpio => 1 << 8,
+            Self::AudioDma => 0b0_1110_0000_0011,
+            Self::Mca1 => 0b01_1110_0000_0011,
+            Self::Mca2 => 0b10_1110_0000_0011,
         }
     }
 }
@@ -116,7 +163,7 @@ mod tests {
     use super::*;
     #[test]
     fn closures_include_all_and_only_parents_in_dependency_order() {
-        for domain in [Domain::I2c1, Domain::I2c3, Domain::PcieGp, Domain::Gpio] {
+        for domain in [Domain::I2c1, Domain::I2c3, Domain::PcieGp, Domain::Gpio, Domain::AudioDma, Domain::Mca1, Domain::Mca2] {
             let mut closure = 1u16 << domain.node();
             for i in (0..NODES.len()).rev() {
                 assert!((NODES[i].offset as u64) < PAGE_BYTES);

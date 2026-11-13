@@ -171,6 +171,8 @@ pub struct Service {
     cache: Cache,
     lid: Option<crate::lid::SourceClient>,
     lid_inflight: Option<(Id, u64)>,
+    /// Signalled when any connection has a message, so an idle loop can wait.
+    wake: Option<Handle>,
     lid_cursor: usize,
 }
 impl Default for Service {
@@ -186,6 +188,7 @@ impl Service {
             cache: Cache::new(),
             lid: None,
             lid_inflight: None,
+            wake: None,
             lid_cursor: 0,
         }
     }
@@ -220,6 +223,9 @@ impl Service {
             .ok_or(Error::NoResources)?;
         let next = self.next.checked_add(1).ok_or(Error::NoResources)?;
         let endpoint = checked_channel(endpoint)?;
+        if let Some(wake) = self.wake {
+            sys::channel_bind(endpoint.as_handle().as_raw(), wake, 1)?;
+        }
         let id = Id(self.next);
         self.next = next;
         *slot = Some(Session {
@@ -252,6 +258,14 @@ impl Service {
         {
             *slot = None;
         }
+    }
+    /// Connections added from now on signal `wake` bit 1 when readable.
+    pub fn set_wake(&mut self, wake: Handle) {
+        self.wake = Some(wake);
+    }
+    /// Nothing waits on a deadline: no reply, watch or lid query is outstanding.
+    pub fn idle(&self) -> bool {
+        self.lid_inflight.is_none() && self.sessions.iter().flatten().all(|s| s.pending.is_none())
     }
     pub fn count(&self) -> usize {
         self.sessions.iter().flatten().count()

@@ -32,14 +32,22 @@ const RX_NOT_EMPTY: u32 = 1 << 19;
 const CONTROLLER_TIMEOUT: u32 = 1 << 6;
 const BAD_FIFO: u32 =
     RX_NOT_EMPTY | JAM_DETECTED | PERIPHERAL_TIMEOUT | CONTROLLER_TIMEOUT | NACK | ARBITRATION_LOST;
-const KNOWN_STATUS: u32 = BAD_FIFO | BUSY | ENDED | JAMMED | TX_EMPTY;
+/// m1n1 cf37927d proxyclient/m1n1/hw/i2c.py SMSTA: STE (bit8, slave TX FIFO
+/// empty), DCO/DDO (bits2/1, direct clock/data line state). Both hallow
+/// controllers read idle 0x10106 before and after reset; Linux's
+/// pasemi_smb_clear writes the observed word back unchanged, as `read_inner` does.
+const LINE_STATE: u32 = (1 << 8) | (1 << 2) | (1 << 1);
+const KNOWN_STATUS: u32 = BAD_FIFO | BUSY | ENDED | JAMMED | TX_EMPTY | LINE_STATE;
 const ENABLE: u32 = 1 << 11;
 const FIFO_CLEAR_UNJAM: u32 = (1 << 10) | (1 << 9) | (1 << 8);
 const DIVIDER: u32 = crate::REF_CLOCK_HZ.div_ceil(16 * crate::BUS_CLOCK_HZ);
 pub const TRANSFER_TIMEOUT_NS: u64 = 100_000_000;
+/// Status polls per transfer. A 100 kHz three-byte write takes about 0.3 ms;
+/// `wait` is a short spin, so the clock deadline normally ends a stuck transfer.
+pub const POLL_LIMIT: usize = 20_000;
 
 /// Only a trusted native owner implements these ordered device accesses.
-/// `wait` is one bounded 1ms sleep; no externally supplied I/O or clock source
+/// `wait` is one short bounded pause; no externally supplied I/O or clock source
 /// enters the native adapter. Tests inject register side effects and failures.
 pub trait Registers {
     fn read32(&mut self, offset: u16) -> Result<u32, ()>;
@@ -243,6 +251,17 @@ impl<R: Registers> Controller<R> {
         Ok(before)
     }
     pub fn read_register(&mut self, address: u8, register: Register) -> Result<u8, Fault> {
+        self.read_byte(address, register.offset())
+    }
+    /// Combined register-pointer write, repeated START and one-byte READ+STOP.
+    pub fn read_byte(&mut self, address: u8, offset: u8) -> Result<u8, Fault> {
+        self.transfer(address, offset, None)
+    }
+    /// One-byte register write: START, address, register, value+STOP.
+    pub fn write_byte(&mut self, address: u8, offset: u8, value: u8) -> Result<(), Fault> {
+        self.transfer(address, offset, Some(value)).map(|_| ())
+    }
+    fn transfer(&mut self, address: u8, offset: u8, write: Option<u8>) -> Result<u8, Fault> {
         if self.poisoned {
             return Err(self.fault(Kind::Poisoned, Stage::Prepare));
         }
@@ -255,14 +274,14 @@ impl<R: Registers> Controller<R> {
         // Once a transfer is attempted, any error is sticky. There is no
         // retry/reset-after-timeout or destructor hardware rollback.
         self.poisoned = true;
-        let result = self.read_inner(address, register);
+        let result = self.transfer_inner(address, offset, write);
         if result.is_ok() {
             self.poisoned = false;
             self.transfer_may_be_active = false;
         }
         result
     }
-    fn read_inner(&mut self, address: u8, register: Register) -> Result<u8, Fault> {
+    fn transfer_inner(&mut self, address: u8, offset: u8, write: Option<u8>) -> Result<u8, Fault> {
         self.snapshot.status = self.read(STATUS, Stage::Prepare)?;
         self.check_idle(Stage::Prepare)?;
         if self.snapshot.status & BAD_FIFO != 0 || self.snapshot.status & TX_EMPTY == 0 {
@@ -275,11 +294,15 @@ impl<R: Registers> Controller<R> {
             .ok_or_else(|| self.fault(Kind::Clock, Stage::Transfer))?;
         self.transfer_may_be_active = true;
         self.write(TX, START | ((address as u32) << 1), Stage::Transfer)?;
-        self.write(TX, register.offset() as u32, Stage::Transfer)?;
-        self.write(TX, START | ((address as u32) << 1) | 1, Stage::Transfer)?;
-        self.write(TX, READ | STOP | 1, Stage::Transfer)?;
+        self.write(TX, offset as u32, Stage::Transfer)?;
+        if let Some(value) = write {
+            self.write(TX, STOP | value as u32, Stage::Transfer)?;
+        } else {
+            self.write(TX, START | ((address as u32) << 1) | 1, Stage::Transfer)?;
+            self.write(TX, READ | STOP | 1, Stage::Transfer)?;
+        }
         let mut last = start;
-        for _ in 0..=100 {
+        for _ in 0..=POLL_LIMIT {
             self.check_transfer_clock(&mut last, deadline)?;
             self.snapshot.status = self.read(STATUS, Stage::Transfer)?;
             // Device access or scheduling can consume the remaining budget;
@@ -307,6 +330,10 @@ impl<R: Registers> Controller<R> {
                     return Err(self.fault(kind, Stage::Transfer));
                 }
                 self.write(STATUS, ENDED, Stage::Receive)?;
+                if write.is_some() {
+                    self.check_transfer_clock(&mut last, deadline)?;
+                    return Ok(0);
+                }
                 let value = self.read(RX, Stage::Receive)?;
                 self.check_transfer_clock(&mut last, deadline)?;
                 if value & RX_EMPTY != 0 {

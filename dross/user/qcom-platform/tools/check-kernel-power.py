@@ -25,7 +25,8 @@ No hardware power authority is published and no physical operation occurs.
 """
 import argparse,pathlib,json,re,subprocess
 p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--power-source',type=pathlib.Path,required=True);p.add_argument('--dtb',type=pathlib.Path,required=True)
-p.add_argument('--overlay-dtb',type=pathlib.Path,help='the same tree with the OnePlus DTBO entry applied, for the usb-overlay scenario');a=p.parse_args()
+p.add_argument('--overlay-dtb',type=pathlib.Path,help='the same tree with the OnePlus DTBO entry applied, for the usb-overlay scenario')
+p.add_argument('--fajita-overlay-dtb',type=pathlib.Path,help='the fajita board tree with a OnePlus 6T DTBO entry applied, for the usb-fajita scenario');a=p.parse_args()
 root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);platform=root/'dross/kernel/src/platform/aarch64'
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
@@ -481,7 +482,7 @@ fn adsp_database()->Vec<u8> {
   let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();
   let tuning=p::register_optional_usb(&tree).unwrap();
   let case=std::env::var("MSS_CASE").unwrap();
-  assert_eq!(format!("{tuning:?}"),if case=="usb-overlay"{"Overlay"}else{"Base"});
+  assert_eq!(format!("{tuning:?}"),match case.as_str(){"usb-overlay"=>"Overlay","usb-fajita"=>"FajitaOverlay",_=>"Base"});
   assert!(matches!(p::register_optional_usb(&tree),Err(Error::Busy)));
   for page in [0x105000,0x10f000,0x112000,0x16a000,0x17d000]{assert!(p::kernel_mmio_owned(page,4096),"{page:#x}");}
   assert!(model().lock().unwrap().writes.is_empty(),"admission wrote MMIO");
@@ -561,4 +562,8 @@ if a.overlay_dtb:
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-overlay'))
+if a.fajita_overlay_dtb:
+ (out/'current.dtb').write_bytes(a.fajita_overlay_dtb.read_bytes())
+ print('Scenario: usb-fajita',flush=True)
+ subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-fajita'))
 print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))

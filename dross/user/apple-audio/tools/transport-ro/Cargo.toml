@@ -1,0 +1,25 @@
+[package]
+name = "apple-audio-transport-ro"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+[features]
+default = []
+native = ["dep:dross-rt", "dross-rt/runtime"]
+export = ["dep:dross-rt"]
+[[bin]]
+name = "apple-audio-transport-ro"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+[[bin]]
+name = "apple-audio-transport-export"
+path = "src/export.rs"
+required-features = ["export"]
+[dependencies]
+fdt = "=0.1.5"
+bootinfo = { path = "../../../../bootinfo" }
+dross-abi = { path = "../../../../abi" }
+dross-rt = { path = "../../../rt", default-features = false, optional = true }

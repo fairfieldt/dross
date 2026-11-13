@@ -6,6 +6,8 @@ extern crate alloc;
 pub mod control;
 pub mod event;
 pub mod firmware;
+pub mod nvram;
+pub mod msgbuf;
 pub mod scan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,3 +35,7 @@ pub(crate) fn be16(b: &[u8], at: usize) -> u16 {
 pub(crate) fn be32(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
 }
+
+pub mod ram;
+pub mod pcie;
+pub mod pmk;

@@ -3,6 +3,8 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+#[cfg(feature = "apple-restart-qualification")]
+mod restart_qualification;
 mod qcom;
 pub(crate) mod qcom_power;
 pub(crate) mod qcom_rmtfs;
@@ -49,11 +51,20 @@ mod qcom_recovery;
 mod qcom_recovery_qualification;
 mod gpu;
 mod pmgr;
+pub(crate) mod pmgr_owner;
 mod pcie_inventory;
+mod ans_inventory;
 mod audio;
+mod audio_transport;
+mod audio_playback;
+pub(crate) mod audio_cutoff;
 mod pinctrl;
 mod pcie_link_inventory;
 mod pcie_link;
+pub(crate) mod pcie_dma;
+pub(crate) mod sio_admac_deny;
+pub(crate) mod irqsave;
+pub(crate) mod aic_bindings;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]
@@ -62,7 +73,7 @@ mod memory;
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
-pub use devices::{physical_dma_supported, resources as boot_resources};
+pub use devices::{physical_dma_below_4g, physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
 pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {
@@ -83,6 +94,7 @@ const FRAMEBUFFER_VA: u64 = 0xffff_fff1_0000_0000;
 /// The largest device tree the kernel takes, which is what it maps to read one. QEMU doubles a -dtb's size with free space.
 const TREE_LIMIT: u64 = 4 << 20;
 /// How long a result stays on the screen before the phone resets.
+#[cfg(not(feature = "apple-restart-qualification"))]
 const RESULT_HOLD_S: u64 = 30;
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -449,8 +461,11 @@ fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 pub mod power {
     use super::*;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     const SYSTEM_OFF: u64 = 0x8400_0008;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     const SYSTEM_RESET: u64 = 0x8400_0009;
+    #[cfg(not(feature = "apple-restart-qualification"))]
     fn say(ok: bool) {
         // Emergency output goes around a line in progress on another CPU, which a healthy system can wait for.
         if ok {
@@ -460,11 +475,13 @@ pub mod power {
         }
     }
     /// Restarts the machine for the supervisor.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn reset() -> ! {
         say(true);
         psci_reset()
     }
     /// PSCI SYSTEM_RESET, saying nothing.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub(super) fn psci_reset() -> ! {
         super::watchdog::reboot_if_present();
         psci(SYSTEM_RESET, 0, 0, 0);
@@ -472,6 +489,7 @@ pub mod power {
     }
     /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so one
     /// that ends there resets instead, once the result has been on the screen long enough to read.
+    #[cfg(not(feature = "apple-restart-qualification"))]
     pub fn off(ok: bool) -> ! {
         say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
@@ -487,6 +505,19 @@ pub mod power {
             core::hint::spin_loop();
         }
         psci_reset()
+    }
+    #[cfg(feature = "apple-restart-qualification")]
+    pub fn reset() -> ! { retained("System.reset") }
+    #[cfg(feature = "apple-restart-qualification")]
+    pub fn off(_ok: bool) -> ! { retained("power.off") }
+    // No diagnostics here: recursive early faults must not fault while logging.
+    #[cfg(feature = "apple-restart-qualification")]
+    pub(super) fn psci_reset() -> ! { cpu::halt_forever() }
+    #[cfg(feature = "apple-restart-qualification")]
+    fn retained(reason: &str) -> ! {
+        crate::arch::disable_interrupts();
+        crate::log::retained_emergency(format_args!("restart qualification: {reason} inhibited; retained"));
+        cpu::halt_forever()
     }
 }
 #[repr(C, align(4096))]
@@ -526,6 +557,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
     let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
+    #[cfg(feature="cold-progress-fixture")]
+    pcie_dma::progress_fixture::assert_qemu(&fdt);
     let hz: u64;
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) hz);
@@ -570,6 +603,12 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
+    #[cfg(not(feature = "apple-restart-qualification"))]
+    crate::println!("DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1");
+    #[cfg(feature = "apple-restart-qualification")]
+    restart_qualification::admit(&fdt);
+    #[cfg(feature="apple-urgent-low-qualification")]
+    audio_cutoff::urgent::admit(&fdt);
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
     let mpidr: u64;
     unsafe {

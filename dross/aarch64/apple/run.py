@@ -9,7 +9,11 @@ import re
 import subprocess
 import sys
 import time
-from serial.tools import list_ports
+from held_observation import admit as admit_observed
+from m1n1_installed import installed_proxy
+from observed_reset_qualification import admit as admit_observed_reset
+from restart_qualification import admit as admit_restart
+from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
 
 ROOT = Path(__file__).resolve().parents[2]
 # apple-watchdog feeds for 45 seconds after the session deadline while init
@@ -23,33 +27,55 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--initrd', type=Path)
     parser.add_argument('--runtime', type=int, default=0, help='interactive desktop lifetime in seconds, followed by clean shutdown')
+    parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
+    parser.add_argument('--power-off', action='store_true',
+                        help='the session ends by powering off: pass if m1n1 stays away for the recovery window, then wait for a power-button start')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
+    parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
+    parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
+    parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
+    parser.add_argument('--agx-held-observation', type=Path, help='exact held-only wired observation manifest')
+    parser.add_argument('--agx-observed-reset',type=Path,help='exact inhibited observed reset/control manifest')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
     if args.runtime:
         if not args.initrd:
             parser.error('--runtime needs an application bundle with apple-watchdog')
-        with args.initrd.open('rb') as file:
-            header = file.read(4096)
-        names = [header[16 + index * 80:80 + index * 80].split(b'\0', 1)[0]
-                 for index in range(min(int.from_bytes(header[8:12], 'little'), 48))]
-        if b'apple-watchdog' not in names:
+        # desktop.py relocates apple-watchdog into the root archive; older bundles carry it as a module.
+        sys.path.insert(0, str(ROOT / 'rv64'))
+        from pack import unpack
+        from root_modules import has_service
+        try:
+            watchdog = has_service(unpack(args.initrd.read_bytes()), 'apple-watchdog')
+        except (ValueError, OSError, EOFError) as error:
+            parser.error(f'Unreadable application bundle: {error}')
+        if not watchdog:
             parser.error('Interactive bundle lacks apple-watchdog')
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
+    try:
+        if sum(bool(v) for v in [args.urgent_low_qualification,args.restart_qualification,args.agx_held_observation,args.agx_observed_reset])>1:
+            raise ValueError('Qualification profiles cannot be combined')
+        urgent = admit_urgent(args.image, args.initrd, args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
+        observed_reset=admit_observed_reset(args.image,args.initrd,args.agx_observed_reset,args.runtime)
+        qualification = admit_restart(args.image, args.initrd, args.restart_qualification, args.runtime) if not observed_reset else None
+        observation = admit_observed(args.image,args.initrd,args.agx_held_observation,args.runtime)
+    except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
+        parser.error(str(error))
     out = args.out.resolve()
     if 'results' not in out.parts or 'target' in out.parts or out.exists():
         parser.error('--out must be a new directory under results/, outside target/.')
     tools = args.tools.resolve()
     manifest = json.loads((tools / 'host-tools.json').read_text())
+    from serial.tools import list_ports
     port = next((p for p in list_ports.comports() if p.device == args.port), None)
-    if port is None or port.vid != 0x1209 or port.pid != 0x316d or port.description != 'm1n1 uartproxy v1.6.1':
-        parser.error('Start from the fresh installed v1.6.1 proxy on the verified port.')
+    if port is None or port.vid != 0x1209 or port.pid != 0x316d or not installed_proxy(port.description):
+        parser.error('Start from the fresh installed proxy on the verified port.')
     out.mkdir(parents=True)
     metadata = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
@@ -60,6 +86,11 @@ def main():
         'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
         'recovered': False,
         'requested_runtime_seconds': args.runtime,
+        'restart_qualification': qualification,
+        'agx_held_observation': observation,
+        'agx_observed_reset': observed_reset,
+        'urgent_low_qualification': urgent,
+        'camera_capture_enabled': not args.no_camera,
         'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
     }
     env = dict(os.environ, M1N1DEVICE=args.port, LLDDIR=manifest['proxy_linker_dir'])
@@ -76,7 +107,12 @@ def main():
                    stdout=log, stderr=subprocess.STDOUT, timeout=40)
         time.sleep(2)
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
+        if args.power_off and not args.runtime: raise RuntimeError('--power-off needs --runtime')
         if args.runtime: command += ['--runtime', str(args.runtime)]
+        if args.restart_qualification: command += ['--restart-qualification', args.restart_qualification.resolve()]
+        if args.agx_observed_reset: command += ['--agx-observed-reset',args.agx_observed_reset.resolve()]
+        if args.agx_held_observation: command += ['--agx-held-observation',args.agx_held_observation.resolve()]
+        if args.urgent_low_qualification: command += ['--urgent-low-qualification', args.urgent_low_qualification.resolve(), '--urgent-low-elf', args.urgent_low_elf.resolve()]
         if args.initrd: command += ['--initrd', args.initrd.resolve()]
         with (out / 'native.log').open('w') as log:
             target(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)
@@ -86,7 +122,7 @@ def main():
         metadata['watchdog_armed_monotonic'] = started
         metadata['preparation_seconds'] = started - preparing
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
-        captures = iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
+        captures = iter(()) if args.no_camera else iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
         capture_at = next(captures, None)
         while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS:
             elapsed = time.monotonic() - started
@@ -96,13 +132,26 @@ def main():
                 print(f'Captured at {capture_at}s', flush=True)
                 capture_at = next(captures, None)
             ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
-            if elapsed > 5 and any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
+            if elapsed > 5 and any(name == args.port and installed_proxy(desc) for name, desc in ports):
                 metadata.update(recovered=True, recovery_seconds=time.monotonic() - started, recovered_ports=ports)
                 if metadata['recovery_seconds'] < args.runtime:
                     raise RuntimeError('The desktop reset before the requested session lifetime')
+                if args.power_off:
+                    raise RuntimeError(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s: the machine did not stay off')
                 print(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s', flush=True)
                 break
             time.sleep(1)
+        if args.power_off and not metadata['recovered']:
+            metadata['stayed_off_seconds'] = time.monotonic() - started - args.runtime
+            print(f'Stayed off for {metadata["stayed_off_seconds"]:.0f}s after the session; press the power button to start hallow', flush=True)
+            # Someone has to press the power button; allow 20 minutes for it.
+            while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS + 1200:
+                ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
+                if any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
+                    metadata.update(recovered=True, power_on_seconds=time.monotonic() - started, recovered_ports=ports)
+                    print(f'Installed m1n1 returned after the power button, {metadata["power_on_seconds"]:.0f}s', flush=True)
+                    break
+                time.sleep(1)
         if not metadata['recovered']: raise RuntimeError('Installed m1n1 did not return within the observation window')
     finally:
         (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')

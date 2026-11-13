@@ -67,7 +67,7 @@ unless a measurement asks for it; a writable root on UFS.
 | Dropbear + BusyBox under `unixd` | Built for aarch64; SSH with 32 MiB transfer passes on QEMU virt; runs on M2 and Deck | `dross/unix/build.py`, `dross/aarch64/test-virtio.py:104-131`, `dross/aarch64/apple/desktop.py:73-74` |
 | Root archive in RAM | `init` hands `module/rootfs.tar` to `unixd` | `dross/user/init/src/main.rs:53` |
 | Kernel log over a file | `unixd` serves `/dev/kmsg` | `dross/user/unixd/src/compat/linux/fs.rs:166,999` |
-| Kernel power profiles | UFS 1, GPU 2, MSS 3, touch 4/5, ADSP 6 through syscall 120 | `dross/kernel/src/platform/aarch64/qcom_power.rs:28-36` |
+| Kernel power profiles | UFS 1, GPU 2, MSS 3, touch 4/5, ADSP 6 through syscall 151 | `dross/kernel/src/platform/aarch64/qcom_power.rs:28-36` |
 | Apps SMMU private contexts | UFS (handoff), WLAN (private bank chosen from a snapshot) | `.../smmu.rs:97-131`, `.../smmu_wlan.rs:42-81` |
 | Non-coherent DMA memory | Syscalls 117, 119; `DmaSpace::platform`, `alloc_noncached` | `dross/abi/src/lib.rs:20-25`, `dross/user/rt/src/pci.rs:388,516` |
 | Watchdog pet rule | Touch poll (60 s) and a modem session span (cap 30 min) exist; the modem span has no caller yet | `.../qcom_watchdog_runtime.rs:36-63,264,298-308,787` |
@@ -213,7 +213,7 @@ ADB interface, so `record_boot.py`'s wait (lines 73-90) cannot mistake it for a 
 | Piece | Where | New or changed | Purpose |
 |---|---|---|---|
 | USB power plan | `dross/user/qcom-platform/src/usb.rs` | new | Pure, host-tested list: rails, BCMs, power domain, resets, rates, branches, in order |
-| Profile 7 `USB` | `kernel/.../qcom_power.rs`, new `qcom_usb_power.rs` | new | Runs the plan under the guard through syscall 120; holds it until reset |
+| Profile 7 `USB` | `kernel/.../qcom_power.rs`, new `qcom_usb_power.rs` | new | Runs the plan under the guard through syscall 151; holds it until reset |
 | FDT admission and grants | `kernel/.../qcom.rs` | changed | Admit the exact stock nodes; publish `resource/qcom-usb-power`, `-regs`, `-phy`, `-dma` and read-only GCC pages for inventory |
 | SMMU group for `0x740` | `kernel/.../smmu.rs`, `smmu_wlan.rs` | changed | A second private Apps bank, owned by a user process that holds the USB lease |
 | Session pet kind | `kernel/.../qcom_watchdog_runtime.rs`, one syscall | new, on #2035's rule | Lets a USB session outlive 18 s, with a cap |

@@ -7,17 +7,26 @@ process's complete memory cost.
 ## Ownership
 
 A memory object owns RAM, borrows boot-module pages, or refers to device memory.
-RAM is allocated and zeroed before creation succeeds. There is no demand paging
-or swap. Closing a handle releases that handle's reference. CPU mappings, DMA
+`MEM_CREATE` RAM is allocated and zeroed before creation succeeds. Native anonymous
+reservations instead consume only virtual addresses and mapping metadata until
+commit enables demand-zero access; frames are allocated and charged on first touch.
+There is no swap. Closing a handle releases that handle's reference. CPU mappings, DMA
 mappings and transferred handles independently keep backing alive.
 
 Native memory objects retain their whole allocation while a handle or mapping
 refers to the object. Unmapping part of such an object does not decommit it.
-Linux anonymous mappings instead use page-owned backing: splitting a mapping
+Native anonymous reservations and Linux anonymous mappings use page-owned backing: splitting a mapping
 keeps references to its surviving pages, and unmapping a range can release the
 unused pages. An explicit handle to the original object still retains all of its
 pages. Fork copies private pages eagerly and preserves aliases; it does not use
 copy-on-write. Shared mappings keep the original backing and its original charge.
+
+`VM_CONTROL` decommit is limited to explicit private native reservations. It
+retains the reservation's permission ceiling, discards the selected backing
+after TLB invalidation, and supplies zeroes after recommit. A mapping created by
+sharing an address-space copy cannot be decommitted this way. Other aliases keep
+their pages and charge until their own references are released. Mixed requests
+covering native and delegated/device/shared mappings fail before changing either.
 
 CPU translations are invalidated before unmapped frames are reused. DMA
 translations are invalidated before a domain releases its reference to backing.
@@ -90,6 +99,7 @@ The native interfaces are:
 | `ACCOUNT_INFO(account, output)` | Writes charged bytes, peak bytes and limit as three `u64` values. Requires read rights; account 0 selects the caller's default. |
 | `MEM_CREATE_IN(account, size, flags)` | Creates memory using a supplied account. Requires write rights on it. |
 | `SPAWN(..., account)` | An optional final account selects the new process's default account; write rights are required. Zero inherits a child of the caller's account. |
+| `SPAWN_NATIVE_SUPERVISED(request)` | Uses the same native ELF loader/account selection, installing supervision before its first thread is published. Bootstrap moves only after successful launch. |
 | `SPAWN_LINUX_IN(account, args)` | Starts a Linux program with the supplied default account; write rights are required. |
 
 `dross-rt` provides these calls, including native bootstrap `spawn_in`. Ordinary

@@ -1,0 +1,9 @@
+[package]
+name = "apple-dcp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Passive internal DCP inventory and serialized timing decoder"
+
+[dev-dependencies]
+fdt = "=0.1.5"

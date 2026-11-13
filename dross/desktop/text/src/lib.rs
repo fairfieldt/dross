@@ -13,7 +13,7 @@ mod raster;
 mod rich;
 mod truncate;
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, GlyphRun,
     Layout, LayoutContext, OverflowWrap, PositionedLayoutItem, StyleProperty, style::Brush,
@@ -225,7 +225,7 @@ pub struct TextSystem {
     cache: GlyphCache,
     families: Vec<String>,
     /// What's registered, for another system over the same fonts.
-    fonts_registered: Vec<&'static [u8]>,
+    fonts_registered: Vec<Blob<u8>>,
 }
 impl TextSystem {
     /// `cache_bytes` bounds the glyph cache. Every program can afford a few MiB.
@@ -250,8 +250,8 @@ impl TextSystem {
     /// A new system over the same fonts, for another window of the program. The bytes are shared.
     pub fn another(&self, cache_bytes: usize) -> Self {
         let mut system = Self::new(cache_bytes);
-        for bytes in &self.fonts_registered {
-            system.register(bytes);
+        for blob in &self.fonts_registered {
+            system.register_blob(blob.clone());
         }
         system
     }
@@ -259,9 +259,18 @@ impl TextSystem {
     /// Adds every face in a font file. The bytes must not change while mapped: nothing may
     /// hold a writable handle to them. A file that isn't a font adds nothing.
     pub fn register(&mut self, bytes: &'static [u8]) -> Vec<FontId> {
-        let blob = Blob::new(alloc::sync::Arc::new(bytes));
+        self.register_blob(Blob::new(Arc::new(bytes)))
+    }
+
+    /// Adds an immutable owned snapshot. This system and systems made with
+    /// `another` retain the bytes; callers need not leak or keep a separate copy.
+    pub fn register_owned(&mut self, bytes: Arc<[u8]>) -> Vec<FontId> {
+        self.register_blob(Blob::new(Arc::new(bytes)))
+    }
+
+    fn register_blob(&mut self, blob: Blob<u8>) -> Vec<FontId> {
         let id = blob.id();
-        let faces = self.fonts.collection.register_fonts(blob, None);
+        let faces = self.fonts.collection.register_fonts(blob.clone(), None);
         let mut ids = Vec::new();
         for (family, infos) in faces {
             if let Some(name) = self.fonts.collection.family_name(family) {
@@ -274,7 +283,7 @@ impl TextSystem {
         }
         self.configure_fallback();
         if !ids.is_empty() {
-            self.fonts_registered.push(bytes);
+            self.fonts_registered.push(blob);
         }
         ids
     }
@@ -433,5 +442,49 @@ impl TextSystem {
     /// Names of the registered font families, in registration order.
     pub fn families(&self) -> &[String] {
         &self.families
+    }
+}
+
+#[cfg(test)]
+mod owned_font_tests {
+    use super::*;
+
+    #[test]
+    fn another_retains_owned_fonts_and_releases_them_after_rendering() {
+        let bytes: Arc<[u8]> = Arc::from(&include_bytes!("../../fonts/NotoSans-Regular.ttf")[..]);
+        let weak = Arc::downgrade(&bytes);
+        let mut first = TextSystem::new(1 << 16);
+        assert!(!first.register_owned(bytes.clone()).is_empty());
+        let mut second = first.another(1 << 16);
+        drop(bytes);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        let layout = second.layout("Address café", &Style::default(), None);
+        assert!(layout.runs().iter().all(|run| run.missing == 0));
+        let mut covered = 0;
+        second.paint(&layout, 0, 0, |mask| {
+            covered += mask.coverage.iter().filter(|v| **v != 0).count();
+        });
+        assert!(covered > 50);
+        drop(layout);
+        drop(second);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn static_font_registration_and_another_render_the_same_text() {
+        let mut first = TextSystem::new(1 << 16);
+        assert!(!first.register(include_bytes!("../../fonts/NotoSans-Regular.ttf")).is_empty());
+        let mut second = first.another(1 << 16);
+        let sample = "Address café";
+        let a = first.layout(sample, &Style::default(), None);
+        let b = second.layout(sample, &Style::default(), None);
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        let mut first_masks = Vec::new();
+        let mut second_masks = Vec::new();
+        first.paint(&a, 0, 0, |mask| first_masks.push(mask.coverage.to_vec()));
+        second.paint(&b, 0, 0, |mask| second_masks.push(mask.coverage.to_vec()));
+        assert!(!first_masks.is_empty());
+        assert_eq!(first_masks, second_masks);
     }
 }

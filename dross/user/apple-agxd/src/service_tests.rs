@@ -74,6 +74,10 @@ struct TestBackend {
     fault: bool,
     observed_fence: Option<Snapshot>,
     mutation_progress: MutationProgress,
+    // Deterministic virtual duration of one independently bounded callback.
+    // Zero for ordinary fixtures; no sleeps or native hardware timing claim.
+    callback_ns: u64,
+    elapsed_ns: u64,
 }
 impl TestBackend {
     fn new() -> Self {
@@ -100,6 +104,8 @@ impl TestBackend {
             fault: false,
             observed_fence: None,
             mutation_progress: MutationProgress::Complete,
+            callback_ns: 0,
+            elapsed_ns: 0,
         }
     }
     fn resource(&mut self, realm: RealmId, kind: ObjectKind, bytes: u64) -> Resource {
@@ -120,6 +126,9 @@ impl TestBackend {
     }
     fn all_unpinned(&self) -> bool {
         self.pins.iter().all(|p| !p.pinned.load(Ordering::Acquire))
+    }
+    fn charge_callback(&mut self) {
+        self.elapsed_ns += self.callback_ns;
     }
 }
 impl Backend for TestBackend {
@@ -234,6 +243,7 @@ impl Backend for TestBackend {
     ) -> Result<(), Errno> {
         assert_eq!(resource.realm, realm);
         self.log.push("release-quiescent-resource");
+        self.charge_callback();
         if self.fail_release_resource {
             return Err(-5);
         }
@@ -258,6 +268,7 @@ impl Backend for TestBackend {
         mutation: MutationView<'_>,
     ) -> Result<Mutation, PrepareFailure<Mutation>> {
         self.log.push("prepare-mutation");
+        self.charge_callback();
         let action = match mutation {
             MutationView::Bind { vm, bindings } => {
                 resources.vm(vm).unwrap();
@@ -297,6 +308,7 @@ impl Backend for TestBackend {
     fn commit_mutation(&mut self, realm: RealmId, mutation: &mut Mutation) -> Decision {
         assert_eq!(realm, mutation.realm);
         self.log.push("commit-mutation");
+        self.charge_callback();
         let decision = self.mutation_decision.take().unwrap_or(Decision::Committed);
         if !matches!(decision, Decision::RejectedUnpublished(_)) {
             match &mutation.action {
@@ -317,6 +329,7 @@ impl Backend for TestBackend {
     ) -> MutationProgress {
         assert_eq!(realm, mutation.realm);
         self.log.push("finish-mutation");
+        self.charge_callback();
         if self.mutation_progress == MutationProgress::Complete {
             assert!(mutation.live.swap(false, Ordering::AcqRel));
         }
@@ -329,6 +342,7 @@ impl Backend for TestBackend {
     ) -> Result<(), Errno> {
         assert_eq!(realm, mutation.realm);
         self.log.push("release-unpublished-mutation");
+        self.charge_callback();
         assert!(mutation.live.swap(false, Ordering::AcqRel));
         Ok(())
     }
@@ -1591,10 +1605,14 @@ fn failed_closed_bo_retirement_retains_every_removed_core_resource() {
     b.fail_release_resource = true;
     c.poll(&mut b, 0);
     assert!(c.is_lost());
+    let still_in_core = [bo, other]
+        .iter()
+        .filter(|&&id| c.resource(Id::from_raw(id)).is_ok())
+        .count();
     assert_eq!(
-        c.retained_resources.len(),
+        c.retained_resources.len() + still_in_core,
         2,
-        "all removed records must survive the first cleanup error"
+        "every BO must survive either in the bounded core selection or retained after release failure"
     );
     assert!(
         c.retained_resources
@@ -1856,6 +1874,327 @@ fn closed_bo_unbind_keeps_lifetime_mapping_and_pins_until_async_retirement_compl
 }
 
 #[test]
+fn closed_bo_backlog_yields_to_other_realm_before_original_deadline() {
+    let (mut owner, mut backend, pool, vm, first, queue) = setup();
+    let mut bos = alloc::vec![first];
+    for id in 0..7 {
+        let Reply::BoCreated { bo, .. } = request(
+            &mut owner,
+            &mut backend,
+            100 + id,
+            Request::BoCreate {
+                size: wire::GRANULE,
+                flags: 0,
+                vm: 0,
+            },
+            0,
+        ) else {
+            panic!()
+        };
+        bos.push(bo);
+    }
+    request(
+        &mut owner,
+        &mut backend,
+        110,
+        Request::VmBind {
+            vm,
+            binds: bos
+                .iter()
+                .enumerate()
+                .map(|(index, &bo)| Bind {
+                    flags: 6,
+                    bo,
+                    offset: 0,
+                    bytes: wire::GRANULE,
+                    address: (1 << 33) + index as u64 * wire::GRANULE,
+                })
+                .collect(),
+        },
+        0,
+    );
+    let pins: Vec<_> = bos
+        .iter()
+        .map(|&bo| owner.resource(Id::from_raw(bo)).unwrap().pin.clone())
+        .collect();
+    request(
+        &mut owner,
+        &mut backend,
+        111,
+        Request::Submit {
+            queue,
+            in_sync_count: 0,
+            syncs: Vec::new(),
+            commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255],
+        },
+        0,
+    );
+    // Close calls arrive one per owner turn while actual completion is still
+    // pending. This forms a legal cleanup backlog, without batching receives
+    // or pretending descriptor close completes GPU work.
+    for (index, &bo) in bos.iter().enumerate() {
+        request(
+            &mut owner,
+            &mut backend,
+            200 + index as u64,
+            Request::BoClose { bo },
+            0,
+        );
+    }
+    assert_eq!(owner.closed.len(), bos.len());
+    assert_eq!(
+        owner.client.bindings(Id::from_raw(vm)).unwrap().len(),
+        bos.len()
+    );
+    assert!(pins.iter().all(|pin| pin.pinned.load(Ordering::Acquire)));
+    let mut peer = Connection::new(&mut backend, pool.clone()).ok().unwrap();
+    let sync = sync(&mut peer, &mut backend, 1);
+    enqueue(
+        &mut peer,
+        2,
+        Request::SyncQuery {
+            handles: alloc::vec![sync],
+            last_submitted: false,
+        },
+        0,
+    );
+    let original_service_deadline = peer.pending.front().unwrap().deadline;
+    let original_transport_deadline = 1_000_000_000;
+    let first_callback = backend.log.len();
+    // Each callback is individually nonblocking and80ms, below the observed
+    // native176ms maximum. Advance virtual time instead of sleeping: this
+    // checks aggregate fairness, not this CPU's speed or today's call count.
+    backend.callback_ns = 80_000_000;
+    backend.complete = true;
+    owner.poll(&mut backend, 0);
+    let peer_started = backend.elapsed_ns;
+    peer.poll(&mut backend, peer_started);
+    let peer_finished = backend.elapsed_ns;
+    let answer = peer.take_answer().unwrap();
+    assert_eq!(answer.packet.result, Ok(Reply::Query(alloc::vec![0])));
+    peer.finish_reply(answer.token, true).unwrap();
+    let aggregate_callbacks = backend.log.len() - first_callback;
+    // Eventual cleanup still requires each backend mutation/completion proof;
+    // yielding must not discard live work, free a pin or renew a public wait.
+    for _ in 0..100 {
+        if owner.closed.is_empty() {
+            break;
+        }
+        let now = backend.elapsed_ns;
+        owner.poll(&mut backend, now);
+    }
+    assert!(owner.closed.is_empty());
+    assert!(pins.iter().all(|pin| !pin.pinned.load(Ordering::Acquire)));
+    backend.callback_ns = 0;
+    backend.quiescent = true;
+    owner.owner_release_after_quiescence(&mut backend).unwrap();
+    peer.owner_release_after_quiescence(&mut backend).unwrap();
+    assert!(backend.all_unpinned());
+    assert_eq!(pool.clients(), 0);
+    assert!(
+        peer_finished < original_service_deadline && peer_finished < original_transport_deadline,
+        "one realm starved peer SyncQuery: started={peer_started} finished={peer_finished}, original service={original_service_deadline} transport={original_transport_deadline}; {aggregate_callbacks} backend/log steps, each charged callback80ms"
+    );
+}
+
+#[test]
+fn deferred_cleanup_completions_share_budget_with_new_cleanup_and_reclamation() {
+    let mut backend = TestBackend::new();
+    let pool = Admission::new();
+    let mut owner = Connection::new(&mut backend, pool.clone()).ok().unwrap();
+    let mut bos = Vec::new();
+    for index in 0..8 {
+        let base = 100 + index * 10;
+        let Reply::VmCreated(vm) = request(
+            &mut owner,
+            &mut backend,
+            base,
+            Request::VmCreate {
+                kernel_start: (1 << 39) - (32 << 30),
+                kernel_end: 1 << 39,
+            },
+            0,
+        ) else {
+            panic!()
+        };
+        let Reply::BoCreated { bo, .. } = request(
+            &mut owner,
+            &mut backend,
+            base + 1,
+            Request::BoCreate {
+                size: wire::GRANULE,
+                flags: 0,
+                vm: 0,
+            },
+            0,
+        ) else {
+            panic!()
+        };
+        request(
+            &mut owner,
+            &mut backend,
+            base + 2,
+            Request::VmBind {
+                vm,
+                binds: alloc::vec![Bind {
+                    flags: 6,
+                    bo,
+                    offset: 0,
+                    bytes: wire::GRANULE,
+                    address: 1 << 33
+                }],
+            },
+            0,
+        );
+        bos.push(bo);
+    }
+    let pins: Vec<_> = bos
+        .iter()
+        .map(|&bo| owner.resource(Id::from_raw(bo)).unwrap().pin.clone())
+        .collect();
+    backend.mutation_progress = MutationProgress::Pending;
+    for (index, &bo) in bos.iter().enumerate() {
+        // Simulate a busy hardware owner while ordinary closes accumulate.
+        // This is an explicit unpublished rejection, never an accepted cancel.
+        backend.mutation_prepare_error = Some(-16);
+        request(
+            &mut owner,
+            &mut backend,
+            500 + index as u64,
+            Request::BoClose { bo },
+            0,
+        );
+    }
+    backend.mutation_prepare_error = None;
+    backend.mutation_progress = MutationProgress::Pending;
+    owner.poll(&mut backend, 0);
+    assert!(!owner.mutations.is_empty());
+    assert!(owner.mutations.iter().all(|work| work.cleanup));
+    assert!(pins.iter().all(|pin| pin.pinned.load(Ordering::Acquire)));
+    let original_deadlines: Vec<_> = owner.mutations.iter().map(|work| work.deadline).collect();
+    let mut peer = Connection::new(&mut backend, pool.clone()).ok().unwrap();
+    let sync = sync(&mut peer, &mut backend, 1);
+    enqueue(
+        &mut peer,
+        2,
+        Request::SyncQuery {
+            handles: alloc::vec![sync],
+            last_submitted: false,
+        },
+        0,
+    );
+    let original_deadline = peer.pending.front().unwrap().deadline;
+    backend.callback_ns = 80_000_000;
+    backend.mutation_progress = MutationProgress::Complete;
+    owner.poll(&mut backend, 0);
+    let peer_finished = backend.elapsed_ns;
+    peer.poll(&mut backend, peer_finished);
+    let answer = peer.take_answer().unwrap();
+    assert_eq!(answer.packet.result, Ok(Reply::Query(alloc::vec![0])));
+    peer.finish_reply(answer.token, true).unwrap();
+    for _ in 0..100 {
+        if owner.closed.is_empty() {
+            break;
+        }
+        let now = backend.elapsed_ns;
+        owner.poll(&mut backend, now);
+    }
+    assert!(owner.closed.is_empty());
+    assert!(owner.mutations.is_empty());
+    assert!(pins.iter().all(|pin| !pin.pinned.load(Ordering::Acquire)));
+    backend.callback_ns = 0;
+    backend.quiescent = true;
+    owner.owner_release_after_quiescence(&mut backend).unwrap();
+    peer.owner_release_after_quiescence(&mut backend).unwrap();
+    assert!(backend.all_unpinned());
+    assert_eq!(pool.clients(), 0);
+    assert!(
+        peer_finished < original_deadline,
+        "deferred cleanup starved peer: finished={peer_finished}, original peer deadline={original_deadline}, cleanup deadlines={original_deadlines:?}"
+    );
+}
+
+#[test]
+fn cleanup_unpublished_rejections_fit_budget_and_preserve_mappings_until_exact_release() {
+    for prepare_rejected in [true, false] {
+        let (mut owner, mut backend, pool, vm, bo, _) = setup();
+        let pin = owner.resource(Id::from_raw(bo)).unwrap().pin.clone();
+        backend.callback_ns = 80_000_000;
+        if prepare_rejected {
+            backend.mutation_prepare_error = Some(-16);
+        } else {
+            backend.mutation_decision = Some(Decision::RejectedUnpublished(-16));
+        }
+        enqueue(&mut owner, 90, Request::BoClose { bo }, 0);
+        owner.poll(&mut backend, 0);
+        assert!(backend.elapsed_ns < DRAIN_NS);
+        assert!(!owner.is_lost());
+        assert!(owner.mutations.is_empty());
+        assert_eq!(owner.client.bindings(Id::from_raw(vm)).unwrap().len(), 1);
+        assert!(pin.pinned.load(Ordering::Acquire));
+        assert!(
+            backend
+                .mutations
+                .iter()
+                .all(|live| !live.load(Ordering::Acquire))
+        );
+        let answer = owner.take_answer().unwrap();
+        assert_eq!(answer.packet.result, Ok(Reply::Empty));
+        owner.finish_reply(answer.token, true).unwrap();
+        let now = backend.elapsed_ns;
+        owner.poll(&mut backend, now);
+        assert!(owner.closed.is_empty());
+        assert!(!pin.pinned.load(Ordering::Acquire));
+        assert_eq!(
+            backend
+                .log
+                .iter()
+                .filter(|&&site| site == "release-quiescent-resource")
+                .count(),
+            1
+        );
+        backend.callback_ns = 0;
+        backend.quiescent = true;
+        owner.owner_release_after_quiescence(&mut backend).unwrap();
+        assert!(backend.all_unpinned());
+        assert_eq!(pool.clients(), 0);
+    }
+}
+
+#[test]
+fn expired_accepted_cleanup_keeps_original_deadline_and_retains_custody_without_callback() {
+    let (mut owner, mut backend, pool, _, bo, _) = setup();
+    backend.mutation_progress = MutationProgress::Pending;
+    request(&mut owner, &mut backend, 90, Request::BoClose { bo }, 0);
+    assert_eq!(owner.mutations.len(), 1);
+    assert!(owner.mutations[0].cleanup);
+    let deadline = owner.mutations[0].deadline;
+    let finishes = backend
+        .log
+        .iter()
+        .filter(|&&site| site == "finish-mutation")
+        .count();
+    owner.poll(&mut backend, deadline);
+    assert!(owner.is_lost());
+    assert!(owner.mutations[0].quarantined);
+    assert_eq!(owner.mutations[0].deadline, deadline);
+    assert_eq!(
+        backend
+            .log
+            .iter()
+            .filter(|&&site| site == "finish-mutation")
+            .count(),
+        finishes
+    );
+    assert!(!backend.all_unpinned());
+    assert_eq!(pool.clients(), 1);
+    backend.quiescent = true;
+    owner.owner_release_after_quiescence(&mut backend).unwrap();
+    assert!(backend.all_unpinned());
+    assert_eq!(pool.clients(), 0);
+}
+
+#[test]
 fn committed_mutation_metadata_is_bounded_and_busy_rolls_back_only_unpublished_ticket() {
     let mut b = TestBackend::new();
     let mut c = Connection::new(&mut b, Admission::new()).ok().unwrap();
@@ -1987,4 +2326,66 @@ fn committed_vm_gate_holds_an_already_prepared_other_queue_job_after_its_depende
     }
     ids.sort_unstable();
     assert_eq!(ids, [11, 12]);
+}
+
+#[test]
+fn terminal_admission_seal_retains_published_uncertain_jobs_and_accepted_replies() {
+    for unknown in [false, true] {
+        let (mut c, mut b, admission, _, _, queue) = setup();
+        let out = sync(&mut c, &mut b, 5);
+        if unknown {
+            b.submit_decision = Some(Decision::Unknown(-5));
+        }
+        let token = enqueue(&mut c, 6, submit(queue, out), 0);
+        c.poll(&mut b, 0);
+        assert_eq!(c.active_jobs(), 1);
+        assert!(!c.ready.is_empty());
+        let jobs = c.jobs.len();
+        let replies = c.ready.len();
+        let active = c.active.len();
+        let pending = c.pending_calls();
+        let bytes = c.retained_rpc_bytes();
+        let log = b.log.clone();
+        admission.seal_terminal();
+        b.complete = true;
+        b.quiescent = true;
+        for now in [1, DRAIN_NS + 1, u64::MAX] {
+            c.poll(&mut b, now);
+        }
+        assert!(c.take_answer().is_none());
+        assert_eq!(c.finish_reply(token, true), Err(-16));
+        c.disconnect(-19);
+        assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+        assert!(matches!(
+            Connection::new(&mut b, admission.clone()),
+            Err(-16)
+        ));
+        assert_eq!(
+            c.enqueue(
+                Call::direct(RequestPacket {
+                    request_id: 7,
+                    request: Request::Hello
+                }),
+                1
+            )
+            .err()
+            .unwrap()
+            .errno,
+            -16
+        );
+        assert_eq!(
+            (
+                c.jobs.len(),
+                c.ready.len(),
+                c.active.len(),
+                c.pending_calls(),
+                c.retained_rpc_bytes()
+            ),
+            (jobs, replies, active, pending, bytes)
+        );
+        assert_eq!(b.log, log);
+        assert!(b.submissions.iter().all(|p| p.load(Ordering::Acquire)));
+        assert!(!b.all_unpinned());
+        core::mem::forget((c, b)); // same retained lifetime as the sealed Broker.
+    }
 }

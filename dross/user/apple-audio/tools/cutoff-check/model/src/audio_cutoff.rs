@@ -1,0 +1,10 @@
+#[path = "../../../../../../kernel/src/platform/aarch64/audio_cutoff/core.rs"]
+pub mod core;
+#[path = "../../../../../../kernel/src/platform/aarch64/audio_cutoff/admission.rs"]
+pub mod admission;
+#[path = "../../../../../../kernel/src/platform/aarch64/audio_cutoff/low.rs"]
+pub mod low;
+#[path = "../../../../../../kernel/src/platform/aarch64/audio_cutoff/gate.rs"]
+pub mod gate;
+#[path = "../../../../../../kernel/src/platform/aarch64/audio_cutoff/native.rs"]
+pub mod native;

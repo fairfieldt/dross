@@ -31,6 +31,8 @@ def main():
     source, sdk = args.source.resolve(), args.sdk.resolve()
     inputs = [*sorted(crate.rglob("*.rs")),
               *sorted((root / "dross/user/audiod/src").rglob("*.rs")),
+              *sorted((root / "dross/user/apple-audio/src").rglob("*.rs")),
+              root / "dross/user/apple-audio/Cargo.toml",
               root / "dross/user/audiod/Cargo.toml", crate / "prepare.py",
               crate / "qualify.py", crate / "Cargo.toml", crate / "Cargo.lock",
               crate / "upstream.json", crate / "LICENSE"]
@@ -114,6 +116,7 @@ def main():
     checks = {
         "actual_upstream_model": "Asahi J413 model: warm start, V/I heat, linked gains, cooling, malformed-block latch PASS; synthetic feedback only" in serial,
         "model_and_guard": "Native speaker boundary: actual Asahi model +owner guard, stamped decision, readback/timer gate and expiry PASS; synthetic observations only" in serial,
+        "feedback_ipc": "Audio feedback IPC: private channel, immutable RAM copy, RO and derived write denial, correlated Asahi decision, disconnect PASS; modeled timing only" in serial,
         "child_exit0": "dross-speaker-model exited with Ok(0)" in serial,
         "init_pass": "init: all checks passed" in serial,
         "clean_shutdown": "system: exit requested by init with code 0" in serial

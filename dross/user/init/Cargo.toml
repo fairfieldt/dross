@@ -13,3 +13,4 @@ bench = false
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
 acpi-tables = { path = "../../acpi" }
+powerd = { path = "../powerd", default-features = false }

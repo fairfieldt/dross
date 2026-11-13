@@ -40,6 +40,8 @@ struct Mapping {
     max_flags: u64,
     /// Rights of the handle the backing came through. `VM_MEMORY` and `PROCESS_LOOKUP` grant no more.
     rights: u32,
+    /// Explicit self-VM private anonymous reservation; decommit may discard its backing.
+    native_reservation: bool,
     /// Held while the framebuffer is mapped: the kernel log stays off it.
     _display: Option<crate::fbcon::Claim>,
 }
@@ -309,6 +311,9 @@ impl AddressSpace {
             for (index, (addr, original)) in snapshot.iter().enumerate() {
                 crate::memory::fork_checkpoint()?;
                 let mut mapping = original.clone();
+                // Shared copies are not private native reservations, even if
+                // the source VA began as one. They retain their shared backing.
+                mapping.native_reservation &= !shared && original.flags & FORK_SHARED == 0;
                 if let Some(memory) = &original.mem {
                     if !shared && original.flags & FORK_SHARED == 0 {
                         // Only the mapped window: the rest of the object isn't the child's.
@@ -644,6 +649,11 @@ impl AddressSpace {
             // Changed meanwhile: the program's retry finds what is there now.
             return Ok(Some(true));
         }
+        // Protection may have changed while the first half dropped the lock for
+        // shootdown, without replacing the backing. Never revive a revoked leaf.
+        if m.flags & vm::WRITE == 0 {
+            return Ok(Some(false));
+        }
         memory.make_private(index)?;
         let slot = leaf_slot(self.root, at, || self.allocate_table())?;
         let phys = memory.page_phys(index);
@@ -944,7 +954,14 @@ impl AddressSpace {
             vm::READ | vm::WRITE | vm::EXECUTE,
             rights::ALL,
             replace,
+            false,
         )
+    }
+
+    /// Sparse private native reservation. Fixed placement never replaces an existing range.
+    pub fn reserve_native(&self, len: u64, addr: u64) -> Result<u64, Error> {
+        self.insert(None, 0, len, addr, 0, vm::READ | vm::WRITE | vm::EXECUTE,
+                    rights::ALL, false, true)
     }
 
     /// Maps delegated backing, replacing the range (Linux `MAP_FIXED`).
@@ -1006,7 +1023,7 @@ impl AddressSpace {
         if effective & !max_flags != 0 {
             return Err(Error::AccessDenied);
         }
-        self.insert(Some(mem), offset, len, addr, flags, max_flags, rights, replace)
+        self.insert(Some(mem), offset, len, addr, flags, max_flags, rights, replace, false)
     }
 
     fn insert(
@@ -1019,6 +1036,7 @@ impl AddressSpace {
         max_flags: u64,
         rights: u32,
         replace: bool,
+        native_reservation: bool,
     ) -> Result<u64, Error> {
         let mut inner = self.inner.lock();
         let automatic = addr == 0;
@@ -1039,6 +1057,7 @@ impl AddressSpace {
             flags,
             max_flags,
             rights,
+            native_reservation,
             _display,
         };
         if !replace {
@@ -1288,6 +1307,36 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Discard only explicit native reservation backing. Validate the whole range
+    /// before splitting; delegated, device and shared mappings remain untouched.
+    /// Ceilings and handle rights survive, and aliases keep their own backing alive.
+    pub fn decommit_native(&self, addr: u64, len: u64) -> Result<(), Error> {
+        let end = Self::check_range(addr, len)?;
+        let mut inner = self.inner.lock();
+        Self::check_protect(&inner, addr, end, 0)?;
+        if inner.mappings.range(..end).any(|(&start, mapping)| {
+            start + mapping.len > addr && (!mapping.native_reservation || mapping.flags & FORK_SHARED != 0)
+        }) {
+            return Err(Error::AccessDenied);
+        }
+        let count = inner.mappings.range(..end).filter(|(start, mapping)| **start + mapping.len > addr).count();
+        let mut removed = Vec::new();
+        removed.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+        self.split_range(&mut inner, addr, end)?;
+        for (&start, mapping) in inner.mappings.range_mut(addr..end) {
+            self.uninstall(start, mapping.len);
+            let old = mapping.clone();
+            mapping.mem = None;
+            mapping.offset = 0;
+            mapping.flags = 0;
+            removed.push(old);
+        }
+        drop(inner);
+        // Old pages cannot be released while any CPU has a writable/executable TLB entry.
+        self.finish(addr, len, removed);
+        Ok(())
+    }
+
     /// Changes the access of [addr, addr+len), which must be covered by mappings (Linux `mprotect`). Reserved
     /// ranges get zeroed memory when they first become accessible.
     pub fn protect(&self, addr: u64, len: u64, flags: u64) -> Result<(), Error> {
@@ -1468,6 +1517,7 @@ impl AddressSpace {
                 self.unshare(at).map_err(|_| Error::InvalidArgs)?;
                 continue;
             }
+            // The callback may wake an indirect Waiter; its stack is not a closed leaf.
             return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }
@@ -1707,6 +1757,10 @@ impl AddressSpace {
     /// Bytes of address space in use, and of those with memory behind them.
     /// Validate the delegated executable range before synchronizing instruction visibility.
     pub fn sync_icache(&self, start: u64, end: u64) -> Result<(), Error> {
+        self.sync_icache_checked(start, end).map(|_| ())
+    }
+
+    fn sync_icache_checked(&self, start: u64, end: u64) -> Result<u64, Error> {
         if start > end || end > USER_TOP {
             return Err(Error::OutOfRange);
         }
@@ -1727,16 +1781,20 @@ impl AddressSpace {
         if !SYNC_EXECUTABLE {
             drop(inner);
             sync_icache();
-            return Ok(());
+            return Ok(0);
         }
         // An empty range means everything executable.
         let (first, last) = if start == end { (0, USER_TOP) } else { (start, end) };
+        let mut visited = 0;
         for (&base, mapping) in inner.mappings.range(..last) {
             if base + mapping.len <= first || mapping.flags & vm::EXECUTE == 0 {
                 continue;
             }
             let Some(memory) = &mapping.mem else { continue };
-            for page in 0..mapping.len / PAGE {
+            let first_page = first.saturating_sub(base) / PAGE;
+            let last_page = (last.min(base + mapping.len) - base).div_ceil(PAGE);
+            for page in first_page..last_page {
+                visited += 1;
                 let phys = memory.page_phys(((mapping.offset + page * PAGE) / PAGE) as usize);
                 if phys != 0 {
                     sync_executable(phys);
@@ -1745,7 +1803,7 @@ impl AddressSpace {
         }
         drop(inner);
         sync_icache();
-        Ok(())
+        Ok(visited)
     }
     pub fn sizes(&self) -> (u64, u64) {
         let inner = self.inner.lock();
@@ -1844,11 +1902,67 @@ pub fn audit_test() {
     assert_eq!(account.stats()[0], 0);
     crate::println!("paging: page-table allocation rollback and retry passed");
     audit_reservation_account();
+    audit_native_reservations();
+    audit_icache_overlap();
     audit_address_reuse();
     audit_policy();
+    audit_cow_protect();
     audit_resident_copy();
     audit_injection();
     audit_accounting();
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_icache_overlap() {
+    if !SYNC_EXECUTABLE { return; }
+    let account = crate::account::Account::new(2 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let length = 2 << 30;
+        let memory = Arc::new(Memory::anonymous_paged_in(length, account.clone()).unwrap());
+        let base = space.map(memory, 0, length, 0x100000, vm::READ | vm::EXECUTE).unwrap();
+        let middle = base + length / 2;
+        assert_eq!(space.sync_icache_checked(middle + 7, middle + 8), Ok(1));
+        assert_eq!(space.sync_icache_checked(middle + PAGE - 1, middle + PAGE + 1), Ok(2));
+        assert_eq!(space.sync_icache_checked(base + length - 1, base + length), Ok(1));
+        space.unmap_range(base, length).unwrap();
+        let memory = Arc::new(Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap());
+        space.map(memory, 0, 4 * PAGE, base, vm::READ | vm::EXECUTE).unwrap();
+        assert_eq!(space.sync_icache_checked(0, 0), Ok(4));
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: sparse icache overlap visits requested pages and preserves empty-range convention");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_native_reservations() {
+    let account = crate::account::Account::new(2 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let before = account.stats()[0];
+        let base = space.reserve_native(3 * PAGE, 0x100000).unwrap();
+        assert_eq!(account.stats()[0] - before, MAPPING_BYTES);
+        space.protect(base, 3 * PAGE, vm::READ | vm::WRITE).unwrap();
+        let (memory, offset) = space.lookup(base + PAGE).unwrap();
+        memory.write(offset, &[0x5a]).unwrap();
+        let shared = AddressSpace::new_in(account.clone()).unwrap();
+        space.copy_into(&shared, account.clone(), true).unwrap();
+        assert!(matches!(shared.decommit_native(base + PAGE, PAGE), Err(Error::AccessDenied)));
+        let private = AddressSpace::new_in(account.clone()).unwrap();
+        space.copy_into(&private, account.clone(), false).unwrap();
+        private.decommit_native(base + PAGE, PAGE).unwrap();
+        let mut byte = [0];
+        memory.read(offset, &mut byte).unwrap();
+        assert_eq!(byte, [0x5a]);
+        space.decommit_native(base + PAGE, PAGE).unwrap();
+        assert!(space.lookup(base + PAGE).is_none());
+        space.protect(base + PAGE, PAGE, vm::READ | vm::WRITE).unwrap();
+        let (fresh, offset) = space.lookup(base + PAGE).unwrap();
+        fresh.read(offset, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: native reservation decommit, shared-copy rejection and accounting passed");
 }
 
 /// Each mapping charges MAPPING_BYTES to the space's account, before anything changes.
@@ -2021,6 +2135,41 @@ fn audit_policy() {
     crate::println!(
         "paging: Unix range, composed pages, fork/vfork, permissions and atomic replacement passed"
     );
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_cow_protect() {
+    let account = crate::account::Account::new(4 << 20);
+    for flags in [0, vm::READ] {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let child = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_paged_in(PAGE, account.clone()).unwrap());
+        memory.write(0, &[0x5a]).unwrap();
+        let base = space.map(memory, 0, PAGE, 0x100000, vm::READ | vm::WRITE).unwrap();
+        space.copy_into(&child, account.clone(), false).unwrap();
+        let (memory, offset) = space.lookup(base).unwrap();
+        assert_eq!(offset, 0);
+        assert!(memory.page_shared(0));
+        let physical = memory.page_phys(0);
+        // Deterministically take the second half after protect won the gap
+        // between the first half's unlock/shootdown and its new lock.
+        space.protect(base, PAGE, flags).unwrap();
+        let leaf = space.leaf(base);
+        assert_eq!(space.write_fault_unmapped(base, memory.clone(), 0), Ok(Some(false)));
+        assert_eq!(space.leaf(base), leaf);
+        assert_eq!(memory.page_phys(0), physical);
+        assert!(memory.page_shared(0));
+        // Restoring write access still permits the real CoW break.
+        space.protect(base, PAGE, vm::READ | vm::WRITE).unwrap();
+        assert_eq!(space.write_fault_unmapped(base, memory.clone(), 0), Ok(Some(true)));
+        assert!(space.leaf(base).is_some_and(leaf_writable));
+        assert_ne!(memory.page_phys(0), physical);
+        let mut byte = [0];
+        child.copy_remote(base, &mut byte, false).unwrap();
+        assert_eq!(byte, [0x5a]);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: CoW completion respects concurrent protection revocation");
 }
 
 #[cfg(feature = "audit-test")]

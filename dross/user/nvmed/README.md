@@ -94,3 +94,5 @@ bridge's link and slot state whether or not a drive is present, and needs no dri
 `DROSS_RV_NVME_MODE=raw|install|files` with `DROSS_RV_NVME_FIXTURE=EXT4IMAGE` for `install` build the ones that overwrite
 the disk, as do `speed` and `files-speed`, which time transfers past and on the installed filesystem. `rv-nvme` refuses those on the FU740 for anything but `ERASABLE`, the one drive whose owner has said so, and refuses the
 modes that need QEMU's failure injection.
+
+Apple ANS2 is a separate transport. [The passive layer and native ownership design](ANS.md) do not activate a hardware executor.

@@ -78,13 +78,13 @@ entirely: the full ISP path (b), ICP firmware, face detection, secure camera.
 | Area | State | Evidence |
 |---|---|---|
 | Camera code | None. Searched the snapshot for `camss`, `csiphy`, `cci`, `imx`, `vfe`, `ife`, `csid`, `camcc`, `titan`, `camera`: hits are only the bench webcam, game cameras and SMMU console paging | `grep` over `dross/kernel`, `dross/user`, `dross/phone`, `driver/` |
-| Power coordinator | Profiles UFS 1, GPU 2, MSS 3, TOUCH 4, TOUCH_COLD 5, ADSP 6 behind syscall 120 | `dross/kernel/src/platform/aarch64/qcom_power.rs:28-36`, `dross/user/qcom-platform/BROKER.md` |
+| Power coordinator | Profiles UFS 1, GPU 2, MSS 3, TOUCH 4, TOUCH_COLD 5, ADSP 6, USB 7 behind syscall 151 | `dross/kernel/src/platform/aarch64/qcom_power.rs:28-36`, `dross/user/qcom-platform/BROKER.md` |
 | RPMh rails already voted by a profile | `smpa3` 1.352 V, `bobb1` 3.6 V, `ldoa1` 0.88 V, `ldoa26` 1.2 V (UFS); not `vsa1`, not `ldoa21` | `dross/user/qcom-platform/src/ufs.rs:65-68` |
 | GCC pages admitted (read-only) | 44000, 52000, 71000, 77000, 82000, 8c000. Not b000 (camera branches) | `dross/user/qcom-platform/README.md` |
 | TLMM pins | Fixed pages for GPIO 49, 50, 88, 99, 125 only, kernel-private, v2 tile table | `qcom_geni_power.rs:14-17`, `driver/qcom-geni/PROVENANCE.md` |
 | I2C | GENI I2C, kernel-private PIO for touch. No CCI | `qcom_touch.rs`, `driver/qcom-geni/` |
 | SMMU | Private contexts for UFS, GPU, GMU, WLAN; proven-free bank/SMR chooser for WLAN | `smmu.rs:39-47`, `smmu_wlan.rs` |
-| DMA memory | 32 MiB private non-cached pool, syscall 119; cache sync, syscall 117 | `dross/kernel/src/dma_noncached_model.rs:6`, `dross/abi/src/lib.rs:20-25` |
+| DMA memory | 32 MiB private non-cached pool, syscall 150; cache sync, syscall 148 | `dross/kernel/src/dma_noncached_model.rs:6`, `dross/abi/src/lib.rs:20-25` |
 | User interrupts | `IRQ_BIND` 102, `IRQ_ACK` 103 | `dross/abi/src/lib.rs:298-302` |
 | Watchdog | Whole-boot guard 15 s/18 s; per-kind budgets; pets only for named kinds | `qcom_watchdog_runtime.rs:15-55`, `dross/phone/WATCHDOG.md` |
 | Panel output | Firmware framebuffer 1080x2280 at `0x9d400000`, CPU copy | `dross/phone/ENCHILADA.md:253-255` |

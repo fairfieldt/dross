@@ -73,6 +73,11 @@ enum Environment {
 }
 const ENTRIES: &[Entry] = &[
     Entry {
+        command: "browser", module: "module/oscar-browser-window", name: m::browser,
+        size: (800, 600), environment: Environment::Native, gpu: true,
+        services: &[], helper: None,
+    },
+    Entry {
         command: "terminal",
         module: "module/oscar-term",
         name: m::terminal,
@@ -508,6 +513,9 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
+            // The browser renders through a gpu grant, or on the CPU where that is configured.
+            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
+                && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| {
                 e.command != "quake-wgpu"
                     || b.value("gpu-hardware") == Some("1")
@@ -519,6 +527,13 @@ impl Desktop<'_> {
     }
 
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        // The browser is a supervised local-page application. Its fixed route
+        // deliberately bypasses generic file/grant/argument inheritance.
+        if entry.program == "oscar-browser-window" &&
+            (entry.environment != Environment::Native || !entry.gpu ||
+             !entry.services.is_empty() || entry.helper.is_some()) {
+            return Err(Error::AccessDenied);
+        }
         let graphics = Graphics::for_app(
             ARCHITECTURE,
             entry.environment == Environment::Native,
@@ -547,6 +562,9 @@ impl Desktop<'_> {
                 return Ok(());
             }
             break;
+        }
+        if entry.program == "oscar-browser-window" {
+            return self.start_browser();
         }
         if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
             return Err(Error::NoResources);
@@ -686,6 +704,149 @@ impl Desktop<'_> {
             );
         }
         started
+    }
+
+    /// A fresh confined endpoint for `.apps/oscar-browser-window`, made if missing. The broad
+    /// directory stays here. Without a writable files service the browser keeps its data in memory.
+    fn browser_profile(&mut self) -> Result<Option<OwnedHandle>, Error> {
+        let Some(broker) = self.services.as_mut() else { return Ok(None) };
+        let until = Deadline::from_now(Duration::from_secs(10));
+        let profile = broker.connect(FILES.1, FILES.2, ENDPOINT_RIGHTS, until)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|connection| Directory::new(connection.endpoint).map_err(|error| format!("{error:?}")))
+            .and_then(|mut root| {
+                for directory in [".apps", ".apps/oscar-browser-window"] {
+                    match root.create_directory(directory, until) {
+                        Ok(()) | Err(FileError::Exists) => {}
+                        Err(error) => return Err(format!("{directory}: {error:?}")),
+                    }
+                }
+                root.open_directory_endpoint(".apps/oscar-browser-window", true, until)
+                    .map_err(|error| format!("{error:?}"))
+            });
+        match profile {
+            Ok(profile) => {
+                println!("launcher: browser profile granted");
+                Ok(Some(profile))
+            }
+            Err(error) => {
+                println!("launcher: browser profile: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn start_browser(&mut self) -> Result<(), Error> {
+        let b = self.b;
+        let fixture = match b.value("browser-page") {
+            None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
+        };
+        // An explicit start page; the browser parses it again and refuses what it can't load.
+        let url = b.value("browser-url");
+        if url.is_some_and(|url| fixture || !browser_url(url)) {
+            return Err(Error::InvalidArgs);
+        }
+        // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
+        let software = b.value("gpu-software") == Some("1");
+        let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
+        let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
+        let mut owners: Vec<OwnedHandle> = Vec::new();
+        let mut boot = Builder::default().value("child-name", "oscar-browser-window")
+            .value("run-ms", if fixture { "45000" } else { "0" })
+            .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
+        for (role, length, digest) in [
+            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots"),
+            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans"),
+            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold"),
+        ] {
+            if b.handles.iter().filter(|(n,_)| n==role).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+                return Err(Error::InvalidArgs);
+            }
+            let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
+            let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
+            if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
+                hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(Error::InvalidArgs);
+            }
+            let memory = b.handle(role).ok_or(Error::NotFound)?;
+            if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
+                return Err(Error::OutOfRange);
+            }
+            // Copy only the declared payload. The child never gets trailing
+            // pages from a larger asset container or any writable alias.
+            let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
+            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
+            let copy=dross_rt::owned::Memory::create(span,0)?;
+            let from=source.map(0,span,dross_abi::vm::READ)?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            for offset in 0..bytes.parse::<usize>().unwrap() {
+                unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
+                    core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
+            }
+            drop(from);drop(to);drop(source);
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
+            owners.push(grant.into_untyped());
+        }
+        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
+        owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
+        if !software {
+            if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
+                return Err(Error::NoResources);
+            }
+            let raw = dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap())?;
+            // The common CONNECT returns a renderer Channel, never a factory.
+            let original = unsafe { OwnedHandle::from_raw(raw) };
+            sys::channel_progress(raw)?;
+            let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
+                rights::DUPLICATE | rights::TRANSFER)?;
+            drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+        } else { boot = boot.value("arg", "--software"); }
+        if fixture { boot = boot.value("arg", "--window-fixture"); }
+        if let Some(url) = url { boot = boot.value("arg", &format!("--url={url}")); }
+        // Each start gets a fresh connect-only factory from the broker. Without one the browser
+        // still runs local pages, so a missing network is reported, not fatal.
+        if let Some(broker) = self.services.as_mut() {
+            match broker.connect(NETWORK.1, NETWORK.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(10))) {
+                Ok(connection) => {
+                    println!("launcher: browser network connected");
+                    boot = boot.handle("network-tcp", connection.endpoint.as_handle().as_raw());
+                    owners.push(connection.endpoint);
+                }
+                Err(error) => println!("launcher: browser network: {error:?}"),
+            }
+        }
+        // Its profile: a directory of its own within the user's files, never the files themselves.
+        // Without a files service (no disk) it keeps its data in memory.
+        if let Some(profile) = self.browser_profile()? {
+            boot = boot.handle("files", profile.as_handle().as_raw());
+            owners.push(profile);
+        }
+        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
+            let (_, resolver) = self.grants.remove(at);
+            println!("launcher: browser resolver granted");
+            boot = boot.handle("resolver", resolver);
+            owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        }
+        let (ours, theirs) = sys::channel_create()?;
+        owners.push(unsafe { OwnedHandle::from_raw(ours) });
+        let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
+        let mut request = LAUNCHER_CONNECT_APP.to_vec();request.extend_from_slice(b"oscar-browser-window");
+        sys::channel_write(self.windowd, &request, &[theirs])?;
+        let _ = server.into_raw(); // Successful send MOVEd this slot.
+        boot = boot.handle("window", ours);
+        let (control, child_control) = sys::channel_create()?;
+        let control: OwnedHandle = unsafe { OwnedHandle::from_raw(control) };
+        owners.push(unsafe { OwnedHandle::from_raw(child_control) });
+        boot = boot.handle("session-control", child_control);
+        let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
+        self.managed.push((process, control.into_raw()));self.running.push(process);
+        println!("launcher: started oscar-browser-window supervised");
+        Ok(())
     }
 
     fn run(
@@ -855,7 +1016,14 @@ impl Desktop<'_> {
             intl,
         };
         let mut ui = Ui::open(backend, options)?;
-        let programs = self.programs();
+        let mut programs = self.programs();
+        // With powerd's `power-menu` route, the list also ends the session.
+        let power = self.b.handle("power-menu");
+        if power.is_some() {
+            let intl = Intl::new(&tags);
+            programs.push(Program { command: "restart".into(), name: intl.format(&m::restart()) });
+            programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
+        }
         let mut launcher = Launcher::build(&mut ui, &programs);
         loop {
             if self.stop_requested() {
@@ -867,6 +1035,13 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
+                    Outcome::Launch(index) if index >= self.available.len() => {
+                        let request: &[u8] = if programs[index].command == "restart" { b"rest" } else { b"poff" };
+                        if let Some(channel) = power {
+                            let _ = sys::channel_write(channel, request, &[]);
+                        }
+                        return Ok(None);
+                    }
                     Outcome::Launch(index) => return Ok(Some(self.available[index].clone())),
                 },
             }
@@ -901,6 +1076,14 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     .collect();
     environment.push(String::from("DROSS_BOOTSTRAP=1"));
     environment
+}
+
+/// A start page the browser may be given: an absolute http(s) URL of bounded length, as one word.
+fn browser_url(url: &str) -> bool {
+    url.len() <= 2048
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && url.len() > url.find("//").unwrap() + 2
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 dross_rt::main!(main);

@@ -991,6 +991,7 @@ pub(super) fn ledger_uat() -> Uat {
     let memory = NativeMemory {
         resource: Handle(100),
         blocks: Vec::new(),
+        block_index: PhysicalIndex::default(),
         source_views: Vec::new(),
         line: 64,
     };
@@ -1337,4 +1338,83 @@ fn failed_vm_prepare_returns_its_reserved_identity_and_never_reuses_the_slot() {
             vm: None
         })
     );
+}
+
+include!("index_tests.rs");
+
+#[test]
+fn same_live_tree_rebind_churn_keeps_physical_tables_and_other_root_intact() {
+    let mut mapped = run(0x1500000000, 0xb00000000, 2 * PAGE, MemoryAttr::Cached);
+    let mut io = FakeIo::new(&[mapped], 7);
+    let other = io.tables.new_table(1).unwrap();
+    let foreign = run(
+        mapped.address.canonical(),
+        0xc00000000,
+        PAGE,
+        MemoryAttr::Shared,
+    );
+    io.tables.map_runs(&[foreign], other).unwrap();
+    let foreign_word = io.tables.lookup_with(foreign.address, other).unwrap();
+    let pages = io.tables.memory.pages.len();
+    let physical_tables: Vec<_> = io.tables.pages.iter().map(|p| p.physical).collect();
+    for cycle in 0..1024 {
+        let mut retirement = ticket(&io, &[mapped], Realm::Vm(vm_id(7)));
+        let UnmapProgress::NeedsFirmwareFlush(request) = retirement.step(&mut io, true).unwrap()
+        else {
+            panic!("current cached slot still requires firmware flush")
+        };
+        retirement.queued(request, 4).unwrap();
+        io.firmware_done(7);
+        assert!(!retirement.consumed(request, 3).unwrap());
+        assert_eq!(
+            retirement.step(&mut io, true),
+            Ok(UnmapProgress::WaitingFirmware)
+        );
+        assert_ne!(io.tables.lookup_with(mapped.address, io.lower).unwrap(), 0);
+        assert!(retirement.consumed(request, 4).unwrap());
+        assert_eq!(retirement.step(&mut io, true), Ok(UnmapProgress::Complete));
+        assert_eq!(io.tables.lookup_with(mapped.address, io.lower).unwrap(), 0);
+        mapped.physical = 0xb00000000 + (cycle + 1) * 2 * PAGE;
+        io.tables.map_runs(&[mapped], io.lower).unwrap();
+        io.tables.verify_runs(&[mapped], io.lower).unwrap();
+        assert_eq!(io.tables.memory.pages.len(), pages);
+        assert_eq!(
+            io.tables
+                .pages
+                .iter()
+                .map(|p| p.physical)
+                .collect::<Vec<_>>(),
+            physical_tables
+        );
+        assert_eq!(
+            io.tables.lookup_with(foreign.address, other).unwrap(),
+            foreign_word
+        );
+    }
+}
+
+#[test]
+fn same_live_vm_still_grows_tables_when_visiting_new_leaf_table_ranges() {
+    let first = run(0x1500000000, 0xb00000000, PAGE, MemoryAttr::Shared);
+    let mut io = FakeIo::new(&[first], 7);
+    let initial = io.tables.memory.pages.len();
+    for range in 0..16 {
+        // Each 32 MiB step requires a distinct L3 table. Clearing its last data
+        // leaf does not retire that table or authorize physical reuse elsewhere.
+        let mapped = run(
+            0x1500000000 + range * (32 << 20),
+            0xb00000000,
+            PAGE,
+            MemoryAttr::Shared,
+        );
+        if range != 0 {
+            io.tables.map_runs(&[mapped], io.lower).unwrap();
+        }
+        let allocated = io.tables.memory.pages.len();
+        let mut retirement = ticket(&io, &[mapped], Realm::Vm(vm_id(7)));
+        assert_eq!(retirement.step(&mut io, true), Ok(UnmapProgress::Complete));
+        assert_eq!(io.tables.lookup_with(mapped.address, io.lower).unwrap(), 0);
+        assert_eq!(io.tables.memory.pages.len(), allocated);
+        assert_eq!(allocated, initial + range as usize);
+    }
 }

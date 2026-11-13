@@ -15,6 +15,11 @@ use dross_rt::{
     println, sys,
 };
 
+/// Longest wait between passes with nothing outstanding; arriving calls end it early.
+const IDLE_POLL_NS: u64 = 1_000_000;
+/// Wait between passes while calls are deferred or GPU jobs are in flight.
+const BUSY_POLL_NS: u64 = 100_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
     realm: u64,
@@ -54,8 +59,8 @@ fn park<T>(event: Handle, custody: &T) -> ! {
     }
 }
 
-fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), Error> {
-    let mut broker = Broker::new(hardware, Native).map_err(|_| Error::NoMemory)?;
+fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: Option<crate::terminal_owner::Endpoint>) -> Result<(), Error> {
+    let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
         .map_err(|_| Error::AccessDenied)?;
@@ -68,6 +73,10 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
     let mut next_retirement = 0;
     let mut next_diagnostics = 0;
     loop {
+        if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
+            sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
+            park(event,&(&broker,&terminal));
+        }
         let now = sys::clock();
         if let Err(error) = broker.backend_mut().owner_step(now) {
             println!(
@@ -141,14 +150,17 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
             );
             println!("agx service: broker timing {:?}", broker.timings());
         }
-        // The hardware path initially polls. Every pass remains bounded; no
-        // client endpoint or firmware wait can block another connection.
-        let _ = sys::notify_wait(event, sys::after_ms(1));
+        // Endpoints wake this wait when a call arrives. GPU completion is still
+        // polled, so poll sooner while work is outstanding. Every pass remains
+        // bounded; no client endpoint or firmware wait can block another one.
+        let wait = if broker.has_pending_work() { BUSY_POLL_NS } else { IDLE_POLL_NS };
+        let _ = sys::notify_wait(event, sys::clock().saturating_add(wait));
     }
 }
 
 pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
+    let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     let endpoint = factory(boot)?;
     let report = owner::preflight(boot);
     let mut epoch = report
@@ -159,7 +171,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
         epoch.identity().and_then(|identity| {
             epoch.with_ready(|space, graph, kit| {
                 let hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
-                run(hardware, endpoint, event)
+                run(hardware, endpoint, event, terminal)
             })
         })
     } else {

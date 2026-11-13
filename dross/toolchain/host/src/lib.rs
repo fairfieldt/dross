@@ -1,16 +1,13 @@
 //! Native runtime behind the pinned Rust std overlay. All calls use dross's ABI.
 #![no_std]
 extern crate alloc;
+pub mod allocator;
 mod files;
 mod network;
 mod pipes;
 mod process;
-use core::{
-    alloc::{GlobalAlloc, Layout},
-    sync::atomic::{AtomicU32, AtomicU64},
-};
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use dross_rt::{Lock, bootstrap::Bootstrap, sys};
-static HEAP: dross_rt::heap::ProgramHeap = dross_rt::heap::ProgramHeap::new();
 static BOOTSTRAP: Lock<Option<Bootstrap>> = Lock::new(None);
 static ARGS: Lock<alloc::vec::Vec<alloc::vec::Vec<u8>>> = Lock::new(alloc::vec::Vec::new());
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -20,12 +17,23 @@ static CONSOLE: AtomicU32 = AtomicU32::new(0);
 pub fn has_files() -> bool {
     files::available()
 }
+/// Open a fresh client to the filesystem authority explicitly delegated to this
+/// process. The service preserves the original directory and write ceiling.
+pub fn files(
+    deadline: dross_rt::deadline::Deadline,
+) -> Result<dross_rt::protocol::filesystem::Directory, dross_rt::protocol::filesystem::FileError> {
+    files::connection(deadline)
+}
 pub fn has_wall_clock() -> bool {
     BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 pub fn has_network() -> bool {
     network::available()
 }
+/// Whether a TCP factory was explicitly delegated to the standard runtime.
+pub fn has_tcp() -> bool { network::tcp::available() }
+/// Whether a DNS resolver was explicitly delegated to the standard runtime.
+pub fn has_resolver() -> bool { network::resolver::available() }
 pub fn has_console() -> bool {
     CONSOLE.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -66,6 +74,12 @@ extern "C" fn _start(bootstrap: u64) -> ! {
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "network") {
         network::initialize(boot.handles.swap_remove(index).1);
     }
+    if let Some(index) = boot.handles.iter().position(|(name, _)| name == "network-tcp") {
+        network::tcp::initialize(boot.handles.swap_remove(index).1);
+    }
+    if let Some(index) = boot.handles.iter().position(|(name, _)| name == "resolver") {
+        network::resolver::initialize(boot.handles.swap_remove(index).1);
+    }
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "console") {
         CONSOLE.store(
             boot.handles.swap_remove(index).1.0,
@@ -78,23 +92,6 @@ extern "C" fn _start(bootstrap: u64) -> ! {
     sys::exit(code as i64)
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn dross_host_alloc(size: usize, align: usize, zero: bool) -> *mut u8 {
-    let Ok(layout) = Layout::from_size_align(size, align) else {
-        return core::ptr::null_mut();
-    };
-    unsafe {
-        if zero {
-            HEAP.alloc_zeroed(layout)
-        } else {
-            HEAP.alloc(layout)
-        }
-    }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn dross_host_dealloc(ptr: *mut u8, size: usize, align: usize) {
-    unsafe { HEAP.dealloc(ptr, Layout::from_size_align_unchecked(size, align)) };
-}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_write(bytes: *const u8, len: usize) -> isize {
     let bytes = unsafe { core::slice::from_raw_parts(bytes, len) };

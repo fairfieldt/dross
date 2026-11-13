@@ -1,0 +1,56 @@
+--- a/build.rs
++++ b/build.rs
+@@ -143,6 +143,12 @@
+             .flag("-DHAVE_ISNAN")
+             .flag("-D_POSIX_THREAD_SAFE_FUNCTIONS") // cross compile with MinGW
+             .warnings(false);
++
++        // Native file operations are supplied by the shared capability VFS.
++        // Do not select Unix merely because this target is not Windows.
++        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("dross") {
++            cfg.define("SQLITE_OS_OTHER", "1");
++        }
+ 
+         if cfg!(feature = "bundled-sqlcipher") {
+             cfg.flag("-DSQLITE_HAS_CODEC")
+--- a/sqlite3/sqlite3.c
++++ b/sqlite3/sqlite3.c
+@@ -16153,6 +16153,10 @@
+ #  define SQLITE_OS_UNIX 0
+ #endif
+ 
++
++#if defined(__dross__) && !SQLITE_OS_OTHER
++# error "Dross requires SQLITE_OS_OTHER and its native capability VFS"
++#endif
+ 
+ #endif /* SQLITE_OS_SETUP_H */
+ 
+@@ -17979,13 +17983,17 @@
+ # define SQLITE_MUTEX_OMIT
+ #endif
+ #if SQLITE_THREADSAFE && !defined(SQLITE_MUTEX_NOOP)
+-#  if SQLITE_OS_UNIX
++#  if SQLITE_OS_UNIX || defined(__dross__)
+ #    define SQLITE_MUTEX_PTHREADS
+ #  elif SQLITE_OS_WIN
+ #    define SQLITE_MUTEX_W32
+ #  else
+ #    define SQLITE_MUTEX_NOOP
+ #  endif
++#endif
++
++#if defined(__dross__) && (!SQLITE_THREADSAFE || defined(SQLITE_MUTEX_NOOP) || defined(SQLITE_MUTEX_OMIT))
++# error "Dross requires genuine pthread SQLite mutexes"
+ #endif
+ 
+ #ifdef SQLITE_MUTEX_OMIT
+@@ -35023,7 +35031,7 @@
+ #if SQLITE_MAX_WORKER_THREADS>0
+ 
+ /********************************* Unix Pthreads ****************************/
+-#if SQLITE_OS_UNIX && defined(SQLITE_MUTEX_PTHREADS) && SQLITE_THREADSAFE>0
++#if (SQLITE_OS_UNIX || defined(__dross__)) && defined(SQLITE_MUTEX_PTHREADS) && SQLITE_THREADSAFE>0
+ 
+ #define SQLITE_THREADS_IMPLEMENTED 1  /* Prevent the single-thread code below */
+ /* #include <pthread.h> */

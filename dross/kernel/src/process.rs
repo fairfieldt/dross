@@ -27,7 +27,7 @@ pub struct Process {
     pub handles: Mutex<HandleTable>,
     threads: Mutex<Vec<Weak<Thread>>>,
     construction: WaitCell<bool>,
-    /// Read and changed only while `threads` is locked, alongside publication.
+    /// Published under threads.lock; Acquire readers also gate permanent device admission.
     dying: AtomicBool,
     live: AtomicU32,
     /// Threads which have not yet switched away from their execution resources.
@@ -77,6 +77,25 @@ impl Process {
         allowed
     }
 
+    /// Fixed PCIe initial-owner publication only: caller preallocates every
+    /// object; the closure may publish immutable pointers/CAS, never I/O,
+    /// allocation, a device Gate or another Process lock.
+    #[cfg(target_arch="aarch64")]
+    pub(crate) fn pcie_initial_publish(&self,publish:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
+        let _threads=self.threads.lock();
+        if self.is_dying(){return Err(Error::AccessDenied)}
+        publish()
+    }
+
+    pub fn is_dying(&self)->bool{self.dying.load(Ordering::Acquire)}
+    /// Close thread publication first, then notify fixed actuator hooks outside
+    /// process/handle/runqueue locks. The flag never clears for this exact Arc.
+    pub(crate) fn begin_dying(&self)->bool{
+        let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
+        crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::sio_admac_deny_process_dying(self);
+        crate::platform::pcie_dma_process_dying(self);idle
+    }
     pub fn live_threads(&self) -> u32 {
         self.live.load(Ordering::Acquire)
     }
@@ -176,11 +195,14 @@ impl Process {
             let _threads = self.threads.lock();
             let last = self.live.fetch_sub(1, Ordering::AcqRel) == 1;
             if last {
-                self.dying.store(true, Ordering::Relaxed);
+                self.dying.store(true, Ordering::Release);
             }
             last
         };
         if last {
+            crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::sio_admac_deny_process_dying(self);
+        crate::platform::pcie_dma_process_dying(self);
             self.release_references();
         }
     }
@@ -232,6 +254,9 @@ impl Process {
             drop(threads);
             self.ioports.lock().take();
             drop(self.set_supervisor(None));
+            // Only called from after_switch with the old execution detached.
+            // Preserve credit/reclamation completion before publishing exit.
+            crate::memory::retirement_finish();
             let code = self.code.lock().unwrap_or(0);
             self.exit.update(|c| {
                 *c = Some(code);
@@ -244,11 +269,7 @@ impl Process {
     /// Ends the process: every thread leaves at its next return from the kernel.
     pub fn kill(&self, code: i64) {
         self.code.lock().get_or_insert(code);
-        let idle = {
-            let _threads = self.threads.lock();
-            self.dying.store(true, Ordering::Relaxed);
-            self.live.load(Ordering::Acquire) == 0
-        };
+        let idle = self.begin_dying();
         // No thread will exit to do it.
         if idle {
             self.release_references();
@@ -360,9 +381,26 @@ pub fn spawn_in(
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
 ) -> Result<Arc<Process>, Error> {
-    let (p, entry, arg) = prepare(name, image, bootstrap, account)?;
+    start_native(prepare(name, image, bootstrap, account)?, cpu)
+}
+
+/// The same native ELF loader with supervision installed before publication.
+pub fn spawn_supervised_in(
+    name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>, endpoint: Arc<crate::ipc::ChannelEnd>,
+    service_budget: Arc<crate::account::Account>,
+) -> Result<Arc<Process>, Error> {
+    let prepared = prepare(name, image, bootstrap, account)?;
+    *prepared.0.service_budget.lock() = Some(service_budget);
+    drop(prepared.0.set_supervisor(Some(endpoint)));
+    start_native(prepared, cpu)
+}
+
+fn start_native(prepared: (Arc<Process>, u64, u64), cpu: u32) -> Result<Arc<Process>, Error> {
+    let (p, entry, arg) = prepared;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
-    sched::spawn_user(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg)?;
+    sched::spawn_user_with_bounds(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg,
+        crate::arch::StackBounds { limit: STACK_TOP - STACK_SIZE, top: STACK_TOP })?;
     Ok(p)
 }
 

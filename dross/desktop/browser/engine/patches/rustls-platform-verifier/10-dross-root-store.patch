@@ -1,0 +1,88 @@
+--- a/src/verification/mod.rs
++++ b/src/verification/mod.rs
+@@ -2,14 +2,14 @@
+ use std::sync::Arc;
+ 
+ #[cfg(all(
+-    any(unix, target_arch = "wasm32"),
++    any(unix, target_arch = "wasm32", target_os = "dross"),
+     not(target_os = "android"),
+     not(target_vendor = "apple"),
+ ))]
+ mod others;
+ 
+ #[cfg(all(
+-    any(unix, target_arch = "wasm32"),
++    any(unix, target_arch = "wasm32", target_os = "dross"),
+     not(target_os = "android"),
+     not(target_vendor = "apple"),
+ ))]
+@@ -84,3 +84,6 @@
+     &[windows_sys::Win32::Security::Cryptography::szOID_PKIX_KP_SERVER_AUTH];
+ #[cfg(target_os = "android")]
+ pub const ALLOWED_EKUS: &[&std::ffi::CStr] = &[c"1.3.6.1.5.5.7.3.1"];
++
++#[cfg(target_os = "dross")]
++pub use others::install_root_store;
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,6 +12,8 @@
+ 
+ mod verification;
+ pub use verification::Verifier;
++#[cfg(target_os = "dross")]
++pub use verification::install_root_store;
+ 
+ // Build the Android module when generating docs so that
+ // the Android-specific functions are included regardless of
+--- a/src/verification/others.rs
++++ b/src/verification/others.rs
+@@ -10,6 +10,25 @@
+ };
+ 
+ use super::log_server_cert;
++
++// Native trust comes from the embedder's explicitly delegated root asset.
++// The immutable snapshot must be installed before any network worker starts.
++#[cfg(target_os = "dross")]
++static NATIVE_ROOTS: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
++
++/// Install the native process's immutable trusted root store before networking.
++///
++/// Empty stores, repeated installation and verification before installation
++/// return errors. This does not change certificate, name or time validation.
++#[cfg(target_os = "dross")]
++pub fn install_root_store(roots: rustls::RootCertStore) -> Result<(), TlsError> {
++    if roots.is_empty() {
++        return Err(TlsError::General("Native TLS root store is empty".into()));
++    }
++    NATIVE_ROOTS
++        .set(roots)
++        .map_err(|_| TlsError::General("Native TLS root store already installed".into()))
++}
+ 
+ /// A TLS certificate verifier that uses the system's root store and WebPKI.
+ #[derive(Debug)]
+@@ -58,7 +77,13 @@
+         test_root: Option<pki_types::CertificateDer<'static>>,
+         crypto_provider: Arc<CryptoProvider>,
+     ) -> Result<Self, TlsError> {
++        #[cfg(not(target_os = "dross"))]
+         let mut root_store = rustls::RootCertStore::empty();
++        #[cfg(target_os = "dross")]
++        let mut root_store = NATIVE_ROOTS
++            .get()
++            .ok_or_else(|| TlsError::General("Native TLS root store is not installed".into()))?
++            .clone();
+ 
+         // For testing only: load fake root cert, instead of native/WebPKI roots
+         #[cfg(any(test, feature = "ffi-testing", feature = "dbg"))]
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -145,3 +145,6 @@
+     "Win32_Security_Cryptography",
+ ]
+ default-features = false
++
++[lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

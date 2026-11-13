@@ -5,6 +5,15 @@ recorded architecture decisions and remaining engineering work.
 
 ## Native progress
 
+Current acceptance includes native wgpu/GL/GLES execution, the repeated
+80-device GPU fixture, battery/lid reads, complete Wi-Fi topology/OTP, exact
+firmware-asset coverage and a read-only PCIe DART inventory. The combined kernel
+also passes the full desktop/GPU/power regression. Wi-Fi DMA/firmware startup
+and association remain open. The fixed already-low audio timer and partial
+read-only transport inventory pass; ADMAC/MCA require further power/ownership
+work. Protected playback, system sleep and internal storage remain open. The paragraphs below record
+successive bring-up tests; the checklist gives current acceptance boundaries.
+
 On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and
 all eight physical cores, including user faults, timers, IPC and cross-cluster
 IPIs. Oscar uses the inherited 2560×1600 framebuffer at scale 2. All eleven
@@ -59,8 +68,7 @@ inherited tables, handoff and m1n1's three calibrated firmware blobs. Firmware
 ABI is 13.5.0; payload sizes are `0x421c`, `0x1884` and `0x12394`. All 64 root
 pairs and the handoff region were zero. The probe checks denied write mappings
 and records payload SHA-256 values; it neither starts firmware nor modifies GPU
-state. Native submission, application isolation and accelerated pixels remain
-open.
+state. That first probe establishes read-only access only.
 
 The private allocation and maintenance path also passes on hallow: complete
 16 KiB backing above 4 GiB is zeroed, survives loss of a child owner's handles,
@@ -182,7 +190,9 @@ is CPU-qualified and Apple suspend remains unsupported. The scoped shared PMGR o
 I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
 The additive current-lid query also passes on hallow: one-byte MSLD metadata,
 two independent open-lid samples, timeout reuse, four SSH captures and recovery.
-Physical transitions, notifications and combined MTP regression remain open.
+The latest combined desktop also passes keyboard/trackpad startup and both
+lid queries with69 local handles. Physical input recheck, lid transitions,
+notifications and suspend/resume remain open.
 Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
 firmware codecs. An initial read-only PCIe probe reports link down, and a
 separate SMC query finds `gP0d` configured as an output with a low latch and
@@ -208,20 +218,33 @@ still required before enabling speakers. See the [hardware checklist](HARDWARE.m
 Passive NCO clock math also passes40,983 comparisons with pinned Linux. The
 [protection design](../../user/apple-audio/PROTECTION.md) explains the remaining
 native feedback and independently enforced physical mute boundary.
+A separate [controller-only gate](../../user/apple-audio/CONTROLLER.md) now
+passes on hallow: four IMASK/reset stores,82 fresh power/pin admissions and
+both controls`0x904`→`0x90f`, with shutdown/status/counts unchanged. Four SSH
+captures and recovery pass; no codec transaction or speaker protection is claimed.
 
 T8112 bootstrap now sends device grants through one bounded platform collection.
 Init expands the collection without changing any child rights. A native CPU
 fixture passes49 outer/32 inner transfers, yielding80 local handles while each
 message retains the64-handle limit. The current grouped kernel/init also boots
 on hallow with working USB Ethernet/SSH. The full desktop now boots with67 local
-handles and passes standalone wgpu/GL/Surfman checks. Its concurrent animated3D
-and File80 test loses both clients after the80-device cycle, during the pixel
-stage. The owner remains live, proves quiescence and releases dynamic resources;
-seven SSH captures and watchdog recovery pass. The GPU concurrency failure
-remains open.
-The diagnostic repeat measures a2.54s service poll spanning both client losses;
-late SyncQuery/BoClose replies find closed peers. A CPU regression reproduces
-2.56s of aggregate cleanup; the fixed-budget candidate awaits native acceptance.
+handles and passes standalone wgpu/GL/Surfman checks. Two independent boots also
+pass concurrent animated3D plus File80, four pixel-checked frames, device close
+and a six-second same-connection check. All14SSHcaptures and both recoveries pass.
+Shared cleanup budgeting and exact retained-physical/table indexing reduce the
+80-cycle phase from83.15s to15.18–15.20s, with maximum observed service polls19.1ms
+instead of2.54s. Scalar validation, memory custody and original deadlines remain.
+This is end-to-end fixture timing; sustained GPU clocks/throughput are unmeasured.
+Failed unbounded and budget-only epochs remain archived, including the latter's
+original500ms VmDestroy timeout. Static tables and the whole GPU epoch stay pinned.
+
+The [desktop preparation helper](prepare-desktop-regression.py) now requires an
+explicit qualified `--owner-build` record. `--power-lid-handoff` composes the
+qualified sole SMC/power provider/reporter for a combined input/power regression.
+That integrated69-handle boot passes MTP startup, lid queries and the full GPU
+fixture with the latest platform kernel. Six SSH captures complete; the final
+log transfer exceeds its8s observation bound after remote execution/kmsg finish.
+The device returns to installed m1n1. This retains the open network-latency gate.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -290,9 +313,14 @@ late SSH timeout; `power-watch-report/native-1/` records the controlled power
 repeat. `wifi-transport/native-1/` records exact BAR sizes and restoration;
 `platform-probes/build-5/` qualifies its kernel. `desktop-grouped-regression/`
 preserves the combined desktop failure and subsequent diagnostic work.
+Its `native-index-1/`, `native-index-repeat-1/` and
+`index-performance-acceptance.json` record the retained fix and repeated full pass.
 `wifi-registers/native-1/` records actual chip access and its partial network
 gate; `platform-probes/build-6/` qualifies the matching six-page profile.
 `power-lid/native-1/` records actual current-lid queries.
+`audio/controller-only/native-1/` records controller reset/configuration and its
+matching source/CPU review under `audio/controller-configure-source-2/`.
+`desktop-power/native-1/` records the combined69-handle desktop/power acceptance.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
@@ -343,6 +371,23 @@ m1n1 on the target. Its source, venv and
 binaries are disposable build output. Retain the manifest and build logs in the
 primary checkout's `results/` before cleanup.
 
+## Build the desktop
+
+One command from `dross/` builds hallow's desktop: the AArch64 software desktop, J413's
+drivers, powerd and the network settings, with Mesa built and the trackpad firmware
+fetched once per tree.
+
+```sh
+cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
+  --address 192.168.0.206/24 --gateway 192.168.0.1
+```
+
+`DIR` gets `kernel.Image`, `desktop.bundle` and `image.json`; `init.conf` is in
+`dross/target/hallow-image/desktop/`. `capture-network.py --inputs` takes a
+directory under the checkout's top-level `target/` holding those three files. The
+build uses the SSH test keys in `~/.config/dross/apple-m2-20261110/aarch64/` when
+present, so the runners' `known_hosts` matches.
+
 ## Bootstrap hallow
 
 Use the official [Asahi installer](https://alx.sh), selecting expert mode and
@@ -357,7 +402,8 @@ The official v0.9.2 installer and production metadata were downloaded and hashed
 for the first run. Its administrator prompt is handled locally on hallow.
 Recovery authorization and the power-button sequence also require the owner.
 The initial tethered-only choice avoids a separate backdoor-proxy configuration.
-An autonomous U-Boot path can be added after native kernel entry is accepted.
+A source-tested [native m1n1 payload candidate](independent-boot.md) now avoids
+a UEFI dependency; installed cold-boot qualification remains open.
 
 At initial inspection, APFS reported that no shrink was possible despite about
 189 GB free. Local snapshot `com.apple.TimeMachine.2026-11-07-105316.local` pinned

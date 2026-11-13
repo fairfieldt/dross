@@ -1,0 +1,14 @@
+[package]
+name="apple-audio-cutoff-low-check"
+version="0.1.0"
+edition="2024"
+license="GPL-2.0-or-later"
+publish=false
+[workspace]
+[[bin]]
+name="apple-audio-cutoff-low-check"
+path="src/main.rs"
+test=false
+bench=false
+[dependencies]
+dross-rt={path="../../../../rt"}

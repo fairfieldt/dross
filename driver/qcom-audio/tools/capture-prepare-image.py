@@ -34,7 +34,7 @@ for base in [root/'dross',root/'driver']:
   dirs[:]=[d for d in dirs if d not in ['target','.git','node_modules','vendor']]
   for name in names:
    f=pathlib.Path(directory)/name
-   if f.suffix in ['.rs','.S','.s','.ld','.toml','.lock','.py','.c','.h','.json','.txt']:
+   if f.suffix in ['.rs','.S','.s','.ld','.toml','.lock','.py','.c','.h','.json','.txt','.conf']:
     possible.add(f.resolve())
 for qualified in [root/'dross/target/phone-graphics/audio/cold-native/cargo',root/'dross/target/phone-graphics/audio/cold-checker',root/'dross/target/phone-graphics/audio/stop-capture4/cargo']:
  possible.update(f for f in dependencies(qualified)if source_file(f))

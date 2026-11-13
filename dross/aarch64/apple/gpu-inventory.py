@@ -6,6 +6,7 @@ properties and the existing UAT context roots. It does not initialize a GPU,
 change power, or write firmware, page tables or device registers.
 """
 import argparse
+from m1n1_installed import installed_proxy
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
@@ -76,8 +77,8 @@ def main():
     from serial.tools import list_ports
     port = next((item for item in list_ports.comports() if item.device == args.port), None)
     if (port is None or port.vid != 0x1209 or port.pid != 0x316d
-            or port.description != 'm1n1 uartproxy v1.6.1'):
-        parser.error('Start from the fresh installed v1.6.1 proxy on the verified port.')
+            or not installed_proxy(port.description)):
+        parser.error('Start from the fresh installed proxy on the verified port.')
     sys.path.insert(0, str(source / 'proxyclient'))
     from m1n1.adt import load_adt
     from m1n1.proxy import M1N1Proxy, UartInterface

@@ -50,6 +50,20 @@ struct State {
     flushes: u32,
     shutdowns: u32,
     write_protected: bool,
+    /// ANS2: linear submission with NVMMU TCBs, and its setup registers.
+    apple: Option<Apple>,
+}
+
+#[derive(Default)]
+struct Apple {
+    booted: bool,
+    linear: bool,
+    pending: u32,
+    tcb_count: u32,
+    tcbs: [u64; 2],
+    /// Slots whose TCB the driver must invalidate before reuse.
+    live: [u64; 2],
+    invalidations: u32,
 }
 
 struct Fake(RefCell<State>);
@@ -81,7 +95,49 @@ fn fake() -> Fake {
         flushes: 0,
         shutdowns: 0,
         write_protected: false,
+        apple: None,
     }))
+}
+
+fn apple_fake() -> Fake {
+    let fake = fake();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.apple = Some(Apple { booted: true, ..Apple::default() });
+        state.cap = 63 | 1 << 24 | 1 << 37;
+    }
+    fake
+}
+
+impl State {
+    fn entries(&self) -> u32 {
+        if self.apple.is_some() { 64 } else { 16 }
+    }
+
+    /// ANS2: the command in `slot` must match its TCB, and the slot must have been invalidated since its last use.
+    fn linear(&mut self, queue: usize, slot: u32) {
+        let entries = self.queues[queue].2;
+        let sq = self.queues[queue].0;
+        let apple = self.apple.as_mut().unwrap();
+        assert!(apple.linear && apple.pending == 63 << 16 | 63 && apple.tcb_count == 63);
+        assert!(slot < 64 && apple.live[queue] & 1 << slot == 0, "slot {slot} reused before invalidation");
+        apple.live[queue] |= 1 << slot;
+        // SAFETY: the driver's submission queue and TCB array.
+        let words: Vec<u32> = (0..16).map(|i| unsafe { ((sq + slot as u64 * 64 + i * 4) as *const u32).read_volatile() }).collect();
+        let tcb = unsafe { core::slice::from_raw_parts((apple.tcbs[queue] + slot as u64 * 128) as *const u8, 128) };
+        let prp1 = words[6] as u64 | (words[7] as u64) << 32;
+        assert_eq!(words[0] >> 16 & 0xff, slot);
+        assert_eq!(tcb[0] as u32, words[0] & 0xff);
+        assert_eq!(tcb[2] as u32, slot);
+        assert_eq!(u32::from_le_bytes(tcb[4..8].try_into().unwrap()), words[12]);
+        assert_eq!(u64::from_le_bytes(tcb[24..32].try_into().unwrap()), prp1);
+        assert_eq!(u32::from_le_bytes(tcb[32..36].try_into().unwrap()), words[8]);
+        let direction = if prp1 == 0 { 0 } else if words[0] & 1 != 0 { 2 } else { 1 };
+        assert_eq!(tcb[1], direction);
+        self.queues[queue].3 = slot;
+        self.queues[queue].4 = (slot + 1) % entries;
+        self.run(queue);
+    }
 }
 
 fn page(bus: u64) -> *mut u8 {
@@ -200,7 +256,11 @@ impl State {
                 }
             } else {
                 self.admin_opcodes.push(opcode);
-                match opcode {
+                if self.apple.is_some() && opcode == ADMIN_IDENTIFY && words[10] & 0xff == 2 {
+                    // ANS2: Invalid Namespace or Format.
+                    field = 0x0b;
+                }
+                if field == 0 { match opcode {
                     ADMIN_IDENTIFY => self.identify(prp1, words[10] & 0xff, words[1]),
                     ADMIN_SET_FEATURES => assert_eq!(words[10], FEATURE_QUEUES),
                     ADMIN_CREATE_CQ => {
@@ -214,7 +274,7 @@ impl State {
                     }
                     ADMIN_DELETE_SQ | ADMIN_DELETE_CQ => assert_eq!(words[10], 1),
                     _ => panic!("admin opcode {opcode}"),
-                }
+                } }
             }
             let queues = self.queues[queue];
             let (position, phase) = (queues.5 >> 1, queues.5 & 1);
@@ -243,6 +303,10 @@ impl Hw for Fake {
             8 => 0x10200,
             CC => state.cc,
             CSTS => state.csts,
+            0x1300 if state.apple.as_ref().is_some_and(|a| a.booted) => 0xde71_ce55,
+            0x1300 => 0,
+            0x24908 => state.apple.as_ref().map_or(0, |a| a.linear as u32),
+            0x29120 => 0,
             _ => panic!("read {offset:#x}"),
         }
     }
@@ -261,7 +325,8 @@ impl Hw for Fake {
                         state.csts |= CSTS_READY;
                     }
                     let (asq, acq) = (state.asq, state.acq);
-                    state.queues[0] = (asq, acq, 16, 0, 0, 1);
+                    let entries = state.entries();
+                    state.queues[0] = (asq, acq, entries, 0, 0, 1);
                 }
                 if value & 1 == 0 && was & 1 != 0 && !state.stuck_down {
                     state.csts = 0;
@@ -272,11 +337,29 @@ impl Hw for Fake {
                     state.csts = state.csts & !CSTS_SHUTDOWN_MASK | CSTS_SHUTDOWN_DONE;
                 }
             }
-            AQA => assert_eq!(value & 0xfff, 15),
+            AQA => assert_eq!(value & 0xfff, state.entries() - 1),
+            0x24908 => state.apple.as_mut().unwrap().linear = value & 1 != 0,
+            0x1210 => state.apple.as_mut().unwrap().pending = value,
+            0x28100 => state.apple.as_mut().unwrap().tcb_count = value,
+            0x28108 => state.apple.as_mut().unwrap().tcbs[0] = state_low(state.apple.as_ref().unwrap().tcbs[0], value),
+            0x2810c => state.apple.as_mut().unwrap().tcbs[0] = state_high(state.apple.as_ref().unwrap().tcbs[0], value),
+            0x28110 => state.apple.as_mut().unwrap().tcbs[1] = state_low(state.apple.as_ref().unwrap().tcbs[1], value),
+            0x28114 => state.apple.as_mut().unwrap().tcbs[1] = state_high(state.apple.as_ref().unwrap().tcbs[1], value),
+            0x2490c => state.linear(0, value),
+            0x24910 => state.linear(1, value),
+            0x28118 => {
+                let apple = state.apple.as_mut().unwrap();
+                assert!(apple.live.iter().any(|live| live & 1 << value != 0));
+                for live in &mut apple.live {
+                    *live &= !(1 << value);
+                }
+                apple.invalidations += 1;
+            }
             ASQ => state.asq = state.asq & !0xffff_ffff | value as u64,
             0x2c => state.asq = state.asq & 0xffff_ffff | (value as u64) << 32,
             ACQ => state.acq = state.acq & !0xffff_ffff | value as u64,
             0x34 => state.acq = state.acq & 0xffff_ffff | (value as u64) << 32,
+            0x1000 | 0x1008 if state.apple.is_some() => panic!("ANS2 rings only the linear doorbells"),
             0x1000 => {
                 state.queues[0].4 = value;
                 state.run(0);
@@ -290,7 +373,7 @@ impl Hw for Fake {
         }
     }
     fn bar_bytes(&self) -> usize {
-        0x4000
+        if self.0.borrow().apple.is_some() { 0x40000 } else { 0x4000 }
     }
     fn now_ms(&self) -> u64 {
         self.0.borrow().now
@@ -308,6 +391,14 @@ impl Hw for Fake {
         state.master = false;
         !state.gone
     }
+}
+
+fn state_low(old: u64, value: u32) -> u64 {
+    old & !0xffff_ffff | value as u64
+}
+
+fn state_high(old: u64, value: u32) -> u64 {
+    old & 0xffff_ffff | (value as u64) << 32
 }
 
 fn memory(bytes: usize) -> Memory {
@@ -506,7 +597,7 @@ fn request(operation: u8, lba: u64, count: u32) -> Vec<u8> {
 #[test]
 fn the_block_protocol_checks_before_the_device_sees_anything() {
     let mut controller = running();
-    let mut service = Service { writable: true, last_error: None };
+    let mut service = Service { writable: true, range: None, last_error: None };
     assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: 512, blocks: BLOCKS });
     for bad in [
         request(1, 0, 0),
@@ -534,7 +625,7 @@ fn the_block_protocol_checks_before_the_device_sees_anything() {
 #[test]
 fn read_only_means_no_write_reaches_the_controller() {
     let mut controller = running();
-    let mut service = Service { writable: false, last_error: None };
+    let mut service = Service { writable: false, range: None, last_error: None };
     assert_eq!(service.answer(&mut controller, &request(1, 0, 8)), Reply::Status(0));
     let commands = controller.hw.0.borrow().io_commands;
     assert_eq!(service.answer(&mut controller, &request(2, 0, 8)), Reply::Status(EROFS));
@@ -545,7 +636,7 @@ fn read_only_means_no_write_reaches_the_controller() {
     fake.0.borrow_mut().write_protected = true;
     let mut protected = self::controller(fake);
     protected.start().unwrap();
-    let mut service = Service { writable: true, last_error: None };
+    let mut service = Service { writable: true, range: None, last_error: None };
     assert_eq!(service.answer(&mut protected, &request(2, 0, 8)), Reply::Status(EROFS));
 }
 
@@ -557,4 +648,85 @@ fn no_cache_means_flush_sends_nothing() {
     controller.start().unwrap();
     assert_eq!(controller.flush(), Ok(()));
     assert_eq!(controller.hw.0.borrow().io_commands, 0);
+}
+
+fn apple_running() -> Controller<Fake> {
+    // SAFETY: fresh memory, kept for the test's life.
+    let mut controller = unsafe { Controller::new_apple(apple_fake(), memory(APPLE_CONTROL_BYTES), memory(WINDOW)) };
+    controller.start().unwrap();
+    controller
+}
+
+#[test]
+fn ans2_uses_linear_slots_and_tcbs_for_every_command() {
+    let mut controller = apple_running();
+    assert_eq!(controller.identity.blocks, BLOCKS);
+    assert!(!controller.hw.0.borrow().admin_opcodes.contains(&ADMIN_SET_FEATURES));
+    // More commands than slots: each slot is reused only after its TCB was invalidated.
+    for round in 0..80u64 {
+        let bytes = window(&controller, 3 * PAGE);
+        bytes.fill(round as u8);
+        controller.write(round * 24, 24).unwrap();
+        bytes.fill(0);
+        controller.read(round * 24, 24).unwrap();
+        assert!(bytes.iter().all(|&b| b == round as u8));
+    }
+    let state = controller.hw.0.borrow();
+    let apple = state.apple.as_ref().unwrap();
+    assert_eq!(apple.live, [0, 0]);
+    assert!(apple.invalidations >= 160 + 4);
+    drop(state);
+    assert_eq!(controller.tcb_failures, 0);
+    assert!(controller.stop().clean);
+}
+
+#[test]
+fn ans2_without_booted_firmware_is_refused() {
+    let fake = apple_fake();
+    fake.0.borrow_mut().apple.as_mut().unwrap().booted = false;
+    // SAFETY: fresh memory, kept for the test's life.
+    let mut controller = unsafe { Controller::new_apple(fake, memory(APPLE_CONTROL_BYTES), memory(WINDOW)) };
+    assert_eq!(controller.start(), Err(Error::Unsupported("ANS2 firmware not booted")));
+}
+
+#[test]
+fn a_bound_partition_is_the_whole_device() {
+    use crate::partition::Range;
+    let mut controller = running();
+    let mut service = Service { writable: true, range: Some(Range { first: 1000, blocks: 2000 }), last_error: None };
+    assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: BLOCK as u32, blocks: 2000 });
+    let bytes = window(&controller, 2 * BLOCK);
+    bytes.fill(0x5a);
+    assert_eq!(service.answer(&mut controller, &request(2, 0, 2)), Reply::Status(0));
+    // It landed at the partition's first block, and nowhere before it.
+    {
+        let state = controller.hw.0.borrow();
+        assert!(state.disk[1000 * BLOCK..1002 * BLOCK].iter().all(|&b| b == 0x5a));
+        assert!(state.disk[..1000 * BLOCK].iter().all(|&b| b == 0));
+    }
+    let commands = controller.hw.0.borrow().io_commands;
+    for (lba, count) in [(1999, 2), (2000, 1), (u64::MAX, 1)] {
+        assert_eq!(service.answer(&mut controller, &request(2, lba, count)), Reply::Status(EINVAL));
+        assert_eq!(service.answer(&mut controller, &request(1, lba, count)), Reply::Status(EINVAL));
+    }
+    assert_eq!(controller.hw.0.borrow().io_commands, commands);
+    // A partition that doesn't fit the namespace serves nothing.
+    service.range = Some(Range { first: BLOCKS - 10, blocks: 20 });
+    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(EINVAL));
+}
+
+#[test]
+fn binding_reads_the_table_through_the_controller() {
+    use crate::partition::{self, tests::{table, DATA, MACOS}, bind, BindError, Range};
+    let mut controller = running();
+    let (header, entries) = table(2, (1000, 4999));
+    {
+        let mut state = controller.hw.0.borrow_mut();
+        state.disk[BLOCK..2 * BLOCK].copy_from_slice(&header[..BLOCK]);
+        state.disk[2 * BLOCK..2 * BLOCK + entries.len()].copy_from_slice(&entries);
+    }
+    assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Ok(Range { first: 1000, blocks: 4000 }));
+    assert_eq!(bind(&mut controller, &partition::guid(MACOS).unwrap()), Err(BindError::Table(partition::Error::WrongType)));
+    controller.hw.0.borrow_mut().disk[BLOCK] ^= 1;
+    assert_eq!(bind(&mut controller, &partition::guid(DATA).unwrap()), Err(BindError::Table(partition::Error::NoTable)));
 }

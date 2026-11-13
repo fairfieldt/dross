@@ -30,7 +30,7 @@ exact first failing gate was not separately observed.
 
 ## Boundary and input custody
 
-`MSS_START(authority,mba,modem_bundle,0,0,0)` uses fixed number122.
+`MSS_START(authority,mba,modem_bundle,0,0,0)` uses fixed number 153.
 The dispatcher first rejects nonzero reserved operands and handles wider than
 u32, then requires exact `MssStart` base1/size1 with WRITE. Both inputs require
 Memory READ, no WRITE, `is_immutable()` and `!writable()`. Clones are retained

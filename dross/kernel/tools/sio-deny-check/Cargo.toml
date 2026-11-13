@@ -1,0 +1,17 @@
+[package]
+name="sio-deny-check"
+version="0.1.0"
+edition="2024"
+publish=false
+[workspace]
+[dependencies]
+spin="0.10"
+fdt="=0.1.5"
+dross-abi={path="../../../abi"}
+bootinfo={path="../../../bootinfo"}
+[features]
+audit-test=[]
+audio-cutoff-fixture=[]
+
+[dev-dependencies]
+apple-pmgr={path="../../../user/apple-pmgr",default-features=false}

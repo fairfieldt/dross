@@ -1,0 +1,49 @@
+--- a/aws-lc/include/openssl/target.h
++++ b/aws-lc/include/openssl/target.h
+@@ -123,6 +123,16 @@
+ #define OPENSSL_LINUX
+ #endif
+ 
++// Dross uses native capabilities and its pthread ABI. Rustls owns network I/O;
++// the C descriptor, socket and terminal helpers have no native authority source.
++// Keep memory BIOs, stdio/certificate parsing and real thread support enabled.
++#if defined(__dross__)
++#define OPENSSL_DROSS
++#define OPENSSL_NO_POSIX_IO
++#define OPENSSL_NO_SOCK
++#define OPENSSL_NO_TTY
++#endif
++
+ // nanolibc is a particular minimal libc implementation. Defining this on any
+ // other platform is not supported. Other embedded platforms must introduce
+ // their own defines.
+--- a/aws-lc/crypto/rand_extra/internal.h
++++ b/aws-lc/crypto/rand_extra/internal.h
+@@ -8,6 +8,8 @@
+ 
+ #if defined(BORINGSSL_UNSAFE_DETERMINISTIC_MODE)
+ #define OPENSSL_RAND_DETERMINISTIC
++#elif defined(OPENSSL_DROSS)
++#define OPENSSL_RAND_DROSS
+ #elif defined(OPENSSL_WINDOWS)
+ #define OPENSSL_RAND_WINDOWS
+ #elif defined(OPENSSL_MACOS) || defined(OPENSSL_OPENBSD) || \
+--- a/aws-lc/crypto/rand_extra/getentropy.c
++++ b/aws-lc/crypto/rand_extra/getentropy.c
+@@ -42,3 +42,16 @@
+ }
+ 
+ #endif
++
++#if defined(OPENSSL_RAND_DROSS)
++#include <dross/native_vm.h>
++#include <stdlib.h>
++
++// The native kernel CSPRNG fills the entire request or fails. There is no
++// pathname, weak seed, host syscall, retry loop or zero-entropy success path.
++void CRYPTO_sysrand(uint8_t *out, size_t requested) {
++  if (dross_random_bytes(out, requested) != 0) {
++    abort();
++  }
++}
++#endif  // OPENSSL_RAND_DROSS

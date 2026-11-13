@@ -112,9 +112,17 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         crate::process::audit_prepare();
         crate::memory::audit_test();
         crate::sched::audit_test();
+        crate::ipc::audit_collection_wait_storage();
         crate::park::audit_test();
         crate::object::audit_test();
         crate::physical_dma::audit_test();
+        #[cfg(target_arch="aarch64")]
+        if fdt.chosen().bootargs().is_some_and(|args| args.split(' ').any(|arg| arg=="dross.sio-empty-fixture")) {
+            assert!(fdt.find_node("/").is_some_and(|node| node.compatible()
+                .is_some_and(|c| c.all().any(|name| name=="linux,dummy-virt"))),
+                "SIO empty custody fixture is QEMU virt only");
+            crate::board::sio_admac_deny::audit_empty_custody();
+        }
         let test = fdt.chosen().bootargs().and_then(|args| {
             args.split(' ').find_map(|arg| match arg {
                 "dross.overflow-test" => Some("fresh"),
@@ -123,6 +131,14 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         });
         if let Some(test) = test {
             overflow_test(test);
+        }
+        #[cfg(target_arch="aarch64")]
+        if let Some(test) = fdt.chosen().bootargs().and_then(|args| args.split(' ')
+            .find_map(|arg| arg.strip_prefix("dross.cutoff-fatal-test="))) {
+            assert!(fdt.find_node("/").is_some_and(|node| node.compatible()
+                .is_some_and(|compatible| compatible.all().any(|name| name == "linux,dummy-virt"))),
+                "cutoff fatal fixture is QEMU virt only");
+            crate::irq::audit_cutoff_fault(test);
         }
     }
     start_cpus(fdt, *hooks, boot.cpu, boot.hz);
@@ -446,6 +462,9 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         Kind::System,
         1,
     )))));
+    if let Some(&(_, offset, size)) = modules.iter().find(|m| m.0 == "init.conf") {
+        INIT_CONFIG.call_once(|| &bytes[offset..offset + size]);
+    }
     crate::board::boot_resources(fdt, &mut text, &mut handles);
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
@@ -455,3 +474,8 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         .expect("start init");
     true
 }
+
+/// The boot bundle's init.conf, for board capsules issued only when a boot asks
+/// for them by name. The bundle stays reserved for the kernel's lifetime.
+#[allow(dead_code)]
+pub(crate) static INIT_CONFIG: spin::Once<&'static [u8]> = spin::Once::new();

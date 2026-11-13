@@ -15,11 +15,18 @@ pub fn acknowledge() {
     let requested = REQUESTED[index].load(Ordering::Acquire);
     if requested != COMPLETED[index].load(Ordering::Relaxed) {
         fence(Ordering::SeqCst);
+        // Publish the ACK only after this CPU has discarded its old instruction
+        // context. Memory ordering alone (DMB) is insufficient on AArch64.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("dsb ish", "isb", options(nostack));
+        }
         COMPLETED[index].store(requested, Ordering::Release);
     }
 }
 
-/// A process controller requests this only while holding SIGNAL authority.
+/// A process controller holds SIGNAL authority; VM_CONTROL can synchronize only
+/// the calling process. The barrier also synchronizes AArch64 instruction context.
 /// Cover all online CPUs, including CPUs between process switches.
 pub fn synchronize() -> Result<(), Error> {
     let deadline = crate::time::now_ns().saturating_add(5_000_000_000);

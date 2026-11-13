@@ -2,6 +2,8 @@
 //! handover to all CPUs running with timers and IPIs; the plan is `dross/README.md`.
 #![no_std]
 #![no_main]
+#[cfg(all(feature = "apple-restart-qualification", not(target_arch = "aarch64")))]
+compile_error!("apple-restart-qualification requires AArch64");
 
 extern crate alloc;
 
@@ -320,6 +322,9 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
 #[panic_handler]
 fn panic(p: &core::panic::PanicInfo) -> ! {
     arch::disable_interrupts();
+    #[cfg(feature = "apple-restart-qualification")]
+    log::retained_emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
+    #[cfg(not(feature = "apple-restart-qualification"))]
     log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
     power::off(false);
 }

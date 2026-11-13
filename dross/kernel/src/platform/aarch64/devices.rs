@@ -8,8 +8,24 @@ static COHERENT_DMA: AtomicBool = AtomicBool::new(false);
 pub fn physical_dma_supported() -> bool {
     COHERENT_DMA.load(Ordering::Acquire)
 }
+/// T8112 has no RAM below 4 GiB; its only physical-DMA user, ANS2, takes 64-bit addresses.
+static WIDE_DMA: AtomicBool = AtomicBool::new(false);
+pub fn physical_dma_below_4g() -> bool {
+    !WIDE_DMA.load(Ordering::Acquire)
+}
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+/// PCIe memory windows. Apple's fabric needs non-posted (nGnRnE) stores for
+/// SoC MMIO but posted (nGnRE) stores for PCIe BARs; a non-posted store to a
+/// BAR stalls the machine (results/apple-m2/wifi-pcie/run-3).
+static POSTED: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+pub(super) fn delegate_posted_window(base: u64, size: u64) {
+    delegate_mmio_window(base, size);
+    POSTED.lock().push((base, size));
+}
+pub fn posted_mmio(pa: u64) -> bool {
+    POSTED.lock().iter().any(|&(base, size)| pa >= base && pa < base + size)
+}
 pub(super) fn delegate_mmio_window(base: u64, size: u64) {
     assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
     WINDOWS.lock().push((base, size));
@@ -46,6 +62,8 @@ const GPU_DEVICE: u32 = 16;
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    #[cfg(feature="cold-progress-fixture")]
+    super::pcie_dma::progress_fixture::resources(fdt,text,handles);
     if fdt.find_node("/").is_some_and(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112"))) {
         // Module bundles and platform grants share one bounded startup message.
         // Keep the platform collection in its own message as owners are added;
@@ -53,6 +71,12 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         let mut description = String::from("apple-platform-version 1\n");
         let mut grants = Vec::new();
         direct_resources(fdt, &mut description, &mut grants);
+        if grants.len() + ANS_GRANTS <= dross_abi::MSG_HANDLES {
+            ans_resources(fdt, &mut description, &mut grants);
+        } else {
+            crate::println!("ans: no room in the platform collection; internal storage not granted");
+        }
+        crate::println!("aarch64: platform collection holds {} grants", grants.len());
         assert!(grants.len() <= dross_abi::MSG_HANDLES);
         let (producer, consumer) = crate::ipc::ChannelEnd::pair();
         producer.write(crate::ipc::Message::new(description.into_bytes(), grants))
@@ -72,7 +96,15 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::pmgr::resources(fdt, text, handles);
     super::pcie_inventory::resources(fdt, text, handles);
     super::audio::resources(fdt, text, handles);
+    super::audio_transport::resources(fdt, text, handles);
+    super::audio_cutoff::resources(fdt,text,handles);
+    // Before the SID2 deny: a boot that asks for playback owns SIO DART stream 2.
+    super::audio_playback::resources(fdt,text,handles);
+    super::sio_admac_deny::resources(fdt,text,handles);
+    #[cfg(feature="memory-retirement-fixture")]
+    crate::memory::fixture::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
+    crate::iommu::pcie_resources(fdt,text,handles);
     super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
     super::gpu::resources(fdt, text, handles);
@@ -173,6 +205,17 @@ fn smc_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Fixed source-qualified board role; absent on every other board.
         text.push_str("apple-smc-chip 33042\napple-smc-board apple,j413\napple-smc-radio-profile j413-gp0d-v1\n");
     }
+    // The SPMI controller of the PMIC that holds the boot-stage and shutdown-flag cells, for the SMC owner's
+    // restart and power-off sequence.
+    if let Some(reg) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-spmi")))
+        .and_then(|n| n.reg().and_then(|mut r| r.next()))
+    {
+        let (base, size) = (reg.starting_address as u64, 4096);
+        assert!(base % 4096 == 0 && reg.size.is_some_and(|s| s as u64 <= size) && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-smc-spmi\napple-smc-spmi-base {base}\napple-smc-spmi-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    }
 }
 
 /// MTP's dedicated ASC, SRAM and FIFO. DART registers stay in the kernel; no other coprocessor is delegated.
@@ -194,7 +237,7 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
     let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
     let sid = u32::from_be_bytes(iommu[4..].try_into().unwrap());
-    let group = crate::iommu::register_asc(asc.starting_address as u64 + 0x44, (dart_base, sid), interrupt_of(&dart).expect("MTP fault IRQ"));
+    let Ok(group) = crate::iommu::register_asc(asc.starting_address as u64 + 0x44, (dart_base, sid), interrupt_of(&dart).expect("MTP fault IRQ")) else { return; };
     let mut physical = |name: &str, base: u64, size: u64| {
         assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
         WINDOWS.lock().push((base, size));
@@ -222,6 +265,35 @@ fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     text.push_str(&format!("@resource/apple-mtp-irq\n@resource/apple-mtp-dma\napple-mtp-irq {irq}\napple-mtp-dma {group}\napple-mtp-granule 16384\n"));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+}
+
+const ANS_GRANTS: usize = 4;
+
+/// The internal SSD's ANS2 controller: its coprocessor with mailbox, SART and NVMe registers, and trusted physical DMA.
+/// ANS2 has no DART: the NVMMU takes physical addresses from the driver's TCBs, so the driver is trusted with DMA.
+/// Interrupts are not granted; the driver polls.
+fn ans_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let Some(node) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-nvme-ans2"))
+        && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")) else { return; };
+    let phandle = |name: &str| node.property(name).and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32));
+    let first = |n: &fdt::node::FdtNode<'_, '_>| n.reg().and_then(|mut r| r.next()).map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64));
+    let mut registers = node.reg().expect("ANS registers");
+    let nvme = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS NVMe registers");
+    let asc = registers.next().map(|r| (r.starting_address as u64, r.size.unwrap_or(0) as u64)).expect("ANS coprocessor registers");
+    let (Some(mailbox), Some(sart)) = (phandle("mboxes").as_ref().and_then(first), phandle("apple,sart").as_ref().and_then(first)) else { return; };
+    // The mailbox follows the coprocessor's CPU registers in one window, as on every M1-M3 ANS2.
+    assert!(mailbox.0 > asc.0 && mailbox.0 - asc.0 <= 0x10000, "ANS mailbox outside the coprocessor window");
+    let coprocessor = (asc.0, mailbox.0 + mailbox.1 - asc.0);
+    for (name, (base, size)) in [("coprocessor", coprocessor), ("nvme", nvme), ("sart", sart)] {
+        assert!(base % 4096 == 0 && size % 4096 == 0 && size > 0 && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-ans-{name}\napple-ans-{name}-base {base}\napple-ans-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    }
+    text.push_str(&format!("@resource/apple-ans-dma\napple-ans-mailbox-offset {}\n", mailbox.0 - asc.0));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
+    WIDE_DMA.store(true, Ordering::Release);
+    COHERENT_DMA.store(true, Ordering::Release);
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.
@@ -254,7 +326,7 @@ fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
                 let register = pmgr.children().find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(power as usize))?;
                 Some(pmgr.reg()?.next()?.starting_address as u64 + register.reg()?.next()?.starting_address as u64)
             }).expect("USB PMGR register");
-        let group = crate::iommu::register(base, power, streams, fault_irq.unwrap());
+        let Ok(group) = crate::iommu::register(base, power, streams, fault_irq.unwrap()) else { continue; };
         WINDOWS.lock().push((base, 0x10000));
         text.push_str(&format!("@resource/apple-usb-{index}-mmio\n@resource/apple-usb-{index}-irq\n@resource/apple-usb-{index}-dma\napple-usb-{index}-base {base}\napple-usb-{index}-irq {source}\napple-usb-{index}-dma {group}\napple-usb-{index}-granule 16384\n"));
         handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size: 0x10000 }))));

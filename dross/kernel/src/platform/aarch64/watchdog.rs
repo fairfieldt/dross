@@ -5,6 +5,7 @@ use crate::{
     resource::{Kind, Resource},
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+#[cfg(not(feature = "apple-restart-qualification"))]
 use dross_abi::io;
 use spin::Once;
 static REGISTERS: Once<u64> = Once::new();
@@ -49,8 +50,12 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 }
 
 /// Return to the installed boot volume without relying on a PSCI interface Apple does not implement.
+#[cfg(not(feature = "apple-restart-qualification"))]
 pub fn reboot_if_present() {
     if let Some(base) = REGISTERS.get() {
+        // A positive captured receipt distinguishes this fallback from SMC.
+        // Missing output cannot exclude a panic or another reset source.
+        crate::log::emergency(format_args!("aarch64: platform watchdog reset fallback"));
         io::write32(*base + 0x14, 0x100000);
         io::write32(*base + 0x10, 0);
         io::write32(*base + 0x1c, 4);

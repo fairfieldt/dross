@@ -203,16 +203,19 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::PrivateDma => 8,
                         Kind::DeviceMaintenance => 9,
                         Kind::DeviceTimestamp => 10,
-                        Kind::GpuZapAuth => 11,
-                        Kind::PlatformPower => 12,
-                        Kind::MssStart => 13,
-                        Kind::WlfwDiscovery => 14,
-                        Kind::AdspInventory => 15,
-                        Kind::RmtfsPublisher => 16,
-                        Kind::AdspPrepare => 17,
-                        Kind::AdspStart => 18,
-                        Kind::PmicRead => 19,
-                        Kind::PmicControl => 20,
+                        Kind::AudioCutoff => 11,
+                        Kind::SioAdmacDeny => 12,
+                        Kind::PcieColdDeny => 13,
+                        Kind::GpuZapAuth => 14,
+                        Kind::PlatformPower => 15,
+                        Kind::MssStart => 16,
+                        Kind::WlfwDiscovery => 17,
+                        Kind::AdspInventory => 18,
+                        Kind::RmtfsPublisher => 19,
+                        Kind::AdspPrepare => 20,
+                        Kind::AdspStart => 21,
+                        Kind::PmicRead => 22,
+                        Kind::PmicControl => 23,
                     },
                 ),
                 _ => (0, 0, 0),
@@ -348,6 +351,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if w[3] & !(vm::READ | vm::WRITE | vm::EXECUTE | vm::INHERIT_SHARED) != 0 {
                 return Err(Error::InvalidArgs);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&target,&m,held)?;
             let _construction = target.construction()?;
             let flags = (w[3] & !vm::INHERIT_SHARED)
                 | if w[3] & vm::INHERIT_SHARED != 0 {

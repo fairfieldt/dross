@@ -1,0 +1,14 @@
+[package]
+name="apple-retained-map-check"
+version="0.1.0"
+edition="2024"
+license="GPL-2.0-or-later"
+publish=false
+[workspace]
+[dependencies]
+pcid={path="../..",default-features=false}
+dross-rt={path="../../../rt",default-features=false}
+dross-abi={path="../../../../abi"}
+apple-pmgr={path="../../../apple-pmgr",default-features=false}
+apple-pinctrl={path="../../../apple-pinctrl",default-features=false}
+apple-smc={path="../../../apple-smc",default-features=false}

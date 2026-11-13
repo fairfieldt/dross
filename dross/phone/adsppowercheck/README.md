@@ -1,6 +1,6 @@
 # Finite ADSP power checks
 
-Two separate programs exercise fixed kernel profile6 through existing syscall120:
+Two separate programs exercise fixed kernel profile6 through existing syscall 151 (`PLATFORM_POWER_ACQUIRE`):
 
 - `phone-adsp-powercheck`: acquire and reverify the actual ADSP power lease.
 - `phone-adsp-power-coexist-check`: acquire MSS power, then ADSP power, then

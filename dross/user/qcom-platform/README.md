@@ -14,7 +14,7 @@ The DB parser distinguishes structural metadata from scalar versus explicit
 mask BCM conversion; the observed ACV width0/VCD11 is supported without
 relaxing scalar checks.
 
-`qcom-ufs-lease-check` requests the fixed kernel UFS profile through syscall120,
+`qcom-ufs-lease-check` requests the fixed kernel UFS profile through syscall 151,
 then verifies stopped empty transfer/task lists. It performs no DMA, descriptor
 or storage I/O. A new hardware acquisition requires the kernel's physically
 accepted finite operation-guard provider; absence of that provider refuses

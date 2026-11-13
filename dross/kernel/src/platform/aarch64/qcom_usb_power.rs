@@ -4,11 +4,14 @@
 //! controller or PHY register: GCC is always on, they are not.
 //!
 //! Admission is metadata only, from the exact stock nodes (results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb
-//! `ssusb@a600000`, its `dwc3@a600000` child and `qusb@88e2000`). The PHY's `qcom,qusb-phy-init-seq` must be one of the two
-//! sequences read in the stock trees: the base tree's (mainline's tuning) or the OnePlus enchilada overlay's
+//! `ssusb@a600000`, its `dwc3@a600000` child and `qusb@88e2000`). The PHY's `qcom,qusb-phy-init-seq` must be one of the
+//! sequences read in the stock trees: the base tree's (mainline's tuning), the OnePlus enchilada overlay's
 //! (results/oneplus-6t/firmware/extracted/11.1.2.2/dtbo/entry-09.dts:5189, the phone's DTBO entry 5 by SHA-256 in
-//! results/oneplus-6/port-20261111/touch/ownership/geni-overlay-lineage-4.json). The one this boot's tree holds is published to
-//! the driver, so the PHY gets what the handed tree says.
+//! results/oneplus-6/port-20261111/touch/ownership/geni-overlay-lineage-4.json) or the OnePlus fajita overlay's (entry-21.dts:5302,
+//! project 18801, the merged result in nine of the ten fajita entries; EVT1's entry 08 overrides it with bias 0x16 and is
+//! refused). The one this boot's tree holds is published to the driver, so the PHY gets what the handed tree says. The fajita
+//! overlay also names a gpio87 `usb_oe` pin state, which the stock driver changes only around its external pulldown
+//! (phy-msm-qusb-v2.c at OnePlus 1f584f0f); nothing here touches it, so it stays as ABL's fastboot left it.
 use super::qcom_power::OperationGuard;
 use alloc::string::String;
 use dross_abi::Error;
@@ -24,6 +27,11 @@ const OVERLAY_SEQUENCE: [u32; 36] = [
     0x23, 0x210, 0x03, 0x04, 0x7c, 0x18c, 0x80, 0x2c, 0x0a, 0x184, 0x19, 0xb4, 0x40, 0x194, 0x19, 0x198, 0x21, 0x214, 0x07,
     0x220, 0x58, 0x224, 0x46, 0x240, 0x2b, 0x244, 0xca, 0x248, 0x04, 0x24c, 0x03, 0x250, 0x00, 0x23c, 0x22, 0x210,
 ];
+/// The enchilada overlay's but for BIAS_CTRL_2 (0x198) 0x12 and PORT_TUNE1 (0x240) 0x47.
+const FAJITA_SEQUENCE: [u32; 36] = [
+    0x23, 0x210, 0x03, 0x04, 0x7c, 0x18c, 0x80, 0x2c, 0x0a, 0x184, 0x19, 0xb4, 0x40, 0x194, 0x12, 0x198, 0x21, 0x214, 0x07,
+    0x220, 0x58, 0x224, 0x47, 0x240, 0x2b, 0x244, 0xca, 0x248, 0x04, 0x24c, 0x03, 0x250, 0x00, 0x23c, 0x22, 0x210,
+];
 /// Writable windows the driver maps: the core, the wrapper's page and the PHY's page.
 pub(super) const CORE: (u64, u64) = (0x0a600000, 0xd000);
 pub(super) const QSCRATCH: (u64, u64) = (0x0a6f8000, 0x1000);
@@ -33,6 +41,7 @@ pub(super) const PHY: (u64, u64) = (0x088e2000, 0x1000);
 pub(super) enum Tuning {
     Base,
     Overlay,
+    FajitaOverlay,
 }
 static ADMITTED: Mutex<Option<Tuning>> = Mutex::new(None);
 /// The image's `/chosen` `dross,usb-session-ms`, if it asks for a USB session.
@@ -83,6 +92,8 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<Tuning, Error> {
     }
     let tuning = if cells(&phy, "qcom,qusb-phy-init-seq", &OVERLAY_SEQUENCE) {
         Tuning::Overlay
+    } else if cells(&phy, "qcom,qusb-phy-init-seq", &FAJITA_SEQUENCE) {
+        Tuning::FajitaOverlay
     } else if cells(&phy, "qcom,qusb-phy-init-seq", &BASE_SEQUENCE) {
         Tuning::Base
     } else {
@@ -111,6 +122,7 @@ pub(super) fn phy_sequence() -> Option<String> {
     let sequence = match (*ADMITTED.lock())? {
         Tuning::Base => &BASE_SEQUENCE,
         Tuning::Overlay => &OVERLAY_SEQUENCE,
+        Tuning::FajitaOverlay => &FAJITA_SEQUENCE,
     };
     let mut out = String::new();
     for pair in sequence.chunks_exact(2) {

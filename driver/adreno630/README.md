@@ -83,7 +83,7 @@ hardware/DMA ownership until reset. Only one finite APSS RSC owner may run at
 once; the kernel singleton serializes both profiles and enforces the shared
 boot-floor ledger. Userspace has no writable shared GCC/RSC/GPUCC mappings.
 The GMU mapping ends before GPUCC; the sole GX retention operation uses the
-actual lease through fixed syscall121. This operation does not switch GX off/on.
+actual lease through fixed syscall 152 (`GPU_GX_CONTROL`). This operation does not switch GX off/on.
 
 Use `cargo test --manifest-path driver/adreno630/Cargo.toml --target-dir
 TASK_TARGET` from the repository root. Build `adreno-fwcheck` with feature

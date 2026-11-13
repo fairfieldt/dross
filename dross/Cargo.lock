@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "admac-muted-plan"
+version = "0.1.0"
+dependencies = [
+ "apple-sio-admac-deny-probe",
+]
+
+[[package]]
 name = "apple-agx"
 version = "0.1.0"
 
@@ -41,6 +48,18 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
+ "sha2",
+]
+
+[[package]]
+name = "apple-ans"
+version = "0.1.0"
+dependencies = [
+ "apple-rtkit",
+ "dross-abi",
+ "dross-rt",
+ "nvmed",
  "sha2",
 ]
 
@@ -49,9 +68,35 @@ name = "apple-audio"
 version = "0.1.0"
 dependencies = [
  "apple-pmgr",
+ "audiod",
  "bootinfo",
  "dross-abi",
  "dross-rt",
+ "fdt",
+ "sha2",
+]
+
+[[package]]
+name = "apple-audio-transport-ro"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "fdt",
+]
+
+[[package]]
+name = "apple-boot-state"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "apple-dcp"
+version = "0.1.0"
+dependencies = [
  "fdt",
 ]
 
@@ -78,6 +123,9 @@ dependencies = [
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
+ "admac-muted-plan",
+ "apple-audio-transport-ro",
+ "apple-sio-admac-deny-probe",
  "bootinfo",
  "dross-abi",
  "dross-rt",
@@ -86,6 +134,14 @@ dependencies = [
 
 [[package]]
 name = "apple-rtkit"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "apple-sio-admac-deny-probe"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
@@ -117,6 +173,13 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "apple-wifi"
+version = "0.1.0"
+dependencies = [
+ "oscar-wifi-control",
 ]
 
 [[package]]
@@ -312,6 +375,7 @@ dependencies = [
  "qcom-tlmm",
  "rand_chacha",
  "rand_core",
+ "sha2",
  "spin",
  "wcn3990",
  "x86_64",
@@ -432,6 +496,7 @@ dependencies = [
  "acpi-tables",
  "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]
@@ -492,6 +557,8 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fdt",
+ "sha2",
 ]
 
 [[package]]
@@ -529,8 +596,11 @@ dependencies = [
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
 ]
 
 [[package]]

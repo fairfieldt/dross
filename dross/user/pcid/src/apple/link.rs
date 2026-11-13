@@ -2,18 +2,22 @@
 //! One bounded cold link sequence for the J413 Wi-Fi/Bluetooth group.
 //! Source: fc0a0695 pcie-apple.c setup_refclk/setup_link/setup_port;
 //! identities and source-vector checks: results/apple-m2/20261110-preflight/wifi-link/.
-//! A fixed measured BAR plan permits one read-only ChipCommon ID load.
-//! Requester routes, interrupts, DMA, firmware and RF remain unavailable.
+//! A fixed measured BAR plan permits a read-only ChipCommon ID gate and a
+//! bounded kernel-owned mapping-only gate through a separate exact SocDma scope.
+//! Requester route, interrupt, firmware, data and RF activation remain unavailable.
 use super::{PortState, RID2SID_ENTRIES};
 
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
-pub const VERSION: u64 = 4;
+pub const PROFILE: &str = "j413-pcie-cold-link-v6";
+pub const VERSION: u64 = 6;
 /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
+pub mod retained_map;
+pub mod cold_deny;
+pub mod cold_progress;
 pub use bus::BusProof;
 mod bars;
 pub use bars::{
@@ -23,6 +27,34 @@ mod registers;
 pub use registers::{
     AccessWidth, ChipIdentity, ConfigAction, ConfigIo, ConfigReadback, Placement, RegisterHardware,
     RegisterProof, execute_config_action, measured_placement,
+};
+mod erom;
+pub use erom::{
+    Component as EromComponent, Error as EromError, Kind as EromErrorKind,
+    MAX_COMPONENTS as EROM_MAX_COMPONENTS, MAX_WORDS as EROM_MAX_WORDS, OTP_WORDS,
+    OtpRegion as EromOtpRegion, Region as EromRegion, RegionKind as EromRegionKind,
+    SizeKind as EromSizeKind, Topology as EromTopology, parse as parse_erom, scan as scan_erom,
+};
+mod snapshot;
+pub use snapshot::{
+    Capture as DiscoveryCapture, MAX_SNAPSHOT_BYTES, SNAPSHOT_FILE, SNAPSHOT_READY, SnapshotError,
+    snapshot_crc32, snapshot_saved_ack,
+};
+mod dart_observe;
+pub use dart_observe::{
+    DartArea, DartGeometry, DartHardware, DartPower, DartRegister, DartWord, MAX_DART_READS,
+};
+mod dart_snapshot;
+pub use dart_snapshot::{
+    DART_FILE, DART_READY, DartCapture, DartDataError, MAX_DART_FRAME, dart_saved_ack,
+};
+mod discovery;
+pub use discovery::{
+    DiscoveryHardware, DiscoveryProof, Sample, WindowIo, WindowSelect, execute_window,
+};
+mod retained_topology;
+pub use retained_topology::{
+    CoreInventory, RetainedCores, RetainedTopologyCapture, RetainedTopologyHardware, TopologyRead,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -215,6 +247,9 @@ pub enum Fault {
     Bar,
     Config,
     Chip,
+    Topology,
+    Otp,
+    Snapshot,
     Reused,
 }
 
@@ -329,6 +364,26 @@ pub enum Phase {
     Sized,
     Configuring,
     ChipIdentified,
+    Discovering,
+    OtpCapture,
+    RestoreWindow,
+    DiscoveryAudit,
+    Discovered,
+    DartObserving,
+    DartObserved,
+    DmaPreparing,
+    DmaCreating,
+    DmaMapping,
+    DmaMapped,
+    RetainedTopologyReading,
+    RetainedTopologyAudit,
+    RetainedTopologyComplete,
+    ColdBeginning,
+    ColdDenyRetained,
+    ColdTopologyObserving,
+    ColdTopologyQualified,
+    ColdPassive1Observing,
+    ColdPassive1,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -375,8 +430,15 @@ pub struct Engine<H> {
     clock: ClockGuard,
     deadline: Option<u64>,
     sized: Option<bars::SizeReceipt>,
+    identified: Option<registers::RegisterReceipt>,
+    discovery: Option<DiscoveryCapture>,
+    dart: Option<DartCapture>,
+    // Software object identity only, never a kernel epoch/fault capability.
+    mapping_session: Option<alloc::sync::Arc<()>>,
+    mapped: Option<retained_map::Receipt>,
+    retained_topology: Option<RetainedTopologyCapture>,
 }
-impl<H: Hardware> Engine<H> {
+impl<H> Engine<H> {
     pub const fn new(hardware: H) -> Self {
         Self {
             hardware,
@@ -387,6 +449,12 @@ impl<H: Hardware> Engine<H> {
             clock: ClockGuard::new(),
             deadline: None,
             sized: None,
+            identified: None,
+            discovery: None,
+            dart: None,
+            mapping_session: None,
+            mapped: None,
+            retained_topology: None,
         }
     }
     pub fn retained(&self) -> bool {
@@ -399,6 +467,8 @@ impl<H: Hardware> Engine<H> {
     pub fn custody(&self) -> &H {
         &self.hardware
     }
+}
+impl<H: Hardware> Engine<H> {
     pub fn bring_up(&mut self, deadline: u64) -> Result<Observation, Failure> {
         if self.used {
             return Err(self.failure(Fault::Reused));

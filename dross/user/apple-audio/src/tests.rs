@@ -83,7 +83,8 @@ impl Registers for Fake {
                         h.now = now;
                     }
                 }
-                if h.tx.len() == 4 && h.waits >= h.delay {
+                let written = h.tx.len() == 3 && h.tx[2] & (i2c::STOP | i2c::READ) == i2c::STOP;
+                if (h.tx.len() == 4 || written) && h.waits >= h.delay {
                     if let Some(status) = h.completion {
                         h.status = status;
                     }
@@ -125,9 +126,17 @@ impl Registers for Fake {
                     }
                 }
                 h.status = (h.status & !value) | i2c::TX_EMPTY;
+                if value == i2c::ENDED && h.tx.len() == 3 {
+                    h.tx.clear();
+                }
             }
             i2c::TX => {
                 h.tx.push(value);
+                if h.tx.len() == 3 && value & (i2c::STOP | i2c::READ) == i2c::STOP {
+                    h.waits = 0;
+                    h.status = i2c::BUSY;
+                    return Ok(());
+                }
                 if h.tx.len() == 4 {
                     let i = match h.tx[1] {
                         0 => 0,
@@ -236,7 +245,7 @@ fn unknown_or_busy_inherited_state_gets_no_write() {
     }
 }
 #[test]
-fn passive_mode_and_fifo_inventory_does_not_relax_the_observed_status_refusal() {
+fn measured_idle_status_initializes_and_is_written_back_unchanged() {
     let fake = Fake::new();
     {
         let mut h = fake.0.borrow_mut();
@@ -250,11 +259,23 @@ fn passive_mode_and_fifo_inventory_does_not_relax_the_observed_status_refusal() 
     assert_eq!(snapshot.fifo_counts, 0x01020304);
     assert_eq!(snapshot.slave_address_control, 0x60000038);
     assert!(fake.0.borrow().writes.is_empty());
-    let fault = controller
+    controller
         .initialize(pins_ready().validate(Bus::I2c1).unwrap())
-        .unwrap_err();
-    assert_eq!(fault.kind, Kind::UnknownState);
-    assert!(fake.0.borrow().writes.is_empty());
+        .unwrap();
+    assert!(fake.0.borrow().writes.contains(&(i2c::STATUS, 0x10106)));
+}
+#[test]
+fn unnamed_status_bits_beside_the_idle_line_state_still_refuse() {
+    for extra in [1 << 0, 1 << 3, 1 << 31] {
+        let fake = Fake::new();
+        fake.0.borrow_mut().status = 0x10106 | extra;
+        let mut controller = Controller::new(Bus::I2c1, fake.clone());
+        let fault = controller
+            .initialize(pins_ready().validate(Bus::I2c1).unwrap())
+            .unwrap_err();
+        assert_eq!(fault.kind, Kind::UnknownState);
+        assert!(fake.0.borrow().writes.is_empty());
+    }
 }
 #[test]
 fn failed_passive_mode_or_fifo_read_stops_before_any_controller_or_codec_write() {
@@ -447,7 +468,7 @@ fn stuck_controller_has_absolute_and_poll_count_bounds_even_with_stuck_clock() {
                 Kind::Timeout
             }
         );
-        assert!(fake.0.borrow().waits <= 101);
+        assert!(fake.0.borrow().waits <= i2c::POLL_LIMIT + 1);
         assert!(c.poisoned());
         assert_eq!(fake.tx().len(), 4);
     }
@@ -526,4 +547,22 @@ fn raw_sn012776_revision_and_power_are_observations_without_magic_identity() {
         assert_eq!(codec.revision_and_pg, value);
         assert!(!codec.software_shutdown_observed());
     }
+}
+#[test]
+fn register_write_is_start_address_offset_then_value_with_stop() {
+    let fake = Fake::new();
+    let mut c = ready(Bus::I2c3, fake.clone());
+    c.write_byte(0x3c, 0x1d, 0x83).unwrap();
+    assert_eq!(fake.tx(), [0x100 | (0x3c << 1), 0x1d, 0x200 | 0x83]);
+    assert!(!c.poisoned());
+    assert_eq!(c.read_byte(0x3c, 2).unwrap(), 0x1a);
+    assert!(c.write_byte(0x38, 0x1d, 0).is_err());
+}
+#[test]
+fn a_nacked_write_poisons_the_bus() {
+    let fake = Fake::new();
+    let mut c = ready(Bus::I2c1, fake.clone());
+    fake.0.borrow_mut().completion = Some(i2c::ENDED | (1 << 21));
+    assert_eq!(c.write_byte(0x38, 1, 1).unwrap_err().kind, Kind::Nack);
+    assert!(c.poisoned());
 }

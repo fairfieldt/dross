@@ -4,15 +4,15 @@ The kernel owns one APSS `Rsc`, one frozen boot-floor `Ledger`, and the actual p
 
 ## Kernel interface
 
-Syscall 120 `PLATFORM_POWER_ACQUIRE(authority WRITE,0,0,0,0,0)` derives a fixed profile from an exact `PlatformPower` Resource. No caller voltage, clock, address, deadline or ready flag is accepted. Bootstrap names are `resource/qcom-ufs-power` and `resource/qcom-gpu-power`.
+Syscall 151 `PLATFORM_POWER_ACQUIRE(authority WRITE,0,0,0,0,0)` derives a fixed profile from an exact `PlatformPower` Resource. No caller voltage, clock, address, deadline or ready flag is accepted. Bootstrap names are `resource/qcom-ufs-power` and `resource/qcom-gpu-power`.
 
 The result is an opaque `Object::PowerLease` bound to the actual current `Process` identity and owner epoch, with READ/WRITE/DUPLICATE and no TRANSFER. Same-process ready reacquisition duplicates the actual lease without hardware rewrites; another process receives Busy. The singleton retains its actual receipts until reset. Closing the user handle never powers anything off. PAS resolves and retains this real GPU lease; a cold resource or observed-status token cannot substitute.
 
 UFS admission reads actual supported CAP/VER, enabled/ready status, run-stop values and empty doorbells before any power mutation. Its fixed profile then acknowledges 21 power commands and 8 BCM votes, retains GCC/GDSC/root/branch ownership, and stops only admitted running task then transfer lists. Each run-stop 0 write requires bounded readback 0 and still-empty doorbells. The private `Stopped` receipt is created only after a final matching snapshot. No HCE/PHY/global-SMMU reset, clear/error-history, descriptor or pointer access is performed by this safe-stop path. This is a one-time handoff receipt, not permanent quiescence after a client restarts the lists. SMMU attachment still checks fresh hardware state.
 
-GPU uses the same owner/RSC/ledger and the source-qualified common Adreno plan. Syscall 121 is only fixed `ENSURE_GX_RETENTION=0`, using the actual GPU lease to set GPUCC GX_GDSCR bit 11. Writable GMU delegation ends at 0x5090000, before GPUCC.
+GPU uses the same owner/RSC/ledger and the source-qualified common Adreno plan. Syscall 152 is only fixed `ENSURE_GX_RETENTION=0`, using the actual GPU lease to set GPUCC GX_GDSCR bit 11. Writable GMU delegation ends at 0x5090000, before GPUCC.
 
-Fixed MSS profile 3 retains `MssHeld` under exact metadata and the accepted finite boot guard. QMP/ARC power and syscall 122's authenticated firmware startup passed on the phone (`results/oneplus-6/port-20261111/mss-start-2/`). The session remains kernel-owned; no public epoch or raw transport handle is returned. Native GLINK/QRTR and the firmware-service advertisement also passed, while WLFW and network traffic remain unverified.
+Fixed MSS profile 3 retains `MssHeld` under exact metadata and the accepted finite boot guard. QMP/ARC power and syscall 153's authenticated firmware startup passed on the phone (`results/oneplus-6/port-20261111/mss-start-2/`). The session remains kernel-owned; no public epoch or raw transport handle is returned. Native GLINK/QRTR and the firmware-service advertisement also passed, while WLFW and network traffic remain unverified.
 
 Fixed touch profile 4 retains controller-only clock ownership and a seven-register inventory (`results/oneplus-6/port-20261111/touch-controller-1/`). It grants no peripheral I2C authority and performs no analog, GPIO, RCG, DFS or reset writes. Active DFS still prevents inferring the SE clock rate from static configuration. Touch input requires further qualification.
 

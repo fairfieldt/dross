@@ -11,6 +11,13 @@ use dross_abi::Error;
 
 use crate::mem;
 
+#[path = "memory/retirement.rs"]
+mod retirement;
+#[cfg(feature="memory-retirement-fixture")]
+#[path="memory/fixture.rs"]
+pub(crate) mod fixture;
+pub(crate) use retirement::{pending as retirement_pending, safe_point as retirement_safe_point, stats as retirement_stats, finish as retirement_finish, start_runtime as retirement_start_runtime, idle_point as retirement_idle_point};
+
 const PAGE: u64 = 4096;
 const MAX_VIEW_DEPTH: u8 = 16;
 pub(crate) const VIEW_METADATA: u64 = 256;
@@ -757,6 +764,7 @@ pub struct Memory {
     paged: bool,
     depth: u8,
     _metadata: Option<Charge>,
+    retirement: Option<retirement::Reserve>,
     _lease: Option<Arc<crate::ipc::ChannelEnd>>,
     size: u64,
     kind: Kind,
@@ -777,8 +785,12 @@ fn allocate(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
 
 fn reclaim_memory() -> bool {
     crate::heap::drain_classes();
+    let before = mem::free_bytes();
     let reclaimed = crate::ipc::collect_cycles() != 0;
-    reclaimed
+    // No interrupt window is permitted by arbitrary allocation callers. This
+    // preserves synchronous pressure reclaim and remains an explicit gap.
+    retirement::pressure_finish();
+    reclaimed || mem::free_bytes() > before
 }
 fn ensure_free(bytes: u64) -> Result<(), Error> {
     if bytes > mem::free_bytes() {
@@ -801,7 +813,7 @@ impl Memory {
         let charge = account.reserve(bytes)?;
         let physical = crate::dma_noncached::allocate(bytes)?;
         Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
-            kind:Kind::DmaNoncached(physical),writable:true,_charge:Some(charge) })
+            kind:Kind::DmaNoncached(physical),writable:true,_charge:Some(charge),retirement:None })
     }
     /// Only the owned private pool kind, never borrowed firmware, display memory, or a caller flag.
     pub fn is_dma_noncached(&self) -> bool { matches!(self.kind,Kind::DmaNoncached(_)) }
@@ -824,7 +836,7 @@ impl Memory {
         return Err(Error::NotSupported);
         #[cfg(target_arch = "aarch64")]
         Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
-            kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None })
+            kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None,retirement:None })
     }
     pub fn anonymous(size: u64, contiguous: bool, below_4g: bool) -> Result<Memory, Error> {
         Self::anonymous_in(size, contiguous, below_4g, crate::account::current())
@@ -860,7 +872,16 @@ impl Memory {
         if size == 0 || size % PAGE != 0 || size > 1 << 40 {
             return Err(Error::InvalidArgs);
         }
-        let charge = account.reserve(size)?;
+        let charge = match account.reserve(size) {
+            Ok(charge) => charge,
+            Err(error) if retirement::pending() => {
+                retirement::pressure_finish();
+                account.reserve(size).map_err(|_| error)?
+            }
+            Err(error) => return Err(error),
+        };
+        // Reserve cleanup custody before acquiring any frame.
+        let mut retirement = if contiguous { None } else { Some(retirement::Reserve::new()?) };
         ensure_free(size)?;
         let pages = (size / PAGE) as usize;
         let ceiling = if below_4g { 1 << 32 } else { u64::MAX };
@@ -880,7 +901,10 @@ impl Memory {
             Kind::Contiguous(p)
         } else {
             let mut v = Vec::new();
-            v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
+            if v.try_reserve_exact(pages).is_err() {
+                retirement::pressure_finish();
+                v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
+            }
             ensure_free(size)?;
             for i in 0..pages {
                 if preemptible && i % WINDOW_PAGES == 0 {
@@ -892,9 +916,11 @@ impl Memory {
                         v.push(p);
                     }
                     None => {
-                        for p in v {
-                            mem::free_phys(p, 1);
-                        }
+                        // No scan, allocation or interrupt window under an
+                        // arbitrary constructor caller's locks. Unpublished
+                        // backing and its full reservation stay owned together.
+                        retirement.take().expect("owned rollback reserve").retire(
+                            v, Some(charge), None);
                         return Err(Error::NoMemory);
                     }
                 }
@@ -905,6 +931,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement,
             _lease: None,
             size,
             kind,
@@ -932,6 +959,7 @@ impl Memory {
             paged: true,
             depth: 0,
             _metadata: Some(metadata),
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::SharedPages(PageArray::demand_zero(count, account)?),
@@ -1162,6 +1190,7 @@ impl Memory {
             paged: demand_zero,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: len,
             kind: Kind::SharedPages(pages),
@@ -1268,6 +1297,7 @@ impl Memory {
             paged: demand_zero,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: count as u64 * PAGE,
             kind: Kind::SharedPages(array),
@@ -1308,6 +1338,7 @@ impl Memory {
             paged: self.paged,
             depth: 0,
             _metadata: Some(metadata),
+            retirement: None,
             _lease: None,
             size: len,
             kind: Kind::SharedPages(pages.view((offset / PAGE) as usize, (len / PAGE) as usize)),
@@ -1350,6 +1381,7 @@ impl Memory {
             paged: true,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Paged(paged),
@@ -1567,6 +1599,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: size.next_multiple_of(PAGE),
             kind: Kind::Module(phys),
@@ -1594,6 +1627,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Borrowed(phys),
@@ -1607,6 +1641,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Device(phys),
@@ -1620,6 +1655,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Display(phys),
@@ -1645,6 +1681,15 @@ impl Memory {
     }
 
     /// RAM the kernel can copy (not device registers or the framebuffer).
+    /// Kernel-only proof for initial PCIe DMA. Borrowed/leased views, pagers,
+    /// COW/shared pages and MMIO cannot grant backing custody to this path.
+    #[cfg(target_arch="aarch64")]
+    pub(crate) fn owned_contiguous_dma_range(&self, offset:u64, length:u64)->Option<u64>{
+        if self._charge.is_none() || self._lease.is_some() || length==0
+            || offset.checked_add(length)? > self.size { return None; }
+        match self.kind { Kind::Contiguous(pa)=>pa.checked_add(offset), _=>None }
+    }
+
     pub fn is_ram(&self) -> bool {
         match &self.kind {
             Kind::Slice(source, _) => source.is_ram(),
@@ -1814,13 +1859,23 @@ impl Memory {
             let in_page = (PAGE - at % PAGE) as usize;
             let n = in_page.min(buf.len() - done);
             let phys = self.page_phys((at / PAGE) as usize);
-            if phys == 0 && self.paged {
-                buf[done..done + n].fill(0);
-            } else {
-                let src = if self.is_dma_noncached() { crate::dma_noncached::alias(phys + at % PAGE) }
-                    else { mem::virt(phys + at % PAGE) } as *const u8;
-                // SAFETY: inside one page of this object, through its matching kernel alias.
-                unsafe { core::ptr::copy_nonoverlapping(src, buf[done..].as_mut_ptr(), n) };
+            let zero = phys == 0 && self.paged;
+            let dst = &mut buf[done..done + n];
+            // Chosen before the window opens, as in `write`: only the leaf copy runs inside it.
+            let src = if zero { core::ptr::null() }
+                else if self.is_dma_noncached() { crate::dma_noncached::alias(phys + at % PAGE) as *const u8 }
+                else { mem::virt(phys + at % PAGE) as *const u8 };
+            {
+                // Only emitted leaf memcpy/memset runs while F is open.
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                if zero {
+                    dst.fill(0);
+                } else {
+                    // SAFETY: inside one page of this object, through its matching kernel alias, and the checked
+                    // output slice.
+                    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
+                }
             }
             done += n;
         }
@@ -1850,8 +1905,13 @@ impl Memory {
             let n = (PAGE - d % PAGE).min(PAGE - s % PAGE).min(len - done);
             let from = mem::virt(src.page_phys((s / PAGE) as usize) + s % PAGE) as *const u8;
             let to = mem::virt(self.page_phys((d / PAGE) as usize) + d % PAGE) as *mut u8;
-            // SAFETY: inside one page of each object, in the direct map; distinct objects or ranges.
-            unsafe { core::ptr::copy(from, to, n as usize) };
+            {
+                // Page lookup stays masked; only the emitted leaf memmove runs here.
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                // SAFETY: inside one RAM page of each object, in the direct map.
+                unsafe { core::ptr::copy(from, to, n as usize) };
+            }
             done += n;
         }
         Ok(())
@@ -1879,8 +1939,13 @@ impl Memory {
             let physical = self.page_phys((at / PAGE) as usize) + at % PAGE;
             let dst = if self.is_dma_noncached() { crate::dma_noncached::alias(physical) }
                 else { mem::virt(physical) } as *mut u8;
-            // SAFETY: as in `read`.
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst, n) };
+            let src = data[done..].as_ptr();
+            {
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                // SAFETY: as in `read`; only emitted leaf memcpy runs here.
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+            }
             done += n;
         }
         if self.is_dma_noncached() { crate::dma_noncached::barrier(); }
@@ -1890,32 +1955,30 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        if let Some(lease) = &self._lease {
-            lease.release();
-        }
-        if let Kind::Paged(paged) = &self.kind {
-            paged.pager.release();
+        if let Some(lease) = &self._lease { lease.release(); }
+        if let Kind::Paged(paged) = &self.kind { paged.pager.release(); }
+        if let Kind::Pages(frames) = &mut self.kind {
+            // These constructors never attach pager/lease/child-Memory state.
+            // Existing mapping/DMA Arcs still define the last-release boundary.
+            debug_assert!(self._lease.is_none());
+            let reserve = self.retirement.take().expect("owned retirement reserve");
+            reserve.retire(core::mem::take(frames), self._charge.take(), self._metadata.take());
+            return;
         }
         match &self.kind {
-            Kind::Slice(_, _) => {}
-            Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
             Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
             Kind::DmaNoncached(p) => crate::dma_noncached::release(*p,self.size),
             Kind::FirmwareNoncached(_) => {},
-            Kind::SharedPages(_)
-            | Kind::Module(_)
-            | Kind::Borrowed(_)
-            | Kind::Device(_)
-            | Kind::Display(_) => {}
-            Kind::View(_) => {}
             Kind::Paged(paged) => {
+                // Pager metadata/capability cascades remain outside this slice.
                 for frame in &paged.frames {
-                    let phys = frame.load(Ordering::Relaxed);
-                    if phys != 0 {
-                        mem::free_phys(phys, 1);
-                    }
+                    let physical = frame.load(Ordering::Relaxed);
+                    if physical != 0 { mem::free_phys(physical, 1); }
                 }
             }
+            Kind::Pages(_) => unreachable!(),
+            Kind::Slice(_, _) | Kind::SharedPages(_) | Kind::Module(_)
+            | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) | Kind::View(_) => {}
         }
     }
 }
@@ -1954,6 +2017,7 @@ impl Memory {
             paged,
             depth,
             _metadata: Some(metadata),
+            retirement: None,
             writable: source.writable(),
             size,
             kind: Kind::Slice(source, offset),
@@ -1984,6 +2048,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind,
@@ -2022,6 +2087,7 @@ impl Memory {
             paged,
             depth,
             _metadata: Some(metadata),
+            retirement: None,
             size,
             kind: Kind::View(parts),
             writable,

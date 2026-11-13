@@ -15,6 +15,13 @@ test = false
 bench = false
 required-features = ["native"]
 
+[[bin]]
+name = "power-cpuload"
+path = "src/bin/power-cpuload.rs"
+test = false
+bench = false
+required-features = ["native"]
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }

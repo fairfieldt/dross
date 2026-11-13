@@ -12,6 +12,10 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from m1n1_rtc import patch_sources
+from m1n1_guard import patch_sources as guard_sources, GUARD
+from m1n1_chainload import patch_sources as chainload_sources, VERSION as ROLLBACK
+from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 LINUX = '067c5c24cef23d913b67eaaf71ae67e7169a6620'
@@ -53,9 +57,33 @@ def build_dtb(out):
             'dtb_inputs': sorted(map(str, seen)), 'input_nodes_sha256': hashlib.sha256(input_nodes.read_bytes()).hexdigest(), 'personalized': False}
 
 
+def align_initrd_source(original):
+    """The native payload reader leaves opaque initrds unaligned; Dross maps their frames."""
+    old = '    kboot_set_initrd(p, size);'
+    new = '    if ((u64)p & (SZ_16K - 1)) {\n        void *aligned = heapblock_alloc_aligned(size, SZ_16K);\n        memcpy(aligned, p, size);\n        kboot_set_initrd(aligned, size);\n    } else {\n        kboot_set_initrd(p, size);\n    }'
+    if original.count(old) != 1:
+        raise ValueError('Pinned native initrd loader changed')
+    return original.replace(old, new)
+
+
+def guard_symbols(source):
+    nm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-nm'
+    rows = subprocess.check_output([nm, '--defined-only', '--print-size', source / 'build/m1n1.elf'], text=True).splitlines()
+    symbols = {}
+    for row in rows:
+        words = row.split()
+        if len(words) == 4:
+            symbols[words[3]] = (int(words[0], 16), int(words[1], 16))
+    phase, _ = symbols['dross_ram_phase']
+    code, size = symbols['wdt_dross_guard_ready']
+    return {'dross_ram_phase_offset': phase, 'dross_guard_code_offset': code, 'dross_guard_code_size': size}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
+    parser.add_argument('--chainloading', action='store_true',
+                        help='installed stage 1: m1n1 that can chainload a file from a FAT partition on the internal SSD')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('This host setup currently supports Apple Silicon macOS.')
@@ -63,8 +91,25 @@ def main():
         if not shutil.which(tool):
             parser.error(f'Missing {tool}; see aarch64/apple/README.md.')
     out = args.out.resolve()
-    source = out / 'vendor/m1n1'
+    if not (out.is_relative_to(ROOT / 'target') or out.is_relative_to(ROOT.parent / 'target')):
+        parser.error('Output must be under this checkout target/.')
+    # Rust rejects m1n1/rust nested below Dross's Cargo workspace. Keep its
+    # self-contained source/build in the repository target, and expose the
+    # historical host-tools path as an owned symlink for manifest consumers.
+    cache = ROOT.parent / 'target/apple-host-source' / hashlib.sha256(str(out).encode()).hexdigest()[:16]
+    source = cache / 'm1n1'
+    exposed = out / 'vendor/m1n1'
     source.parent.mkdir(parents=True, exist_ok=True)
+    exposed.parent.mkdir(parents=True, exist_ok=True)
+    if exposed.exists() and not exposed.is_symlink():
+        if source.exists():
+            parser.error('Both source caches exist; use a fresh output directory.')
+        shutil.move(exposed, source)
+    if exposed.is_symlink() and exposed.resolve() != source.resolve():
+        parser.error('Host source link points outside its owned cache.')
+    if not exposed.exists() and not exposed.is_symlink():
+        exposed.symlink_to(source)
+
     if not source.exists():
         run('git', 'init', source)
         run('git', '-C', source, 'remote', 'add', 'origin', 'https://github.com/AsahiLinux/m1n1.git')
@@ -74,7 +119,21 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
-    run('git', '-C', source, 'diff', '--quiet', 'HEAD')
+    names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h',
+             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h', 'rust/src/chainload.rs')
+    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', *(':(exclude)' + name for name in names))
+    originals = {name: subprocess.check_output(['git', '-C', source, 'show', 'HEAD:' + name], text=True) for name in names}
+    patched_sources = patch_sources(originals)
+    patched_sources['src/payload.c'] = align_initrd_source(originals['src/payload.c'])
+    patched_sources = guard_sources(patched_sources)
+    patched_sources = installed_sources(patched_sources)
+    patched_sources = chainload_sources(patched_sources)
+    for name, text in patched_sources.items():
+        path = source / name
+        if path.read_text() not in (originals[name], text):
+            parser.error('Unrelated loader modification: ' + name)
+        path.write_text(text)
+    payload_source = source / 'src/payload.c'
     venv = out / 'venv'
     if not (venv / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', venv)
@@ -85,7 +144,7 @@ def main():
     linker = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld.lld'
     if not linker.is_file():
         parser.error(f'Missing Rust ELF linker: {linker}')
-    run('make', '-j4', f'LD={linker}', cwd=source)
+    run('make', '-j4', f'LD={linker}', *(['CHAINLOADING=1'] if args.chainloading else []), cwd=source)
     proxy_env = dict(os.environ, LLDDIR=str(linker.parent) + '/', PYTHONPATH=str(source / 'proxyclient'))
     run(python, '-c', 'from m1n1.asm import ARMAsm; '
         'stub = ARMAsm("ldr x1, =0x8020bc800; br x1", 0x800000000); '
@@ -94,6 +153,18 @@ def main():
     image = source / 'build/m1n1.bin'
     manifest = {
         'm1n1_revision': revision,
+        'source_cache': str(source),
+        'dross_initrd_alignment': 16384,
+        'dross_ram_guard': GUARD,
+        **guard_symbols(source),
+        'dross_native_rtc': 'smc-clkm-pmic-offset-v1',
+        'dross_installed_boot': INSTALLED,
+        'dross_installed_product': INSTALLED_PRODUCT,
+        'dross_installed_gate_ms': GATE_MS,
+        'chainloading': args.chainloading,
+        'dross_chainload_rollback': ROLLBACK,
+        'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
+        'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),
         'python': str(python),

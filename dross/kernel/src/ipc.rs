@@ -640,7 +640,7 @@ fn try_collect_cycles() -> Option<(usize, bool)> {
         }
     }
     COLLECTING.store(false, Ordering::Release);
-    COLLECTION_DONE.update(|_| ());
+    COLLECTION_DONE.wake_all_and_reclaim();
     Some((count, traced))
 }
 fn collect_once(traced: &mut bool) -> usize {
@@ -1059,6 +1059,37 @@ fn collect_once(traced: &mut bool) -> usize {
     count
 }
 
+/// A static collector cell must not retain storage after its last wake, even
+/// when the first contended close happens after a workload's warmup.
+#[cfg(feature = "audit-test")]
+pub fn audit_collection_wait_storage() {
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+    impl sched::Waiter for WakeCount {
+        fn notify(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    collect_cycles();
+    let count = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+    let waiter: Arc<dyn sched::Waiter> = count.clone();
+    let before = crate::heap::stats().1;
+    for registrations in [1, 5, 17] {
+        for _ in 0..registrations {
+            assert_eq!(COLLECTION_DONE.poll(&waiter, |_| 0), 0);
+        }
+        collect_cycles();
+        assert_eq!(count.0.swap(0, Ordering::Relaxed), registrations);
+        assert_eq!(crate::heap::stats().1, before);
+        // A killed/timeout caller can unregister before collection ends.
+        for _ in 0..registrations {
+            assert_eq!(COLLECTION_DONE.poll(&waiter, |_| 0), 0);
+        }
+        COLLECTION_DONE.unregister(&waiter);
+        collect_cycles();
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        assert_eq!(crate::heap::stats().1, before);
+    }
+    crate::println!("ipc: collector wait storage reclaimed after wake and cancellation");
+}
+
 #[cfg(feature = "audit-test")]
 fn audit_wait_storage() {
     struct WakeCount(core::sync::atomic::AtomicUsize);
@@ -1148,6 +1179,7 @@ fn audit_wait_storage() {
 
 #[cfg(feature = "audit-test")]
 pub fn audit_test() {
+    audit_collection_wait_storage();
     audit_wait_storage();
     use crate::memory::Memory;
     let account = crate::account::current();

@@ -8,7 +8,7 @@ real modem server advertisements; it selected no WLFW45/v1 endpoint and
 transferred no Wi-Fi traffic.
 
 The same process holds acknowledged power3, starts immutable OEM MBA/MPSS with
-122, then calls `wlfw_discover(exact_authority, immutable_wlanmdsp)`. Its four
+153 (`MSS_START`), then calls `wlfw_discover(exact_authority, immutable_wlanmdsp)`. Its four
 reserved operands must be zero. The exact public OEM asset and zero page padding
 are verified before any host firmware-service advertisement. The kernel repeats fixed Kind/base/size validation, requires the actual
 same-process retained Running receipt, live power, quiet modem watchdog and
@@ -60,7 +60,7 @@ cargo test --locked --manifest-path driver/wcn3990/Cargo.toml --target-dir targe
 The source oracles compile actual pinned R11 HELLO/checksum/version/header and
 RX_DONE dispatch bodies, and Linux's actual RX_DONE channel/intent implementation.
 Rust protocol tests execute the real Endpoint/Router over a modeled FIFO. The
-publication harness executes actual syscall123 dispatch, authority helper,
+publication harness executes actual syscall 154 (`WLFW_DISCOVER`) dispatch, authority helper,
 HandleTable, IncomingHandles, production rights arm, nonblocking notification
 drain and Publication::Attempt; account charges and hardware acquisition/guard
 outcomes are instrumented. The production backend separately compiles unchanged

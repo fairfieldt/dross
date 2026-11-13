@@ -52,6 +52,14 @@ each rebuildable source/build folder and generated image with `--drop`; run it w
 with a record of what was dropped. A merge, a passing summary or a request to clean up doesn't make a log disposable: another task may
 need it later, to compare a run or to explain a failure. To remove a log, ask the user.
 
+# Push what you commit
+
+Push every branch you commit to, as you go, not just at the end: integration branches, child/agent branches,
+proposals and archives. A long port must not live only in a local checkout; the M2 port reached 538 commits on
+`port/apple-m2-20261110` without ever being pushed, so a stopped agent could have lost all of it. Push to
+`origin` (GitHub and git.tdf.sh) and check that both took it. Never leave committed work local-only at the end
+of a turn or when handing off, and land finished work on main promptly rather than accumulating it on a branch.
+
 # Repository layout and handoff
 
 `dross/` and `driver/` are separate Cargo workspaces. The inference engine lives

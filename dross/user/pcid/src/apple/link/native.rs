@@ -16,6 +16,16 @@ use pcid::apple::{
 #[cfg(target_arch = "aarch64")]
 #[path = "command.rs"]
 mod command;
+#[path = "dma_call.rs"]
+pub(crate) mod dma_call;
+#[path = "native_map.rs"]
+mod retained_map;
+#[path = "native_topology.rs"]
+mod retained_topology;
+#[path = "native_progress.rs"]
+mod progress;
+#[path = "native_wifi.rs"]
+mod wifi;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -65,6 +75,15 @@ fn metadata(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
     }
     Ok(parsed)
 }
+pub(crate) fn dma_descriptor(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
+    // Bootstrap::parse by itself truncates unmatched attachment annotations.
+    // The actual raw-message cardinality/uniqueness gate must run first.
+    let meta = metadata(bytes, count)?;
+    if !link::retained_map::descriptor(&meta) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(meta)
+}
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
         .handles
@@ -79,8 +98,60 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
+        "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
+}
+fn seed_mode(meta: &Bootstrap) -> Option<link::cold_deny::Mode> {
+    link::cold_deny::mode(
+        meta.value("mode"),
+        meta.handles.iter().filter(|v| v.0 == "dma").count(),
+        meta.handles.iter().filter(|v| v.0 == "deny").count(),
+    )
+}
+fn seed_roles(meta: &Bootstrap) -> bool {
+    seed_mode(meta).is_some()
+        && meta.handles.iter().all(|v| {
+            matches!(
+                v.0.as_str(),
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store"
+            )
+        })
+        && ["hardware", "pmgr", "pinctrl", "radio"]
+            .iter()
+            .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+}
+
+/// Whole-BAR windows for the Wi-Fi driver, after the six cold-link pages.
+const WIFI_WINDOWS: [(&str, u64, u64); 2] = [("bar0rw", 0x6c1000000, 0x10000), ("tcm", 0x6c0000000, 0x1000000)];
+fn link_descriptor(meta: &Bootstrap) -> bool {
+    meta.handles.len() == link::WINDOWS.len() + WIFI_WINDOWS.len()
+        && meta.values.len() - meta.values.iter().filter(|(n, _)| n == "wifi-mac" || n == "wifi-cal").count()
+            == 19 + 2 * WIFI_WINDOWS.len()
+        && WIFI_WINDOWS.iter().enumerate().all(|(i, (name, base, size))| {
+            meta.handles[link::WINDOWS.len() + i].0 == *name
+                && meta.value_u64(&format!("{name}-base")) == Some(*base)
+                && meta.value_u64(&format!("{name}-size")) == Some(*size)
+        })
+        && meta.value_u64("chip") == Some(0x8112)
+        && meta.value("board") == Some("apple,j413")
+        && meta.value("profile") == Some(link::PROFILE)
+        && meta.value_u64("version") == Some(link::VERSION)
+        && meta.value("radio-power-provenance") == Some("pinned-j413-source-smc13")
+        && matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
+        && matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
+        && link::WINDOWS.iter().enumerate().all(|(index, w)| {
+            meta.handles[index].0 == w.name
+                && meta.value_u64(&format!("{}-base", w.name)) == Some(w.base)
+                && meta.value_u64(&format!("{}-size", w.name)) == Some(link::PAGE_BYTES)
+        })
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 struct MmioPage {
@@ -227,6 +298,12 @@ pub struct Seed {
     pub pinctrl: Option<OwnedHandle>,
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
+    pub dma: Option<OwnedHandle>,
+    pub deny: Option<OwnedHandle>,
+    pub firmware: Option<OwnedHandle>,
+    pub ethernet: Option<OwnedHandle>,
+    pub store: Option<OwnedHandle>,
+    pub mode: link::cold_deny::Mode,
 }
 
 /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
@@ -419,11 +496,11 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 4 | 5) {
+        if !matches!(seed.handle_count(), 5..=9) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
-        if !seed_values(&meta) {
+        if !seed_values(&meta) || !seed_roles(&meta) {
             return Err(Error::InvalidArgs);
         }
         let out = Self {
@@ -431,11 +508,37 @@ impl Seed {
             pmgr: take(&mut seed, &meta, "pmgr")?,
             pinctrl: Some(take(&mut seed, &meta, "pinctrl")?),
             radio: take(&mut seed, &meta, "radio")?,
-            ready: if seed.handle_count() == 5 {
+            ready: if meta.handles.iter().any(|v| v.0 == "ready") {
                 Some(take(&mut seed, &meta, "ready")?)
             } else {
                 None
             },
+            dma: if meta.handle("dma").is_some() {
+                Some(take(&mut seed, &meta, "dma")?)
+            } else {
+                None
+            },
+            deny: if meta.handle("deny").is_some() {
+                Some(take(&mut seed, &meta, "deny")?)
+            } else {
+                None
+            },
+            firmware: if meta.handle("firmware").is_some() {
+                Some(take(&mut seed, &meta, "firmware")?)
+            } else {
+                None
+            },
+            ethernet: if meta.handle("ethernet").is_some() {
+                Some(take(&mut seed, &meta, "ethernet")?)
+            } else {
+                None
+            },
+            store: if meta.handle("store").is_some() {
+                Some(take(&mut seed, &meta, "store")?)
+            } else {
+                None
+            },
+            mode: seed_mode(&meta).unwrap(),
         };
         for c in [
             &out.capsule,
@@ -448,6 +551,16 @@ impl Seed {
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
         }
+        if let Some(dma) = &out.dma {
+            if info(dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
+                return Err(Error::AccessDenied);
+            }
+        }
+        if let Some(deny) = &out.deny {
+            if !link::cold_deny::authority(&info(deny.as_handle().as_raw())?) {
+                return Err(Error::AccessDenied);
+            }
+        }
         Ok(out)
     }
 }
@@ -459,6 +572,17 @@ pub struct Native<P> {
     radio: apple_smc::radio::Client,
     pins: P,
     ready: Option<OwnedHandle>,
+    dma: Option<dma_call::Caller<dma_call::Syscalls>>,
+    _dma_capsule: Option<OwnedHandle>,
+    deny: Option<link::cold_deny::Caller<link::cold_deny::Syscalls>>,
+    mode: link::cold_deny::Mode,
+    firmware: Option<OwnedHandle>,
+    ethernet: Option<OwnedHandle>,
+    store: Option<OwnedHandle>,
+    wifi_windows: Vec<OwnedHandle>,
+    /// Loader MAC and calibration from the device tree, if present.
+    wifi_mac: Option<[u8; 6]>,
+    wifi_cal: Option<Vec<u8>>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -470,6 +594,12 @@ impl<P: PinCtrl> Native<P> {
             pinctrl,
             radio,
             ready,
+            dma,
+            deny,
+            firmware,
+            ethernet,
+            store,
+            mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
@@ -480,21 +610,35 @@ impl<P: PinCtrl> Native<P> {
             capsule.as_handle(),
             Deadline::from_now(Duration::from_secs(2)),
         )?;
-        if message.handle_count() != link::WINDOWS.len() {
+        if message.handle_count() != link::WINDOWS.len() + WIFI_WINDOWS.len() {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
-        if meta.values.len() != 19
-            || meta.value_u64("chip") != Some(0x8112)
-            || meta.value("board") != Some("apple,j413")
-            || meta.value("profile") != Some(link::PROFILE)
-            || meta.value_u64("version") != Some(link::VERSION)
-            || meta.value("radio-power-provenance") != Some("pinned-j413-source-smc13")
-            || !matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
-            || !matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
-        {
+        if !link_descriptor(&meta) {
             return Err(Error::InvalidArgs);
         }
+        let (dma_capsule, dma, deny) = match (mode, dma, deny) {
+            (link::cold_deny::Mode::RetainedMap | link::cold_deny::Mode::Wifi, Some(capsule), None) => {
+                let authority = retained_map::receive_dma(&capsule)?;
+                (
+                    Some(capsule),
+                    Some(dma_call::Caller::new(
+                        authority,
+                        dma_call::Syscalls::default(),
+                    )?),
+                    None,
+                )
+            }
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdDenyProgress | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdTopologyProgress | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
+                None,
+                None,
+                Some(link::cold_deny::Caller::new(
+                    factory,
+                    link::cold_deny::Syscalls,
+                )?),
+            ),
+            _ => return Err(Error::AccessDenied),
+        };
         let mut pages = Vec::new();
         for w in link::WINDOWS {
             if meta.value_u64(&format!("{}-base", w.name)) != Some(w.base)
@@ -503,6 +647,10 @@ impl<P: PinCtrl> Native<P> {
                 return Err(Error::InvalidArgs);
             }
             pages.push(MmioPage::map(take(&mut message, &meta, w.name)?, w)?);
+        }
+        let mut wifi_windows = Vec::new();
+        for (name, _, _) in WIFI_WINDOWS {
+            wifi_windows.push(take(&mut message, &meta, name)?);
         }
         println!(
             "apple-pcie-link: radio PWREN DT binding={} power domains={}; pinned J413 source profile, no synthesized DT binding",
@@ -520,13 +668,72 @@ impl<P: PinCtrl> Native<P> {
             radio: radio_client,
             pins,
             ready,
+            dma,
+            _dma_capsule: dma_capsule,
+            deny,
+            mode,
+            firmware,
+            ethernet,
+            store,
+            wifi_windows,
+            wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
+            wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {
                 let mut trace = Vec::new();
-                trace.try_reserve_exact(512).map_err(|_| Error::NoMemory)?;
+                trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
                 trace
             },
             seen_registers: 0,
         })
+    }
+    pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
+    pub fn cold_mode(&self) -> bool { self.mode.cold() }
+    pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
+    pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
+    /// Header, sequence trace, fresh audit and failed sample are cached only.
+    pub fn print_cold_passive_evidence(&mut self){
+        let Some(owner)=&mut self.deny else{return};
+        println!("apple-pcie-link: cold passive1 cached phase={:?}",owner.info(4));
+        let events=owner.passive_word(1).unwrap_or(0).min(512);
+        let audit=owner.passive_word(2).unwrap_or(0).min(1024);
+        for index in (0..17).chain(32..32+events).chain(0x2000..0x2000+events)
+            .chain(1024..1024+audit).chain(0x10000..=0x10005){
+            println!("apple-pcie-link: cold passive1 cached index={index} word={:?}",owner.passive_word(index));
+        }
+    }
+    /// Every request here is cached; printing never checks time or hardware.
+    pub fn print_cold_topology_evidence(&mut self){
+        let Some(owner)=&mut self.deny else{return};
+        println!("apple-pcie-link: cold topology cached phase={:?}",owner.info(4));
+        let raw=owner.topology_word(2).unwrap_or(0).min(1024);
+        let audit=owner.topology_word(3).unwrap_or(0).min(1024);
+        for index in (0..14+raw+audit).chain(0x10000..=0x10005){
+            println!("apple-pcie-link: cold topology cached index={index} word={:?}",owner.topology_word(index));
+        }
+    }
+    pub fn print_cold_evidence(&mut self) {
+        let Some(owner) = &mut self.deny else { return };
+        for index in 0..9 {
+            println!(
+                "apple-pcie-link: cold cached info {index}={:?}",
+                owner.info(index)
+            );
+        }
+        for which in 0..2 {
+            let count = owner.info(6 + which).unwrap_or(0).min(4300);
+            for index in 0..count {
+                println!(
+                    "apple-pcie-link: cold cached snapshot={which} index={index} word={:?}",
+                    owner.word(which, index)
+                );
+            }
+        }
+        for index in 0..45 {
+            println!(
+                "apple-pcie-link: cold cached fault {index}={:?}",
+                owner.fault(index)
+            );
+        }
     }
     fn page(&self, register: Register) -> &MmioPage {
         &self.pages[match register.location().0 {
@@ -604,10 +811,11 @@ impl<P: PinCtrl> Hardware for Native<P> {
         })
     }
     fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> {
-        let value = self
-            .pmgr
-            .ensure_on(apple_pmgr::Domain::PcieGp, deadline)
-            .map_err(|e| {
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureRequest, 0, 0);
+        let result = self.pmgr.ensure_on(apple_pmgr::Domain::PcieGp, deadline);
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureReturn, 0,
+            if result.is_ok() { 1 } else { 2 });
+        let value = result.map_err(|e| {
                 println!("apple-pcie-link: PMGR EnsureOn {e:?}");
                 Fault::Transport
             })?;
@@ -653,7 +861,7 @@ impl<P: PinCtrl> ReadHost for Native<P> {
             _ => return Err(apple::Error::Scope),
         };
         apple::config_offset(offset)?;
-        if self.trace.len() >= 512 {
+        if self.trace.len() >= 1024 {
             return Err(apple::Error::Scope);
         }
         if apple::PortState::read(self)?.block().is_some() {
@@ -810,7 +1018,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v4\nversion 4\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v6\nversion 6\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(
@@ -822,8 +1030,29 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
-        let meta = metadata(text.as_bytes(), 6).unwrap();
+        for (old, wrong) in [
+            ("j413-pcie-cold-link-v6", "j413-pcie-cold-link-v5"),
+            ("version 6", "version 5"),
+            ("chip 33042", "chip 33041"),
+            ("apple,j413", "apple,j415"),
+            ("radio-power-dtb-binding 0", "radio-power-dtb-binding 2"),
+            ("power-domain-bindings 1", "power-domain-bindings 0"),
+        ] {
+            let changed = text.replace(old, wrong);
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+        }
+        let extra = format!("{text}@dart0\ndart0-base 27934064640\ndart0-size 4096\n");
+        assert!(!link_descriptor(&metadata(extra.as_bytes(), 7).unwrap()));
+        for window in link::WINDOWS {
+            let changed = text.replace(
+                &format!("{}-size 4096", window.name),
+                &format!("{}-size 8192", window.name),
+            );
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+        }
+        let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
         assert_eq!(meta.values.len(), 19);
+        assert!(link_descriptor(&meta));
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));
         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
@@ -859,5 +1088,106 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn explicit_cold_mode_requires_factory_and_refuses_dma_or_duplicate_authority() {
+        let text = "@hardware\n@deny\n@pmgr\n@pinctrl\n@radio\nmode cold-deny\nprogram apple-pcie-link\nboot-epoch 1\n";
+        let topology=text.replace("cold-deny","cold-topology");
+        let tm=metadata(topology.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopology));
+        assert!(!seed_roles(&metadata(topology.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology}@deny\n").as_bytes(),6).is_err());
+        let topology_progress=text.replace("cold-deny","cold-topology-progress");
+        let tm=metadata(topology_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopologyProgress));
+        assert!(!seed_roles(&metadata(topology_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology_progress}@deny\n").as_bytes(),6).is_err());
+        let passive=text.replace("cold-deny","cold-passive1");
+        let pm=metadata(passive.as_bytes(),5).unwrap();
+        assert!(seed_values(&pm));assert!(seed_roles(&pm));
+        assert_eq!(seed_mode(&pm),Some(link::cold_deny::Mode::ColdPassive1));
+        assert!(!seed_roles(&metadata(passive.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{passive}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{passive}@deny\n").as_bytes(),6).is_err());
+        let diagnostic=text.replace("cold-deny","cold-passive1-progress");
+        let dm=metadata(diagnostic.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdPassive1Progress));
+        assert!(!seed_roles(&metadata(diagnostic.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{diagnostic}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{diagnostic}@deny\n").as_bytes(),6).is_err());
+        let deny_progress=text.replace("cold-deny","cold-deny-progress");
+        let dm=metadata(deny_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdDenyProgress));
+        assert!(!seed_roles(&metadata(deny_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{deny_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{deny_progress}@deny\n").as_bytes(),6).is_err());
+        let m = metadata(text.as_bytes(), 5).unwrap();
+        assert!(seed_values(&m));
+        assert!(seed_roles(&m));
+        assert_eq!(seed_mode(&m), Some(link::cold_deny::Mode::ColdDeny));
+        for bad in [
+            text.replace("mode cold-deny\n", ""),
+            text.replace("@deny\n", "@dma\n"),
+            text.replace("cold-deny", "force"),
+        ] {
+            let m = metadata(bad.as_bytes(), 5).unwrap();
+            assert!(!seed_values(&m) || !seed_roles(&m));
+        }
+        assert!(!seed_roles(
+            &metadata(format!("{text}@dma\n").as_bytes(), 6).unwrap()
+        ));
+        assert!(metadata(format!("{text}@deny\n").as_bytes(), 6).is_err());
+    }
+    #[test]
+    fn fixed_dma_role_never_substitutes_mechanism_owners_or_accepts_old_collectors() {
+        let owners = "@hardware\n@dma\n@pmgr\n@pinctrl\n@radio\n";
+        for extra in ["", "@ready\n"] {
+            let text = format!("{owners}{extra}");
+            assert!(seed_roles(
+                &metadata(text.as_bytes(), text.lines().count()).unwrap()
+            ));
+        }
+        for missing in ["hardware", "dma", "pmgr", "pinctrl", "radio"] {
+            let text = owners.replace(&format!("@{missing}\n"), "");
+            assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
+        }
+        for extra in [
+            "@snapshot\n",
+            "@dart-snapshot\n",
+            "@irq\n",
+            "@resource/dma\n",
+        ] {
+            let text = format!("{owners}{extra}");
+            assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
+        }
+    }
+}
+
+impl<P: PinCtrl> link::cold_deny::Hardware for Native<P> {
+    fn cold_now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn begin(&mut self, deadline: u64,floor:u64) -> Result<u64, Error> {
+        self.deny
+            .as_mut()
+            .ok_or(Error::AccessDenied)?
+            .begin(deadline,floor)
+    }
+    fn check(&mut self) -> Result<u64, Error> {
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.check()
+    }
+    fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        if !self.cold_topology_mode(){return Err(Error::AccessDenied)}
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.topology(floor,deadline)
+    }
+    fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        if !self.cold_passive1_mode(){return Err(Error::AccessDenied)}
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.passive1(floor,deadline)
     }
 }

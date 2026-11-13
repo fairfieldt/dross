@@ -212,6 +212,13 @@ pub struct RegisterProof {
     pub started_ns: u64,
     pub finished_ns: u64,
 }
+#[derive(Clone, Copy)]
+pub(super) struct RegisterReceipt {
+    pub snapshot: BarSnapshot,
+    pub selector: u32,
+    pub identity: ChipIdentity,
+    pub finished_ns: u64,
+}
 impl<H: RegisterHardware> Engine<H> {
     pub fn identify_chip(&mut self, deadline: u64) -> Result<RegisterProof, Failure> {
         if self.phase != Phase::Sized {
@@ -305,6 +312,12 @@ impl<H: RegisterHardware> Engine<H> {
             return Err(Fault::Readback);
         }
         let finished_ns = self.time(deadline)?;
+        self.identified = Some(RegisterReceipt {
+            snapshot: after,
+            selector: selector_after,
+            identity,
+            finished_ns,
+        });
         self.phase = Phase::ChipIdentified;
         Ok(RegisterProof {
             placement,

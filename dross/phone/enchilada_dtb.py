@@ -1,20 +1,36 @@
 #!/usr/bin/env python3
-"""Add the verified OnePlus 6 framebuffer and mainline reservations to its stock DTB.
+"""Add the OnePlus 6 or 6T framebuffer and mainline reservations to the stock DTB.
 
 Keep stock's IDs, symbols and phandles so the installed stock DTBO still applies.
 Inputs used for bring-up: results/oneplus-6/boot-20261111/.
+
+The mainline tree names the board. Both phones' OxygenOS 11.1.2.2 boot images append the same SDM845 v2.1 tree
+(SHA-256 2c01abd0...), and mainline's enchilada and fajita trees share sdm845-oneplus-common.dtsi with the same
+/reserved-memory, so only the panel's height differs here; ABL applies the phone's own DTBO entry on top.
 """
 import argparse
 from pathlib import Path
 import struct
 import fdt
 
-FRAMEBUFFER, WIDTH, HEIGHT, STRIDE = 0x9d400000, 1080, 2280, 4320
+FRAMEBUFFER, WIDTH, STRIDE = 0x9d400000, 1080, 4320
+# Scanout height by mainline board compatible. enchilada: verified on the panel (results/oneplus-6/boot-20261111/).
+# fajita: the 6T XBL's DisplayDxe panel, "samsung S6E3FC2X01 cmd mode dsi panel(1080x2340 24bpp)"
+# (results/oneplus-6t/firmware/abl-findings.md), not yet seen on a panel.
+HEIGHTS = {'enchilada': 2280, 'fajita': 2340}
+
+
+def board(mainline):
+    """'enchilada' or 'fajita', from the mainline tree's compatible."""
+    compatible = mainline.root.props.get('compatible', b'').split(b'\0')
+    names = [n for n in HEIGHTS if b'oneplus,' + n.encode() in compatible]
+    if len(names) != 1:
+        raise ValueError('mainline input must be an enchilada or fajita tree')
+    return names[0]
 
 
 def adapt(stock, mainline):
-    if b'oneplus,enchilada' not in mainline.root.props.get('compatible', b'').split(b'\0'):
-        raise ValueError('mainline input must be an enchilada tree')
+    height = HEIGHTS[board(mainline)]
     reserved = stock.find('/reserved-memory')
     other = mainline.find('/reserved-memory')
     if reserved is None or other is None:
@@ -57,8 +73,8 @@ def adapt(stock, mainline):
         raise ValueError('stock chosen already has a framebuffer')
     fb = fdt.Node('framebuffer@9d400000')
     fb.set('compatible', b'simple-framebuffer\0')
-    fb.set('reg', struct.pack('>QQ', FRAMEBUFFER, STRIDE * HEIGHT))
-    for name, value in (('width', WIDTH), ('height', HEIGHT), ('stride', STRIDE)):
+    fb.set('reg', struct.pack('>QQ', FRAMEBUFFER, STRIDE * height))
+    for name, value in (('width', WIDTH), ('height', height), ('stride', STRIDE)):
         fb.set(name, struct.pack('>I', value))
     fb.set('format', b'a8r8g8b8\0')
     fb.set('status', b'okay\0')

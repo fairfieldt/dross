@@ -1,0 +1,21 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -637,6 +637,18 @@
+     #[inline]
+     fn imsz(self) -> ImResult<ImInfo> {
+         return (&self).imsz();
++    }
++}
++
++#[cfg(target_os = "dross")]
++impl Imsz for &std::io::Stdin {
++    /// Native stdin is not a seekable file capability. Do not consume its input.
++    #[inline]
++    fn imsz(self) -> ImResult<ImInfo> {
++        Err(ImError::IO(std::io::Error::new(
++            std::io::ErrorKind::Unsupported,
++            "stdin image metadata requires seekable input",
++        )))
+     }
+ }
+ 
