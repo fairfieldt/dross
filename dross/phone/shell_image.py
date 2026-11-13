@@ -209,9 +209,20 @@ def main():
     p.add_argument('--gpu-windowd', type=Path, metavar='ELF',
                    help='with --gpu: oscar-windowd-gpu built with the Turnip SDK (feature turnip), compacted by '
                         'rv64/module.py')
+    p.add_argument('--without', action='append', default=[], metavar='PROGRAM',
+                   help="leave a program of the table out of the image, with the files the launcher grants it: ABL takes "
+                        "at most 83.49 MiB of kernel and ramdisk (phone/mkboot.py), and the GPU route's window server "
+                        "is 13.5 MB")
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
+    global APPS, DESKTOP, GRANTS
+    if unknown := set(a.without) - set(APPS):
+        p.error(f'--without: not in the image: {sorted(unknown)}')
+    APPS = [name for name in APPS if name not in a.without]
+    DESKTOP = [*CORE, *APPS]
+    GRANTS = {name: grant for name, grant in GRANTS.items()
+              if not any(grant[1].startswith(f'grant/{left}/') for left in a.without)}
     if (a.gpu is None) != (a.gpu_windowd is None):
         p.error('--gpu and --gpu-windowd go together')
     if a.probe is not None and not 10_000 <= a.probe <= 600_000:
@@ -346,6 +357,7 @@ def main():
                  + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
                     'this image asks yet. ' if a.bluetooth else '')
                  + ('No Wi-Fi association' if a.gpu else 'No GPU, no Wi-Fi association') + '; storage is the read-only modem partition and the NV snapshot.',
+        'without': a.without,
         'unverified': ['the cutout estimate']
         + (['the GPU route in the shell, and its fallback to the CPU window server'] if a.gpu else [])
         + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
