@@ -807,19 +807,97 @@ fn a_read_started_without_rfr_open_never_makes_rts_ready() {
 }
 
 #[test]
-fn received_words_survive_a_line_change_and_a_stale_last_word_is_discarded() {
-    // Whole words without RX_LAST stay in the FIFO across the stop and are
-    // read after it; a stale-flushed last word is dropped, as stop_rx_fifo.
+fn received_bytes_survive_a_line_change_with_a_stale_last_word() {
+    // Whole words and a stale-flushed last word are taken out of the FIFO
+    // when the read stops and handed out after the change: v6.12's path for
+    // this port (SE DMA) never stops the read in set_termios, so it loses
+    // none of them.
     let (mut p, f) = port(16, LineState::Init115200Flow);
     f.borrow_mut().rx_fifo.extend([(0x0403_0201, 4), (0x0807_0605, 4)]);
     p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
+    assert!(f.borrow().rx_fifo.is_empty());
     assert_eq!(receive_all(&mut p, 8, 0), [1, 2, 3, 4, 5, 6, 7, 8]);
     let (mut p, f) = port(16, LineState::Init115200Flow);
     f.borrow_mut().rx_fifo.extend([(0x0403_0201, 4), (0x05, 1)]);
     f.borrow_mut().raise(reg::S_IRQ_STATUS, 1 << 27);
     p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
     assert!(f.borrow().rx_fifo.is_empty());
+    // A small buffer takes them in pieces, and the next word after the
+    // change follows them.
+    f.borrow_mut().rx_fifo.push_back((0x0706, 2));
+    let mut got: Vec<u8> = Vec::new();
+    for _ in 0..4 {
+        let mut buf = [0; 2];
+        let n = p.receive(&mut buf, 0).unwrap();
+        got.extend(&buf[..n]);
+    }
+    assert_eq!(got, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!((p.counters().rx_last, p.counters().dropped), (2, 0));
+}
+
+/// The error status a line change clears is counted, and data read with a
+/// parity or GP1 error is dropped, as a receive would.
+#[test]
+fn a_line_change_counts_the_errors_it_clears() {
+    let (mut p, f) = port(16, LineState::Init115200NoFlow);
+    f.borrow_mut().rx_fifo.extend([(0x0403_0201, 4)]);
+    f.borrow_mut().raise(reg::S_IRQ_STATUS, 1 << 10 | 1 << 12);
+    p.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32, 10).unwrap();
+    let c = p.counters();
+    assert_eq!((c.framing, c.brk, c.dropped), (1, 0, 4));
     assert_eq!(p.receive(&mut [0; 8], 0), Ok(0));
+    f.borrow_mut().raise(reg::S_IRQ_STATUS, 1 << 11 | 1 << 25);
+    p.set_line(LineState::Init115200NoFlow, SLOW, Oversampling::X32, 10).unwrap();
+    let c = p.counters();
+    assert_eq!((c.framing, c.brk, c.overrun), (1, 1, 1));
+    assert_eq!(f.borrow().get(reg::S_IRQ_STATUS) & (1 << 10 | 1 << 11 | 1 << 12 | 1 << 25), 0);
+}
+
+/// qca_set_speed's switch over the engine: 115200 without flow (manual RFR
+/// not ready, read running) while the command leaves and during the settle;
+/// then 3.2 Mbaud with flow. RTS is not ready from the stop of the read
+/// until the read starts again with RFR_OPEN, then ready, and a reply the
+/// peer held for it arrives at once. stop_read alone (the kernel's step
+/// before the clock change, as R11) leaves RTS not ready and set_line
+/// finds the read stopped.
+#[test]
+fn rts_is_ready_after_the_switch_to_3_2_mbaud_and_not_before() {
+    let (mut p, f) = port(32, LineState::Init115200NoFlow);
+    {
+        let f = f.borrow();
+        assert!(f.rx_active && f.rx_rfr_open && !f.rts_ready(), "no flow: held not ready while the read runs");
+    }
+    f.borrow_mut().incoming.extend([4, 0xff, 2, 0, 0x92]);
+    for _ in 0..4 {
+        f.borrow_mut().step();
+    }
+    assert!(f.borrow().rx_fifo.is_empty(), "held by RTS");
+    p.stop_read(10).unwrap();
+    {
+        let f = f.borrow();
+        assert!(!f.rx_active && !f.rts_ready());
+    }
+    let cancels = writes_to(&f, reg::S_COMMAND_CTRL).len();
+    p.set_line(LineState::Run3200000Flow, FAST, Oversampling::X32, 10).unwrap();
+    assert_eq!(writes_to(&f, reg::S_COMMAND_CTRL).len(), cancels, "set_line found the read stopped");
+    {
+        let f = f.borrow();
+        assert!(f.rx_active && f.rx_rfr_open && f.rts_ready());
+        assert_eq!(f.get(reg::MANUAL_RFR), 0);
+        assert_eq!(f.get(reg::TX_TRANS_CFG) & 2, 0, "CTS honoured");
+        assert_eq!(f.get(reg::CLOCK), 1 << 4 | 1);
+    }
+    assert_eq!(receive_all(&mut p, 5, 10), [4, 0xff, 2, 0, 0x92]);
+    // The RX FIFO filling to the RFR watermark (depth - 2) takes RTS back.
+    f.borrow_mut().incoming.extend(core::iter::repeat_n(0x55, 4 * 32));
+    for _ in 0..80 {
+        f.borrow_mut().step();
+    }
+    assert!(!f.borrow().rts_ready());
+    assert_eq!(f.borrow().rx_fifo.len(), 30);
+    assert_eq!(receive_all(&mut p, 4 * 32, 10).len(), 4 * 32);
+    assert!(f.borrow().rts_ready());
+    assert_eq!(p.counters().overrun, 0);
 }
 
 #[test]

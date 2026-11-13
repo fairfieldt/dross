@@ -90,6 +90,10 @@ const PAR_CALC_EN: u32 = 1;
 const RFR_MANUAL_NOT_READY: u32 = 1 << 31 | 1 << 1;
 const TX_WORDS: u32 = 0x0fff_ffff;
 const RX_WORDS: u32 = 0x01ff_ffff;
+/// Received bytes a port holds outside the RX FIFO: what a line change found
+/// in the FIFO (at most 63 words) plus the rest of a word a small receive
+/// buffer could not take.
+const HOLD: usize = 256;
 
 /// geni_se_config_packing (qcom-geni-se.c): the CFG0/CFG1 vector pair.
 pub const fn packing(bpw: u32, pack_words: u32, msb_to_lsb: bool) -> [u32; 2] {
@@ -339,9 +343,11 @@ pub struct PortState {
     rx_depth: u32,
     line: Option<LineState>,
     loopback: bool,
-    carry: [u8; 4],
-    carry_at: u8,
-    carry_len: u8,
+    /// Bytes received and not yet handed out: the rest of a word a receive
+    /// could not take, and what a line change took out of the FIFO.
+    carry: [u8; HOLD],
+    carry_at: u16,
+    carry_len: u16,
     poisoned: bool,
     counters: Counters,
 }
@@ -367,14 +373,14 @@ impl<R: Registers> Port<R> {
             rx_depth: found.rx_depth() as u32,
             line: None,
             loopback: false,
-            carry: [0; 4],
+            carry: [0; HOLD],
             carry_at: 0,
             carry_len: 0,
             poisoned: false,
             counters: Counters::default(),
         };
         if found.secondary_active() {
-            Engine { io: &mut io, state: &mut state }.stop_rx(polls)?;
+            Engine { io: &mut io, state: &mut state }.stop_rx(polls, false)?;
         }
         let rx_rfr = state.rx_depth - 2;
         io.write32(reg::RX_STALE_CNT, RX_STALE_BIT_TIMES)?;
@@ -438,11 +444,32 @@ impl<R: Registers> Port<R> {
     /// `polls`), the line words and manual RFR written, and the read started
     /// again with RFR_OPEN. Refused while a transmit command runs, so a baud
     /// change never cuts a byte. A read that neither cancel nor abort ends
-    /// poisons the port. Bytes still in the RX FIFO stay there, except that a
-    /// stale-flushed last word is discarded, as stop_rx_fifo (:775-779).
+    /// poisons the port. What the RX FIFO holds when the read stops, a
+    /// stale-flushed last word included, is kept for the next receive
+    /// (counted as dropped beyond HOLD bytes, or with a parity or GP1 error):
+    /// v6.12 runs this port in SE DMA mode (qcom_geni_uart_pops,
+    /// qcom_geni_serial.c:1620-1625) and its set_termios never stops the read
+    /// (:1270-1394), so no byte is lost there; the FIFO path's stop_rx_fifo
+    /// would drop them (:775-779). The error status the stop clears is
+    /// counted, so no error goes unseen.
     pub fn set_line(&mut self, state: LineState, engine_hz: u32, oversampling: Oversampling, polls: u32) -> Result<()> {
         let config = line_config(state, engine_hz, oversampling)?;
         self.engine().set_line(state, config, polls)
+    }
+    /// The first half of a line change on its own: the read stopped as
+    /// set_line stops it (cancel, else abort, each bounded by `polls`; the
+    /// FIFO kept), RTS not ready with it, so that the caller can change the
+    /// engine clock with no read running, as R11 set_termios does (stop_rx at
+    /// msm_geni_serial.c:1969 before clk_set_rate at :1979). set_line then
+    /// finds the read stopped. A read that does not stop poisons the port.
+    pub fn stop_read(&mut self, polls: u32) -> Result<()> {
+        let mut e = self.engine();
+        e.ready()?;
+        if e.stop_rx(polls, true).is_err() {
+            e.state.poisoned = true;
+            return Err(Error::Poisoned);
+        }
+        Ok(())
     }
     /// SE_UART_LOOPBACK_CFG: RX from TX and CTS from RTS inside the engine.
     /// Linux applies TIOCM_LOOP at the next set_termios; set_line rewrites it.
@@ -530,7 +557,7 @@ impl<R: Registers> Engine<'_, R> {
             return Err(Error::Busy);
         }
         // R11 set_termios: stop_rx first (:1969).
-        if self.stop_rx(polls).is_err() {
+        if self.stop_rx(polls, true).is_err() {
             self.state.poisoned = true;
             return Err(Error::Poisoned);
         }
@@ -713,7 +740,10 @@ impl<R: Registers> Engine<'_, R> {
     /// (S_CMD_CTRL 4) and its S_CMD_CANCEL status, the status cleared, then
     /// qcom_geni_serial_abort_rx (:332-341: S_CMD_CTRL 2, done/abort cleared,
     /// FORCE_DEFAULT) if the read is still active. Each wait bounded by `polls`.
-    fn stop_rx(&mut self, polls: u32) -> Result<()> {
+    /// With `keep`, the FIFO's bytes go to the carry and the status errors are
+    /// counted (line changes); without, a stale last word drops the FIFO, as
+    /// stop_rx_fifo does (attach, over whatever the hand-off left).
+    fn stop_rx(&mut self, polls: u32, keep: bool) -> Result<()> {
         let s = self.io.read32(reg::S_IRQ_ENABLE)?;
         self.io.write32(reg::S_IRQ_ENABLE, s & !(RX_WM | RX_LAST))?;
         let m = self.io.read32(reg::IRQ_ENABLE)?;
@@ -723,8 +753,13 @@ impl<R: Registers> Engine<'_, R> {
         }
         self.io.write32(reg::S_COMMAND_CTRL, CTRL_CANCEL)?;
         self.poll_bit(reg::S_IRQ_STATUS, CANCELLED, true, polls)?;
+        if keep {
+            self.hold()?;
+        }
         let status = self.io.read32(reg::S_IRQ_STATUS)?;
-        if status & RX_LAST != 0 {
+        if keep {
+            self.count(status);
+        } else if status & RX_LAST != 0 {
             self.discard_rx()?;
         }
         self.io.write32(reg::S_IRQ_CLEAR, status)?;
@@ -738,6 +773,60 @@ impl<R: Registers> Engine<'_, R> {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+    /// The RX FIFO's words into the carry, after what it holds, with the
+    /// error status counted and cleared as a drain does: bytes beyond HOLD,
+    /// or read with a parity or GP1 error, count as dropped.
+    fn hold(&mut self) -> Result<()> {
+        let status = self.io.read32(reg::S_IRQ_STATUS)?;
+        if status != 0 {
+            self.io.write32(reg::S_IRQ_CLEAR, status)?;
+        }
+        let drop = self.count(status);
+        let fifo = RxFifo::decode(self.io.read32(reg::RX_STATUS)?)?;
+        if fifo.words > self.state.rx_depth {
+            self.state.poisoned = true;
+            return Err(Error::Malformed);
+        }
+        let (at, len) = (self.state.carry_at as usize, self.state.carry_len as usize);
+        self.state.carry.copy_within(at..at + len, 0);
+        self.state.carry_at = 0;
+        for index in 0..fifo.words {
+            let word = self.io.read32(reg::RX_FIFO)?.to_le_bytes();
+            let last = index + 1 == fifo.words;
+            let count = if last { fifo.last_bytes as usize } else { 4 };
+            let len = self.state.carry_len as usize;
+            let keep = if drop { 0 } else { count.min(HOLD - len) };
+            self.state.carry[len..len + keep].copy_from_slice(&word[..keep]);
+            self.state.carry_len += keep as u16;
+            let c = &mut self.state.counters;
+            if last && fifo.last {
+                c.rx_last = c.rx_last.wrapping_add(1);
+            }
+            c.rx_bytes = c.rx_bytes.wrapping_add(keep as u32);
+            c.dropped = c.dropped.wrapping_add((count - keep) as u32);
+        }
+        Ok(())
+    }
+    /// qcom_geni_serial_isr's counts for one read of the secondary status;
+    /// true when the data read with it is dropped (parity or GP1), as drop_rx.
+    fn count(&mut self, status: u32) -> bool {
+        let c = &mut self.state.counters;
+        if status & S_OVERRUN != 0 {
+            c.overrun = c.overrun.wrapping_add(1);
+        }
+        let drop = status & (S_PARITY | S_GP1) != 0;
+        if drop {
+            if status & S_PARITY != 0 {
+                c.parity = c.parity.wrapping_add(1);
+            }
+            if status & S_GP1 != 0 {
+                c.framing = c.framing.wrapping_add(1);
+            }
+        } else if status & S_BREAK != 0 {
+            c.brk = c.brk.wrapping_add(1);
+        }
+        drop
     }
     fn discard_rx(&mut self) -> Result<()> {
         let fifo = RxFifo::decode(self.io.read32(reg::RX_STATUS)?)?;
@@ -785,8 +874,8 @@ impl<R: Registers> Engine<'_, R> {
         let at = self.state.carry_at as usize;
         let n = (self.state.carry_len as usize).min(out.len());
         out[..n].copy_from_slice(&self.state.carry[at..at + n]);
-        self.state.carry_at += n as u8;
-        self.state.carry_len -= n as u8;
+        self.state.carry_at += n as u16;
+        self.state.carry_len -= n as u16;
         n
     }
     /// One pass of qcom_geni_serial_isr's secondary half: count and clear the
@@ -797,21 +886,7 @@ impl<R: Registers> Engine<'_, R> {
         if status != 0 {
             self.io.write32(reg::S_IRQ_CLEAR, status)?;
         }
-        let c = &mut self.state.counters;
-        if status & S_OVERRUN != 0 {
-            c.overrun = c.overrun.wrapping_add(1);
-        }
-        let drop = status & (S_PARITY | S_GP1) != 0;
-        if drop {
-            if status & S_PARITY != 0 {
-                c.parity = c.parity.wrapping_add(1);
-            }
-            if status & S_GP1 != 0 {
-                c.framing = c.framing.wrapping_add(1);
-            }
-        } else if status & S_BREAK != 0 {
-            c.brk = c.brk.wrapping_add(1);
-        }
+        let drop = self.count(status);
         let fifo = RxFifo::decode(self.io.read32(reg::RX_STATUS)?)?;
         if fifo.words > self.state.rx_depth {
             self.state.poisoned = true;
@@ -837,9 +912,9 @@ impl<R: Registers> Engine<'_, R> {
             out[done..done + take].copy_from_slice(&word[..take]);
             done += take;
             if take < count {
-                self.state.carry = word;
-                self.state.carry_at = take as u8;
-                self.state.carry_len = (count - take) as u8;
+                self.state.carry[..4].copy_from_slice(&word);
+                self.state.carry_at = take as u16;
+                self.state.carry_len = (count - take) as u16;
             }
         }
         let c = &mut self.state.counters;
