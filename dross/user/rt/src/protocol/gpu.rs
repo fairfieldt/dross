@@ -38,21 +38,27 @@ pub const DRIVER_RIGHTS: u32 = crate::abi::rights::READ | crate::abi::rights::EX
 
 /// `child` with a connection of its own, as `gpu`, to each gpud that `parent` names `gpu`, in the same order,
 /// and the parent's `vulkan-driver` module, without write access.
-pub fn connections(parent: &Bootstrap, mut child: Builder) -> Result<Builder, Error> {
+pub fn connections(parent: &Bootstrap, child: Builder) -> Result<Builder, Error> {
     let close = |handle| { let _ = sys::close(handle); };
-    let fresh = connection_handles(parent, connect, close)?;
-    let drivers = match driver_handles(parent, |h| sys::dup(h, DRIVER_RIGHTS), close) {
-        Ok(drivers) => drivers,
+    let drivers = driver_handles(parent, |h| sys::dup(h, DRIVER_RIGHTS), close)?;
+    let mut child = match renderers(parent, child) {
+        Ok(child) => child,
         Err(error) => {
-            for handle in fresh { close(handle); }
+            for handle in drivers { close(handle); }
             return Err(error);
         }
     };
-    for handle in fresh {
-        child = child.handle("gpu", handle);
-    }
     for handle in drivers {
         child = child.handle(VULKAN_DRIVER, handle);
+    }
+    Ok(child)
+}
+
+/// [`connections`] without the driver module, for a parent that chooses the child's driver itself.
+pub fn renderers(parent: &Bootstrap, mut child: Builder) -> Result<Builder, Error> {
+    let close = |handle| { let _ = sys::close(handle); };
+    for handle in connection_handles(parent, connect, close)? {
+        child = child.handle("gpu", handle);
     }
     Ok(child)
 }

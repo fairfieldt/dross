@@ -201,7 +201,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
             line = line.replace(' %gpu-software=1', '')
             if agx:
-                line += ' @+agx=gpu' + driver
+                # A driver module shipped as bin/VERSION/vulkan-honeykrisp takes the place of this one.
+                line += ' @+agx=gpu' + driver + (' %vulkan-driver=vulkan-honeykrisp' if driver else '')
             if browser_url:
                 line += f' %browser-url={browser_url}'
             if wifi:

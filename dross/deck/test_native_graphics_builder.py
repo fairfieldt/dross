@@ -38,8 +38,9 @@ class NativeGraphicsBuilder(unittest.TestCase):
                 'native gpud serve 0000:06:00.0 @gpu1-session=client',
                 'native usbd @seat=seat']
         granted = builder.grant_vulkan_driver(conf)
-        self.assertEqual([line.endswith(grant) for line in granted],
+        self.assertEqual([grant in line for line in granted],
                          [False, True, True, True, True, False, False, False, False])
+        self.assertTrue(granted[2].endswith(grant + ' %vulkan-driver=vulkan-radv'))
 
     def test_model_server_owns_its_bootstrap_and_private_stop_contract(self):
         environment = 'LD_LIBRARY_PATH=/usr/lib LD_PRELOAD=/usr/lib/libgpud_drm.so GPUD_CHANNEL=bootstrap'

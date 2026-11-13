@@ -169,10 +169,13 @@ def grant_vulkan_driver(conf):
     """Give the Vulkan driver module (toolchain/driver-module) to each native program granted a gpud connection;
     programs that start GPU programs pass it on. BusyBox-started Linux programs use Alpine's Mesa instead."""
     gpu = re.compile(r'@\S+=gpu(\s|$)')
-    return [line + ' @module/vulkan-radv=vulkan-driver'
-            if re.match(r'(native|native-check|check) ', line) and not re.match(r'(check|start) busybox ', line)
-            and gpu.search(line) else line
-            for line in conf]
+    granted = [line + ' @module/vulkan-radv=vulkan-driver'
+               if re.match(r'(native|native-check|check) ', line) and not re.match(r'(check|start) busybox ', line)
+               and gpu.search(line) else line
+               for line in conf]
+    # The launcher looks for a shipped bin/VERSION/vulkan-radv before using this one.
+    return [line + ' %vulkan-driver=vulkan-radv' if line.startswith('native oscar-launcher ') and 'vulkan-driver' in line
+            else line for line in granted]
 
 
 def gpu_clients(names):

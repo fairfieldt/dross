@@ -65,6 +65,7 @@ class GpuCompositor(unittest.TestCase):
             self.assertIn(' @+agx=gpu', found)
             self.assertIn(grant, found)
         self.assertEqual(text.count(grant), 3)
+        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'native oscar-launcher '))
         self.assertNotIn('vulkan-driver', configure(agx=True, windowd_gpu=True))
 
     def test_default_desktop_is_unchanged(self):
