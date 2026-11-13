@@ -323,14 +323,11 @@ fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8],
             let mut reply = [0u8; 20];
             reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
             reply[12..20].copy_from_slice(&blocks.to_le_bytes());
-            if client.shared {
-                sys::channel_write(client.channel, &reply, &[])
-            } else {
-                let window = client.window;
-                sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
-                    .and_then(|copy| sys::channel_write(client.channel, &reply, &[copy]).inspect_err(|_| { let _ = sys::close(copy); }))
-                    .inspect(|()| client.shared = true)
-            }
+            // Every INFO carries the window: a client restarted on an init-retained channel asks again.
+            let window = client.window;
+            sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
+                .and_then(|copy| sys::channel_write(client.channel, &reply, &[copy]).inspect_err(|_| { let _ = sys::close(copy); }))
+                .inspect(|()| client.shared = true)
         }
         Reply::Status(status) => {
             if client.own && op == 1 && status == 0 && bytes > 0 {

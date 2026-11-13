@@ -13,6 +13,8 @@
 //!                          .dross-boot/update/result and removes the staged image; with nothing pending it only
 //!                          logs the slots, so an ordinary boot writes nothing to the boot partition
 //! Files come from `@files` (an fsd directory) or `@view` (a broker view with `files:files`).
+//! Run from a `service` line it stays up after its command, idle, until init asks it to stop: init restarts a
+//! service that exits, and a restart (ship.py --restart boot-update) is how a staged image applies without a reboot.
 //! It logs one `boot-update: ...` result line and exits 0 on success.
 #![no_std]
 #![no_main]
@@ -243,7 +245,7 @@ fn run(boot: &Bootstrap) -> Outcome<Status> {
 
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("boot-update bootstrap");
-    match run(&boot) {
+    let code = match run(&boot) {
         Ok(status) => {
             println!("boot-update: ok {status:?}");
             0
@@ -252,5 +254,22 @@ fn main(handle: Handle) -> i32 {
             println!("boot-update: failed: {error}");
             1
         }
+    };
+    // As a service, wait for init's stop. The block channel stays open, so the storage driver keeps serving.
+    let service = dross_rt::service::Service::from(&boot);
+    if let Some(stop) = service.stop_channel() {
+        loop {
+            if service.stop_requested() {
+                break;
+            }
+            let mut message = [0u8; 8];
+            match sys::channel_read(stop, &mut message, &mut [], sys::after_ms(60_000)) {
+                Ok((4, 0)) => break,
+                Ok(_) | Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
+                Err(_) => break,
+            }
+        }
+        println!("boot-update: stopping");
     }
+    code
 }
