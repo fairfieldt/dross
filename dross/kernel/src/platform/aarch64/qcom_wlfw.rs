@@ -629,6 +629,9 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     runtime.protocol.begin().map_err(convert)?;
     let mut phase = runtime.protocol.state();
     let mut stage = Stage::Register;
+    // TFTP requests and finished transfers seen so far: the modem's fetches (wlanmdsp.mbn among them) fill most of
+    // the time between the first file request and the WLFW service.
+    let mut tftp_seen = (0u32, 0u32);
     for _ in 0..1_000_000 {
         session.check_process(&session.process)?;
         at(
@@ -659,6 +662,14 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
         };
         let found = inner.protocol.poll(&mut edge).map_err(convert)?;
         drop(edge);
+        let f = inner.protocol.firmware_observed();
+        if (f.requests, f.finished) != tftp_seen {
+            tftp_seen = (f.requests, f.finished);
+            crate::println!(
+                "qcom-wlfw: tftp requests={} refused={} finished={} sent={} bytes",
+                f.requests, f.rejected, f.finished, f.sent_bytes
+            );
+        }
         if inner.discovered.is_none() {
             if let Some(server) = found {
                 crate::println!(
