@@ -572,6 +572,12 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    /// A buffer an earlier run handed over with its domain (`DmaSpace::adopt`): its memory, mapped again for
+    /// this process's CPU. The device mapping at `iova` is unchanged.
+    pub fn adopt(mem: Handle, domain: Handle, iova: u64, len: usize) -> sys::Result<Self> {
+        let ptr = sys::vm_map(mem, 0, len as u64, 0, vm::READ | vm::WRITE)?;
+        Ok(Self { mem, domain, ptr, iova, len })
+    }
     /// Another view of the same memory, which owns nothing.
     pub fn view(&self) -> DmaBuffer {
         DmaBuffer { mem: self.mem, domain: self.domain, ptr: self.ptr, iova: self.iova, len: self.len }

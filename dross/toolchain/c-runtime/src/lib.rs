@@ -1,5 +1,6 @@
 //! C runtime prototype over the native dross ABI. No Linux entry point or syscall layer.
 #![allow(unsafe_op_in_unsafe_fn)]
+#[cfg(feature = "host")]
 extern crate dross_host;
 mod byteorder;
 pub mod faults;

@@ -27,7 +27,19 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
   g.process_dying(&p); // Same-thread reentrant callback sees held Gate.
   assert_eq!(io_counts(&d),before);Ok(())
  });
- assert_eq!(result,Err(Error::AccessDenied));assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+ // Death detaches the owner; the View's last handle closing seals.
+ assert_eq!(result,Ok(()));assert_eq!(v.authorize(&p),Err(Error::AccessDenied));
+ drop(v);assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+}
+#[test]fn handed_over_view_passes_to_its_next_holder_without_closing(){
+ let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ let q=Process::new(p.account.clone());v.adopt(&q);assert_eq!(v.authorize(&q),Err(Error::AccessDenied)); // The owner still lives.
+ let before=io_counts(&d);p.dying.store(true,Ordering::Release);g.process_dying(&p);assert_eq!(io_counts(&d),before);
+ assert_eq!(v.authorize(&p),Err(Error::AccessDenied));assert_ne!(g.engine.lock().phase(),Phase::Sealed);
+ let dying=Process::new(p.account.clone());dying.dying.store(true,Ordering::Release);v.adopt(&dying);assert_eq!(v.authorize(&dying),Err(Error::AccessDenied));
+ v.adopt(&q);assert_eq!(v.authorize(&q),Ok(()));v.map(&q,memory(&q.account,0x800800000,GRANULE),0,GRANULE,2*GRANULE,3).unwrap();
+ let r=Process::new(p.account.clone());v.adopt(&r);assert_eq!(v.authorize(&r),Err(Error::AccessDenied));
+ assert!(matches!(View::create(g,&r,SCOPE),Err(Error::Busy)));drop(v);assert_eq!(g.engine.lock().phase(),Phase::Sealed);
 }
 #[test]fn exact_handle_close_and_process_death_preserve_custody_without_restart(){
  for via_death in [false,true]{let(g,p,_)=setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
