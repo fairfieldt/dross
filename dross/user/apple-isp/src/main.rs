@@ -200,7 +200,6 @@ mod driver {
     }
 
     fn run(boot: &Bootstrap) -> (i32, String) {
-        let fail = |what: &str, error: Error| (1, format!("isp: {what}: {error:?}"));
         let (Some(authority), Some(device), Some(heap_top)) = (boot.handle("dma"), boot.value_u64("device"), boot.value_u64("heap-top")) else {
             return (1, String::from("isp: no DMA group or firmware memory from the kernel"));
         };
@@ -208,7 +207,7 @@ mod driver {
         let mode = boot.value_u64("preset").unwrap_or(0) as usize;
         if mode >= IMX558.len() { return (1, String::from("isp: no such preset")); }
         // The sensor's calibration: big-endian magic 0x19210106 for the IMX558's first revision.
-        let calibration = boot.handle("calibration").and_then(|handle| {
+        let mut calibration = boot.handle("calibration").and_then(|handle| {
             let size = sys::mem_size(handle).ok().filter(|&size| (32..=SETFILE_BYTES as u64).contains(&size))?;
             let at = sys::vm_map(handle, 0, size.next_multiple_of(4096), 0, vm::READ).ok()?;
             // SAFETY: mapped just above for at least `size` bytes.
@@ -216,32 +215,33 @@ mod driver {
             (bytes[..4] == 0x1921_0106u32.to_be_bytes()).then_some(bytes)
         });
         if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
-        // For tests: leave the hardware alone for a while, so a log taken before then shows the machine without the camera.
-        if let Some(ms) = boot.value_u64("delay-ms") { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms.min(600_000))); }
-        // Taking the group raises isp_sys and maps the firmware: the registers below need that power.
-        let space = match DmaSpace::platform_at(authority, device, 16384, heap_top) {
-            Ok(space) => space,
-            Err(error) => return fail("DMA group", error),
+        let platform = boot.value_u64("platform").unwrap_or(0) as u32;
+        let firmware_log = boot.value("firmware-log") == Some("1");
+        // Nothing touches the ISP until a session is wanted: taking the DART group raises isp_sys, maps the
+        // firmware and makes the ISP's registers reachable. A machine that never uses the camera never powers it.
+        let mut open = move || -> Result<Camera, String> {
+            let space = DmaSpace::platform_at(authority, device, 16384, heap_top).map_err(|error| format!("DMA group: {error:?}"))?;
+            let mapped = (map(boot, "coproc", 0, 0x4000), map(boot, "coproc", DEBUG_PAGE, 0x1000), map(boot, "coproc", CONTROL_PAGE, 0x1000),
+                map(boot, "words", 0, 0x4000), map(boot, "power", 0, 0x1000));
+            let (Ok(low), Ok(debug), Ok(control), Ok(page), Ok(power)) = mapped else { return Err(String::from("missing register grants")) };
+            let (Some(mbox), Some(gpio), Some(mbox2)) = (words("mbox"), words("gpio"), words("mbox2")) else {
+                return Err(String::from("missing mailbox and GPIO offsets"));
+            };
+            let pause = sys::notify_create().map_err(|error| format!("notification: {error:?}"))?;
+            // In `Block`'s order: Low, Debug, Control, Mbox, Gpio, Mbox2, Power.
+            let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power], space,
+                domain: Handle(0), pause, frames: Vec::new() };
+            let mut engine = Engine::new(machine, heap_top, platform, calibration.take());
+            engine.firmware_log = firmware_log;
+            Ok(Camera(engine))
         };
-        let mapped = (map(boot, "coproc", 0, 0x4000), map(boot, "coproc", DEBUG_PAGE, 0x1000), map(boot, "coproc", CONTROL_PAGE, 0x1000),
-            map(boot, "words", 0, 0x4000), map(boot, "power", 0, 0x1000));
-        let (Ok(low), Ok(debug), Ok(control), Ok(page), Ok(power)) = mapped else {
-            return (1, String::from("isp: missing register grants"));
-        };
-        let (Some(mbox), Some(gpio), Some(mbox2)) = (words("mbox"), words("gpio"), words("mbox2")) else {
-            return (1, String::from("isp: missing mailbox and GPIO offsets"));
-        };
-        let pause = match sys::notify_create() {
-            Ok(pause) => pause,
-            Err(error) => return fail("notification", error),
-        };
-        // In `Block`'s order: Low, Debug, Control, Mbox, Gpio, Mbox2, Power.
-        let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power], space, domain: Handle(0),
-            pause, frames: Vec::new() };
-        let mut engine = Engine::new(machine, heap_top, boot.value_u64("platform").unwrap_or(0) as u32, calibration);
-        engine.firmware_log = boot.value("firmware-log") == Some("1");
-        let mut camera = Camera(engine);
         let Some(services) = boot.handle("services") else {
+            // For tests: leave the hardware alone for a while, so a log taken before then shows the machine without the camera.
+            if let Some(ms) = boot.value_u64("delay-ms") { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms.min(600_000))); }
+            let mut camera = match open() {
+                Ok(camera) => camera,
+                Err(line) => return (1, format!("isp: {line}")),
+            };
             let count = boot.value_u64("frames").unwrap_or(4).clamp(1, 600) as usize;
             let mut lines = Vec::new();
             let mut code = 0;
@@ -258,17 +258,21 @@ mod driver {
             Ok(server) => server,
             Err(error) => return (1, format!("isp: could not register the camera service: {error:?}")),
         };
-        println!("isp: camera service ready; the camera is off until a client starts it");
+        println!("isp: camera service ready; the ISP stays unpowered until a client starts the camera");
         let service = dross_rt::service::Service::from(boot);
+        let pause = sys::notify_create().expect("notification");
+        let mut lazy = Lazy { camera: None, open: &mut open };
         loop {
             if service.stop_requested() {
                 // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
                 // The kernel proves the ISP's power domains off and releases its DART group when this process has gone.
-                if camera.0.streaming.is_some() { camera.stop(); }
+                if let Some(camera) = lazy.camera.as_mut().filter(|c| c.0.streaming.is_some()) { camera.stop(); }
                 return (0, String::from("isp: stopping as asked"));
             }
-            server.poll(&mut camera);
-            if camera.0.streaming.is_some() {
+            server.poll(&mut lazy);
+            let streaming = lazy.camera.as_ref().is_some_and(|c| c.0.streaming.is_some());
+            if streaming {
+                let camera = lazy.camera.as_mut().unwrap();
                 if let Err(line) = camera.0.pump() {
                     // The firmware stopped answering: turn the camera off and say so to the client and the indicator.
                     println!("isp: session {} failed: {line}", camera.0.sessions);
@@ -276,7 +280,39 @@ mod driver {
                     server.stopped();
                 }
             }
-            camera.0.hw.sleep(if camera.0.streaming.is_some() { 1 } else { 20 });
+            let _ = sys::notify_wait(pause, sys::after_ms(if streaming { 1 } else { 20 }));
+        }
+    }
+
+    /// The camera service's backend before and after the hardware is first opened.
+    struct Lazy<'a> {
+        camera: Option<Camera>,
+        open: &'a mut dyn FnMut() -> Result<Camera, String>,
+    }
+    impl Backend for Lazy<'_> {
+        fn modes(&self) -> Vec<Mode> {
+            IMX558.iter().map(|p| Mode::nv12(p.width, p.height, p.stride(), 30_000)).collect()
+        }
+        fn start(&mut self, mode: usize) -> oscar_camera::Result<Vec<Handle>> {
+            if self.camera.is_none() {
+                match (self.open)() {
+                    Ok(camera) => self.camera = Some(camera),
+                    Err(line) => {
+                        println!("isp: the camera could not be opened: {line}");
+                        return Err(oscar_camera::Error::Unavailable);
+                    }
+                }
+            }
+            self.camera.as_mut().unwrap().start(mode)
+        }
+        fn take(&mut self) -> Option<FrameInfo> {
+            self.camera.as_mut()?.take()
+        }
+        fn release(&mut self, buffer: u32) {
+            if let Some(camera) = &mut self.camera { camera.release(buffer); }
+        }
+        fn stop(&mut self) {
+            if let Some(camera) = &mut self.camera { camera.stop(); }
         }
     }
 
