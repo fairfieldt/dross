@@ -2,10 +2,10 @@
 """Build the polled keys and slider boot image (unattended or attended) and record every linked source; no phone commands.
 
 The image arms the finite probe watchdog, publishes the PON and GPIO5/6 PMIC read grants and four TLMM pin pages
-as read-only mappings, and runs phone-buttonscheck once. Unattended: one 3 s wait with no press. Attended: a person
-presses volume down, volume up and power (each under 2 s, 6 s allowed per prompt) and moves the slider top, middle,
-bottom. The wait steps the kernel's KeyWait guard, which may pet the watchdog for 60 s from arming. The console is
-held, then the phone reboots to Android. No PMIC or pin write exists. Inputs are the board
+as read-only mappings, and runs phone-buttonscheck once. unattended: one 3 s wait with no press. keys: a person presses
+volume down, volume up and power (each under 2 s, up to 15 s per prompt). slider: the person moves the slider top,
+middle, bottom (15 s per prompt). Waits step the kernel's KeyWait guard, which may pet the watchdog for 60 s from
+arming. The console is held, then the phone reboots to Android. No PMIC or pin write exists. Inputs are the board
 DTBs read from results/; outputs go to --out under target/. The record is the linked-source proof: it passes only
 if every file the build read was known before the build and unchanged after it.
 """
@@ -24,7 +24,7 @@ p.add_argument('--stock', type=Path, required=True, help='stock appended DTB')
 p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB')
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
-p.add_argument('--mode', choices=['unattended', 'attended'], required=True)
+p.add_argument('--mode', choices=['unattended', 'keys', 'slider'], required=True)
 p.add_argument('--hold-ms', type=int, default=5000, help='console hold before the reboot')
 a = p.parse_args()
 root = Path(__file__).resolve().parents[3]
@@ -101,7 +101,7 @@ grants = ['resource/qcom-pmic-pon-read', 'resource/qcom-pmic-keys-read'] + [f'ha
 args = [f'%mode={a.mode}'] + [f'@{g}={g}' for g in grants]
 # The checker always exits 0 after its verdict line. init holds the console, then reboots to Android; the
 # probe watchdog (bark 15 s, bite 18 s) resets the phone if anything stalls before that.
-(out / 'input.conf').write_text(f'check-timeout {55000 if a.mode == "attended" else 8000}\nnative-check phone-buttonscheck 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+(out / 'input.conf').write_text(f'check-timeout {8000 if a.mode == "unattended" else 55000}\nnative-check phone-buttonscheck 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
 env = dict(os.environ, CARGO_NET_OFFLINE='true')
 commands = []
 began = time.time_ns()
