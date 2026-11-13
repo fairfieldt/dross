@@ -2,12 +2,15 @@
 # Installed-boot diagnosis on hallow, under a hallow lease (gpuq --on hallow run ID -- this OUT). Read-only on the
 # internal SSD: m1n1 reads DROSSBOOT; nothing is written. Starts and ends at the installed proxy.
 #   1. stock chainloading m1n1, RAM-loaded as a proxy: time its read of dross/boot-ram.bin, check the bytes, restart
-#   2. the same with the fast-read m1n1
-#   3. two RAM chain boots with the fast stage 1 (dross/boot-ram.bin, 60 s session, 60 s watchdog), over SSH
+#   2. the same with the candidate m1n1 (CANDIDATE: host-setup.py --chainloading output)
+#   3. two RAM chain boots with the candidate stage 1 (dross/boot-ram.bin, 60 s session, 60 s watchdog), over SSH
 #   4. one RAM chain boot of the installed dross/boot.bin with the rollback spec: its USB gate must answer
-# Usage: chain-diagnose.sh OUT   (OUT: a new directory under results/)
+# Usage: chain-diagnose.sh OUT CANDIDATE PAYLOADS
+#   OUT: a new directory under results/; PAYLOADS: holds stage1-ram.bin and stage1-gate.bin built from CANDIDATE
 set -u
 out=$1
+candidate=$2
+payloads=$3
 here=$(cd "$(dirname "$0")" && pwd)
 dross=$(cd "$here/../.." && pwd)
 cd "$dross"
@@ -46,16 +49,18 @@ probe() {   # $1 tools, $2 name
   $1/venv/bin/python -B "$here/chainload-probe.py" --tools "$1" --spec "$spec" --expect "$expect" --reboot \
     > "$out/$2.txt" 2>&1
   echo "probe exit $?"; grep '^{' "$out/$2.txt"
-  sleep 5
+  # The restart takes several seconds to drop the RAM proxy's ports; wait for them to go first.
+  i=0
+  while [ $i -lt 30 ] && [ "$(ports | grep -o 'm1n1 uartproxy' | wc -l)" -ge 2 ]; do sleep 1; i=$((i + 1)); done
   wait_proxy 120 || { echo "installed proxy did not return after $2"; exit 1; }
   ports
 }
 
 probe target/install-tools probe-stock
-probe target/install-tools-fast probe-fast
+probe "$candidate" probe-candidate
 echo "== chain boots $(date -u +%FT%TZ)"
-$python -B "$here/run-independent-ram.py" --tools target/independent-tools --session target/install-3-fast/stage1-ram.bin \
-  --session-seconds 60 --boots 2 --installed target/install-3-fast/stage1-gate.bin --out "$out/chain" > "$out/chain.out" 2>&1
+$python -B "$here/run-independent-ram.py" --tools target/independent-tools --session "$payloads/stage1-ram.bin" \
+  --session-seconds 60 --boots 2 --installed "$payloads/stage1-gate.bin" --out "$out/chain" > "$out/chain.out" 2>&1
 echo "runner exit $?"
 tail -3 "$out/chain.out"
 ports

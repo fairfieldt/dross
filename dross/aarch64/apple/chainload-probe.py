@@ -36,6 +36,10 @@ def main():
     proxy = M1N1Proxy(iface, debug=False)
     iface.nop()
     base = proxy.get_base()
+    # Call only into the m1n1 these offsets came from: its text must be what is running.
+    binary = (a.tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
+    if iface.readmem(base + 0x4000, 0x10000) != binary[0x4000:0x14000]:
+        raise SystemExit('the running proxy is not the m1n1 in --tools; nothing called')
     spec = a.spec.encode() + b'\0'
     text = proxy.malloc(len(spec))
     iface.writemem(text, spec)
