@@ -2,12 +2,16 @@
 """Build a OnePlus 6 image that boots into Oscar's touch shell; no phone commands.
 
 The CPU window server draws on the firmware framebuffer at a scale of 3, with the status bar clear of the
-notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for the length of the
-session, and oscar-touch-seat passes their contacts and keys to the window server's seat. oscar-phone-status
-reads the battery from the PMIC for the status bar. dwc3d is the USB console (the kernel log, 1209:0002) and holds a USB
-session: the kernel feeds the probe watchdog only while a host on the cable keeps the bus running, so
-without one the phone resets after about 18 s. At the end of the session dwc3d leaves the bus and init
-reboots.
+notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power keys for as long as the
+phone is up, and oscar-touch-seat passes their contacts and keys to the window server's seat.
+oscar-phone-status reads the battery from the PMIC for the status bar.
+
+The phone runs until it is reset: no cable, no session and no end. The kernel feeds the watchdog itself
+(build_enchilada.py --normal-use). dwc3d offers the USB console (the kernel log, 1209:0002) whenever a host is
+plugged in. To reset the phone, hold power for about 12 s.
+
+--probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
+bus, and a reboot at the end of the session.
 
 Home lists Notepad, Scrawl and Every Control: the programs that need no disk, network or Linux. The clock
 is the image's build time plus the time since boot, in UTC. Wi-Fi is left out of the status bar: nothing
@@ -52,16 +56,24 @@ USB = ['@resource/qcom-ufs-power=resource/qcom-ufs-power', '@resource/qcom-ufs-d
 TAIL_MS = 11_000
 
 
-def configuration(board, session_ms):
+def configuration(board, probe_ms):
+    """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
-    until = session_ms + TAIL_MS
+    if probe_ms is None:
+        # 0 is no end, to both workers. init has nothing more to do: it sleeps (ten years) rather than exit.
+        usb, session_ms = '%usb-stay=1', 0
+        end = ['sleep 315360000000', 'reboot', '']
+    else:
+        until = probe_ms + TAIL_MS
+        usb, session_ms = f'%usb-until-ms={until} %usb-session-ms={probe_ms}', probe_ms
+        end = [f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', '']
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     apps = ' '.join(f'@module/{name}=module/{name}' for name in APPS)
     return '\n'.join([
         'channel usbdone', 'channel frames', 'channel keys', 'channel status', 'channel seat', 'channel launch',
         'channel keyboard',
-        'native dwc3d @usbdone=done ' + ' '.join(USB) + f' %usb-until-ms={until} %usb-session-ms={session_ms}',
+        'native dwc3d @usbdone=done ' + ' '.join(USB) + ' ' + usb,
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input '
         '@launch=launcher @keyboard=client/keyboard @status=status %app=none %mobile=1 '
         f'%cutout={cutout[0]}x{cutout[1]} %width=$display-width %height=$display-height %stride=$display-stride '
@@ -72,12 +84,12 @@ def configuration(board, session_ms):
         # The sensor after the screen is up, as the window check ordered them.
         'native qcom-touchd @frames=frames @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power '
         f'%session-ms={session_ms}',
-        # The USB session keeps the boot alive, so the key worker takes no watchdog steps of its own.
+        # The kernel, or a probe's USB session, keeps the boot alive: the key worker takes no watchdog steps.
         'native phone-buttonsd @keys=keys ' + ' '.join(f'@{name}={name}' for name in KEYS)
         + f' %session-ms={session_ms} %guard-steps=0',
         'native oscar-touch-seat @frames=frames @keys=keys @seat=seat',
         'native oscar-phone-status @status=status ' + ' '.join(f'@{name}={name}' for name in BATTERY),
-        f'wait usbdone {until + 1000}', 'sleep 300', 'reboot', ''])
+        *end])
 
 
 def sha(path):
@@ -90,10 +102,11 @@ def main():
     p.add_argument('--mainline', type=Path, required=True, help='mainline enchilada DTB; it names the board')
     p.add_argument('--out', type=Path, required=True, help='a new directory under target/')
     p.add_argument('--record', type=Path, required=True, help='a new JSON file, kept in results/')
-    p.add_argument('--session-ms', type=int, default=240_000, help='how long the shell stays up (10000..600000)')
+    p.add_argument('--probe', type=int, metavar='SESSION_MS',
+                   help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
-    if not 10_000 <= a.session_ms <= 600_000:
-        p.error('--session-ms must be 10000..600000: the kernel refuses a longer USB session')
+    if a.probe is not None and not 10_000 <= a.probe <= 600_000:
+        p.error('--probe must be 10000..600000: the kernel refuses a longer USB session')
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
@@ -105,7 +118,7 @@ def main():
     git = lambda *c: subprocess.check_output(['git', *c], cwd=REPO, text=True).strip()
     head, clean = git('rev-parse', 'HEAD'), git('status', '--porcelain') == ''
     out.mkdir(parents=True)
-    (out / 'input.conf').write_text(configuration(board, a.session_ms))
+    (out / 'input.conf').write_text(configuration(board, a.probe))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -135,7 +148,8 @@ def main():
                    *[f'{name}={ROOT / "desktop/fonts" / name}' for name in FONTS]]
         run([sys.executable, 'phone/build_enchilada.py', '--stock-dtb', str(inputs['stock']),
              '--mainline-dtb', str(inputs['mainline']), '--out', str(out), '--config', str(out / 'input.conf'),
-             *[x for m in modules for x in ('--module', m)], '--probe-watchdog', '--usb-session-ms', str(a.session_ms)],
+             *[x for m in modules for x in ('--module', m)], '--probe-watchdog',
+             *(['--normal-use'] if a.probe is None else ['--usb-session-ms', str(a.probe)])],
             CARGO_TARGET_DIR=str(out / 'cargo'))
     image = out / f'dross-{board}.img'
     names = [f'dross-{board}.img', f'dross-{board}.dtb', 'dross.Image', 'init.elf', 'init.conf', 'native.bundle',
@@ -144,7 +158,7 @@ def main():
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
         'time_started_ns': began, 'time_finished_ns': time.time_ns(),
-        'session_ms': a.session_ms, 'console_until_ms': a.session_ms + TAIL_MS,
+        'mode': 'normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms',
         'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
         'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},
         'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},
@@ -152,14 +166,20 @@ def main():
         'commands': commands, 'toolchain': subprocess.check_output(['rustc', '-vV'], text=True),
         'scope': 'CPU oscar-windowd on the firmware framebuffer, %mobile=1 at scale 3 with the notch as %cutout; '
                  'qcom-touchd with the Cold5 touch authority and phone-buttonsd with the PMIC and slider pin read grants '
-                 'for the session, through oscar-touch-seat to the seat; oscar-phone-status with the three '
+                 ', through oscar-touch-seat to the seat; oscar-phone-status with the three '
                  'read-only PMIC battery grants; '
                  'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
-                 'them, and a USB session that feeds the probe watchdog while a host drives the bus; reboot at the '
-                 'end. No GPU, Wi-Fi or storage.',
+                 'them. '
+                 + ('The watchdog is armed and the kernel feeds it from its timer interrupt; nothing ends the boot '
+                    'but a reset (hold power about 12 s). ' if a.probe is None else
+                    'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
+                 + 'No GPU, Wi-Fi or storage.',
         'unverified': ['phone-buttonsd beside the touch worker, and for longer than 55 s without its guard steps',
                        'the battery reads: no phone boot has made them yet',
-                       'the notch estimate'],
+                       'the notch estimate']
+        + (['the kernel feeding the watchdog on the phone, with the cable out',
+            'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
+            'dwc3d across an unplug and a replug'] if a.probe is None else []),
     }
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps(result, indent=1) + '\n')

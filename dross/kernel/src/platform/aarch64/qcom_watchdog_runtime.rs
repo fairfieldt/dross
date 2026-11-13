@@ -82,6 +82,21 @@ const WLAN_START_MIN_NS: u64 = 3_000_000_000;
 const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
 const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
+// Normal use (`dross,watchdog-kernel-feed` in /chosen, beside the probe request): the phone is a computer
+// someone is using, not a finite probe, so the kernel feeds the watchdog itself from its timer interrupt for as
+// long as that runs and the guard's own checks pass. Nothing needs a cable or a session, and a guarded
+// operation's budget is measured against a countdown that keeps being renewed. What it gives up is the probe
+// rule that only the operation in flight may pet: a CPU stuck in the secure world no longer ends the boot while
+// another CPU's timer runs. The way out of that is the PMIC's own power-key reset (hold power about 12 s:
+// results/oneplus-6/port-20261111/buttons/resin-sources-1.md), which this never touches. A kernel that stops
+// taking timer interrupts everywhere, or a guard that faults, still ends in the bite.
+static KERNEL_FEEDS: AtomicBool = AtomicBool::new(false);
+/// The boot-clock time of the next look at the watchdog.
+static NEXT_FEED_NS: AtomicU64 = AtomicU64::new(0);
+/// How often the timer interrupt looks; a pet follows only 2 s after the last (`PET_AFTER_NS`).
+const FEED_LOOK_NS: u64 = 1_000_000_000;
+/// How soon it looks again when the guard was in use at that instant.
+const FEED_RETRY_NS: u64 = 10_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
@@ -149,6 +164,9 @@ struct Core<R> {
     rmtfs_used:bool,
     ready: bool,
     state: State,
+    /// Normal use: the timer interrupt feeds too, on any CPU, between a caller reading the clock and taking the
+    /// guard. A time before the last one seen is then that race, not a clock running backwards.
+    kernel_feeds: bool,
 }
 impl<R: Registers> Core<R> {
     fn new(
@@ -193,6 +211,7 @@ impl<R: Registers> Core<R> {
             rmtfs_used:false,
             ready: false,
             state: State::Armed,
+            kernel_feeds: false,
         })
     }
     fn fail<T>(&mut self, error: Error) -> Result<T, Error> {
@@ -200,6 +219,7 @@ impl<R: Registers> Core<R> {
         Err(error)
     }
     fn health(&mut self, now: u64) -> Result<u64, Error> {
+        let now = if self.kernel_feeds { now.max(self.last_now) } else { now };
         if self.state != State::Armed || self.owner.state() != wdt::State::Armed {
             return self.fail(Error::AccessDenied);
         }
@@ -298,7 +318,8 @@ impl<R: Registers> Core<R> {
         if self.pet_span == 0 || self.rearm.is_some() {
             return Ok(());
         }
-        if now - self.armed_at < self.pet_after || now - self.pet_origin >= self.pet_span {
+        // In normal use the timer interrupt's feed may have moved `armed_at` past a caller's reading of the clock.
+        if now.saturating_sub(self.armed_at) < self.pet_after || now.saturating_sub(self.pet_origin) >= self.pet_span {
             return Ok(());
         }
         match self.owner.pet() {
@@ -494,6 +515,27 @@ impl<R: Registers> Core<R> {
             self.state = State::Faulted;
         }
     }
+    /// The kernel's own pet in normal use, under the same readback rules as an operation's. A guard that is
+    /// faulted or fails its checks is not fed, and the boot ends in the bite as it does for a probe.
+    fn feed(&mut self, now: u64) -> Result<(), Error> {
+        if self.state != State::Armed {
+            return Err(Error::AccessDenied);
+        }
+        self.health(now)?;
+        if self.rearm.is_some() || now.saturating_sub(self.armed_at) < PET_AFTER_NS {
+            return Ok(());
+        }
+        match self.owner.pet() {
+            Ok(readback) if readback.reset_observed() => {
+                self.armed_at = now;
+                self.last_now = now;
+                self.last_counter = readback.after.counter();
+            }
+            Ok(_) => self.rearm = Some(now),
+            Err(_) => return self.fail(Error::AccessDenied),
+        }
+        Ok(())
+    }
 }
 struct Pins {
     reset: Option<ResetPlatform>,
@@ -680,6 +722,15 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
     })
     .map_err(|_| "finite guard activation")?;
     crate::println!("qcom-probe-guard: armed fixed15/18; only completed touch polls pet, for 60 s");
+    if fdt.find_node("/chosen").is_some_and(|c| c.property("dross,watchdog-kernel-feed").is_some()) {
+        with_core(|core| {
+            core.kernel_feeds = true;
+            Ok(())
+        })
+        .map_err(|_| "normal-use activation")?;
+        KERNEL_FEEDS.store(true, Ordering::Release);
+        crate::println!("qcom-probe-guard: normal use: the kernel feeds the watchdog while its timer runs; hold power 12 s to reset");
+    }
     if let Some(ms) = modem_session {
         with_core(|core| core.allow_modem_service(ms * 1_000_000)).map_err(|_| "modem session admission")?;
         crate::println!("qcom-probe-guard: modem serve steps may pet for {} s", ms / 1000);
@@ -705,6 +756,33 @@ fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T
         Slot::Armed(armed) => f(&mut armed.core),
         _ => Err(Error::NotSupported),
     }
+}
+/// From the timer interrupt, on any CPU. Does nothing unless the image asked for normal use.
+pub(super) fn kernel_feed(now: u64) {
+    if !KERNEL_FEEDS.load(Ordering::Acquire) || now < NEXT_FEED_NS.load(Ordering::Acquire) {
+        return;
+    }
+    // The interrupt may have landed on a CPU that is inside the guard: look again shortly rather than wait for it.
+    let Some(mut slot) = BOOT.try_lock() else {
+        NEXT_FEED_NS.store(now + FEED_RETRY_NS, Ordering::Release);
+        return;
+    };
+    if let Slot::Armed(armed) = &mut *slot {
+        // The clock may have moved since the caller read it, and `health` refuses a time before its last.
+        let now = crate::time::now_ns();
+        if armed.core.feed(now).is_err() {
+            KERNEL_FEEDS.store(false, Ordering::Release);
+            drop(slot);
+            crate::println!("qcom-probe-guard: the guard faulted; the kernel stops feeding and the watchdog will reset");
+            return;
+        }
+    }
+    NEXT_FEED_NS.store(now + FEED_LOOK_NS, Ordering::Release);
+}
+/// When the timer must fire next for the feed, on the boot clock; `u64::MAX` outside normal use. An idle CPU
+/// with no other deadline would otherwise never take another timer interrupt.
+pub(super) fn kernel_feed_due() -> u64 {
+    if KERNEL_FEEDS.load(Ordering::Acquire) { NEXT_FEED_NS.load(Ordering::Acquire) } else { u64::MAX }
 }
 pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     CLAIMED.load(Ordering::Acquire)

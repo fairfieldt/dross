@@ -1,6 +1,7 @@
 //! Finite CPU-only worker. Its supervisor alone holds the compositor seat.
 //! With `session-ms` it serves a session that long instead of one touch: it goes on after a lift, and waits out
 //! a moment when the probe watchdog is lent to something else (a USB session step) rather than ending.
+//! `session-ms` 0 is a phone in normal use: it serves for as long as the phone is up.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -30,8 +31,8 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
     }
     let output = sys::mem_create(touch::SNAPSHOT_BYTES, 0)?;
     let at = sys::vm_map(output, 0, touch::SNAPSHOT_BYTES, 0, vm::READ)?;
-    // At most 10 min, the longest a USB session may keep the boot alive.
-    let session = boot.value_u64("session-ms").map(|ms| ms.min(600_000) * 1_000_000);
+    // At most 10 min, the longest a USB session may keep the boot alive; no end in normal use.
+    let session = boot.value_u64("session-ms").map(|ms| if ms == 0 { u64::MAX } else { ms.min(600_000) * 1_000_000 });
     // The watchdog serves one operation at a time, and the power coordinator one acquisition. In a session
     // another holder's turn is a few milliseconds: a USB session step, or the console taking its own power as
     // this starts (Busy, 0.38 s into results/phone-shell/oneplus6-boot-1).
@@ -69,7 +70,7 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
     // Thirty seconds for a person to reach the screen; the stream ends half a
     // second after a lift that follows contact. Each poll is 12.5 ms apart.
     let span = session.unwrap_or(30_000_000_000);
-    let mut until = sys::clock().checked_add(span).ok_or(Error::InvalidArgs)?;
+    let mut until = sys::clock().saturating_add(span);
     let mut touched = false;
     for _ in 0..span / 12_500_000 {
         if sys::clock() >= until {

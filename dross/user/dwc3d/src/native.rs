@@ -538,8 +538,11 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
         (None, None) => return step("grants", Err(Error::Power("resource/system or ethernet"))),
     };
     // A console stops at usb-until-ms; the network alone runs until netd closes its channel.
-    let requested = system.map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX));
-    let session_ms = boot.value_u64("usb-session-ms");
+    // `usb-stay` 1 is a phone in normal use (the kernel feeds its own watchdog): the device stays on the bus for
+    // as long as the phone is up, whether or not a host is there, and comes back when one is plugged in again.
+    let stay = boot.value_u64("usb-stay") == Some(1);
+    let requested = system.filter(|_| !stay).map(|_| boot.value_u64("usb-until-ms").unwrap_or(UNTIL_MS_MAX));
+    let session_ms = boot.value_u64("usb-session-ms").filter(|_| !stay);
     // Until the kernel has taken a first session step, the boot's own 13 s is all there is.
     let mut until = requested.map(|ms| ms.min(UNTIL_MS_MAX));
     println!("usb: console={} network={} until {:?} ms", system.is_some() as u8, ethernet.is_some() as u8, until);
@@ -635,7 +638,7 @@ pub fn run(boot: &Bootstrap) -> Result<(), Error> {
                     let _ = sys::notify_wait(wake, sys::after_ms(POLL_MS));
                 }
             }
-            Err(error) if error.is_recoverable() && restarts < RESTARTS => {
+            Err(error) if error.is_recoverable() && (restarts < RESTARTS || stay) => {
                 println!("usb: restarting after {error:?}");
                 restarts += 1;
                 if let Err(error) = driver.restart() {
