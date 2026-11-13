@@ -158,6 +158,13 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
     def test_no_hand_kept_launcher_list(self):
         self.assertFalse((DROSS / 'desktop/oscar/apps.conf').exists())
 
+    def test_ship_table_builds_before_it_takes(self):
+        import ship
+        names = list(ship.PROGRAMS)
+        self.assertLess(names.index('oscar-quake-wgpu'), names.index('oscar-quake-session'))
+        built = [n for n, (recipe, _) in ship.PROGRAMS.items() if recipe is not None]
+        self.assertEqual(names[:len(built)], built)
+
     def test_ship_table_is_the_catalog(self):
         import ship
         self.assertEqual(set(ship.PROGRAMS), app_catalog.platform('indite').programs - {'oscar-browser-window'})

@@ -452,7 +452,8 @@ def ship_programs():
         else:
             script = command[1] if command[0] in ('sh', sys.executable) else command[0]
             table[program] = (DROSS / script, step.output.parent)
-    return table
+    # Built by another step: after the programs whose scripts make them (oscar-quake-session after oscar-quake-wgpu).
+    return dict(sorted(table.items(), key=lambda item: item[1][0] is None))
 
 
 # Reading images.
