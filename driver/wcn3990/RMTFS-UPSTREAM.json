@@ -1,0 +1,38 @@
+[
+  {
+    "path": "rmtfs/rmtfs.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/rmtfs/b30a3eb38f9af283f18dbd3c7755653efc52c094/rmtfs.c",
+    "bytes": 13494,
+    "sha256": "ff99083eb0d8bdd84a42306fcb1e357e87be9e49b45f607493df99c9f3b42f7b"
+  },
+  {
+    "path": "rmtfs/qmi_rmtfs.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/rmtfs/b30a3eb38f9af283f18dbd3c7755653efc52c094/qmi_rmtfs.h",
+    "bytes": 2132,
+    "sha256": "cef8fe7a4e930f4c756d15f4db4d9b2dbdef275f51a696e1f909f8b8be036e13"
+  },
+  {
+    "path": "rmtfs/qmi_rmtfs.qmi",
+    "url": "https://raw.githubusercontent.com/linux-msm/rmtfs/b30a3eb38f9af283f18dbd3c7755653efc52c094/qmi_rmtfs.qmi",
+    "bytes": 1405,
+    "sha256": "d02cc77f0a0138bee4a54d11c44150c5adb53a02ad083b6e4d3e4ed17587f2fa"
+  },
+  {
+    "path": "rmtfs/qmi_rmtfs.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/rmtfs/b30a3eb38f9af283f18dbd3c7755653efc52c094/qmi_rmtfs.c",
+    "bytes": 5718,
+    "sha256": "fdac6b8eef0c18cb93a4242f1b1acc811ce3bf207caa2fc201fdb97c25cef35d"
+  },
+  {
+    "path": "qrtr/lib/qmi.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/lib/qmi.c",
+    "bytes": 27044,
+    "sha256": "dc5e608ed83348a1536b93877596a8bf4a32498e2b740d18f0f7b3a4951cf04b"
+  },
+  {
+    "path": "qrtr/include/libqrtr.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/include/libqrtr.h",
+    "bytes": 5324,
+    "sha256": "32c6fd7e26eaa70086d4af6fa3011ec227e130659125f813ffc51ac833deca1f"
+  }
+]

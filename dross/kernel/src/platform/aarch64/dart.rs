@@ -358,7 +358,7 @@ pub fn handle_fault(source: u32) -> bool {
 
 use crate::board::pcie_dma as pcie;
 use crate::board::sio_admac_deny as sio;
-pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying};
+pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying,msi_scope as pcie_msi_scope};
 enum DomainKind {Legacy(LegacyDomain),Pcie(pcie::View)}
 pub struct Domain(DomainKind);
 impl Domain {

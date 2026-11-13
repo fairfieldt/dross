@@ -1,0 +1,72 @@
+{
+  "block_bytes": 4096,
+  "blocks": 8192,
+  "entry_count": 32,
+  "entry_array_crc32": "8f7d11bd",
+  "usable_first_lba": 6,
+  "usable_last_lba": 8186,
+  "disk_guid_raw_hex": "686aa82ec6a1f84b9acff79d8db4d8c4",
+  "disk_guid_crc32": "caa01a21",
+  "partitions": [
+    {
+      "name": "ALIGN_TO_128K_2",
+      "first_lba": 6,
+      "last_lba": 31,
+      "bytes": 106496,
+      "attributes_hex": "1000000000000000",
+      "type_guid_raw_hex": "b7a39168cc0c0547bb532673cac193bd",
+      "type_guid_crc32": "d4cf876e",
+      "unique_guid_raw_hex": "594f430881360ec8491d2cc43210add2",
+      "unique_guid_crc32": "4f0a4ae3"
+    },
+    {
+      "name": "modemst1",
+      "first_lba": 32,
+      "last_lba": 543,
+      "bytes": 2097152,
+      "attributes_hex": "0000000000000000",
+      "type_guid_raw_hex": "afadbeebc9223be38f5d0e81686a68cb",
+      "type_guid_crc32": "5d31245b",
+      "unique_guid_raw_hex": "b6ae1f8d7486a8a05bdfd466936f5c9d",
+      "unique_guid_crc32": "b6796385"
+    },
+    {
+      "name": "modemst2",
+      "first_lba": 544,
+      "last_lba": 1055,
+      "bytes": 2097152,
+      "attributes_hex": "0000000000000000",
+      "type_guid_raw_hex": "1f8b280ac9223be38f5d0e81686a68cb",
+      "type_guid_crc32": "34e7d8d4",
+      "unique_guid_raw_hex": "705935c161da0583aea2df193f53daae",
+      "unique_guid_crc32": "aea49cf3"
+    },
+    {
+      "name": "fsg",
+      "first_lba": 1056,
+      "last_lba": 1567,
+      "bytes": 2097152,
+      "attributes_hex": "1000000000000000",
+      "type_guid_raw_hex": "e2f88f63c9223be38f5d0e81686a68cb",
+      "type_guid_crc32": "0bab99f9",
+      "unique_guid_raw_hex": "e7df158c8e5d6b8348c59835bc9854b3",
+      "unique_guid_crc32": "a0188dda"
+    },
+    {
+      "name": "fsc",
+      "first_lba": 1568,
+      "last_lba": 1599,
+      "bytes": 131072,
+      "attributes_hex": "0000000000000000",
+      "type_guid_raw_hex": "160ab957c9223be38f5d0e81686a68cb",
+      "type_guid_crc32": "288898ae",
+      "unique_guid_raw_hex": "aca3e1345b92f42c02d1be72a53688cf",
+      "unique_guid_crc32": "7d6434de"
+    }
+  ],
+  "source": {
+    "path": "results/oneplus-6/port-20261111/ufs-nv-lun5-2/observations.json",
+    "sha256": "119eb221d8e0c05a3d55fe28e477b1ed42e51b373e5e81a7a9703193ff99f357",
+    "scope": "Typed metadata transcription only; unknown GPT name tails/reserved/unused entry bytes are not reconstructed"
+  }
+}

@@ -499,8 +499,14 @@ impl Engine<'_> {
         waker: &Waker,
         stop: &AtomicBool,
     ) -> Result<(), String> {
+        // The cumulative report also goes to the log while running, for sessions ended by a restart.
+        let mut reported = Instant::now();
         loop {
             self.timings.loops += 1;
+            if reported.elapsed() >= Duration::from_secs(20) {
+                self.timings.report();
+                reported = Instant::now();
+            }
             if stop.load(Ordering::Acquire) {
                 return Err("browser UI requested failure shutdown".into());
             }

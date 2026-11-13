@@ -1,0 +1,524 @@
+# Bluetooth: development plan
+
+Written 2026-11-12. Baseline: webb3/f84ee13a41 at 01fea7fa.
+
+## 1. Summary
+
+Bluetooth on the OnePlus 6 (enchilada) is the second half of the Qualcomm WCN3990 chip that also
+does Wi-Fi. The two halves share supply rails and an antenna, but they are reached differently.
+Wi-Fi goes through the modem. Bluetooth is a plain HCI controller (HCI is the standard command and
+event protocol between a Bluetooth host and its radio) on a 4-wire UART of the main processor:
+serial engine 6 of QUP wrapper 0, at `0x00898000`. Nothing in the secure world, the modem or a DSP
+is involved, and mainline Linux drives this controller on this board with open code only. The work
+is feasible.
+
+The work has three parts:
+
+1. A GENI UART driver (new bus, owned by this plan): FIFO mode, hardware flow control, 2400 and
+   115200 baud for start-up and 3.2 Mbaud for use.
+2. The Qualcomm controller start-up: a power-on byte on the TX line (this chip has no enable
+   GPIO), a version query, a baud switch, and a download of a 217 KiB patch and a 4.6 KiB
+   configuration file.
+3. A Bluetooth LE host stack, of which Dross has none. This plan builds the smallest one that
+   proves the radio end to end: passive LE scan, then connect to one known peripheral and read one
+   GATT characteristic.
+
+**Hardest part:** everything above the UART is new. There is no HCI, L2CAP, ATT or any other
+Bluetooth code in the tree for any platform.
+
+**Biggest unknown:** the serial engine's clock. 3.2 Mbaud needs a 102.4 MHz engine clock and
+115200 needs 7.3728 MHz. On this phone the engine clock of the touch I2C bus was found under
+"DFS" (the boot firmware pre-programs up to eight rates and the engine picks one by index). Whether
+engine 6 is under DFS, and which rates its table holds, is not known. Stage 2 reads it. The answer
+decides whether a baud change is one write inside the engine or a new kernel-owned write to a
+shared clock generator.
+
+## 2. Definition of done
+
+Observable on the phone, each from the console lines filmed by the camera:
+
+1. **Controller up, 10 boots in a row.** Rails held, power-on byte sent, version read, baud
+   switched, patch and configuration downloaded, `HCI_Reset` answered, local version and LE buffer
+   size read. Time from first UART write to HCI ready is printed; target under 3 s.
+2. **Passive LE scan, 5 boots in a row.** A 5 s passive scan prints the number of advertising
+   reports, the number of distinct advertisers and minimum/median/maximum signal strength. With
+   the user's known peripheral advertising within 2 m, "known peer seen: yes" on every boot.
+3. **Connect and read, 5 boots in a row.** The phone connects to that one peripheral, exchanges
+   the ATT MTU, reads one characteristic whose value the peripheral changes per run, prints a
+   match, disconnects, and the controller reports the disconnect. Total under 10 s.
+4. No UART overrun, framing error or dropped HCI packet counted in any of those boots.
+5. Stock Android returns after every boot with Bluetooth working as before (toggle and state
+   check under Android, without recording nearby devices).
+
+Out of scope: classic Bluetooth (BR/EDR), audio (A2DP, HFP), advertising and the peripheral role,
+pairing, bonding and encryption, HID devices, a persistent Bluetooth service or settings UI,
+Wi-Fi/Bluetooth coexistence tuning, low-power operation of the link, and using the phone's
+factory Bluetooth address.
+
+What audio would depend on, for whoever plans it: a BR/EDR host (paging, L2CAP for BR/EDR, SDP,
+AVDTP), an SBC encoder and the audio service for A2DP; and for calls (HFP) also the voice path,
+which the stock tree routes outside HCI, through a second SLIMbus controller (`slim@17240000`,
+child `btfmslim_slave`) and ADSP ports `bt_sco_rx`/`bt_sco_tx` (stock-input.dtb, decompiled lines
+3190-3209 and 18136-18142). That needs the ADSP audio stack (#2020), a SLIMbus driver (earpiece
+plan) and the microphone rules.
+
+The follow-up with the most use is an LE keyboard (HID over GATT). It adds pairing (SMP), stored
+bonds, GATT discovery and notifications, and needs a boot that lasts longer than 15 s. It is not
+part of this plan.
+
+## 3. Baseline
+
+### 3.1 What exists
+
+| Area | State | Evidence |
+|---|---|---|
+| GENI I2C, FIFO mode, polled, kernel-private | Works for touch (I2C12) and a speaker register probe (I2C4, wrapper 0) | `driver/qcom-geni/src/i2c.rs`, `README.md`; `dross/kernel/src/platform/aarch64/qcom_touch.rs`, `qcom_speaker_probe.rs` |
+| GENI register names shared by all protocols | `reg` module: status, clock, firmware revision, clock select, FIFOs, watermarks | `driver/qcom-geni/src/i2c.rs:5-34` |
+| Wrapper 0 clocks and wrapper MMIO admitted in the kernel | For the speaker probe only (`0x8c0000+0x6000`, engine `0x890000`) | `qcom_speaker_probe.rs:19-27` |
+| DFS clock-bank model (read-only) | Reads the eight rate banks and the engine's selector; labels only 19.2 MHz | `dross/user/qcom-platform/src/geni.rs:404-430`; `driver/qcom-geni/RO-TELEMETRY.md` |
+| v2 pin table rule | TLMM tile + `0x1000` x GPIO; source pinned | `qcom_geni_power.rs:14-17`; `driver/qcom-geni/PROVENANCE.md` |
+| WCN3990 rails for Wi-Fi | Fixed votes: L5A 800 mV, L7A 1800 mV, L17A 1304 mV, L25A 3104 mV, all high-power mode, plus reference clock `rfclka2`. 13 of 13 acknowledged on the phone | `dross/user/qcom-platform/src/wlan.rs:22-25`; `results/oneplus-6/port-20261111/wlan-modeon-1/observations.json` |
+| Those rails are tied to the modem lease | Voted only from `mss_wlan_rails`, after Wi-Fi firmware is ready; registered only when the modem profile is | `qcom_power.rs:343-346`, `:940` |
+| Rail ledger accepts an identical second vote | Same address and value: accepted. Different value: refused | `dross/user/qcom-platform/src/ledger.rs:67-76`, `:132-145` |
+| Verified OTA extractor | Extracts named partitions with payload, operation and image hash checks | `driver/wcn3990/tools/extract-ota.py` |
+| Fixed-purpose link syscalls as a model | `MODEM_ATTACH`, `MODEM_SERVE`, `QRTR_SEND`, `QRTR_RECV`: bounded steps on a kernel-owned link | `dross/abi/src/lib.rs:66-98` |
+| Wireless control protocol as a model | Wi-Fi control v1 (describe, status, scan, join) | `dross/user/wifi-control/PROTOCOL.md` |
+
+### 3.2 What is missing
+
+- **GENI UART:** not found. Searched `driver/` and `dross/` for `uart`, `geni-serial`, `898000`,
+  `SE_UART`. The only GENI protocol code is I2C.
+- **Bluetooth host stack:** not found, for any platform. Searched all `.rs`, `.md`, `.toml`,
+  `.py` for `bluetooth`, `l2cap`, `hci`, `gatt`, `btd`, `rfcomm`, `BLE`. Hits are unrelated:
+  `dross/user/ufsd/src/hci.rs` is the UFS host controller; `driver/wifi/src/coex.rs` parks the
+  Realtek chip's Bluetooth side; `driver/apple-wifi/README.md:63-66` only notes that the M2's
+  Bluetooth is a PCIe function. The M2 worktrees have no Bluetooth lane.
+- **A Bluetooth power profile:** not found. The three shared rails can only be voted through the
+  modem lease today.
+- **Clock control for engine 6:** not found. No code votes its branch clock or touches its rate.
+- **Pins GPIO45-48:** not configured or read anywhere.
+- **Wi-Fi/Bluetooth coexistence:** not found in `driver/wcn3990/` or the kernel WLAN files
+  (searched `coex`, `bluetooth`, `bt`).
+- **Bluetooth firmware in the image:** not packed. The enchilada `bluetooth` partition has not
+  been extracted into `results/`.
+
+## 4. How it works on this phone
+
+"Stock" below means the tree the phone runs: `stock-input.dtb` with stock DTBO entry 5 applied.
+The base tree alone has the UART disabled and no Bluetooth node; both come from the overlay. A
+kept copy of the overlay is `results/oneplus-6t/firmware/extracted/11.1.2.2/dtbo/entry-09.dtbo`
+(with `entry-09.dts` beside it): its SHA-256, `0905d548...99dd5`, is the hash recorded for the
+phone's entry 5 in `results/oneplus-6/port-20261111/touch/ownership/
+geni-overlay-lineage-4.json`. "R11" is OnePlusOSS `android_kernel_oneplus_sdm845` at `1f584f0f`.
+"v6.12" is Linux at `adc218676eef`.
+
+| Fact | Value | Source | Status |
+|---|---|---|---|
+| Controller | WCN3990 Bluetooth, stock node `/vendor/bt_wcn3990`, `compatible = "qca,wcn3990"` | Live Android tree lists the node and its 17 properties: `results/oneplus-6/port-20261111/android-dload-node-search.log:36-53`; values in overlay entry 5; R11 `sdm845-mtp.dtsi:23-42` | verified |
+| Enable or reset GPIO | None. The live node has no `qca,bt-reset-gpio`; mainline has no `enable-gpios` | same log; `mainline-input.dtb`; v6.12 binding `qualcomm-bluetooth.yaml:139-147` | verified |
+| How it is switched on | Byte `0xFC` on TX at 115200 baud with flow control off, after a `0xC0` at 2400 baud; rails alone do not start it | v6.12 `hci_qca.c` `qca_send_power_pulse` (comment at 1388-1397), `qca_wcn3990_init`; `btqca.h` `QCA_WCN3990_POWERON_PULSE` | verified in Linux; unconfirmed on the phone |
+| UART | Engine 6, wrapper 0: `0x00898000+0x4000`; wrapper `0x008c0000+0x6000` | Stock overlaid tree `qcom,qup_uart@0x898000`, `status = "ok"`; v6.12 `sdm845.dtsi:1659-1673` | verified |
+| Interrupt | GIC SPI 607 (INTID 639); stock also names TLMM GPIO48 as a wake interrupt | same nodes | verified |
+| Pins | GPIO45 CTS, GPIO46 RTS, GPIO47 TX, GPIO48 RX, function `qup6` | v6.12 `sdm845.dtsi:3097-3116`; R11 `sdm845-pinctrl.dtsi:2273-2311` | verified |
+| Pin electrical setup | Stock: all 2 mA; CTS and RX no pull, RTS pull-down, TX pull-up. Mainline: CTS pull-down, RTS/TX no pull, RX pull-up. The phone ran with stock's | same | verified; state at hand-off unconfirmed |
+| Pin register pages | GPIO45-48 are in the EAST tile: `0x0352d000`, `0x0352e000`, `0x0352f000`, `0x03530000` | R11 `pinctrl-sdm845-v2.c:28-31`, `:1492-1495`; same rule as the tested GPIO88 page | derived |
+| Engine clock | `GCC_QUPV3_WRAP0_S6_CLK`: vote register GCC `0x5200c` bit 16, halt `0x17750`, rate generator `0x17754` | v6.12 `gcc-sdm845.c:556-563`, `:2265-2281` | verified |
+| Wrapper bus clocks | Same vote register, bits 6 and 7; halt `0x17004`, `0x17008` | v6.12 `gcc-sdm845.c:2446-2470` | verified |
+| Rates the engine clock can take | 7.3728, 14.7456, 19.2, 29.4912, 32, 48, 64, 80, 96, 100, 102.4, 112, 117.9648, 120, 128 MHz | v6.12 `gcc-sdm845.c:434-451`; R11 `msm_geni_serial.c:1869-1891` | verified |
+| Oversampling | 32 clocks per bit; 16 only on wrapper hardware 2.5 or later | v6.12 `qcom_geni_serial.c:75`, `:1292-1296`; R11 `:106` | verified; this wrapper's version unconfirmed |
+| DFS on this engine | Unknown. Under DFS neither clock driver programs the rate; the engine selects a bank through its own register `0x7c`. v6.12's serial driver never writes that register; current mainline does | v6.12 `clk-rcg2.c:1519-1540`; R11 `clk-rcg2.c:395-397`; mainline `qcom_geni_serial.c` at `4dd10fbbeb9c` (`geni_serial_set_rate`) | unconfirmed |
+| Baud rates | 2400 and 115200 for start-up; 3,200,000 in use (`max-speed`) | v6.12 `sdm845-oneplus-common.dtsi:734`; `hci_qca.c` `qca_proto.init_speed` | verified |
+| Rails, stock | S3A 1.352 V, S5A 2.04 V, L7A 1.8 V, L17A 1.304 V, L25A 3.312 V; each "current-level 1" | overlay entry 5, node `bt_wcn3990`; R11 `sdm845-mtp.dtsi:25-41` | verified |
+| Rails, mainline | S4A 1.8 V (always on), L7A 1.8 V, L17A 1.3 V, L25A 3.3 V | v6.12 `sdm845-oneplus-common.dtsi:730-733` | verified |
+| How the two agree | S3A and S5A are the inputs of L17A and L7A. Both trees enable the same three LDOs | upstream `sdm845-oneplus-common.dtsi:297-301` | verified |
+| Rails shared with Wi-Fi | L7A, L17A and L25A are also Wi-Fi's XO, RF and channel-0 rails. L5A is Wi-Fi only | `wlan.rs:5-13`; stock `qcom,icnss@18800000` | verified |
+| L25A voltage | Stock Wi-Fi allows 3.104-3.312 V and Dross votes 3.104 V. Stock Bluetooth asks 3.312 V. Mainline asks 3.3 V | stock `qcom,vdd-3.3-ch0-config`; `wlan.rs:22` | verified; needs a decision (section 6) |
+| Reference and sleep clocks | Neither tree gives the Bluetooth node a clock. Wi-Fi's node votes `rfclka2` | both trees; `wlan.rs:23` | verified absence; whether Bluetooth runs without the vote is unconfirmed |
+| Firmware location | Partition `bluetooth_a`/`_b`, FAT16, mounted by Android at `/vendor/bt_firmware` | `results/oneplus-6/boot-20261111/partitions.log`, `getprop.log:74`, `:548` | verified |
+| Firmware in the public OTA | Partition `bluetooth`, 765,952 bytes, SHA-256 `a01be531d8f9bcab42beda4c84032492bedbb3c9896902111311420e14fe5721`, extracted with all hash checks from the 11.1.2.2 OTA (payload SHA-256 `9318a11e...`). Directory `image/` holds `crbtfw11/20/21.tlv`, `crnv11/20/21.bin`, `apbtfw10/11.tlv`, `apnv10/11.bin` | extracted for this plan to a temporary directory and deleted; repeat in stage 1 | verified |
+| Patch file | `crbtfw21.tlv`, 217,676 bytes, SHA-256 `d2d072cfe6f5f7e0f767d4b16125636384362584d99df1f8b0d88c6ad7f54862`. Header: type 1, product `0x000a`, ROM build `0x0201`, patch version `0x0002`, download mode 3 (no reply per segment) | parsed from that file with the v6.12 `btqca.h` layout | verified |
+| Configuration file | `crnv21.bin`, 4,619 bytes, SHA-256 `12b6244bc3819272c94db4d14beb39edd00b4221638389b9f7da5d902dcb0d1b`. 45 tags. Tag 17 starts `82 01 11`: in-band sleep on, baud index 17 = 3.2 Mbaud. Tag 27 is 1: deep sleep on. Tag 2 is a default address | same | verified |
+| File names Linux would pick | `crbtfw%02x.tlv` and `crnv%02x.bin` with ROM version `0x21` for ROM build `0x0201` | v6.12 `btqca.c` `qca_uart_setup` | verified; the chip's own answer is unconfirmed until stage 4 |
+| Other copies of the files | linux-firmware ships `qca/crbtfw21.tlv` (BTFM.CHE.2.1.3.c7-00024) and `qca/crnv21.bin`, redistributable. The OTA's are newer (strings `BTFM.CHE.2.1.4.c2-...`) and the configuration is the board's | `results/oneplus-6t/experiments/linux/whence.txt:5287-5298` | verified |
+| Controller's public address | Not in the tree. The configuration file carries a default shared by every unit. Where stock keeps the phone's own address was not found | v6.12 `btqca.c` `qca_check_bdaddr` | unconfirmed |
+| Coexistence with Wi-Fi | One antenna path is shared and arbitration is inside the chip. Linux sends no coexistence command to this controller. Stock tree has no coexistence property. What the Wi-Fi firmware expects when Bluetooth is active was not checked | v6.12 `hci_qca.c:1388-1397`; searches in 3.2 | partly verified |
+| Works under mainline Linux | Bluetooth listed as working on the sibling 6T | `results/oneplus-6t/research_notes/OnePlus 6T dross port proposal/linux_subsystem_support.md:80` | reported |
+
+### Start-up sequence (Linux v6.12, `hci_qca.c` and `btqca.c`)
+
+1. Enable the rails. Open the UART.
+2. 2400 baud, flow control off: send `0xC0` (forces the chip into its boot state).
+3. 115200 baud, flow control off: send `0xFC`. Wait 100 ms. Reopen the port, flow control on.
+4. Version query: command `0xFC00` with one byte `0x19`. The answer is a vendor event (`0xFF`)
+   holding product, patch version, ROM version and SoC id.
+5. Baud switch: flow control off; send `01 48 FC 01 11` (index 17 = 3.2 Mbaud); wait until the
+   last bit has left; wait 1-10 ms; change the host baud; flow control on. The chip's reply
+   arrives at the new speed within 100 ms and is dropped, not matched to a command.
+6. Patch: the whole file in segments of at most 243 bytes, each as command `0xFC00` with bytes
+   `0x1E`, length, data. With download mode 3 only the last segment is answered (vendor event,
+   type `0x04`, one result byte). 896 segments, about 223 kB on the wire: 0.7 s at 3.2 Mbaud,
+   19 s at 115200. So the baud switch is required to fit a 15 s boot.
+7. Wait 10 ms. Configuration file the same way, every segment answered (20 segments). Linux first
+   sets bit 7 of tag 17 byte 0, writes the baud index into byte 2 and sets bit 0 of tag 27; the
+   stock file already has all three.
+8. `HCI_Reset`. From here the controller speaks standard HCI plus in-band sleep ("IBS"): single
+   bytes `0xFE` sleep, `0xFD` wake, `0xFC` wake acknowledged, outside any packet. The host must
+   wake the chip before sending and acknowledge the chip's wake (v6.12 `hci_qca.c:44-51`: wake
+   retransmit 100 ms, host idle 2 s).
+
+## 5. Constraints
+
+- **15 s boots.** All of start-up, a scan and a connection must fit, with results printed last.
+  Nothing here needs the modem, so no time goes to its boot.
+- **Screen is the only output.** No packet log leaves the phone. Each stage prints counters and
+  the first failing step, in a few lines.
+- **Shared controls stay in the kernel:** the GCC vote register, the rate generator (if it must be
+  written), the pins, the rails. User code gets a byte pipe, not the engine's registers: a raw
+  engine page also exposes DMA address registers (`driver/qcom-geni/RO-TELEMETRY.md`, "Next
+  peripheral boundary").
+- **Read before write.** The engine's registers may only be read after its clocks are voted; a
+  read with the clock off can hang the phone.
+- **Rails:** only values with a source. The three LDO votes reuse the exact words already
+  acknowledged on this phone. No off-vote is ever sent; the reset at the end of the boot returns
+  them to stock.
+- **Radio.** Stages 0-6 do not transmit: start-up, download and passive scanning are receive
+  only. **Stage 7 is the first transmission** (a connection request to one device the user
+  owns). Nothing in this plan advertises. Active scanning (which transmits scan requests) is not
+  used.
+- **Other people's devices.** A scan receives the addresses, names and data of nearby devices.
+  They are compared in memory only. Console, camera frames, `observations.json`, Git and messages
+  get counts and signal strength, never an address, name or payload. The known peripheral's
+  address is the user's; it stays in `~/.config/dross/` and in the boot image, not in Git.
+- **The phone's own identity.** Dross never uses the factory address or the shared default from
+  the configuration file on air. It sets a fresh random static address each boot.
+- **Firmware** comes only from the verified enchilada OTA. No 6T files. The configuration file
+  holds RF calibration and is sent unmodified unless a baud fallback forces the one-byte change
+  Linux also makes.
+- **Stock Android must return** with Bluetooth unchanged. Nothing is written to any partition.
+
+## 6. Design
+
+| Piece | Where | New or changed | Purpose |
+|---|---|---|---|
+| GENI UART | `driver/qcom-geni/src/uart.rs` (+ tests, fake engine) | new file in existing crate | Read-only inventory; attach (refuses wrong protocol, DMA mode, unexpected FIFO geometry); line setup (baud divider, 8N1, CTS honoured or masked, RTS automatic or forced off); bounded FIFO send and receive; error counters; internal loopback |
+| Provenance | `driver/qcom-geni/PROVENANCE.md` | changed | Pin `qcom_geni_serial.c` (v6.12 and `4dd10fbbeb9c` for the clock-select write), R11 `msm_geni_serial.c`, `gcc-sdm845.c` |
+| Engine 6 power and clock owner | `dross/kernel/src/platform/aarch64/qcom_bt_uart.rs`, `dross/user/qcom-platform/src/bt.rs` | new | Fixed profile: wrapper and engine clock votes; L7A/L17A/L25A with the same words as `wlan.rs`; pin checks or fixed pin writes for GPIO45-48; the rate change in whichever form stage 2 selects |
+| Profile registration | `qcom_power.rs` (policy freeze near `:343`, profile tables near `:390`) | changed, shared with #2020 | Register the Bluetooth votes independently of the modem profile |
+| UART link syscalls | `dross/abi/src/lib.rs`, `dross/kernel/src/syscall/uart.rs` | new | `UART_ATTACH` (power lease to link), `UART_LINE` (one of a fixed list of line states), `UART_SEND`, `UART_RECV`, each a bounded step. Numbers are assigned by #2020; 137-143 are held for Wi-Fi (`lib.rs:99`) |
+| Controller start-up | `driver/qca-bt/` (`no_std`, own `PROVENANCE.md`) | new crate | H4 packet framing, IBS, power bytes, version query, baud switch, TLV checks and segmenting, configuration download, reset. Runs over a `Port` trait; a fake controller for host tests |
+| LE host | `driver/bt-host/` (`no_std`) | new crate | HCI command/event/ACL codec with flow control, passive scan, connect as central, L2CAP fixed channel 4, ATT client: MTU exchange, read |
+| Phone checker | `dross/phone/btcheck/` | new | Finite stage binary; prints the result lines |
+| Image inputs | `dross/phone/build_enchilada.py` via `--module` | unchanged tool | `crbtfw21.tlv`, `crnv21.bin`, and for stages 6-7 the known peer's address |
+| Reference tool | `driver/qca-bt/tools/check-source.py` | new | Compiles the pinned Linux TLV and segment code on the host and compares bytes with the Rust encoder, as `driver/wcn3990/tools/check-source.py` does |
+
+**Where the line between kernel and user falls.** The kernel owns the engine and offers bytes.
+`UART_LINE` takes one value from a fixed list (`Boot2400NoFlow`, `Init115200NoFlow`,
+`Init115200Flow`, `Run3200000Flow`, plus one fallback rate if stage 2 requires it), never a
+divider or a register. `UART_SEND` returns when the bytes are in the FIFO or its bound is
+reached, and reports whether the transmitter is empty, which the baud switch needs. `UART_RECV`
+drains what the FIFO holds. Start-up and HCI run in user space on the `driver/qca-bt` state
+machine. This keeps the kernel part small and makes the UART reusable (the debug UART at
+`0xa84000` would be one more entry in the port table, if a physical route to it is ever found).
+The alternative, start-up inside the kernel as touch does, would put a 217 KiB download and a
+packet parser in the kernel for no gain.
+
+**Polling first, no interrupt.** With automatic RTS the engine stops the chip when the receive
+FIFO is nearly full (Linux programs the threshold to depth minus 2 and leaves manual RTS off:
+`qcom-geni-se.c` `geni_se_init`, `qcom_geni_serial.c:229-244`). So a polled reader loses nothing;
+it is only slower. HCI events are small and the download is transmit-only. Add the interrupt
+(INTID 639) only if stage 5 or 6 measures a need. FIFO mode only: Linux's DMA mode needs an SMMU
+mapping for the wrapper and is not needed at these sizes.
+
+**The clock.** Three outcomes of stage 2, in order of preference: (a) DFS is on and the table
+holds 7.3728 and 102.4 MHz: a baud change is the divider plus the engine's own selector, no
+shared write. (b) DFS is on but 102.4 MHz is missing: pick the fastest rate the table supports
+from the chip's list (921600 needs 29.4912 MHz, 1 M 32, 2 M 64, 3 M 96, 4 M 128) and patch the
+baud byte in tag 17 as Linux does; even 921600 downloads in 2.4 s. (c) DFS is off: the kernel
+profile writes the rate generator with the two table rows for 7.3728 and 102.4 MHz
+(`gcc-sdm845.c:435`, `:445`), nothing else. Decide from the measurement; build only the one path.
+
+**In-band sleep.** Implement it. It is what both Linux and stock run with this configuration
+file, it is three byte values and two small state machines, and the alternative (clearing the
+sleep bits before download) changes a calibrated file in a way no reference driver does.
+
+**Rails and L25A.** The profile registers L7A 1800 mV, L17A 1304 mV and L25A 3104 mV in
+high-power mode, word for word what Wi-Fi registers, so the ledger holds one value whichever
+radio starts first. That is 0.2 V below what stock asks for Bluetooth on L25A. It is acceptable
+for stages that do not transmit. Before stage 7, #2020 and this task settle one value for both
+radios; 3312 mV is inside both stock ranges and is what stock ends up with when both are on. It
+is one change to `wlan.rs:22` and its test, with a Wi-Fi regression boot. S3A is already held by
+the UFS profile at stock's value. S5A and `rfclka2` are added only if stage 4 shows they are
+needed (section 10).
+
+**Host stack: write or adopt.** For this plan's goal the needed stack is small: about fifteen HCI
+commands and events, one L2CAP fixed channel, four ATT messages. Write it in-tree with a fake
+controller. Before the keyboard follow-up, evaluate adopting an existing `no_std` LE host
+(`embassy-rs/trouble`, MIT/Apache, central role and GATT client; it runs over the `bt-hci`
+controller traits) against extending this one; pairing is where the size goes.
+
+**Licences.** `uart.rs` and `qca-bt` follow Linux sources and are GPL-2.0-only like `qcom-geni`.
+`bt-host` is written from the Bluetooth Core Specification and can carry the project's usual
+licence.
+
+## 7. Work plan
+
+Stages 0 and 1 can start at once and run in parallel. Stages 2-7 need the phone, in order.
+Total phone boots: about 32, in six batches.
+
+### Stage 0: reference under stock Android (0 boots; needs the `oneplus6` lease)
+
+Purpose: record what the controller reports under stock, and how long stock takes to start it.
+
+1. `getprop` lines for Bluetooth; `ls` of `/vendor/bt_firmware/image` (may be denied; the OTA
+   listing in section 4 stands in); presence of `898000.qcom,qup_uart` under
+   `/sys/bus/platform/devices`.
+2. Ask the user whether Bluetooth may be switched off and on once (it is their radio). If yes:
+   `svc bluetooth disable`, `svc bluetooth enable`, then `logcat -d` filtered on the host to the
+   vendor Bluetooth service's lines about product, ROM, patch and SoC version, file names, baud
+   rate and timestamps.
+3. `dumpsys bluetooth_manager`, passed through a host-side filter that keeps state and controller
+   version lines only and replaces anything shaped like an address. Raw output is never written
+   to disk. Paired-device sections are dropped whole.
+
+Which fields Android 11 prints here is unconfirmed. Exit: a `stage0.json` under
+`results/oneplus-6/bluetooth-DATE/` with ROM and patch versions (or "not shown"), the start-up
+duration, and a statement that it holds no addresses or names.
+
+### Stage 1: host-only (0 boots)
+
+1. Extract `bluetooth` from the OTA with `extract-ota.py`; keep the manifest under `results/`;
+   check the two SHA-256 values in section 4. The OTA archive is in #2020's worktree
+   (`dross/target/phone-bringup/`), which is disposable; ask #2020 for it.
+2. `uart.rs` with a fake engine: packing, FIFO status decoding (word count, last-word bytes),
+   divider table for the three rates, flow-control bits, bounded send/receive, overrun and
+   framing counters, refusal cases.
+3. `qca-bt` with a fake controller that enforces the real order: ignores everything until `0xFC`
+   at 115200, answers at the old baud until the switch, replies only to the last patch segment,
+   speaks IBS after reset. Byte-compare segmenting and the configuration edit with the pinned
+   Linux code.
+4. `bt-host` against scripted HCI traces: scan reports, connection, MTU exchange, read, credits
+   (`Number_Of_Completed_Packets`), disconnect, and every error path.
+5. `btcheck` built for the phone with every stage selectable from `init.conf`.
+
+Exit: all host tests pass; `cargo build --target aarch64-unknown-none` passes; source comparison
+log saved.
+
+### Stage 2: read-only inventory of engine 6 (2 boots)
+
+Purpose: answer the clock question and confirm the hand-off state. Writes: only the clock votes
+(wrapper bits 6 and 7, engine bit 16) and their RPMh prerequisites, as touch profile 4 did.
+
+Read: engine `0x40`, `0x48`, `0x4c`, `0x64`, `0x68`, `0x7c`, `0x258`, `0x908`, `0xe24`, `0xe28`;
+wrapper version at `0x8c0004`; rate generator `0x17754`, `0x17758`, DFS control `0x17768` and the
+eight banks; control and input words of GPIO45-48. Two identical snapshots.
+
+Exit, printed: protocol field of `0x68` is 2 (UART); FIFO interface enabled; DMA mode off; FIFO
+depths; wrapper version (decides 32 or 16 clocks per bit); DFS on or off and the list of bank
+rates; pin function and pulls. This selects clock path (a), (b) or (c) and whether pins need
+writing. If the protocol field is not 2, stop: loading engine firmware is a different job, and
+the plan needs revising.
+
+### Stage 3: UART loopback (3 boots)
+
+Purpose: prove the driver and the three rates without the chip. Internal loopback
+(`SE_UART_LOOPBACK_CFG`), rails not voted. The pattern never contains `0xFC` or `0xC0`, in case
+the TX pin still moves.
+
+Exit: 4096 bytes echoed without error at each line state; elapsed transmit time within 3% of
+bytes x 10 / baud (355.6 ms at 115200, 12.8 ms at 3.2 Mbaud), which measures the real engine
+clock; with the reader paused, no overrun and the transmitter stalls (automatic RTS in loopback),
+or a note that loopback cannot show it.
+
+### Stage 4: first contact (3 boots)
+
+Purpose: rails, power bytes, version. Still 115200 only.
+
+Exit: 9 of 9 RPMh votes acknowledged (voltage, mode and enable for three rails); version event
+received; product and ROM build equal the
+patch header's `0x000a` and `0x0201`; time from `0xFC` to the reply printed. On silence the
+checker prints CTS and RX levels before and after the pulse, which separates "chip not started"
+from "UART not hearing".
+
+### Stage 5: firmware (4 working boots, then 10 acceptance boots)
+
+Purpose: baud switch, patch, configuration, reset, standard HCI.
+
+Exit per boot: reply to the baud switch seen at the new rate; last patch segment result 0; 20 of
+20 configuration replies; `HCI_Reset` complete; `Read_Local_Version` and `LE_Read_Buffer_Size`
+printed (HCI version, manufacturer, LE packet length and count); total time; zero overruns. Done
+item 1 is 10 of these in a row. Before reset the checker sends `HCI_Reset` and the power-off byte
+so the chip is idle when Android boots.
+
+### Stage 6: passive scan (5 boots, can share the acceptance boots)
+
+Purpose: first use of the radio, receive only. Set event masks, passive scan (type 0), duplicate
+filter off, 5 s, disable.
+
+Exit: the done-item-2 line. If the known peer is missing with reports present, the peer is the
+problem; with zero reports in a room that has devices, the radio or its clock is.
+
+### Stage 7: connect and read (5 boots). First transmission; needs the user's go-ahead
+
+Purpose: the end-to-end goal. Set a random static address; create a connection to the known
+peer's address with own-address type random; on connection complete exchange MTU, read the agreed
+characteristic by UUID, compare with the per-run value packed into the image, disconnect.
+
+The peer is a device the user names. If none is at hand, a lab machine running a small GATT
+server (BlueZ `btgatt-server`, or a CoreBluetooth peripheral on a Mac) serves a characteristic
+whose value the test script sets before each boot.
+
+Exit: the done-item-3 line on 5 boots in a row, and the peer's own log showing one read per boot.
+
+## 8. Tests and evidence
+
+| Level | What | Command or tool |
+|---|---|---|
+| Host unit | UART register model, refusals, counters | `cargo test -p qcom-geni --lib` (from `driver/`) |
+| Host unit | Start-up against the fake controller, IBS, TLV | `cargo test --manifest-path driver/qca-bt/Cargo.toml` |
+| Host unit | HCI, L2CAP, ATT against scripted traces | `cargo test --manifest-path driver/bt-host/Cargo.toml` |
+| Source comparison | Segments and configuration edit vs pinned Linux C | `python3 driver/qca-bt/tools/check-source.py` |
+| Cross build | All three crates and `btcheck` | `cargo build --release --target aarch64-unknown-none` |
+| Kernel host harness | New profile in the power coordinator: missing metadata, partial acknowledgement, quarantine | extend `dross/user/qcom-platform/tools/check-kernel-power.py` |
+| Phone | Stages 2-7 | `build_enchilada.py --config ... --module ... --probe-watchdog`, then `record_boot.py` under the `oneplus6` lease |
+| Android | Stage 0, and Bluetooth still works after each batch | adb with the host-side filter |
+
+Each phone run records, in its own directory under `results/oneplus-6/bluetooth-DATE/`: source
+SHA, image SHA-256, firmware SHA-256s, gpuq lease, the console frame, `observations.json` with
+the printed lines, UART error counters, timings, and `return.json` (ADB return time). Scan runs
+record counts and signal strength only. No run records an address, a device name or advertising
+data, and the frame is checked for that before it is kept.
+
+## 9. Working alongside other work
+
+- **Provides:** GENI UART as a bus (`uart.rs` and the link syscalls). No other plan needs it yet.
+- **Depends on:** nothing unbuilt for stages 0-7. Not on the modem link, SPMI, TLMM interrupts or
+  USB. A longer session (the #2035 watchdog rule, or the USB device plan's shell) is needed only
+  for the keyboard follow-up.
+- **Shared files:** `qcom_power.rs` (profile registration; #2020 edits it often),
+  `dross/abi/src/lib.rs` (syscall numbers), `driver/qcom-geni/` (touch and the battery plan's I2C
+  service live there; `uart.rs` only adds, and reuses `reg`), `wlan.rs` (the L25A value).
+  Agree each with #2020 before writing.
+- **Wi-Fi at the same time:** stages 2-7 run without the modem and Wi-Fi. One combined boot
+  (Wi-Fi to firmware-ready, then Bluetooth scan) belongs after both work alone, to check the
+  shared rails; coexistence behaviour is for #2020 and this task to look at then.
+- **Phone time:** six batches of 2-10 boots; each batch is one lease. Stage 0 needs the lease
+  but no boot.
+- **Landing:** branch from `webb3/f84ee13a41`; #2020 merges. Order: `uart.rs` and host crates
+  (no hardware effect), then the kernel profile and syscalls with stage 2-3 evidence, then
+  `btcheck` with stage 4-7 evidence.
+
+## 10. Risks and decisions
+
+| Risk | How it shows | What separates it from the alternatives | Response |
+|---|---|---|---|
+| Engine clock cannot reach 102.4 MHz | Stage 2 bank list lacks it; or stage 3 timing is off | Stage 3 transmit time measures the real rate | Fallback rate from section 6 (b); record the measured download time |
+| Engine 6 has no UART firmware at hand-off | Stage 2 protocol field is not 2 | Direct read | Stop and replan (engine firmware loading from `qupfw`) |
+| Pins not routed at hand-off | Stage 2 shows another function | Direct read | Fixed pin writes with stock's values in the profile |
+| Chip silent after the power byte | Stage 4 no version event | CTS/RX levels before and after; loopback already proved the UART | In order, one change per boot: add `rfclka2` (word already in `wlan.rs`), then S5A 2040 mV (stock's value), then the 2400-baud byte timing |
+| Automatic RTS does not hold the chip off | Overrun counter non-zero in stage 5/6 | Counter is zero with a fast reader, non-zero with a slow one | Interrupt-driven receive into a kernel ring |
+| Baud switch races | Stage 5 no reply at the new rate | Fake reproduces by delaying the switch; on the phone, vary only the wait within Linux's 1-10 ms | Fix the order; never retry in the same boot |
+| IBS state lost | Commands time out after an idle gap | Count of `0xFE`/`0xFD` seen vs sent | Fix the state machine against the fake |
+| Rail word conflict with Wi-Fi | Ledger refuses the profile at boot | Kernel prints which word | One agreed L25A value (decision below) |
+| Scan output leaks private data | An address or name on screen | Review of the checker's print paths; frame check | Counts only; treat a leak as a failed run and delete the frame |
+| Controller state disturbs Android | Bluetooth fails under Android after a batch | Stage 0 check repeated | Reset and power-off byte before reboot; rails return at reset |
+
+Open questions for the task (all unconfirmed here): DFS state and bank rates of engine 6; wrapper
+hardware version and FIFO depth; pin state at hand-off; whether loopback drives the TX pin;
+whether `rfclka2` or S5A must be voted; what Android's `dumpsys` and log show; where stock keeps
+the phone's public address; whether the Wi-Fi firmware expects coexistence configuration.
+
+Decisions that are the user's:
+
+1. Switching Bluetooth off and on under Android in stage 0.
+2. The go-ahead for stage 7, the first transmission, and which device is the known peer.
+3. L25A at 3312 mV for both radios before stage 7 (recommended), with #2020.
+4. Whether Dross may later use the phone's factory Bluetooth address. This plan does not.
+5. What comes after: the LE keyboard, or nothing until a persistent session exists.
+
+## 11. Reference
+
+GENI UART registers (engine base `0x00898000`; v6.12 `qcom_geni_serial.c:27-66`, `geni-se.h`):
+
+| Offset | Name | Use |
+|---|---|---|
+| `0x40` | status | bit 0 main command active, bit 12 secondary active |
+| `0x48`, `0x4c` | main, secondary clock | bit 0 enable, bits 15:4 divider |
+| `0x68` | firmware revision | bits 15:8 protocol; UART is 2 |
+| `0x7c` | clock select | bits 2:0 DFS bank |
+| `0x22c` | loopback | 3 = RX/TX and CTS/RTS looped |
+| `0x25c` | TX config | bit 1 set = ignore CTS |
+| `0x268`, `0x28c` | TX, RX word length | 8 |
+| `0x26c` | TX stop bits | 0 = one |
+| `0x270` | TX length | bytes in this transmit command |
+| `0x294` | RX stale count | Linux: 160 bit times |
+| `0x2ac` | manual RTS | bit 31 manual, bit 1 not ready; 0 = automatic |
+| `0x600`, `0x630` | main, secondary command | opcode 1 in bits 31:27 = start TX, start RX |
+| `0x610`/`0x614`/`0x618` | main interrupt status/enable/clear | bit 0 done, bit 30 TX watermark |
+| `0x640`/`0x644`/`0x648` | secondary status/enable/clear | bit 25 overrun, 26 RX watermark, 27 RX last, 9-12 parity/break |
+| `0x700`, `0x780` | TX, RX FIFO | 4 bytes per word |
+| `0x800`, `0x804` | TX, RX FIFO status | RX: bits 24:0 words, bit 31 last, bits 30:28 valid bytes in last word |
+| `0x80c`, `0x810`, `0x814` | TX, RX, RTS watermarks | Linux: 2, 2, depth minus 2 |
+| `0x908` | line inputs | bit 1 CTS level, bit 0 RX level |
+| `0xe24`, `0xe28` | hardware parameters | bits 21:16 FIFO depth (TX, RX) |
+
+Clock (GCC base `0x00100000`; v6.12 `gcc-sdm845.c`, `clk-rcg2.c:52-57`): vote `0x5200c` bits 6,
+7, 16; halts `0x17004`, `0x17008`, `0x17750`; rate generator `0x17754`; DFS control `+0x14` (bit
+0 on, bits 4:1 current level); banks `+0x1c`, `+0x5c`, `+0x9c`, each `+4 x level`. Dividers at 32
+clocks per bit: 2400 = 7.3728 MHz / 96; 115200 = 7.3728 MHz / 2; 3.2 M = 102.4 MHz / 1.
+
+Qualcomm vendor protocol (v6.12 `btqca.h`):
+
+| Item | Value |
+|---|---|
+| Power on, power off byte | `0xFC`, `0xC0` |
+| Vendor command opcode | `0xFC00`; first byte `0x19` version, `0x1E` segment |
+| Version reply | vendor event, bytes `00 02`, then product u32, patch u16, ROM u16, SoC id u32 |
+| Segment reply | vendor event, bytes `00 04`, result u8 |
+| Baud command | opcode `0xFC48`, one byte: 0 = 115200, 10 = 921600, 14 = 3 M, 17 = 3.2 M |
+| Baud reply type | `0x92` |
+| Segment size | at most 243 bytes |
+| Configuration tags | 2 address, 17 HCI transport (byte 0 bit 7 IBS, byte 2 baud), 27 deep sleep |
+| Pre-shutdown command | `0xFC08` |
+| IBS bytes | `0xFE` sleep, `0xFD` wake, `0xFC` wake acknowledged (`hci_qca.c:44-46`) |
+
+HCI, L2CAP and ATT values used (v6.12 `include/net/bluetooth/hci.h`, `l2cap.h`; BlueZ 5.79
+`src/shared/att-types.h`): packet types 1 command, 2 ACL, 4 event. Commands: Reset `0x0c03`,
+Set_Event_Mask `0x0c01`, Read_Local_Version `0x1001`, Read_Buffer_Size `0x1005`, Read_BD_ADDR
+`0x1009`, Disconnect `0x0406`, LE_Set_Event_Mask `0x2001`, LE_Read_Buffer_Size `0x2002`,
+LE_Set_Random_Address `0x2005`, LE_Set_Scan_Parameters `0x200b` (type 0 passive),
+LE_Set_Scan_Enable `0x200c`, LE_Create_Connection `0x200d`, LE_Create_Connection_Cancel `0x200e`.
+Events: `0x05` disconnect complete, `0x0e` command complete, `0x0f` command status, `0x10`
+hardware error, `0x13` completed packets, `0x3e` LE meta (sub-event 1 connection complete, 2
+advertising report), `0xff` vendor. ATT channel 4; ATT opcodes 1 error, 2/3 MTU, 8/9 read by
+type, `0x0a`/`0x0b` read; default MTU 23.
+
+## 12. Sources
+
+- Linux v6.12 (`adc218676eef25575469234709c2d87185ca223a`),
+  `https://github.com/torvalds/linux/blob/v6.12/`: `drivers/bluetooth/hci_qca.c`, `btqca.c`,
+  `btqca.h`, `hci_ldisc.c`; `drivers/tty/serial/qcom_geni_serial.c`;
+  `drivers/soc/qcom/qcom-geni-se.c`; `include/linux/soc/qcom/geni-se.h`;
+  `drivers/clk/qcom/gcc-sdm845.c`, `clk-rcg2.c`; `arch/arm64/boot/dts/qcom/sdm845.dtsi`,
+  `sdm845-oneplus-common.dtsi`; `Documentation/devicetree/bindings/net/bluetooth/
+  qualcomm-bluetooth.yaml`; `include/net/bluetooth/hci.h`, `l2cap.h`.
+- Linux mainline `drivers/tty/serial/qcom_geni_serial.c` at
+  `4dd10fbbeb9c33709edc89916e19c03c780a0751` (clock-select write in `geni_serial_set_rate`).
+- OnePlus R11, `https://github.com/OnePlusOSS/android_kernel_oneplus_sdm845/blob/
+  1f584f0fefc7a67853f95b00880847a0d4302d1c/`: `drivers/bluetooth/bluetooth-power.c`,
+  `drivers/tty/serial/msm_geni_serial.c`, `drivers/clk/qcom/clk-rcg2.c`, `gcc-sdm845.c`,
+  `drivers/pinctrl/qcom/pinctrl-sdm845-v2.c`, `arch/arm64/boot/dts/qcom/sdm845-mtp.dtsi`,
+  `sdm845-qupv3.dtsi`, `sdm845-pinctrl.dtsi`, `sdm845-v2.1-mtp-overlay.dts`.
+- BlueZ 5.79 (`0066a27a43f1`), `src/shared/att-types.h`. `embassy-rs/trouble` at `042bd1c3bdc5`
+  (README only).
+- Local: `results/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb`, `mainline-input.dtb`;
+  `android-dload-node-search.log`; `wlan-modeon-1/observations.json`;
+  `touch/ownership/geni-overlay-lineage-4.json`; `results/oneplus-6/boot-20261111/getprop.log`,
+  `partitions.log`, `stock-kernel-config.log` (`CONFIG_MSM_BT_POWER`, `CONFIG_BTFM_SLIM_WCN3990`,
+  no `CONFIG_BT_HCIUART`: stock drives the UART from a vendor user-space service);
+  `results/oneplus-6t/experiments/linux/upstream-master/sdm845-oneplus-common.dtsi`, `whence.txt`;
+  `results/oneplus-6t/research_notes/OnePlus 6T dross port proposal/linux_subsystem_support.md`.
+- In tree: `driver/qcom-geni/` (all), `driver/wcn3990/README.md`, `WLAN-PREREQUISITES.md`,
+  `tools/extract-ota.py`; `dross/user/qcom-platform/BROKER.md`, `src/wlan.rs`, `src/ledger.rs`,
+  `src/geni.rs`; `dross/kernel/src/platform/aarch64/qcom_power.rs`, `qcom_geni_power.rs`,
+  `qcom_touch.rs`, `qcom_speaker_probe.rs`; `dross/abi/src/lib.rs`; `dross/phone/WATCHDOG.md`,
+  `ENCHILADA.md`, `README.md`; `dross/user/wifi-control/PROTOCOL.md`.

@@ -1,0 +1,44 @@
+[
+  {
+    "path": "pd-mapper/pd-mapper.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/pd-mapper/5ecd2fe926aca7abfe40724177f63b942cff3947/pd-mapper.c",
+    "bytes": 11169,
+    "sha256": "23009bae3845b4bab62961e9952badd1d5421525cabf34769871c300c60fa620"
+  },
+  {
+    "path": "pd-mapper/servreg_loc.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/pd-mapper/5ecd2fe926aca7abfe40724177f63b942cff3947/servreg_loc.h",
+    "bytes": 1506,
+    "sha256": "cfb403be771f584cf39006e9a01802b6bdb1cb5995db796625061c45a1a8c1c3"
+  },
+  {
+    "path": "pd-mapper/servreg_loc.qmi",
+    "url": "https://raw.githubusercontent.com/linux-msm/pd-mapper/5ecd2fe926aca7abfe40724177f63b942cff3947/servreg_loc.qmi",
+    "bytes": 948,
+    "sha256": "c3fe6e32247094c8e4633f519181c61f83ad04cb0bfcab7edf907cfa075042a9"
+  },
+  {
+    "path": "pd-mapper/servreg_loc.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/pd-mapper/5ecd2fe926aca7abfe40724177f63b942cff3947/servreg_loc.c",
+    "bytes": 4190,
+    "sha256": "dbebcddc9a1aece4ea9fbe20cab199901d56b05748ca79b430a7c528229937a3"
+  },
+  {
+    "path": "qrtr/lib/qmi.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/lib/qmi.c",
+    "bytes": 27044,
+    "sha256": "dc5e608ed83348a1536b93877596a8bf4a32498e2b740d18f0f7b3a4951cf04b"
+  },
+  {
+    "path": "qrtr/include/libqrtr.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/include/libqrtr.h",
+    "bytes": 5324,
+    "sha256": "32c6fd7e26eaa70086d4af6fa3011ec227e130659125f813ffc51ac833deca1f"
+  },
+  {
+    "path": "qrtr/lib/qrtr.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/lib/qrtr.c",
+    "bytes": 5491,
+    "sha256": "e2aaa6829bb109c22f2b97c6eca8a1cbf6ff4d1c65d5283c83aa58bc89d91391"
+  }
+]

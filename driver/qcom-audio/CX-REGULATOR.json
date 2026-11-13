@@ -1,0 +1,45 @@
+{
+  "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+  "source": [
+    {
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/regulator/rpmh-regulator.c",
+      "bytes": 61385,
+      "sha256": "d8045626d0b0fd9ff52c1c7a66774353394eb97007d7756f167dacf394601eb4",
+      "path": "drivers/regulator/rpmh-regulator.c"
+    },
+    {
+      "path": "include/dt-bindings/regulator/qcom,rpmh-regulator.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/dt-bindings/regulator/qcom,rpmh-regulator.h",
+      "bytes": 3353,
+      "sha256": "1c1f877c7a377d5b97d8c47a46cce42dbc17f9a4143be3c73984696d5396374e"
+    },
+    {
+      "path": "drivers/regulator/helpers.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/regulator/helpers.c",
+      "bytes": 12728,
+      "sha256": "14a508c95ab7a309ba4edd31b8fa8fd42c07d4db9faf69edc949eaa608472e12"
+    }
+  ],
+  "board": {
+    "stock_dtb_sha256": "85e72b784f1089296c7b5ae3b1125fdd11bc8fa7db710918d1e479c0819d32f9",
+    "ADSP_CX_phandle": 27,
+    "provider": "/soc/rpmh-regulator-cxlvl",
+    "compatible": "qcom,rpmh-arc-regulator",
+    "resource": "cx.lvl",
+    "consumer_proxy_level": 385
+  },
+  "capture": {
+    "evidence": "results/oneplus-6/port-20261111/adsp-inventory-2/console026.jpg",
+    "aux_u32_le": [
+      1048576,
+      4194352,
+      12583040,
+      25166080,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "scope": "Source and captured metadata only. No power vote or ADSP activation."
+}

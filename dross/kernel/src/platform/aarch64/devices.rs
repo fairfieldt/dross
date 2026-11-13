@@ -89,6 +89,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 }
 
 fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    super::qcom::resources(fdt, text, handles);
     usb_resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
     dcp_resources(fdt, text, handles);

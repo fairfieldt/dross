@@ -1,0 +1,58 @@
+{
+  "scope": "Source-only additional minimum PCM proof proposal. Does not authorize hardware, calibrations, pad/reset/amp operations or change current native driver.",
+  "supported_path": "Intentional R11 ULL no-processing PCM: ASM flags20000000/postproc10c68, ADM flags4000/nullCOPP10312/48k16. Original ASM no-cal branch returns0, ADM route skips calibration. No AFE SET_TOPOLOGY when missing, actual I2S config+start still requires ACK. No DSM module IDs/parameters, feedback capture or private R0 are needed for this bring-up path.",
+  "not_claimed": "Protected normal-volume/media playback, safe arbitrary duration or safe unknown speaker profile. R11 has no named quiet/short fallback policy; amplitude/duration are explicit native proof limits requiring root review.",
+  "tone_proposal": {
+    "sample_rate": 48000,
+    "bits": 16,
+    "channels": 2,
+    "samples_per_channel": 4800,
+    "duration_ms": 100,
+    "wave": "Identical L/R1kHz sine with integer samples, peak32 including fade envelope;10ms fade in/out within total100ms. All values precomputed ordinary CPU bytes and copied only to qualified private PCM memory. No unbounded loop/requeue.",
+    "peak_pcm_integer": 32,
+    "peak_dBFS": -60.205999132796244,
+    "max_bytes": 19200,
+    "amp_speaker_gain_code": 1,
+    "amp_speaker_gain_db": 3,
+    "amp_digital_gain_code": 0,
+    "amp_digital_gain_db": -16,
+    "reason": "Both gain controls are actual R11 documented controls at lowest nonmute gain; no invented DSM data or guessed boost change. Quiet level may be inaudible, which must remain an incomplete audible-proof result, not a false pass. No automatic escalation or retry.",
+    "startup": "Current reviewed controller/pad/reset/power/identity and muted configuration remain prerequisites; amplifier stays muted while DSP/PCM/ADM/AFE mapping and known silence are established. Fixed minimum controls require exact write/readback before one bounded unmute.",
+    "completion": "Require all matching WRITE_DONE receipts, then explicit GLOBAL bit0=0 and AMP SPK_EN bit0=0 exact readbacks; source-port/stream/clock stop and map ownership acknowledgments. Global-off alone is insufficient stop receipt."
+  },
+  "stock_mute_bug": "Actual original callback uses register address3a as AMP clear mask; compiled result Global0/Amp1. Do not copy that mask. Defined SPK_EN mask1 is used for actual unmute; native stop must explicitly clear1 and verify both0.",
+  "normal_oem_calibration": {
+    "actual_vendor_xml_ids": {
+      "audio_platform_info.xml": {
+        "SND_DEVICE_OUT_SPEAKER": 15,
+        "SND_DEVICE_OUT_SPEAKER_REVERSE": 15,
+        "SND_DEVICE_OUT_SPEAKER_PROTECTED": 124,
+        "SND_DEVICE_OUT_VOICE_SPEAKER_2_PROTECTED": 150,
+        "SND_DEVICE_OUT_VOICE_SPEAKER_2_PROTECTED_VBAT": 150,
+        "SND_DEVICE_IN_CAPTURE_VI_FEEDBACK_MONO_1": 151,
+        "SND_DEVICE_IN_CAPTURE_VI_FEEDBACK_MONO_2": 152
+      },
+      "audio_platform_info_i2s.xml": {
+        "SND_DEVICE_IN_SPEAKER_MIC": 8,
+        "SND_DEVICE_IN_VOICE_SPEAKER_MIC": 8,
+        "SND_DEVICE_OUT_SPEAKER": 10,
+        "SND_DEVICE_OUT_VOICE_SPEAKER": 10
+      }
+    },
+    "selection_unresolved": "Main declares speaker15/protected124, I2S file overrides speaker10. Do not choose based on filename alone; active vendor HAL loading and device mapping must be established. Main also prefers speaker24bit; it does not invalidate the explicit kernel ULL48k16 minimum.",
+    "public_assets": "Exact same OTA platform-assets/acdbdata has MTP/QRD Speaker_cal,General_cal,Global_cal,Codec_cal and adsp_avs_config; need validated ACDB record lookup for selected device/app/rate and actual AFE topology/audio-processing tables. Literal topology bytes or file names are not semantic record proof.",
+    "needed_records": "AFE_TOPOLOGY_CAL keyed to current AFE port/dev_acdb_id; audio COPP topology and common/volume data keyed to selected RX ACDB device/app/rate; DSM RX10001062 configuration and TX10001068 calibration if restoring protected pipeline. Do not substitute generic protected/WSA124 path for actual MAX.",
+    "private_r0": "R11 reads exactly4B /persist/spkr_calibration.bin for monoL; _r is for other/stereo mode. Validity is strict source RDC_MIN<word<RDC_MAX, with sentinelCACACACA handled separately by source. Android real persist mounts /mnt/vendor/persist. Native means would be a NEW fixed read-only persist view after actual GPT+GUID review and fixed-path/exact4B file read into private opaque RAM, no replay/payload logging/physical writes. Ordinary PhoneDisk does not currently grant persist, so no implicit access exists."
+  },
+  "evidence": {
+    "source_oracle": "speaker-fallback-original-c-oracle-1.json",
+    "initial_route": "speaker-route-audit-manifest-1.json",
+    "vendor_capture": "android-vendor-audio-platform-1.json",
+    "vendor_fixture_sha256": {
+      "audio_platform_info.xml": "1007c1433bc0f81c76b04a675162247fcbfa8468eae293bd75ac291df1bb232b",
+      "audio_platform_info_i2s.xml": "a8bfd18234aa2364a4da366544c3ea74cd04352a09fb4e4dfc9d0eabee395c7f"
+    },
+    "fixture_copy": "audio/vendor-platform-config-1/{audio_platform_info.xml,audio_platform_info_i2s.xml}"
+  },
+  "hardware_operations": 0
+}
