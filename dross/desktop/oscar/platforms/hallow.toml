@@ -3,6 +3,16 @@
 # options; {NAME} is filled from them.
 arch = "aarch64"
 
+# The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
+# machine (user/apple-agxd/RESTART.md); every client connects through its factory.
+[gpu]
+channels = ["channel agx"]
+driver-slot = "late"
+driver = ["service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]
+client = "@+agx=gpu"
+vulkan-driver = "vulkan-honeykrisp"
+session = "%windowd=native"
+
 [base]
 channels = [
     "channel sessiondone 2",
@@ -166,30 +176,12 @@ broker = "@camcheck=view/camcheck %rules/camcheck=camera:camera,camera/status:ca
 late = ["service camera-check @camcheck=view @camdenied=denied %run-from-start=2 {camera_check}"]
 
 # The sole AGX owner; native GPU programs get renderer connections, and the platform's Vulkan driver, through the launcher.
-[features.agx]
-channels = ["channel agx"]
-# A service, so a new build replaces it on the running machine (user/apple-agxd/RESTART.md).
-late = ["service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]
-launcher = "@+agx=gpu"
-
-[features.vulkan-driver]
-requires = ["agx"]
-launcher = "@module/vulkan-honeykrisp=vulkan-driver %vulkan-driver=vulkan-honeykrisp"
-
 # The renderer's correctness checks on this GPU, before any compositor uses it.
 [features.vkcheck]
-requires = ["agx"]
 late = ["native-check oscar-vkcheck 0 @+agx=gpu"]
 
 [features.vkcheck-driver]
 add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
-
-[features.windowd-gpu]
-requires = ["agx"]
-session = "@module/oscar-windowd-gpu=module/oscar-windowd-gpu @+agx=gpu %windowd=native"
-
-[features.windowd-gpu-driver]
-session = "@module/vulkan-honeykrisp=vulkan-driver"
 
 [features.quake-demo]
 launcher = "%demo={quake_demo}"

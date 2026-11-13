@@ -34,6 +34,15 @@ WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 
 LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+# The graph's own features, which a platform describes rather than spells out:
+#   gpu: the platform's GPU driver, and a connection to it for the launcher;
+#   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
+#   vulkan-driver: the platform's Vulkan driver module goes to the GPU's clients.
+GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver'}
+# A platform's [gpu]: `driver` lines (in `driver-slot`, drivers by default; {serve} is every client's `serve` words),
+# `channels`, a client's words (`client`, `channel`, `serve`; {client} is session or launcher), the Vulkan driver
+# module's name, and words for a GPU `session` and `launcher`.
+GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
 
 
 def fonts():
@@ -66,7 +75,8 @@ def platform_data(name):
     if not path.is_file():
         raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
     data = tomllib.loads(path.read_text())
-    unknown = set(data) - {'arch', 'base', 'features', 'writable'}
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu'}
+    unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
     for group in [data.get('base', {}), *data.get('features', {}).values()]:
         unknown |= set(group) - KEYS
     if unknown:
@@ -74,8 +84,35 @@ def platform_data(name):
     return data
 
 
-def groups(data, features):
-    """The base group and the enabled feature groups, with those they require, in the order the file lists them."""
+def gpu_group(data, features, values):
+    """The graph's GPU feature as a group: the platform's driver and a connection to it for each client."""
+    gpu = data.get('gpu')
+    if not gpu or 'gpu' not in features:
+        if features & GRAPH_FEATURES:
+            raise ValueError(f'{sorted(features & GRAPH_FEATURES)} need the platform\'s [gpu]')
+        return {}
+    clients = ['launcher', *(['session'] if 'gpu-session' in features else [])]
+    module = gpu.get('vulkan-driver') if 'vulkan-driver' in features else None
+    serve = ' '.join(gpu['serve'].format(client=c) for c in clients) if gpu.get('serve') else ''
+    driver = [line.format(serve=serve, **values) for line in gpu.get('driver', [])]
+    group = {'channels': [*gpu.get('channels', []), *([gpu['channel'].format(client=c) for c in clients] if gpu.get('channel') else [])],
+             gpu.get('driver-slot', 'drivers'): driver,
+             'launcher': joined(gpu['client'].format(client='launcher'), gpu.get('launcher', ''),
+                                f'@module/{module}=vulkan-driver %vulkan-driver={module}' if module else '')}
+    if 'gpu-session' in features:
+        group['session'] = joined('@module/oscar-windowd-gpu=module/oscar-windowd-gpu', gpu['client'].format(client='session'),
+                                  gpu.get('session', ''), f'@module/{module}=vulkan-driver' if module else '')
+    # Braces are the platform's own words here, already filled.
+    return {key: [line.replace('{', '{{').replace('}', '}}') for line in value] if isinstance(value, list)
+            else value.replace('{', '{{').replace('}', '}}') for key, value in group.items()}
+
+
+def groups(data, features, values=None):
+    """The base group, the graph's GPU feature and the enabled feature groups, with those they require, in the order
+    the file lists them."""
+    features = set(features)
+    gpu = gpu_group(data, features & GRAPH_FEATURES, values or {})
+    features -= GRAPH_FEATURES
     available = data.get('features', {})
     enabled, pending = set(), list(features)
     while pending:
@@ -85,7 +122,7 @@ def groups(data, features):
         if name not in enabled:
             enabled.add(name)
             pending += available[name].get('requires', [])
-    return [data.get('base', {})] + [group for name, group in available.items() if name in enabled]
+    return [data.get('base', {}), *([gpu] if gpu else [])] + [group for name, group in available.items() if name in enabled]
 
 
 def program(line):
@@ -152,8 +189,8 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
     data = platform_data(name)
-    selected = groups(data, features)
     values = dict(values or {})
+    selected = groups(data, features, values)
     shipped = app_catalog.platform(catalog or name, inputs)
     files, programs = FILES_ROOT, PROGRAMS_ROOT
     version = app_catalog.protocol_version()
