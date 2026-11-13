@@ -24,7 +24,9 @@
 //!   (qcom_geni::uart::Port::attach), receive running (started with
 //!   UART_PARAM_RFR_OPEN, as R11 and v6.12's SE DMA path), polled, no interrupt.
 //! - UART_LINE: one fixed line state, written with the read stopped and started
-//!   again after (R11 set_termios), so RTS follows the new state.
+//!   again after (R11 set_termios), so RTS follows the new state; the RCG
+//!   changes with the read stopped too, and the RX FIFO's bytes and error
+//!   status survive the change.
 //!   Boot2400NoFlow and Init115200* run the SE6 RCG at 7.3728 MHz (dividers
 //!   96 and 2), Run3200000Flow at 102.4 MHz (divider 1), 32 clocks per bit;
 //!   the RCG is written only when the rate
@@ -698,12 +700,12 @@ fn with_port<T>(
 
 /// UART_LINE: state 0 Boot2400NoFlow, 1 Init115200NoFlow, 2 Init115200Flow,
 /// 3 Run3200000Flow; loopback 0 or 1 (SE_UART_LOOPBACK_CFG, RX from TX and
-/// CTS from RTS). Programs the SE6 RCG first when the line needs the other
-/// rate, then the engine (qcom_geni_serial_set_termios order: rate, then the
-/// divider), with the read stopped (cancel, else abort, each bounded by
-/// POLLS) and started again with RFR_OPEN after the line words, as R11
-/// set_termios (msm_geni_serial.c:1969, :2067-2068); a read that stops for
-/// neither poisons the port. Refused while a transmit command runs, so a
+/// CTS from RTS). In R11 set_termios's order (msm_geni_serial.c:1969-2068):
+/// the read stopped (cancel, else abort, each bounded by POLLS; what the RX
+/// FIFO held is kept for UART_RECV), the SE6 RCG programmed when the line
+/// needs the other rate, the line words, and the read started again with
+/// RFR_OPEN; a read that stops for neither poisons the port. The RCG line is
+/// printed after the line change, so the console does not delay it. Refused while a transmit command runs, so a
 /// change never cuts a byte; words a cancel left in the TX FIFO do not leave
 /// without a command and do not refuse it. Turning loopback off first ends an unfinished
 /// transmit (flush): those bytes were for the internal loop and must not
@@ -741,18 +743,14 @@ pub(crate) fn line(
         if !tx.idle {
             return Err(refused(CALL, Error::Busy, format_args!("{}", TxReport::read(p))));
         }
+        let mut programmed = None;
         if p.rate != Some(row.hz) {
+            if let Err(e) = p.port.stop_read(POLLS) {
+                return Err(refused(CALL, geni_error(e), format_args!("read not stopped ({e:?}); {}", TxReport::read(p))));
+            }
             p.rate = None;
             match common::bt::program_rate(&mut Se6Rcg, row) {
-                Ok(r) => crate::println!(
-                    "bt-uart: RCG {} MHz: cmd={:x} cfg={:x} m={:x} n={:x} d={:x}, root on",
-                    Mhz(row.hz.into()),
-                    r.command,
-                    r.configuration,
-                    r.m,
-                    r.n,
-                    r.d
-                ),
+                Ok(r) => programmed = Some(r),
                 Err(e) => {
                     p.broken = true;
                     crate::println!("bt-uart: RCG {} MHz refused {e:?}: {:x?}", Mhz(row.hz.into()), Rcg::read(&Se6Rcg));
@@ -767,7 +765,19 @@ pub(crate) fn line(
             }
             p.loopback = loopback == 1;
         }
-        if let Err(e) = p.port.set_line(line, row.hz, p.oversampling, POLLS) {
+        let r = p.port.set_line(line, row.hz, p.oversampling, POLLS);
+        if let Some(r) = programmed {
+            crate::println!(
+                "bt-uart: RCG {} MHz: cmd={:x} cfg={:x} m={:x} n={:x} d={:x}, root on",
+                Mhz(row.hz.into()),
+                r.command,
+                r.configuration,
+                r.m,
+                r.n,
+                r.d
+            );
+        }
+        if let Err(e) = r {
             return Err(refused(CALL, geni_error(e), format_args!("line {state} ({e:?}); {}", TxReport::read(p))));
         }
         Ok(u64::from(divider))
