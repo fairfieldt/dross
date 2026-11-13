@@ -91,7 +91,7 @@ class Catalog(unittest.TestCase):
                 self.assertGreaterEqual(len(row), 6, row)
                 self.assertIn(row[2], ('native', 'linux'))
                 self.assertRegex(row[3], r'^\d+x\d+$')
-                self.assertTrue(row[4] == '-' or set(row[4].split(',')) <= set(app_catalog.REACH), row)
+                self.assertTrue(row[4] == '-' or {w.split(':')[0] for w in row[4].split(',')} <= set(app_catalog.REACH), row)
             self.assertNotIn(' oscar-tray ', app_catalog.apps_conf(name).decode())
 
     def test_quake_is_one_engine_with_recorded_stand_ins(self):
@@ -161,6 +161,51 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
     def test_ship_table_is_the_catalog(self):
         import ship
         self.assertEqual(set(ship.PROGRAMS), app_catalog.platform('indite').programs - {'oscar-browser-window'})
+
+
+# What may still read data outside the file service. Remove a name when its app moves; never add one.
+TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
+
+
+class Data(unittest.TestCase):
+    def test_transitional_only_shrinks(self):
+        self.assertLessEqual(set(app_catalog.load().get('transitional', {})), TRANSITIONAL)
+
+    def test_memory_grants_must_be_transitional(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['notepad']['grants'] = {'x': {'module': 'webb3-ca', 'file': 'desktop/webb3/ca/roots.pem'}}
+        self.assertTrue(any('transitional' in p for p in app_catalog.validate(catalog)))
+
+    def test_data_goes_to_the_apps_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            quake = Path(directory) / 'player/id1'
+            quake.mkdir(parents=True)
+            (quake / 'pak0.pak').write_bytes(b'PACK')
+            files = Path(directory) / 'home'
+            catalog = copy.deepcopy(app_catalog.load())
+            catalog['apps']['doom']['data']['from'] = 'desktop/tools/app_catalog.py'
+            written = app_catalog.install_data('aarch64', files, {'quake-data': quake}, catalog)
+            self.assertEqual((files / 'Quake/id1/pak0.pak').read_bytes(), b'PACK')
+            self.assertIn('Quake/id1/pak0.pak', written)
+            self.assertTrue((files / 'Doom/freedoom1.wad').is_file())
+            # Without the player's data, Quake's folder is left for them to fill.
+            other = Path(directory) / 'other'
+            app_catalog.install_data('aarch64', other, {}, catalog)
+            self.assertFalse((other / 'Quake').exists())
+
+    def test_folder_reach_names_the_data_folder(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['quake']['reach'] = ['audio', 'folder']
+        self.assertEqual(app_catalog.validate(catalog), [])
+        line = app_catalog.apps_conf('deck', catalog=catalog).decode()
+        self.assertIn('quake oscar-quake linux 960x600 audio,folder:Quake Quake\n', line)
+        catalog['apps']['quake']['reach'] = ['files', 'folder']
+        self.assertTrue(app_catalog.validate(catalog))
+
+    def test_bad_data(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['quake']['data'] = {'folder': 'quake', 'from': 'quake-data', 'into': '../x'}
+        self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)))
 
 
 class Grants(unittest.TestCase):

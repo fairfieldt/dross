@@ -19,6 +19,36 @@ whose needs a platform lacks, or that a platform doesn't ship for any other reas
 with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
 until the reason is gone. Remove the exception when the reason is gone.
 
+## App data
+
+Apps get their data only through Dross's file service, as the launcher grants it. Each app's data is a folder of its own
+at the root of the user's files, named in its catalog entry (`data`): Quake's is `Quake`, with the player's paks in
+`Quake/id1`, and its saves and settings land there too. Doom's is `Doom`. No app reads data from boot-image Memory or
+from a platform's own mounts.
+
+The data goes in the same way everywhere:
+
+- Where a builder makes the user's files, it installs every app's folder (`app_catalog.install_data`): the x86 data
+  volume's `home/` (`deck`, `indite` with `--data`), and the AArch64 QEMU disk's `home/` (`aarch64`, made once per
+  output directory).
+- Where the user's files live outside any image (hallow's USB disk, the Unmatched's NVMe home), copy the folder there
+  once. Over SSH it is `FILES/Quake/id1/`, where FILES is the launcher's `%source-path` in the image's init.conf (for
+  example `/disk/dross-m2/home` on hallow). An app whose folder is empty says what to put there.
+
+A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
+
+These still read data another way, under `[transitional]` in the catalog. The list may only shrink:
+
+| What | How it reads data now |
+| --- | --- |
+| Quake | `%quake`: `/root/quake` in the RAM root, `/data/quake` on x86. Task #2056 moves it to `Quake/`. |
+| Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
+| Doom | The IWAD at `/freedoom1.wad` in the Linux root |
+| Scrawl | Its word list as boot-image Memory |
+| webb3, Lichess | Their CA roots as boot-image Memory |
+| Browser | Its CA roots and fonts as checked boot-image Memory |
+| Every app | The system fonts, from the launcher as boot-image Memory |
+
 ## What each platform ships
 
 From `tools/app_catalog.py table`. The platforms are `cargo xtask image`'s: `deck` (Steam Deck), `indite` (Mac Pro

@@ -4,6 +4,12 @@
 # The launcher's list (`apps.conf`) in each image is generated from it, and `cargo xtask image` fails an image that
 # lacks an app here without a recorded reason, or carries one that isn't here (app_catalog.py check).
 #
+# Apps get their data only through Dross's own file service, as the launcher grants it: each app's data is a folder of
+# its own at the root of the user's files (`Quake/id1/pak0.pak`), installed the same way on every platform by the
+# image builder that makes the user's files, or by a one-time copy where they live outside any image. No app reads
+# data from boot-image Memory or from a platform's own mounts. What still does is listed under [transitional], which
+# may only shrink (tools/test_app_catalog.py).
+#
 # [apps.ID]   ID is what the user types in the launcher.
 #   name      what the launcher shows
 #   program   the program's module, /oscar/bin/VERSION/PROGRAM
@@ -13,8 +19,9 @@
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
-#   data      data it reads, and where it comes from
-#   grants    files only it gets, as grant/PROGRAM/NAME: NAME = { module = boot module or root file name, file = source }
+#   data      its folder in the user's files: { folder = NAME, from = SOURCE, into = PATH in the folder }. SOURCE is a
+#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data)
+#   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
 #   values    launcher values it needs, given to the launcher on every platform
 #   listed    false for a desktop part the launcher starts itself rather than lists
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
@@ -110,7 +117,7 @@ program = "oscar-doom"
 runs = "linux"
 size = "640x400"
 reach = []
-data = { iwad = "Freedoom's freedoom1.wad, in the image" }
+data = { folder = "Doom", from = "desktop/target/freedoom/freedoom1.wad", into = "freedoom1.wad" }
 
 [apps.quake]
 name = "Quake"
@@ -120,7 +127,7 @@ size = "960x600"
 reach = ["audio"]
 needs = ["vulkan"]
 uses = { gpu = "renders on the CPU through lavapipe", audio = "plays silent" }
-data = { pak = "the player's id1/pak0.pak, from --quake-data" }
+data = { folder = "Quake", from = "quake-data", into = "id1" }
 # On AArch64 the same engine is a native program on dross-native-vulkan (Honeykrisp), with the pak files granted
 # read-only as grant/oscar-quake/quake/id1/PAK (task #2056). x86 runs it as a Linux program on RADV through gpud until
 # the native build (static RADV, dross-native-mesa) replaces it there too; then `runs` becomes native for all and this
@@ -137,7 +144,7 @@ helpers = ["oscar-quake-wgpu", "oscar-quakeserver"]
 needs = ["gpu"]
 # RISC-V renders through the remote wgpu service on r600's GLES.
 on.riscv64 = { helpers = ["oscar-quake-wgpu", "oscar-quakeserver", "oscar-wgpu-service"] }
-data = { pak = "the player's id1/pak0.pak, from --quake-data" }
+data = { folder = "Quake", from = "quake-data", into = "id1" }
 
 [apps.browser]
 name = "Browser"
@@ -148,7 +155,7 @@ reach = ["gpu"]
 helpers = ["oscar-native-supervisor"]
 needs = ["network"]
 uses = { gpu = "renders on the CPU" }
-data = { tls-roots = "the CA roots PEM, from --browser-roots" }
+# Its CA roots come from --browser-roots as checked Memory: transitional.
 
 [apps.tray]
 name = "Tray"
@@ -157,6 +164,17 @@ runs = "native"
 listed = false
 uses = { network = "shows no network icon", audio = "shows no volume", files = "uses the default time zone" }
 
+
+# What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
+[transitional]
+scrawl = "Its word list is a boot-image Memory grant (file/en-words.txt); it moves to a read-only resource service."
+webb3 = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
+lichess = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
+browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
+doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
+quake = "Quake reads %quake (/root/quake in the RAM root, /data/quake on x86's data volume); task #2056 moves it to its Quake folder."
+quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
+fonts = "The launcher gives every app the system fonts as boot-image Memory (file/NAME)."
 
 # Programs a platform ships in an app's place, recorded in that platform's exception.
 [substitutes.oscar-quakegl]

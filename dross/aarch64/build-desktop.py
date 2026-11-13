@@ -211,6 +211,8 @@ reboot
     if not disk.exists():
         tree = out / 'initial-data'
         (tree / 'home').mkdir(parents=True, exist_ok=True)
+        # Each app's data, in its folder of the user's files (desktop/APPS.md).
+        app_catalog.install_data(args.platform, tree / 'home', {'quake-data': quake})
         if display:
             shutil.copytree(ROOT.parent, tree / 'home/src',
                 ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))

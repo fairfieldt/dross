@@ -589,7 +589,7 @@ def main(profile="deck"):
                                           musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
-                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi)
+                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi, platform=profile)
         if args.pi is not None:
             shutil.copyfile(args.pi.path, OUT / 'pi-runtime-data.tar')
             if pi_runtime.digest(OUT / 'pi-runtime-data.tar') != args.pi.sha256:

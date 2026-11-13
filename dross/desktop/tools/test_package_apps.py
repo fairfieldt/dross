@@ -37,8 +37,10 @@ class RuntimeLoaderTest(unittest.TestCase):
             selected.write_bytes(b'exact image loader')
             loader.symlink_to(selected.name)
             with patch.object(package_apps, 'ROOT', root), \
-                 patch.object(ship, 'TOOLS', ['tools.tar']):
+                 patch.object(ship, 'TOOLS', ['tools.tar']), \
+                 patch.object(package_apps.app_catalog, 'install_data') as install:
                 tree = package_apps.data_tree(root / 'prepared', tools=True, musl_libc=loader)
+            install.assert_called_once_with('deck', tree / 'home', {})
             libc = tree / 'tools/usr/lib/libc.so'
             self.assertTrue(libc.is_symlink())
             self.assertEqual(libc.resolve(strict=True), (tree / 'tools/lib' / loader.name).resolve())

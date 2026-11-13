@@ -24,7 +24,10 @@ DESKTOP = Path(__file__).resolve().parents[1]
 DROSS = DESKTOP.parent
 CATALOG = DESKTOP / 'oscar/catalog.toml'
 ARCHES = ('x86_64', 'aarch64', 'riscv64')
-REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio')
+# `folder` is the app's own data folder, written `folder:NAME` with NAME its data folder (a launcher from task #2056).
+REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'audio', 'folder')
+# Build inputs app data can come from: the player's own Quake id1 directory.
+DATA_INPUTS = ('quake-data',)
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
@@ -51,9 +54,11 @@ class Entry:
     helpers: tuple
     listed: bool = True
     substitute_for: str | None = None
+    folder: str | None = None
 
     def line(self):
-        return f"{self.id} {self.program} {self.runs} {self.size} {','.join(self.reach) or '-'} {self.name}"
+        reach = ','.join(f'folder:{self.folder}' if word == 'folder' else word for word in self.reach)
+        return f"{self.id} {self.program} {self.runs} {self.size} {reach or '-'} {self.name}"
 
 
 @dataclass
@@ -144,8 +149,22 @@ def validate(catalog):
         for key, value in spec.get('values', {}).items():
             if not re.fullmatch(r'[a-z0-9-]+', key) or not isinstance(value, str) or not value or ' ' in value:
                 problems.append(f'{app}: value {key} needs a plain name and a value without spaces')
+        data = spec.get('data')
+        if data is not None:
+            if (set(data) != {'folder', 'from', 'into'} or not re.fullmatch(r'[A-Z][A-Za-z0-9 ]*', data['folder'])
+                    or data['into'].startswith('/') or '..' in data['into'].split('/')
+                    or not (data['from'] in DATA_INPUTS or (DROSS / data['from']).exists() or data['from'].startswith('desktop/target/'))):
+                problems.append(f'{app}: data is {{ folder = Name, from = a repository path or {", ".join(DATA_INPUTS)}, into = a relative path }}')
+        for reach in [spec.get('reach', []), *[o.get('reach', []) for o in spec.get('on', {}).values()]]:
+            if 'folder' in reach and ('files' in reach or not data):
+                problems.append(f'{app}: folder is its data folder, and goes without files')
+        if spec.get('grants') and app not in catalog.get('transitional', {}):
+            problems.append(f'{app}: boot-image Memory grants are transitional; record why under [transitional]')
         if not spec.get('listed', True) and app != 'tray':
             problems.append(f'{app}: only desktop parts are unlisted')
+    for name, reason in catalog.get('transitional', {}).items():
+        if (name not in apps and name != 'fonts') or not isinstance(reason, str) or len(reason) < 20:
+            problems.append(f'transitional {name}: an app (or fonts) and why')
     for name, spec in substitutes.items():
         if name in programs or spec.get('runs') not in ('native', 'linux') or not isinstance(spec.get('size'), str):
             problems.append(f'substitute {name}: needs runs and size, and must not be a catalog program')
@@ -200,7 +219,8 @@ def platform(name, inputs=(), catalog=None):
         else:
             entry = Entry(app, app_spec['name'], app_spec['program'], override.get('runs', app_spec['runs']),
                           app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
-                          tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True))
+                          tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True),
+                          folder=app_spec.get('data', {}).get('folder'))
         result.entries.append(entry)
         if not exception:
             for grant_name, grant in app_spec.get('grants', {}).items():
@@ -212,6 +232,33 @@ def platform(name, inputs=(), catalog=None):
 def load_grant_files():
     """{module: source file} of every app's grants, on any platform."""
     return {grant['module']: DROSS / grant['file'] for spec in load()['apps'].values() for grant in spec.get('grants', {}).values()}
+
+
+def install_data(name, files, inputs, catalog=None):
+    """Installs the data of every app `name` ships into `files`, the root of the user's files on a disk a builder makes:
+    each into its folder (`Quake/id1/pak0.pak`). `inputs` maps a DATA_INPUTS name to its directory; data from an input
+    not given is left out. Returns the paths written, relative to `files`."""
+    import shutil
+    catalog = catalog or load()
+    written = []
+    done = set()
+    for entry in platform(name, catalog=catalog).entries:
+        data = catalog['apps'][entry.id].get('data')
+        if not data or (data['folder'], data['into']) in done:
+            continue
+        done.add((data['folder'], data['into']))
+        source = inputs.get(data['from']) if data['from'] in DATA_INPUTS else DROSS / data['from']
+        if source is None:
+            continue
+        source, target = Path(source), Path(files) / data['folder'] / data['into']
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, target, dirs_exist_ok=True)
+            written += [str(p.relative_to(files)) for p in sorted(target.rglob('*')) if p.is_file()]
+        else:
+            shutil.copy2(source, target)
+            written.append(str(target.relative_to(files)))
+    return written
 
 
 def apps_conf(name, inputs=(), catalog=None):

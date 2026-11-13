@@ -41,8 +41,9 @@ def build(out, source_sha, *, musl_libc=None, platform='deck'):
     return programs
 
 
-def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None):
-    """A regenerable initial ext4 tree; the caller decides how and where to install it."""
+def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None, platform='deck'):
+    """A regenerable initial ext4 tree; the caller decides how and where to install it. Each app's data goes in its
+    folder of the user's files, home/ (desktop/APPS.md)."""
     loader = None
     if tools:
         if musl_libc is None:
@@ -60,6 +61,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
         if not (quake / 'id1/pak0.pak').is_file():
             raise ValueError('Quake data must contain id1/pak0.pak')
         shutil.copytree(quake, tree / 'quake')
+    app_catalog.install_data(platform, tree / 'home', {'quake-data': quake / 'id1'} if quake else {})
     if source:
         shutil.copytree(source, tree / 'src', dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))
