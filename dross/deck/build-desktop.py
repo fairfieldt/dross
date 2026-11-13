@@ -15,6 +15,7 @@ import sys
 from build import ROOT, package, run, boot_return_policy
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import app_catalog
 import package_apps
 import x86_tools
 import pi_runtime
@@ -146,7 +147,7 @@ def add_full_check_files(args, files):
         return
     native = ROOT / 'desktop/target/x86_64-unknown-none/release'
     files.update(args.programs)
-    files['apps.conf'] = (ROOT / 'desktop/oscar/apps.conf').read_bytes()
+    files['apps.conf'] = app_catalog.apps_conf(args.profile)
     files['oscar-launcher'] = (native / 'oscar-launcher').read_bytes()
     files['dross-quake-launcher-fixture'] = (ROOT / 'toolchain/launcher-fixture/target/x86_64-unknown-none/release/dross-quake-launcher-fixture').read_bytes()
 
@@ -247,8 +248,9 @@ def launcher_line(args, values):
     at = getattr(args, 'webb3_at', None)
     server = f'%server={args.address.ip}:8000 ' if (getattr(args, 'profile', None) == 'indite'
         and mac_trashcan_enabled(args)) else ''
+    shipped = app_catalog.platform(getattr(args, 'profile', 'deck'))
     return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
-            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca @/usr/share/dross/lichess-ca.pem=grant/oscar-lichess/ca '
+            f'{shipped.launcher_grants("@/usr/share/dross/apps/")} {shipped.launcher_values()} '
             f'%source-path={SOURCE_PATH} %iwad=/freedoom1.wad %quake=/data/quake %epoch=$boot-epoch '
             + f'%webb3={webb3} ' + (f'%webb3-at={at} ' if at else '')
             + (f'%proxy={proxy} ' if proxy else '') + server + values)
@@ -596,11 +598,11 @@ def main(profile="deck"):
         if profile == 'deck':
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
-        args.programs = package_apps.build(OUT, source_sha=args.source_sha,
+        args.programs = package_apps.build(OUT, source_sha=args.source_sha, platform=profile,
                                           musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
-                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi)
+                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi, platform=profile)
         if args.pi is not None:
             shutil.copyfile(args.pi.path, OUT / 'pi-runtime-data.tar')
             if pi_runtime.digest(OUT / 'pi-runtime-data.tar') != args.pi.sha256:
@@ -717,7 +719,7 @@ def stage(args, mesa, target):
         args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
     if not args.check or args.full_check:
         files['serviced'] = (binaries / 'serviced').read_bytes()
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
     files['dross.elf'] = (binaries / 'dross').read_bytes()
     files['gpud'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
@@ -776,7 +778,7 @@ def stage_mac(args, mesa, target):
     if bench:
         files['selftest-bench'] = (binaries / 'selftest').read_bytes()
         files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
         for name in FONTS:
@@ -790,7 +792,7 @@ def stage_mac(args, mesa, target):
             files[name] = (desktop / 'fonts' / name).read_bytes()
     else:
         files.update(args.programs)
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
     add_full_check_files(args, files)

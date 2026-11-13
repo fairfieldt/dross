@@ -11,6 +11,8 @@ extern crate alloc;
 pub mod age;
 pub mod api;
 pub mod external;
+// The toolbar's pictures (1.3).
+pub mod icons;
 pub mod model;
 // Threads and sockets: the host's for tests, dross's for the program.
 #[cfg(any(feature = "std", feature = "app"))]

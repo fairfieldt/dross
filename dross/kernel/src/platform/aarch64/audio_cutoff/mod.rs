@@ -140,7 +140,9 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 base: abi::NATIVE_MUTED_INIT_SCOPE,
                 size: 1,
             })),
-            rights::READ | rights::WRITE | rights::TRANSFER,
+            // DUPLICATE lets init keep the capsule and give each run of a
+            // restarted owner its own handle; only one lease is live at a time.
+            rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE,
         );
         producer
             .write(Message::new(

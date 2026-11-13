@@ -1,0 +1,318 @@
+# Dross's applications: one list for every platform.
+#
+# Each platform's image builder takes its app set from this file (desktop/tools/app_catalog.py); none keeps its own.
+# The launcher's list (`apps.conf`) in each image is generated from it, and `cargo xtask image` fails an image that
+# lacks an app here without a recorded reason, or carries one that isn't here (app_catalog.py check).
+#
+# Apps get their data only through Dross's own file service, as the launcher grants it: each app's data is a folder of
+# its own at the root of the user's files (`Quake/id1/pak0.pak`), installed the same way on every platform by the
+# image builder that makes the user's files, or by a one-time copy where they live outside any image. No app reads
+# data from boot-image Memory or from a platform's own mounts. What still does is listed under [transitional], which
+# may only shrink (tools/test_app_catalog.py).
+#
+# [apps.ID]   ID is what the user types in the launcher.
+#   name      what the launcher shows
+#   program   the program's module, /oscar/bin/VERSION/PROGRAM
+#   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
+#   size      the window the launcher asks for
+#   reach     what the launcher gives it: files, source, assets, network, datagram, gpu, linux, audio, location,
+#             microphone, camera, folder (its data folder)
+#   helpers   other programs it starts, which ship with it
+#   needs     capabilities it can't run without
+#   uses      capabilities it uses when the platform has them, and what it does without
+#   data      its folder in the user's files: { folder = NAME, from = SOURCE, into = PATH in the folder }. SOURCE is a
+#             file or directory in this repository, or `quake-data` for the player's own id1 directory (--quake-data)
+#   grants    transitional: files it gets as boot-image Memory, grant/PROGRAM/NAME: NAME = { module, file }
+#   values    launcher values it needs, given to the launcher on every platform
+#   listed    false for a desktop part that ships with the apps but isn't listed (the tray, which init runs as a service)
+#   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
+#
+# Capabilities: gpu (a hardware 3D GPU for programs), vulkan (a Vulkan driver for programs: hardware, or lavapipe on
+# the CPU), gl (OpenGL for Linux programs: hardware, or softpipe on the CPU), network, audio, files (a writable disk
+# for the user's files), camera, microphone, location (a GPS receiver's control), linux (the Linux compatibility layer
+# with a root: an app that runs as `linux` needs it, and a Linux helper ships only where it is).
+#
+# [platforms.NAME]   one per `cargo xtask image NAME` that has a desktop
+#   provides         the capabilities its image gives programs
+#   exceptions.ID    an app it doesn't ship as the catalog says, and why. `substitute` names what it ships in its
+#                    place until the reason is gone; `unless` names a build input that brings the app in.
+# Remove an exception as soon as its reason is gone: the check then requires the app.
+
+[apps.terminal]
+name = "Terminal"
+program = "oscar-term"
+runs = "linux"
+size = "760x500"
+reach = []
+
+[apps.notepad]
+name = "Notepad"
+program = "oscar-notepad"
+runs = "native"
+size = "560x420"
+reach = ["files"]
+uses = { files = "edits without saving" }
+
+[apps.scrawl]
+name = "Scrawl"
+program = "oscar-scrawl"
+runs = "native"
+size = "800x600"
+reach = ["files"]
+uses = { files = "edits without saving" }
+grants = { "file/en-words.txt" = { module = "en-words.txt", file = "desktop/scrawl/data/en-words.txt" } }
+
+[apps.recorder]
+name = "Recorder"
+program = "oscar-recorder"
+runs = "native"
+size = "320x132"
+reach = ["files", "microphone"]
+uses = { microphone = "says No microphone.", files = "keeps no recordings" }
+
+[apps.six]
+name = "Six"
+program = "oscar-six"
+runs = "native"
+size = "900x640"
+reach = ["source", "linux"]
+helpers = ["six-run"]
+uses = { files = "opens no project" }
+
+[apps.oscar-chat]
+name = "Oscar"
+program = "oscar-chat-gui"
+runs = "native"
+size = "520x400"
+reach = ["network"]
+uses = { network = "says it can't reach the server" }
+
+[apps.lichess]
+name = "Lichess"
+program = "oscar-lichess"
+runs = "native"
+size = "720x800"
+reach = ["network"]
+uses = { network = "says it can't reach lichess.org" }
+grants = { ca = { module = "lichess-ca", file = "desktop/lichess/ca/roots.pem" } }
+
+[apps.webb3]
+name = "webb3"
+program = "oscar-webb3"
+runs = "native"
+size = "960x680"
+reach = ["files", "network"]
+uses = { network = "says it can't reach the server", files = "keeps no drafts" }
+grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
+
+[apps.rag]
+name = "Rag"
+program = "oscar-rag"
+runs = "native"
+size = "960x680"
+reach = ["files", "network"]
+uses = { network = "says it can't reach the server (rd.tdf.sh is on the tailnet)", files = "keeps nothing between runs" }
+grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
+values = { rag = "rd.tdf.sh" }
+
+[apps.python]
+name = "Python"
+program = "oscar-python"
+runs = "native"
+size = "640x400"
+reach = ["files"]
+helpers = ["oscar-terminal"]
+uses = { files = "runs without saving" }
+
+[apps.controls]
+name = "Every Control"
+program = "oscar-controls"
+runs = "native"
+size = "640x520"
+reach = []
+
+[apps.gps]
+name = "GPS"
+program = "oscar-gps"
+runs = "native"
+size = "340x300"
+reach = ["location"]
+uses = { location = "says there is no receiver" }
+
+[apps.camera]
+name = "Camera"
+program = "oscar-camera-view"
+runs = "native"
+size = "640x400"
+reach = ["camera"]
+uses = { camera = "says there is no camera" }
+
+[apps.doom]
+name = "Doom"
+program = "oscar-doom"
+runs = "linux"
+size = "640x400"
+reach = []
+data = { folder = "Doom", from = "desktop/target/freedoom/freedoom1.wad", into = "freedoom1.wad" }
+
+[apps.quake]
+name = "Quake"
+program = "oscar-quake"
+runs = "linux"
+size = "960x600"
+reach = ["audio"]
+needs = ["vulkan"]
+uses = { gpu = "renders on the CPU through lavapipe", audio = "plays silent" }
+data = { folder = "Quake", from = "quake-data", into = "id1" }
+# On AArch64 the same engine is a native program on the platform's Vulkan driver module (Honeykrisp on hallow, task
+# #2056), with its data folder, Quake, from the user's files. x86 runs it as a Linux program on RADV through gpud until
+# the native build (static RADV, dross-native-mesa) replaces it there too; then `runs` becomes native for all and this
+# line goes.
+on.aarch64 = { runs = "native", reach = ["gpu", "audio", "folder"] }
+
+[apps.quake-wgpu]
+name = "Quake wgpu"
+program = "oscar-quake-session"
+runs = "native"
+size = "640x400"
+reach = ["assets", "datagram"]
+helpers = ["oscar-quake-wgpu", "oscar-quakeserver"]
+needs = ["gpu"]
+# RISC-V renders through the remote wgpu service on r600's GLES.
+on.riscv64 = { helpers = ["oscar-quake-wgpu", "oscar-quakeserver", "oscar-wgpu-service"] }
+data = { folder = "Quake", from = "quake-data", into = "id1" }
+
+[apps.browser]
+name = "Browser"
+program = "oscar-browser-window"
+runs = "native"
+size = "800x600"
+reach = ["gpu"]
+helpers = ["oscar-native-supervisor"]
+needs = ["network"]
+uses = { gpu = "renders on the CPU" }
+# Its CA roots come from --browser-roots as checked Memory: transitional.
+
+[apps.tray]
+name = "Tray"
+program = "oscar-tray"
+runs = "native"
+listed = false
+uses = { network = "shows no network icon", audio = "shows no volume", files = "uses the default time zone" }
+
+
+# What still reads data outside the file service, and why. Each goes when its app reads its folder instead.
+[transitional]
+scrawl = "Its word list is a boot-image Memory grant (file/en-words.txt); it moves to a read-only resource service."
+webb3 = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
+lichess = "Its CA roots are a boot-image Memory grant (ca); they move to a read-only resource service."
+rag = "Its CA roots (webb3's) are a boot-image Memory grant (ca); they move to a read-only resource service."
+browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
+doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
+quake = "Quake reads %quake (/root/quake in the RAM root, /data/quake on x86's data volume); task #2056 moves it to its Quake folder."
+quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
+fonts = "The launcher gives every app the system fonts as boot-image Memory (file/NAME)."
+
+# Programs a platform ships in an app's place, recorded in that platform's exception.
+[substitutes.oscar-quakegl]
+runs = "linux"
+size = "640x400"
+reach = ["audio"]
+
+[platforms.deck]
+arch = "x86_64"
+builder = "deck/build-desktop.py"
+provides = ["gpu", "vulkan", "network", "files", "linux"]
+
+[platforms.indite]
+arch = "x86_64"
+builder = "desktop/tools/build-mac-desktop.py"
+provides = ["gpu", "vulkan", "network", "files", "linux"]
+
+[platforms.five]
+arch = "riscv64"
+builder = "rv64/build-desktop.py"
+provides = ["gpu", "gl", "network", "files", "linux"]
+
+[platforms.aarch64]
+arch = "aarch64"
+builder = "aarch64/build-desktop.py"
+provides = ["gl", "network", "files", "linux"]
+
+[platforms.hallow]
+arch = "aarch64"
+builder = "aarch64/apple/desktop.py"
+provides = ["gpu", "vulkan", "gl", "network", "files", "linux", "audio", "microphone"]
+# Only in an image built with these options: without them there is no owner, and the app does without.
+when = { audio = "--audio", microphone = "--mic", gpu = "--agx", vulkan = "--agx" }
+
+# The OnePlus 6 and 6T touch shell (phone/shell_image.py) and its QEMU twin (aarch64/phone.py): not a cargo xtask
+# image. It carries native programs only, until the phone has a root to ship programs to.
+[platforms.phone]
+arch = "aarch64"
+builder = "phone/shell_image.py"
+image = "phone"
+provides = ["location"]
+
+
+# Quake: one engine, oscar-quake (vkQuake), on each platform's Vulkan. Until a platform has one, it runs QuakeSpasm.
+[platforms.five.exceptions.quake]
+substitute = "oscar-quakegl"
+reason = "No Vulkan here yet: Cedar (TeraScale 2) has no Vulkan driver, and the pinned RISC-V Mesa (desktop/gpu/build-mesa-rv64.sh) is built without LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL instead."
+
+[platforms.aarch64.exceptions.quake]
+substitute = "oscar-quakegl"
+reason = "No Vulkan here yet: the pinned AArch64 Mesa is built without LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe OpenGL instead."
+
+[platforms.hallow.exceptions.quake]
+unless = "agx"
+reason = "Native Quake renders on the AGX: every image with its owner (--agx; cargo xtask image hallow adds it with its GPU options) ships it. Hallow has no other Quake."
+
+# Quake wgpu: a second Quake renderer, through wgpu.
+[platforms.aarch64.exceptions.quake-wgpu]
+reason = "Needs a hardware GPU: QEMU virt and the OnePlus 6T desktop have none for programs."
+
+[platforms.hallow.exceptions.quake-wgpu]
+reason = "Its AGX path is built only for the native-GPU regression image (aarch64/apple/prepare-desktop-regression.py), not the desktop."
+
+# Browser: Servo, built outside the image because the build takes hours.
+[platforms.deck.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.indite.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.five.exceptions.browser]
+reason = "Servo is built only for AArch64 so far (desktop/browser/tools/build-m2.py)."
+
+[platforms.aarch64.exceptions.browser]
+unless = "browser"
+reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
+
+[platforms.hallow.exceptions.browser]
+unless = "browser"
+reason = "Servo is built outside the image (desktop/browser/tools/build-m2.py): pass --browser ELF --browser-roots PEM."
+
+[platforms.phone.exceptions.terminal]
+reason = "A Linux program: the phone image has no Linux root yet, only native programs."
+
+[platforms.phone.exceptions.doom]
+reason = "A Linux program: the phone image has no Linux root yet, only native programs."
+
+[platforms.phone.exceptions.quake]
+reason = "Needs Vulkan, and runs as a Linux program on x86; the phone image has neither yet."
+
+[platforms.phone.exceptions.quake-wgpu]
+reason = "Needs a GPU renderer for programs; the phone image has none yet (Adreno 630 work is separate)."
+
+[platforms.phone.exceptions.python]
+reason = "Its interpreter is built by user/python/build.py, which the phone image builders don't run yet."
+
+[platforms.phone.exceptions.browser]
+reason = "Servo is built outside the image, and the phone builders take no --browser input yet."
+
+[platforms.phone.exceptions.tray]
+reason = "The touch shell has its own status bar (oscar-phone-status) in the tray's place."
+
+[platforms.five.exceptions.tray]
+reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."

@@ -89,6 +89,10 @@ impl Target {
 pub struct Groups {
     /// Whether there's an account, which is what says whether Front page is a row.
     pub signed_in: bool,
+    /// The accounts qoi has, in the order the menu shows them, and which one it's using
+    /// (1.11). Nothing else reads these: the menu is what they're for.
+    pub accounts: Vec<String>,
+    pub current: Option<String>,
     /// What the account is subscribed to, in the order the pane shows them.
     pub subscribed: Vec<String>,
     /// `Other`: groups and people opened this session that aren't subscribed, in the
@@ -109,6 +113,28 @@ impl Groups {
         });
         subs.dedup();
         self.subscribed = subs;
+    }
+
+    /// What the account list says now (1.11). A list with nothing in it is what says
+    /// nobody is signed in, and it's also what switching to an account that isn't there
+    /// looks like from here.
+    pub fn set_accounts(&mut self, list: api::Accounts) {
+        self.signed_in = !list.names.is_empty();
+        self.accounts = list.names;
+        self.current = list.current;
+    }
+
+    /// Which account is the one in use, counted the way the menu counts them. Nothing
+    /// when the account being used isn't in the list, which is what an account that was
+    /// signed out of looks like (1.11).
+    pub fn chosen(&self) -> Option<usize> {
+        let at = self.current.as_ref()?;
+        self.accounts.iter().position(|name| name == at)
+    }
+
+    /// The name of the account the menu's line at `at` stands for.
+    pub fn account(&self, at: usize) -> Option<&str> {
+        self.accounts.get(at).map(String::as_str)
     }
 
     /// What the Subscribed heading is over. An account's subscriptions, and nothing at

@@ -1,0 +1,6 @@
+title = {{Camera}}
+preview = {{Camera preview}}
+starting = {{Starting the camera...}}
+none = {{No camera}}
+busy = {{Another program is using the camera}}
+stopped = {{The camera stopped}}
