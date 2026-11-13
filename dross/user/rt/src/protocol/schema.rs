@@ -90,6 +90,7 @@ pub const MAJOR_RESOLVER: u16 = 1;
 pub const PROTOCOL_RESOLVE_QUERY: u32 = 0x5152444f;
 pub const MAJOR_RESOLVE_QUERY: u16 = 1;
 pub const NETWORK_OPEN_DATAGRAM: u32 = 3;
+pub const NETWORK_LINKS: u32 = 4;
 pub const DATAGRAM_SOCKET_SEND_TO: u32 = 1;
 pub const DATAGRAM_SOCKET_RECEIVE: u32 = 2;
 pub const DATAGRAM_SOCKET_PEEK: u32 = 3;
@@ -120,12 +121,6 @@ pub const WIFI_CONTROL_SCAN: u32 = 2;
 pub const WIFI_CONTROL_JOIN: u32 = 3;
 pub const WIFI_CONTROL_DISCONNECT: u32 = 4;
 pub const WIFI_CONTROL_SET_RADIO: u32 = 5;
-/// Management only: save a network (SSID, security, passphrase) on the device.
-pub const WIFI_CONTROL_SAVE_NETWORK: u32 = 6;
-/// Saved networks without their secrets.
-pub const WIFI_CONTROL_LIST_NETWORKS: u32 = 7;
-/// Management only: remove a saved network.
-pub const WIFI_CONTROL_FORGET_NETWORK: u32 = 8;
 pub const PROTOCOL_POWER: u32 = 0x5257504f;
 pub const MAJOR_POWER: u16 = 1;
 pub const POWER_DESCRIBE: u32 = 0;
