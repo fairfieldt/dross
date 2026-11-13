@@ -1,7 +1,8 @@
 //! Version 2: continuous streams, mixing and system volume.
 //!
 //! A `stream` endpoint carries one application stream: STREAM_WRITE moves one
-//! Memory handle with up to one second of 48 kHz S16 LE stereo at byte 0; the
+//! Memory handle with up to one second of 48 kHz S16 LE stereo at byte 0 (the
+//! object must cover the page-rounded length, as for version 1 PLAY); the
 //! service copies it into the stream's queue and replies at once with the
 //! frames still queued. A write that would queue more than QUEUE_FRAMES is
 //! refused with ShouldWait and nothing is queued, so a client paces itself on

@@ -508,6 +508,7 @@ impl Owner {
         let mut last_deadline = deadline;
         let mut renewing = ready;
         let mut dvc = codec::DVC_MUTE;
+        let mut max_early = 0u64;
         let mut unmuted = false;
         let watch_until = |d: u64| d + 60_000_000;
         loop {
@@ -543,6 +544,21 @@ impl Owner {
                 };
                 let stats = sense::stats(samples);
                 let untouched = samples.iter().filter(|&&v| v == FILL).count();
+                // The sample clock may run slightly fast against the system clock:
+                // stamps are nominal 48 kHz boundaries, so never describe a
+                // capture as complete before its nominal end. Bounded; a larger
+                // drift needs the NCO trimmed and fails closed until then.
+                let nominal_end = sense::capture(anchor, k).1;
+                let early = nominal_end.saturating_sub(sys::clock());
+                if early > 30_000_000 {
+                    dross_rt::println!("audio-lease: sample clock {early} ns ahead of nominal at period {}; no renewal", k + 1);
+                    renewing = false;
+                    continue;
+                }
+                while sys::clock() < nominal_end {
+                    core::hint::spin_loop();
+                }
+                max_early = max_early.max(early);
                 let decision = client
                     .chunk(k * sense::FRAMES, samples, sys::clock())
                     .and_then(|()| client.prepare(&mut fifo, sys::clock()))
@@ -586,6 +602,9 @@ impl Owner {
                         service.writes,
                         service.mixer.volume
                     );
+                }
+                if k % LOG_EVERY == 0 {
+                    dross_rt::println!("audio-lease: period {k} sample clock ahead of nominal by up to {max_early} ns");
                 }
                 if verbose { dross_rt::println!(
                     "audio-lease: period {k} unmuted={unmuted} untouched={untouched} model={attenuation:?} model_ns={} gains={gain_values:x?} mask={gain_mask:#x} latches={:x?} sense={stats:?} margin={}ns",

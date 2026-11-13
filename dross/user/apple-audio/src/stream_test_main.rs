@@ -26,7 +26,8 @@ fn call(channel: &owned::Channel, request: Request, memory: Option<owned::Memory
 }
 fn chunk(phase: &mut usize) -> Option<owned::Memory> {
     let bytes = CHUNK as u64 * 4;
-    let memory = owned::Memory::create(bytes, vm::READ | vm::WRITE).ok()?;
+    // The service maps the page-rounded length, as the protocol requires.
+    let memory = owned::Memory::create(bytes.div_ceil(4096) * 4096, vm::READ | vm::WRITE).ok()?;
     let map = memory.map(0, bytes.div_ceil(4096) * 4096, vm::READ | vm::WRITE).ok()?;
     let mut frames = [[0i32; 4]; 64];
     apple_audio::speaker::tone(&mut frames, 0.1);
