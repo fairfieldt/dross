@@ -66,6 +66,12 @@ int dross_agx_call_rpc_body(const struct dross_agx_call *call,uint16_t op,const 
     assert(*reply_count<=capacity); return 0;
 }
 
+int dross_agx_call_import_host(const struct dross_agx_call *call,uint64_t address,uint64_t size,
+                             uint32_t flags,uint32_t vm,uint32_t *bo)
+{
+    int fd=fixture_fd(call); assert(fd==1024 && address==0x40000 && size==0x8000 && flags==2 && vm==23);
+    *bo=66; return 0;
+}
 /* Host fixture wrapper; production admits a real Rust File operation here. */
 int dross_agx_uapi_ioctl(int fd,uint32_t request,void *argument)
 {
@@ -92,6 +98,10 @@ int main(void)
     assert(!dross_agx_uapi_ioctl(1024,DRM_IOCTL_ASAHI_GEM_CREATE,&bo) && bo.handle==55 && bo.size==256ull<<20);
     struct drm_asahi_gem_mmap_offset offset={.handle=55};
     assert(!dross_agx_uapi_ioctl(1024,DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET,&offset) && offset.offset==1ull<<32);
+    struct dross_asahi_gem_import_host host={.addr=0x40000,.size=0x8000,.flags=2,.vm_id=23};
+    assert(!dross_agx_uapi_ioctl(1024,DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST,&host) && host.handle==66);
+    struct dross_asahi_gem_import_host partial={.addr=0x40000,.size=0x4001,.flags=2,.vm_id=23};
+    assert(dross_agx_uapi_ioctl(1024,DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST,&partial)==-EINVAL);
     struct drm_asahi_gem_bind_op binds[2]={
         {.flags=DRM_ASAHI_BIND_READ|DRM_ASAHI_BIND_WRITE,.handle=55,.offset=16384,.range=32768,.addr=0x200000000ull},
         {.flags=DRM_ASAHI_BIND_UNBIND,.range=32768,.addr=0x200008000ull}};

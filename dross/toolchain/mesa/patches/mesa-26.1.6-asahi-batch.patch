@@ -1,0 +1,21 @@
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -249,11 +249,17 @@
+  * on the CTS once lossless compression is enabled. This needs to be
+  * investigated before we can reenable this mechanism. We are likely missing a
+  * cache flush or barrier somewhere.
++ *
++ * Dross batches by default. Its GPU owner exposes a submission's render
++ * commands one at a time, each after the previous command has completed, and
++ * runs compute commands in ring order, which is the ordering separate
++ * submissions already get there. Batching removes one owner round trip per
++ * command without letting commands overlap where single submits did not.
+  */
+ static inline unsigned
+ max_commands_per_submit(struct hk_device *dev)
+ {
+-   return HK_PERF(dev, BATCH) ? 64 : 1;
++   return (DETECT_OS_DROSS || HK_PERF(dev, BATCH)) ? 64 : 1;
+ }
+ 
+ static VkResult

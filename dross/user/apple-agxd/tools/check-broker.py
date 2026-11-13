@@ -175,6 +175,7 @@ for name, markers in [
                     "agx rpc: exact authorized ordinary Memory, correlation, error/no-grant and failed-reply custody passed",
                     "agx rpc: finite backpressure timeout and atomic retry passed",
                     "agx rpc: cross-process >64KiB request survives sender alias mutation after snapshot",
+                    "agx rpc: BoImport carries one checked writable RAM Memory",
                     "agx rpc: native envelope PASS; no GPU/backend execution"]),
 ]:
     run(name + "-build", ["cargo", "build", *common, "--release", "--target", "aarch64-unknown-none", "--features", "native-fixture", "--bin", name])

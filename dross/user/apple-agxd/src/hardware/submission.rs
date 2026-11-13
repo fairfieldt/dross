@@ -201,7 +201,8 @@ pub(super) fn publish(h: &mut Hardware<'_>, realm: RealmId, s: &mut Submission) 
     if let Err(error) = checked(h, realm, s).and_then(|_| h.live()) {
         return Decision::RejectedUnpublished(errno(error));
     }
-    if h.serial.is_some() || h.engine.busy() {
+    // Jobs overlap; queue setup, retirement and mappings still run alone.
+    if h.serial.is_some() || !h.engine.can_publish() {
         return Decision::RejectedUnpublished(-16);
     }
     let mut state = s.state.borrow_mut();
@@ -210,18 +211,12 @@ pub(super) fn publish(h: &mut Hardware<'_>, realm: RealmId, s: &mut Submission) 
     }
     // One stable normal-WB CPU view per backing; no NC alias. All reachable VM
     // BOs are retained by the lifetime Job, including unlisted shader pointers.
-    for backing in &state.sources {
-        let result = (|| {
-            let mut memory = h.space.borrow_mut();
-            let bytes = memory.backing_size(*backing)?;
-            memory.publish_backing(*backing, 0, bytes)
-        })();
-        if let Err(error) = result {
-            state.error = Some(error);
-            h.failed = Some(error);
-            return Decision::Unknown(errno(error));
-        }
-    }
+    // The GPU snoops CPU caches, so a barrier orders earlier CPU stores before
+    // the job is exposed; no per-line clean of every reachable backing. On
+    // hallow that clean cost 0.67 ms per job (35.4 -> 27.2 ms per composed
+    // frame without it), with pixel-exact oscar-vkcheck and the Servo flow's
+    // screen checks passing in every boot: results/apple-m2/m2-gpu/batch/coherency/
+    h.space.borrow_mut().barrier();
     let Some(job) = state.job.as_mut() else {
         return Decision::Unknown(-5);
     };

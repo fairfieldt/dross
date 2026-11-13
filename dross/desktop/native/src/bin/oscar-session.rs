@@ -25,7 +25,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile", "boot-epoch",
+        "mobile", "boot-epoch", "timezone",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
@@ -39,24 +39,27 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
     }
+    // A test's channel for pictures of the screen (`oscar-screenshot`).
+    if let Some(screenshot) = b.handle("screenshot") {
+        wb = wb.handle("screenshot", screenshot);
+    }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {
         if n.starts_with("client/") {
             wb = wb.handle(n, *h);
         }
     }
-    // x86 uses the native static RADV compositor. Other architectures retain
-    // their supported platform adapter and the same window capabilities.
+    // x86 uses the native static RADV compositor, and M2 (`windowd=native`) the
+    // native static Honeykrisp one. Other architectures retain their supported
+    // platform adapter and the same window capabilities.
     let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
-        #[cfg(not(target_arch = "x86_64"))]
-        let environment = graphics_environment(&b);
-        #[cfg(not(target_arch = "x86_64"))]
-        let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
-        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpud connection");
-        #[cfg(target_arch = "x86_64")]
-        let process = bootstrap::spawn(image, "oscar-windowd-gpu", child, u64::MAX);
-        #[cfg(not(target_arch = "x86_64"))]
-        let process = sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child.send().expect("windowd bootstrap")));
+        let native = cfg!(target_arch = "x86_64") || b.value("windowd") == Some("native");
+        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
+        let process = if native {
+            bootstrap::spawn(image, "oscar-windowd-gpu", child, u64::MAX)
+        } else {
+            linux_windowd(&b, image, child)
+        };
         process.expect("spawn GPU windowd")
     } else {
         bootstrap::spawn(
@@ -196,4 +199,16 @@ fn graphics_environment(b: &Bootstrap) -> alloc::vec::Vec<alloc::string::String>
     .collect();
     environment.push("DROSS_BOOTSTRAP=1".into());
     environment
+}
+
+/// The Linux-compat GPU window server, through unixd.
+#[cfg(not(target_arch = "x86_64"))]
+fn linux_windowd(b: &Bootstrap, image: Handle, child: Builder) -> Result<Handle, dross_abi::Error> {
+    let environment = graphics_environment(b);
+    let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
+    sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child.send().expect("windowd bootstrap")))
+}
+#[cfg(target_arch = "x86_64")]
+fn linux_windowd(_: &Bootstrap, _: Handle, _: Builder) -> Result<Handle, dross_abi::Error> {
+    Err(dross_abi::Error::NotSupported)
 }

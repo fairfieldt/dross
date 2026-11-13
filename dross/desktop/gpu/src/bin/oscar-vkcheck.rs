@@ -20,6 +20,23 @@ fn compare(actual: &[u32], expected: &[u32], tolerance: i32) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    // Natively, init's `gpu` is a factory: ask it for a connection of our
+    // own, as oscar-session does for windowd, and use that.
+    #[cfg(target_os = "dross")]
+    {
+        #[cfg(not(target_arch = "aarch64"))]
+        use dross_native_mesa as provider;
+        #[cfg(target_arch = "aarch64")]
+        use dross_native_vulkan as provider;
+        let mut b = provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
+        for (name, handle) in b.handles.iter_mut() {
+            if name == "gpu" {
+                *handle = dross_rt::protocol::gpu::connect(*handle)
+                    .map_err(|e| anyhow::anyhow!("gpu connection: {e:?}"))?;
+            }
+        }
+        provider::initialize(&b).map_err(anyhow::Error::msg)?;
+    }
     let args: Vec<_> = std::env::args().collect();
     let value = |name: &str| {
         args.iter()
@@ -189,5 +206,27 @@ fn main() -> Result<()> {
     while gpu.wait(0)? == Progress::Late {}
     compare(gpu.output(), &expected, 1)?;
     println!("ok: a frame in flight, waited for without blocking");
+    drop(gpu);
+    // A high-density panel: logical frames on a twice-as-large output, each
+    // logical pixel replicated 2x2, desktop pattern and glyphs included.
+    let (half_width, half_height) = (width / 2, height / 2);
+    let mut gpu = Renderer::new_scaled(half_width, half_height, 2, bus, library)?;
+    let mut frame = Frame::new(half_width, half_height)?;
+    let mut reference = Canvas::new(half_width, half_height).unwrap();
+    for target in [&mut frame as &mut dyn Painter, &mut reference as &mut dyn Painter] {
+        target.desktop(0x5b6469);
+        target.fill(Rect::new(-8, 7, 120, 90), 0x123456);
+        target.blit(&texture, 120, 33);
+        target.blit(&texture, 300, 220);
+        target.text(45, 120, "Twice the pixels", 0xe0d090, Rect::new(60, 115, 170, 30));
+    }
+    let mut expected = vec![0; (width * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            expected[(y * width + x) as usize] = reference.pixels()[((y / 2) * half_width + x / 2) as usize];
+        }
+    }
+    compare(gpu.render(&frame)?, &expected, 1)?;
+    println!("ok: scale 2 output replicates logical pixels, pattern and glyphs");
     Ok(())
 }

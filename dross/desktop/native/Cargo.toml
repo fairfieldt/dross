@@ -66,3 +66,9 @@ name = "servo-launcher-authority"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-screenshot"
+required-features = ["native"]
+test = false
+bench = false

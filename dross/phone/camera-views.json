@@ -1,0 +1,13 @@
+{
+ "_comment": "Where each phone sits in the C922 frame (1920x1080) and how many degrees clockwise to turn it upright. Measured from results/oneplus-6/port-20261111/camera-layout-5/raw.jpg; re-measure when the phones or camera move. The 6T has no camera view: it is out of frame.",
+ "3563e30d": {
+  "name": "oneplus6",
+  "crop": [
+   190,
+   200,
+   1660,
+   850
+  ],
+  "rotate": 90
+ }
+}

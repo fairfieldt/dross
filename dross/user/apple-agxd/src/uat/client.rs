@@ -179,6 +179,18 @@ pub(crate) struct OwnerBuffer {
     bytes: u64,
 }
 impl OwnerBuffer {
+    /// A detached value for host tests of bookkeeping; it names no real backing.
+    #[cfg(test)]
+    pub(crate) fn detached(id: u64, bytes: u64) -> Self {
+        Self {
+            backing: BackingId(id),
+            mapping: MappingId(id),
+            memory: Handle(0),
+            cpu: 0,
+            address: 0,
+            bytes,
+        }
+    }
     pub fn backing(self) -> BackingId {
         self.backing
     }
@@ -1621,6 +1633,12 @@ impl Uat {
         }
         Ok(cpu)
     }
+    /// Orders earlier CPU stores before the GPU is told about new work. The GPU
+    /// is coherent with CPU caches; no cache maintenance.
+    pub(crate) fn barrier(&mut self) {
+        self.tables.memory.barrier();
+    }
+
     pub(crate) fn publish_backing(
         &mut self,
         id: BackingId,

@@ -9,7 +9,10 @@ fn main(handle: Handle) -> i32 {
     match apple_audio::native::Owner::from_bootstrap(&boot) {
         Ok(mut owner) => {
             match (boot.handle("playback"), boot.handle("cutoff")) {
-                (Some(playback), Some(cutoff)) => owner.speaker_lease(cutoff, playback),
+                (Some(playback), Some(cutoff)) => match boot.handle("model") {
+                    Some(model) => owner.speaker_lease(cutoff, playback, model),
+                    None => dross_rt::println!("audio: speaker lease needs the model channel"),
+                },
                 (Some(descriptor), None) => owner.silent_transport(descriptor),
                 (None, Some(descriptor)) => owner.muted_inventory(descriptor),
                 (None, None) => owner.inventory(),

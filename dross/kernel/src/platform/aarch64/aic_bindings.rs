@@ -7,7 +7,10 @@ use dross_abi::Error;
 pub struct Scope{identity:Identity,poisoned:AtomicBool}
 impl Scope{pub const fn new(scope:u64,epoch:u64)->Self{Self{identity:Identity{scope,epoch},poisoned:AtomicBool::new(false)}}pub fn poisoned(&self)->bool{self.poisoned.load(Ordering::Acquire)}}
 #[derive(Clone,Copy)]pub struct Guard{scope:&'static Scope,identity:Identity,rearm:bool}
-impl Guard{pub fn masked_only(scope:&'static Scope)->Self{Self{scope,identity:scope.identity,rearm:false}}fn live(self)->bool{self.identity==self.scope.identity&&!self.scope.poisoned()} }
+impl Guard{pub fn masked_only(scope:&'static Scope)->Self{Self{scope,identity:scope.identity,rearm:false}}
+ /// ACK unmasks until the scope is poisoned.
+ pub fn rearmable(scope:&'static Scope)->Self{Self{scope,identity:scope.identity,rearm:true}}
+fn live(self)->bool{self.identity==self.scope.identity&&!self.scope.poisoned()} }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Token{pub source:u32,serial:u64}
 struct Binding<N>{notification:N,bits:u64,masked:bool,guard:Option<Guard>,token:Token}
 pub struct Table<N>{slots:Vec<Option<Binding<N>>>,serial:u64,reserved:Vec<Option<&'static Scope>>}

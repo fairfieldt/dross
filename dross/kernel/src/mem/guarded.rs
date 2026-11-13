@@ -40,14 +40,25 @@ static FLUSHING: Mutex<[u64; STACK_WORDS]> = Mutex::new([0; STACK_WORDS]);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static COLLECTING: AtomicBool = AtomicBool::new(false);
 static STACK_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Live table frames allocated for stacks; the permanent tables above them aren't counted.
 pub fn stack_table_bytes() -> u64 {
     STACK_TABLE_BYTES.load(Ordering::Acquire)
 }
 
+/// Live table frames mapping heap segments, counted as stack tables are: the heap's physical footprint includes
+/// them, and they come and go with its segments.
+pub fn heap_table_bytes() -> u64 {
+    HEAP_TABLE_BYTES.load(Ordering::Acquire)
+}
+
 fn stack_address(va: u64) -> bool {
     (STACK_BASE..STACK_END).contains(&va)
+}
+
+fn heap_address(va: u64) -> bool {
+    (HEAP_BASE..HEAP_END).contains(&va)
 }
 
 /// Chains an unreachable frame for release after the next shootdown.
@@ -64,6 +75,8 @@ fn map_page(va: u64) -> Result<(), Error> {
         let table = try_alloc_phys_zeroed(1)?;
         if stack_address(va) {
             STACK_TABLE_BYTES.fetch_add(FRAME_BYTES, Ordering::Release);
+        } else if heap_address(va) {
+            HEAP_TABLE_BYTES.fetch_add(FRAME_BYTES, Ordering::Release);
         }
         Ok(table)
     });
@@ -145,9 +158,10 @@ pub fn stack_reclaim_pending() -> bool {
 }
 
 /// Unlinks tables left empty below the permanent ones over [start, end), chaining them on `head`; returns how
-/// many of them were stacks'. The caller holds KERNEL_MAP.
-fn prune(head: &mut u64, start: u64, end: u64) -> u64 {
-    fn empty(phys: u64, shift: u32, base: u64, range: (u64, u64), head: &mut u64, count: &mut u64) -> bool {
+/// many of them were stacks' and how many the heap's. The windows are aligned beyond any table pruned here, so a
+/// table's first address says whose it is. The caller holds KERNEL_MAP.
+fn prune(head: &mut u64, start: u64, end: u64) -> (u64, u64) {
+    fn empty(phys: u64, shift: u32, base: u64, range: (u64, u64), head: &mut u64, count: &mut (u64, u64)) -> bool {
         let mut unused = true;
         for (index, entry) in table(phys).iter_mut().enumerate() {
             if !is_valid(*entry) {
@@ -160,7 +174,9 @@ fn prune(head: &mut u64, start: u64, end: u64) -> u64 {
                     *entry = 0;
                     retire_frame(head, next);
                     if stack_address(at) {
-                        *count += 1;
+                        count.0 += 1;
+                    } else if heap_address(at) {
+                        count.1 += 1;
                     }
                     continue;
                 }
@@ -170,7 +186,7 @@ fn prune(head: &mut u64, start: u64, end: u64) -> u64 {
         unused
     }
     let span = 1u64 << (GUARDED_TABLE_SHIFT + 9);
-    let mut count = 0;
+    let mut count = (0, 0);
     let mut at = start;
     while at < end {
         // Down to the permanent table whose entries are GUARDED_TABLE_SHIFT wide, which is never unlinked.
@@ -222,7 +238,7 @@ pub fn reap_stack_tables() {
     let mut flushing = FLUSHING.lock();
     let (head, tables) = {
         let mut slots = KERNEL_MAP.lock();
-        let tables = prune(&mut slots.frames, STACK_BASE, STACK_END);
+        let (tables, _) = prune(&mut slots.frames, STACK_BASE, STACK_END);
         for (out, retired) in flushing.iter_mut().zip(slots.retired.iter_mut()) {
             *out = core::mem::take(retired);
         }
@@ -274,12 +290,13 @@ pub fn map_heap_pages(base: u64, pages: usize) -> Result<(), Error> {
 /// Heap addresses aren't reused, but their frames and tables are, so they are released here, after a shootdown.
 pub fn free_heap_pages(base: u64, pages: usize) {
     let mut head = 0;
-    {
+    let (_, tables) = {
         let _slots = KERNEL_MAP.lock();
         unmap_pages(&mut head, base, pages);
-        prune(&mut head, HEAP_BASE, HEAP_NEXT.load(Ordering::Relaxed));
-    }
+        prune(&mut head, HEAP_BASE, HEAP_NEXT.load(Ordering::Relaxed))
+    };
     release(head);
+    HEAP_TABLE_BYTES.fetch_sub(tables * FRAME_BYTES, Ordering::Release);
 }
 
 #[cfg(feature = "audit-test")]

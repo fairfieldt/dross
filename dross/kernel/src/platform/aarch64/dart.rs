@@ -14,7 +14,7 @@ const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_admac, register_asc};
+pub use groups::{register, register_admac, register_asc, register_adopted_asc};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -43,25 +43,48 @@ impl Stream {
     }
 }
 
-struct Table { physical: u64, index: usize, _charge: account::Charge }
+/// `charge` is None for a root another owner allocated: it is never freed here.
+struct Table { physical: u64, at: u64, index: usize, charge: Option<account::Charge> }
+/// Where the kernel reaches a 16 KiB table page another owner placed: in RAM
+/// through the direct map, or in a firmware carveout of DRAM (iBoot keeps the
+/// display DARTs' tables above the RAM it hands over) through an uncached
+/// mapping. Never MMIO: T8112's DRAM starts at 0x8_0000_0000.
+fn foreign_table(physical: u64) -> Option<u64> {
+    const DRAM: u64 = 0x8_0000_0000;
+    if physical % PAGE != 0 || physical < DRAM || physical >= 1 << 39 { return None; }
+    let frames = (0..4).filter(|i| mem::overlaps_ram(physical + i * 4096, 4096)).count();
+    match frames {
+        4 => Some(mem::virt(physical)),
+        0 => Some(mem::map_mmio(physical, PAGE)),
+        _ => None,
+    }
+}
+/// A stream's table base: TTBR holds the address shifted right 14, at bit 2 (Linux apple-dart.c, T8110).
+fn ttbr_root(ttbr: u32) -> Option<u64> {
+    (ttbr & 1 != 0).then_some(((ttbr >> 2) as u64) << 14)
+}
 impl Table {
     fn new(index: usize) -> Result<Self, Error> {
         let charge = account::current().reserve(PAGE)?;
         let physical = mem::alloc_phys(4, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
         mem::zero_phys(physical, 4);
-        Ok(Self { physical, index, _charge: charge })
+        Ok(Self { physical, at: mem::virt(physical), index, charge: Some(charge) })
     }
     fn entry(&self, index: usize) -> *mut u64 {
         assert!(index < ENTRIES);
-        (mem::virt(self.physical) + index as u64 * 8) as *mut u64
+        (self.at + index as u64 * 8) as *mut u64
     }
 }
-impl Drop for Table { fn drop(&mut self) { mem::free_phys(self.physical, 4); } }
+impl Drop for Table { fn drop(&mut self) { if self.charge.is_some() { mem::free_phys(self.physical, 4); } } }
 struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
-struct State { tables: Vec<Table>, mappings: Vec<Mapping> }
+/// `devices` are register windows the kernel itself maps for the coprocessor: never user-mappable or unmappable.
+struct State { tables: Vec<Table>, mappings: Vec<Mapping>, devices: Vec<(u64, u64)> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
 static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
-struct LegacyDomain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State> }
+/// `window` bounds device addresses. An adopted domain shares a running
+/// coprocessor's root table: it never rewrites stream configuration, adds
+/// second-level tables only in empty root slots and never disables the stream.
+struct LegacyDomain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State>, window: (u64, u64), adopted: bool }
 
 impl LegacyDomain {
     pub fn new() -> Result<Self, Error> { Err(Error::NotFound) }
@@ -70,6 +93,10 @@ impl LegacyDomain {
     pub fn new_platform(device: u64) -> Result<Self, Error> {
         let group = groups::lookup(device)?;
         group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
+        let (adopted, window) = match group.master {
+            Master::AdoptedAsc { window, .. } => (true, window),
+            _ => (false, (PAGE, 1 << 32)),
+        };
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
             match group.master {
@@ -87,17 +114,34 @@ impl LegacyDomain {
                 Master::Admac { power } => {
                     if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 != 0 { return Err(Error::Busy); }
                 }
+                Master::AdoptedAsc { control, .. } => {
+                    if io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0 { return Err(Error::NotSupported); }
+                }
             }
             let mut streams = Vec::new();
             streams.try_reserve(group.streams.len()).map_err(|_| Error::NoMemory)?;
             for &(base, sid) in &group.streams {
                 let base = mem::map_mmio(base, 0x4000);
-                if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff)
-                    || io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
-                if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff) {
+                    return Err(Error::NotSupported);
+                }
+                if adopted {
+                    // Locked configuration is expected here: nothing below writes it.
+                    // Translating, not bypassed; iBoot also sets the DAPF bypass on the display stream.
+                    if io::read32(base + 0x1000 + sid as u64 * 4) & 3 != 1 || io::read32(base + 0x1400 + sid as u64 * 4) & 1 == 0 {
+                        return Err(Error::NotSupported);
+                    }
+                } else {
+                    if io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
+                    if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                }
                 streams.push(Stream { base, sid });
             }
-            Ok((streams, Table::new(usize::MAX)?))
+            if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
+            let [stream] = streams[..] else { return Err(Error::NotSupported); };
+            let root = ttbr_root(io::read32(stream.base + 0x1400 + stream.sid as u64 * 4)).ok_or(Error::NotSupported)?;
+            let at = foreign_table(root).ok_or(Error::NotSupported)?;
+            Ok((streams, Table { physical: root, at, index: usize::MAX, charge: None }))
         };
         let (streams, root) = match prepare() {
             Ok(value) => value,
@@ -105,8 +149,20 @@ impl LegacyDomain {
         };
         let mut tables = Vec::new();
         tables.push(root);
-        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new() }) };
+        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new(), devices: Vec::new() }), window, adopted };
         let root = domain.state.lock().tables[0].physical;
+        if adopted {
+            for stream in &domain.streams { stream.flush()?; }
+            crate::irq::enable_dart_irq(domain.group.irq);
+            crate::println!("dart: device group {device} adopted at root {root:#x}, IOVA {:#x}..{:#x}", window.0, window.1);
+            for &(physical, len, iova) in &domain.group.devices {
+                match domain.map_device(physical, len, iova) {
+                    Ok(()) => crate::println!("dart: device group {device} maps registers {physical:#x}+{len:#x} at {iova:#x}"),
+                    Err(error) => crate::println!("dart: device group {device} registers {physical:#x} not mapped: {error:?}"),
+                }
+            }
+            return Ok(domain);
+        }
         for stream in &domain.streams {
             stream.disable();
             stream.flush()?;
@@ -125,7 +181,7 @@ impl LegacyDomain {
         if self.group.failed.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
         if len == 0 || (offset | len | iova) % PAGE != 0 || flags == 0 || flags & !(dma::READ | dma::WRITE) != 0
             || offset.checked_add(len).is_none_or(|end| end > memory.size())
-            || iova < PAGE || iova.checked_add(len).is_none_or(|end| end > 1 << 32) || !memory.is_ram() {
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) || !memory.is_ram() {
             return Err(Error::InvalidArgs);
         }
         // A 16 KiB PTE must not expose adjacent 4 KiB allocations. Every constituent frame belongs to this memory view.
@@ -137,19 +193,10 @@ impl LegacyDomain {
             }
         }
         let mut state = self.state.lock();
-        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova) { return Err(Error::Busy); }
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
         state.mappings.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        let first = (iova >> 25) as usize;
-        let last = ((iova + len - 1) >> 25) as usize;
-        let mut added = Vec::new();
-        for index in first..=last {
-            if !state.tables.iter().any(|t| t.index == index) { added.push(Table::new(index)?); }
-        }
-        state.tables.try_reserve(added.len()).map_err(|_| Error::NoMemory)?;
-        for table in added {
-            unsafe { asm!("dsb oshst"); state.tables[0].entry(table.index).write_volatile((table.physical >> 4) | 1); }
-            state.tables.push(table);
-        }
+        Self::second_level(&mut state, iova, len)?;
         for position in (0..len).step_by(PAGE as usize) {
             let address = iova + position;
             let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
@@ -161,6 +208,47 @@ impl LegacyDomain {
         state.mappings.push(Mapping { memory, iova, len });
         for stream in &self.streams {
             if let Err(error) = stream.flush() { self.group.failed.store(true, Ordering::Release); return Err(error); }
+        }
+        Ok(())
+    }
+
+    /// Map one of the group's register windows, uncached as Linux's dma_map_resource does
+    /// (DART2 bit 1, no cache). Only the kernel calls this, at adoption.
+    fn map_device(&self, physical: u64, len: u64, iova: u64) -> Result<(), Error> {
+        if len == 0 || (physical | len | iova) % PAGE != 0 || mem::overlaps_ram(physical, len)
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
+        state.devices.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Self::second_level(&mut state, iova, len)?;
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1 | 2); }
+        }
+        state.devices.push((iova, len));
+        for stream in &self.streams { stream.flush()?; }
+        Ok(())
+    }
+
+    /// Second-level tables for `iova..iova + len`, added only under empty root slots.
+    fn second_level(state: &mut State, iova: u64, len: u64) -> Result<(), Error> {
+        let first = (iova >> 25) as usize;
+        let last = ((iova + len - 1) >> 25) as usize;
+        let mut added = Vec::new();
+        for index in first..=last {
+            if state.tables.iter().any(|t| t.index == index) { continue; }
+            // A populated root slot belongs to whoever built the root; never write beneath it.
+            if unsafe { state.tables[0].entry(index).read_volatile() } != 0 { return Err(Error::Busy); }
+            added.push(Table::new(index)?);
+        }
+        state.tables.try_reserve(added.len()).map_err(|_| Error::NoMemory)?;
+        for table in added {
+            unsafe { asm!("dsb oshst"); state.tables[0].entry(table.index).write_volatile((table.physical >> 4) | 1); }
+            state.tables.push(table);
         }
         Ok(())
     }
@@ -182,34 +270,93 @@ impl LegacyDomain {
 }
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
-        for stream in &self.streams { stream.disable(); let _ = stream.flush(); }
-        let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
+        // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
+        if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
+        let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });
         QUARANTINE.lock().push(state);
         // Keep the group reserved: reboot is the current quiescent teardown/restart boundary.
     }
+}
+
+/// A running stream's own tables, which another owner built. Reads only; they may change after a read.
+/// `root` is where the kernel reaches the stream's root table.
+struct Foreign { root: u64 }
+impl Foreign {
+    const ADDRESS: u64 = 0x3f_ffff_fc00;
+    fn of(base: u64, sid: u32) -> Option<Self> {
+        let root = ttbr_root(io::read32(mem::map_mmio(base, 0x4000) + 0x1400 + sid as u64 * 4))?;
+        Some(Self { root: foreign_table(root)? })
+    }
+    fn read(table: u64, index: usize) -> u64 {
+        // SAFETY: `table` maps a whole 16 KiB table page and `index` < ENTRIES.
+        unsafe { ((table + index as u64 * 8) as *const u64).read_volatile() }
+    }
+    /// Where the kernel reaches the second-level table an entry points to.
+    fn table(entry: u64) -> Option<u64> {
+        if entry & 1 == 0 { return None; }
+        foreign_table((entry & Self::ADDRESS) << 4)
+    }
+    /// The 16 KiB page `iova` translates to.
+    fn translate(&self, iova: u64) -> Option<u64> {
+        let first = (iova >> 25) as usize;
+        if first >= ENTRIES { return None; }
+        let leaf = Self::read(Self::table(Self::read(self.root, first))?, (iova >> 14 & 2047) as usize);
+        (leaf & 1 != 0).then_some((leaf & Self::ADDRESS) << 4)
+    }
+    /// The lowest device address that maps the 16 KiB page holding `physical`.
+    fn find(&self, physical: u64) -> Option<u64> {
+        let target = physical & !(PAGE - 1);
+        for first in 0..ENTRIES {
+            let Some(table) = Self::table(Self::read(self.root, first)) else { continue };
+            for second in 0..ENTRIES {
+                let leaf = Self::read(table, second);
+                if leaf & 1 != 0 && (leaf & Self::ADDRESS) << 4 == target {
+                    return Some(((first as u64) << 25 | (second as u64) << 14) + (physical - target));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The device address at which a running stream's own tables map all of
+/// `physical..physical + len` contiguously, as m1n1's dart_search finds
+/// iBoot's framebuffer.
+pub fn find_adopted(base: u64, sid: u32, physical: u64, len: u64) -> Option<u64> {
+    let tables = Foreign::of(base, sid)?;
+    let iova = tables.find(physical)?;
+    let first = physical & !(PAGE - 1);
+    let pages = (physical + len.max(1)).div_ceil(PAGE) - first / PAGE;
+    (0..pages).all(|i| tables.translate((iova & !(PAGE - 1)) + i * PAGE) == Some(first + i * PAGE)).then_some(iova)
 }
 
 pub fn handle_fault(source: u32) -> bool {
     if sio::handle_fault(source) { return true; }
     if pcie::handle_fault(source) { return true; }
     let registry = GROUPS.lock();
-    let groups = &registry.groups;
-    let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
-    group.failed.store(true, Ordering::Release);
-    for &(base, sid) in &group.streams {
-        let base = mem::map_mmio(base, 0x4000);
-        let error = io::read32(base + 0x100);
-        let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
-        Stream { base, sid }.disable();
-        io::write32(base + 0x100, 1 << 31);
-        crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+    let sharing: Vec<_> = registry.groups.iter().filter(|g| g.irq == source).collect();
+    if sharing.is_empty() { return false; }
+    // Groups may share one fault line (the DCP and display DARTs do). Block the
+    // groups whose DART reports the error; if none does, block them all.
+    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| io::read32(mem::map_mmio(base, 0x4000) + 0x100) & (1 << 31) != 0);
+    let any = sharing.iter().any(|g| flagged(g));
+    for group in sharing.into_iter().filter(|g| !any || flagged(g)) {
+        group.failed.store(true, Ordering::Release);
+        for &(base, sid) in &group.streams {
+            let base = mem::map_mmio(base, 0x4000);
+            let error = io::read32(base + 0x100);
+            let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
+            Stream { base, sid }.disable();
+            io::write32(base + 0x100, 1 << 31);
+            crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+        }
     }
     true
 }
 
 use crate::board::pcie_dma as pcie;
 use crate::board::sio_admac_deny as sio;
-pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying};
+pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying,msi_scope as pcie_msi_scope};
 enum DomainKind {Legacy(LegacyDomain),Pcie(pcie::View)}
 pub struct Domain(DomainKind);
 impl Domain {

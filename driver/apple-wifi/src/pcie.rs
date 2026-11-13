@@ -32,6 +32,10 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// Route the function's MSI, as brcmf_pcie_request_irq does after the
+    /// rings are set up and before host-ready; the firmware traps if MSI is
+    /// switched on once it is running. Without an interrupt, the owner polls.
+    fn enable_msi(&mut self) {}
     /// Announce the next step before touching the chip. A native owner may
     /// pause here so an external log reader records the step first.
     fn step(&mut self, what: &str) {
@@ -175,7 +179,12 @@ pub const C_SET_INFRA: u32 = 20;
 pub const C_SET_AUTH: u32 = 22;
 pub const C_SET_SSID: u32 = 26;
 pub const C_GET_REVINFO: u32 = 98;
+pub const C_GET_PM: u32 = 85;
 pub const C_SET_PM: u32 = 86;
+/// BRCMF_C_SET_PM modes.
+pub const PM_OFF: u32 = 0;
+pub const PM_MAX: u32 = 1;
+pub const PM_FAST: u32 = 2;
 pub const C_SET_WSEC: u32 = 134;
 pub const C_SET_WPA_AUTH: u32 = 165;
 pub const C_SET_SCAN_CHANNEL_TIME: u32 = 185;
@@ -545,7 +554,8 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     device.console();
     device.init_rings()?;
     device.post_buffers()?;
-    // brcmf_pcie_preinit: interrupt mask and host ready.
+    // brcmf_pcie_request_irq, then brcmf_pcie_preinit: interrupt mask and host ready.
+    device.bus.enable_msi();
     device.pcie_write(MAILBOXMASK, INT_D2H_DB_64);
     if device.flags & SHARED_HOSTRDY_DB1 != 0 {
         let reg = if device.dar { H2D_MAILBOX_1_64 } else { H2D_MAILBOX_1 };
@@ -774,6 +784,16 @@ impl<B: Bus> Device<B> {
         Ok(())
     }
 
+    /// Clear doorbell status before draining the rings, so that a doorbell
+    /// rung while they drain interrupts again. Returns the bits seen.
+    pub fn acknowledge_interrupt(&mut self) -> u32 {
+        let status = self.bus.reg_read32(PCIE_ENUM + MAILBOXINT);
+        if status != 0 && status != u32::MAX {
+            self.pcie_write(MAILBOXINT, status);
+        }
+        status
+    }
+
     /// Drain all completion rings once. Returns the number of items handled.
     pub fn poll(&mut self) -> Result<usize> {
         let mut handled = 0;
@@ -964,6 +984,20 @@ impl<B: Bus> Device<B> {
     }
     pub fn set_int(&mut self, command: u32, value: u32) -> Result<()> {
         self.ioctl(0, command, &value.to_le_bytes(), 0).map(|_| ())
+    }
+    /// brcmf_cfg80211_set_power_mgmt: PM_FAST (the radio sleeps between
+    /// beacons and wakes for traffic, returning to sleep after
+    /// `pm2_sleep_ret`, which brcmfmac caps at 2 s) or PM_OFF (always awake).
+    pub fn set_power_save(&mut self, on: bool) -> Result<()> {
+        self.set_int(C_SET_PM, if on { PM_FAST } else { PM_OFF })?;
+        if on {
+            self.set_var("pm2_sleep_ret", &2000u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    pub fn power_mode(&mut self) -> Result<u32> {
+        let v = self.ioctl(0, C_GET_PM, &[0; 4], 4)?;
+        Ok(u32::from_le_bytes(v.get(..4).ok_or(Error::Truncated)?.try_into().unwrap()))
     }
     pub fn get_var_u32(&mut self, name: &str) -> Result<u32> {
         let v = self.get_var(name, &[], 4)?;
@@ -1175,6 +1209,27 @@ pub struct Seen {
     pub security: Option<String>,
     /// Information elements from the scan result.
     pub ies: Vec<u8>,
+    /// Control channel (brcmf_bss_info_le ctl_ch), 0 if not reported.
+    pub control_channel: u8,
+}
+impl Seen {
+    /// The shared control API's view of this BSS.
+    pub fn bss(&self) -> Option<oscar_wifi_control::Bss> {
+        use oscar_wifi_control::{Bss, Security as S, Ssid};
+        let rsn = parse_rsn(&self.ies);
+        let security = match rsn {
+            None if self.capability & 0x10 == 0 => S::Open,
+            Some(r) if r.akm.contains(&AKM_PSK) && r.pairwise.contains(&SUITE_CCMP) => S::Wpa2PersonalCcmp,
+            _ => S::OtherProtected,
+        };
+        Some(Bss {
+            bssid: self.bssid,
+            ssid: Ssid::new(&self.ssid).ok()?,
+            frequency_mhz: crate::scan::frequency(self.chanspec, self.control_channel).ok()?,
+            signal_dbm: self.rssi,
+            security,
+        })
+    }
 }
 
 /// Run one active escan and collect results. Requires the interface up and
@@ -1231,10 +1286,11 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
         let ie_offset = u16::from_le_bytes(bss[116..118].try_into().unwrap()) as usize;
         let ie_len = u32::from_le_bytes(bss[120..124].try_into().unwrap()) as usize;
         let ies = bss.get(ie_offset..ie_offset.saturating_add(ie_len)).unwrap_or(&[]).to_vec();
+        let control_channel = bss[88];
         if let Some(s) = seen.iter_mut().find(|s| s.bssid == bssid) {
             s.rssi = s.rssi.max(rssi);
         } else {
-            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security, ies });
+            seen.push(Seen { ssid, bssid, rssi, chanspec, capability, security, ies, control_channel });
         }
     }
     log!(dev.bus, "wifi: escan finished={done} status={final_status:?} unique BSS {} decode errors {decode_errors}", seen.len());
@@ -1256,8 +1312,6 @@ pub enum Security<'a> {
     /// WPA2-Personal, 8..63 byte passphrase; the host derives the PMK and
     /// passes it raw (brcmf_set_pmk).
     Wpa2Psk(&'a [u8]),
-    /// WPA2-Personal with the passphrase itself (BRCMF_WSEC_PASSPHRASE).
-    Wpa2Passphrase(&'a [u8]),
     /// WPA3-Personal SAE; the WCC vendor path passes the password with
     /// BRCMF_WSEC_PASSPHRASE (wcc/core.c brcmf_wcc_set_sae_pwd).
     Wpa3Sae(&'a [u8]),
@@ -1330,7 +1384,7 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
     }
     let secured = !matches!(security, Security::Open);
     match security {
-        Security::Wpa2Psk(p) | Security::Wpa2Passphrase(p) if !(8..=63).contains(&p.len()) => return Err(Error::Malformed),
+        Security::Wpa2Psk(p) if !(8..=63).contains(&p.len()) => return Err(Error::Malformed),
         Security::Wpa3Sae(p) if p.is_empty() || p.len() > 128 => return Err(Error::Malformed),
         _ => {}
     }
@@ -1391,7 +1445,7 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
             pmk.fill(0);
             dev.ioctl(0, control::SET_WSEC_PMK, command.bytes(), 0)?;
         }
-        Security::Wpa2Passphrase(p) | Security::Wpa3Sae(p) => {
+        Security::Wpa3Sae(p) => {
             // brcmf_set_wsec(..., BRCMF_WSEC_PASSPHRASE) in the 262-byte struct.
             let mut command = alloc::vec![0u8; 262];
             command[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
@@ -1435,46 +1489,6 @@ pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, ap
 }
 
 /// One-line summary without the network name.
-/// Associate with the host supplicant selected (firmware supplicant off) and
-/// return the first EAPOL frame the AP sends, then disassociate. Used to
-/// check the PMK against message 1's PMKID.
-pub fn eapol_probe<B: Bus>(dev: &mut Device<B>, ssid: &[u8], ap: Option<&Rsn>, timeout_ns: u64) -> Result<Option<Vec<u8>>> {
-    let ap_caps = ap.map(|r| r.caps).unwrap_or(0);
-    let mfp: u32 = if ap_caps & 0x40 != 0 { 2 } else if ap_caps & 0x80 != 0 { 1 } else { 0 };
-    let caps: u16 = match mfp { 2 => 0xc0, 1 => 0x80, _ => 0 };
-    let mut ie = alloc::vec![48u8, 0, 1, 0];
-    ie.extend_from_slice(&ap.map(|r| r.group).unwrap_or(SUITE_CCMP).to_be_bytes());
-    ie.extend_from_slice(&1u16.to_le_bytes());
-    ie.extend_from_slice(&SUITE_CCMP.to_be_bytes());
-    ie.extend_from_slice(&1u16.to_le_bytes());
-    ie.extend_from_slice(&AKM_PSK.to_be_bytes());
-    ie.extend_from_slice(&caps.to_le_bytes());
-    ie[1] = (ie.len() - 2) as u8;
-    let _ = dev.set_var("wpaie", &ie);
-    dev.set_var("wpa_auth", &0x80u32.to_le_bytes())?;
-    dev.set_var("auth", &0u32.to_le_bytes())?;
-    dev.set_var("wsec", &4u32.to_le_bytes())?;
-    let _ = dev.set_var("mfp", &mfp.to_le_bytes());
-    dev.set_var("sup_wpa", &0u32.to_le_bytes())?;
-    let mut params = [0u8; 48];
-    params[..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
-    params[4..4 + ssid.len()].copy_from_slice(ssid);
-    params[36..42].fill(0xff);
-    dev.rx_frames.clear();
-    dev.ioctl(0, C_SET_SSID, &params, 0)?;
-    let start = dev.bus.now_ns();
-    let mut found = None;
-    while found.is_none() && dev.bus.now_ns() - start < timeout_ns {
-        dev.poll()?;
-        found = dev.rx_frames.iter().find(|f| f.get(12..14) == Some(&[0x88, 0x8e][..])).cloned();
-        dev.bus.sleep_us(1000);
-    }
-    let other = dev.rx_frames.len();
-    log!(dev.bus, "wifi: EAPOL probe: {} received frames, EAPOL {}", other, found.is_some());
-    let _ = dev.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
-    Ok(found)
-}
-
 pub fn describe(seen: &Seen) -> String {
     format!("ssid_len={} rssi={} chanspec={:#06x} cap={:#06x} security={:?}",
         seen.ssid.len(), seen.rssi, seen.chanspec, seen.capability, seen.security)

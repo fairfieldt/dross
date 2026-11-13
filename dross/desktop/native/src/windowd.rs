@@ -1,5 +1,5 @@
 use crate::{idle, read};
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
@@ -30,8 +30,12 @@ struct Surface {
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
     fn new(window: u32, generation: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
+        // Contiguous memory is aligned to whole 16 KiB granules, so an Apple GPU
+        // can import a surface whose size is a granule multiple instead of
+        // reading pixels back. The size stays page-rounded: existing clients
+        // require exactly that. Fragmented memory falls back to ordinary pages.
         let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
-        let memory = sys::mem_create(size, 0)?;
+        let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
         let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
             Ok(at) => at,
             Err(e) => {
@@ -423,6 +427,52 @@ pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
 pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
+/// What a launcher sends, with one channel endpoint, to hand over the status tray's private channel. The program
+/// at its other end sends `TRAY_ICON` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`. A new one replaces the last.
+pub const LAUNCHER_TRAY: &[u8] = b"TRAY";
+/// Then an icon's number (u32) and its 16 by 16 pixels (u32 each, top row first), or the number alone to take it away.
+pub const TRAY_ICON: &[u8] = b"ICON";
+/// With one channel endpoint: a connection for a panel, whose window opens above the tray with no taskbar button.
+pub const TRAY_CONNECT: &[u8] = b"CONN";
+/// What the tray's program hears when an icon is pressed: then the icon's number (u32), or `CLOCK_PRESS` for the clock.
+pub const TRAY_PRESSED: &[u8] = b"PRES";
+/// Then the IANA name of the time zone the clock shows from now on, as the desktop's setting says.
+pub const TRAY_ZONE: &[u8] = b"ZONE";
+const TRAY_ICON_BYTES: usize = 8 + 16 * 16 * 4;
+/// What the holder of the optional `screenshot` channel sends for a picture of the screen, and what the answer starts
+/// with: then the width and height (u32 each), with one memory capability holding that many pixels, a u32 each, top row
+/// first. It's the scene as the server composes it, pointer and all, whatever draws the display. For tests.
+pub const SCREENSHOT: &[u8] = b"SHOT";
+/// From the same channel: a press and release of the pointer's button at this place (i32 x, then y, in the server's own
+/// pixels), as if from the seat. A test on a machine nobody is at has no other hand. No answer.
+pub const SCREENSHOT_CLICK: &[u8] = b"CLIK";
+/// What a tray message asks for.
+enum TrayRequest {
+    Icon(u32, Option<Canvas>),
+    Zone(String),
+    Connect,
+}
+/// Anything else is not what the tray's program sends, and ends its channel.
+fn tray_request(bytes: &[u8], handles: usize) -> Option<TrayRequest> {
+    match (bytes.len(), handles) {
+        (4, 1) if bytes == TRAY_CONNECT => Some(TrayRequest::Connect),
+        (5..=68, 0) if bytes[..4] == *TRAY_ZONE => Some(TrayRequest::Zone(String::from(core::str::from_utf8(&bytes[4..]).ok()?))),
+        (8 | TRAY_ICON_BYTES, 0) if bytes[..4] == *TRAY_ICON => {
+            let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let icon = if bytes.len() == 8 {
+                None
+            } else {
+                let mut icon = Canvas::new(16, 16).ok()?;
+                for (pixel, value) in icon.pixels_mut().iter_mut().zip(bytes[8..].chunks_exact(4)) {
+                    *pixel = u32::from_le_bytes(value.try_into().unwrap()) & 0xff_ffff;
+                }
+                Some(icon)
+            };
+            Some(TrayRequest::Icon(id, icon))
+        }
+        _ => None,
+    }
+}
 const LAUNCHER_BIT: u64 = 62;
 const MAX_CONNECTIONS: usize = 32;
 
@@ -881,10 +931,14 @@ fn run_common(
     };
     // The CPU compositor uses logical surfaces and integer replication for a high-density panel.
     // Explicit logical geometry belongs to the caller (e.g. a GPU compositor's panel rotation).
-    let scale = if logical.is_some() {
-        1
-    } else {
-        b.value_u64("scale").unwrap_or(1)
+    // With explicit logical geometry, input still arrives in panel pixels: scale it
+    // by the exact integer ratio if there is one (a scaled GPU compositor), else 1.
+    let scale = match logical {
+        Some((w, h)) if w != 0 && h != 0 && width % w == 0 && height % h == 0 && width / w == height / h => {
+            (width / w) as u64
+        }
+        Some(_) => 1,
+        None => b.value_u64("scale").unwrap_or(1),
     };
     if !(1..=4).contains(&scale)
         || !(width as u64).is_multiple_of(scale)
@@ -987,6 +1041,16 @@ fn run_common(
         sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
         server.set_launcher();
     }
+    // `timezone`, an IANA name, until the desktop's own setting says another.
+    if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
+        server.set_time_zone(oscar_desktop::timezone::DEFAULT);
+    }
+    let screenshot = b.handle("screenshot");
+    if let Some(channel) = screenshot {
+        sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind screenshot");
+    }
+    // The status tray's program, once the launcher has started one.
+    let mut tray: Option<Handle> = None;
     let mut next_connection = connections.len() as u32 + 1;
     let mut bytes = vec![0; MAX_PACKET];
     let mut seat = SeatInput::default();
@@ -1057,6 +1121,21 @@ fn run_common(
                             &[],
                         );
                     }
+                    Ok((4, 1)) if bytes[..4] == *LAUNCHER_TRAY => {
+                        if let Some(old) = tray.take() {
+                            let _ = sys::close(old);
+                            server.clear_tray();
+                        }
+                        // The tray's program is also where the clock's time zone is chosen.
+                        server.set_clock_pressable(true);
+                        // Its messages are read every time round; the bit only wakes the loop for them.
+                        if sys::channel_bind(handles[0], notify, 1 << LAUNCHER_BIT).is_ok() {
+                            tray = Some(handles[0]);
+                        } else {
+                            let _ = sys::close(handles[0]);
+                            server.set_clock_pressable(false);
+                        }
+                    }
                     Ok((n, 1)) if n > 4 && bytes[..4] == *LAUNCHER_CONNECT_APP => {
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
                         let id = next_connection;
@@ -1085,6 +1164,85 @@ fn run_common(
                     Err(e) if idle(e) => break,
                     Err(_) => break,
                 }
+            }
+        }
+        let asked = screenshot.and_then(|channel| sys::channel_read(channel, &mut bytes, &mut [], 0).ok().map(|(n, _)| (channel, n)));
+        if let Some((_, 12)) = asked
+            && bytes[..4] == *SCREENSHOT_CLICK
+        {
+            let x = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let y = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            for down in [true, false] {
+                queue(&mut connections, server.input(Input::Pointer { x, y, down }));
+            }
+        }
+        if let Some((channel, 4)) = asked
+            && bytes[..4] == *SCREENSHOT
+        {
+            let (width, height) = server.dimensions();
+            if let Ok(mut scene) = Canvas::new(width, height) {
+                server.paint_reference(&mut scene);
+                let pixels = scene.pixels();
+                // SAFETY: a u32 slice read as the same memory's bytes.
+                let raw = unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
+                if let Some(memory) = memory_with(raw) {
+                    let mut answer = [0; 12];
+                    answer[..4].copy_from_slice(SCREENSHOT);
+                    answer[4..8].copy_from_slice(&width.to_le_bytes());
+                    answer[8..].copy_from_slice(&height.to_le_bytes());
+                    if sys::channel_write(channel, &answer, &[memory]).is_err() {
+                        let _ = sys::close(memory);
+                    }
+                }
+            }
+        }
+        if let Some(channel) = tray {
+            let mut gone = false;
+            while let Some(id) = server.take_tray_press() {
+                let mut pressed = [0; 8];
+                pressed[..4].copy_from_slice(TRAY_PRESSED);
+                pressed[4..].copy_from_slice(&id.to_le_bytes());
+                // A program that's behind misses a press rather than holding up the desktop.
+                let _ = sys::channel_write(channel, &pressed, &[]);
+            }
+            for _ in 0..16 {
+                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n, count)) => match tray_request(&bytes[..n], count) {
+                        Some(TrayRequest::Icon(id, icon)) => {
+                            let _ = server.set_tray_icon(id, icon);
+                        }
+                        Some(TrayRequest::Zone(name)) => {
+                            // A name this build doesn't know leaves the clock as it was.
+                            let _ = server.set_time_zone(&name);
+                        }
+                        Some(TrayRequest::Connect) => {
+                            let id = next_connection;
+                            if connect(&mut connections, &mut next_connection, notify, handles[0]) {
+                                server.set_tray_client(id);
+                            }
+                        }
+                        None => {
+                            for handle in &handles[..count] {
+                                let _ = sys::close(*handle);
+                            }
+                            gone = true;
+                            break;
+                        }
+                    },
+                    Err(e) if idle(e) => break,
+                    Err(_) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            // Icons nothing keeps up to date would mislead, so they go with their program.
+            if gone {
+                let _ = sys::close(channel);
+                tray = None;
+                server.clear_tray();
+                server.set_clock_pressable(false);
             }
         }
         for i in 0..connections.len() {
@@ -1429,6 +1587,26 @@ mod seat_tests {
     }
 
     use super::*;
+    #[test]
+    fn tray_messages_are_exact_or_refused() {
+        let mut icon = TRAY_ICON.to_vec();
+        icon.extend_from_slice(&7u32.to_le_bytes());
+        assert!(matches!(tray_request(&icon, 0), Some(TrayRequest::Icon(7, None))));
+        icon.extend((0..256u32).flat_map(|i| (0xff00_0000 | i).to_le_bytes()));
+        let Some(TrayRequest::Icon(7, Some(image))) = tray_request(&icon, 0) else { panic!("an icon") };
+        assert_eq!((image.width(), image.height()), (16, 16));
+        assert_eq!(image.pixels()[255], 255, "only the color is kept");
+        assert!(tray_request(&icon[..icon.len() - 1], 0).is_none());
+        assert!(tray_request(&icon, 1).is_none());
+        assert!(matches!(tray_request(TRAY_CONNECT, 1), Some(TrayRequest::Connect)));
+        assert!(tray_request(TRAY_CONNECT, 0).is_none());
+        assert!(tray_request(b"", 0).is_none());
+        assert!(tray_request(TRAY_PRESSED, 0).is_none());
+        assert!(matches!(tray_request(b"ZONEEurope/London", 0), Some(TrayRequest::Zone(name)) if name == "Europe/London"));
+        assert!(tray_request(b"ZONE", 0).is_none());
+        assert!(tray_request(b"ZONE\xff", 0).is_none());
+        assert!(tray_request(b"ZONEEurope/London", 1).is_none());
+    }
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {
         let answer = |serial, message| Delivery { client: 1, packet: Packet::new(serial, 1, message) };

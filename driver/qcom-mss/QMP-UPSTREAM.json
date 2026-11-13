@@ -1,0 +1,58 @@
+[
+  {
+    "owner": "oneplus",
+    "path": "drivers/mailbox/msm_qmp.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/mailbox/msm_qmp.c",
+    "bytes": 26268,
+    "sha256": "083c1e59157038904b6e6c70ff8884b93540305a66c4da92a66503682463dbdc"
+  },
+  {
+    "owner": "oneplus",
+    "path": "include/linux/mailbox/qmp.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/linux/mailbox/qmp.h",
+    "bytes": 799,
+    "sha256": "7532fe755f9fcbd8feb4abbfd71a9cb7a919eb4738619843154cabeacf387c8a"
+  },
+  {
+    "owner": "linux",
+    "path": "drivers/soc/qcom/qcom_aoss.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/qcom_aoss.c",
+    "bytes": 16047,
+    "sha256": "0ecc12bf767e1d43b464340f920e13c44450efbe670f88ef2b883c1e2c5f9174"
+  },
+  {
+    "owner": "linux",
+    "path": "drivers/interconnect/core.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/interconnect/core.c",
+    "bytes": 27326,
+    "sha256": "adcb29a97c7eb51c68c0b8c2ff5bd000c9fd00b281cde99dfd0005e96ace61e7"
+  },
+  {
+    "owner": "oneplus",
+    "path": "drivers/hwspinlock/msm_remote_spinlock.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/hwspinlock/msm_remote_spinlock.c",
+    "bytes": 15913,
+    "sha256": "20f00f5325235da402746b9251a8b98ff417f476b0bec72e0949562603a7ac7a"
+  },
+  {
+    "owner": "oneplus",
+    "path": "drivers/soc/qcom/subsystem_restart.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/subsystem_restart.c",
+    "bytes": 57530,
+    "sha256": "b2f26c498a8d496cac5b791bad511e3d8e151c1d66b8225929f3ca879c5a165f"
+  },
+  {
+    "owner": "linux",
+    "path": "drivers/irqchip/irq-gic-v3.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/irqchip/irq-gic-v3.c",
+    "bytes": 68583,
+    "sha256": "793dd82b57e2be158b587ce7b795c41c9e0caff1530f1f566cf3ece145acf267"
+  },
+  {
+    "owner": "linux",
+    "path": "include/linux/irqchip/arm-gic-v3.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/irqchip/arm-gic-v3.h",
+    "bytes": 24509,
+    "sha256": "df5ad9bb62fe199bd6b9c2201ab69b961018899f34128f19be9a5c1ff0cb02f1"
+  }
+]

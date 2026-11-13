@@ -20,7 +20,7 @@ fn output(gpu: &Renderer, window: &Window) -> Result<Option<wgpu::Buffer>> {
 fn main() -> Result<()> {
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
     let b = {
-        let boot = dross_native_honeykrisp::take_bootstrap()
+        let boot = dross_native_vulkan::take_bootstrap()
             .ok_or_else(|| anyhow!("missing native bootstrap"))?;
         native::initialize(&boot)?;
         boot

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The window server's exclusive scanout channel, as gpud serves it on the
+//! D700 (driver/gpud/src/display.rs) and Oscar's `native::scanout` client
+//! speaks it: acquire hands over one shared surface, present shows it, release
+//! puts the firmware's surface back. Requests are 8 bytes: an op and an argument.
+//! Replies start with an i64 status (zero, or a negative errno).
+
+pub const ACQUIRE: u32 = 0;
+pub const PRESENT: u32 = 1;
+pub const RELEASE: u32 = 2;
+/// On the separate read-only view channel only: the shown surface, read-only.
+pub const VIEW: u32 = 3;
+/// Acquire's argument when any output will do.
+pub const ANY: u32 = u32::MAX;
+
+pub const EINVAL: i64 = -22;
+pub const ENODEV: i64 = -19;
+pub const EBUSY: i64 = -16;
+pub const EIO: i64 = -5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Acquire { index: u32 },
+    Present,
+    Release,
+}
+pub fn decode(bytes: &[u8]) -> Option<Request> {
+    let bytes: &[u8; 8] = bytes.try_into().ok()?;
+    let op = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let argument = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+    match op {
+        ACQUIRE => Some(Request::Acquire { index: argument }),
+        PRESENT => Some(Request::Present),
+        RELEASE => Some(Request::Release),
+        _ => None,
+    }
+}
+
+/// A view channel request: VIEW with a zero argument, nothing else. The
+/// window server's channel never accepts it (`decode` refuses op 3).
+pub fn decode_view(bytes: &[u8]) -> bool {
+    bytes.len() == 8 && bytes[..4] == VIEW.to_le_bytes() && bytes[4..] == [0; 4]
+}
+
+/// The acquired surface. `pitch` is in 4-byte pixels; `bytes` covers the
+/// shared memory the reply carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub frame: u32,
+    pub bytes: u64,
+}
+/// gpud's flags for an output that is connected and enabled.
+const LIVE: u32 = 3;
+pub fn acquire_reply(info: &Info) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let words = [
+        0,
+        info.width,
+        info.height,
+        info.pitch,
+        0,
+        0,
+        info.frame,
+        LIVE,
+    ];
+    for (i, word) in words.into_iter().enumerate() {
+        out[8 + i * 4..12 + i * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out[40..].copy_from_slice(&info.bytes.to_le_bytes());
+    out
+}
+pub fn present_reply(status: i64, frame: u32) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[..8].copy_from_slice(&status.to_le_bytes());
+    out[8..].copy_from_slice(&frame.to_le_bytes());
+    out
+}
+pub fn status_reply(status: i64) -> [u8; 8] {
+    status.to_le_bytes()
+}
+
+/// What the display owner must do for one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Answer with this status and nothing else.
+    Refuse(i64),
+    /// Hand over the surface, then report the result with `acquired`.
+    Acquire,
+    /// Show the shared surface if `show`, wait for the frame, then `presented`.
+    Present { show: bool },
+    /// Put the firmware's surface back, then `released`.
+    Release,
+    /// Not held: nothing to restore.
+    Released,
+}
+
+/// One owner at a time. A DCP command that fails leaves the display in an
+/// unknown state, so nothing further is handed out until the service restarts.
+#[derive(Debug, Default)]
+pub struct Session {
+    held: bool,
+    shown: bool,
+    frame: u32,
+    failed: bool,
+}
+impl Session {
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+    pub fn held(&self) -> bool {
+        self.held
+    }
+    pub fn step(&self, request: Request) -> Step {
+        match request {
+            Request::Acquire { index } if index != 0 && index != ANY => Step::Refuse(ENODEV),
+            Request::Acquire { .. } if self.held || self.failed => Step::Refuse(EBUSY),
+            Request::Acquire { .. } => Step::Acquire,
+            Request::Present if !self.held || self.failed => Step::Refuse(EINVAL),
+            Request::Present => Step::Present { show: !self.shown },
+            Request::Release if !self.held => Step::Released,
+            Request::Release => Step::Release,
+        }
+    }
+    /// Whether a viewer may have the surface: only while a compositor holds
+    /// it, and not after a failed command.
+    pub fn view(&self) -> Result<(), i64> {
+        if self.held && !self.failed { Ok(()) } else { Err(ENODEV) }
+    }
+    pub fn acquired(&mut self) {
+        self.held = true;
+        self.shown = false;
+    }
+    /// The next frame number, which the client requires to change, or the failure.
+    pub fn presented(&mut self, ok: bool) -> Result<u32, i64> {
+        if !ok {
+            self.failed = true;
+            return Err(EIO);
+        }
+        self.shown = true;
+        self.frame = self.frame.wrapping_add(1);
+        Ok(self.frame)
+    }
+    /// A failed restore keeps the session held: the client retains its custody
+    /// and may retry, as `native::scanout` does.
+    pub fn released(&mut self, ok: bool) -> i64 {
+        if !ok {
+            self.failed = true;
+            return EIO;
+        }
+        self.held = false;
+        self.shown = false;
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(op: u32, argument: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&op.to_le_bytes());
+        out[4..].copy_from_slice(&argument.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn decodes_the_clients_requests_only() {
+        assert_eq!(
+            decode(&request(0, u32::MAX)),
+            Some(Request::Acquire { index: ANY })
+        );
+        assert_eq!(decode(&request(1, 0)), Some(Request::Present));
+        assert_eq!(decode(&request(2, 0)), Some(Request::Release));
+        assert_eq!(decode(&request(3, 0)), None);
+        assert_eq!(decode(&[0; 7]), None);
+        assert_eq!(decode(&[0; 9]), None);
+    }
+
+    #[test]
+    fn view_is_its_own_request_and_needs_a_held_surface() {
+        assert!(decode_view(&request(VIEW, 0)));
+        assert!(!decode_view(&request(VIEW, 1)));
+        assert!(!decode_view(&request(ACQUIRE, 0)));
+        assert!(!decode_view(&[3, 0, 0, 0]));
+        let mut s = Session::default();
+        assert_eq!(s.view(), Err(ENODEV));
+        s.acquired();
+        assert_eq!(s.view(), Ok(()));
+        assert_eq!(s.presented(false), Err(EIO));
+        assert_eq!(s.view(), Err(ENODEV));
+    }
+
+    #[test]
+    fn acquire_reply_matches_the_client_layout() {
+        let info = Info {
+            width: 2560,
+            height: 1600,
+            pitch: 2560,
+            frame: 7,
+            bytes: 2560 * 1600 * 4,
+        };
+        let r = acquire_reply(&info);
+        let word = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        // native::scanout reads status, then index, width, height, pitch at 8..24, frame at 32, bytes at 40.
+        assert_eq!(i64::from_le_bytes(r[..8].try_into().unwrap()), 0);
+        assert_eq!(
+            (word(8), word(12), word(16), word(20), word(32)),
+            (0, 2560, 1600, 2560, 7)
+        );
+        assert_eq!(u64::from_le_bytes(r[40..].try_into().unwrap()), info.bytes);
+        assert_eq!(word(36), LIVE);
+        let p = present_reply(0, 9);
+        assert_eq!(p.len(), 12);
+        assert_eq!(u32::from_le_bytes(p[8..].try_into().unwrap()), 9);
+        assert_eq!(status_reply(EIO), (-5i64).to_le_bytes());
+    }
+
+    #[test]
+    fn one_owner_shows_once_and_restores() {
+        let mut s = Session::default();
+        assert_eq!(s.step(Request::Present), Step::Refuse(EINVAL));
+        assert_eq!(s.step(Request::Release), Step::Released);
+        assert_eq!(s.step(Request::Acquire { index: 1 }), Step::Refuse(ENODEV));
+        assert_eq!(s.step(Request::Acquire { index: ANY }), Step::Acquire);
+        s.acquired();
+        assert_eq!(s.step(Request::Acquire { index: 0 }), Step::Refuse(EBUSY));
+        assert_eq!(s.step(Request::Present), Step::Present { show: true });
+        assert_eq!(s.presented(true), Ok(1));
+        assert_eq!(s.step(Request::Present), Step::Present { show: false });
+        assert_eq!(s.presented(true), Ok(2));
+        assert_eq!(s.step(Request::Release), Step::Release);
+        assert_eq!(s.released(true), 0);
+        // A new owner shows the surface again and frame numbers keep increasing.
+        assert_eq!(s.step(Request::Acquire { index: 0 }), Step::Acquire);
+        s.acquired();
+        assert_eq!(s.step(Request::Present), Step::Present { show: true });
+        assert_eq!(s.presented(true), Ok(3));
+    }
+
+    #[test]
+    fn a_failed_command_stops_handing_out_the_display() {
+        let mut s = Session::default();
+        s.acquired();
+        assert_eq!(s.presented(false), Err(EIO));
+        assert_eq!(s.step(Request::Present), Step::Refuse(EINVAL));
+        // The client may still ask for the firmware surface back.
+        assert_eq!(s.step(Request::Release), Step::Release);
+        assert_eq!(s.released(true), 0);
+        assert_eq!(s.step(Request::Acquire { index: ANY }), Step::Refuse(EBUSY));
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_custody_for_a_retry() {
+        let mut s = Session::default();
+        s.acquired();
+        assert_eq!(s.released(false), EIO);
+        assert!(s.held());
+        assert_eq!(s.step(Request::Release), Step::Release);
+        assert_eq!(s.released(true), 0);
+        assert!(!s.held());
+    }
+}

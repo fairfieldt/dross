@@ -5,6 +5,49 @@ mod map;
 mod watchdog;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
+mod qcom;
+pub(crate) mod qcom_power;
+pub(crate) mod qcom_rmtfs;
+mod qcom_mss_io;
+mod qcom_mss_irq;
+mod qcom_mss_power;
+mod qcom_aop;
+mod qcom_adsp_power;
+pub(crate) mod qcom_adsp_prepare;
+pub(crate) mod qcom_adsp_start;
+mod qcom_speaker_amp;
+mod qcom_usb_power;
+mod qcom_adsp_irqs;
+mod qcom_mss_assign;
+mod qcom_mss_smem;
+mod qcom_adsp_inventory_model;
+mod qcom_adsp_inventory;
+pub(crate) fn adsp_inventory_acquire(authority: &crate::resource::Resource) -> Result<qcom_adsp_inventory::Pending, dross_abi::Error> {
+    qcom_adsp_inventory::acquire(authority)
+}
+pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
+    qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
+}
+pub(crate) mod qcom_pmic;
+mod qcom_mss_staging;
+mod qcom_mss_session;
+pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;
+pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
+    authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,
+    bundle:alloc::sync::Arc<crate::memory::Memory>)->Result<(),dross_abi::Error>{
+    qcom_mss_session::start(process,authority,mba,bundle)
+}
+mod qcom_gpu_power;
+mod qcom_geni_power;
+mod qcom_touch;
+mod qcom_watchdog;
+mod qcom_watchdog_runtime;
+mod qcom_ufs_guard;
+pub(crate) use qcom_ufs_guard::{UfsHandoffGuard, borrow_ufs_handoff};
+pub(crate) mod qcom_pas;
+mod qcom_scm;
+mod qcom_recovery;
+mod qcom_recovery_qualification;
 mod gpu;
 mod pmgr;
 pub(crate) mod pmgr_owner;
@@ -32,6 +75,9 @@ pub mod pm;
 pub use devices::{physical_dma_below_4g, physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
+pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {
+    qcom_watchdog_runtime::kernel_mmio_owned(base, bytes)
+}
 use crate::{
     cpu, mem,
     paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NONCACHED, ATTR_NORMAL, DEVICE_MAP, NOT_GLOBAL, PXN, SHAREABLE, UXN},
@@ -523,7 +569,7 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     assert!(hz > 0);
     UART_WAIT_TICKS.store(hz.div_ceil(10), Ordering::Relaxed);
-    let board = board::Board::read(&fdt, RAM_LIMIT);
+    let mut board = board::Board::read(&fdt, RAM_LIMIT);
     PSCI.store(
         match board.psci {
             board::Psci::Smc => PSCI_SMC,
@@ -542,7 +588,22 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
         board::Uart::None => {}
     }
     let end = image_phys(core::ptr::addr_of!(__kernel_end) as u64);
+    let nc = crate::dma_noncached::select(&fdt, board.ram(), dtb, (image,end));
+    let nc_bytes = crate::dma_noncached::BYTES;
+    if let Some(base) = nc { board.exclude_normal_map(base,base + nc_bytes); }
     map_direct(&board, (image, end));
+    if let Some(base) = nc {
+        let va = crate::dma_noncached::KERNEL_VA;
+        let mapper = map::Mapper { offset: IMAGE_OFFSET.load(Ordering::Relaxed) };
+        let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
+        // No cacheable alias of these pages has existed in Dross. Discard stale firmware lines before first use.
+        unsafe {
+            assert!(mapper.map(root,va,base,nc_bytes,ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN));
+            asm!("dsb sy", "isb");
+            a64_invalidate(va,va + nc_bytes);
+            crate::dma_noncached::publish(base);
+        }
+    }
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
@@ -607,6 +668,8 @@ impl boot::Hooks for Hooks<'_> {
     #[cfg(feature = "audit-test")]
     fn audit(&self) {
         map::audit(paging::kernel_root(), self.board.ram(), self.board.holes());
+        qcom_power::audit_test();
+        crate::dma_noncached::audit_test(self.board.holes());
     }
     fn summary(&self, cpus: u32, hz: u64) {
         crate::println!(

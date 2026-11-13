@@ -43,7 +43,7 @@ impl Gpu {
     ) -> Result<Self> {
         #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
         {
-            dross_native_honeykrisp::require_initialized().map_err(anyhow::Error::msg)?;
+            dross_native_vulkan::require_initialized().map_err(anyhow::Error::msg)?;
             ensure!(backend == Backend::Vulkan, "select Vulkan for this GPU");
             ensure!(
                 bus.is_none(),

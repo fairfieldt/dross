@@ -48,6 +48,7 @@ apple-smc = { path = "../apple-smc", default-features = false }
 apple-wifi = { path = "../../../driver/apple-wifi" }
 oscar-ethernet = { path = "../../unix/ethernet" }
 oscar-wifi-control = { path = "../wifi-control" }
+powerd = { path = "../powerd", default-features = false }
 
 [[bin]]
 name = "apple-pcie-deny"

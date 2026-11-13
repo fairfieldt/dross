@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Build the finite native kernel/init boot for the OnePlus 6 A6003 or 6T A6013, as the mainline tree names."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import abl_sim
+import enchilada_dtb
+import fdt
+import mkboot
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--stock-dtb', type=Path, required=True)
+    p.add_argument('--mainline-dtb', type=Path, required=True)
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--config', type=Path, help='Finite native init configuration')
+    p.add_argument('--module', action='append', default=[], metavar='NAME=PATH',
+                   help='Add an already prepared boot module; repeat for multiple modules')
+    p.add_argument('--probe-watchdog', action='store_true',
+                   help='Arm the qualified fixed watchdog for this finite probe boot')
+    p.add_argument('--modem-session-seconds', type=int, metavar='N',
+                   help='Let completed modem serve steps pet the probe watchdog for N s '
+                        '(1-60; needs --probe-watchdog)')
+    p.add_argument('--usb-session-ms', type=int,
+                   help='with --probe-watchdog: allow a USB session this long (/chosen dross,usb-session-ms); '
+                        'the kernel refuses more than 600000')
+    a = p.parse_args()
+    if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
+        p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
+    # Resolve/read caller inputs before changing cwd or replacing output files.
+    config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
+    modules = []
+    names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
+    for value in a.module:
+        name, separator, filename = value.partition('=')
+        if not separator or not 0 < len(name) < 64 or not name.isascii() or any(
+                not (c.isalnum() or c in '.-_') for c in name) or name in names:
+            p.error(f'invalid or duplicate module name: {name!r}')
+        path = Path(filename).resolve()
+        if not path.is_file() or path.stat().st_size == 0:
+            p.error(f'module must be a nonempty file: {path}')
+        names.add(name)
+        modules.append(f'{name}={path}')
+    if not config or len(modules) > 44:
+        p.error('configuration must be nonempty; at most 44 additional modules are supported')
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    mainline = fdt.parse(a.mainline_dtb.read_bytes())
+    board = enchilada_dtb.board(mainline)
+    tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()), mainline)
+    if a.probe_watchdog:
+        chosen = tree.find('/chosen')
+        if chosen is None:
+            p.error('adapted board tree has no /chosen node')
+        chosen.set('dross,native-probe-watchdog', b'')
+    if a.usb_session_ms is not None:
+        chosen.set('dross,usb-session-ms', a.usb_session_ms.to_bytes(4, 'big'))
+    if a.modem_session_seconds is not None:
+        # The kernel allows up to 30 min; a phone boot here is kept to 60 s from
+        # modem start, and the watchdog still bites 18 s after the last pet.
+        if not a.probe_watchdog or not 1 <= a.modem_session_seconds <= 60:
+            p.error('--modem-session-seconds needs --probe-watchdog and 1-60')
+        chosen.set('dross,modem-session-ms', (a.modem_session_seconds * 1000).to_bytes(4, 'big'))
+    (out / f'dross-{board}.dtb').write_bytes(tree.pack())
+
+    def run(*args, env=None):
+        subprocess.run([str(v) for v in args], cwd=ROOT, env=env, check=True)
+
+    # Keep artifacts in this task's output, including Cargo's intermediate files.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(out / 'cargo'))
+    run('cargo', 'build', '--locked', '--release', '--target',
+        'aarch64-unknown-none', '-p', 'init', env=env)
+    run(sys.executable, 'rv64/module.py',
+        out / 'cargo/aarch64-unknown-none/release/init', out / 'init.elf')
+    env['DROSS_A64_INIT'] = str(out / 'init.elf')
+    run('cargo', 'build', '--locked', '--release', '--target',
+        'aarch64-unknown-none-softfloat', '-p', 'dross', env=env)
+    run(sys.executable, 'aarch64/image.py',
+        out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'dross.Image')
+    (out / 'init.conf').write_bytes(config)
+    # Generate new entropy on every invocation, including subsequent physical boots.
+    run(sys.executable, 'rv64/pack.py', out / 'native.bundle',
+        f'init={out / "init.elf"}', f'init.conf={out / "init.conf"}', *modules)
+    image = mkboot.build((out / 'dross.Image').read_bytes(), tree.pack(),
+                         (out / 'native.bundle').read_bytes())
+    abl_sim.load(image, 8)
+    target = out / f'dross-{board}.img'
+    target.write_bytes(image)
+    print(f'{target}: {len(image)} bytes; no phone commands were run')
+
+
+if __name__ == '__main__':
+    main()

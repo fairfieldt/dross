@@ -1,0 +1,84 @@
+# GENI I2C and RMI4 touch
+
+Portable native-driver foundations for the OnePlus 6's GENI I2C buses and
+Synaptics RMI4 touchscreen. Host tests and an AArch64 library build pass.
+No code in this package has performed physical I2C or touch I/O yet. Evidence:
+`results/oneplus-6/port-20261111/touch/` in the primary checkout.
+
+## Power and mapping boundary
+
+The platform owner must provide exclusive powered MMIO, 19.2 MHz SE source,
+wrapper clocks, pinmux, device rails and startup delay before constructing the
+controller. This package cannot acquire a physical mapping, enable a regulator,
+load firmware, or reset a peripheral. A device-tree node or boolean is not a
+power-ownership proof.
+
+| Bus | Controller | Device |
+| --- | --- | --- |
+| Touch, I2C12 / wrap1 S4 | `0x00a90000+0x4000`, SPI357 / INTID389 | RMI4 at `0x20` |
+| Speaker, I2C4 / wrap0 S4 | `0x00890000+0x4000` | MAX98927 at `0x3a` |
+
+Android inventory independently observed those controller/client addresses.
+Touch additionally needs wrapper1 master/slave AHB votes (GCC `0x5200c`
+bits20/21), SE vote bit26, halt `0x184d4`, RCG `0x184d8`, GPIO49/50 in `qup12`
+mode, VIO enable GPIO88, LDO28 VDD and its BOB input, and attention GPIO125.
+The board's touch pin state also configures GPIO99. The actual R11 v2 pinctrl
+table places GPIO88/125 in EAST and49/50/99 in NORTH; the non-v2 table must
+not be used for this FDT. Speaker uses GPIO89/90 in
+`qup4` mode. These are source-derived prerequisites, not measured power setup.
+
+`i2c::inventory` is read-only once the owner has made register access safe.
+`Controller::attach_powered` refuses absent I2C firmware (protocol3), disabled
+FIFO, an existing DMA/GPI owner, nonempty FIFOs, active commands or unsupported
+FIFO geometry before writing anything. Firmware loading and GPI DMA are not
+implemented. FIFO transfers use no DMA address or SMMU bypass.
+
+The FIFO implementation configures four 8-bit MSB-first words per FIFO word and
+400 kHz timing from 19.2 MHz. Repeated-start reads use STOP_STRETCH on the write,
+then a final read with stop. Every command and abort has a deadline. NACK,
+arbitration and incomplete transfers fail; a partial operation is never retried.
+The driver makes one bounded abort attempt and stays poisoned after failure.
+It never performs bus clear, PHY/controller reset or automatic clock cycling.
+
+## RMI4 and input contract
+
+`rmi4::Transport` owns page selection at register `0xff`; it invalidates its
+cache on transport failure. PDT discovery accumulates interrupt positions and
+finds F01/F12 with a bounded scan. It reads the F12 register descriptors to find
+control8 and data1. Packet-register offsets count present registers, independent
+of packet byte lengths. Missing descriptors or an unsupported object layout are
+refused instead of guessing fixed offsets.
+
+`Sensor::probe` reads geometry and the object layout. `configure` selects F01
+normal/no-sleep/configured state and enables F01 plus absolute F12 attention.
+It refuses flash-programming/invalid status and never issues a sensor reset,
+F54 test, calibration command or firmware update. `read_frame` checks status,
+acknowledges interrupt data, and decodes complete eight-byte F12 objects.
+
+Finger and gloved-finger contacts retain hardware slot IDs. Palms, styluses and
+other recognized non-finger objects are filtered. Malformed types, short packets
+and out-of-range coordinates fail. `Seat` converts complete frames to the
+existing `oscar_desktop::protocol::Input::TouchFrame`, in physical framebuffer
+coordinates. An empty valid frame releases contacts. The owner must send
+`Seat::cancel` after a transport error, reset, malformed report or disconnect,
+before any recovery, so a lost contact cannot remain pressed.
+
+The platform supplies a monotonic timestamp and sends the input through the
+existing seat channel using `Packet::new(0, 0, Message::Input(frame))`.
+GPIO/IRQ binding, power management, a native serving process and physical
+gesture/UI acceptance remain integration work.
+
+## Checks
+
+From `driver/`:
+
+```sh
+CARGO_TARGET_DIR=../dross/target/phone-storage cargo test -p qcom-geni --lib --target aarch64-apple-darwin
+CARGO_TARGET_DIR=../dross/target/phone-storage cargo build --release --target aarch64-unknown-none -p qcom-geni
+```
+
+The recording register model tests packing, repeated starts, FIFO byte order,
+no writes on invalid handoff, error/no-retry behavior and bounded abort. Packet
+tests cover paged PDT/descriptor discovery, configuration, error invalidation,
+contact decode, complete-frame lift/cancel and OSCR packet round-trip. Neither
+model implements the peripheral's silicon or analog bus behavior.

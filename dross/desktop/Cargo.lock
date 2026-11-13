@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adreno630"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "qcom-platform",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -334,6 +343,31 @@ dependencies = [
  "dross-abi",
  "dross-c-runtime",
  "dross-host",
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-turnip"
+version = "0.1.0"
+dependencies = [
+ "adreno630",
+ "ash",
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-host",
+ "dross-rt",
+ "qcom-platform",
+]
+
+[[package]]
+name = "dross-native-vulkan"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-c-runtime",
+ "dross-host",
+ "dross-native-honeykrisp",
+ "dross-native-turnip",
  "dross-rt",
 ]
 
@@ -1477,11 +1511,15 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-c-runtime",
  "dross-native-mesa",
+ "dross-native-turnip",
+ "dross-native-vulkan",
  "dross-rt",
  "noto-sans-mono-bitmap",
  "oscar-desktop",
  "oscar-desktop-native",
+ "qcom-platform",
 ]
 
 [[package]]
@@ -1734,6 +1772,7 @@ dependencies = [
 name = "oscar-tls"
 version = "0.1.0"
 dependencies = [
+ "dross-abi",
  "dross-rt",
  "getrandom 0.2.17",
  "oscar-http",
@@ -1757,6 +1796,23 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+]
+
+[[package]]
+name = "oscar-tray"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+ "oscar-wifi-control",
+ "powerd",
 ]
 
 [[package]]
@@ -1829,6 +1885,7 @@ dependencies = [
  "dross-abi",
  "dross-native-honeykrisp",
  "dross-native-mesa",
+ "dross-native-vulkan",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
@@ -1858,6 +1915,13 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu-types",
+]
+
+[[package]]
+name = "oscar-wifi-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]
@@ -2063,6 +2127,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "powerd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2096,6 +2168,14 @@ dependencies = [
  "bitflags 2.13.2",
  "memchr",
  "unicase",
+]
+
+[[package]]
+name = "qcom-platform"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]

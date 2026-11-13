@@ -4,6 +4,7 @@
 #![no_main]
 extern crate alloc;
 mod address;
+mod announce;
 mod ethernet;
 mod ip_link;
 mod transport;

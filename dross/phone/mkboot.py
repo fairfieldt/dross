@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a boot image for OnePlus's ABL: gzip Image with one DTB appended, in an Android header v1, page size 4096.
 
-Limits follow the 11.1.2.2 ABL as read offline in results/oneplus-6t/firmware/abl-findings.md; none of this has run on a phone.
+Limits follow the 11.1.2.2 ABL as read offline in results/oneplus-6t/firmware/abl-findings.md; enchilada RAM-boot evidence is in results/oneplus-6/boot-20261111/.
 A raw Image in v0 or v1 would fail with "DTB offset is NULL", and raw otherwise needs a DTB that matches on IDs.
 """
 import argparse
