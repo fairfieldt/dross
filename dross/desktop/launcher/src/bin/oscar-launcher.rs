@@ -88,7 +88,7 @@ const ENTRIES: &[Entry] = &[
     Entry {
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
-        services: &[LOCATION], helper: None,
+        services: &[LOCATION], helper: None, audio: false,
     },
     Entry {
         command: "terminal",
