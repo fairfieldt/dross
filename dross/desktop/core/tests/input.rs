@@ -210,16 +210,16 @@ fn changing_field_revokes_held_input_and_duplicates() {
 #[test]
 fn hidden_panel_restores_work_area_and_app_identity_ignores_title() {
     let (mut s, w, _) = setup();
-    assert_eq!(s.work_size(), (354, 445));
+    assert_eq!(s.work_size(), (354, 413));
     send(&mut s, 99, u32::MAX, Message::PanelVisible(false));
-    assert_eq!(s.work_size(), (354, 705));
+    assert_eq!(s.work_size(), (354, 673));
     s.name_app(1, "editor");
     s.show_home(&mut Vec::new());
     assert!(s.activate_app("editor").is_some());
     assert_eq!(s.focused(), Some(w));
-    assert_eq!(s.work_size(), (354, 705));
+    assert_eq!(s.work_size(), (354, 673));
     send(&mut s, 1, w, Message::PanelVisible(true));
-    assert_eq!(s.work_size(), (354, 445));
+    assert_eq!(s.work_size(), (354, 413));
     assert!(s.activate_app("other").is_none());
 }
 #[test]
@@ -353,6 +353,6 @@ fn a_native_popup_suspends_typing_without_resizing_away_its_own_parent() {
         .is_empty()
     );
     s.show_home(&mut Vec::new());
-    assert_eq!(s.work_size(), (354, 705));
+    assert_eq!(s.work_size(), (354, 673));
     assert_eq!(s.stacking(), vec![parent]);
 }

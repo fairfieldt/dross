@@ -24,6 +24,10 @@ def main():
                    help='Add an already prepared boot module; repeat for multiple modules')
     p.add_argument('--probe-watchdog', action='store_true',
                    help='Arm the qualified fixed watchdog for this finite probe boot')
+    p.add_argument('--normal-use', action='store_true',
+                   help='with --probe-watchdog: an interactive image, not a probe. The hardware watchdog is not armed '
+                        'and guarded operations keep only their deadlines (/chosen dross,deadline-guard), so the boot '
+                        'needs no cable or session and has no end. Hold power about 12 s to reset the phone')
     p.add_argument('--modem-session-seconds', type=int, metavar='N',
                    help='Let completed modem serve steps pet the probe watchdog for N s '
                         '(1-60; needs --probe-watchdog)')
@@ -33,6 +37,8 @@ def main():
     a = p.parse_args()
     if a.usb_session_ms is not None and (not a.probe_watchdog or not 0 < a.usb_session_ms <= 600_000):
         p.error('--usb-session-ms needs --probe-watchdog and 1..600000 ms')
+    if a.normal_use and (not a.probe_watchdog or a.usb_session_ms is not None or a.modem_session_seconds is not None):
+        p.error('--normal-use needs --probe-watchdog, and takes no session: nothing has to keep it alive')
     # Resolve/read caller inputs before changing cwd or replacing output files.
     config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
     modules = []
@@ -61,6 +67,8 @@ def main():
         chosen.set('dross,native-probe-watchdog', b'')
     if a.usb_session_ms is not None:
         chosen.set('dross,usb-session-ms', a.usb_session_ms.to_bytes(4, 'big'))
+    if a.normal_use:
+        chosen.set('dross,deadline-guard', b'')
     if a.modem_session_seconds is not None:
         # The kernel allows up to 30 min; a phone boot here is kept to 60 s from
         # modem start, and the watchdog still bites 18 s after the last pet.

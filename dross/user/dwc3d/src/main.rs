@@ -11,7 +11,11 @@ fn main(boot: Handle) -> i32 {
         println!("dwc3d: {error:?}");
     }
     // `@CHANNEL=done` lets init wait for the console to leave the bus (`wait CHANNEL`) when it runs beside other work.
-    if let Some(done) = boot.handle("done") {
+    // In normal use (`usb-stay`) init restarts the machine when it hears from this, so only a restart the host asked
+    // for says anything: a console that failed leaves the phone running without one.
+    if let Some(done) = boot.handle("done")
+        && (result.is_ok() || !dwc3d::native::stays(&boot))
+    {
         let _ = sys::channel_write(done, if result.is_ok() { b"done" } else { b"fail" }, &[]);
     }
     if dwc3d::native::retain_until_reset() {
