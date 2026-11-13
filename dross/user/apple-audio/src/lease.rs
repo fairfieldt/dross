@@ -691,6 +691,9 @@ impl Owner {
         m(tx_unit, sp::SERDES_STATUS, sp::SERDES_EN, 0);
         w(admac, ad::TX_STOP, ad::start_bit(sp::CHANNEL));
         say("transport stopped; buffers and domain retained");
+        // No speaker path any more: close every application endpoint so clients
+        // see PeerClosed rather than a service that stops answering.
+        drop(service);
         let _retained = (space, tx, rx, client, model);
         loop {
             sleep(1000)
