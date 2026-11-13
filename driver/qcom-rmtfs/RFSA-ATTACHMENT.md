@@ -104,8 +104,10 @@ requested intervals through bounded Memory.read/write and preallocated bounce
 RAM. Do not sweep the entire shared region. Complete WRITE snapshots and RAM
 commits before making success response bytes accessible. For READ, commit only
 the requested NC intervals and read them back before publishing its reply.
-Each operation has a 1 s cap (was 250 ms; a 2 MiB read used 152 ms of it) clipped to the same whole guard and checks between
-64KiB chunks. Retained request/reply and caller-generation receipts protect the
+Each operation has a 1 s cap (was 250 ms; a 2 MiB read used 152 ms of it) clipped to the same whole guard. It checks
+ownership fully (guard, modem power with its AOP mailbox, modem watchdog, SMP2P) at its begin and end and at least every
+20 ms between, and identity, epoch and its deadline on every 64KiB chunk: one full check cost 1.55 ms on the 6T, and
+four per chunk made a 2 MiB read take 425 ms. GLINK edge operations follow the same 20 ms rule. Retained request/reply and caller-generation receipts protect the
 APPS side; no assertion of atomicity against an arbitrary misbehaving Q6 writer
 is made. All replayed READ data remains tied to the actual retained generation.
 
