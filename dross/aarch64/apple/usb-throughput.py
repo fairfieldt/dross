@@ -11,15 +11,19 @@ import argparse, functools, http.server, json, re, socket, subprocess, threading
 from pathlib import Path
 
 GUEST = '192.168.0.206'
+# The Wi-Fi address, which stays reachable while the wired link restarts.
+WIFI = '192.168.0.27'
 CREDENTIALS = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
 
 
-def ssh(ticket, script, timeout):
+def ssh(ticket, script, timeout, host=GUEST, stdin=None):
     command = ['gpuq', '--on', 'hallow', 'run', str(ticket), '--', 'ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
                '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'AddKeysToAgent=no', '-o', 'ServerAliveInterval=2',
                '-o', 'ServerAliveCountMax=4', '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                '-o', 'UserKnownHostsFile=' + str(CREDENTIALS / 'known_hosts'), '-i', str(CREDENTIALS / 'test-client'),
-               f'root@{GUEST}', script]
+               f'root@{host}', script]
+    if stdin is not None:
+        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout)
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
 
 
@@ -60,9 +64,17 @@ def main():
     parser.add_argument('--download-megabytes', type=int, help='default: --megabytes')
     parser.add_argument('--disk-file', help='a file on the USB disk, at least --megabytes long, as the guest names it')
     parser.add_argument('--command')
+    parser.add_argument('--wifi', action='store_true', help='run --command over the Wi-Fi address')
+    parser.add_argument('--ship', type=Path, metavar='ELF', help='put ELF at /tmp/services/apple-usbd over Wi-Fi, so init restarts apple-usbd with it')
     args = parser.parse_args()
+    if args.ship:
+        result = ssh(args.ticket, '/bin/busybox mkdir -p /tmp/services && /bin/busybox cat > /tmp/services/apple-usbd.new && '
+                     '/bin/busybox mv /tmp/services/apple-usbd.new /tmp/services/apple-usbd && /bin/busybox ls -l /tmp/services',
+                     60, WIFI, args.ship.read_bytes())
+        print(result.stdout.decode(errors='replace'), result.stderr.decode(errors='replace')[-500:], end='')
+        raise SystemExit(result.returncode)
     if args.command:
-        result = ssh(args.ticket, args.command, 60)
+        result = ssh(args.ticket, args.command, 60, WIFI if args.wifi else GUEST)
         print(result.stdout, end='')
         raise SystemExit(result.returncode)
     if not args.out or args.out.exists() or 'results' not in args.out.resolve().parts:
