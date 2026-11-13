@@ -8,6 +8,10 @@
 //!   after it. Bytes sent at another rate are lost in both directions.
 //! - A line change while the host transmitter is busy corrupts the bytes in flight; the fake
 //!   then stops answering.
+//! - It sends only while the host's RTS (its CTS) is ready; until then its bytes wait, in order.
+//!   [`FakePort`] has RTS ready on the flow line states, as Linux leaves the port, unless
+//!   [`FakePort::rts_never_ready`] models an engine that never drives it ready (bt-stage3-5:
+//!   the RTS pin read not ready in every sample of the version wait, and no byte came).
 //! - Patch segments are answered only when the patch's download mode asks for it, and the last
 //!   one always; every NVM segment is answered.
 //! - After `HCI_Reset` it speaks in-band sleep: it wakes the host with `0xFD` and waits for
@@ -426,9 +430,9 @@ impl FakeChip {
         }
     }
 
-    /// Next time the chip has something to do.
-    pub fn next_event(&self) -> Option<u64> {
-        let mut t = self.out.front().map(|&(at, _, _)| at);
+    /// Next time the chip has something to do. Output held for the host's RTS is not an event.
+    pub fn next_event(&self, host_rts_ready: bool) -> Option<u64> {
+        let mut t = self.out.front().filter(|_| host_rts_ready).map(|&(at, _, _)| at);
         let mut take = |v: u64| t = Some(t.map_or(v, |t| t.min(v)));
         if let Phase::Booting { ready_at } = self.phase {
             take(ready_at);
@@ -443,10 +447,16 @@ impl FakeChip {
         t
     }
 
-    /// Bytes due by `now` go to `rx` if the host listens at their rate.
-    pub fn deliver(&mut self, now: u64, line: Line, rx: &mut VecDeque<u8>) {
+    /// Bytes waiting to leave the chip, including those held for the host's RTS.
+    pub fn waiting(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Bytes due by `now` go to `rx` if the host listens at their rate. Nothing leaves while
+    /// `host_rts_ready` is false (hardware flow control: the host's RTS is the chip's CTS).
+    pub fn deliver(&mut self, now: u64, line: Line, host_rts_ready: bool, rx: &mut VecDeque<u8>) {
         while let Some(&(at, baud, b)) = self.out.front() {
-            if at > now {
+            if at > now || !host_rts_ready {
                 break;
             }
             self.out.pop_front();
@@ -472,6 +482,9 @@ pub struct FakePort {
     pub busy_line_changes: u32,
     /// Every byte the host sent, with the time and line.
     pub sent: Vec<(u64, Line, u8)>,
+    /// The host's RTS is never ready, whatever the line state: the engine as bt-stage3-5 ran
+    /// it, with the read started without `UART_PARAM_RFR_OPEN`.
+    pub rts_never_ready: bool,
 }
 
 impl FakePort {
@@ -487,7 +500,14 @@ impl FakePort {
             lines: Vec::new(),
             busy_line_changes: 0,
             sent: Vec::new(),
+            rts_never_ready: false,
         }
+    }
+
+    /// The host's RTS: ready on the flow line states (automatic, with room), held not ready
+    /// without flow (`hci_uart_set_flow_control(hu, true)`).
+    pub fn rts_ready(&self) -> bool {
+        self.line.flow() && !self.rts_never_ready
     }
 
     pub fn now_us(&self) -> u64 {
@@ -507,7 +527,8 @@ impl FakePort {
             self.chip.hear(at, &[b], line);
         }
         self.chip.tick(self.now);
-        self.chip.deliver(self.now, self.line, &mut self.rx);
+        let rts = self.rts_ready();
+        self.chip.deliver(self.now, self.line, rts, &mut self.rx);
     }
 
     fn cost(&mut self) {
@@ -527,7 +548,7 @@ impl FakePort {
     /// Next time a byte reaches the chip or the chip does something.
     pub fn next_event(&self) -> Option<u64> {
         let wire = self.wire.front().map(|&(at, _, _)| at);
-        match (wire, self.chip.next_event()) {
+        match (wire, self.chip.next_event(self.rts_ready())) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }

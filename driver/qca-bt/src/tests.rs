@@ -510,6 +510,55 @@ fn silent_chip() {
     assert_eq!(sd.into_port().chip.log.last(), Some(&Record::Pulse { byte: 0xC0, baud: 2400, flow: false }));
 }
 
+/// bt-stage3-5: the chip booted (RX idle-high after 0xFC) but nothing came during the version
+/// wait while the host's RTS pin read not ready throughout. The fake chip hears the query and
+/// queues its answer, but holds it for the host's RTS: start-up fails at the version.
+#[test]
+fn a_chip_never_cleared_to_send_is_silent_at_the_version() {
+    let config = Config { reply_timeout_ms: 1_000, ..Config::default() };
+    let mut nvm = fake::nvm_set();
+    let f = patch(10, 3);
+    let mut port = FakePort::new(Knobs::default());
+    port.rts_never_ready = true;
+    let mut s = Startup::new(port, config);
+    assert_eq!(fake::run(&mut s, &f, &mut nvm).unwrap_err(), Error::Timeout(Stage::Version));
+    let chip = &s.port().chip;
+    assert!(chip.powered());
+    let cmds: Vec<(u16, Vec<u8>, bool)> = chip.commands().map(|(o, p, r)| (o, p.to_vec(), r)).collect();
+    assert_eq!(cmds, [(0xFC00, vec![0x19], true)], "query heard and answered");
+    assert!(chip.waiting() > 0, "the answer is held");
+    assert_eq!(chip.lost, 0);
+}
+
+/// Hardware flow control both ways: an answer due while the host's line has no flow waits, and
+/// arrives whole when flow is on again.
+#[test]
+fn the_chip_holds_its_answer_until_the_host_rts_is_ready() {
+    let mut p = FakePort::new(Knobs::default());
+    p.set_line(Line::Init115200NoFlow).unwrap();
+    p.send(&[0xFC]).unwrap();
+    p.advance_to_ms(100);
+    p.set_line(Line::Init115200Flow).unwrap();
+    p.send(&[0x01, 0x00, 0xFC, 0x01, 0x19]).unwrap();
+    // RTS dropped once the query has left (5 x 87 us) and before the answer is due (300 us
+    // after that).
+    let t = p.now_us();
+    p.advance_to_us(t + 450);
+    assert!(p.tx_empty().unwrap());
+    p.set_line(Line::Init115200NoFlow).unwrap();
+    assert_eq!((p.busy_line_changes, p.chip.confused), (0, false));
+    p.advance_to_ms(150);
+    let mut buf = [0; 32];
+    assert_eq!(p.recv(&mut buf).unwrap(), 0);
+    assert_eq!(p.next_event(), None, "held output is not an event");
+    let held = p.chip.waiting();
+    assert!(held > 0);
+    p.set_line(Line::Init115200Flow).unwrap();
+    p.advance_to_ms(151);
+    assert_eq!(p.recv(&mut buf).unwrap(), held);
+    assert_eq!(buf[..3], [h4::EVENT, vendor::HCI_EV_VENDOR, held as u8 - 3]);
+}
+
 #[test]
 fn wrong_product_or_rom() {
     let mut nvm = fake::nvm_set();
@@ -824,5 +873,5 @@ fn fake_flush_drops_queued_bytes_and_lets_the_leaving_one_finish() {
     assert!(!port.tx_empty().unwrap());
     port.advance_to_us(t0 + 4_300);
     assert!(port.tx_empty().unwrap());
-    assert_eq!(port.next_event(), port.chip.next_event());
+    assert_eq!(port.next_event(), port.chip.next_event(port.rts_ready()));
 }
