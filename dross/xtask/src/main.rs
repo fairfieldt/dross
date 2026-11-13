@@ -24,7 +24,9 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); --browser ELF
            --browser-roots PEM add the Servo browser; ARGS go to aarch64/apple/desktop.py (--address IP/PREFIX
            --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
-           internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
+           internal display service, --camera for the built-in camera and the Camera program, with
+           --camera-check [SETTINGS] to exercise the service, or --camera-test SETTINGS for a capture by the
+           driver alone); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
            composes on the GPU, through DCP's scanout with --dcp (adds --agx)
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
