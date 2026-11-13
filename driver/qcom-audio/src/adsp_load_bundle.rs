@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed public OEM ADSP LOAD bundle. No device mapping, PAS or hardware ownership.
+//! One parts table per ADSP image variant; the magic says which. The 6T's parts sit at the 6's offsets (its two
+//! longer segments still fit their pages), so both bundles have the same length.
 use super::{Error, Result};
+pub use crate::adsp::Variant;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 pub const LOGICAL_BYTES: usize = 11120552;
 pub const PADDED_BYTES: usize = 11120640;
 const HEADER: usize = 4096;
 const MAGIC: &[u8; 8] = b"ADSP11L1";
+/// The OnePlus 6T's bundle.
+const FAJITA_MAGIC: &[u8; 8] = b"ADSP11F1";
 #[derive(Clone, Copy)]
 struct Part {
     index: u16,
@@ -124,8 +129,35 @@ const PARTS: [Part; 12] = [
         ],
     },
 ];
-pub fn validate_part(index: u16, bytes: &[u8]) -> Result<()> {
-    let part = PARTS.iter().find(|p| p.index == index).ok_or(Error::Format)?;
+/// The 6T's parts: the 6's offsets, its own sizes for 4 and 5, and its own hashes where its files differ.
+const FAJITA_PARTS: [Part; 12] = {
+    let mut parts = PARTS;
+    parts[0].sha256 = [0xce, 0x82, 0xe7, 0x40, 0xd7, 0xb2, 0xbb, 0x2c, 0x2a, 0x9a, 0x75, 0x9a, 0x29, 0x01, 0x73, 0xff, 0xf6, 0x44, 0x67, 0x61, 0xb4, 0xe3, 0xed, 0x45, 0x62, 0xef, 0x82, 0x60, 0x58, 0x71, 0xa7, 0x90];
+    parts[1].sha256 = [0xf8, 0x92, 0x4a, 0xfc, 0xc4, 0x64, 0x2f, 0xb4, 0xcf, 0x58, 0x33, 0x82, 0x5b, 0xe2, 0x3e, 0x60, 0x36, 0xf2, 0x25, 0xb1, 0xd0, 0x17, 0x25, 0xf2, 0x8f, 0xb3, 0xde, 0x86, 0xfc, 0xe7, 0xd2, 0x2b];
+    parts[2].sha256 = [0xe9, 0x72, 0xdd, 0x3e, 0xcc, 0xdf, 0xe6, 0x96, 0x82, 0xe1, 0x96, 0x62, 0x65, 0xa1, 0xad, 0x03, 0xb2, 0x14, 0xe9, 0x19, 0xd7, 0x8b, 0xa3, 0xe6, 0x7a, 0x1a, 0x1a, 0x4b, 0xb9, 0x1b, 0xca, 0xe1];
+    parts[3].sha256 = [0x1f, 0x30, 0x05, 0x3f, 0x41, 0x68, 0x11, 0xa0, 0x25, 0x47, 0x16, 0x0f, 0x7c, 0xe0, 0xcc, 0xbf, 0xc3, 0xbc, 0xe5, 0xe5, 0x98, 0x40, 0x39, 0xaf, 0xc1, 0x7a, 0x50, 0x65, 0x40, 0xd7, 0xaf, 0x56];
+    parts[4].sha256 = [0x77, 0x77, 0x23, 0x28, 0x46, 0xef, 0x89, 0x0b, 0xdc, 0x04, 0xf8, 0xf5, 0x48, 0x3a, 0xab, 0x56, 0x67, 0xba, 0x89, 0xbc, 0xc0, 0xd7, 0xb6, 0x6a, 0xbc, 0x79, 0xed, 0x39, 0x8e, 0x75, 0xbb, 0x36];
+    parts[6].sha256 = [0x5b, 0x5a, 0x84, 0x58, 0xfb, 0x84, 0xb5, 0xe8, 0x6b, 0x7d, 0x6d, 0x3f, 0xdd, 0xd3, 0x17, 0xc0, 0x67, 0x8d, 0xee, 0x98, 0x6a, 0x54, 0xad, 0x55, 0x02, 0x63, 0xd6, 0xfc, 0xb7, 0xf8, 0x0d, 0x63];
+    parts[8].sha256 = [0x7e, 0x8f, 0x8b, 0x12, 0x08, 0xb5, 0x7f, 0x07, 0x5b, 0xbd, 0x56, 0x65, 0x51, 0x9e, 0x3a, 0x31, 0xff, 0xf0, 0x5b, 0xcb, 0x3e, 0xbc, 0x96, 0x83, 0x1c, 0xde, 0xca, 0x08, 0xc4, 0x98, 0x96, 0xe0];
+    parts[9].sha256 = [0x70, 0x18, 0xbc, 0xf3, 0xa4, 0x13, 0x9f, 0xd0, 0x80, 0x8f, 0x21, 0x43, 0x93, 0xa1, 0x91, 0xfa, 0xb6, 0xea, 0xe9, 0x22, 0x15, 0xa6, 0x30, 0x0d, 0xa6, 0x6c, 0x34, 0x06, 0xef, 0x4d, 0x05, 0x94];
+    parts[2].bytes = 1849280;
+    parts[3].bytes = 1144476;
+    parts
+};
+fn parts(variant: Variant) -> &'static [Part; 12] {
+    match variant {
+        Variant::Enchilada => &PARTS,
+        Variant::Fajita => &FAJITA_PARTS,
+    }
+}
+fn magic(variant: Variant) -> &'static [u8; 8] {
+    match variant {
+        Variant::Enchilada => MAGIC,
+        Variant::Fajita => FAJITA_MAGIC,
+    }
+}
+pub fn validate_part(variant: Variant, index: u16, bytes: &[u8]) -> Result<()> {
+    let part = parts(variant).iter().find(|p| p.index == index).ok_or(Error::Format)?;
     if bytes.len() != part.bytes || Sha256::digest(bytes).as_slice() != part.sha256 {
         return Err(Error::Format);
     }
@@ -139,14 +171,16 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 pub struct Bundle<'a> {
     bytes: &'a [u8],
+    variant: Variant,
 }
 impl<'a> Bundle<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         if ![LOGICAL_BYTES, PADDED_BYTES].contains(&bytes.len()) {
             return Err(Error::Bounds);
         }
-        if &bytes[..8] != MAGIC
-            || bytes[8..12] != 1u32.to_le_bytes()
+        let variant = Variant::ALL.into_iter().find(|&v| &bytes[..8] == magic(v)).ok_or(Error::Format)?;
+        let table = parts(variant);
+        if bytes[8..12] != 1u32.to_le_bytes()
             || bytes[12..16] != 12u32.to_le_bytes()
             || u64_at(bytes, 16) != LOGICAL_BYTES as u64
             || bytes[24..32].iter().any(|&x| x != 0)
@@ -154,7 +188,7 @@ impl<'a> Bundle<'a> {
         {
             return Err(Error::Format);
         }
-        for (n, p) in PARTS.iter().enumerate() {
+        for (n, p) in table.iter().enumerate() {
             let at = 32 + n * 24;
             if u16_at(bytes, at) != p.index
                 || bytes[at + 2..at + 8].iter().any(|&x| x != 0)
@@ -163,31 +197,35 @@ impl<'a> Bundle<'a> {
             {
                 return Err(Error::Format);
             }
-            validate_part(p.index, &bytes[p.offset..p.offset + p.bytes])?;
-            let next = PARTS.get(n + 1).map(|p| p.offset).unwrap_or(bytes.len());
+            validate_part(variant, p.index, &bytes[p.offset..p.offset + p.bytes])?;
+            let next = table.get(n + 1).map(|p| p.offset).unwrap_or(bytes.len());
             if bytes[p.offset + p.bytes..next].iter().any(|&x| x != 0) {
                 return Err(Error::Format);
             }
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, variant })
+    }
+    /// The handset image these parts are; it must be the metadata's (adsp::Firmware::variant).
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
     pub fn segment(&self, index: u16) -> Option<&'a [u8]> {
-        let p = PARTS.iter().find(|p| p.index == index)?;
+        let p = parts(self.variant).iter().find(|p| p.index == index)?;
         Some(&self.bytes[p.offset..p.offset + p.bytes])
     }
 }
 /// CPU-only construction. Exact hashes mandatory; no .b00/.b01/.b14 or PA.
-pub fn encode<'a>(mut part: impl FnMut(u16) -> Option<&'a [u8]>) -> Result<Vec<u8>> {
+pub fn encode<'a>(variant: Variant, mut part: impl FnMut(u16) -> Option<&'a [u8]>) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(LOGICAL_BYTES).map_err(|_| Error::Allocation)?;
     bytes.resize(LOGICAL_BYTES, 0);
-    bytes[..8].copy_from_slice(MAGIC);
+    bytes[..8].copy_from_slice(magic(variant));
     bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
     bytes[12..16].copy_from_slice(&12u32.to_le_bytes());
     bytes[16..24].copy_from_slice(&(LOGICAL_BYTES as u64).to_le_bytes());
-    for (n, p) in PARTS.iter().enumerate() {
+    for (n, p) in parts(variant).iter().enumerate() {
         let data = part(p.index).ok_or(Error::Missing)?;
-        validate_part(p.index, data)?;
+        validate_part(variant, p.index, data)?;
         let at = 32 + n * 24;
         bytes[at..at + 2].copy_from_slice(&p.index.to_le_bytes());
         bytes[at + 8..at + 16].copy_from_slice(&(p.offset as u64).to_le_bytes());
@@ -196,4 +234,20 @@ pub fn encode<'a>(mut part: impl FnMut(u16) -> Option<&'a [u8]>) -> Result<Vec<u
     }
     Bundle::parse(&bytes)?;
     Ok(bytes)
+}
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    #[test]
+    fn the_6t_parts_keep_the_6s_offsets_and_fit_them() {
+        for (n, (a, b)) in FAJITA_PARTS.iter().zip(PARTS.iter()).enumerate() {
+            assert_eq!((a.index, a.offset), (b.index, b.offset));
+            let next = FAJITA_PARTS.get(n + 1).map(|p| p.offset).unwrap_or(LOGICAL_BYTES);
+            assert!(a.offset + a.bytes <= next, "part {} overruns", a.index);
+            assert_eq!(a.bytes != b.bytes, [4, 5].contains(&a.index));
+            // Parts 7, 9, 12 and 13 are byte-identical in both OTAs.
+            assert_eq!(a.sha256 == b.sha256, [7, 9, 12, 13].contains(&a.index));
+        }
+        assert_ne!(magic(Variant::Enchilada), magic(Variant::Fajita));
+    }
 }

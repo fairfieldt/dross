@@ -387,6 +387,8 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
     let custody=initialized.claim_start(process)?;
     custody.image().read(0,&mut metadata)?;
     let firmware=Arc::new(Firmware::parse(&metadata,|index|parsed.segment(index)).map_err(|_|Error::InvalidArgs)?);
+    // One handset's image throughout: the 6T's parts never stage under the 6's metadata, nor the reverse.
+    if firmware.variant()!=parsed.variant(){return Err(Error::InvalidArgs)}
     custody.verify()?;
     crate::println!("qcom-adsp-start: bundle checked in {} ms; lifecycle left {} ms",ms(crate::time::now_ns().saturating_sub(preflight)),ms(custody.deadline()?.saturating_sub(crate::time::now_ns())));
     let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned,apr:None}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
