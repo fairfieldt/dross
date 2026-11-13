@@ -4,9 +4,10 @@
 //! engine in UART_ATTACH, so only stage 3 is built:
 //!
 //! Stage 3: acquire the Bluetooth power profile 8 (clock votes and the L7A,
-//! L17A, L25A rails) from `resource/qcom-bt-power`; UART_ATTACH; optionally a
-//! few bytes through the engine's internal loopback at 115200 (`%bt-loopback=1`;
-//! the pattern holds neither 0xFC nor 0xC0); then the WCN3990 start-up of
+//! L17A, L25A rails) from `resource/qcom-bt-power`; UART_ATTACH; only with
+//! `%bt-loopback=1`, a few bytes through the engine's internal loopback at
+//! 115200 (the pattern holds neither 0xFC nor 0xC0; Linux's sequence has no
+//! such check, so it is off by default); then the WCN3990 start-up of
 //! driver/qca-bt over UART_LINE/SEND/RECV: power-off and power-on bytes,
 //! version query, baud switch to 3.2 Mbaud, patch and NVM download, HCI_Reset;
 //! then driver/bt-host's start-up (HCI_Reset, Read_Local_Version, Read_BD_ADDR,
@@ -14,11 +15,12 @@
 //! scans, advertises or connects; no address is printed. Last, the
 //! pre-shutdown command and the power-off byte, so Android finds the chip
 //! idle. Prints timings, the UART error counters and one PASS/FAIL line that
-//! names the first failing step.
+//! names the first failing step; a refused UART call is printed with its name
+//! and the kernel's error (the kernel prints its reason just before).
 //!
 //! ```text
 //! check-timeout 10000
-//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619 %bt-loopback=1
+//! native-check btcheck 0 @resource/qcom-bt-power=resource/qcom-bt-power @module/crbtfw21=firmware/crbtfw21 @module/crnv21=firmware/crnv21 %btcheck-stage=3 %bt-patch-bytes=217676 %bt-nvm-bytes=4619
 //! sleep 5000
 //! reboot
 //! ```
@@ -29,7 +31,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec::Vec};
 use bt_host::{Host, HostEvent, hci::PacketType as HciType};
 use dross_rt::{Error, Handle, abi::vm, bootstrap::Bootstrap, println, sys};
 use qca_bt::{
@@ -94,7 +96,7 @@ fn module(boot: &Bootstrap, name: &str, key: &str) -> Result<&'static [u8], &'st
 }
 
 /// The kernel-owned UART as qca-bt sees it. Records when the power-on byte
-/// left and the CTS/RX levels around it.
+/// left, the CTS/RX levels around it, and the last refused call.
 struct Uart {
     lease: Handle,
     line: Option<Line>,
@@ -103,10 +105,30 @@ struct Uart {
     /// 100 ms after it.
     before_pulse: Option<u64>,
     after_pulse: Option<u64>,
+    /// The last call the kernel refused and its error.
+    refused: Option<(&'static str, Error)>,
 }
+const LINE_CALLS: [&str; 4] =
+    ["UART_LINE 2400 no flow", "UART_LINE 115200 no flow", "UART_LINE 115200 flow", "UART_LINE 3200000 flow"];
 impl Uart {
-    fn state(&self) -> Result<u64, Error> {
-        sys::uart_send(self.lease, &[])
+    fn new(lease: Handle) -> Self {
+        Self { lease, line: None, pulse_ms: None, before_pulse: None, after_pulse: None, refused: None }
+    }
+    /// Records the result of `call` (a refusal, or none after a success),
+    /// then passes it on.
+    fn check<T>(&mut self, call: &'static str, r: Result<T, Error>) -> Result<T, Error> {
+        self.refused = r.as_ref().err().map(|&e| (call, e));
+        r
+    }
+    fn state(&mut self) -> Result<u64, Error> {
+        let r = sys::uart_send(self.lease, &[]);
+        self.check("UART_SEND state", r)
+    }
+    /// One line naming the last refused call, if any.
+    fn print_refusal(&self) {
+        if let Some((call, e)) = self.refused {
+            println!("btcheck: refused by {call}: {e:?}");
+        }
     }
 }
 impl Port for Uart {
@@ -116,14 +138,16 @@ impl Port for Uart {
         if pulse && self.before_pulse.is_none() {
             self.before_pulse = Some(self.state()?);
         }
-        let taken = (sys::uart_send(self.lease, bytes)? & 0xffff_ffff) as usize;
+        let r = sys::uart_send(self.lease, bytes);
+        let taken = (self.check("UART_SEND", r)? & 0xffff_ffff) as usize;
         if pulse && taken == 1 {
             self.pulse_ms = Some(now_ms());
         }
         Ok(taken)
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        sys::uart_recv(self.lease, buf)
+        let r = sys::uart_recv(self.lease, buf);
+        self.check("UART_RECV", r)
     }
     fn set_line(&mut self, line: Line) -> Result<(), Error> {
         let state = match line {
@@ -132,15 +156,18 @@ impl Port for Uart {
             Line::Init115200Flow => 2,
             Line::Run3200000Flow => 3,
         };
+        let call = LINE_CALLS[state as usize];
         // The kernel refuses a line change while a byte is still leaving;
         // give the transmitter up to 5 ms, then ask once more.
-        if let Err(Error::Busy) = sys::uart_line(self.lease, state, false) {
+        let mut r = sys::uart_line(self.lease, state, false);
+        if let Err(Error::Busy) = r {
             let until = now_ms() + 5;
-            while self.state()? >> 32 & 3 != 3 && now_ms() < until {
+            while self.state()? >> 32 & 1 != 1 && now_ms() < until {
                 sys::yield_now();
             }
-            sys::uart_line(self.lease, state, false)?;
+            r = sys::uart_line(self.lease, state, false);
         }
+        self.check(call, r)?;
         if line == Line::Init115200Flow && self.pulse_ms.is_some() && self.after_pulse.is_none() {
             self.after_pulse = Some(self.state()?);
         }
@@ -149,6 +176,11 @@ impl Port for Uart {
     }
     fn tx_empty(&mut self) -> Result<bool, Error> {
         Ok(self.state()? >> 32 & 3 == 3)
+    }
+    /// UART_SEND with flush 1: the kernel ends an unfinished transmit.
+    fn flush_tx(&mut self) -> Result<(), Error> {
+        let r = sys::uart_flush(self.lease);
+        self.check("UART_SEND flush", r).map(|_| ())
     }
     fn now_ms(&mut self) -> u64 {
         now_ms()
@@ -237,7 +269,8 @@ fn stage3(boot: &Bootstrap) -> i32 {
         Ok(word) => {
             let [overrun, framing, brk, parity] = counters(word);
             println!(
-                "btcheck: uart overrun {overrun} framing {framing} break {brk} parity {parity}{}",
+                "btcheck: uart overrun {overrun} framing {framing} break {brk} parity {parity} cancelled {}{}",
+                word >> 56 & 0x7f,
                 if word >> 63 != 0 { ", port poisoned" } else { "" }
             );
         }
@@ -256,36 +289,57 @@ fn stage3(boot: &Bootstrap) -> i32 {
 }
 
 /// Internal loopback at 115200 with flow control (RTS looped to CTS), a few
-/// bytes, then loopback off. RX is drained first.
-fn loopback(lease: Handle) -> Result<(), &'static str> {
-    sys::uart_line(lease, 2, true).map_err(|_| "line refused")?;
-    let result = (|| {
-        let mut scratch = [0u8; 64];
-        for _ in 0..16 {
-            if sys::uart_recv(lease, &mut scratch).map_err(|_| "receive refused")? == 0 {
-                break;
-            }
+/// bytes, then loopback off; the kernel ends a loopback transmit still
+/// unfinished then. RX is drained first. Each failure names the call and the
+/// kernel's error; when the bytes did not come back, one line gives the
+/// transmitter state and the CTS/RX levels.
+fn loopback(lease: Handle) -> Result<(), String> {
+    sys::uart_line(lease, 2, true).map_err(|e| format!("{} loopback on: {e:?}", LINE_CALLS[2]))?;
+    let result = loop_bytes(lease);
+    if result.is_err() {
+        match sys::uart_send(lease, &[]) {
+            Ok(w) => println!(
+                "btcheck: loopback transmitter {}, TX FIFO {}, cts {} rx {}",
+                if w >> 32 & 1 != 0 { "idle" } else { "running" },
+                if w >> 33 & 1 != 0 { "empty" } else { "not empty" },
+                w >> 35 & 1,
+                w >> 34 & 1
+            ),
+            Err(e) => println!("btcheck: loopback state refused by UART_SEND state: {e:?}"),
         }
-        let taken = sys::uart_send(lease, &PATTERN).map_err(|_| "send refused")? & 0xffff_ffff;
-        if taken != PATTERN.len() as u64 {
-            return Err("send not taken");
+    }
+    let off = sys::uart_line(lease, 2, false).map(|_| ()).map_err(|e| format!("{} loopback off: {e:?}", LINE_CALLS[2]));
+    match (result, off) {
+        (Ok(()), off) => off,
+        (Err(why), Ok(())) => Err(why),
+        (Err(why), Err(off)) => Err(format!("{why}; {off}")),
+    }
+}
+fn loop_bytes(lease: Handle) -> Result<(), String> {
+    let recv_refused = |e| format!("UART_RECV: {e:?}");
+    let mut scratch = [0u8; 64];
+    for _ in 0..16 {
+        if sys::uart_recv(lease, &mut scratch).map_err(recv_refused)? == 0 {
+            break;
         }
-        let mut got = [0u8; PATTERN.len()];
-        let mut have = 0;
-        let until = now_ms() + 20;
-        while have < got.len() && now_ms() < until {
-            have += sys::uart_recv(lease, &mut got[have..]).map_err(|_| "receive refused")?;
-        }
-        if have != got.len() {
-            return Err("bytes missing");
-        }
-        if got != PATTERN {
-            return Err("bytes differ");
-        }
-        Ok(())
-    })();
-    sys::uart_line(lease, 2, false).map_err(|_| "loopback off refused")?;
-    result
+    }
+    let taken = sys::uart_send(lease, &PATTERN).map_err(|e| format!("UART_SEND: {e:?}"))? & 0xffff_ffff;
+    if taken != PATTERN.len() as u64 {
+        return Err(format!("UART_SEND took {taken} of {} bytes", PATTERN.len()));
+    }
+    let mut got = [0u8; PATTERN.len()];
+    let mut have = 0;
+    let until = now_ms() + 20;
+    while have < got.len() && now_ms() < until {
+        have += sys::uart_recv(lease, &mut got[have..]).map_err(recv_refused)?;
+    }
+    if have != got.len() {
+        return Err(format!("{have} of {} bytes back in 20 ms", got.len()));
+    }
+    if got != PATTERN {
+        return Err(format!("bytes differ: {got:02x?}"));
+    }
+    Ok(())
 }
 
 fn stage_name(stage: Stage) -> &'static str {
@@ -304,7 +358,7 @@ fn stage_name(stage: Stage) -> &'static str {
 
 /// Start-up, host start-up, shutdown. False on any failure (recorded in `v`).
 fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdict) -> bool {
-    let uart = Uart { lease, line: None, pulse_ms: None, before_pulse: None, after_pulse: None };
+    let uart = Uart::new(lease);
     let config = Config { reply_timeout_ms: REPLY_MS, patch_product: 0x000a, patch_version: None };
     let mut s = Startup::new(uart, config);
     let begin = now_ms();
@@ -366,6 +420,7 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
                     E::Port(_) => "uart",
                 };
                 println!("btcheck: start-up failed at {stage}: {e:?}");
+                s.port().print_refusal();
                 if matches!(e, E::Timeout(Stage::Version)) {
                     let u = s.port();
                     let (b, a, n) = (levels(u.before_pulse), levels(u.after_pulse), levels(u.state().ok()));
@@ -431,6 +486,7 @@ fn controller(lease: Handle, patch: &'static [u8], nvm: &mut [u8], v: &mut Verdi
             Ok(_) => sys::yield_now(),
             Err(e) => {
                 println!("btcheck: shutdown failed {e:?}");
+                sd.port().print_refusal();
                 break None;
             }
         }
@@ -478,6 +534,7 @@ fn host(link: &mut Link<Uart>, deadline: u64) -> Result<(), &'static str> {
                 Err(LinkError::QueueFull) => {}
                 Err(e) => {
                     println!("btcheck: host send failed {e:?}");
+                    link.port().print_refusal();
                     return Err("host link");
                 }
             }
@@ -496,6 +553,7 @@ fn host(link: &mut Link<Uart>, deadline: u64) -> Result<(), &'static str> {
             Ok(None) => sys::yield_now(),
             Err(e) => {
                 println!("btcheck: host receive failed {e:?}");
+                link.port().print_refusal();
                 return Err("host link");
             }
         }
