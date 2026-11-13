@@ -86,10 +86,12 @@ def main():
     terminal = OUTPUT / 'oscar-term.elf'
     terminal.write_bytes(module.compact(modules['oscar-term'].read_bytes()))
     modules['oscar-term'] = terminal
-    # Scrawl's spelling.
-    modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'
-    modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
-    modules['lichess-ca'] = ROOT / 'desktop/lichess/ca/roots.pem'
+    # What each app is granted, which rv-desktop gives the launcher from `launcher-grants`.
+    shipped = app_catalog.platform('five')
+    modules.update(shipped.grant_files)
+    grants = OUTPUT / 'launcher-grants'
+    grants.write_bytes(shipped.launcher_conf())
+    modules['launcher-grants'] = grants
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
     catalog = OUTPUT / 'apps.conf'

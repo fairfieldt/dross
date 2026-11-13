@@ -34,6 +34,7 @@ def bundle(modules):
 def image(name, inputs=(), launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps'):
     shipped = app_catalog.platform(name, inputs)
     modules = {program: b'\x7fELF fixture' for program in shipped.programs}
+    modules.update({module: path.read_bytes() for module, path in shipped.grant_files.items()})
     modules.update({'oscar-launcher': b'\x7fELF launcher', 'apps.conf': app_catalog.apps_conf(name, inputs),
                     'init.conf': f'{launcher} %start=terminal\n'.encode()})
     return modules
@@ -160,6 +161,32 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
     def test_ship_table_is_the_catalog(self):
         import ship
         self.assertEqual(set(ship.PROGRAMS), app_catalog.platform('indite').programs - {'oscar-browser-window'})
+
+
+class Grants(unittest.TestCase):
+    def test_grants_follow_the_apps(self):
+        aarch64 = app_catalog.platform('aarch64')
+        self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', aarch64.launcher_grants())
+        self.assertIn('@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt', aarch64.launcher_grants())
+        self.assertIn('@/usr/share/dross/apps/lichess-ca=grant/oscar-lichess/ca',
+                      app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
+        self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
+
+    def test_missing_grant_file(self):
+        modules = image('aarch64')
+        del modules['webb3-ca']
+        self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
+
+    def test_grant_from_the_root(self):
+        modules = image('deck')
+        data = modules.pop('lichess-ca')
+        root = io.BytesIO()
+        with tarfile.open(fileobj=root, mode='w') as tar:
+            info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        modules['rootfs.tar'] = root.getvalue()
+        self.assertEqual(app_catalog.check('deck', modules), [])
 
 
 class LogCheck(unittest.TestCase):

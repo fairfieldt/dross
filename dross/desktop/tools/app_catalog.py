@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import argparse
 import hashlib
+import re
 import io
 import os
 import struct
@@ -27,7 +28,7 @@ REACH = ('files', 'source', 'assets', 'network', 'datagram', 'gpu', 'linux', 'au
 CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'microphone')
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
-APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'listed', 'on'}
+APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
 
@@ -63,10 +64,40 @@ class Platform:
     excluded: dict = field(default_factory=dict)
     substitutes: dict = field(default_factory=dict)
 
+    grants: list = field(default_factory=list)
+    values: dict = field(default_factory=dict)
+
     @property
     def programs(self):
         """Every module the apps need: their programs and helpers."""
         return {name for entry in self.entries for name in (entry.program, *entry.helpers)}
+
+    @property
+    def grant_files(self):
+        """{module: source file} for every grant of the apps it ships."""
+        return {grant.module: grant.file for grant in self.grants}
+
+    def launcher_grants(self, prefix='@module/'):
+        """The launcher's init.conf words that give each app its grants, from boot modules or, with another prefix such
+        as '@/usr/share/dross/apps/', from root files."""
+        return ' '.join(f'{prefix}{grant.module}=grant/{grant.program}/{grant.name}' for grant in self.grants)
+
+    def launcher_values(self):
+        return ' '.join(f'%{key}={value}' for key, value in sorted(self.values.items()))
+
+    def launcher_conf(self):
+        """The same for a session that starts the launcher itself (rv-desktop): `grant MODULE NAME` and `value KEY VALUE`
+        lines, as the `launcher-grants` module."""
+        return (''.join(f'grant {g.module} grant/{g.program}/{g.name}\n' for g in self.grants)
+                + ''.join(f'value {k} {v}\n' for k, v in sorted(self.values.items()))).encode()
+
+
+@dataclass(frozen=True)
+class Grant:
+    module: str
+    file: Path
+    program: str
+    name: str
 
 
 def load(path=CATALOG):
@@ -80,7 +111,7 @@ def load(path=CATALOG):
 def validate(catalog):
     problems = []
     apps, platforms, substitutes = catalog.get('apps', {}), catalog.get('platforms', {}), catalog.get('substitutes', {})
-    programs = {}
+    programs, grant_files = {}, {}
     for app, spec in apps.items():
         unknown = set(spec) - APP_KEYS
         if unknown:
@@ -104,6 +135,15 @@ def validate(catalog):
         for key in ['needs', 'uses']:
             if set(spec.get(key, [])) - set(CAPABILITIES):
                 problems.append(f'{app}: {key} names a capability outside {", ".join(CAPABILITIES)}')
+        for name, grant in spec.get('grants', {}).items():
+            module = grant.get('module', '') if isinstance(grant, dict) else ''
+            if not re.fullmatch(r'[A-Za-z0-9._-]{1,60}', module) or not (DROSS / grant.get('file', '')).is_file():
+                problems.append(f'{app}: grant {name} needs a module name and an existing file')
+            elif grant_files.setdefault(module, grant['file']) != grant['file']:
+                problems.append(f'{app}: grant module {module} names two files')
+        for key, value in spec.get('values', {}).items():
+            if not re.fullmatch(r'[a-z0-9-]+', key) or not isinstance(value, str) or not value or ' ' in value:
+                problems.append(f'{app}: value {key} needs a plain name and a value without spaces')
         if not spec.get('listed', True) and app != 'tray':
             problems.append(f'{app}: only desktop parts are unlisted')
     for name, spec in substitutes.items():
@@ -162,7 +202,16 @@ def platform(name, inputs=(), catalog=None):
                           app_spec.get('size', '-'), tuple(override.get('reach', app_spec.get('reach', []))),
                           tuple(override.get('helpers', app_spec.get('helpers', []))), app_spec.get('listed', True))
         result.entries.append(entry)
+        if not exception:
+            for grant_name, grant in app_spec.get('grants', {}).items():
+                result.grants.append(Grant(grant['module'], DROSS / grant['file'], app_spec['program'], grant_name))
+            result.values.update(app_spec.get('values', {}))
     return result
+
+
+def load_grant_files():
+    """{module: source file} of every app's grants, on any platform."""
+    return {grant['module']: DROSS / grant['file'] for spec in load()['apps'].values() for grant in spec.get('grants', {}).values()}
 
 
 def apps_conf(name, inputs=(), catalog=None):
@@ -393,6 +442,14 @@ def image_entries(directory):
     raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
 
 
+def root_files(archive):
+    """{path: bytes} of the files in a root archive, or {} without one."""
+    if not archive:
+        return {}
+    with tarfile.open(fileobj=io.BytesIO(archive)) as root:
+        return {m.name.removeprefix('./'): root.extractfile(m).read() for m in root if m.isfile()}
+
+
 def launcher_lines(modules):
     conf = modules.get('init.conf', b'').decode(errors='replace')
     return [line for line in conf.splitlines() if line.split()[:2] in (['native', 'oscar-launcher'], ['start', 'oscar-launcher'])]
@@ -425,6 +482,16 @@ def check(name, modules):
     for program in sorted(shipped.programs):
         if program not in modules:
             problems.append(f'missing program {program}')
+    root = None
+    for grant in shipped.grants:
+        if modules.get(grant.module) == grant.file.read_bytes():
+            continue
+        if root is None:
+            root = root_files(modules.get('rootfs.tar'))
+        if root.get(f'usr/share/dross/apps/{grant.module}') != grant.file.read_bytes():
+            problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
+    if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
+        problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.
     catalog_programs = {spec['program'] for spec in load()['apps'].values()}
     for program in sorted(catalog_programs - shipped.programs):

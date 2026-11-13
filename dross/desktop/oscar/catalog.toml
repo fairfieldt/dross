@@ -14,6 +14,8 @@
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
 #   data      data it reads, and where it comes from
+#   grants    files only it gets, as grant/PROGRAM/NAME: NAME = { module = boot module or root file name, file = source }
+#   values    launcher values it needs, given to the launcher on every platform
 #   listed    false for a desktop part the launcher starts itself rather than lists
 #   on.ARCH   where one architecture builds the same source differently: only `runs`, `reach` and `helpers` change
 #
@@ -49,7 +51,7 @@ runs = "native"
 size = "800x600"
 reach = ["files"]
 uses = { files = "edits without saving" }
-data = { en-words = "desktop/scrawl/data/en-words.txt, in the image" }
+grants = { "file/en-words.txt" = { module = "en-words.txt", file = "desktop/scrawl/data/en-words.txt" } }
 
 [apps.six]
 name = "Six"
@@ -75,7 +77,7 @@ runs = "native"
 size = "720x800"
 reach = ["network"]
 uses = { network = "says it can't reach lichess.org" }
-data = { lichess-ca = "desktop/lichess/ca/roots.pem, in the image" }
+grants = { ca = { module = "lichess-ca", file = "desktop/lichess/ca/roots.pem" } }
 
 [apps.webb3]
 name = "webb3"
@@ -84,7 +86,7 @@ runs = "native"
 size = "960x680"
 reach = ["files", "network"]
 uses = { network = "says it can't reach the server", files = "keeps no drafts" }
-data = { webb3-ca = "desktop/webb3/ca/roots.pem, in the image" }
+grants = { ca = { module = "webb3-ca", file = "desktop/webb3/ca/roots.pem" } }
 
 [apps.python]
 name = "Python"

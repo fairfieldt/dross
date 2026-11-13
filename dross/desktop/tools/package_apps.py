@@ -102,6 +102,9 @@ def add_root_assets(archive):
         archive.add(notice, arcname='usr/share/licenses/fonts/' + notice.name)
     for name, path in ship.DATA.items():
         archive.add(path, arcname='usr/share/dross/' + name)
+    # What the catalog grants each app (desktop/oscar/catalog.toml), by module name.
+    for name, path in sorted(app_catalog.load_grant_files().items()):
+        archive.add(path, arcname='usr/share/dross/apps/' + name)
     archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
     for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
         archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)

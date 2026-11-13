@@ -87,6 +87,7 @@ def main():
     apps = app_catalog.build(args.platform, dict(MESA=str(mesa), MUSL=str(loader)), inputs)
     apps_conf = out / 'apps.conf'
     apps_conf.write_bytes(app_catalog.apps_conf(args.platform, {'browser'} if args.browser else ()))
+    shipped = app_catalog.platform(args.platform, {'browser'} if args.browser else ())
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
@@ -127,7 +128,7 @@ check /bin/busybox 0 mkdir -p /disk/.tailscale
 check /bin/busybox 0 chmod 700 /disk/.tailscale
 start /bin/busybox sh /etc/tailscale.sh
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe{browser}
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} {shipped.launcher_grants()} {shipped.launcher_values()} %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe{browser}
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -201,10 +202,8 @@ reboot
             notices = mesa.parent / 'licenses'
         if notices.exists():
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
-    modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf),
-                ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
-    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem'),
-                ('lichess-ca', ROOT / 'desktop/lichess/ca/roots.pem')]
+    modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
+    modules += sorted(shipped.grant_files.items())
     modules += [(name, path.resolve()) for name, path, _, _ in browser_assets]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
