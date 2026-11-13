@@ -155,5 +155,44 @@ fn main(boot: Handle) -> i32 {
         missing.retain(|frame| !answers(&packet, frame, &our_ip, &router_ip));
     }
     println!("CDC-ECM: burst of {} echoes passed in {} ms", burst.len(), (sys::clock() - started) / 1_000_000);
+    // The same burst while a disk on the same controller is read without a pause: the network must keep moving
+    // while each disk command is in flight, not wait for it.
+    if let Some(disk) = b.handle("disk") {
+        let mut reply = [0u8; 32];
+        let mut window = [Handle(0); 1];
+        sys::channel_write(disk, &[0], &[]).expect("disk info");
+        let (n, _) = sys::channel_read(disk, &mut reply, &mut window, sys::after_ms(10_000)).expect("disk info reply");
+        assert!(n >= 20 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0, "disk info");
+        let block = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64;
+        let count = ((1u64 << 20) / block) as u32;
+        static STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        static READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let reader = dross_rt::thread::spawn_joinable(0, move || {
+            while !STOP.load(core::sync::atomic::Ordering::Relaxed) {
+                let mut request = [0u8; 13];
+                request[0] = 1;
+                request[9..13].copy_from_slice(&count.to_le_bytes());
+                sys::channel_write(disk, &request, &[]).expect("disk read");
+                let mut status = [0u8; 8];
+                sys::channel_read(disk, &mut status, &mut [], sys::after_ms(30_000)).expect("disk read reply");
+                assert_eq!(i64::from_le_bytes(status), 0, "disk read");
+                READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }).expect("disk reader");
+        while READS.load(core::sync::atomic::Ordering::Relaxed) < 2 { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1)); }
+        let burst: alloc::vec::Vec<_> = (0..48).map(|n| echo(&mac, &router_mac, &our_ip, &router_ip, 200 + n, 1514)).collect();
+        let (started, before) = (sys::clock(), READS.load(core::sync::atomic::Ordering::Relaxed));
+        for frame in &burst { send(ch, frame); }
+        let mut missing: alloc::vec::Vec<_> = burst.iter().collect();
+        let end = sys::after_ms(5000);
+        while !missing.is_empty() {
+            let packet = receive(ch, end);
+            missing.retain(|frame| !answers(&packet, frame, &our_ip, &router_ip));
+        }
+        let (took, reads) = (sys::clock() - started, READS.load(core::sync::atomic::Ordering::Relaxed) - before);
+        STOP.store(true, core::sync::atomic::Ordering::Relaxed);
+        reader.join().expect("disk reader exit");
+        println!("CDC-ECM: burst of {} echoes during {reads} 1 MiB disk reads passed in {} ms", burst.len(), took / 1_000_000);
+    }
     0
 }

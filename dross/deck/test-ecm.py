@@ -20,6 +20,9 @@ def main():
     run(['tar', '-cf', OUT / 'empty.tar', '--files-from', '/dev/null'])
     config = OUT / 'init.conf'
     config.write_text('native usbd %controller=0x0018\n' + (ROOT / 'deck/ecm-test.conf').read_text())
+    # A disk on the same controller, read while the network is busy.
+    with (OUT / 'disk.img').open('wb') as disk:
+        disk.truncate(64 << 20)
     run(['python3', 'stage-image.py', '--out', OUT, '--init-conf', config,
          '--rootfs', OUT / 'empty.tar', '--features', 'audit-test',
          '--module', f'usb-nettest={ROOT}/target/x86_64-unknown-none/release/usb-nettest'])
@@ -43,6 +46,8 @@ def main():
             '-device', 'qemu-xhci,id=input,addr=3.0', '-device', 'usb-hub,bus=input.0,port=1',
             '-device', 'usb-kbd,bus=input.0,port=1.1', '-device', 'usb-mouse,bus=input.0,port=1.2',
             '-netdev', 'user,id=net', '-device', 'usb-net,bus=xhci.0,port=1.1,netdev=net,mac=52:54:00:12:34:57',
+            # Throttled to 4 MB/s, so a 1 MiB read lasts about 250 ms, as hallow's USB 2 disk does.
+            '-drive', f'if=none,id=disk,format=raw,file={OUT}/disk.img,throttling.bps-total=4194304', '-device', 'usb-storage,bus=xhci.0,port=1.2,drive=disk',
             '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
             '-drive', f'if=pflash,format=raw,file={OUT}/vars.fd',
             '-drive', f'format=raw,file=fat:rw:{OUT}/esp', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
@@ -51,7 +56,7 @@ def main():
     print(text[-6000:])
     assert result.returncode == 33, f'QEMU exited {result.returncode}'
     for marker in ['xhci 00:03.0', 'keyboard ready', 'mouse ready',
-                   'Info and link notification passed', 'ARP round trip passed', '1514-byte echo passed', 'burst of 48 echoes passed', 'init: all checks passed']:
+                   'Info and link notification passed', 'ARP round trip passed', '1514-byte echo passed', 'burst of 48 echoes passed', 'disk reads passed', 'init: all checks passed']:
         assert marker in text, marker
     print('CDC-ECM acceptance passed')
 

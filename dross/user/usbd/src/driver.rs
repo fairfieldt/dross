@@ -324,13 +324,21 @@ impl Xhci {
                 if want(&t) {
                     return Some(t);
                 }
-                // Serving input touches only its endpoint and the seat, and never waits. Everything
-                // else, port changes above all, waits for the main loop: no device goes mid-setup.
-                if !self.input_live || !self.is_input(&t) {
-                    self.pending.push_back(t);
-                } else {
+                // Serving input or the network touches only its own endpoints and channel, and never waits.
+                // Everything else, port changes above all, waits for the main loop: no device goes mid-setup.
+                if self.input_live && self.is_input(&t) {
                     self.input_event(&t);
+                } else if self.input_live && self.is_network(&t) {
+                    self.network_event(&t);
+                } else {
+                    self.pending.push_back(t);
                 }
+            }
+            // Frames netd has queued go out during the wait too: a disk command takes hundreds of milliseconds,
+            // and the network stopped for all of it while only the main loop served it.
+            if self.input_live && let Some(mut network) = self.network.take() {
+                network.poll(self);
+                self.network = Some(network);
             }
             if late {
                 return None;
@@ -1077,6 +1085,19 @@ impl Xhci {
             return;
         }
         self.input_event(ev);
+    }
+
+    fn is_network(&self, ev: &Trb) -> bool {
+        let (slot, dci) = ((ev[3] >> 24) as usize, (ev[3] >> 16 & 0x1f) as usize);
+        trb_type(ev) == EV_TRANSFER && self.network.as_ref().is_some_and(|n| n.owns_endpoint(slot, dci))
+    }
+
+    /// A completion on the network's endpoints, served where it arrives (`try_wait_event`).
+    fn network_event(&mut self, ev: &Trb) {
+        if let Some(mut network) = self.network.take() {
+            network.event(self, ev);
+            self.network = Some(network);
+        }
     }
 
     fn is_input(&self, ev: &Trb) -> bool {
