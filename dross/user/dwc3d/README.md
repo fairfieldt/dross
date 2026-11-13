@@ -69,7 +69,7 @@ gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.
 
 ## Normal use
 
-`%usb-stay=1` is for a phone in normal use (`phone/WATCHDOG.md`, "Normal use"): no `usb-until-ms` and no USB session. The
+`%usb-stay=1` is for a phone in normal use (`phone/WATCHDOG.md`, "Normal use"): no `usb-until-ms` and no USB session, since nothing has to keep the boot alive. The
 device stays on the bus for as long as the phone is up, serves the console to whichever host opens it, and restarts
 after a recoverable error without a limit. With no VBUS sensing an unplug looks like a suspend and a replug starts with
 a USB reset, so a host that comes back enumerates the device again. That path has only run against the fake.

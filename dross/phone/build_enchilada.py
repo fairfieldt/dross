@@ -25,9 +25,9 @@ def main():
     p.add_argument('--probe-watchdog', action='store_true',
                    help='Arm the qualified fixed watchdog for this finite probe boot')
     p.add_argument('--normal-use', action='store_true',
-                   help='with --probe-watchdog: an interactive image, not a probe. The kernel feeds the watchdog from '
-                        'its timer interrupt while it runs (/chosen dross,watchdog-kernel-feed), so the boot needs no '
-                        'cable and has no end. Hold power about 12 s to reset the phone')
+                   help='with --probe-watchdog: an interactive image, not a probe. The hardware watchdog is not armed '
+                        'and guarded operations keep only their deadlines (/chosen dross,deadline-guard), so the boot '
+                        'needs no cable or session and has no end. Hold power about 12 s to reset the phone')
     p.add_argument('--modem-session-seconds', type=int, metavar='N',
                    help='Let completed modem serve steps pet the probe watchdog for N s '
                         '(1-60; needs --probe-watchdog)')
@@ -68,7 +68,7 @@ def main():
     if a.usb_session_ms is not None:
         chosen.set('dross,usb-session-ms', a.usb_session_ms.to_bytes(4, 'big'))
     if a.normal_use:
-        chosen.set('dross,watchdog-kernel-feed', b'')
+        chosen.set('dross,deadline-guard', b'')
     if a.modem_session_seconds is not None:
         # The kernel allows up to 30 min; a phone boot here is kept to 60 s from
         # modem start, and the watchdog still bites 18 s after the last pet.

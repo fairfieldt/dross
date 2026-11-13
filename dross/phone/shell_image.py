@@ -6,8 +6,8 @@ notch. qcom-touchd reads the touchscreen and phone-buttonsd the volume and power
 phone is up, and oscar-touch-seat passes their contacts and keys to the window server's seat.
 oscar-phone-status reads the battery from the PMIC for the status bar.
 
-The phone runs until it is reset: no cable, no session and no end. The kernel feeds the watchdog itself
-(build_enchilada.py --normal-use). dwc3d offers the USB console (the kernel log, 1209:0002) whenever a host is
+The phone runs until it is reset: no cable, no session and no end. The hardware watchdog is not armed and
+guarded operations keep only their deadlines (build_enchilada.py --normal-use, phone/WATCHDOG.md). dwc3d offers the USB console (the kernel log, 1209:0002) whenever a host is
 plugged in. To reset the phone, hold power for about 12 s.
 
 --probe SESSION_MS builds the test image instead: the strict probe watchdog, fed only while a host drives the
@@ -170,14 +170,14 @@ def main():
                  'read-only PMIC battery grants; '
                  'dwc3d as the USB console with the UFS grants and USB power profile 7, as the console image has '
                  'them. '
-                 + ('The watchdog is armed and the kernel feeds it from its timer interrupt; nothing ends the boot '
-                    'but a reset (hold power about 12 s). ' if a.probe is None else
+                 + ('The hardware watchdog is not armed; guarded operations keep their deadlines against a counter the '
+                    'kernel renews. Nothing ends the boot but a reset (hold power about 12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
                  + 'No GPU, Wi-Fi or storage.',
         'unverified': ['phone-buttonsd beside the touch worker, and for longer than 55 s without its guard steps',
                        'the battery reads: no phone boot has made them yet',
                        'the notch estimate']
-        + (['the kernel feeding the watchdog on the phone, with the cable out',
+        + (['the deadline guard on the phone: touch, keys and battery reads for minutes with the cable out',
             'the power-key reset as the way out (the PON registers say 10.3 s then 2 s; not tried under Dross)',
             'dwc3d across an unplug and a replug'] if a.probe is None else []),
     }
