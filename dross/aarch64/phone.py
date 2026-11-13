@@ -363,6 +363,69 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
+def restart_keeps_the_disk(out, accel):
+    """Two boots on one disk that outlasts them (a file behind virtio-blk, where a phone has its own storage). The first
+    formats it and stores a shipped program's file without a sync, then restarts as a phone does: init's `reboot`,
+    which has the kernel ask the Unix server to finish its disks before the machine goes. The disk must then be a
+    filesystem that was unmounted, with nothing in its journal to replay, and the second boot must read the file back."""
+    sys.path.insert(0, str(ROOT / 'phone'))
+    import stage_unix
+    import tarfile, io
+    folder = f'/oscar/bin/{ship.protocol_version()}'
+    words = 'shipped before the restart'
+    scripts = {'etc/restart-1.sh': f'sh /etc/phone-disk.sh && mkdir -p {folder} && echo "{words}" > {folder}/kept && echo "restart: stored"\n',
+               'etc/restart-2.sh': f'test "$(cat {folder}/kept)" = "{words}" && echo "restart: kept"\n'}
+    with tempfile.TemporaryDirectory(prefix='restart-', dir=ROOT / 'target/phone') as directory:
+        work = Path(directory)
+        disk = work / 'disk.img'
+        disk.write_bytes(b'')
+        os.truncate(disk, 64 << 20)
+        archive_path = stage_unix.stage(UNIX, work)
+        with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
+            for name, content in scripts.items():
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(content), 0o644
+                archive.addfile(info, io.BytesIO(content.encode()))
+        for boot in (1, 2):
+            conf = f'''channel disk
+channel fsready
+mount root /disk
+native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk %base=$virtio-base %count=$virtio-count %irq=$virtio-irq
+native fsd @disk=block @root=service @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
+wait fsready 20000
+check /bin/busybox 0 sh /etc/restart-{boot}.sh
+reboot
+'''
+            (work / 'init.conf').write_text(conf)
+            (out / f'restart-{boot}.conf').write_text(conf)
+            bundle = work / f'modules-{boot}'
+            pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('unixd', NATIVE / 'unixd'),
+                          ('fsd', NATIVE / 'fsd'), ('rootfs.tar', archive_path), ('init.conf', work / 'init.conf')])
+            log = out / f'restart-{boot}.log'
+            command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3',
+                       '-accel', accel + (',thread=multi' if accel == 'tcg' else ''), '-cpu', 'max' if accel == 'tcg' else 'host',
+                       '-smp', '4', '-m', '1G', '-global', 'virtio-mmio.force-legacy=false',
+                       '-kernel', str(ROOT / 'target/dross-aarch64.Image'), '-initrd', str(bundle),
+                       '-drive', f'if=none,id=disk,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=disk',
+                       '-display', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-nic', 'none', '-no-reboot']
+            try:
+                subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'the machine did not restart; see {log}')
+            text = log.read_text(errors='replace')
+            if ('restart: stored' if boot == 1 else 'restart: kept') not in text or 'all checks passed' not in text:
+                raise RuntimeError(f'boot {boot} on the kept disk failed; see {log}')
+            # ext4's superblock, 1024 bytes in: state 1 is unmounted cleanly, and incompat bit 2 says the journal
+            # still needs replaying.
+            superblock = disk.read_bytes()[1024:2048]
+            state = int.from_bytes(superblock[58:60], 'little')
+            needs_recovery = int.from_bytes(superblock[96:100], 'little') & 4
+            if superblock[56:58] != b'\x53\xef' or state != 1 or needs_recovery:
+                raise RuntimeError(f'after restart {boot} the disk was not left clean: state {state}, needs recovery {needs_recovery}')
+        if "format: new ext4 filesystem" in text:
+            raise RuntimeError('the second boot formatted a disk that had a filesystem')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',choices=list(DEVICES),default='6t',help='6t and 6 are the OnePlus phones')
@@ -458,7 +521,10 @@ def main():
                 qmp = Qmp(qmp_path)
                 if args.check:
                     check(qmp, out, dimensions, child,scale,cutout,panel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation\n')
+                    qmp.close(); qmp = None
+                    child.terminate(); child.wait(timeout=10)
+                    restart_keeps_the_disk(out, args.accel)
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)
