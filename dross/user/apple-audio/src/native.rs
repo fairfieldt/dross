@@ -353,21 +353,6 @@ impl Owner {
                 );
                 continue;
             }
-            if bus == Bus::I2c3 {
-                // Read-only, and first: a NACK poisons the bus for the amplifiers after it.
-                let result = crate::jack::identify(&mut self.controllers[index]);
-                dross_rt::println!("audio: {bus:?} headphone codec {:#04x} identity {result:x?}", crate::jack::ADDRESS);
-                if result.is_ok() {
-                    let observed = crate::jack::observe(&mut self.controllers[index]);
-                    let tip = observed.as_ref().ok().map(|v| crate::jack::tip(v[0]));
-                    dross_rt::println!(
-                        "audio: headphone plug status/tip-sense/tip-sense2/block-en3 {observed:x?}; tip plugged {tip:?}"
-                    );
-                }
-                if self.controllers[index].poisoned() {
-                    continue;
-                }
-            }
             for address in bus.addresses() {
                 let result = probe::codec(&mut self.controllers[index], address);
                 dross_rt::println!(
@@ -504,6 +489,10 @@ impl Owner {
                 dross_rt::println!("audio-muted: {bus:?} initialization failed {e:?}");
                 continue;
             }
+            // Read-only, and before the amplifiers: a NACK poisons the bus.
+            if bus == Bus::I2c3 && !self.jack_probe(index) {
+                continue;
+            }
             for address in bus.addresses() {
                 let result = probe::codec(&mut self.controllers[index], address);
                 dross_rt::println!(
@@ -528,6 +517,20 @@ impl Owner {
         }
         dross_rt::println!("audio-muted: reads done +{}ns", sys::clock() - high);
         self.await_cutoff(cutoff, epoch, deadline, &show)
+    }
+    /// The CS42L84 headphone codec's ID and plug-detect state, read-only. False
+    /// if the bus is now poisoned.
+    fn jack_probe(&mut self, index: usize) -> bool {
+        let result = crate::jack::identify(&mut self.controllers[index]);
+        dross_rt::println!("audio: headphone codec {:#04x} identity {result:x?}", crate::jack::ADDRESS);
+        if result.is_ok() {
+            let observed = crate::jack::observe(&mut self.controllers[index]);
+            let tip = observed.as_ref().ok().map(|v| crate::jack::tip(v[0]));
+            dross_rt::println!(
+                "audio: headphone plug status/tip-sense/tip-sense2/block-en3 {observed:x?}; tip plugged {tip:?}"
+            );
+        }
+        !self.controllers[index].poisoned()
     }
     /// Watch AP88 through the read-only pin view until the kernel's deadline
     /// cut drives it low. REVOKE only if it is still high 50 ms past due.
