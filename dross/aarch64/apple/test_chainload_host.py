@@ -225,6 +225,7 @@ class ChainloadHostTests(unittest.TestCase):
             self.assertEqual(loaded, old.read_bytes(), log)
             self.assertIn('the last start failed', log)
             self.assertNotIn('TRIAL BOOT', log)
+            self.assertIn('PREVIOUS SLOT', log)
         # Confirmed (booted OK): no trial, and a failed start no longer changes the choice.
         self.slots('confirm')
         loaded, log = self.load(spec, last_failed=True)

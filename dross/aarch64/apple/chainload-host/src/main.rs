@@ -36,6 +36,11 @@ pub extern "C" fn dross_chainload_last_failed() -> bool {
 pub extern "C" fn dross_chainload_mark_trial() {
     println!("TRIAL BOOT");
 }
+
+#[no_mangle]
+pub extern "C" fn dross_chainload_mark_previous() {
+    println!("PREVIOUS SLOT");
+}
 static COMMANDS: Mutex<u64> = Mutex::new(0);
 
 /// m1n1's NVMe read: namespace 1, COUNT 4 KiB blocks into a 4 KiB-aligned buffer, at most 256 per command.
