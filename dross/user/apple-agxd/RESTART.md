@@ -41,6 +41,12 @@ On `service/stop`:
    FWCtl. When this is done, the firmware holds no client objects.
 3. Wait for the firmware to be idle: no job in flight, FWCtl consumed up to `fwctl_wptr`.
 4. Close the mailbox interrupt binding. The kernel masks the source.
+4a. Check the client ledger (uat/client.rs `Clients`) is settled: every VM retired, no retirement in progress,
+   no bindings or owner uses, every backing released, the timestamp and kernel unmaps not pending or
+   quarantined, identity certain. Only a settled ledger is handed over. What it still holds goes with it:
+   the counters, the retired VMs (their slots and generations, so a slot's next incarnation is new to the
+   firmware), the VA pool, the timestamp arena and the orphans' custody. Their table pages are already
+   among the blocks.
 5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers, the
    mailbox mapping's memory). A handoff message carries at most 64 handles. The rest go as further messages on
    a channel whose reading end is the handoff's first handle.
