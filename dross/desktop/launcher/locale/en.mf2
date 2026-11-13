@@ -21,3 +21,9 @@ gps = {{GPS}}
 
 restart = {{Restart}}
 shut-down = {{Shut Down}}
+
+permission-title = {{Permission}}
+permission-microphone = {{A program started from a shell ({$command}) wants to use the microphone.}}
+allow-once = {{Allow Once}}
+allow-always = {{Always Allow}}
+dont-allow = {{Don't Allow}}

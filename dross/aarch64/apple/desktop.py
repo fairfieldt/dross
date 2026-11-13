@@ -276,6 +276,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             # With --tailscale, tailscaled's SOCKS proxy reaches tailnet-only servers (webb3, Rag's rd.tdf.sh).
             line = (line if tailscale else line.replace(' %proxy=127.0.0.1:1055', '')) + ' @powermenu=power-menu'
+            if mic:
+                # A program started from a shell that opens /dev/microphone asks the user here (init's unix-grants).
+                line += ' @unix-grants=shell-grants'
             if tailscale and '%rag=' in line:
                 line += f' %rag-at={RAG_TAILNET_ADDRESS}'
             # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
@@ -503,8 +506,15 @@ def main():
     helper = out / 'kmsg'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    if mic:
+        # The shell's microphone meter: it opens /dev/microphone, which asks the user.
+        meter = out / 'mic-level'
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         archive.add(helper, arcname='usr/bin/kmsg')
+        if mic:
+            archive.add(meter, arcname='usr/bin/mic-level')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)

@@ -37,6 +37,7 @@ class Mic(unittest.TestCase):
         text = configure()
         self.assertNotIn('apple-aop', text)
         self.assertNotIn('microphone', text)
+        self.assertNotIn('unix-grants', text)
 
     def test_service_starts_one_owner_with_the_broker_admin_and_both_rules(self):
         text = configure(mic=True)
@@ -49,6 +50,10 @@ class Mic(unittest.TestCase):
         self.assertIn(' @micadmin=admin/microphone', broker)
         self.assertIn('channel micadmin\n', text)
         self.assertNotIn('mic-service-check', text)
+        # Shell programs ask for the microphone through the launcher; nothing else holds that channel.
+        launcher = next(l for l in text.splitlines() if 'oscar-launcher ' in l)
+        self.assertIn(' @unix-grants=shell-grants', launcher)
+        self.assertEqual(text.count('@unix-grants='), 1)
 
     def test_check_measures_directly_and_through_a_view_and_proves_a_plain_view_is_refused(self):
         text = configure(mic=True, mic_check=1500)

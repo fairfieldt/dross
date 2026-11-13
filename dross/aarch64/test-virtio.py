@@ -775,7 +775,7 @@ def recorder(work, accel):
     apps = work / 'apps.conf'
     # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
     apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
-    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel root\nchannel fsready\n'
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
             'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
             '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
@@ -843,6 +843,86 @@ def recorder(work, accel):
         print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz', flush=True)
 
 
+def shell_mic(work, accel):
+    """A program started from a shell asks for the microphone (unix/probe/mic-level.c opens /dev/microphone): the
+    launcher asks the user, and the program gets the microphone only by a yes. Four runs against the fake
+    microphone: Escape refuses; Allow Once gives levels; Always Allow gives levels and is remembered in the user's
+    files; the fourth run is not asked. Needs what `recorder` needs, without the Recorder."""
+    socket_path = Path(tempfile.gettempdir()) / f'virtio-monitor-{os.getpid()}.sock'
+    socket_path.unlink(missing_ok=True)
+    session = '%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format'
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+    home = work / 'disk-root'
+    (home / 'home').mkdir(parents=True)
+    tool = home / 'mic-level'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(tool), '-lm'],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    tool.chmod(0o755)
+    (home / 'run.sh').write_text(''.join(
+        f'echo shellmic: asking {n}\n/disk/mic-level 1 > /disk/out{n} 2>&1\necho shellmic: {n} exit=$?\nsync\n'
+        for n in range(1, 5)) + 'echo shellmic: all written\n')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+            'mount root /disk\n'
+            'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
+            '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
+            + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
+                                   '%width=$display-width %height=$display-height %stride=$display-stride')
+            + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
+            'require fsready 60000 7265616479\n'
+            'native mic-fake @micadmin=services\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
+            # The launcher takes the shell's requests: unixd holds the other end of `unix-grants`.
+            f'native oscar-launcher @launch=windowd @services=services @unix-grants=shell-grants {fonts}\n'
+            'start /bin/busybox sh /disk/run.sh\n'
+            'sleep 3000000\nreboot\n')
+    modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'),
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+                  arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
+                             '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
+    # What the user does at each prompt, and what the launcher then logs.
+    answers = [(['esc'], b'asked for microphone: Deny'), (['tab', 'tab', 'spc'], b'asked for microphone: Once'),
+               (['tab', 'tab', 'tab', 'spc'], b'asked for microphone: Always'), ([], b'has microphone by the standing grant')]
+    try:
+        guest.wait_for(b'mic-fake: serving microphone and microphone/state', 90)
+        for run, (keys, logged) in enumerate(answers, 1):
+            guest.wait_for(f'shellmic: asking {run}'.encode(), 60)
+            if keys:
+                # The prompt's window, opened and drawn.
+                time.sleep(4)
+                for key in keys:
+                    monitor_command(socket_path, f'sendkey {key}')
+                    time.sleep(.3)
+            guest.wait_for(logged, 30)
+            guest.wait_for(f'shellmic: {run} exit={0 if run > 1 else 1}'.encode(), 30)
+            print(f'ok run {run}: {logged.decode()}', flush=True)
+        guest.wait_for(b'shellmic: all written', 30)
+        time.sleep(1)
+    finally:
+        guest.close()
+        shutil.copy(guest.log, work / 'serial.log')
+        socket_path.unlink(missing_ok=True)
+    tools = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    replay = subprocess.run([str(tools / 'e2fsck'), '-fy', str(image)], capture_output=True, text=True)
+    if replay.returncode not in (0, 1):
+        raise RuntimeError(f'the disk does not check clean after its journal:\n{replay.stdout[-2000:]}')
+    def cat(path):
+        return subprocess.run([str(tools / 'debugfs'), '-R', f'cat {path}', str(image)], capture_output=True, text=True).stdout
+    if 'not allowed to use the microphone' not in cat('/out1'):
+        raise RuntimeError(f'the refused run said: {cat("/out1")!r}')
+    for run in (2, 3, 4):
+        text = cat(f'/out{run}')
+        # The fake's triangle wave peaks at a tenth of full scale: -20.0 dBFS, and -24.8 dBFS RMS.
+        if '48000 frames at 48000 Hz, 3 microphones' not in text or text.count('rms -24.8 dBFS, peak -20.0 dBFS') != 3:
+            raise RuntimeError(f'run {run} measured: {text!r}')
+    if cat('/home/.oscar/permissions') != 'shell microphone allow\n':
+        raise RuntimeError(f'the standing grant file holds: {cat("/home/.oscar/permissions")!r}')
+    print('ok levels of the fake tone in runs 2 to 4; the standing grant is in the user\'s files', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--accel')
@@ -857,7 +937,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
-             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder}[name](work, args.accel)
+             'two-links': two_links, 'wifi-only': wifi_only, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 
