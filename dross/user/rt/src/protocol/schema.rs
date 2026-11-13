@@ -39,7 +39,6 @@ pub const MAX_VALUE_BYTES: usize = 1024;
 pub const MAX_BOOTSTRAP_ENTRIES: usize = 32;
 pub const MAX_VIEW_NAMES: usize = 16;
 pub const MAX_VIEWS: usize = 32;
-pub const MAX_PROVIDERS: usize = 16;
 pub const MAX_CLIENT_PENDING: usize = 8;
 pub const MAX_PENDING_SETUPS: usize = 32;
 pub const MAX_PENDING_REPLIES: usize = 8;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Actual kernel-only lock3 and sparse APPS/modem allocation. Unwired.
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wcn3990::{
     self as wlan,
     smem::{Item, Smem},
@@ -124,6 +124,9 @@ pub(super) struct Allocated {
 /// actual current MSS owner, not by an allocation snapshot or a request field.
 pub(super) struct Session {
     mapping: Arc<Mapping>,
+    /// The modem's outbound SMP2P item, once it exists: (offset, size, cached), published by `remote_known`.
+    remote_at: [AtomicUsize; 3],
+    remote_known: AtomicBool,
 }
 impl Session {
     /// # Safety
@@ -136,23 +139,41 @@ impl Session {
         }
         Ok(Self {
             mapping: Arc::new(Mapping { base }),
+            remote_at: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)],
+            remote_known: AtomicBool::new(false),
         })
     }
     pub(super) fn snapshot_remote(
         &self,
         epoch: u64,
     ) -> qcom_mss::Result<Option<qcom_mss::smp2p::Snapshot>> {
-        let scope = self
-            .lookup_remote(435)
-            .map_err(|_| qcom_mss::Error::Backend)?;
-        let Some(item) = scope.remote else {
-            return Ok(None);
+        // Finding the item takes the SMEM lock, reads the header and the 4 KiB table footer word by word through
+        // the uncached mapping and walks the partition: about 0.8 ms on the 6T, every ownership check
+        // (results/oneplus-6t/port-20261112/console-11.log). SMEM allocations are never moved or freed within a
+        // boot, so once the modem has allocated item 435 its place is kept; until then every call looks again.
+        if !self.remote_known.load(Ordering::Acquire) {
+            let scope = self
+                .lookup_remote(435)
+                .map_err(|_| qcom_mss::Error::Backend)?;
+            let Some(item) = scope.remote else {
+                return Ok(None);
+            };
+            self.remote_at[0].store(item.offset, Ordering::Relaxed);
+            self.remote_at[1].store(item.size, Ordering::Relaxed);
+            self.remote_at[2].store(item.cached as usize, Ordering::Relaxed);
+            self.remote_known.store(true, Ordering::Release);
+        }
+        let item = Item {
+            offset: self.remote_at[0].load(Ordering::Relaxed),
+            size: self.remote_at[1].load(Ordering::Relaxed),
+            cached: self.remote_at[2].load(Ordering::Relaxed) != 0,
         };
+        // The session's mapping pins the uncached SMEM alias for as long as the view lives.
         let view = unsafe {
             qcom_mss::smp2p_volatile::Remote::new(
                 (self.mapping.base + item.offset as u64) as *const u8,
                 item.size,
-                &scope,
+                &*self.mapping,
                 epoch,
             )
         }?;

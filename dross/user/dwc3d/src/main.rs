@@ -14,5 +14,11 @@ fn main(boot: Handle) -> i32 {
     if let Some(done) = boot.handle("done") {
         let _ = sys::channel_write(done, if result.is_ok() { b"done" } else { b"fail" }, &[]);
     }
+    if dwc3d::native::retain_until_reset() {
+        println!("dwc3d: retaining the UFS check's DMA ownership until reset");
+        loop {
+            sys::yield_now()
+        }
+    }
     if result.is_ok() { 0 } else { 1 }
 }
