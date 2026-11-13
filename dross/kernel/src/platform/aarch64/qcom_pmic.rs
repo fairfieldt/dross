@@ -376,6 +376,19 @@ fn service_tlmm(control: &mut Control) -> u64 {
     serviced as u64 | if stray { 1 << 31 } else { 0 }
 }
 
+/// Sets the restart reason the bootloader reads (PON `SOFT_RB_SPARE`), for `SYSTEM_RESET`. Logs what the register
+/// held and holds now; a value that doesn't read back is an error, and the caller doesn't restart.
+pub(crate) fn restart_reason(reason: u8) -> Result<(), Error> {
+    let mut service = SERVICE.lock();
+    ensure(&mut service)?;
+    let mut control = CONTROL.lock();
+    map_control(&mut service, &mut control)?;
+    let arbiter = service.arbiter.as_mut().ok_or(Error::NotSupported)?;
+    let (before, after) = controls::reboot_reason(arbiter, reason).map_err(ctl_failure)?;
+    crate::println!("qcom-pmic: restart reason {reason}: PON spare {before:#04x} -> {after:#04x}");
+    Ok(())
+}
+
 /// `PMIC_CONTROL (authority WRITE, op, a, b)`: see `dross_abi::pmic::control`.
 pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u64, Error> {
     use dross_abi::pmic::control as c;

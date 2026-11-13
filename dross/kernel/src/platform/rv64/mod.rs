@@ -166,6 +166,10 @@ pub fn uart_put(b: u8) {
 #[cfg(target_arch = "riscv64")]
 macro_rules! println {($($a:tt)*)=>{$crate::log::print(format_args!($($a)*))};}
 pub mod power {
+    /// The reason the firmware gets with the next `reset` (`dross_abi::restart`): SBI's cold reboot carries none.
+    pub fn set_restart_reason(reason: u64) -> Result<(), dross_abi::Error> {
+        if reason == dross_abi::restart::NORMAL { Ok(()) } else { Err(dross_abi::Error::NotSupported) }
+    }
     /// Restarts the machine for the supervisor: SBI system reset as for a passed run.
     pub fn reset() -> ! { off(true) }
     /// Ends the run, which passed if `ok`.

@@ -16,9 +16,16 @@ A phone in normal use has no end of its own. To restart it from the Mac:
 
     python3 dross/phone/usb_console.py --restart
 
-This writes the console's one request (`dross: restart`) to the port and waits for the device to leave the bus. The
-phone shuts down as at the end of any image and comes back in Android. Exit status: 0 once the device has left, 2 if
-there was no device, 3 if it had no port, 4 if it was still there 30 s after the request. With two phones on the
+This writes the console's restart request (`dross: restart`) to the port and waits for the device to leave the bus.
+The phone shuts down as at the end of any image and comes back in Android. Exit status: 0 once the device has left, 2
+if there was no device, 3 if it had no port, 4 if it was still there 30 s after the request.
+
+To restart it into its fastboot screen instead, ready for `fastboot boot` or `fastboot flash`, with no buttons:
+
+    python3 dross/phone/usb_console.py --fastboot
+
+This sends `dross: restart bootloader` and waits the same way; `fastboot -s SERIAL devices` lists the phone a few
+seconds later. With two phones on the
 Mac, --serial names one by its serial number (the one adb and fastboot show): without it the first found is used, and
 the other still being there reads as this one not having left. Holding power for about
 12 s remains the way out when the phone does not answer.
@@ -39,8 +46,10 @@ import tty
 from pathlib import Path
 
 VENDOR = 0x1209
-# console.rs RESTART: the line, alone, that asks a phone in normal use to restart.
+# console.rs RESTART and RESTART_BOOTLOADER: the lines, alone, that ask a phone in normal use to restart, as usual or
+# into the bootloader.
 RESTART = b'dross: restart\n'
+RESTART_BOOTLOADER = b'dross: restart bootloader\n'
 # descriptors.rs: PRODUCT_CONSOLE and PRODUCT_CONSOLE_AND_NETWORK. Both have the console at interfaces 0-1.
 PRODUCTS = (0x0002, 0x0003)
 KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
@@ -97,8 +106,8 @@ def open_port(path):
     return fd
 
 
-def restart(wait, poll, lister, now, sleep, serial=None):
-    """Asks the phone to restart and waits for it to leave the bus. Returns the exit status."""
+def restart(wait, poll, lister, now, sleep, serial=None, request=RESTART):
+    """Asks the phone to restart (`request`) and waits for it to leave the bus. Returns the exit status."""
     began = now()
     found = None
     while now() - began < wait:
@@ -114,7 +123,7 @@ def restart(wait, poll, lister, now, sleep, serial=None):
         return 3
     try:
         fd = open_port(found[1][0])
-        os.write(fd, RESTART)
+        os.write(fd, request)
     except OSError as error:
         print(f'usb_console: could not write to {found[1][0]}: {error}', file=sys.stderr)
         return 3
@@ -139,14 +148,18 @@ def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--out', type=Path, help='new file for the console text')
     p.add_argument('--restart', action='store_true', help='ask a phone in normal use to restart, and wait for it to go')
+    p.add_argument('--fastboot', action='store_true',
+                   help='ask a phone in normal use to restart into its fastboot screen, and wait for it to go')
     p.add_argument('--serial', help="only the phone with this USB serial string: its own serial number, as adb and "
                    "fastboot show it. With two phones attached, name one")
     p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
     p.add_argument('--read', type=float, default=900, help='at most this many seconds of reading once the port is open')
     p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
     a = p.parse_args(argv)
-    if a.restart:
-        return restart(min(a.wait, 10), a.poll, lister, now, sleep, a.serial)
+    if a.restart and a.fastboot:
+        p.error('--restart or --fastboot, not both')
+    if a.restart or a.fastboot:
+        return restart(min(a.wait, 10), a.poll, lister, now, sleep, a.serial, RESTART_BOOTLOADER if a.fastboot else RESTART)
     if a.out is None:
         p.error('--out is required to read the console')
     out = a.out.resolve()

@@ -15,8 +15,9 @@ run in this checkout. The image's own key for root is --out/phone-client:
     python3 dross/phone/usb_host.py --key OUT/phone-client --out NEW.json --shell
     python3 dross/desktop/tools/ship.py --host 'fe80::64:72ff:fe6f:7373%enN' --key OUT/phone-client PROGRAM
 
-To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH.
-Holding power for about 12 s resets it when it answers neither.
+To restart it into Android from the Mac: python3 dross/phone/usb_console.py --restart, or `reboot` over SSH. To
+restart it into its fastboot screen: usb_console.py --fastboot, or `reboot bootloader` over SSH. Holding power for
+about 12 s resets it when it answers none of them.
 
 Programs and files go on a disk mounted at /disk, with /oscar on it as on a desktop's root disk, so ship.py's
 paths are the same everywhere and the launcher lists what is shipped. The disk is the phone's whole `userdata`

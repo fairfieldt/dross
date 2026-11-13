@@ -5,7 +5,8 @@ static NATIVE_SHUTDOWN: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_shutdown(channel: dross_rt::Handle) {
     assert_eq!(NATIVE_SHUTDOWN.swap(channel.0, Ordering::AcqRel), 0);
 }
-pub fn reset(reason: &str, _: bool, _: u64) -> ! {
+/// Restarts the machine; `restart` (`dross_abi::restart`) says what the firmware does next.
+pub fn reset(reason: &str, restart: u64) -> ! {
     let channel = NATIVE_SHUTDOWN.load(Ordering::Acquire);
     if channel != 0 {
         let channel = dross_rt::Handle(channel);
@@ -21,7 +22,11 @@ pub fn reset(reason: &str, _: bool, _: u64) -> ! {
     }
     crate::linux::unix::vfs::unmount_all();
     if let Some(h) = crate::mem::system_handle() {
-        let _ = dross_rt::sys::raw(94, [h.0 as u64, 0, 0, 0, 0, 0]);
+        // As Linux, a reason the machine can't carry still restarts it, as usual.
+        if let Err(error) = dross_rt::sys::system_reset(h, restart) {
+            crate::println!("{reason}: restart reason {restart} refused ({error:?}); restarting as usual");
+            let _ = dross_rt::sys::system_reset(h, dross_rt::abi::restart::NORMAL);
+        }
     }
     dross_rt::sys::exit(-1)
 }
