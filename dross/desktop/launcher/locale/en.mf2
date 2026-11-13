@@ -2,6 +2,7 @@ title = {{Open}}
 search = {{Program name}}
 terminal = {{Terminal}}
 notepad = {{Notepad}}
+recorder = {{Recorder}}
 six = {{Six}}
 scrawl = {{Scrawl}}
 chat = {{Oscar}}
@@ -11,6 +12,7 @@ quake-wgpu = {{Quake wgpu}}
 webb3 = {{webb3}}
 python = {{Python}}
 controls = {{Every Control}}
+camera = {{Camera}}
 
 lichess = {{Lichess}}
 rag = {{Rag}}
@@ -20,3 +22,9 @@ gps = {{GPS}}
 
 restart = {{Restart}}
 shut-down = {{Shut Down}}
+
+permission-title = {{Permission}}
+permission-microphone = {{A program started from a shell ({$command}) wants to use the microphone.}}
+allow-once = {{Allow Once}}
+allow-always = {{Always Allow}}
+dont-allow = {{Don't Allow}}

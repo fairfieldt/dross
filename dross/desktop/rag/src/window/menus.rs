@@ -95,8 +95,13 @@ pub struct Open {
     pub hide_read: bool,
     /// The reading pane has the window.
     pub zoom: bool,
-    /// There's an account to switch between.
+    /// There's an account to switch between. Writing is what an account is for, so
+    /// without one every command that would change something somewhere else is drawn
+    /// as one that can't be used (1.8).
     pub signed_in: bool,
+    /// The open group is one a person can join or leave. A `+` group, Front page, All
+    /// and a person's posts can't (1.8).
+    pub subscribable: bool,
 }
 
 /// Says it to the bar. Only the lines whose state differs are touched.
@@ -104,6 +109,29 @@ pub fn sync<B: oscar_ui::Backend>(ui: &mut Ui<B>, bar: oscar_ui::Id<MenuBar>, st
     let wanted = [
         (Command::HideRead, state.hide_read),
         (Command::Zoom, state.zoom),
+    ];
+    let _ = ui.update(bar, |bar, cx: &mut Cx| {
+        for (command, marked) in wanted {
+            bar.set_checked(cx, command.command(), marked);
+        }
+        for command in super::keys::ALL {
+            bar.set_enabled(cx, command.command(), allowed(command, state));
+        }
+    });
+}
+
+/// Which line the state lets the person use (1.9). What is drawn as unusable is asked
+/// nothing when it is reached another way — by its key, or by a number from a menu that
+/// was open before the state changed — so this is what the window does as well as what
+/// it shows, and the toolbar's buttons are said the same way (1.3).
+pub fn allowed(command: Command, state: &Open) -> bool {
+    // What needs an account, whatever else it needs (1.8).
+    let needs_account = [
+        Command::Reply,
+        Command::Upvote,
+        Command::Downvote,
+        Command::NewPost,
+        Command::Subscribe,
     ];
     let needs_thread = [
         Command::Find,
@@ -127,18 +155,19 @@ pub fn sync<B: oscar_ui::Backend>(ui: &mut Ui<B>, bar: oscar_ui::Id<MenuBar>, st
         Command::CopyLink,
         Command::MarkRead,
     ];
-    let _ = ui.update(bar, |bar, cx: &mut Cx| {
-        for (command, marked) in wanted {
-            bar.set_checked(cx, command.command(), marked);
-        }
-        for command in super::keys::ALL {
-            let allowed = match command {
+    // A line that needs an account and something to act on needs both.
+    if needs_account.contains(&command) {
+        return state.signed_in
+            && match command {
+                Command::Subscribe => state.subscribable,
                 c if needs_thread.contains(&c) => state.thread,
                 c if needs_group.contains(&c) => state.group,
-                Command::NewPost => state.signed_in,
                 _ => true,
             };
-            bar.set_enabled(cx, command.command(), allowed);
-        }
-    });
+    }
+    match command {
+        c if needs_thread.contains(&c) => state.thread,
+        c if needs_group.contains(&c) => state.group,
+        _ => true,
+    }
 }

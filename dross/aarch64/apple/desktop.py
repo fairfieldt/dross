@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES
+from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES, CAMERA_SERVICES, BOOT_UPDATE_SERVICES
 from firmware import FIRMWARE_SHA256
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
@@ -36,13 +36,16 @@ def startup(value):
     return ','.join('oscar-chat-gui' if entry == 'chat' else entry for entry in entries)
 
 
+CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
 PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 
 
 def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=False, browser=False, browser_url=None,
                         wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False,
                         vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None, vulkan_driver=False,
-                        wifi_netd='shared', soak_minutes=30, lid_suspend=True):
+                        wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False, camera=False,
+                        camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
+                        writable_root=None):
     """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml)."""
     soak = wifi_check == 'soak'
     separate = wifi and wifi_netd == 'separate'
@@ -53,7 +56,9 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
         ('vkcheck', vkcheck), ('windowd-gpu', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver),
         ('windowd-gpu-driver', windowd_gpu and vulkan_driver), ('quake-demo', bool(quake_demo)), ('browser', browser),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
-        ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe))] if on}
+        ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
+        ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
+        ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
               'uuid': f' %uuid={filesystem_uuid}' if filesystem_uuid else '',
               # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
@@ -61,16 +66,21 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
               'soak_separate': ' @soaknet=native/network @soakresolver=native/resolver' if soak and separate else '',
               # It first measures the microphones itself, then a client does through the service.
-              'mic_mode': f' %mode=check %ms={mic_check} %verbose=1' if mic_check is not None else '', 'mic_ms': mic_check,
+              'mic_mode': (f' %mode=check %ms={mic_check} %verbose=1' + (' %restart-check=1' if mic_restart else ''))
+                          if mic_check is not None else '', 'mic_ms': mic_check,
               'dcp': dcp or '', 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
-              'observe_ms': observe * 1000}
+              'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',
+              'camera_test': camera_test or '', 'camera_check': camera_check or '',
+              # With writable storage the camera check can save a frame where programs keep their files.
+              'camera_files': ',files:files' if writable_root else ''}
     return chosen, values
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
-                  lid_suspend=True, tailscale=False, source_sha=None):
+                  mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
+                  lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
+                  boot_update=False, source_sha=None):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
     if (windowd_gpu or vkcheck or quake) and not agx:
@@ -82,7 +92,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
                                          wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
-                                         quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend)
+                                         quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
+                                         camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
     return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
@@ -118,6 +129,17 @@ def main():
                         help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
                              'with its data in the folder Quake of the user\'s files; needs --agx')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
+    parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
+    parser.add_argument('--camera-settings', default='', metavar='SETTINGS',
+                        help='with --camera: %%key=value options for the driver, e.g. "%%delay-ms=12000"')
+    parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
+                        help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
+                             'e.g. "%%frames=60 %%mode=0"')
+    parser.add_argument('--camera-test', metavar='SETTINGS',
+                        help='instead of --camera: the driver captures by itself, logs frame statistics and exits; '
+                             'SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2 %%firmware-log=1"')
+    parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
+                        help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
                         help='soak A/B: Wi-Fi as netd link 2 (standard) or in its own netd')
@@ -131,12 +153,17 @@ def main():
     parser.add_argument('--mic', action='store_true',
                         help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
                              'whose apps.conf line has microphone reach')
+    parser.add_argument('--mic-restart-check', action='store_true',
+                        help='with --mic-check: also stop the always-on processor cleanly, start it again and measure once more')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
                              'and give apps its SOCKS proxy, for tailnet-only servers; requires --writable-files-root')
+    parser.add_argument('--boot-update', action='store_true',
+                        help='serve the internal SSD\'s DROSSBOOT partition (only it) to boot-update, which installs a staged '
+                             'boot image with the previous one kept as the rollback slot; nothing staged, it only reads')
     parser.add_argument('--no-lid-suspend', action='store_true',
                         help='closing the lid does nothing (for an image whose suspend is not yet qualified on hardware)')
     parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" '
@@ -154,8 +181,12 @@ def main():
         parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
     if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
         parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
+    if args.mic_restart_check and args.mic_check is None:
+        parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
+    if args.camera and args.camera_test is not None or args.camera_check is not None and not args.camera:
+        parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.tailscale and args.writable_files_root is None:
@@ -195,7 +226,9 @@ def main():
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
-                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else []))
+                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
+                + (['apple-isp'] if args.camera or args.camera_test is not None else [])
+                + (['apple-ans'] if args.boot_update else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -231,6 +264,11 @@ def main():
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
                         '--bin', 'apple-audio'], cwd=ROOT, check=True)
         services.append('apple-audio')
+    if args.boot_update:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--config',
+                        'profile.release.debug=0', '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-update'],
+                       cwd=ROOT, check=True)
+        services.append('boot-update')
     mic = args.mic or args.mic_check is not None
     if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
@@ -277,10 +315,26 @@ def main():
         sys.path.insert(0, str(ROOT / 'aarch64/apple'))
         from wifi_firmware import module as wifi_module
         wifi_firmware, _ = wifi_module(args.wifi_firmware)
+    camera_record = None
+    if args.camera_check is not None:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--config', 'profile.release.debug=0',
+                        '-p', 'oscar-camera', '--features', 'native', '--bin', 'camera-check'], cwd=ROOT, check=True)
+        target = directory / 'camera-check'
+        target.write_bytes(compact((native / 'camera-check').read_bytes()))
+        modules['camera-check'] = target
+    if args.camera or args.camera_test is not None:
+        sys.path.insert(0, str(ROOT / 'aarch64/apple'))
+        from camera_calibration import calibration
+        camera_calibration, camera_record = calibration(args.camera_daemon)
     # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
     helper = out / 'kmsg'
     subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    if mic:
+        # The shell's microphone meter: it opens /dev/microphone, which asks the user.
+        meter = out / 'mic-level'
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
     inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if 'oscar-browser-window' in modules else set())
     identity = desktop_graph.record('hallow', inputs_given)
@@ -295,6 +349,8 @@ def main():
     modules['rootfs.tar'].write_bytes(root.getvalue())
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         archive.add(helper, arcname='usr/bin/kmsg')
+        if mic:
+            archive.add(meter, arcname='usr/bin/mic-level')
         resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
         entry = tarfile.TarInfo('etc/resolv.conf')
         entry.mode, entry.size = 0o644, len(resolv)
@@ -307,15 +363,18 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check,
                                   quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, source_sha=manifest['source_sha']))
+                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
+                                  camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
+                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha']))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),
-                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES + AOP_SERVICES if n in modules))
+                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES + AOP_SERVICES + CAMERA_SERVICES + BOOT_UPDATE_SERVICES
+                                                      if n in modules))
     conf.write_text(text)
     for name in list(modules):
         if name not in relocated:
@@ -330,6 +389,8 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
+        'camera_calibration': camera_record,
         'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
         'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest() if args.quake else None,
         'root_services': root_records,

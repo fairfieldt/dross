@@ -38,6 +38,14 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     {
         return linux(p).files.get(fd).map_err(|_| ENOENT);
     }
+    // A reach's device node: the user's session is asked, and the open file is the service connection.
+    if path == "/dev/microphone" {
+        return fs::granted(p, "microphone", flags);
+    }
+    // The shell's `open NAME`: the user's session starts the app.
+    if let Some(app) = path.strip_prefix("/dev/open/") {
+        return fs::opened(p, app, flags);
+    }
     if matches!(
         path.as_str(),
         "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/kmsg" | "/dev/console"

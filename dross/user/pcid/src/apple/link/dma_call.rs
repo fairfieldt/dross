@@ -83,7 +83,10 @@ impl<C: Calls> Caller<C> {
         self.domain = Some(self.calls.create(self.authority.as_ref().unwrap())?);
         // OBJECT_INFO kind0 is the legacy generic label; it is not type proof.
         // The actual CREATE result and subsequent kernel MAP establish type.
-        if self.calls.domain_info(self.domain.as_ref().unwrap())? != [0, 0xb, 0, 0, 0, 0] {
+        // READ|WRITE|MAP, and TRANSFER so a restarting service can hand the domain to its
+        // next run (kernel d7b8458a); nothing else.
+        let info = self.calls.domain_info(self.domain.as_ref().unwrap())?;
+        if info != [0, 0xb, 0, 0, 0, 0] && info != [0, 0xb | 0x10, 0, 0, 0, 0] {
             return Err(Error::AccessDenied);
         }
         self.state = State::Created;

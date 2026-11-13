@@ -143,6 +143,8 @@ def main():
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.size, entry.mode = len(identity), 0o644
         archive.addfile(entry, io.BytesIO(identity))
+        # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
+        archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
         state.linkname = '/disk/.tailscale'

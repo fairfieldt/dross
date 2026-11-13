@@ -87,7 +87,7 @@ impl<B: Backend> Engine<B> {
             let metadata = self.backend.metadata(METADATA_BYTES)?;
             self.state = Some(State { published:false, tables:Vec::new(), mappings:Vec::new(), baseline:None, metadata:Some(metadata), bytes:0 });
             let state = self.state.as_mut().unwrap();
-            let mut a = Access { io:&mut self.backend, lease, last:now, until:deadline, closing_ok:false, cold_only:true, trace:&mut self.trace };
+            let mut a = Access { io:&mut self.backend, lease, last:now, until:deadline, closing_ok:false, cold_only:true,held:None, trace:&mut self.trace };
             a.cold_live()?;
             config::discover(&mut a)?;
             let baseline = Snapshot::read(&mut a,self.profile,geometry)?;
@@ -148,7 +148,7 @@ impl<B: Backend> Engine<B> {
             let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,
                 routes:self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?.routes};
             let mut a=Access{io:&mut self.backend,lease,last:last.max(floor),until:deadline,
-                closing_ok:false,cold_only:true,trace:&mut self.trace};
+                closing_ok:false,cold_only:true,held:None,trace:&mut self.trace};
             a.cold_live()?;
             let geometry=self.profile.geometry()?;
             let baseline=self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?;
@@ -182,7 +182,7 @@ impl<B: Backend> Engine<B> {
             let baseline=self.state.as_ref().and_then(|s|s.baseline.as_ref()).ok_or(Error::AccessDenied)?;
             let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,routes:baseline.routes};
             let mut a=Access{io:&mut self.backend,lease,last:last.max(floor),until:deadline,
-                closing_ok:false,cold_only:true,trace:&mut self.trace};
+                closing_ok:false,cold_only:true,held:None,trace:&mut self.trace};
             a.cold_live()?;
             let geometry=self.profile.geometry()?;
             let before=Snapshot::read(&mut a,self.profile,geometry)?;

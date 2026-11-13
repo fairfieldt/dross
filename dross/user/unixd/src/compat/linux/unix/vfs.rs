@@ -1607,8 +1607,8 @@ pub fn link(p: &Process, old: &str, new: &str, follow: bool) -> R {
     }
     Ok(0)
 }
-/// A file's memory, to start a program from outside any process.
-pub fn program(path: &str) -> Result<Arc<crate::memory::Memory>, Errno> {
+/// A file's memory, to start a program from outside any process, and its length (the memory is whole pages).
+pub fn program(path: &str) -> Result<(Arc<crate::memory::Memory>, u64), Errno> {
     let node = {
         let _namespace = namespace_guard()?;
         let (_, node) = lookup(path, true)?;
@@ -1618,7 +1618,7 @@ pub fn program(path: &str) -> Result<Arc<crate::memory::Memory>, Errno> {
         }
         node
     };
-    node.image()
+    Ok((node.image()?, node.len()))
 }
 /// A program's file and its length. Reading a large one takes a while, so only the lookup holds up the namespace.
 pub fn executable(p: &Process, path: &str) -> Result<(Arc<crate::memory::Memory>, u64), Errno> {

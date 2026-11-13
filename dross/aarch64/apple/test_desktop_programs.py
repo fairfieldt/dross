@@ -19,7 +19,7 @@ native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 require fsready 60000 7265616479
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %rag=rd.tdf.sh %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home
 sleep 604800000
 reboot
 '''
@@ -52,6 +52,41 @@ class Programs(unittest.TestCase):
         self.assertIn('%writable=1', fsd.split())
         launcher = next(line for line in text.splitlines() if line.startswith('service oscar-launcher '))
         self.assertIn(f'%shipped=/oscar/bin/{desktop.PROTOCOL_VERSION}/oscar-launcher', launcher.split())
+
+
+class Rag(unittest.TestCase):
+    def launcher(self, **options):
+        text = configure(writable_root='/dross-m2/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+        return next(line for line in text.splitlines() if line.startswith('service oscar-launcher ')).split()
+
+    def test_with_tailscale_rag_connects_by_a_name_the_proxy_resolves(self):
+        words = self.launcher(tailscale=True)
+        self.assertIn('%proxy=127.0.0.1:1055', words)
+        self.assertIn('%rag=rd.tdf.sh', words)
+        self.assertIn('%rag-at=rd.camel-vibes.ts.net:443', words)
+
+    def test_without_tailscale_there_is_no_proxy_or_tailnet_address(self):
+        words = self.launcher()
+        self.assertNotIn('%proxy=127.0.0.1:1055', words)
+        self.assertFalse(any(word.startswith('%rag-at=') for word in words))
+
+
+class BootUpdate(unittest.TestCase):
+    def test_boot_update_serves_drossboot_only_and_passes_init_checks(self):
+        text = configure(boot_update=True)
+        ans = next(line for line in text.splitlines() if line.startswith('service apple-ans '))
+        self.assertIn('%partition=8BA673CE-7483-40A4-B417-94081283AA78', ans.split())
+        self.assertIn('@bootslots=block', ans.split())
+        self.assertIn('service boot-update @+bootslots=block @bootview=view %command=apply', text)
+        self.assertIn('channel bootslots\n', text)
+        broker = next(line for line in text.splitlines() if line.startswith('broker '))
+        self.assertIn('@bootview=view/bootupdate %rules/bootupdate=files:files', broker)
+        sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
+        import init_conf_check
+        self.assertEqual(init_conf_check.check(text), [])
+
+    def test_without_it_the_internal_disk_is_unowned(self):
+        self.assertNotIn('apple-ans', configure())
 
 
 if __name__ == '__main__':

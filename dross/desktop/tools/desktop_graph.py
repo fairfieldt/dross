@@ -173,7 +173,9 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
                words(selected, 'session', values)),
         # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
         joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}',
-               '@launch=windowd @services=services', apps, fonts, shipped.launcher_grants(), shipped.launcher_values(),
+               # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
+               # gives unixd the other end.
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(), shipped.launcher_values(),
                f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
                '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
                launcher_extra),

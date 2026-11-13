@@ -88,6 +88,11 @@ fn main(boot: Handle) -> i32 {
     // gives powerd that channel (`@unix-power=power-menu/unix`): unixd holds the other end as `power-request`.
     let unix_power = (b.handle("module/unixd").is_some() && conf.contains("@unix-power="))
         .then(|| sys::channel_create().expect("unix power request channel"));
+    // A Linux program that opens a reach's device node (`/dev/microphone`) asks the user's session through
+    // `unix-grants`, when init.conf gives the launcher that channel (`@unix-grants=shell-grants`): unixd holds
+    // the other end as `grant-request` (dross_rt::shell_grant).
+    let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
+        .then(|| sys::channel_create().expect("unix grant request channel"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -104,6 +109,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = unix_power {
             seed = seed.handle("power-request", theirs);
         }
+        if let Some((_, theirs)) = unix_grants {
+            seed = seed.handle("grant-request", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -118,6 +126,9 @@ fn main(boot: Handle) -> i32 {
     let mut channels: Channels = alloc::vec::Vec::new();
     if let Some((ours, _)) = unix_power {
         channels.push(("unix-power", alloc::vec![ours]));
+    }
+    if let Some((ours, _)) = unix_grants {
+        channels.push(("unix-grants", alloc::vec![ours]));
     }
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -848,6 +859,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
                 Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
                 Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
+                Some((service, "camera")) => Some((service, schema::PROTOCOL_CAMERA)),
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 _ => None,

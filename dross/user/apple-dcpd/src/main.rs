@@ -165,6 +165,58 @@ fn resume(b: &Bootstrap, service: &Service, mailbox: u64, handoff: &service::Han
     serve_forever(&mut dcp, b, &mut out, service)
 }
 
+/// Answer powerd (powerd::participant): on a quiesce the panel goes black with its backlight off; on a resume
+/// the shown surface and backlight come back. A failed quiesce is refused, which aborts the suspend.
+fn serve_power(dcp: &mut Dcp, out: &mut Output, ch: Handle) {
+    use powerd::participant::{Kind, Reply, Request, Status, BYTES};
+    let mut bytes = [0u8; BYTES + 1];
+    let Ok((n, nh)) = sys::channel_read(ch, &mut bytes, &mut [], 0) else { return };
+    let Some(request) = Request::decode(&bytes[..n], nh, sys::clock()) else {
+        println!("dcp: power request refused: not one powerd sends");
+        return;
+    };
+    let status = match request.kind {
+        Kind::Quiesce if out.suspended.is_some() => Status::Done,
+        Kind::Quiesce => {
+            // Restore the level the panel had, as the DCP last reported it.
+            let level = out.display.nits.map_or(apple_dcp::iomfb::backlight::MAX / 2, |nits| {
+                (nits as u64 / out.display.scale.max(1)) as u32
+            }).clamp(1, apple_dcp::iomfb::backlight::MAX);
+            match out.display.swap(dcp, None, true, Some(apple_dcp::iomfb::backlight::dac(0))) {
+                Ok(_) => {
+                    out.suspended = Some(level);
+                    println!("dcp: display off for suspend (backlight {level} to restore)");
+                    Status::Done
+                }
+                Err(error) => {
+                    println!("dcp: display off for suspend failed: {error}");
+                    Status::Refused
+                }
+            }
+        }
+        Kind::Resume => match wake(dcp, out) {
+            Ok(()) => Status::Done,
+            Err(error) => {
+                println!("dcp: display on after suspend failed: {error}");
+                Status::Refused
+            }
+        },
+    };
+    let _ = sys::channel_write(ch, &Reply { status, epoch: request.epoch }.encode(), &[]);
+}
+
+/// Light the panel after a suspend: the window server's surface if it holds scanout, else the firmware's.
+fn wake(dcp: &mut Dcp, out: &mut Output) -> Result<()> {
+    let Some(level) = out.suspended else { return Ok(()) };
+    out.brightness = Some(apple_dcp::iomfb::backlight::dac(level));
+    let result = if out.session.held() && out.surface.is_some() { out.present(dcp) } else { out.restore(dcp) };
+    out.suspended = None;
+    if result.is_ok() {
+        println!("dcp: display on after suspend");
+    }
+    result
+}
+
 /// Leave the running session to the next run: everything the DCP holds or uses goes over, untouched.
 fn hand_over(dcp: &Dcp, out: &Output, service: &Service) -> Result<()> {
     let (domain, next) = dcp.rt.space().ok_or("no DCP DMA space")?;
@@ -207,6 +259,7 @@ fn output(b: &Bootstrap, display: iomfb::Iomfb, mode: &apple_dcp::dict::Mode) ->
         brightness,
         panel_height: mode.height,
         cleared: false,
+        suspended: None,
     }
 }
 
@@ -239,13 +292,21 @@ fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, service: &Servi
     }
     let mut channel = b.handle("scanout");
     let mut view = b.handle("view");
+    let power = b.handle("power-participant");
     let mut stopping = false;
     loop {
         out.pump(dcp)?;
         // Asked to stop: hand over once nothing of ours is in flight. Requests wait in their channels meanwhile.
         stopping |= service.stop_requested();
         if stopping && out.display.idle() && dcp.iomfb.is_empty() {
+            // The next run starts awake: light the panel again first.
+            if out.suspended.is_some() {
+                let _ = wake(dcp, out);
+            }
             return hand_over(dcp, out, service);
+        }
+        if let Some(ch) = power.filter(|_| !stopping) {
+            serve_power(dcp, out, ch);
         }
         if stopping {
             pause();
@@ -321,6 +382,9 @@ struct Output {
     panel_height: u32,
     /// Whether the first swap has cleared the other surfaces.
     cleared: bool,
+    /// While powerd has the machine suspended (lid closed): the backlight level to restore. Presents are answered
+    /// without a swap meanwhile, so the panel stays dark.
+    suspended: Option<u32>,
 }
 impl Output {
     fn surface(&mut self, dcp: &mut Dcp, b: &Bootstrap) -> Result<&Surface> {
@@ -536,7 +600,7 @@ fn serve(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output, ch: Handle) -> Result<b
             }
         }
         scanout::Step::Present => {
-            let result = out.present(dcp);
+            let result = if out.suspended.is_some() { Ok(()) } else { out.present(dcp) };
             if let Err(error) = result {
                 println!("dcp: present: {error}");
             }

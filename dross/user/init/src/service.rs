@@ -115,8 +115,8 @@ pub struct Service {
     pub pci: Option<Handle>,
     /// How long a stop request is given before the run is ended.
     pub stop_ms: u64,
-    /// A shipped build that failed at its start (size, sum), passed over until another is shipped.
-    pub failed: Option<(u64, u64)>,
+    /// A shipped build that failed at its start, passed over until another is shipped.
+    pub failed: Option<Build>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
@@ -131,18 +131,24 @@ const MACHINE: u16 = 0x3e;
 #[cfg(target_arch = "riscv64")]
 const MACHINE: u16 = 0xf3;
 
-/// A shipped file: its memory, size, bytes summed (to tell one shipped program from the next), and whether it
-/// is a 64-bit little-endian ELF executable for this machine. None: no such file.
-fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64, bool)> {
-    let memory = sys::unix_image(system?, path).ok()?;
-    let size = sys::mem_size(memory).unwrap_or(0);
-    let sum = sys::vm_map(memory, 0, size.next_multiple_of(4096).max(4096), 0, dross_abi::vm::READ).map(|at| {
-        // SAFETY: mapped just now for at least `size` bytes.
+/// What tells one shipped build from another: the file's exact length and its SHA-256.
+type Build = (u64, [u8; 32]);
+
+/// A shipped file: its memory, length and SHA-256, and whether it is a 64-bit little-endian ELF executable for
+/// this machine. None: no such file.
+fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, [u8; 32], bool)> {
+    use sha2::Digest;
+    let (memory, length) = sys::unix_image_len(system?, path).ok()?;
+    let pages = sys::mem_size(memory).unwrap_or(0);
+    // The memory is whole pages; without the file's length from the Unix server, the pages are what is compared.
+    let size = length.unwrap_or(pages).min(pages);
+    let sum = sys::vm_map(memory, 0, pages.max(4096), 0, dross_abi::vm::READ).map(|at| {
+        // SAFETY: mapped just now for `pages` bytes, at least `size`.
         let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
-        let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &byte| (sum ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        let sum: [u8; 32] = sha2::Sha256::digest(bytes).into();
         let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
             && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
-        let _ = sys::vm_unmap(at, size.next_multiple_of(4096).max(4096));
+        let _ = sys::vm_unmap(at, pages.max(4096));
         (sum, valid)
     });
     match sum {
@@ -157,7 +163,7 @@ fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64, boo
 impl Service {
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
-    fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<(u64, u64)>)> {
+    fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<Build>)> {
         // A shipped build that is not this machine's program, or that failed at its start, is passed over until
         // another is shipped: the built-in runs instead.
         let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {

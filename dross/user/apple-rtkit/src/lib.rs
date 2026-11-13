@@ -24,6 +24,26 @@ pub trait DmaAllocator {
 mod tests {
     use super::*;
     #[test]
+    fn a_running_coprocessor_resumes_from_its_words() {
+        let sram = (0x1000, 0x4000);
+        let mut rt = Rtkit::new(0, None, sram);
+        rt.ap = 0x20;
+        rt.iop = 0x20;
+        rt.started = 1 << 2 | 1 << 4;
+        rt.endpoints[0] = 0x16;
+        rt.endpoints[1] = 1;
+        rt.syslog_layout = Some((0x80, 16));
+        rt.buffers.push((2, 0x2000, 0x800, None));
+        let words = rt.resumable().unwrap();
+        let back = Rtkit::resume(0, sram, &words).unwrap();
+        assert_eq!((back.ap, back.iop, back.started, back.endpoints, back.syslog_layout),
+                   (rt.ap, rt.iop, rt.started, rt.endpoints, rt.syslog_layout));
+        assert_eq!(back.resumable().unwrap(), words);
+        assert!(back.has_endpoint(32));
+        assert!(Rtkit::resume(0, (0x1000, 0x1000), &words).is_none(), "buffer outside the SRAM");
+        assert!(Rtkit::resume(0, sram, &words[..words.len() - 1]).is_none());
+    }
+    #[test]
     fn normal_reply_keeps_canonical_pointer_out_of_type_and_size() {
         let address = 0xffff_ffae_0010_0000;
         let (word, raw) = buffer_reply(2, address, 4096, 16384).unwrap();
@@ -296,6 +316,58 @@ impl Rtkit {
             syslog_layout: None,
             endpoints: [0; 8],
         }
+    }
+    /// What a restarted owner needs to keep talking to a coprocessor that is already running,
+    /// without a new boot handshake (DRIVER-RESTART.md): power states, started and announced
+    /// endpoints, the syslog layout and the firmware's SRAM buffers. None if a buffer is
+    /// owner-allocated DMA, which needs the allocator's handoff (`space`) instead.
+    pub fn resumable(&self) -> Option<Vec<u64>> {
+        let mut words = alloc::vec![self.ap as u64, self.iop as u64, self.started];
+        words.extend(self.endpoints.chunks(2).map(|pair| pair[0] as u64 | (pair[1] as u64) << 32));
+        let (size, count) = self.syslog_layout.map_or((u64::MAX, 0), |(size, count)| (size as u64, count as u64));
+        words.extend([size, count, self.buffers.len() as u64]);
+        for (ep, address, size, storage) in &self.buffers {
+            if storage.is_some() {
+                return None;
+            }
+            words.extend([*ep as u64, *address, *size]);
+        }
+        Some(words)
+    }
+    /// An owner for a coprocessor a previous run started, from its `resumable` words. None if
+    /// they don't decode or a buffer lies outside the SRAM.
+    pub fn resume(mailbox: u64, sram: (u64, u64), words: &[u64]) -> Option<Self> {
+        let mut rt = Self::new(mailbox, None, sram);
+        let (head, rest) = words.split_at_checked(10)?;
+        rt.ap = u16::try_from(head[0]).ok()?;
+        rt.iop = u16::try_from(head[1]).ok()?;
+        rt.started = head[2];
+        for (i, pair) in head[3..7].iter().enumerate() {
+            rt.endpoints[2 * i] = *pair as u32;
+            rt.endpoints[2 * i + 1] = (*pair >> 32) as u32;
+        }
+        rt.syslog_layout = (head[7] != u64::MAX).then_some((head[7] as usize, head[8] as usize));
+        if rest.len() != usize::try_from(head[9]).ok()?.checked_mul(3)? {
+            return None;
+        }
+        for buffer in rest.chunks(3) {
+            let (ep, address, size) = (u8::try_from(buffer[0]).ok()?, buffer[1], buffer[2]);
+            if address < sram.0 || address.checked_add(size)? > sram.0 + sram.1 {
+                return None;
+            }
+            rt.buffers.push((ep, address, size, None));
+        }
+        Some(rt)
+    }
+    /// Forget a boot that has ended (the owner stopped the coprocessor), ready for the next one.
+    /// Buffers stay: a firmware that asks again for the same ones gets the same ones.
+    pub fn restarted(&mut self) {
+        self.ap = 0;
+        self.iop = 0;
+        self.started = 0;
+        self.endpoints = [0; 8];
+        self.syslog_layout = None;
+        self.messages.clear();
     }
     /// The allocator's domain and next free device address, for a restart handoff.
     pub fn space(&self) -> Option<(dross_rt::Handle, u64)> {
