@@ -65,5 +65,24 @@ class Rag(unittest.TestCase):
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 
+    def test_boot_update_serves_drossboot_to_its_one_client(self):
+        # Task #2030: apple-ans binds DROSSBOOT by its GUID for boot-update; both restart as services.
+        text = configure(boot_update=True)
+        lines = text.splitlines()
+        ans = next(line for line in lines if line.startswith('service apple-ans '))
+        self.assertIn('%partition=8BA673CE-7483-40A4-B417-94081283AA78', ans.split())
+        self.assertIn('@bootslots=block', ans.split())
+        update = next(line for line in lines if line.startswith('service boot-update '))
+        self.assertIn('%command=apply', update.split())
+        self.assertIn(' @bootview=view/bootupdate %rules/bootupdate=files:files', next(l for l in lines if l.startswith('broker ')))
+        self.assertLess(lines.index(ans), lines.index('require netready 30000 7265616479'))
+        for channel in ['channel bootslots', 'channel bootview']:
+            self.assertEqual(lines.count(channel), 1)
+        sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
+        import init_conf_check
+        self.assertEqual(init_conf_check.check(text), [])
+        self.assertNotIn('apple-ans', configure())
+
+
 if __name__ == '__main__':
     unittest.main()

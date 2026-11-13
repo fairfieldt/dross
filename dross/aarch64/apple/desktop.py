@@ -86,10 +86,24 @@ WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
 WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi'
 
 
+# The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves it to boot-update, which installs an image that
+# ship.py --boot staged in .dross-boot/update, keeping the current one as previous.bin. Nothing pending: reads only.
+# Task #2030 (m2/boot-storage); the same group is desktop/oscar/platforms/hallow.toml's boot-update in the one graph.
+BOOT_UPDATE_CHANNELS = ['channel bootslots', 'channel bootview']
+BOOT_UPDATE_SERVICES = [
+    'service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base '
+    '%coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base '
+    '%nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base '
+    '%sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset '
+    '@bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1',
+    'service boot-update @bootslots=block @bootview=view %command=apply']
+BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
+
+
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
-                  lid_suspend=True, tailscale=False):
+                  lid_suspend=True, tailscale=False, boot_update=False):
     # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
     driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
     # wifi_netd='separate' (soak A/B only): Wi-Fi gets its own netd, the 09f82ceb layout, and the soak uses it.
@@ -97,7 +111,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
-    result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
+    result = (BOOT_UPDATE_CHANNELS if boot_update else []) + ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
               'channel powersystem', 'channel powermenu', 'channel powerready', 'channel poweradmin'] \
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
@@ -176,6 +190,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += f' %wifi-root={WIFI_ROOT}'
             if writable_root:
                 line += f' %programs-root={PROGRAMS_ROOT}'
+        if boot_update and line.startswith('broker '):
+            line += BOOT_UPDATE_BROKER
         if line.startswith('broker '):
             # powerd registers the read-only `power` service (OPWR status, never control); desktop programs
             # such as the tray's battery icon find it through their view.
@@ -247,6 +263,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                                    f'check /bin/busybox 0 cp /{PREFIX}apple-aop /tmp/services/apple-aop',
                                    'check /bin/busybox 0 sleep 8',
                                    f'native mic-service-check @miccheck2=view %ms={mic_check}']
+            if boot_update:
+                result += BOOT_UPDATE_SERVICES
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        # With Wi-Fi, also on its address: wired SSH is slow and lossy once Wi-Fi is up
@@ -318,7 +336,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             or text.count('@powermenu=power-menu') != 2
             or ((windowd_gpu or vkcheck or quake) and not agx)
             or (quake and text.count('@module/oscar-quake=module/oscar-quake') != 1)
-            or text.count('%writable=1') != int(bool(writable_root))):
+            or sum('%writable=1' in line.split() for line in text.splitlines() if line.startswith('native fsd ')) != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
 
@@ -373,6 +391,8 @@ def main():
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
                              'and give apps its SOCKS proxy, for tailnet-only servers; requires --writable-files-root')
+    parser.add_argument('--boot-update', action='store_true',
+                        help='install an image ship.py --boot staged, through apple-ans on the internal SSD\'s DROSSBOOT (task #2030)')
     parser.add_argument('--no-lid-suspend', action='store_true',
                         help='closing the lid does nothing (for an image whose suspend is not yet qualified on hardware)')
     parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" '
@@ -433,7 +453,8 @@ def main():
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
-                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else []))
+                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
+                + (['apple-ans'] if args.boot_update else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -475,6 +496,11 @@ def main():
                         '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bins'],
                        cwd=ROOT, check=True)
         services += ['apple-aop'] + (['mic-service-check'] if args.mic_check is not None else [])
+    if args.boot_update:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                        '--config', 'profile.release.debug=0', '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-update'],
+                       cwd=ROOT, check=True)
+        services.append('boot-update')
     for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
@@ -549,7 +575,7 @@ def main():
                                   audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check,
                                   quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale))
+                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, boot_update=args.boot_update))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
