@@ -179,7 +179,7 @@ const ENTRIES: &[Entry] = &[
         gpu: false,
         services: &[],
         helper: None,
-        audio: false,
+        audio: true,
     },
     Entry {
         command: "lichess",
