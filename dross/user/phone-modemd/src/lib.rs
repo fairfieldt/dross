@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod opmode;
 pub mod stats;
 
 #[cfg(all(feature = "native", target_arch = "aarch64"))]

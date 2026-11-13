@@ -1,7 +1,8 @@
 //! One QMI LOC session on a QRTR port of the modem session (MODEM_SERVE and
 //! QRTR_OPEN/SEND/RECV), with qcom-loc's client. The owner serves the modem in
-//! its own loop; this only moves datagrams and keeps the counts.
-use crate::stats::Stats;
+//! its own loop; this only moves datagrams and keeps the counts. Each session
+//! also reads the modem's operating mode once (crate::opmode), on the DMS port.
+use crate::{opmode, stats::Stats};
 use alloc::vec::Vec;
 use dross_rt::{Error, Handle, abi::vm, println, sys};
 use oscar_location_control::Status;
@@ -36,10 +37,18 @@ fn page() -> Result<(Handle, u64), Error> {
 impl Port {
     /// NotFound until the modem has announced the location service.
     pub fn open(session: Handle) -> Result<Self, Error> {
-        let number = sys::qrtr_open(session, ids::SERVICE)?;
+        let port = Self::service(session, ids::SERVICE)?;
+        println!("modemd: location port {}", port.number);
+        Ok(port)
+    }
+    /// The DMS port, used only for the operating-mode read.
+    pub fn dms(session: Handle) -> Result<Self, Error> {
+        Self::service(session, opmode::SERVICE)
+    }
+    fn service(session: Handle, service: u32) -> Result<Self, Error> {
+        let number = sys::qrtr_open(session, service)?;
         let (tx, tx_at) = page()?;
         let (rx, rx_at) = page()?;
-        println!("modemd: location port {number}");
         Ok(Self { session, number, tx, tx_at: tx_at as *mut u8, rx, rx_at: rx_at as *const u8 })
     }
     fn send(&self, body: &[u8]) -> Result<(), Error> {
@@ -64,23 +73,69 @@ fn ms(ns: u64) -> u64 {
     ns / 1_000_000
 }
 
+/// The session's one operating-mode read, until it is answered or its second is up.
+struct ModeRead {
+    transaction: u16,
+    until: u64,
+}
+
 pub struct Loc {
     client: Client,
     stats: Stats,
     started: u64,
     failed: bool,
+    mode: Option<ModeRead>,
 }
 
 impl Loc {
-    /// Begin a session: revision, engine lock, NMEA types, events, start.
-    pub fn begin(port: &Port, now: u64) -> Result<Self, Error> {
+    /// Begin a session: the operating-mode request on `dms` (numbered
+    /// `transaction`; its answer is taken by `step` and never holds the session
+    /// up), then revision, engine lock, NMEA types, events, start.
+    pub fn begin(port: &Port, dms: Option<&Port>, transaction: u16, now: u64) -> Result<Self, Error> {
         let server = Server { service: ids::SERVICE, instance: u32::from(ids::VERSION), address: SERVER };
         let client =
             Client::new(Address { node: 1, port: port.number }, server, Config::default()).map_err(|_| Error::InvalidArgs)?;
-        let mut loc = Self { client, stats: Stats::default(), started: now, failed: false };
+        let mode = match dms.map(|dms| dms.send(&opmode::request(transaction))) {
+            Some(Ok(())) => Some(ModeRead { transaction, until: now + opmode::LIMIT_NS }),
+            Some(Err(e)) => {
+                println!("modemd: operating mode not asked: {e:?}");
+                None
+            }
+            None => None,
+        };
+        let mut loc = Self { client, stats: Stats::default(), started: now, failed: false, mode };
         let out = loc.client.begin(ms(now)).map_err(|_| Error::InvalidArgs)?;
         loc.handle(port, out, now)?;
         Ok(loc)
+    }
+
+    /// Prints the operating-mode answer once it comes, or that it did not come
+    /// within a second. An earlier session's late answer has another transaction
+    /// and is dropped.
+    fn read_mode(&mut self, dms: &Port, now: u64) {
+        let Some(read) = &self.mode else { return };
+        let t = ms(now.saturating_sub(self.started));
+        loop {
+            match dms.receive() {
+                Ok(Some(body)) => {
+                    if let Some(reading) = opmode::parse(&body, read.transaction) {
+                        println!("modemd: operating mode {reading} t={t}ms");
+                        self.mode = None;
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    println!("modemd: operating mode not read: {e:?}");
+                    self.mode = None;
+                    return;
+                }
+            }
+        }
+        if now >= read.until {
+            println!("modemd: operating mode not answered in 1 s");
+            self.mode = None;
+        }
     }
 
     fn handle(&mut self, port: &Port, out: Output<'_>, now: u64) -> Result<(), Error> {
@@ -117,7 +172,10 @@ impl Loc {
 
     /// Take what arrived on the port and let requests time out. The caller has
     /// just served the modem.
-    pub fn step(&mut self, port: &Port, now: u64) -> Result<(), Error> {
+    pub fn step(&mut self, port: &Port, dms: Option<&Port>, now: u64) -> Result<(), Error> {
+        if let Some(dms) = dms {
+            self.read_mode(dms, now);
+        }
         let local = Address { node: 1, port: port.number };
         while let Some(body) = port.receive()? {
             let packet = Packet { kind: 1, source: SERVER, destination: local, confirm_rx: false, body: &body }

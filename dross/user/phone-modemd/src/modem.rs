@@ -46,7 +46,10 @@ fn bring_up(grants: Grants) -> Option<Handle> {
         probe::NvStaging,
         rfsa::{self, Firmware, Inputs},
     };
-    let Grants { boot, lease, mut space } = grants;
+    let Grants { boot, lease, space } = grants;
+    // Kept on every path, a refusal below included: the USB console's bank sits beside this domain, and a
+    // dropped Apps/UFS domain stays failed until restart.
+    let mut space = core::mem::ManuallyDrop::new(space);
     // Staging is private CPU memory and must exist before any UFS DMA.
     let staging = NvStaging::allocate_native().ok()?;
     let firmware = match Firmware::from_boot(&boot) {
@@ -63,8 +66,7 @@ fn bring_up(grants: Grants) -> Option<Handle> {
     let registers = Registers::sdm845(&boot).ok()?;
     let started = rfsa::start(&inputs, staging, lease, registers, &mut space, retain)?;
     let session = started.session;
-    // The domain, the MSS lease and the sealed backing live as long as the modem.
-    core::mem::forget(space);
+    // The MSS lease and the sealed backing live as long as the modem, as the domain does.
     core::mem::forget(started);
     Some(session)
 }
@@ -83,7 +85,8 @@ enum Phase {
     /// Not started; the grants are still here (None: they were missing or refused).
     Down(Option<Grants>),
     Starting { since: u64, done: Receiver<Option<Handle>> },
-    Up { session: Handle, port: Option<Port>, up_at: u64 },
+    /// `dms`: the port for the operating-mode read, opened with the first session.
+    Up { session: Handle, port: Option<Port>, dms: Option<Port>, up_at: u64 },
     Failed,
 }
 
@@ -94,12 +97,14 @@ pub struct Modem {
     loc: Option<Loc>,
     /// A stopped session finishing its Stop exchange.
     closing: Option<Loc>,
+    /// Operating-mode reads asked so far: each session's has its own transaction.
+    reads: u16,
 }
 
 impl Modem {
     /// `boot` holds the grants `ufsd::rfsa::Inputs` and the UFS lease need.
     pub fn new(boot: Bootstrap) -> Self {
-        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None }
+        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None, reads: 0 }
     }
 
     fn storage(boot: Bootstrap) -> Option<Grants> {
@@ -133,7 +138,7 @@ impl Modem {
                 match result {
                     Some(Some(session)) => {
                         println!("modemd: modem up in {} ms", (now - since) / 1_000_000);
-                        self.phase = Phase::Up { session, port: None, up_at: now };
+                        self.phase = Phase::Up { session, port: None, dms: None, up_at: now };
                     }
                     Some(None) => {
                         println!("modemd: start-up refused");
@@ -149,7 +154,7 @@ impl Modem {
             }
             Phase::Up { .. } => {}
         }
-        let Phase::Up { session, port, up_at } = &mut self.phase else { return false };
+        let Phase::Up { session, port, dms, up_at } = &mut self.phase else { return false };
         let session = *session;
         if let Err(e) = sys::modem_serve(session, STEP_NS) {
             println!("modemd: serve {e:?}; the modem is gone");
@@ -170,15 +175,23 @@ impl Modem {
         }
         let Some(port) = port.as_ref() else { return self.wanted.is_some() };
         if self.wanted.is_some() && self.loc.is_none() {
-            match Loc::begin(port, now) {
+            if dms.is_none() {
+                match Port::dms(session) {
+                    Ok(p) => *dms = Some(p),
+                    Err(e) => println!("modemd: no DMS port {e:?}; operating mode not read"),
+                }
+            }
+            self.reads = self.reads.wrapping_add(1).max(1);
+            match Loc::begin(port, dms.as_ref(), self.reads, now) {
                 Ok(loc) => self.loc = Some(loc),
                 Err(e) => println!("modemd: location session refused {e:?}"),
             }
             self.wanted = None;
         }
-        for slot in [&mut self.loc, &mut self.closing] {
+        // Only the running session reads the DMS port; it would drop a closing one's late answer, and vice versa.
+        for (slot, dms) in [(&mut self.loc, dms.as_ref()), (&mut self.closing, None)] {
             if let Some(loc) = slot {
-                if loc.step(port, now).is_err() || loc.done() {
+                if loc.step(port, dms, now).is_err() || loc.done() {
                     *slot = None;
                 }
             }

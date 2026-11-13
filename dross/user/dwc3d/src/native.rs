@@ -1,6 +1,7 @@
 //! The driver on dross. The kernel's USB power profile (7) puts the block in power, clocked and out of reset; this process then
 //! holds the controller, wrapper and PHY pages and a private Apps SMMU bank for stream 0x740, with its DMA memory Normal
-//! non-cacheable. The bank sits beside the Apps/UFS domain, which this process installs too when it is given the UFS grants.
+//! non-cacheable. The bank sits beside the Apps/UFS domain, which this process installs too when it is given the UFS grants,
+//! or with `%ufs-domain=OWNER` only if OWNER has not installed it within 5 s (`usb_bank`).
 //!
 //! With no `ethernet` channel it is the console: an ACM serial port carrying the kernel log, until the boot clock reaches
 //! `usb-until-ms`, then it takes itself off the bus and exits. Every step names itself on the screen before it runs, and a
@@ -230,23 +231,54 @@ fn required(boot: &Bootstrap, name: &'static str) -> Result<Handle, Error> {
     boot.handle(name).ok_or(Error::Power(name))
 }
 
-/// How long the USB bank waits for the Apps/UFS domain when another process (phone-modemd in the shell) installs it.
+/// How long the USB bank waits for the Apps/UFS domain another process installs (`%ufs-domain=OWNER`).
 const UFS_DOMAIN_WAIT_MS: u64 = 5_000;
 
-/// The USB bank, which the kernel refuses (Busy) until the Apps/UFS domain it sits beside is installed. When this
-/// process did not install that domain, retry for a bounded time while its owner starts.
-fn usb_bank(dma: Handle, group: u64) -> Result<DmaSpace, Error> {
-    let mut waited = 0;
+/// Takes the UFS lease and installs the Apps/UFS domain, dropping the lease after as the console always has; the
+/// domain stays for this process's life.
+fn install_ufs_domain(power: Handle, dma: Handle, group: u64) -> Result<(), Error> {
+    let _lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
+    step(
+        "Apps SMMU domain",
+        sys::raw(dross_rt::abi::sys::DMA_DOMAIN_CREATE, [dma.0 as u64, group, 0, 0, 0, 0])
+            .map_err(|_| Error::Power("Apps SMMU domain")),
+    )?;
+    Ok(())
+}
+
+/// The USB bank, which the kernel refuses (Busy) until the Apps/UFS domain it sits beside is installed. With
+/// `%ufs-domain=OWNER` another process (phone-modemd in the shell) installs that domain: wait for it, at most
+/// UFS_DOMAIN_WAIT_MS, then install it here with this process's own UFS grants, so the console never depends on
+/// the owner starting. The owner then finds the UFS lease or domain taken and goes without storage.
+fn usb_bank(boot: &Bootstrap, dma: Handle, group: u64) -> Result<DmaSpace, Error> {
+    let bank = || DmaSpace::platform(dma, group, 4096);
+    let first = bank();
+    let (Some(owner), Err(dross_rt::Error::Busy)) = (boot.value("ufs-domain"), &first) else {
+        return first.map_err(|_| Error::Power("USB SMMU bank"));
+    };
+    println!("usb: SMMU bank waits ({} s at most) for the Apps/UFS domain {owner} installs", UFS_DOMAIN_WAIT_MS / 1000);
+    let started = milliseconds();
     loop {
-        match DmaSpace::platform(dma, group, 4096) {
-            Ok(space) => return Ok(space),
-            Err(dross_rt::Error::Busy) if waited < UFS_DOMAIN_WAIT_MS => {
-                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
-                waited += 50;
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+        let waited = milliseconds() - started;
+        match bank() {
+            Ok(space) => {
+                println!("usb: Apps/UFS domain from {owner} after {waited} ms");
+                return Ok(space);
             }
+            Err(dross_rt::Error::Busy) if waited < UFS_DOMAIN_WAIT_MS => {}
+            Err(dross_rt::Error::Busy) => break,
             Err(_) => return Err(Error::Power("USB SMMU bank")),
         }
     }
+    println!("usb: no Apps/UFS domain from {owner} in {} s; installing it here, without location", UFS_DOMAIN_WAIT_MS / 1000);
+    let (Some(power), Some(ufs_dma), Some(ufs_group)) =
+        (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
+    else {
+        return Err(Error::Power("UFS grants for the fallback"));
+    };
+    install_ufs_domain(power, ufs_dma, ufs_group)?;
+    bank().map_err(|_| Error::Power("USB SMMU bank"))
 }
 
 /// Everything up to Run/Stop: leases, SMMU bank, memory, wrapper, attach and PHY.
@@ -270,13 +302,9 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
         ufs = Some(Ufs { _lease: lease, space });
     } else if let (Some(power), Some(dma), Some(group)) =
         (boot.handle("resource/qcom-ufs-power"), boot.handle("resource/qcom-ufs-dma"), boot.value_u64("qcom-ufs-dma-group"))
+        && boot.value("ufs-domain").is_none()
     {
-        let _lease = step("UFS power", acquire(power).map_err(|_| Error::Power("UFS power")))?;
-        step(
-            "Apps SMMU domain",
-            sys::raw(dross_rt::abi::sys::DMA_DOMAIN_CREATE, [dma.0 as u64, group, 0, 0, 0, 0])
-                .map_err(|_| Error::Power("Apps SMMU domain")),
-        )?;
+        install_ufs_domain(power, dma, group)?;
     }
     let power = step("USB grants", required(boot, "resource/qcom-usb-power"))?;
     let usb_dma = step("USB grants", required(boot, "resource/qcom-usb-dma"))?;
@@ -290,7 +318,7 @@ fn bring_up(boot: &Bootstrap, identity: Identity) -> Result<(Driver<Region, NcDm
     // The kernel installs the bank only for a halted core; say what it will find.
     let (id, dsts) = (core.read(crate::regs::GSNPSID), core.read(crate::regs::DSTS));
     println!("usb: core id={id:08x} dsts={dsts:08x}; SMMU bank");
-    let mut space = step("USB SMMU bank", usb_bank(usb_dma, group))?;
+    let mut space = step("USB SMMU bank", usb_bank(boot, usb_dma, group))?;
     let buffer = step("DMA memory", space.alloc_noncached(layout::BYTES).map_err(|_| Error::Power("DMA memory")))?;
     // The space keeps the domain; the controller's memory lives as long as this process.
     core::mem::forget(space);
