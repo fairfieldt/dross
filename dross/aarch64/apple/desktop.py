@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack, unpack
-from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES, CAMERA_SERVICES
+from root_modules import PREFIX, relocate, manifest as root_manifest, APPLE_SERVICES, WIFI_SERVICES, AOP_SERVICES, CAMERA_SERVICES, BOOT_UPDATE_SERVICES
 from firmware import FIRMWARE_SHA256
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import app_catalog
@@ -70,6 +70,17 @@ def camera_service(settings):
 # Wi-Fi: PMGR and pinctrl own power and reset for the PCIe Wi-Fi group, the SMC its radio rail; apple-pcie-link
 # brings up the BCM4387 and joins a network saved in fsd's private `wifi` directory (never in the bundle).
 WIFI_ROOT = '/dross-m2/wifi'
+# The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
+# an image ship.py --boot staged in .dross-boot/update, keeping the current one as previous.bin. Nothing staged: it
+# only reads and reports, and apple-ans then stops the controller.
+DROSSBOOT_GUID = '8BA673CE-7483-40A4-B417-94081283AA78'
+BOOT_UPDATE_CHANNELS = ['channel bootslots', 'channel bootview']
+BOOT_UPDATE_SERVICES_LINES = [
+    'service apple-ans ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
+                                    for n in ('coprocessor', 'nvme', 'sart'))
+    + f' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition={DROSSBOOT_GUID} %writable=1',
+    'service boot-update @bootslots=block @bootview=view %command=apply']
+BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
 PROGRAMS_ROOT = '/dross-m2/oscar'
@@ -112,7 +123,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False,
-                  camera=False, camera_test=None, camera_check=None, camera_settings=''):
+                  camera=False, camera_test=None, camera_check=None, camera_settings='', boot_update=False):
     # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
     driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
     # wifi_netd='separate' (soak A/B only): Wi-Fi gets its own netd, the 09f82ceb layout, and the soak uses it.
@@ -132,6 +143,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else []) \
         + (['channel dcpsuspend'] if dcp is not None else []) \
         + (['channel camadmin'] if camera else []) + (['channel camcheck', 'channel camdenied'] if camera_check is not None else []) \
+        + (BOOT_UPDATE_CHANNELS if boot_update else []) \
         + (['channel miccheck2'] if mic_restart else [])
     power = ('service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
@@ -231,6 +243,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 files = ',files:files' if writable_root else ''
                 line += (f' @camcheck=view/camcheck %rules/camcheck={CAMERA_RULES}{files} '
                          '@camdenied=view/camdenied %rules/camdenied=camera/status:camera')
+        if boot_update and line.startswith('broker '):
+            line += BOOT_UPDATE_BROKER
         if wifi and line.startswith('broker '):
             line += WIFI_BROKER
             if wifi_check:
@@ -298,6 +312,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 result.append(camera_service(f'@camadmin=services {camera_settings}'.rstrip()))
             elif camera_test is not None:
                 result.append(camera_service(camera_test))
+            if boot_update:
+                result += BOOT_UPDATE_SERVICES_LINES
             if camera_check is not None:
                 # One client with camera authority and one view without: streams, then checks the camera went off.
                 # A service that checks only when shipped (camera-check %run-from-start): the image boots without
@@ -362,7 +378,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             or text.count('@powermenu=power-menu') != 2
             or ((windowd_gpu or vkcheck or quake) and not agx)
             or (quake and text.count('@module/oscar-quake=module/oscar-quake') != 1)
-            or text.count('%writable=1') != int(bool(writable_root))):
+            or sum('%writable=1' in l.split() for l in text.splitlines() if l.startswith('native fsd ')) != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
 
@@ -428,6 +444,9 @@ def main():
     parser.add_argument('--tailscale', action='store_true',
                         help='run tailscaled (state in the writable files root\'s .tailscale; enroll once with tailscale up) '
                              'and give apps its SOCKS proxy, for tailnet-only servers; requires --writable-files-root')
+    parser.add_argument('--boot-update', action='store_true',
+                        help='serve the internal SSD\'s DROSSBOOT partition (only it) to boot-update, which installs a staged '
+                             'boot image with the previous one kept as the rollback slot; nothing staged, it only reads')
     parser.add_argument('--no-lid-suspend', action='store_true',
                         help='closing the lid does nothing (for an image whose suspend is not yet qualified on hardware)')
     parser.add_argument('--screenshot-port', type=int, help='for tests: serve a PPM of the screen to each TCP connection on this port, after an optional "click X Y" '
@@ -491,7 +510,8 @@ def main():
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
                 + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
-                + (['apple-isp'] if args.camera or args.camera_test is not None else []))
+                + (['apple-isp'] if args.camera or args.camera_test is not None else [])
+                + (['apple-ans'] if args.boot_update else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -527,6 +547,11 @@ def main():
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
                         '--bin', 'apple-audio'], cwd=ROOT, check=True)
         services.append('apple-audio')
+    if args.boot_update:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '--config',
+                        'profile.release.debug=0', '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-update'],
+                       cwd=ROOT, check=True)
+        services.append('boot-update')
     mic = args.mic or args.mic_check is not None
     if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
@@ -624,12 +649,13 @@ def main():
                                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
                                   camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
-                                  camera_settings=args.camera_settings))
+                                  camera_settings=args.camera_settings, boot_update=args.boot_update))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
     relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text(),
-                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES + AOP_SERVICES + CAMERA_SERVICES if n in modules))
+                               APPLE_SERVICES + tuple(n for n in WIFI_SERVICES + AOP_SERVICES + CAMERA_SERVICES + BOOT_UPDATE_SERVICES
+                                                      if n in modules))
     conf.write_text(text)
     for name in list(modules):
         if name not in relocated:
