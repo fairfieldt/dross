@@ -7,3 +7,20 @@ description = "Shared Wi-Fi control, profile custody and backend contract"
 
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "wifi-fake"
+path = "src/bin/wifi-fake.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-control-check"
+path = "src/bin/wifi-control-check.rs"
+required-features = ["native"]
+test = false
+bench = false

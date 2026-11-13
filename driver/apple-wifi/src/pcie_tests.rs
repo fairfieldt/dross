@@ -459,7 +459,7 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     dev.bus.joins = 0;
     dev.bus.fail_first_join = true;
     assert!(matches!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), None, 1_000_000_000).unwrap(), Joined::Failed { event: 46, status: 8, .. }));
-    assert_eq!(join(&mut dev, b"home", Security::Wpa2Passphrase(b"correct horse"), None, 1_000_000_000).unwrap(), Joined::Authorized);
+    assert_eq!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), None, 1_000_000_000).unwrap(), Joined::Authorized);
     let mut frame = vec![0u8; 14 + 300];
     frame[..6].copy_from_slice(&[0xff; 6]);
     frame[6..12].copy_from_slice(&[2, 0x11, 0x22, 0x33, 0x44, 0x55]);

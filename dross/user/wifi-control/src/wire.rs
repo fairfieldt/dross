@@ -6,7 +6,52 @@ use dross_rt::protocol::{
     schema as s,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A network to save: management connections only. The passphrase is erased
+/// on drop and never appears in Debug output or any reply.
+#[derive(PartialEq, Eq)]
+pub struct NetworkRequest {
+    pub security: Security,
+    pub ssid: Vec<u8>,
+    secret: Vec<u8>,
+}
+impl NetworkRequest {
+    pub fn new(security: Security, ssid: &[u8], secret: &[u8]) -> Result<Self> {
+        let valid = match security {
+            Security::Open => secret.is_empty(),
+            Security::Wpa2PersonalCcmp => (8..=63).contains(&secret.len()) && !secret.contains(&0),
+            _ => false,
+        };
+        if ssid.is_empty() || ssid.len() > 32 || !valid {
+            return Err(Error::Malformed);
+        }
+        Ok(Self { security, ssid: ssid.to_vec(), secret: secret.to_vec() })
+    }
+    pub fn secret(&self) -> &[u8] {
+        &self.secret
+    }
+}
+impl core::fmt::Debug for NetworkRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "NetworkRequest {{ security: {:?}, ssid: {} bytes }}", self.security, self.ssid.len())
+    }
+}
+impl Drop for NetworkRequest {
+    fn drop(&mut self) {
+        for b in self.secret.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) }
+        }
+    }
+}
+/// A saved network as listed: never its secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedNetwork {
+    pub id: ProfileId,
+    pub security: Security,
+    pub ssid: Ssid,
+}
+pub const MAX_SAVED: usize = MAX_PROFILES;
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Describe,
     Status,
@@ -14,9 +59,12 @@ pub enum Request {
     Join(ProfileId),
     Disconnect,
     SetRadio(bool),
+    SaveNetwork(NetworkRequest),
+    ListNetworks,
+    ForgetNetwork(ProfileId),
 }
 impl Request {
-    pub fn ordinal(self) -> u32 {
+    pub fn ordinal(&self) -> u32 {
         match self {
             Self::Describe => s::WIFI_CONTROL_DESCRIBE,
             Self::Status => s::WIFI_CONTROL_STATUS,
@@ -24,10 +72,13 @@ impl Request {
             Self::Join(_) => s::WIFI_CONTROL_JOIN,
             Self::Disconnect => s::WIFI_CONTROL_DISCONNECT,
             Self::SetRadio(_) => s::WIFI_CONTROL_SET_RADIO,
+            Self::SaveNetwork(_) => s::WIFI_CONTROL_SAVE_NETWORK,
+            Self::ListNetworks => s::WIFI_CONTROL_LIST_NETWORKS,
+            Self::ForgetNetwork(_) => s::WIFI_CONTROL_FORGET_NETWORK,
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RequestPacket {
     pub request_id: u64,
     pub request: Request,
@@ -37,6 +88,9 @@ pub enum Reply {
     Describe(Description),
     Status(Status),
     Scan(ScanPage),
+    Saved(ProfileId),
+    Networks(Vec<SavedNetwork>),
+    Forgotten,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplyPacket {
@@ -74,12 +128,22 @@ fn packet(kind: u16, ordinal: u32, request_id: u64, body: &[u8]) -> Result<Vec<u
     bytes[32..].copy_from_slice(body);
     Ok(bytes)
 }
-pub fn encode_request(value: RequestPacket) -> Result<Vec<u8>> {
+pub fn encode_request(value: &RequestPacket) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    match value.request {
-        Request::Describe | Request::Status | Request::Disconnect => (),
-        Request::Join(id) => body.extend_from_slice(&id.get().to_le_bytes()),
-        Request::SetRadio(enabled) => body.extend_from_slice(&[enabled as u8, 0, 0, 0]),
+    match &value.request {
+        Request::Describe | Request::Status | Request::Disconnect | Request::ListNetworks => (),
+        Request::Join(id) | Request::ForgetNetwork(id) => body.extend_from_slice(&id.get().to_le_bytes()),
+        Request::SaveNetwork(n) => {
+            body.extend_from_slice(&[security_code(n.security)?, n.ssid.len() as u8, n.secret.len() as u8, 0]);
+            let mut ssid = [0u8; 32];
+            ssid[..n.ssid.len()].copy_from_slice(&n.ssid);
+            body.extend_from_slice(&ssid);
+            let mut secret = [0u8; 128];
+            secret[..n.secret.len()].copy_from_slice(&n.secret);
+            body.extend_from_slice(&secret);
+            secret.fill(0);
+        }
+        Request::SetRadio(enabled) => body.extend_from_slice(&[*enabled as u8, 0, 0, 0]),
         Request::Scan(request) => {
             request.validate()?;
             body.extend_from_slice(&request.generation.to_le_bytes());
@@ -98,6 +162,15 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<RequestPacket> {
     let f = frame(bytes, handles, s::KIND_REQUEST)?;
     let b = f.body;
     let request = match f.header.ordinal {
+        s::WIFI_CONTROL_LIST_NETWORKS if b.is_empty() => Request::ListNetworks,
+        s::WIFI_CONTROL_FORGET_NETWORK if b.len() == 8 => Request::ForgetNetwork(ProfileId::new(u64le(b, 0))?),
+        s::WIFI_CONTROL_SAVE_NETWORK if b.len() == 164 && b[3] == 0 => {
+            let (ssid_len, secret_len) = (b[1] as usize, b[2] as usize);
+            if ssid_len > 32 || secret_len > 128 || !zero(&b[4 + ssid_len..36]) || !zero(&b[36 + secret_len..164]) {
+                return Err(Error::Malformed);
+            }
+            Request::SaveNetwork(NetworkRequest::new(security_from(b[0])?, &b[4..4 + ssid_len], &b[36..36 + secret_len])?)
+        }
         s::WIFI_CONTROL_DESCRIBE if b.is_empty() => Request::Describe,
         s::WIFI_CONTROL_STATUS if b.is_empty() => Request::Status,
         s::WIFI_CONTROL_DISCONNECT if b.is_empty() => Request::Disconnect,
@@ -112,7 +185,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<RequestPacket> {
             }
             .validate()?,
         ),
-        0..=5 => return Err(Error::Malformed),
+        0..=8 => return Err(Error::Malformed),
         _ => return Err(Error::Unsupported),
     };
     Ok(RequestPacket {
@@ -122,7 +195,7 @@ pub fn decode_request(bytes: &[u8], handles: usize) -> Result<RequestPacket> {
 }
 
 pub fn encode_reply(value: &ReplyPacket) -> Result<Vec<u8>> {
-    if value.ordinal > s::WIFI_CONTROL_SET_RADIO && value.result.is_ok() {
+    if value.ordinal > s::WIFI_CONTROL_FORGET_NETWORK && value.result.is_ok() {
         return Err(Error::Unsupported);
     }
     let mut body = Vec::new();
@@ -162,6 +235,22 @@ pub fn encode_reply(value: &ReplyPacket) -> Result<Vec<u8>> {
                         body.extend_from_slice(&encode_bss(bss)?);
                     }
                 }
+                (s::WIFI_CONTROL_SAVE_NETWORK, Reply::Saved(id)) => body.extend_from_slice(&id.get().to_le_bytes()),
+                (s::WIFI_CONTROL_FORGET_NETWORK, Reply::Forgotten) => {}
+                (s::WIFI_CONTROL_LIST_NETWORKS, Reply::Networks(list)) => {
+                    if list.len() > MAX_SAVED {
+                        return Err(Error::Malformed);
+                    }
+                    body.extend_from_slice(&(list.len() as u16).to_le_bytes());
+                    body.extend_from_slice(&[0; 6]);
+                    for n in list {
+                        body.extend_from_slice(&n.id.get().to_le_bytes());
+                        body.extend_from_slice(&[security_code(n.security)?, n.ssid.len() as u8, 0, 0, 0, 0, 0, 0]);
+                        let mut ssid = [0u8; 32];
+                        ssid[..n.ssid.len()].copy_from_slice(n.ssid.as_bytes());
+                        body.extend_from_slice(&ssid);
+                    }
+                }
                 _ => return Err(Error::Malformed),
             }
         }
@@ -178,10 +267,31 @@ pub fn decode_reply(bytes: &[u8], handles: usize) -> Result<ReplyPacket> {
         }
         Err(decode_error(code)?)
     } else {
-        if f.header.ordinal > s::WIFI_CONTROL_SET_RADIO {
+        if f.header.ordinal > s::WIFI_CONTROL_FORGET_NETWORK {
             return Err(Error::Unsupported);
         }
         Ok(match f.header.ordinal {
+            s::WIFI_CONTROL_SAVE_NETWORK if b.len() == 8 => Reply::Saved(ProfileId::new(u64le(b, 0))?),
+            s::WIFI_CONTROL_FORGET_NETWORK if b.is_empty() => Reply::Forgotten,
+            s::WIFI_CONTROL_LIST_NETWORKS if b.len() >= 8 && zero(&b[2..8]) => {
+                let count = u16le(b, 0) as usize;
+                if count > MAX_SAVED || b.len() != 8 + 48 * count {
+                    return Err(Error::Malformed);
+                }
+                let mut list = Vec::with_capacity(count);
+                for e in b[8..].chunks_exact(48) {
+                    let len = e[9] as usize;
+                    if len == 0 || len > 32 || !zero(&e[10..16]) || !zero(&e[16 + len..48]) {
+                        return Err(Error::Malformed);
+                    }
+                    list.push(SavedNetwork {
+                        id: ProfileId::new(u64le(e, 0))?,
+                        security: security_from(e[8])?,
+                        ssid: Ssid::new(&e[16..16 + len])?,
+                    });
+                }
+                Reply::Networks(list)
+            }
             s::WIFI_CONTROL_DESCRIBE if b.len() == 12 && zero(&b[2..4]) => {
                 let value = Description {
                     backend: match b[0] {
@@ -236,6 +346,21 @@ pub fn decode_reply(bytes: &[u8], handles: usize) -> Result<ReplyPacket> {
         ordinal: f.header.ordinal,
         result,
     })
+}
+
+fn security_code(value: Security) -> Result<u8> {
+    match value {
+        Security::Open => Ok(1),
+        Security::Wpa2PersonalCcmp => Ok(2),
+        _ => Err(Error::Unsupported),
+    }
+}
+fn security_from(code: u8) -> Result<Security> {
+    match code {
+        1 => Ok(Security::Open),
+        2 => Ok(Security::Wpa2PersonalCcmp),
+        _ => Err(Error::Unsupported),
+    }
 }
 
 fn validate_description(value: Description) -> Result<()> {
@@ -429,7 +554,7 @@ mod tests {
                 request_id: 23,
                 request,
             };
-            let encoded = encode_request(packet).unwrap();
+            let encoded = encode_request(&packet).unwrap();
             assert_eq!(decode_request(&encoded, 0), Ok(packet));
             for end in 0..encoded.len() {
                 assert!(decode_request(&encoded[..end], 0).is_err());
@@ -439,7 +564,30 @@ mod tests {
             extended.push(0);
             assert!(decode_request(&extended, 0).is_err());
         }
-        let mut join = encode_request(RequestPacket {
+        // Saving a network: the secret survives the round trip but never Debug.
+        let save = RequestPacket {
+            request_id: 9,
+            request: Request::SaveNetwork(NetworkRequest::new(Security::Wpa2PersonalCcmp, b"home", b"password1").unwrap()),
+        };
+        let encoded = encode_request(&save).unwrap();
+        assert_eq!(encoded.len(), 32 + 164);
+        let back = decode_request(&encoded, 0).unwrap();
+        let Request::SaveNetwork(n) = &back.request else { panic!() };
+        assert_eq!((n.ssid.as_slice(), n.secret()), (&b"home"[..], &b"password1"[..]));
+        assert!(!alloc::format!("{back:?}").contains("password1"));
+        assert!(NetworkRequest::new(Security::Wpa2PersonalCcmp, b"home", b"short").is_err());
+        assert!(NetworkRequest::new(Security::Open, b"home", b"x").is_err());
+        let list = ReplyPacket {
+            request_id: 9,
+            ordinal: s::WIFI_CONTROL_LIST_NETWORKS,
+            result: Ok(Reply::Networks(alloc::vec![SavedNetwork {
+                id: ProfileId::new(3).unwrap(),
+                security: Security::Open,
+                ssid: Ssid::new(b"cafe").unwrap(),
+            }])),
+        };
+        assert_eq!(decode_reply(&encode_reply(&list).unwrap(), 0), Ok(list));
+        let mut join = encode_request(&RequestPacket {
             request_id: 1,
             request: Request::Join(ProfileId::new(7).unwrap()),
         })
@@ -519,7 +667,7 @@ mod tests {
             Ok(unknown)
         );
         assert!(
-            encode_request(RequestPacket {
+            encode_request(&RequestPacket {
                 request_id: 0,
                 request: Request::Status
             })
