@@ -1,0 +1,664 @@
+//! HCI packets: formats from Vol 4 Part E §5.4, commands and events from §7.
+//!
+//! Packets here carry no transport framing. On the UART transport each one is preceded by its
+//! [`PacketType`] byte (Vol 4 Part A §2).
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::addr::{Address, AddressKind, Peer};
+use crate::{Error, le16};
+
+/// UART transport packet type indicators (Vol 4 Part A §2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PacketType {
+    Command = 0x01,
+    Acl = 0x02,
+    Event = 0x04,
+}
+
+/// Opcode from group and command field (§5.4.1: OCF in bits 9:0, OGF in bits 15:10).
+pub const fn opcode(ogf: u8, ocf: u16) -> u16 {
+    ((ogf as u16) << 10) | (ocf & 0x03FF)
+}
+
+/// Command opcodes (§7.1 link control, §7.3 controller and baseband, §7.4 informational, §7.8 LE).
+pub mod op {
+    use super::opcode;
+    pub const DISCONNECT: u16 = opcode(0x01, 0x0006);
+    pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
+    pub const RESET: u16 = opcode(0x03, 0x0003);
+    pub const READ_LOCAL_VERSION_INFORMATION: u16 = opcode(0x04, 0x0001);
+    pub const READ_BUFFER_SIZE: u16 = opcode(0x04, 0x0005);
+    pub const READ_BD_ADDR: u16 = opcode(0x04, 0x0009);
+    pub const LE_SET_EVENT_MASK: u16 = opcode(0x08, 0x0001);
+    pub const LE_READ_BUFFER_SIZE: u16 = opcode(0x08, 0x0002);
+    pub const LE_SET_RANDOM_ADDRESS: u16 = opcode(0x08, 0x0005);
+    pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(0x08, 0x000B);
+    pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
+    pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
+    pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
+}
+
+/// Event codes (§7.7).
+pub mod event_code {
+    pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const COMMAND_COMPLETE: u8 = 0x0E;
+    pub const COMMAND_STATUS: u8 = 0x0F;
+    pub const HARDWARE_ERROR: u8 = 0x10;
+    pub const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+    pub const LE_META: u8 = 0x3E;
+    /// Reserved for vendor-specific events (§5.4.4).
+    pub const VENDOR: u8 = 0xFF;
+}
+
+/// LE Meta sub-event codes (§7.7.65).
+pub mod le_subevent {
+    pub const CONNECTION_COMPLETE: u8 = 0x01;
+    pub const ADVERTISING_REPORT: u8 = 0x02;
+}
+
+/// Error codes used by this crate (Vol 1 Part F §1.3).
+pub mod status {
+    pub const SUCCESS: u8 = 0x00;
+    pub const UNKNOWN_COMMAND: u8 = 0x01;
+    pub const UNKNOWN_CONNECTION_IDENTIFIER: u8 = 0x02;
+    pub const CONNECTION_TIMEOUT: u8 = 0x08;
+    pub const COMMAND_DISALLOWED: u8 = 0x0C;
+    pub const REMOTE_USER_TERMINATED: u8 = 0x13;
+    pub const LOCAL_HOST_TERMINATED: u8 = 0x16;
+    pub const CONNECTION_FAILED_TO_BE_ESTABLISHED: u8 = 0x3E;
+}
+
+/// Set_Event_Mask bits (§7.3.1): Disconnection Complete (bit 4), Hardware Error (bit 15) and LE
+/// Meta (bit 61). Command Complete, Command Status and Number Of Completed Packets are not maskable.
+pub const EVENT_MASK: u64 = (1 << 4) | (1 << 15) | (1 << 61);
+/// LE_Set_Event_Mask bits (§7.8.1): LE Connection Complete (bit 0) and LE Advertising Report (bit 1).
+pub const LE_EVENT_MASK: u64 = (1 << 0) | (1 << 1);
+
+/// Highest connection handle (§5.4.2: range 0x0000 to 0x0EFF).
+pub const MAX_HANDLE: u16 = 0x0EFF;
+
+/// LE_Set_Scan_Parameters (§7.8.10). The scan type is always passive (0x00) and the filter policy
+/// always "accept all" (0x00): this host never sends scan requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanParameters {
+    /// LE_Scan_Interval in 0.625 ms units, 0x0004 to 0x4000.
+    pub interval: u16,
+    /// LE_Scan_Window in 0.625 ms units, 0x0004 to 0x4000, at most `interval`.
+    pub window: u16,
+    pub own_address: AddressKind,
+}
+
+/// The parameters of LE_Create_Connection other than the peer (§7.8.12).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionParameters {
+    /// LE_Scan_Interval and LE_Scan_Window, 0.625 ms units, 0x0004 to 0x4000.
+    pub scan_interval: u16,
+    pub scan_window: u16,
+    /// Connection_Interval_Min and _Max, 1.25 ms units, 0x0006 to 0x0C80.
+    pub interval_min: u16,
+    pub interval_max: u16,
+    /// Max_Latency in connection events, 0x0000 to 0x01F3.
+    pub max_latency: u16,
+    /// Supervision_Timeout in 10 ms units, 0x000A to 0x0C80; must exceed
+    /// (1 + Max_Latency) x Connection_Interval_Max x 2.
+    pub supervision_timeout: u16,
+    /// Min_CE_Length and Max_CE_Length, 0.625 ms units.
+    pub min_ce_length: u16,
+    pub max_ce_length: u16,
+}
+
+impl Default for ConnectionParameters {
+    /// Scan 60 ms of every 60 ms; 30-50 ms connection interval, no latency, 2 s supervision.
+    fn default() -> Self {
+        ConnectionParameters {
+            scan_interval: 0x0060,
+            scan_window: 0x0060,
+            interval_min: 0x0018,
+            interval_max: 0x0028,
+            max_latency: 0,
+            supervision_timeout: 0x00C8,
+            min_ce_length: 0,
+            max_ce_length: 0,
+        }
+    }
+}
+
+/// The commands this host sends. Own address type for LE_Create_Connection is always random
+/// (0x01) and the initiator filter policy always "use the peer address" (0x00).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    /// §7.3.2
+    Reset,
+    /// §7.3.1
+    SetEventMask(u64),
+    /// §7.4.1
+    ReadLocalVersionInformation,
+    /// §7.4.5
+    ReadBufferSize,
+    /// §7.4.6
+    ReadBdAddr,
+    /// §7.8.1
+    LeSetEventMask(u64),
+    /// §7.8.2
+    LeReadBufferSize,
+    /// §7.8.4
+    LeSetRandomAddress(Address),
+    /// §7.8.10
+    LeSetScanParameters(ScanParameters),
+    /// §7.8.11. Filter_Duplicates is always 0x00 (off): the scan counts every report.
+    LeSetScanEnable(bool),
+    /// §7.8.12
+    LeCreateConnection { peer: Peer, params: ConnectionParameters },
+    /// §7.8.13
+    LeCreateConnectionCancel,
+    /// §7.1.6
+    Disconnect { handle: u16, reason: u8 },
+}
+
+fn scan_range(v: u16) -> bool {
+    (0x0004..=0x4000).contains(&v)
+}
+
+impl Command {
+    pub fn opcode(&self) -> u16 {
+        match self {
+            Command::Reset => op::RESET,
+            Command::SetEventMask(_) => op::SET_EVENT_MASK,
+            Command::ReadLocalVersionInformation => op::READ_LOCAL_VERSION_INFORMATION,
+            Command::ReadBufferSize => op::READ_BUFFER_SIZE,
+            Command::ReadBdAddr => op::READ_BD_ADDR,
+            Command::LeSetEventMask(_) => op::LE_SET_EVENT_MASK,
+            Command::LeReadBufferSize => op::LE_READ_BUFFER_SIZE,
+            Command::LeSetRandomAddress(_) => op::LE_SET_RANDOM_ADDRESS,
+            Command::LeSetScanParameters(_) => op::LE_SET_SCAN_PARAMETERS,
+            Command::LeSetScanEnable(_) => op::LE_SET_SCAN_ENABLE,
+            Command::LeCreateConnection { .. } => op::LE_CREATE_CONNECTION,
+            Command::LeCreateConnectionCancel => op::LE_CREATE_CONNECTION_CANCEL,
+            Command::Disconnect { .. } => op::DISCONNECT,
+        }
+    }
+
+    /// Commands answered by Command_Status rather than Command_Complete.
+    pub fn answered_by_status(&self) -> bool {
+        matches!(self, Command::LeCreateConnection { .. } | Command::Disconnect { .. })
+    }
+
+    /// Checks parameter ranges against the command's section.
+    pub fn validate(&self) -> Result<(), Error> {
+        let ok = match *self {
+            Command::LeSetScanParameters(p) => scan_range(p.interval) && scan_range(p.window) && p.window <= p.interval,
+            Command::LeCreateConnection { params: p, .. } => {
+                let interval = 0x0006..=0x0C80;
+                scan_range(p.scan_interval)
+                    && scan_range(p.scan_window)
+                    && p.scan_window <= p.scan_interval
+                    && interval.contains(&p.interval_min)
+                    && interval.contains(&p.interval_max)
+                    && p.interval_min <= p.interval_max
+                    && p.max_latency <= 0x01F3
+                    && (0x000A..=0x0C80).contains(&p.supervision_timeout)
+                    // timeout x 10 ms > (1 + latency) x interval_max x 1.25 ms x 2
+                    && (p.supervision_timeout as u32) * 4 > (1 + p.max_latency as u32) * p.interval_max as u32
+                    && p.min_ce_length <= p.max_ce_length
+            }
+            // §7.1.6: Reason is one of the listed termination codes.
+            Command::Disconnect { handle, reason } => {
+                handle <= MAX_HANDLE && matches!(reason, 0x05 | 0x13 | 0x14 | 0x15 | 0x1A | 0x29 | 0x3B)
+            }
+            _ => true,
+        };
+        if ok { Ok(()) } else { Err(Error::InvalidParameter) }
+    }
+
+    /// The command packet (§5.4.1): opcode (little-endian), parameter length, parameters.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut p: Vec<u8> = Vec::with_capacity(28);
+        match *self {
+            Command::Reset
+            | Command::ReadLocalVersionInformation
+            | Command::ReadBufferSize
+            | Command::ReadBdAddr
+            | Command::LeReadBufferSize
+            | Command::LeCreateConnectionCancel => {}
+            Command::SetEventMask(mask) | Command::LeSetEventMask(mask) => p.extend_from_slice(&mask.to_le_bytes()),
+            Command::LeSetRandomAddress(a) => p.extend_from_slice(&a.0),
+            Command::LeSetScanParameters(s) => {
+                p.push(0x00); // LE_Scan_Type: passive
+                p.extend_from_slice(&s.interval.to_le_bytes());
+                p.extend_from_slice(&s.window.to_le_bytes());
+                p.push(s.own_address as u8);
+                p.push(0x00); // Scanning_Filter_Policy: accept all
+            }
+            Command::LeSetScanEnable(enable) => {
+                p.push(enable as u8);
+                p.push(0x00); // Filter_Duplicates: off
+            }
+            Command::LeCreateConnection { peer, params: c } => {
+                p.extend_from_slice(&c.scan_interval.to_le_bytes());
+                p.extend_from_slice(&c.scan_window.to_le_bytes());
+                p.push(0x00); // Initiator_Filter_Policy: use the peer address
+                p.push(peer.kind as u8);
+                p.extend_from_slice(&peer.address.0);
+                p.push(AddressKind::Random as u8); // Own_Address_Type
+                for v in [
+                    c.interval_min,
+                    c.interval_max,
+                    c.max_latency,
+                    c.supervision_timeout,
+                    c.min_ce_length,
+                    c.max_ce_length,
+                ] {
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Command::Disconnect { handle, reason } => {
+                p.extend_from_slice(&handle.to_le_bytes());
+                p.push(reason);
+            }
+        }
+        let mut out = Vec::with_capacity(3 + p.len());
+        out.extend_from_slice(&self.opcode().to_le_bytes());
+        out.push(p.len() as u8);
+        out.extend_from_slice(&p);
+        out
+    }
+}
+
+/// Read_Local_Version_Information return parameters after Status (§7.4.1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalVersion {
+    pub hci_version: u8,
+    pub hci_subversion: u16,
+    pub lmp_version: u8,
+    pub company_id: u16,
+    pub lmp_subversion: u16,
+}
+
+impl LocalVersion {
+    pub fn parse(p: &[u8]) -> Result<Self, Error> {
+        if p.len() != 8 {
+            return Err(Error::Malformed);
+        }
+        Ok(LocalVersion {
+            hci_version: p[0],
+            hci_subversion: le16(p, 1),
+            lmp_version: p[3],
+            company_id: le16(p, 4),
+            lmp_subversion: le16(p, 6),
+        })
+    }
+}
+
+/// Read_Buffer_Size return parameters after Status (§7.4.5).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BufferSize {
+    pub acl_length: u16,
+    pub sco_length: u8,
+    pub acl_packets: u16,
+    pub sco_packets: u16,
+}
+
+impl BufferSize {
+    pub fn parse(p: &[u8]) -> Result<Self, Error> {
+        if p.len() != 7 {
+            return Err(Error::Malformed);
+        }
+        Ok(BufferSize { acl_length: le16(p, 0), sco_length: p[2], acl_packets: le16(p, 3), sco_packets: le16(p, 5) })
+    }
+}
+
+/// LE_Read_Buffer_Size return parameters after Status (§7.8.2). A length of 0 means the
+/// controller shares the Read_Buffer_Size buffers between BR/EDR and LE.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LeBufferSize {
+    pub acl_length: u16,
+    pub acl_packets: u8,
+}
+
+impl LeBufferSize {
+    pub fn parse(p: &[u8]) -> Result<Self, Error> {
+        if p.len() != 3 {
+            return Err(Error::Malformed);
+        }
+        Ok(LeBufferSize { acl_length: le16(p, 0), acl_packets: p[2] })
+    }
+}
+
+/// Read_BD_ADDR return parameters after Status (§7.4.6).
+pub fn parse_bd_addr(p: &[u8]) -> Result<Address, Error> {
+    let a: [u8; 6] = p.try_into().map_err(|_| Error::Malformed)?;
+    Ok(Address(a))
+}
+
+/// LE Connection Complete (§7.7.65.1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeConnectionComplete {
+    pub status: u8,
+    pub handle: u16,
+    /// 0x00 central, 0x01 peripheral.
+    pub role: u8,
+    pub peer_address_type: u8,
+    pub peer_address: Address,
+    /// 1.25 ms units.
+    pub interval: u16,
+    pub latency: u16,
+    /// 10 ms units.
+    pub supervision_timeout: u16,
+    pub clock_accuracy: u8,
+}
+
+/// The reports of one LE Advertising Report event (§7.7.65.2), checked on parse. Outside this
+/// crate only the count is visible: the reports hold other people's addresses and data.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct AdvertisingReports<'a> {
+    count: u8,
+    body: &'a [u8],
+}
+
+impl fmt::Debug for AdvertisingReports<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdvertisingReports").field("count", &self.count).finish_non_exhaustive()
+    }
+}
+
+/// One advertising report. Crate-private: never returned through the public API.
+pub(crate) struct AdvertisingReport {
+    pub(crate) address_type: u8,
+    pub(crate) address: [u8; 6],
+    pub(crate) rssi: i8,
+}
+
+/// Longest legacy advertising data (§7.7.65.2: Data_Length 0 to 31).
+const MAX_ADV_DATA: usize = 31;
+/// Fixed bytes per report: Event_Type, Address_Type, Address, Data_Length, RSSI.
+const REPORT_FIXED: usize = 10;
+
+impl<'a> AdvertisingReports<'a> {
+    /// `p` starts after the sub-event code: Num_Reports, then each report's Event_Type,
+    /// Address_Type, Address, Data_Length, Data and RSSI in turn (the array layout of §5.2 with
+    /// one report's parameters together, as controllers send it). The reports must fill the event
+    /// exactly; a short or long event is rejected whole.
+    fn parse(p: &'a [u8]) -> Result<Self, Error> {
+        let (&count, body) = p.split_first().ok_or(Error::Malformed)?;
+        if !(1..=0x19).contains(&count) {
+            return Err(Error::Malformed);
+        }
+        let mut at = 0;
+        for _ in 0..count {
+            let len = *body.get(at + 8).ok_or(Error::Malformed)? as usize;
+            if len > MAX_ADV_DATA {
+                return Err(Error::Malformed);
+            }
+            at += REPORT_FIXED + len;
+            if at > body.len() {
+                return Err(Error::Malformed);
+            }
+        }
+        if at != body.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(AdvertisingReports { count, body })
+    }
+
+    pub fn count(&self) -> usize {
+        self.count as usize
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = AdvertisingReport> + 'a {
+        let body = self.body;
+        let mut at = 0;
+        (0..self.count).map(move |_| {
+            let len = body[at + 8] as usize;
+            let r = AdvertisingReport {
+                address_type: body[at + 1],
+                address: body[at + 2..at + 8].try_into().unwrap_or([0; 6]),
+                rssi: body[at + 9 + len] as i8,
+            };
+            at += REPORT_FIXED + len;
+            r
+        })
+    }
+}
+
+/// The handle and packet count pairs of Number_Of_Completed_Packets (§7.7.19).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletedPackets<'a> {
+    body: &'a [u8],
+}
+
+impl<'a> CompletedPackets<'a> {
+    /// `p` is Num_Handles then, per handle, Connection_Handle and Num_Completed_Packets (§5.2
+    /// array layout, one handle's parameters together).
+    fn parse(p: &'a [u8]) -> Result<Self, Error> {
+        let (&n, body) = p.split_first().ok_or(Error::Malformed)?;
+        if body.len() != 4 * n as usize {
+            return Err(Error::Malformed);
+        }
+        Ok(CompletedPackets { body })
+    }
+
+    /// `(handle, completed packets)` pairs; the handle's flag bits are masked off.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, u16)> + 'a {
+        self.body.as_chunks::<4>().0.iter().map(|c| (le16(c, 0) & 0x0FFF, le16(c, 2)))
+    }
+}
+
+/// The events this host understands (§7.7). Others parse as [`Event::Other`] or [`Event::LeMeta`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event<'a> {
+    /// §7.7.14. `params` are the return parameters, Status first for every command used here.
+    CommandComplete {
+        num_packets: u8,
+        opcode: u16,
+        params: &'a [u8],
+    },
+    /// §7.7.15
+    CommandStatus {
+        status: u8,
+        num_packets: u8,
+        opcode: u16,
+    },
+    /// §7.7.5
+    DisconnectionComplete {
+        status: u8,
+        handle: u16,
+        reason: u8,
+    },
+    /// §7.7.16
+    HardwareError {
+        code: u8,
+    },
+    /// §7.7.19
+    NumberOfCompletedPackets(CompletedPackets<'a>),
+    /// §7.7.65.1
+    LeConnectionComplete(LeConnectionComplete),
+    /// §7.7.65.2
+    LeAdvertisingReport(AdvertisingReports<'a>),
+    /// Another LE Meta sub-event.
+    LeMeta {
+        subevent: u8,
+        params: &'a [u8],
+    },
+    /// Vendor-specific event 0xFF, parameters passed through.
+    Vendor(&'a [u8]),
+    Other {
+        code: u8,
+        params: &'a [u8],
+    },
+}
+
+impl<'a> Event<'a> {
+    /// Parses an event packet (§5.4.4): Event_Code, Parameter_Total_Length, parameters. The length
+    /// must match the packet exactly, and each known event its section's layout.
+    pub fn parse(packet: &'a [u8]) -> Result<Self, Error> {
+        if packet.len() < 2 || packet[1] as usize != packet.len() - 2 {
+            return Err(Error::Malformed);
+        }
+        let code = packet[0];
+        let p = &packet[2..];
+        let need = |n: usize| if p.len() == n { Ok(()) } else { Err(Error::Malformed) };
+        Ok(match code {
+            event_code::COMMAND_COMPLETE => {
+                if p.len() < 3 {
+                    return Err(Error::Malformed);
+                }
+                Event::CommandComplete { num_packets: p[0], opcode: le16(p, 1), params: &p[3..] }
+            }
+            event_code::COMMAND_STATUS => {
+                need(4)?;
+                Event::CommandStatus { status: p[0], num_packets: p[1], opcode: le16(p, 2) }
+            }
+            event_code::DISCONNECTION_COMPLETE => {
+                need(4)?;
+                Event::DisconnectionComplete { status: p[0], handle: le16(p, 1) & 0x0FFF, reason: p[3] }
+            }
+            event_code::HARDWARE_ERROR => {
+                need(1)?;
+                Event::HardwareError { code: p[0] }
+            }
+            event_code::NUMBER_OF_COMPLETED_PACKETS => Event::NumberOfCompletedPackets(CompletedPackets::parse(p)?),
+            event_code::LE_META => {
+                let (&sub, q) = p.split_first().ok_or(Error::Malformed)?;
+                match sub {
+                    le_subevent::CONNECTION_COMPLETE => {
+                        if q.len() != 18 {
+                            return Err(Error::Malformed);
+                        }
+                        Event::LeConnectionComplete(LeConnectionComplete {
+                            status: q[0],
+                            handle: le16(q, 1) & 0x0FFF,
+                            role: q[3],
+                            peer_address_type: q[4],
+                            peer_address: Address([q[5], q[6], q[7], q[8], q[9], q[10]]),
+                            interval: le16(q, 11),
+                            latency: le16(q, 13),
+                            supervision_timeout: le16(q, 15),
+                            clock_accuracy: q[17],
+                        })
+                    }
+                    le_subevent::ADVERTISING_REPORT => Event::LeAdvertisingReport(AdvertisingReports::parse(q)?),
+                    _ => Event::LeMeta { subevent: sub, params: q },
+                }
+            }
+            event_code::VENDOR => Event::Vendor(p),
+            _ => Event::Other { code, params: p },
+        })
+    }
+}
+
+/// Packet_Boundary_Flag (§5.4.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Boundary {
+    /// 0b00: first fragment of a non-automatically-flushable PDU; what a host sends on LE.
+    FirstNonFlushable = 0b00,
+    /// 0b01: continuing fragment.
+    Continuing = 0b01,
+    /// 0b10: first fragment of an automatically flushable PDU; what an LE controller sends.
+    FirstFlushable = 0b10,
+}
+
+/// ACL data packet header (§5.4.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AclHeader {
+    pub handle: u16,
+    pub boundary: Boundary,
+    pub length: u16,
+}
+
+/// Splits an ACL data packet into header and data. Broadcast_Flag must be 0b00 (point to point);
+/// boundary 0b11 (complete flushable PDU, not used on LE) and length mismatches are rejected.
+pub fn parse_acl(packet: &[u8]) -> Result<(AclHeader, &[u8]), Error> {
+    if packet.len() < 4 {
+        return Err(Error::Malformed);
+    }
+    let word = le16(packet, 0);
+    let length = le16(packet, 2);
+    let data = &packet[4..];
+    if data.len() != length as usize || word >> 14 != 0 {
+        return Err(Error::Malformed);
+    }
+    let boundary = match (word >> 12) & 0b11 {
+        0b00 => Boundary::FirstNonFlushable,
+        0b01 => Boundary::Continuing,
+        0b10 => Boundary::FirstFlushable,
+        _ => return Err(Error::Malformed),
+    };
+    Ok((AclHeader { handle: word & 0x0FFF, boundary, length }, data))
+}
+
+/// One ACL data packet (§5.4.2) with Broadcast_Flag 0b00.
+pub fn encode_acl(handle: u16, boundary: Boundary, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&((handle & 0x0FFF) | ((boundary as u16) << 12)).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn adv(n: u8, reports: &[(&[u8; 6], &[u8], i8)]) -> Vec<u8> {
+        let mut p = vec![0x02, n];
+        for (a, d, rssi) in reports {
+            p.extend_from_slice(&[0x00, 0x01]);
+            p.extend_from_slice(*a);
+            p.push(d.len() as u8);
+            p.extend_from_slice(d);
+            p.push(*rssi as u8);
+        }
+        let mut e = vec![0x3E, p.len() as u8];
+        e.extend_from_slice(&p);
+        e
+    }
+
+    // §7.7.65.2: two reports, the second without data, fill the event exactly.
+    #[test]
+    fn advertising_reports_walk() {
+        let e = adv(2, &[(&[1, 2, 3, 4, 5, 6], &[0x02, 0x01, 0x06], -40), (&[7; 6], &[], -90)]);
+        let Ok(Event::LeAdvertisingReport(r)) = Event::parse(&e) else { panic!() };
+        assert_eq!(r.count(), 2);
+        let v: Vec<_> = r.iter().map(|x| (x.address_type, x.address, x.rssi)).collect();
+        assert_eq!(v, vec![(1, [1, 2, 3, 4, 5, 6], -40), (1, [7; 6], -90)]);
+    }
+
+    // §7.7.65.2: Num_Reports 0x01-0x19, Data_Length 0-31, and no bytes left over or missing.
+    #[test]
+    fn advertising_reports_rejected() {
+        let mut short = adv(2, &[(&[1; 6], &[1, 2], -40), (&[2; 6], &[], -50)]);
+        short.pop();
+        short[1] -= 1;
+        assert_eq!(Event::parse(&short), Err(Error::Malformed));
+        let mut long = adv(1, &[(&[1; 6], &[1, 2], -40)]);
+        long.push(0);
+        long[1] += 1;
+        assert_eq!(Event::parse(&long), Err(Error::Malformed));
+        assert_eq!(Event::parse(&adv(0, &[])), Err(Error::Malformed));
+        assert_eq!(Event::parse(&adv(1, &[(&[1; 6], &[0; 32], -40)])), Err(Error::Malformed));
+        assert_eq!(Event::parse(&[0x3E, 3, 0x02, 0x1A, 0x00]), Err(Error::Malformed));
+    }
+
+    // §5.4.4: Parameter_Total_Length must match the bytes present.
+    #[test]
+    fn event_length_checked() {
+        assert_eq!(Event::parse(&[0x10, 0x01]), Err(Error::Malformed));
+        assert_eq!(Event::parse(&[0x10, 0x01, 0x05, 0x00]), Err(Error::Malformed));
+        assert_eq!(Event::parse(&[0x10, 0x01, 0x05]), Ok(Event::HardwareError { code: 5 }));
+        assert_eq!(Event::parse(&[0x0F, 0x03, 0x00, 0x01, 0x0D]), Err(Error::Malformed));
+    }
+
+    // Report contents never appear in Debug output.
+    #[test]
+    fn advertising_debug_shows_count_only() {
+        let e = adv(1, &[(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6], b"name", -40)]);
+        let s = alloc::format!("{:?}", Event::parse(&e).unwrap());
+        assert!(s.contains("count: 1"), "{s}");
+        assert!(!s.contains("161") && !s.contains("110, 97"), "{s}");
+    }
+}
