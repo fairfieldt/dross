@@ -78,7 +78,7 @@ AUDIO_OWNERS = ['native dross-speaker-model @speakermodel=feedback',
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
 # The private store, the Wi-Fi control service, and the launcher's own view of that service.
-WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi'
+WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi'
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
