@@ -67,6 +67,13 @@ On the Mac, run `python3 dross/phone/usb_console.py --out FILE` before the boot;
 gets an address, a ping6 to the phone's link-local address and one `ssh` to 169.254.64.2. It waits for 1209:0002, opens its
 `/dev/cu.usbmodem*` with DTR set and saves the text. It needs no administrator rights.
 
+## Normal use
+
+`%usb-stay=1` is for a phone in normal use (`phone/WATCHDOG.md`, "Normal use"): no `usb-until-ms` and no USB session, since nothing has to keep the boot alive. The
+device stays on the bus for as long as the phone is up, serves the console to whichever host opens it, and restarts
+after a recoverable error without a limit. With no VBUS sensing an unplug looks like a suspend and a replug starts with
+a USB reset, so a host that comes back enumerates the device again. That path has only run against the fake.
+
 ## A dev session
 
 `tools/capture-console-image.py --unix dross/unix/target/aarch64 --network --session-ms 600000` builds an image that stays

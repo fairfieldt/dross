@@ -12,7 +12,8 @@
 //! The session lasts `session-ms` (default 30000, at most 55000) and steps the kernel's finite-boot guard
 //! (`KEY_WAIT_STEP`) every 100 ms, which is what lets a person act inside the probe watchdog's span.
 //! With `guard-steps` 0 something else keeps the boot alive (the phone shell's USB session): no steps are taken, which
-//! would also collide with that holder's, and the session may be as long as that one, 600000 ms.
+//! would also collide with that holder's, and the session may be as long as that one, 600000 ms, or with
+//! `session-ms` 0 for as long as the phone is up.
 #![no_std]
 #![no_main]
 use core::fmt::Write;
@@ -202,7 +203,10 @@ fn run(handle: Handle) -> i32 {
     let sink = boot.handle("keys");
     let selftest = sink.is_none();
     let steps = boot.value_u64("guard-steps") != Some(0);
-    let session_ms = boot.value_u64("session-ms").unwrap_or(30_000).min(if steps { 55_000 } else { 600_000 });
+    let session_ms = match boot.value_u64("session-ms") {
+        Some(0) if !steps => u64::MAX,
+        asked => asked.unwrap_or(30_000).min(if steps { 55_000 } else { 600_000 }),
+    };
     let (Some(pon), Some(keys)) = (boot.handle("resource/qcom-pmic-pon-read"), boot.handle("resource/qcom-pmic-keys-read")) else {
         out!("buttonsd: no PMIC read grants");
         sys::log_written();
@@ -243,7 +247,7 @@ fn run(handle: Handle) -> i32 {
     }
     let mut since_step = STEP_EVERY_MS;
     let mut stepped = true;
-    while !failed && u64::from(now_ms(sys::clock())) < session_ms {
+    while !failed && sys::clock().saturating_sub(start) / 1_000_000 < session_ms {
         if steps && since_step >= STEP_EVERY_MS {
             since_step = 0;
             if let Err(e) = sys::pmic(hw.pon, pmic::KEY_WAIT_STEP, 0, 0) {

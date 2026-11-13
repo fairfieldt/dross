@@ -68,8 +68,13 @@ impl Trace {
         }
     }
 }
+/// The sensor maxima (F12 control 8) of the panels this driver reports for:
+/// the OnePlus 6's 1080x2280 and the 6T's 1080x2340.
+pub const PANELS: [(u16, u16); 2] = [(1079, 2279), (1079, 2339)];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// The sensor's maximum x and y, one of PANELS.
+    pub max: (u16, u16),
     pub frame: Option<Frame>,
     pub status: u8,
     pub seed: bool,
@@ -83,8 +88,7 @@ pub struct Reporting {
 impl Reporting {
     pub fn prepare(layout: &Discovery) -> Result<Self> {
         let f = layout.functions;
-        if layout.max_x != 1079
-            || layout.max_y != 2279
+        if !PANELS.contains(&(layout.max_x, layout.max_y))
             || layout.objects != 10
             || f.f01.control != 0x0d
             || f.f01.data != 6
@@ -160,10 +164,10 @@ impl Reporting {
         let mut packet = [0; 80];
         bus.read(8, &mut packet)?;
         self.trace.packet = Some(packet);
-        let frame = decode_s3706(&packet, 1079, 2279)?;
+        let frame = decode_s3706(&packet, self.layout.max_x, self.layout.max_y)?;
         self.trace.stage = Stage::StatusAfterFrame;
         let status = self.status(bus, true)?;
-        Ok(Report { frame: Some(frame), status, seed })
+        Ok(Report { max: (self.layout.max_x, self.layout.max_y), frame: Some(frame), status, seed })
     }
     pub fn configure<B: I2c>(
         &mut self,
@@ -239,7 +243,7 @@ impl Reporting {
                 return Err(Error::DeviceReset);
             }
             if word[1] & 4 == 0 {
-                return Ok(Report { frame: None, status, seed: false });
+                return Ok(Report { max: (self.layout.max_x, self.layout.max_y), frame: None, status, seed: false });
             }
             self.frame(bus, false)
         })();
@@ -254,7 +258,7 @@ impl Reporting {
 /// S3706 R11 int_touch uses twelve-bit nibble expressions, not generic16-bit
 /// coordinate fields. Known inactive/nonfinger slots may contain stale bytes.
 pub fn decode_s3706(packet: &[u8], max_x: u16, max_y: u16) -> Result<Frame> {
-    if packet.len() != 80 || max_x != 1079 || max_y != 2279 {
+    if packet.len() != 80 || !PANELS.contains(&(max_x, max_y)) {
         return Err(Error::Malformed);
     }
     let mut frame = Frame::default();

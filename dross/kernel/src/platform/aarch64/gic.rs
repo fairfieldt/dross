@@ -429,6 +429,7 @@ pub fn dispatch() {
         } else if id == TIMER.load(Ordering::Relaxed) {
             let entry_ns=crate::time::now_ns();
             crate::generic_timer::fired();
+            crate::board::watchdog_feed(entry_ns);
             crate::board::audio_cutoff::timer_irq(entry_ns);
             #[cfg(feature="memory-retirement-fixture")]
             crate::memory::fixture::timer_irq(entry_ns);

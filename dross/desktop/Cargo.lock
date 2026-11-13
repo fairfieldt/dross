@@ -1566,6 +1566,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-gps"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-location-control",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-http"
 version = "0.1.0"
 dependencies = [
@@ -1640,6 +1654,13 @@ dependencies = [
  "oscar-ui",
  "oscar-ui-native",
  "serde_json",
+]
+
+[[package]]
+name = "oscar-location-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

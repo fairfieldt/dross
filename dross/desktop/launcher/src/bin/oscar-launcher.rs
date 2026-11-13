@@ -28,7 +28,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
@@ -61,6 +61,7 @@ struct Entry {
     helper: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -77,6 +78,11 @@ const ENTRIES: &[Entry] = &[
         command: "browser", module: "module/oscar-browser-window", name: m::browser,
         size: (800, 600), environment: Environment::Native, gpu: true,
         services: &[], helper: None,
+    },
+    Entry {
+        command: "gps", module: "module/oscar-gps", name: m::gps,
+        size: (340, 300), environment: Environment::Native, gpu: false,
+        services: &[LOCATION], helper: None,
     },
     Entry {
         command: "terminal",
@@ -259,6 +265,7 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
+                    Reach::Location => Some(LOCATION),
                     Reach::Linux | Reach::Gpu => None,
                 })
                 .collect(),
@@ -419,8 +426,13 @@ impl Desktop<'_> {
             };
             let connection = match connection {
                 Ok(connection) => connection,
-                // No disk here yet: these programs run without files, and can't save.
-                Err(error) if *protocol == PROTOCOL_FILES && *service != ASSETS.1 => {
+                // No disk here yet: these programs run without files, and can't save. A machine with no network or
+                // no receiver is the same: the program starts, finds its service missing and says so itself.
+                Err(error)
+                    if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
+                        || *service == NETWORK.1
+                        || *service == LOCATION.1 =>
+                {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }

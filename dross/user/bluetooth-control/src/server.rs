@@ -16,6 +16,28 @@ use dross_rt::{
 
 const MAX_CLIENTS: usize = 8;
 
+/// The reply `poll` sends to one request of `bytes` (with `handles` handles attached, which make it
+/// Malformed): decoded, answered with management authority, encoded. None if the reply cannot be encoded.
+/// `now` is monotonic ns.
+pub fn answer<B: Backend>(controller: &mut Controller<B>, bytes: &[u8], handles: usize, now: u64) -> Option<Vec<u8>> {
+    let reply = match decode_request(bytes, handles) {
+        Ok(packet) => {
+            let ordinal = packet.request.ordinal();
+            // The broker admits only holders of a `bluetooth/control` rule.
+            let result = controller.handle(Authority::Manage, packet.request, now);
+            ReplyPacket { request_id: packet.request_id, ordinal, result }
+        }
+        Err(error) => {
+            // OSCP header: ordinal at 8, request ID at 16.
+            let n = bytes.len();
+            let ordinal = if n >= 12 { u32::from_le_bytes(bytes[8..12].try_into().unwrap()) } else { 0 };
+            let id = if n >= 24 { u64::from_le_bytes(bytes[16..24].try_into().unwrap()) } else { 0 };
+            ReplyPacket { request_id: id, ordinal, result: Err(error) }
+        }
+    };
+    encode_reply(&reply).ok()
+}
+
 pub struct Server {
     provider: Option<OwnedHandle>,
     clients: Vec<OwnedHandle>,
@@ -43,6 +65,11 @@ impl Server {
         // The admin connection stays open for as long as the service exists.
         core::mem::forget(admin);
         Ok(Self { provider: Some(ours.into_untyped()), clients: Vec::new() })
+    }
+
+    /// Clients connected now; one whose channel closed leaves at the next [`Server::poll`].
+    pub fn clients(&self) -> usize {
+        self.clients.len()
     }
 
     /// Accept offered clients and answer every pending request.
@@ -74,28 +101,14 @@ impl Server {
                             let _ = sys::close(*h);
                         }
                         served.requests += 1;
-                        let reply = match decode_request(&bytes[..n], nh) {
-                            Ok(packet) => {
-                                let ordinal = packet.request.ordinal();
-                                // The broker admits only holders of a `bluetooth/control` rule.
-                                let result = controller.handle(Authority::Manage, packet.request, sys::clock());
-                                ReplyPacket { request_id: packet.request_id, ordinal, result }
-                            }
-                            Err(error) => {
-                                // OSCP header: ordinal at 8, request ID at 16.
-                                let ordinal = if n >= 12 { u32::from_le_bytes(bytes[8..12].try_into().unwrap()) } else { 0 };
-                                let id = if n >= 24 { u64::from_le_bytes(bytes[16..24].try_into().unwrap()) } else { 0 };
-                                ReplyPacket { request_id: id, ordinal, result: Err(error) }
-                            }
-                        };
-                        match encode_reply(&reply) {
-                            Ok(out) => {
+                        match answer(controller, &bytes[..n], nh, sys::clock()) {
+                            Some(out) => {
                                 if sys::channel_write(raw, &out, &[]).is_err() {
                                     alive = false;
                                     break;
                                 }
                             }
-                            Err(_) => {
+                            None => {
                                 alive = false;
                                 break;
                             }
