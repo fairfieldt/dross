@@ -139,6 +139,10 @@ pub fn dispatch() {
         if event == 0 { break; }
         let source = event & 0xffff;
         assert!(event >> 16 == 1 && source < controller().sources, "unexpected AIC event {event:#x}");
+        // A bound PCIe MSI vector is data, not a fault; an unbound one still counts as a fault.
+        if crate::iommu::pcie_msi_scope(source).is_some() {
+            if let Some((notification, bits)) = BINDINGS.lock().delivered(source) { notification.signal(bits); continue; }
+        }
         if crate::iommu::handle_fault(source) { continue; }
         let delivery=BINDINGS.lock().delivered(source);
         if let Some((notification, bits)) = delivery { notification.signal(bits); }
