@@ -8,7 +8,8 @@
 //! failure names the step.
 //!
 //! `%ufs-check=nv-inventory` (with the UFS grants and `resource/qcom-ufs-regs`) runs ufsd's LUN5 GPT report in this
-//! process once the console is up, on the Apps/UFS domain installed here, so its lines reach the host even if it fails.
+//! process once the console is up; `%ufs-check=gpt-survey` the same way reads every LUN's GPT (ufsd::survey). Both run
+//! on the Apps/UFS domain installed here, so its lines reach the host even if it fails.
 //! Another process cannot do it: the UFS lease, and with it that domain, stays with the process that first took it.
 //! `%ufs-check=wifi-gate` (with the RMTFS, MSS and WLFW grants and firmware modules) runs ufsd's RMTFS/MSS/WLFW start-up
 //! and WLAN scan the same way, on its own thread so the console keeps being served. USB session steps pause while it
@@ -359,11 +360,12 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
         modem_partition(boot, slot, started);
         return None;
     }
-    if name != "nv-inventory" {
+    if name != "nv-inventory" && name != "gpt-survey" {
         println!("usb: UFS check {name}: unknown; nothing run");
         return None;
     }
     let outcome = match ufsd::native::Registers::sdm845(boot) {
+        Ok(registers) if name == "gpt-survey" => ufsd::survey::all_luns(registers, &mut ufs.space),
         Ok(registers) => ufsd::inventory::lun5(registers, &mut ufs.space),
         Err(error) => {
             println!("usb: UFS check: power/MMIO refused {error:?}");

@@ -39,9 +39,40 @@ pub struct GptReport {
     pub partitions: Vec<Partition>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataLun { Os, Modem, Firmware }
+enum MetadataLun { Os, Modem, Firmware, Survey(u8) }
 impl MetadataLun {
-    fn number(self) -> u8 { match self { Self::Os => 0, Self::Modem => 5, Self::Firmware => FIRMWARE_LUN } }
+    fn number(self) -> u8 {
+        match self { Self::Os => 0, Self::Modem => 5, Self::Firmware => FIRMWARE_LUN, Self::Survey(lun) => lun }
+    }
+}
+/// The UFS logical units a survey may name. UFS has at most 8 ordinary LUNs; well-known LUNs are not reachable here.
+pub const SURVEY_LUNS: u8 = 8;
+/// A read-only survey of each LUN's GPT, one LUN after another on one attached probe: the unit descriptor, INQUIRY,
+/// READ CAPACITY and READ(10) of both GPT headers and entry arrays, as `NvInventory` reads LUN 5, and nothing else.
+/// A boot LUN is refused from its unit descriptor, before anything is read from it.
+pub struct GptSurvey<H: Hardware, C: DmaMemory>(NvInventory<H, C>);
+impl<H: Hardware, C: DmaMemory> GptSurvey<H, C> {
+    pub fn attach(hci: Hci<H>, control: C) -> Result<Self> {
+        Probe::attach_metadata(hci, control, MetadataLun::Survey(0)).map(|p| Self(NvInventory(p)))
+    }
+    /// Moves to `lun`, forgetting what was identified on the last one.
+    pub fn select(&mut self, lun: u8) -> Result<()> {
+        let probe = &mut (self.0).0;
+        if lun >= SURVEY_LUNS || probe.pending_read.is_some() || probe.read_fence.is_some() || probe.nv_next.is_some() {
+            return Err(Error::Refused(Refusal::Gate));
+        }
+        probe.lun = MetadataLun::Survey(lun);
+        probe.identified = None;
+        probe.header_crcs = None;
+        probe.unit_write_protect = None;
+        Ok(())
+    }
+    pub fn identify(&mut self) -> Result<Identification> { self.0.identify() }
+    /// The unit descriptor's write-protect byte (bLUWriteProtect) of the LUN last identified.
+    pub fn write_protect(&self) -> Option<u8> { (self.0).0.unit_write_protect }
+    pub fn read_gpt(&mut self) -> Result<NvReport> { self.0.read_gpt() }
+    pub fn uncertain(&self) -> bool { (self.0).0.uncertain() }
+    pub fn finish(&mut self) -> Result<()> { self.0.finish() }
 }
 /// The logical unit holding the A/B firmware partitions, `modem_a`/`modem_b` among them.
 pub const FIRMWARE_LUN: u8 = crate::safety::MODEM_FIRMWARE_EXCEPTION.0;
