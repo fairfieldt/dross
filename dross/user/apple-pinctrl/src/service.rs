@@ -19,6 +19,13 @@ impl Session {
             last_fault: None,
         })
     }
+    /// The last request ID answered: a restarted run continues above it.
+    pub const fn last_id(&self) -> u64 {
+        self.last_id
+    }
+    pub fn adopt_last_id(&mut self, id: u64) {
+        self.last_id = id;
+    }
     pub fn connected(&self) -> bool {
         self.channel.is_some()
     }

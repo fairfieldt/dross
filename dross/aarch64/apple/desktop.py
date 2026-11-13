@@ -55,10 +55,12 @@ WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlres
                  'channel wifiadmin', 'channel wifiui', 'channel wifisuspend']
 WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
-               'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
+               'service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
                'require pinctrlready 5000 7265616479',
                'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0']
-WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
+# A `service`: init restarts it and a shipped build replaces it (DRIVER-RESTART.md); a stopping run hands its
+# link and DMA domain to the next.
+WIFI_SERVICE = ('service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
                 '@wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant')
 # Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
@@ -76,9 +78,11 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, quake=False, quake_demo=None, vulkan_driver=False):
+                  mic=False, mic_check=None, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30):
     # GPU programs get the platform's Vulkan driver with their AGX connections (toolchain/driver-module).
     driver = ' @module/vulkan-honeykrisp=vulkan-driver' if vulkan_driver else ''
+    # wifi_netd='separate' (soak A/B only): Wi-Fi gets its own netd, the 09f82ceb layout, and the soak uses it.
+    separate = wifi and wifi_netd == 'separate'
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -87,6 +91,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel agx'] if agx else []) \
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
+        + (['channel soaknet', 'channel soakresolver'] if wifi_check == 'soak' else []) \
+        + (['channel wifinetservice', 'channel wifinetready'] if separate else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
         + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
@@ -181,17 +187,32 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if line.startswith('native unix-netd '):
             # The VM's resolver address gives way to the wired network's.
             line = re.sub(r' %dns-server=\S+', '', line)
-            line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+            # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
+            via = '' if wifi_check == 'soak' else f' %gateway={gateway}'
+            line += f' %ip={address.ip} %prefix={address.network.prefixlen}{via} %dns-server={dns}'
+            if wifi_check == 'soak' and not separate:
+                line += ' @soaknet=native/network @soakresolver=native/resolver'
             if screenshot_port:
                 line += ' @shotnet=native/listen'
-            if wifi:
+            if wifi and not separate:
                 line += WIFI_NETD_LINK
+            if separate:
+                result.append(line)
+                line = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1'
+                        + (' @soaknet=native/network @soakresolver=native/resolver' if wifi_check == 'soak' else ''))
         if line.startswith('native oscar-session '):
             if wifi:
                 result.append(WIFI_SERVICE)
             if wifi_check:
                 # Waits for the service, then reads it once: describe, scan, status, saved networks.
-                result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}')
+                result.append(f'native wifi-control-check @wificheck=view %mode={wifi_check}'
+                              + (f' %minutes={soak_minutes}' if wifi_check == 'soak' else ''))
+            if wifi_check == 'soak':
+                # Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute. Not Cloudflare's
+                # speed test: it answers 429 after ~300 MB (run 26).
+                result.append('native tls-download-check @soaknet=network @soakresolver=resolver '
+                              '@module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net '
+                              '%path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60')
             if mic:
                 # The sole AOP owner. The microphones are powered only while a capture session runs.
                 # Moved (@!): the grant has one owner and cannot be duplicated.
@@ -303,7 +324,10 @@ def main():
                              'with its data in the folder Quake of the user\'s files; needs --agx')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
+    parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
+                        help='soak A/B: Wi-Fi as netd link 2 (standard) or in its own netd')
+    parser.add_argument('--soak-minutes', type=int, default=30)
+    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
@@ -385,6 +409,19 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+        if args.wifi_check == 'soak':
+            tools = ROOT / 'desktop/tools'
+            subprocess.run(build + ['--manifest-path', 'desktop/Cargo.toml', '--target-dir', str(ROOT / 'desktop/target'),
+                                    '-p', 'oscar-tls', '--features', 'check', '--bin', 'tls-download-check'], cwd=ROOT, check=True,
+                           env=dict(os.environ, CC_aarch64_unknown_none=str(tools / 'cc-native-aarch64'),
+                                    AR_aarch64_unknown_none=str(tools / 'ar-native')))
+            target = directory / 'tls-download-check'
+            target.write_bytes(compact((ROOT / 'desktop/target/aarch64-unknown-none/release/tls-download-check').read_bytes()))
+            modules['tls-download-check'] = target
+            # proof.ovh.net's roots (ISRG Root X1/X2).
+            target = directory / 'tls-roots.pem'
+            target.write_bytes((ROOT / 'desktop/webb3/ca/roots.pem').read_bytes())
+            modules['tls-roots.pem'] = target
     if args.audio:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
@@ -457,7 +494,8 @@ def main():
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
                                   args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
                                   audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
-                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver)))
+                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
+                                  wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
