@@ -61,11 +61,18 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
     pinned pages and clears `busy`. The proof for the ISP is its power domains reading off (#2052, 68bff254);
     for a plain ASC coprocessor, its CPU run bit clear after the kernel halts it; for USB, the controller halted
     and powered as at creation; for ADMAC, its power off. If the proof fails, the group stays reserved and the
-    kernel says so: no driver ever gets a group whose master might still write.
+    kernel says so: no driver ever gets a group whose master might still write. In dart.rs (`master_stopped`)
+    today: ADMAC is turned off by the kernel and must read off; an ASC's CPU must read stopped (a running one
+    stays reserved; the kernel does not halt it); USB is released when unpowered, or once the kernel has
+    cleared xHCI Run/Stop and read HCHalted. The streams are disabled first in every case.
   - *Handed-over domain.* Where the master cannot be stopped (DCP and SMC run iBoot's firmware; AGX's firmware
     epoch), the driver puts its domain handle in its handoff. The domain never closes, nothing is released,
-    and the next run maps into it. It must also hand over which device addresses are in use (its `DmaSpace`
-    cursor and live buffers), because the next run cannot read them back.
+    and the next run maps into it. It must also hand over which device addresses are in use, because the next
+    run cannot read them back: `DmaSpace::next()` and `DmaSpace::adopt(domain, granule, next)` for the space,
+    `DmaBuffer::adopt(memory, domain, iova, len)` for each live buffer (user/rt/src/pci.rs).
+  - *M2 PCIe DMA view.* Its single handle carries TRANSFER. Its owner's death detaches the lease instead of closing it; the first live process
+    that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
+    last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
   - *x86 PCI.* pcid owns domains and MSI. A `service` with a pcid connection keeps it in init; after the run
     exits, init asks pcid to release that process's functions (bus mastering and MSI off with read-back, domain
     closed), as gpud-dev and sdhcid's owner do today, then starts the next run.

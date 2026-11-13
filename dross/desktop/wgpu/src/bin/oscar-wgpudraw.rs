@@ -13,9 +13,14 @@ fn output(gpu: &Renderer, window: &Window) -> Result<Option<wgpu::Buffer>> {
     let (width, height) = window.dimensions();
     // SAFETY: the Window owns a writable native mapping; import retains its own
     // alias. Frames complete before presentation, resize or output replacement.
-    Ok(Some(unsafe {
-        native::import(&gpu.device, pointer, bytes, width, height)?
-    }))
+    // A surface the device can't import is presented by readback instead.
+    match unsafe { native::import(&gpu.device, pointer, bytes, width, height) } {
+        Ok(buffer) => Ok(Some(buffer)),
+        Err(error) => {
+            println!("wgpudraw: window Memory import failed ({error:#}); presenting by readback");
+            Ok(None)
+        }
+    }
 }
 fn main() -> Result<()> {
     #[cfg(all(target_os = "dross", target_arch = "aarch64"))]

@@ -56,7 +56,9 @@ pub enum Reach {
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `location`, `camera`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `folder:NAME`, any
+/// together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing, passed alone as
+/// `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -64,16 +66,36 @@ pub struct AppLine {
     pub native: bool,
     pub size: (u32, u32),
     pub reach: Vec<Reach>,
+    /// `folder:NAME`'s NAME.
+    pub folder: Option<String>,
     pub name: String,
 }
 
-/// What a line says a program reaches. A word that isn't known, or one said twice, makes it not a line.
-fn reach(word: &str) -> Option<Vec<Reach>> {
+/// A folder name `folder:` takes: one path component, of letters, digits, `.`, `_` and `-`.
+pub fn folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What a line says a program reaches, and its folder. A word that isn't known, or one said twice, makes it not a line;
+/// so does a folder with `files`, which already holds it.
+fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
     if word == "-" {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let mut reach = Vec::new();
+    let mut folder = None;
     for name in word.split(',') {
+        if let Some(named) = name.strip_prefix("folder:") {
+            if folder.is_some() || !folder_name(named) {
+                return None;
+            }
+            folder = Some(String::from(named));
+            continue;
+        }
         let one = match name {
             "files" => Reach::Files,
             "source" => Reach::Source,
@@ -92,7 +114,10 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
         }
         reach.push(one);
     }
-    Some(reach)
+    if folder.is_some() && reach.contains(&Reach::Files) {
+        return None;
+    }
+    Some((reach, folder))
 }
 
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
@@ -107,7 +132,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
     };
     let (width, height) = words.next()?.split_once('x')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    let reach = reach(words.next()?)?;
+    let (reach, folder) = reach(words.next()?)?;
     let name: Vec<&str> = words.collect();
     (!name.is_empty()).then(|| AppLine {
         command: String::from(command),
@@ -115,6 +140,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
         native,
         size,
         reach,
+        folder,
         name: name.join(" "),
     })
 }

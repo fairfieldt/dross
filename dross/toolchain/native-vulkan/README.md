@@ -1,28 +1,19 @@
-# Native AArch64 Vulkan entry
+# Native Vulkan
 
-This adapter selects exactly one real provider at build time. Honeykrisp remains
-the default for Apple M2. OnePlus builds use `--no-default-features --features
-turnip`; selecting both or neither is a compile error. The selected dependency
-alone supplies Mesa objects, avoiding mixed Honeykrisp/Turnip static archives.
-The x86 RADV path is unchanged.
+A native program's Vulkan interface. The program links no driver: the platform grants it the Vulkan driver
+module for its GPU as the bootstrap handle `vulkan-driver` (`../driver-module/DESIGN.md`), so one binary per CPU
+architecture runs on any GPU the platform has.
 
-`initialize` delegates the explicit Bootstrap to the selected owner. `entry`
-and the HAL's `dross_native_vulkan_initialized` guard ask that actual provider
-for admission. `dross_native_vkGetInstanceProcAddr` returns no procedure before
-admission. Features and firmware flags cannot fabricate a ready device.
+```rust
+let boot = dross_native_vulkan::take_bootstrap().expect("bootstrap");
+dross_native_vulkan::initialize(&boot)?; // loads the module, admits the `gpu` connections through it
+let entry = dross_native_vulkan::entry()?;
+```
 
-The `oscar-wgpu` crate forwards `honeykrisp`/`turnip` features. Its Apple-specific
-fixtures require `honeykrisp`; generic native WGPU applications use this adapter.
-`oscar-wgpu-adrenocheck` is a finite Turnip fixture: cold entry refusal, real
-owner initialization, public WGSL textured/depth render and mixed BGRA pixel
-references, Vulkan retirement, then actual CP/GMU shutdown. It uses WGPU's
-existing `MemoryUsage` allocation policy (8 MiB device / 4 MiB host minimum
-blocks) rather than its 128 MiB / 64 MiB performance defaults, which exceed the
-measured 24 MiB OnePlus client aperture. This is not a long-lived runtime guard.
+C code calls `dross_native_vkGetInstanceProcAddr`; wgpu-hal does too. Both return null until `initialize`
+succeeded, and `initialize` keeps its first result. A program that starts GPU programs gives each one its own
+`gpu` connections and its `vulkan-driver` with `dross_rt::protocol::gpu::connections`.
 
-Build with the qualified Turnip archive environment and private Dross SDK used
-by `native-turnip`, selecting `-p oscar-wgpu --no-default-features --features
-turnip --bin oscar-wgpu-adrenocheck` in `dross/desktop/Cargo.toml`. CPU feature
-checks and native QEMU cold-admission tests are separate from physical GPU
-rendering evidence. Provider changes do not establish new Apple M2 hardware
-acceptance.
+Modules: `vulkan-honeykrisp` (Apple M2, `desktop/gpu/build-m2.py`), `vulkan-radv` (AMD GCN on the Mac Pro and
+the Deck, `desktop/gpu/build-native.py`), both built by `../vulkan-module/build.py`. The phone's Turnip is still
+linked into the program with the `turnip` feature until it is a module.

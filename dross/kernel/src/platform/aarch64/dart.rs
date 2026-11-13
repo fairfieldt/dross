@@ -3,7 +3,7 @@
 // Register/PTE definitions follow Linux apple-dart.c and io-pgtable-dart.c, copyright The Asahi Linux Contributors,
 // at 067c5c24cef23d913b67eaaf71ae67e7169a6620. No identity/bypass fallback is provided.
 use alloc::{sync::Arc, vec::Vec};
-use core::{arch::asm, sync::atomic::{AtomicBool, Ordering}};
+use core::{arch::asm, sync::atomic::Ordering};
 use crate::{account, mem, memory::Memory};
 use dross_abi::{Error, dma, io};
 use spin::Mutex;
@@ -336,36 +336,62 @@ fn pmgr_state(word: u64, target: u32) -> bool {
 }
 
 impl LegacyDomain {
-    /// The ISP's owner has gone, cleanly or not. Its coprocessor cannot run without the ISP's inner power
-    /// domains, so the kernel turns those off itself, highest first, and checks each reads off: that is the
-    /// proof the master has stopped. Only then are the streams disabled, isp_sys turned off, and the tables and
-    /// pinned memory released, so the next owner starts from the state m1n1 left. False: something stayed on.
-    fn release_isp(&mut self, power: u64, sets: u64) -> bool {
-        let sets = mem::map_mmio(sets, 0x68);
-        if !(0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off) { return false; }
-        for stream in &self.streams { stream.disable(); let _ = stream.flush(); }
-        pmgr_state(mem::map_mmio(power, 4), 0)
+    /// The owner has gone, cleanly or not, and the streams are disabled. True if registers only the kernel
+    /// trusts show the master stopped, so the group can go to a new owner (DRIVER-RESTART.md §3).
+    fn master_stopped(&self) -> bool {
+        match self.group.master {
+            // Translation was installed with ADMAC unpowered; the kernel turns it off again.
+            Master::Admac { power } => pmgr_state(mem::map_mmio(power, 4), 0),
+            // A coprocessor whose CPU no longer runs. One still running stays reserved.
+            Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
+            Master::Usb { controller, power } => {
+                // Unpowered, its registers must not be read, and it cannot master the bus.
+                if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0 { return true; }
+                let usb = mem::map_mmio(controller, 0x10000);
+                let cap = io::read32(usb) & 0xff;
+                if !(0x20..=0x100).contains(&cap) { return false; }
+                // xHCI: clear Run/Stop and wait for HCHalted, as creation requires (the spec allows 16 ms).
+                let (command, status) = (usb + cap as u64, usb + cap as u64 + 4);
+                io::write32(command, io::read32(command) & !1);
+                let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
+                while io::read32(status) & 1 == 0 {
+                    if crate::platform::ticks() >= until { return false; }
+                    core::hint::spin_loop();
+                }
+                true
+            }
+            // The ISP's coprocessor cannot run without its inner power domains: the kernel turns them off,
+            // highest first, and each reading off is the proof. Then isp_sys, so the next owner starts from
+            // the state m1n1 left.
+            Master::Isp { power, sets, .. } => {
+                let sets = mem::map_mmio(sets, 0x68);
+                (0..13u64).rev().fold(true, |off, index| pmgr_state(sets + index * 8, 0) && off)
+                    && pmgr_state(mem::map_mmio(power, 4), 0)
+            }
+            // Its firmware keeps running on these tables: never released.
+            Master::AdoptedAsc { .. } => false,
+        }
     }
 }
 
 impl Drop for LegacyDomain {
     fn drop(&mut self) {
-        if let Master::Isp { power, sets, .. } = self.group.master {
-            if self.release_isp(power, sets) {
-                // Dropping the state frees the tables and unpins every mapping.
-                *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
-                self.group.failed.store(false, Ordering::Release);
-                self.group.busy.store(false, Ordering::Release);
-                crate::println!("dart: ISP powered off and its group released");
-                return;
-            }
-            crate::println!("dart: an ISP power domain stayed on; its group stays reserved until reboot");
-        }
         // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
         if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
+        let (base, sid) = self.streams.first().map_or((0, 0), |s| (s.base, s.sid));
+        if !self.adopted && !self.group.failed.load(Ordering::Acquire) && self.master_stopped() {
+            // Dropping the state frees the tables and unpins every mapping.
+            *self.state.get_mut() = State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() };
+            self.group.busy.store(false, Ordering::Release);
+            crate::println!("dart: group of stream {sid} at {base:#x} released: its master has stopped");
+            return;
+        }
+        if !self.adopted {
+            crate::println!("dart: group of stream {sid} at {base:#x} stays reserved until reboot: its master may still run");
+        }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });
         QUARANTINE.lock().push(state);
-        // Keep the group reserved: reboot is the current quiescent teardown/restart boundary.
+        // Keep the group reserved: its master may still write, so reboot is the teardown boundary.
     }
 }
 
@@ -458,9 +484,13 @@ impl Domain {
         LegacyDomain::new_platform(device).map(|d|Self(DomainKind::Legacy(d)))
     }
     pub fn retained_pcie(&self)->bool{matches!(self.0,DomainKind::Pcie(_))}
-    pub fn authorize(&self,p:&crate::process::Process)->Result<(),Error>{match &self.0{DomainKind::Legacy(_)=>Ok(()),DomainKind::Pcie(v)=>v.authorize(p)}}
+    /// A PCIe View handed to `p` by a driver's earlier run passes to it (owner.rs `adopt`).
+    fn adopt(&self,p:&crate::process::Process){
+        if let DomainKind::Pcie(v)=&self.0{let current=crate::sched::current_process();if core::ptr::eq(Arc::as_ptr(&current),p){v.adopt(&current)}}
+    }
+    pub fn authorize(&self,p:&crate::process::Process)->Result<(),Error>{self.adopt(p);match &self.0{DomainKind::Legacy(_)=>Ok(()),DomainKind::Pcie(v)=>v.authorize(p)}}
     pub fn attach(&self,bdf:u16)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.attach(bdf),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
-    pub fn map_for(&self,p:&crate::process::Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.map(m,o,l,i,f),DomainKind::Pcie(v)=>v.map(p,m,o,l,i,f)}}
+    pub fn map_for(&self,p:&crate::process::Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{self.adopt(p);match &self.0{DomainKind::Legacy(d)=>d.map(m,o,l,i,f),DomainKind::Pcie(v)=>v.map(p,m,o,l,i,f)}}
     pub fn unmap(&self,i:u64,l:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.unmap(i,l),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
     pub fn close_for(&self,p:&crate::process::Process){if let DomainKind::Pcie(v)=&self.0{v.close_for(p)}}
 }

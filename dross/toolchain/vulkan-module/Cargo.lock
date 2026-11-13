@@ -3,10 +3,8 @@
 version = 4
 
 [[package]]
-name = "ash"
-version = "0.38.0+1.3.281"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+name = "apple-agx-service"
+version = "0.1.0"
 
 [[package]]
 name = "dross-abi"
@@ -16,16 +14,25 @@ version = "0.1.0"
 name = "dross-c-runtime"
 version = "0.1.0"
 dependencies = [
- "dross-host",
  "dross-rt",
  "libm",
  "serde_json",
 ]
 
 [[package]]
-name = "dross-host"
+name = "dross-driver-module"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-agx"
+version = "0.1.0"
+dependencies = [
+ "apple-agx-service",
+ "dross-abi",
+ "dross-c-runtime",
  "dross-rt",
 ]
 
@@ -33,19 +40,8 @@ dependencies = [
 name = "dross-native-mesa"
 version = "0.1.0"
 dependencies = [
- "ash",
  "dross-abi",
  "dross-c-runtime",
- "dross-host",
- "dross-rt",
-]
-
-[[package]]
-name = "dross-native-mesa-check"
-version = "0.1.0"
-dependencies = [
- "dross-c-runtime",
- "dross-native-mesa",
  "dross-rt",
 ]
 
@@ -55,6 +51,17 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "linked_list_allocator",
+]
+
+[[package]]
+name = "dross-vulkan-module"
+version = "0.1.0"
+dependencies = [
+ "dross-c-runtime",
+ "dross-driver-module",
+ "dross-native-agx",
+ "dross-native-mesa",
+ "dross-rt",
 ]
 
 [[package]]

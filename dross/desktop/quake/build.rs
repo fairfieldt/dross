@@ -180,8 +180,10 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let headers = env::var("OSCAR_VULKAN_HEADERS").expect("Build this with build-musl.sh");
-    let vulkan = env::var("OSCAR_VULKAN_LIBRARY").expect("Build this with build-musl.sh");
+    // Native: the native C runtime, and the Vulkan driver module the platform grants (dross-native-vulkan), no loader.
+    let native = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("dross");
+    let headers = env::var("OSCAR_VULKAN_HEADERS").expect("Build this with build-musl.sh or desktop/gpu/build-m2.py --quake");
+    let vulkan = (!native).then(|| env::var("OSCAR_VULKAN_LIBRARY").expect("Build this with build-musl.sh"));
 
     let shaders_out = out.join("shaders");
     fs::create_dir_all(&shaders_out).unwrap();
@@ -217,6 +219,10 @@ fn main() {
         .flag("-fno-common")
         .flag("-fno-omit-frame-pointer")
         .flag("-fno-sanitize=undefined");
+    if native {
+        native_compiler(&mut build, &out);
+        build.flag("-include").flag("platform/native.h").file("platform/native.c");
+    }
     for source in SOURCES {
         build.file(format!("{quake}/{source}.c"));
     }
@@ -225,5 +231,34 @@ fn main() {
         build.file(code);
     }
     build.compile("vkquake");
-    println!("cargo:rustc-link-arg-bins={vulkan}");
+    if let Some(vulkan) = vulkan {
+        println!("cargo:rustc-link-arg-bins={vulkan}");
+    }
+}
+
+/// C for the native target goes through the SDK's compiler (toolchain/mesa/compiler.py): musl's headers for types,
+/// the native runtime's pthread layout, and no Linux runtime. cc is told the musl triple only to pick its flags.
+fn native_compiler(build: &mut cc::Build, out: &Path) {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    assert!(arch == "aarch64" || arch == "x86_64", "the native Quake is for AArch64 and x86_64");
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolchain/mesa/compiler.py").canonicalize().unwrap();
+    println!("cargo:rerun-if-changed={}", compiler.display());
+    let wrapper = out.join("native-cc");
+    let archiver = out.join("native-ar");
+    fs::write(&wrapper, format!("#!/bin/sh\nexec python3 {} --dross-arch={arch} \"$@\"\n", compiler.display())).unwrap();
+    fs::write(&archiver, "#!/bin/sh\nexec zig ar \"$@\"\n").unwrap();
+    #[cfg(unix)]
+    for script in [&wrapper, &archiver] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    build
+        .compiler(&wrapper)
+        .archiver(&archiver)
+        .target(&format!("{arch}-unknown-linux-musl"))
+        .host(&env::var("HOST").unwrap())
+        .define("OSCAR_NATIVE", None);
+    if arch == "aarch64" {
+        build.flag("-mno-outline-atomics");
+    }
 }

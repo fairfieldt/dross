@@ -6,8 +6,12 @@ license = "MIT"
 [lib]
 crate-type=["rlib","staticlib"]
 [workspace]
+[features]
+# A driver module imports dross-host's C interface from its program instead.
+default = ["host"]
+host = ["dep:dross-host"]
 [dependencies]
-dross-host = { path = "../host" }
+dross-host = { path = "../host", optional = true }
 dross-rt = { path = "../../user/rt", default-features = false }
 libm = "0.2"
 [build-dependencies]
