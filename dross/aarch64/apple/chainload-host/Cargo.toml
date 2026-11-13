@@ -1,0 +1,13 @@
+[package]
+name = "chainload-host"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+
+# Built on its own, not as a member of the dross workspace.
+[workspace]
+
+[dependencies]
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", rev = "4eccb50d011146fbed20e133d33b22f3c27292e7", default-features = false, features = ["lfn", "alloc"] }
+uuid = { version = "1.23", default-features = false }

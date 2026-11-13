@@ -7,6 +7,8 @@
 //! References: m1n1 cf37927d src/nvme.c, rtkit.c, sart.c; Linux drivers/nvme/host/apple.c.
 //!
 //! `%check=1` reads the GPT header and entry blocks, logs their SHA-256, and exits without serving.
+//! `%partition=GUID` serves only that partition, which must be of the Linux filesystem type, as the whole device.
+//! `%writable=1` needs it: this driver never writes outside one named dross partition.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -16,6 +18,7 @@ use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
 use nvmed::{
     controller::{APPLE_CONTROL_BYTES, APPLE_REGISTER_BYTES, Controller, Hw, Memory},
+    partition,
     sart::{self, Sart},
     service::{Reply, Service},
 };
@@ -221,9 +224,26 @@ fn run(boot: &Bootstrap) -> (i32, String) {
                     Err(line) => line,
                 }
             } else if let Some(block) = boot.handle("block") {
-                serve(&mut controller, block, window.mem, boot.value("writable") == Some("1"));
-                code = 0;
-                String::from("ans: client left")
+                let writable = boot.value("writable") == Some("1");
+                let range = match boot.value("partition").map(|text| partition::guid(text).ok_or(text)) {
+                    None => Ok(None),
+                    Some(Err(text)) => Err(format!("ans: not a GUID: {text}")),
+                    Some(Ok(unique)) => partition::bind(&mut controller, &unique).map(Some)
+                        .map_err(|error| format!("ans: partition {}: {error:?}", boot.value("partition").unwrap_or(""))),
+                };
+                match range {
+                    Ok(None) if writable => String::from("ans: %writable=1 needs %partition"),
+                    Ok(range) => {
+                        if let Some(range) = range {
+                            println!("ans: serving partition at block {} ({} blocks){}", range.first, range.blocks,
+                                if writable { ", writable" } else { "" });
+                        }
+                        serve(&mut controller, block, window.mem, writable, range);
+                        code = 0;
+                        String::from("ans: client left")
+                    }
+                    Err(line) => line,
+                }
             } else {
                 String::from("ans: no block channel")
             }
@@ -249,8 +269,8 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 }
 
 /// Answers block requests until the client goes, as nvmed does.
-fn serve(controller: &mut Controller<Ans>, block: Handle, window: Handle, writable: bool) {
-    let mut service = Service { writable, last_error: None };
+fn serve(controller: &mut Controller<Ans>, block: Handle, window: Handle, writable: bool, range: Option<partition::Range>) {
+    let mut service = Service { writable: writable && range.is_some(), range, last_error: None };
     let mut shared = false;
     let mut request = [0u8; 16];
     let Ok(wake) = sys::notify_create() else { return };

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; Ethernet through
+"""Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; fsd making a
+new filesystem on a disk that held other bytes; Ethernet through
 Netstack3, by SSH from this host into the guest; and the desktop's terminal on the GPU, typed into from the keyboard and
 pointed at with the tablet. Needs aarch64/build.sh virtio and unix/build.py --arch aarch64."""
 import argparse
@@ -76,6 +77,40 @@ def block(work, accel):
     print('ok e2fsck on the host', flush=True)
 
 
+def formatted(work, accel):
+    """fsd's %format=1 on a disk that held other bytes, as a new partition does: a new filesystem, written; then the
+    same disk read-only by UUID; then %format=1 again, which must keep what is there."""
+    image = work / 'blank.img'
+    image.write_bytes(os.urandom(256 << 20))
+    uuid = '5427c868-97ce-40d8-8ada-0cab94b35737'
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = f'native fsd @disk=block @root=service %uuid={uuid}'
+    boots = [
+        ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
+        ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
+        ('format-again', ' %writable=1 %format=1', ['cmp /etc/os-release /disk/formatted/os-release']),
+    ]
+    for phase, options, commands in boots:
+        checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
+        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        made = b'format: new ext4 filesystem' in guest.output
+        if made != (phase == 'format'):
+            raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
+        print(f'ok format {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    subprocess.run([sys.executable, str(ROOT / 'user/fsd/tests/check-recovery.py'), str(image)], check=True,
+                   env=dict(os.environ, E2FSCK=str(sbin / 'e2fsck')), stdout=subprocess.DEVNULL)
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   dross-data' not in header:
+        raise RuntimeError('format: label or UUID\n' + header)
+    print('ok format: e2fsck, label and UUID on the host', flush=True)
+
+
 def network(work, accel):
     image = disk(work)
     address = '127.0.0.1'
@@ -135,6 +170,124 @@ def network(work, accel):
         print(f'ok 32 MiB to the disk and back over SSH: {32 / up:.1f} MiB/s up, {32 / down:.1f} MiB/s down', flush=True)
     finally:
         guest.close()
+
+
+NETSTACK = ROOT / 'netstack3/target/aarch64-unknown-none/release'
+
+
+def echo_server():
+    """A TCP echo server on this host's tailnet address, which the guest reaches through QEMU's NAT."""
+    import socketserver
+    import threading
+    address = '127.0.0.1'
+    if shutil.which('tailscale'):
+        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
+                                         env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            while data := self.request.recv(65536):
+                self.request.sendall(data)
+
+    socketserver.ThreadingTCPServer.daemon_threads = True
+    server = socketserver.ThreadingTCPServer((address, 0), Echo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def stepper(guest):
+    """Waits for one of two-link-check's markers, failing at once if it does."""
+    def step(marker):
+        deadline = time.monotonic() + 120
+        while marker not in guest.output:
+            if b'two-link-check: FAILED' in guest.output:
+                raise RuntimeError(f'two-link-check failed; see {guest.log}')
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'no {marker!r} in 120 s; see {guest.log}')
+            guest.wait_for(b'', 1)
+            time.sleep(.1)
+    return step
+
+
+def two_links(work, accel):
+    """One netd with two virtio-net links, wired (10.0.2.0/24) and a second as Wi-Fi (10.0.3.0/24), both by DHCP.
+    The harness takes links down and up between the guest's steps (two-link-check): wired down moves new connections
+    and DNS to the second link and stops wired connections; wired back is preferred again while a second-link
+    connection goes on; second link down stops only its own. Needs netstack3's unix-netd and two-link-check for
+    aarch64-unknown-none."""
+    server = echo_server()
+    address, port = server.server_address
+    monitor = work / 'monitor.sock'
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet=ethernet @ethernet2=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp=1 %dhcp2=1\n'
+              'wait netready 60000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} '
+              '%wired=10.0.2.15 %wifi=10.0.3.15\n'
+              'sleep 3000000\nreboot\n')
+    # virtiod gives @ethernet the first network device it finds, at the lowest transport: the last on this line.
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02',
+                             '-netdev', 'user,id=wired',
+                             '-device', 'virtio-net-device,netdev=wired,mac=52:54:00:00:00:01'])
+    step = stepper(guest)
+    try:
+        step(b'two-link-check: STEP wired')
+        if b'link 2 NIC [52, 54, 00, 00, 00, 02]' not in guest.output:
+            raise RuntimeError(f'the second link is not the second device; see {guest.log}')
+        monitor_command(monitor, 'set_link wired off')
+        step(b'two-link-check: STEP wifi')
+        if b'netd: DNS server 10.0.3.3' not in guest.output:
+            raise RuntimeError(f'DNS did not move to the second link\'s lease; see {guest.log}')
+        print('ok wired down: new connections and DNS by the second link, wired connection stopped', flush=True)
+        monitor_command(monitor, 'set_link wired on')
+        step(b'two-link-check: STEP wired-again')
+        if b'netd: DNS server 10.0.2.3' not in guest.output.split(b'STEP wifi')[1]:
+            raise RuntimeError(f'DNS did not return to wired; see {guest.log}')
+        print('ok wired back: preferred again, second-link connection kept', flush=True)
+        monitor_command(monitor, 'set_link wifi off')
+        step(b'two-link-check: PASS')
+        print('ok second link down: its connection stopped, wired went on', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
+
+
+def wifi_only(work, accel):
+    """No wired NIC: virtiod closes the wired channel, as usbd does with no USB Ethernet, and the second link alone
+    carries connections and DNS from its lease, through its link going down and coming back."""
+    server = echo_server()
+    address, port = server.server_address
+    monitor = work / 'monitor.sock'
+    # virtiod's own @ethernet is netd's second link; its @ethernet2, netd's wired one, has no device and closes.
+    conf = ('channel ethernet\nchannel ethernet2\nchannel netready\nchannel network\nchannel resolver\n'
+            + VIRTIOD.format(extra='@ethernet2=ethernet @ethernet=ethernet2')
+            + 'native unix-netd @ethernet=ethernet @ethernet2=ethernet2 @netready=ready @network=native/connect '
+              '@resolver=native/resolver %dhcp2=1\n'
+              'wait netready 60000\n'
+              f'native two-link-check @network=network @resolver=resolver %target={address}:{port} %wifi=10.0.3.15\n'
+              'sleep 3000000\nreboot\n')
+    guest = Guest(work, conf, accel=accel, rootfs=False, monitor=f'unix:{monitor},server,nowait',
+                  modules=[('unix-netd', NETSTACK / 'unix-netd'), ('two-link-check', NETSTACK / 'two-link-check')],
+                  arguments=['-netdev', 'user,id=wifi,net=10.0.3.0/24',
+                             '-device', 'virtio-net-device,netdev=wifi,mac=52:54:00:00:00:02'])
+    step = stepper(guest)
+    try:
+        step(b'two-link-check: STEP wifi-only')
+        if b'netd: no Ethernet driver; local sockets until link 2 comes' not in guest.output or b'netd: DNS server 10.0.3.3' not in guest.output:
+            raise RuntimeError(f'netd did not start without wired and take DNS from the lease; see {guest.log}')
+        print('ok no wired link: the second link carries connections and DNS', flush=True)
+        monitor_command(monitor, 'set_link wifi off')
+        step(b'two-link-check: STEP wifi-down')
+        monitor_command(monitor, 'set_link wifi on')
+        step(b'two-link-check: PASS')
+        print('ok second link down and back', flush=True)
+    finally:
+        guest.close()
+        server.shutdown()
 
 
 def monitor_command(path, line):
@@ -296,7 +449,8 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'network': network, 'desktop': desktop}[name](work, args.accel)
+            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
+             'two-links': two_links, 'wifi-only': wifi_only}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

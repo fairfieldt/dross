@@ -15,6 +15,17 @@ pub fn physical_dma_below_4g() -> bool {
 }
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+/// PCIe memory windows. Apple's fabric needs non-posted (nGnRnE) stores for
+/// SoC MMIO but posted (nGnRE) stores for PCIe BARs; a non-posted store to a
+/// BAR stalls the machine (results/apple-m2/wifi-pcie/run-3).
+static POSTED: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+pub(super) fn delegate_posted_window(base: u64, size: u64) {
+    delegate_mmio_window(base, size);
+    POSTED.lock().push((base, size));
+}
+pub fn posted_mmio(pa: u64) -> bool {
+    POSTED.lock().iter().any(|&(base, size)| pa >= base && pa < base + size)
+}
 pub(super) fn delegate_mmio_window(base: u64, size: u64) {
     assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
     WINDOWS.lock().push((base, size));
@@ -96,7 +107,6 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     crate::iommu::pcie_resources(fdt,text,handles);
     super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
-    super::cpufreq::init(fdt);
     super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
         let page = fb.base & !4095;

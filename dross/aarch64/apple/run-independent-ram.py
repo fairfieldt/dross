@@ -78,7 +78,7 @@ def boot(args, case, payload, out):
             if current != last:
                 seen.append({'seconds': round(time.monotonic() - armed, 2), 'ports': current})
                 last = current
-            if all(current.get(port, '').startswith('m1n1 uartproxy dross-installed') for port in (args.primary, args.secondary)):
+            if all(current.get(port, '').startswith('m1n1 uartproxy dross-gate') for port in (args.primary, args.secondary)):
                 found = current
             elif time.monotonic() > armed + 25 and 'ssh' not in record:
                 result = ssh(out, False, 'uname -a; /usr/bin/kmsg /tmp/k.log; head -c 3000 /tmp/k.log', timeout=8)

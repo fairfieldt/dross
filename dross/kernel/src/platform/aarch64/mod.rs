@@ -3,7 +3,6 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
-pub(crate) mod cpufreq;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod qcom;
@@ -73,7 +72,7 @@ mod memory;
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
-pub use devices::{physical_dma_below_4g, physical_dma_supported, resources as boot_resources};
+pub use devices::{physical_dma_below_4g, physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
 pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {

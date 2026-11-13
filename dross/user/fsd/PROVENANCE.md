@@ -69,6 +69,9 @@ that revision. Local changes are recorded in `patches/`:
 - `0021-checksum-renamed-directory-parent.patch` updates a linear directory's checksum after moving its `..` entry to a new parent.
   Without it, the next lookup detects a checksum failure and the mount stops accepting operations. Indexed directories already
   refreshed their checksum. `tests/test-directory-rename.py` checks populated moves and independent e2fsck for both forms.
+- `0022-mkfs-no-checksum-seed-without-checksums.patch` stops mkfs storing a metadata checksum seed on a filesystem
+  it makes without metadata checksums; e2fsck otherwise asks to clear it. fsd's `oscar_format` uses this mkfs for a
+  new dross partition; `tests/run-adapter.sh` checks the result with e2fsck.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

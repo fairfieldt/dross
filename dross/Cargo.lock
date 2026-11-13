@@ -176,6 +176,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-wifi"
+version = "0.1.0"
+dependencies = [
+ "oscar-wifi-control",
+]
+
+[[package]]
 name = "audiod"
 version = "0.1.0"
 dependencies = [
@@ -589,8 +596,11 @@ dependencies = [
  "apple-pinctrl",
  "apple-pmgr",
  "apple-smc",
+ "apple-wifi",
  "dross-abi",
  "dross-rt",
+ "oscar-ethernet",
+ "oscar-wifi-control",
 ]
 
 [[package]]

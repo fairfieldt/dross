@@ -22,7 +22,7 @@ def main():
         with (evidence/(label+'.log')).open('wb') as log:subprocess.run(argv,cwd=ROOT,env=dict(base,**(extra or {})),stdout=log,stderr=subprocess.STDOUT,check=True)
     cargo={'CARGO_TARGET_DIR':str(ROOT/'target/independent-cargo')}
     run('tools',[sys.executable,'dross/aarch64/apple/host-setup.py','--out','dross/target/independent-tools'])
-    run('native',['cargo','build','--manifest-path','dross/Cargo.toml','--locked','--release','--target','aarch64-unknown-none','-p','init','-p','dross-unixd','-p','fsd','-p','apple-boot-state','-p','dross-serviced','-p','apple-watchdog','-p','apple-usbd','-p','apple-smc','-p','apple-mtp','-p','apple-ans','--bins'],cargo)
+    run('native',['cargo','build','--manifest-path','dross/Cargo.toml','--locked','--release','--target','aarch64-unknown-none','-p','init','-p','dross-unixd','-p','fsd','-p','apple-boot-state','-p','dross-serviced','-p','apple-watchdog','-p','apple-usbd','-p','apple-smc','-p','apple-mtp','-p','apple-ans','-p','powerd','--bins'],cargo)
     packages=['oscar-desktop-native','oscar-launcher','oscar-notepad','oscar-scrawl','oscar-six','oscar-ui-native','oscar-trash','oscar-webb3','oscar-lichess','oscar-chat']
     features=['native','native','app','app','app','native','app','app','app','gui']
     run('desktop',['cargo','build','--manifest-path','dross/desktop/Cargo.toml','--locked','--release','--target','aarch64-unknown-none','--no-default-features',*[arg for name in packages for arg in ('-p',name)],'--features',','.join(f'{n}/{f}' for n,f in zip(packages,features)),'--bins'],dict(CARGO_TARGET_DIR=str(ROOT/'target/independent-desktop'),CC_aarch64_unknown_none=str(ROOT/'dross/desktop/tools/cc-native-aarch64'),AR_aarch64_unknown_none=str(ROOT/'dross/desktop/tools/ar-native')))
