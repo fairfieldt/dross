@@ -13,6 +13,7 @@ python = {{Python}}
 controls = {{Every Control}}
 
 lichess = {{Lichess}}
+rag = {{Rag}}
 
 browser = {{Browser}}
 

@@ -203,6 +203,18 @@ const ENTRIES: &[Entry] = &[
         helper: None,
         audio: false,
     },
+    // Rag, the reader for the qoi Reddit service: `rag` names the server, `ca` its roots, `proxy` the tailnet.
+    Entry {
+        command: "rag",
+        module: "module/oscar-rag",
+        name: m::rag,
+        size: (960, 680),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[FILES, NETWORK],
+        helper: None,
+        audio: false,
+    },
     Entry {
         command: "python",
         module: "module/oscar-python",
@@ -643,6 +655,8 @@ impl Desktop<'_> {
             "proxy",
             "webb3",
             "webb3-at",
+            "rag",
+            "rag-at",
             "epoch",
             "boot-epoch",
             "open",
