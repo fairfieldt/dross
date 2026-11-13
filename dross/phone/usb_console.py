@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Read the phone's USB console on the Mac: wait for the Dross CDC-ACM device (1209:0002), open its
+serial port with DTR set, and save everything it sends until the device leaves or the time runs out.
+
+Run it before the boot, from anywhere; it needs no administrator rights and changes no settings:
+
+    python3 dross/phone/usb_console.py --out results/oneplus-6/port-20261111/usb/console-N.log
+
+It writes the text to --out, a record (device properties, times, byte count, why it stopped) to
+--out with .json added, and prints the text as it arrives. Only the Dross device's properties are
+recorded. Exit status: 0 if any text arrived, 1 if the port opened but sent nothing, 2 if the
+device never appeared, 3 if it appeared without a serial port.
+"""
+import argparse
+import errno
+import fcntl
+import json
+import os
+import plistlib
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+from pathlib import Path
+
+VENDOR = 0x1209
+PRODUCT = 0x0002
+KEPT = ['idVendor', 'idProduct', 'Device Speed', 'USBSpeed', 'locationID', 'USB Product Name', 'USB Vendor Name',
+        'USB Serial Number', 'bcdDevice', 'bDeviceClass', 'kUSBCurrentConfiguration']
+
+
+def ioreg():
+    """The USB devices macOS lists, with their children, as plist dicts."""
+    out = subprocess.run(['ioreg', '-a', '-r', '-c', 'IOUSBHostDevice', '-l'], capture_output=True, timeout=10, check=True)
+    return plistlib.loads(out.stdout) if out.stdout.strip() else []
+
+
+def callouts(entry):
+    """Every /dev/cu.* below an IORegistry entry."""
+    found = []
+    if isinstance(entry, dict):
+        if isinstance(entry.get('IOCalloutDevice'), str):
+            found.append(entry['IOCalloutDevice'])
+        for child in entry.get('IORegistryEntryChildren', []):
+            found.extend(callouts(child))
+    return found
+
+
+def find(devices, vendor=VENDOR, product=PRODUCT):
+    """(kept properties, callout paths) of the first matching device, or None."""
+    for device in devices:
+        if device.get('idVendor') == vendor and device.get('idProduct') == product:
+            kept = {k: device[k] for k in KEPT if k in device and isinstance(device[k], (int, str))}
+            return kept, callouts(device)
+    return None
+
+
+def open_port(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    tty.setraw(fd)
+    try:
+        # Opening raises DTR already; set it explicitly too, since the device holds its log until it sees DTR.
+        fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))
+    except (AttributeError, OSError):
+        pass
+    return fd
+
+
+def main(argv=None, lister=ioreg, now=time.monotonic, sleep=time.sleep, echo=sys.stdout):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--out', type=Path, required=True, help='new file for the console text')
+    p.add_argument('--wait', type=float, default=180, help='seconds to wait for the device to appear')
+    p.add_argument('--read', type=float, default=60, help='seconds to read once the port is open')
+    p.add_argument('--poll', type=float, default=0.2, help='seconds between looks at the USB tree')
+    a = p.parse_args(argv)
+    out = a.out.resolve()
+    sidecar = out.with_name(out.name + '.json')
+    if out.exists() or sidecar.exists():
+        p.error(f'{out} or its record exists; give a new name')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    began = now()
+    stamp = lambda: round(now() - began, 3)
+    record = {'vendor': f'{VENDOR:04x}', 'product': f'{PRODUCT:04x}', 'started_unix': time.time(), 'events': []}
+    note = lambda what, **more: record['events'].append({'t': stamp(), 'event': what, **more})
+
+    def finish(status, reason):
+        record.update(status=status, reason=reason, elapsed_s=stamp())
+        sidecar.write_text(json.dumps(record, indent=1) + '\n')
+        print(f'usb_console: {reason}; {record.get("bytes", 0)} bytes to {out}', file=sys.stderr)
+        return status
+
+    found = None
+    while now() - began < a.wait:
+        found = find(lister())
+        if found and found[1]:
+            break
+        if found and 'device' not in record:
+            record['device'] = found[0]
+            note('device', properties=found[0])
+        sleep(a.poll)
+    out.write_bytes(b'')
+    if not found:
+        return finish(2, f'no {VENDOR:04x}:{PRODUCT:04x} device within {a.wait:g} s')
+    record['device'] = found[0]
+    if not found[1]:
+        note('device', properties=found[0])
+        return finish(3, 'the device appeared but macOS gave it no serial port')
+    path = found[1][0]
+    note('port', path=path)
+    try:
+        fd = open_port(path)
+    except OSError as error:
+        return finish(3, f'could not open {path}: {error}')
+    note('opened')
+    total, reason = 0, f'read for {a.read:g} s'
+    opened = now()
+    with out.open('ab') as text:
+        while now() - opened < a.read:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno in (errno.ENXIO, errno.EIO, errno.ENODEV):
+                    reason = 'the device left'
+                    break
+                raise
+            if not chunk:
+                reason = 'the port closed'
+                break
+            if total == 0:
+                note('first text')
+            total += len(chunk)
+            text.write(chunk)
+            text.flush()
+            echo.write(chunk.decode('utf-8', 'replace'))
+            echo.flush()
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    record['bytes'] = total
+    note('closed', reason=reason)
+    return finish(0 if total else 1, reason)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
