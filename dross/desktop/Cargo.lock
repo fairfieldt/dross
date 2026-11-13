@@ -1699,7 +1699,9 @@ dependencies = [
 name = "oscar-quakegl"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",

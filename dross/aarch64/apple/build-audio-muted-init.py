@@ -21,7 +21,9 @@ from pack import pack, unpack  # noqa: E402
 
 BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318'}
 LOW = 'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0'
-AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+AUDIO = {# Read-only I2C inventory with AP88 low: the CS42L84 headphone codec's ID, then the amplifiers.
+         'jack': 'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power %cpu=0',
+         'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                    '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
