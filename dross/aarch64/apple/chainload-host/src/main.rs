@@ -25,6 +25,17 @@ pub mod chainload {
 }
 
 static DISK: Mutex<Option<File>> = Mutex::new(None);
+
+/// chainload.c's DROSS-TRIAL-V1 side: how the last start ended (DROSS_LAST_FAILED=1) and whether this is a trial.
+#[no_mangle]
+pub extern "C" fn dross_chainload_last_failed() -> bool {
+    std::env::var("DROSS_LAST_FAILED").as_deref() == Ok("1")
+}
+
+#[no_mangle]
+pub extern "C" fn dross_chainload_mark_trial() {
+    println!("TRIAL BOOT");
+}
 static COMMANDS: Mutex<u64> = Mutex::new(0);
 
 /// m1n1's NVMe read: namespace 1, COUNT 4 KiB blocks into a 4 KiB-aligned buffer, at most 256 per command.

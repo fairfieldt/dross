@@ -56,6 +56,7 @@ class ChainloadHostTests(unittest.TestCase):
             raise unittest.SkipTest('needs host-setup.py --chainloading --out dross/target/install-tools and mtools')
         manifest = json.loads(host.read_text())
         cls.fastread = bool(manifest.get('dross_chainload_fastread'))
+        cls.trial = bool(manifest.get('dross_chainload_trial'))
         cls.work = ROOT / 'target/chainload-host-tests'
         cls.work.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, M1N1_SOURCE=manifest['source_cache'],
@@ -93,10 +94,11 @@ class ChainloadHostTests(unittest.TestCase):
         subprocess.run(['mdeltree', '-i', self.image, '::dross'], capture_output=True)
         subprocess.run(['mcopy', '-s', '-i', self.image, str(self.root / 'dross'), '::'], check=True)
 
-    def load(self, spec):
+    def load(self, spec, last_failed=False):
         out = self.tmp / 'loaded.bin'
         out.unlink(missing_ok=True)
-        result = subprocess.run([self.host, self.disk, spec, out], capture_output=True, text=True)
+        env = dict(os.environ, DROSS_LAST_FAILED='1' if last_failed else '0')
+        result = subprocess.run([self.host, self.disk, spec, out], capture_output=True, text=True, env=env)
         return (out.read_bytes() if result.returncode == 0 else None), result.stdout
 
     def spec(self):
@@ -202,6 +204,34 @@ class ChainloadHostTests(unittest.TestCase):
         self.assertIn('trial: false', self.slots('revert'))
         self.assertEqual(self.load(self.spec())[0], second.read_bytes())
         self.fsck()
+
+    def test_trial_falls_back_after_a_failed_start(self):
+        if not self.trial:
+            self.skipTest('host tools without the trial patch')
+        if not self.slots_tool:
+            self.skipTest('boot-slots-host not built')
+        old = self.make('old.bin', 6 << 20, 21)
+        new = self.make('new.bin', 5 << 20, 22)
+        self.slots('install', old)
+        self.slots('install', new, '--trial')
+        spec = self.spec() + ';dross/trial'
+        # A trial start: the new image, marked as a trial (stage 1 then arms the watchdog).
+        loaded, log = self.load(spec, last_failed=False)
+        self.assertEqual(loaded, new.read_bytes(), log)
+        self.assertIn('TRIAL BOOT', log)
+        # The trial reset: the next start loads the old image, and isn't a trial; twice in a row the same.
+        for _ in range(2):
+            loaded, log = self.load(spec, last_failed=True)
+            self.assertEqual(loaded, old.read_bytes(), log)
+            self.assertIn('the last start failed', log)
+            self.assertNotIn('TRIAL BOOT', log)
+        # Confirmed (booted OK): no trial, and a failed start no longer changes the choice.
+        self.slots('confirm')
+        loaded, log = self.load(spec, last_failed=True)
+        self.assertEqual(loaded, new.read_bytes(), log)
+        self.assertNotIn('TRIAL BOOT', log)
+        # Specs without a trial element behave as before.
+        self.assertEqual(self.load(self.spec(), last_failed=True)[0], new.read_bytes())
 
     def test_rollback_needs_a_previous_image(self):
         with self.assertRaises(SystemExit):
