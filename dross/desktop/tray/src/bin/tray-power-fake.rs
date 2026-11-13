@@ -19,7 +19,7 @@ fn main(boot: Handle) -> i32 {
     let charging = b.value_u64("charging").unwrap_or(1) != 0;
     // SAFETY: the bootstrap's handle, used only here.
     let admin = unsafe { OwnedHandle::from_raw(services) };
-    let mut provider = match Provider::register(admin, Deadline::from_now(Duration::from_secs(5))) {
+    let mut provider = match Provider::register(admin, Deadline::from_now(Duration::from_secs(5)), false) {
         Ok(provider) => provider,
         Err(error) => {
             println!("tray-power-fake: register {error:?}");
