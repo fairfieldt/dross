@@ -210,7 +210,7 @@ def main():
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
-    parser.add_argument('--wifi-check', choices=['read', 'cycle'],
+    parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')

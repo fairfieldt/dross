@@ -787,8 +787,16 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   Mbit/s with it on; ping median 3.7 ms. Suspend participant
   (`power-participant`, powerd's PMQ1/PMR1): PM_MAX with the link up, then
   PM_FAST again (PM_MAX: 9.97 W idle, 10.01 W at 1 Hz ping, ~70 ms latency).
-  Radio off (firmware down) measured 10.01 W; powering the chip off is not
-  done. Evidence `results/apple-m2/wifi-pcie/run-21.md`.
+  Evidence `results/apple-m2/wifi-pcie/run-21.md`.
+- [x] Radio power-down: Wi-Fi off cuts the chip's rail (AP166 PERST, LTSSM
+  stop, SMC gP0d low; SMC radio `EnsureOff`), radio on retrains the link
+  (fresh PORT_INTSTAT link-up event), restores the endpoint and starts the
+  firmware again; the DART domain, port MSI and RID2SID stay. Three cycles in
+  one desktop boot: off in 126-134 ms, 9.96 W off against 10.13 W connected
+  idle (PM_FAST); firmware up 1.8 s after the rail, rejoin 7.2 s after radio
+  on. Firmware down alone (the old radio off) saved nothing over PM_FAST
+  idle. Suspend uses the same power-off (untested on hardware: needs the
+  lid). Evidence `results/apple-m2/wifi-pcie/run-22.md` .. `run-25.md`.
 - [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
   hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.

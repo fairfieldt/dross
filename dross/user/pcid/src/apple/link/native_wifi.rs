@@ -85,6 +85,8 @@ struct WifiBus<'a> {
     config: u64,
     /// The root port's registers, for its MSI doorbell; None leaves MSI off.
     msi_port: Option<u64>,
+    /// First bring-up only: pause at each step so the log reader keeps up.
+    pause: bool,
     regs: &'a Window,
     tcm: &'a Window,
 }
@@ -170,7 +172,9 @@ impl Bus for WifiBus<'_> {
     }
     fn step(&mut self, what: &str) {
         println!("wifi: step {what}");
-        dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        if self.pause {
+            dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+        }
     }
 }
 
@@ -275,7 +279,7 @@ impl<P: PinCtrl> Native<P> {
             io::read32(wifi + 4) & 0xffff
         );
         let msi_port = self.wifi_irq.is_some().then_some(port);
-        let bus = WifiBus { config: wifi, msi_port, regs: &regs, tcm: &tcm };
+        let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
         // SAFETY: `view` and `memory` stay alive below, and the device sees
         // the region at DMA_IOVA through the retained DART domain.
         let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
@@ -288,15 +292,7 @@ impl<P: PinCtrl> Native<P> {
             }
         };
         let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
-            device.console();
-            device.preinit(&fw)?;
-            device.console();
-            device.enable_events(&[0, 3, 5, 6, 7, 11, 12, 16, 46, 54, 69])?;
-            device.set_int(pcie::C_SET_INFRA, 1)?;
-            device.set_int(pcie::C_UP, 1)?;
-            let before = device.power_mode();
-            device.set_power_save(true)?;
-            println!("apple-pcie-link: Wi-Fi interface up; power save {before:?} -> PM_FAST");
+            firmware_up(&mut device, &fw)?;
             let seen = pcie::escan(&mut device, 15_000_000_000)?;
             let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
             let _ = &wanted;
@@ -343,7 +339,166 @@ impl<P: PinCtrl> Native<P> {
         let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref(), power.as_ref());
         // Never returns, so the device, its DMA region and windows stay mapped.
         let _keep = (&view, &memory, &module);
-        service::run(controller, store, server, ethernet, wake, power)
+        let chip = WifiChip {
+            port,
+            root,
+            config: wifi,
+            msi: msi_port.is_some(),
+            slot,
+            regs: &regs,
+            tcm: &tcm,
+            dma: view.address() as usize,
+            fw: &fw,
+            root_saved: [0; 4],
+            generation: 1,
+            native: self,
+        };
+        service::run(controller, store, server, ethernet, wake, power, chip)
+    }
+}
+
+/// After `pcie::start`: firmware settings, events, interface up, power save.
+fn firmware_up<B: Bus>(device: &mut pcie::Device<B>, fw: &pcie::Firmware) -> apple_wifi::Result<()> {
+    device.console();
+    device.preinit(fw)?;
+    device.console();
+    device.enable_events(&[0, 3, 5, 6, 7, 11, 12, 16, 46, 54, 69])?;
+    device.set_int(pcie::C_SET_INFRA, 1)?;
+    device.set_int(pcie::C_UP, 1)?;
+    let before = device.power_mode();
+    device.set_power_save(true)?;
+    println!("apple-pcie-link: Wi-Fi interface up; power save {before:?} -> PM_FAST");
+    Ok(())
+}
+
+/// Root port words the power cycle keeps: COMMAND, bus numbers, memory window, prefetch window.
+const ROOT_KEPT: [u64; 4] = [0x04, 0x18, 0x20, 0x24];
+/// The cold path's Wi-Fi endpoint assignment (registers.rs): BAR0, BAR2 and the BAR0 window.
+const WIFI_ENDPOINT: [(u64, u32); 5] = [(0x10, 0xc1000004), (0x14, 0), (0x18, 0xc0000004), (0x1c, 0), (0x80, 0x18000000)];
+
+/// The group's power, after the first bring-up. The SoC side (PMGR domain,
+/// clocks, RID2SID, port MSI, the DART domain and its mappings, the MSI
+/// binding) stays; the endpoint loses its configuration and firmware.
+struct WifiChip<'a, P: PinCtrl> {
+    native: &'a mut Native<P>,
+    port: u64,
+    root: u64,
+    config: u64,
+    msi: bool,
+    slot: u64,
+    regs: &'a Window,
+    tcm: &'a Window,
+    dma: usize,
+    fw: &'a pcie::Firmware<'a>,
+    root_saved: [u32; 4],
+    generation: u32,
+}
+/// The chip's power state shared with the Bluetooth function's thread.
+pub(super) static CHIP: super::chip_power::ChipPower = super::chip_power::ChipPower::new();
+
+impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
+    fn shared(&self) -> bool {
+        CHIP.wanted(super::chip_power::Function::Bluetooth)
+    }
+    fn power_off(&mut self, mut device: pcie::Device<WifiBus<'a>>) -> Result<(), alloc::string::String> {
+        let _ = device.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
+        let _ = device.set_int(pcie::C_DOWN, 1);
+        drop(device);
+        // Bluetooth (on suspend) stops its DMA first; at most 1 s.
+        let bluetooth = CHIP.wanted(super::chip_power::Function::Bluetooth);
+        self.generation = CHIP.begin_cycle(bluetooth, sys::clock() + 1_000_000_000);
+        // No endpoint access from here until the link is back.
+        // SAFETY: the owned Wi-Fi ECAM page; bus mastering off before reset.
+        unsafe { command_store(self.config + 4, 2) };
+        for (i, offset) in ROOT_KEPT.into_iter().enumerate() {
+            self.root_saved[i] = io::read32(self.root + offset);
+        }
+        let deadline = sys::clock() + 1_900_000_000;
+        let result = link::Engine::new(&mut *self.native)
+            .power_off(deadline)
+            .map_err(|f| alloc::format!("{:?} in {:?}", f.fault, f.phase));
+        dross_rt::thread::sleep(Duration::from_millis(10));
+        println!("apple-pcie-link: Wi-Fi off: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
+        result
+    }
+    fn power_on(&mut self) -> Result<pcie::Device<WifiBus<'a>>, alloc::string::String> {
+        let started = sys::clock();
+        println!("apple-pcie-link: Wi-Fi on: port status {:#x} link {:#x} reset {:#x}",
+            io::read32(self.port + 0x804), io::read32(self.port + 0x208), io::read32(self.port + 0x814));
+        let link_ns = link::Engine::new(&mut *self.native)
+            .relink(started + 1_900_000_000)
+            .map_err(|f| alloc::format!("relink {:?} in {:?}", f.fault, f.phase))?;
+        // Root port: report and restore anything the cycle changed.
+        for (i, offset) in ROOT_KEPT.into_iter().enumerate() {
+            let now = io::read32(self.root + offset);
+            let kept = self.root_saved[i];
+            let mask = if offset == 0x04 { 0xffff } else { u32::MAX };
+            if now & mask != kept & mask {
+                println!("apple-pcie-link: Wi-Fi root {offset:#x} {now:#x} after relink, restoring {kept:#x}");
+                if offset == 0x04 {
+                    // SAFETY: the owned root ECAM page.
+                    unsafe { command_store(self.root + 4, kept as u16) };
+                } else {
+                    io::write32(self.root + offset, kept);
+                    io::device_fence();
+                }
+            }
+        }
+        let route = io::read32(self.port + apple::RID2SID as u64 + 4 * self.slot);
+        if route != (1 << 31) | 0x100 {
+            println!("apple-pcie-link: Wi-Fi RID2SID[{}] {route:#x} after relink, restoring", self.slot);
+            io::write32(self.port + apple::RID2SID as u64 + 4 * self.slot, (1 << 31) | 0x100);
+            io::device_fence();
+        }
+        // The function must answer before anything else touches it.
+        let mut tries = 0;
+        let id = loop {
+            let id = io::read32(self.config);
+            if id & 0xffff == 0x14e4 {
+                break id;
+            }
+            tries += 1;
+            if tries == 100 {
+                return Err(alloc::format!("Wi-Fi function silent 1 s after relink (link {:#x})", io::read32(self.port + 0x208)));
+            }
+            dross_rt::thread::sleep(Duration::from_millis(10));
+        };
+        let link = io::read32(self.port + 0x208);
+        println!("apple-pcie-link: Wi-Fi function {id:#x} answered {} ms after relink (link {link:#x})", tries * 10);
+        for (offset, value) in WIFI_ENDPOINT {
+            io::write32(self.config + offset, value);
+            io::device_fence();
+        }
+        // SAFETY: the owned Wi-Fi ECAM page; memory decode and bus mastering.
+        unsafe { command_store(self.config + 4, 6) };
+        // Bluetooth's set-up after Wi-Fi's, so the root window covers both.
+        if !CHIP.restore(self.port, self.root) {
+            println!("apple-pcie-link: Wi-Fi power on: Bluetooth set-up failed");
+        }
+        // The chip was off: nothing reads the region, and the driver starts from zero.
+        // SAFETY: the owned DMA mapping, DMA_BYTES long.
+        unsafe { core::ptr::write_bytes(self.dma as *mut u8, 0, DMA_BYTES as usize) };
+        io::dma_release();
+        let bus = WifiBus {
+            config: self.config,
+            msi_port: self.msi.then_some(self.port),
+            pause: false,
+            regs: self.regs,
+            tcm: self.tcm,
+        };
+        // SAFETY: the same region and IOVA the retained DART domain maps.
+        let dma = unsafe { pcie::Dma::new(self.dma, DMA_IOVA, DMA_BYTES as usize) };
+        let mut device = pcie::start(bus, dma, self.fw).map_err(|e| alloc::format!("start {e:?}"))?;
+        firmware_up(&mut device, self.fw).map_err(|e| alloc::format!("firmware {e:?}"))?;
+        // Bluetooth restarts after Wi-Fi's firmware is up.
+        CHIP.powered(self.generation);
+        println!(
+            "apple-pcie-link: Wi-Fi power on: link {} ms, firmware up {} ms after rail",
+            link_ns / 1_000_000,
+            (sys::clock() - started) / 1_000_000
+        );
+        Ok(device)
     }
 }
 
