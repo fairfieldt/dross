@@ -70,7 +70,8 @@ is refused. Already-high output needs no write. Otherwise exactly one
 WRITE_KEY (`0x11`) carries `0x01000001`; the MTP pulse `0x10001` is never used.
 The write result is status, not an inline byte count. A new mode query and
 output-latch query must both succeed and show output/high before success.
-There is no Off, reset, pulse, direction change, automatic retry or rollback.
+EnsureOff is the mirror (below). There is no reset, pulse, direction change,
+automatic retry or rollback.
 Raw latch/mode observations do not prove analog voltage or radio readiness.
 
 ## Private protocol and client
@@ -85,7 +86,7 @@ transport loss, invalid reply, explicit rejected status with uncertainty,
 and sticky Lost. Every post-send timeout or mismatch loses the client
 connection permanently; the caller must not retry a possibly applied write.
 
-Requests are exact32bytes: `RGQ1`, `u16 operation` (ReadState0, EnsureOn1),
+Requests are exact32bytes: `RGQ1`, `u16 operation` (ReadState0, EnsureOn1, EnsureOff2),
 two zero bytes, nonzero increasing `u64 id`, absolute `u64 deadline`, eight
 zero bytes. The finite caller deadline is at most2s away. No attachments,
 pin, key, level, proof or physical address is accepted.
@@ -94,7 +95,11 @@ Replies are exact48bytes: `RGP1`, echoed `u16 operation`, two zero bytes,
 echoed `u64 id`, `i32 Status`, `u32 flags`, `u64 started_ns`, `u64 finished_ns`,
 `u32 raw_mode`, `u32 raw_level`. Flags bit0 means uncertainty; all other bits
 are zero. Errors contain no observation data. Success cannot be uncertain;
-EnsureOn success must show output/high. The client validates correlation,
+EnsureOn success must show output/high; EnsureOff success must show
+output/low. EnsureOff writes `(1 << 24) | 0` (gpio-macsmc's set with value 0)
+only when the latch is high, then re-reads mode and latch like EnsureOn. The
+caller asserts AP166 PERST and stops the link before EnsureOff, as before
+EnsureOn; apple-pcie-link uses it to power the group off and on again. The client validates correlation,
 canonical shape and capture time within its caller deadline and rejects a
 sample older than its request. An uncertainty flag is never a stop/reclaim
 token; all raw ownership remains in the service regardless of the flag.

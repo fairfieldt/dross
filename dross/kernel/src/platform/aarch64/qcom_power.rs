@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! One kernel-owned APSS RSC and actual process/epoch-bound platform power leases.
+//! No user process owns shared writable GCC/RSC/GPUCC. ACK owners and uncertain custody live until reset.
+use crate::{
+    memory::Memory,
+    process::Process,
+    resource::{Kind, Resource},
+};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use dross_abi::{Error, io};
+use qcom_platform::{
+    self as common, Block, Registers,
+    cmd_db::Database,
+    coordinator::{Coordinator, Held, Profile, State},
+    ledger::Ledger,
+    rpmh::Layout,
+    ufs::UfsPower,
+    ufs_handoff::{Controller, Stopped, Stopper},
+};
+use spin::Mutex;
+
+pub const UFS: u64 = 1;
+pub const GPU: u64 = 2;
+pub const MSS: u64 = 3;
+/// Fixed controller-only touch GENI qualification; no I2C or rail authority.
+pub const TOUCH: u64 = 4;
+/// Separate fixed cold Synaptics probe; shares Touch custody, never the RO grade.
+pub const TOUCH_COLD: u64 = 5;
+/// Fixed ADSP load-state/proxy/bandwidth hold only, never PAS or DSP startup.
+pub const ADSP: u64 = 6;
+/// Fixed USB device-mode rails, bus vote, power domain, resets, rates and branches
+/// (qcom_platform::usb); the controller, wrapper and PHY pages are the holder's.
+pub const USB: u64 = 7;
+pub type LeaseArc = Arc<Lease>;
+static QUARANTINED: AtomicBool = AtomicBool::new(false);
+static ACQUISITION_GATE: common::publication::AdmissionGate =
+    common::publication::AdmissionGate::new();
+/// # Safety
+/// This guard represents a physically accepted finite reset route, armed before any platform operation.
+/// Completion verifies healthy custody return to the armed whole-boot guard. Neither completion
+/// nor Drop may pet or disarm that guard; uncertainty remains retained until reset.
+pub unsafe trait OperationGuard: Send {
+    fn deadline(&self) -> u64;
+    fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error>;
+    fn complete_after_healthy_publication(&mut self) -> Result<(), Error>;
+}
+pub type OperationGuardProvider = fn(u64) -> Result<Box<dyn OperationGuard>, Error>;
+static GUARD_PROVIDER: Mutex<Option<OperationGuardProvider>> = Mutex::new(None);
+/// # Safety
+/// Install only after measured reset-route acceptance. Provider errors must retain any uncertain armed custody.
+pub unsafe fn install_operation_guard_provider(
+    provider: OperationGuardProvider,
+) -> Result<(), Error> {
+    let mut current = GUARD_PROVIDER.lock();
+    if current.is_some() {
+        return Err(Error::Busy);
+    }
+    *current = Some(provider);
+    Ok(())
+}
+static ADMITTED: AtomicBool = AtomicBool::new(false);
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+struct Registration {
+    snapshot: Arc<Memory>,
+    bytes: u64,
+    ufs: bool,
+    gpu: bool,
+    mss: bool,
+    touch: bool,
+    touch_cold: bool,
+    adsp: bool,
+    usb: bool,
+}
+struct Registry {
+    registration: Option<Registration>,
+    owner: Option<Owner>,
+}
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    registration: None,
+    owner: None,
+});
+
+/// Metadata admission only; caller has validated exact stock GCC/RSC/controller FDT extents.
+/// No MMIO is read here and no power-ready state is manufactured.
+pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Result<(), Error> {
+    if bytes < 144 || bytes > 0x20000 || bytes % 4 != 0 || bytes > snapshot.size() {
+        return Err(Error::InvalidArgs);
+    }
+    let mut registry = REGISTRY.lock();
+    if registry.registration.is_some() {
+        return Err(Error::Busy);
+    }
+    registry.registration = Some(Registration {
+        snapshot,
+        bytes,
+        ufs,
+        gpu,
+        mss: false,
+        touch: false,
+        touch_cold: false,
+        adsp: false,
+        usb: false,
+    });
+    ADMITTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Optional metadata/policy admission only, before the singleton freezes. This
+/// registration does not publish a power authority or start any MSS operation.
+/// Missing or conflicting MSS metadata never disables the base GPU/UFS profiles.
+pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
+    let mut registry = REGISTRY.lock();
+    if registry.owner.is_some() {
+        return Err(Error::Busy);
+    }
+    let registration = registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.mss {
+        return Err(Error::Busy);
+    }
+    let mut database = vec![0; registration.bytes as usize];
+    registration.snapshot.read(0, &mut database)?;
+    let db = Database::parse(&database).map_err(common_error)?;
+    let (_, _, _, mss, _, _, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch, registration.adsp)?;
+    if !mss {
+        return Err(Error::NotSupported);
+    }
+    super::qcom_mss_power::register(tree)?;
+    registration.mss = true;
+    Ok(())
+}
+
+/// Optional fixed controller-only metadata/policy admission. Transactional
+/// ledger failure never disables UFS/GPU/MSS; registration reads no MMIO.
+pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();if registry.owner.is_some(){return Err(Error::Busy)}
+    let r=registry.registration.as_mut().ok_or(Error::NotSupported)?;if r.touch{return Err(Error::Busy)}
+    let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;let db=Database::parse(&bytes).map_err(common_error)?;
+    super::qcom_geni_power::report_command_db(&db);
+    common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
+    let (_,_,_,_,touch,_,_)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true,r.adsp)?;if !touch{return Err(Error::NotSupported)}
+    super::qcom_geni_power::register(tree)?;r.touch=true;r.touch_cold=super::qcom_geni_power::cold_admitted();Ok(())
+}
+
+/// Optional fixed ADSP policy/admission, with no mailbox/RSC effect. The
+/// complete policy merge is atomic and cannot disable existing profiles.
+pub(super) fn register_optional_adsp(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let registration=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.adsp{return Err(Error::Busy);}
+    let mut bytes=vec![0;registration.bytes as usize];registration.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (_,_,_,_,_,adsp,_)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,true)?;
+    if !adsp{return Err(Error::NotSupported);}
+    super::qcom_adsp_power::register(tree)?;
+    registration.adsp=true;Ok(())
+}
+
+/// Optional fixed USB device-mode admission: exact stock nodes and a policy that
+/// merges with every profile already admitted. Reads no MMIO; a refusal leaves
+/// the others unchanged.
+pub(super) fn register_optional_usb(tree:&fdt::Fdt<'_>)->Result<super::qcom_usb_power::Tuning,Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let registration=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.usb{return Err(Error::Busy);}
+    let mut bytes=vec![0;registration.bytes as usize];registration.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (mut ledger,_,_,_,_,_,_)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,registration.adsp)?;
+    let plan=common::usb::UsbPower::prepare(&db).map_err(common_error)?;
+    ledger.register_profile(|candidate|plan.register_boot_policy(&db,candidate)).map_err(common_error)?;
+    let tuning=super::qcom_usb_power::register(tree)?;
+    registration.usb=true;Ok(tuning)
+}
+
+/// Actual full child/supply/pin metadata only; not a power or sensor-ready proof.
+pub(super) fn touch_cold_available()->bool {
+    REGISTRY.lock().registration.as_ref().is_some_and(|r|r.touch&&r.touch_cold)
+}
+pub struct KernelRegisters;
+impl KernelRegisters {
+    fn address(block: Block, offset: u32, write: bool) -> common::Result<u64> {
+        if offset % 4 != 0 {
+            return Err(common::Error::Mapping);
+        }
+        match block {
+            Block::Rsc if offset < 0x4000 => {
+                Ok(crate::mem::map_mmio(0x179e0000, 0x4000) + offset as u64)
+            }
+            Block::Gcc => {
+                let page = offset & !4095;
+                // 0x17000: GENI SE4 (speaker amplifier) branches and RCG, read only.
+                // 0x5000, 0xf000, 0x12000, 0x6a000, 0x7d000: USB (qcom_platform::usb).
+                if ![
+                    0, 0x5000, 0xf000, 0x12000, 0x17000, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x6a000,
+                    0x71000, 0x77000, 0x7d000, 0x82000, 0x8a000, 0x8c000,
+                ]
+                .contains(&page)
+                    || write && (page == 0 || page == 0x17000 || page == 0x18000)
+                {
+                    return Err(common::Error::Mapping);
+                }
+                Ok(crate::mem::map_mmio(0x100000 + page as u64, 4096) + (offset - page) as u64)
+            }
+            _ => Err(common::Error::Mapping),
+        }
+    }
+}
+impl Registers for KernelRegisters {
+    fn read(&self, b: Block, o: u32) -> common::Result<u32> {
+        Ok(io::read32(Self::address(b, o, false)?))
+    }
+    fn write(&mut self, b: Block, o: u32, v: u32) -> common::Result<()> {
+        io::write32(Self::address(b, o, true)?, v);
+        Ok(())
+    }
+    fn now_us(&self) -> u64 {
+        crate::time::now_ns() / 1000
+    }
+    fn pause(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+struct UfsController;
+impl Controller for UfsController {
+    fn read(&self, o: u32) -> common::Result<u32> {
+        if ![0, 8, 0x20, 0x30, 0x34, 0x58, 0x60, 0x78, 0x80].contains(&o) {
+            return Err(common::Error::Mapping);
+        }
+        Ok(io::read32(crate::mem::map_mmio(0x1d84000, 4096) + o as u64))
+    }
+    fn stop_list(&mut self, o: u32) -> common::Result<()> {
+        if o != 0x60 && o != 0x80 {
+            return Err(common::Error::BadCommand);
+        }
+        io::write32(crate::mem::map_mmio(0x1d84000, 4096) + o as u64, 0);
+        Ok(())
+    }
+    fn now_us(&self) -> u64 {
+        crate::time::now_ns() / 1000
+    }
+    fn pause(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+struct Owner {
+    database: Vec<u8>,
+    coordinator: Coordinator<KernelRegisters>,
+    ufs: Option<UfsPower>,
+    gpu: bool,
+    mss: bool,
+    /// The WCN3990 rail/clock votes are in the frozen ledger.
+    wlan: bool,
+    touch: bool,
+    touch_cold: bool,
+    adsp: bool,
+    /// The speaker amplifier's GENI SE4 votes are in the frozen ledger (ADSP only).
+    speaker: bool,
+    /// They were sent once, under the ADSP lease.
+    speaker_held: bool,
+    usb: bool,
+    host: UfsController,
+    stopper: Stopper,
+    leases: [Option<LeaseArc>; 6],
+}
+enum Receipt {
+    Ufs(Held<Stopped>),
+    Gpu(Held<super::qcom_gpu_power::GpuHeld>),
+    Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
+    Touch(Held<super::qcom_geni_power::ControllerHeld>),
+    TouchCold(Held<super::qcom_touch::SensorHeld>),
+    Adsp(Held<super::qcom_adsp_power::AdspHeld>),
+    Usb(Held<super::qcom_usb_power::UsbHeld>),
+}
+pub struct Lease {
+    ready: common::publication::Publication,
+    owner: Weak<Process>,
+    epoch: u64,
+    profile: u64,
+    receipt: Receipt,
+}
+impl Lease {
+    /// Actual caller/epoch/coordinator custody and the private acknowledged
+    /// ADSP receipt. A Resource profile number or register read cannot supply it.
+    pub(super) fn verify_adsp_owner(&self,process:&Arc<Process>)->Result<(),Error>{
+        self.bound(process)?;
+        if self.profile!=ADSP{return Err(Error::WrongType);}
+        with_existing_owner(|owner|owner.verify(self))
+    }
+    fn bound(&self, process: &Arc<Process>) -> Result<(), Error> {
+        if self
+            .owner
+            .upgrade()
+            .is_none_or(|owner| !Arc::ptr_eq(&owner, process))
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+    pub fn verify_gpu_owner(&self, process: &Arc<Process>) -> Result<(), Error> {
+        self.bound(process)?;
+        if self.profile != GPU {
+            return Err(Error::WrongType);
+        }
+        with_existing_owner(|owner| {
+            owner.verify(self)?;
+            match &self.receipt {
+                Receipt::Gpu(held) => held.receipt().verify_held(),
+                _ => Err(Error::WrongType),
+            }
+        })
+    }
+}
+fn common_error(e: common::Error) -> Error {
+    match e {
+        common::Error::Busy | common::Error::Poisoned | common::Error::HandoffChanged => {
+            Error::Busy
+        }
+        common::Error::Timeout(..) | common::Error::ControllerTimeout(..) => Error::TimedOut,
+        common::Error::BadCommand | common::Error::MalformedDb => Error::InvalidArgs,
+        _ => Error::NotSupported,
+    }
+}
+fn prepare_policy(
+    db: &Database<'_>,
+    ufs_requested: bool,
+    gpu_requested: bool,
+    mss_requested: bool,
+    touch_requested: bool,
+    adsp_requested: bool,
+) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool, bool, bool), Error> {
+    let ufs = if ufs_requested {
+        Some(UfsPower::prepare(db).map_err(common_error)?)
+    } else {
+        None
+    };
+    let mut ledger = Ledger::new();
+    if let Some(plan) = &ufs {
+        plan.register_boot_policy(db, &mut ledger)
+            .map_err(common_error)?;
+    }
+    let gpu = if gpu_requested {
+        match common::adreno::Plan::prepare(db) {
+            Ok(plan) => {
+                plan.register_boot_policy(db, &mut ledger)
+                    .map_err(common_error)?;
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let mss = mss_requested
+        && common::mss::MssPower::prepare(db)
+            .and_then(|plan| {
+                ledger.register_profile(|candidate| plan.register_boot_policy(db, candidate))
+            })
+            .is_ok();
+    let touch=touch_requested && common::geni::TouchPower::prepare(db)
+        .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
+    let adsp=adsp_requested && qcom_audio::power::Plan::prepare(db)
+        .and_then(|plan|plan.register_boot_policy(db,&mut ledger)).is_ok();
+    // WCN3990 rails/clock join last, with MSS, as a separate transactional
+    // profile: a missing resource, conflicting floor or full ledger refuses only
+    // these votes and keeps every other profile, MSS and WLFW start-up.
+    let wlan = mss
+        && common::wlan::WlanPower::prepare(db)
+            .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(candidate)))
+            .is_ok();
+    Ok((ledger, ufs, gpu, mss, touch, adsp, wlan))
+}
+
+impl Owner {
+    fn new(r: &Registration) -> Result<Self, Error> {
+        let mut database = vec![0; r.bytes as usize];
+        r.snapshot.read(0, &mut database)?;
+        let db = Database::parse(&database).map_err(common_error)?;
+        let (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, ledger) = {
+            let (mut ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
+            // The speaker amplifier's controller votes join last, as their own
+            // transactional profile: a refusal drops only them, never the ADSP.
+            let speaker = adsp
+                && qcom_audio::speaker_power::SpeakerPower::prepare(&db)
+                    .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
+                    .is_ok();
+            // USB device mode, its own transactional profile, after everything else.
+            let usb = r.usb
+                && common::usb::UsbPower::prepare(&db)
+                    .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
+                    .is_ok();
+            (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, ledger)
+        };
+        let epoch = NEXT_EPOCH
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
+            .map_err(|_| Error::NoResources)?;
+        let coordinator = Coordinator::new(
+            KernelRegisters,
+            Layout {
+                driver: 2,
+                tcs_offset: 0xd00,
+                active_first: 0,
+                active_count: 2,
+                total_count: 8,
+            },
+            ledger,
+            epoch,
+        )
+        .map_err(common_error)?;
+        Ok(Self {
+            database,
+            coordinator,
+            ufs,
+            gpu,
+            mss,
+            wlan,
+            touch,
+            touch_cold:touch&&r.touch_cold,
+            adsp,
+            speaker,
+            speaker_held: false,
+            usb,
+            host: UfsController,
+            stopper: Stopper::new(),
+            leases: [None, None, None, None, None, None],
+        })
+    }
+    fn index(profile: u64) -> Result<usize, Error> {
+        match profile {
+            UFS => Ok(0),
+            GPU => Ok(1),
+            MSS => Ok(2),
+            TOUCH|TOUCH_COLD => Ok(3),
+            ADSP => Ok(4),
+            USB => Ok(5),
+            _ => Err(Error::NotSupported),
+        }
+    }
+    fn state_profile(profile: u64) -> Result<Profile, Error> {
+        match profile {
+            UFS => Ok(Profile::Ufs),
+            GPU => Ok(Profile::Adreno),
+            MSS => Ok(Profile::Wcn3990),
+            TOUCH|TOUCH_COLD => Ok(Profile::Touch),
+            ADSP => Ok(Profile::Adsp),
+            USB => Ok(Profile::Usb),
+            _ => Err(Error::NotSupported),
+        }
+    }
+    fn verify_metadata(&self, lease: &Lease) -> Result<(), Error> {
+        let index = Self::index(lease.profile)?;
+        if !lease.ready.ready()
+            || QUARANTINED.load(Ordering::Acquire)
+            || lease.epoch != self.coordinator.epoch()
+            || self.coordinator.poisoned()
+            || self.coordinator.state(Self::state_profile(lease.profile)?) != State::Held
+            || !self.leases[index]
+                .as_ref()
+                .is_some_and(|active| core::ptr::eq(Arc::as_ptr(active), lease))
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    fn verify(&self, lease: &Lease) -> Result<(), Error> {
+        self.verify_metadata(lease)?;
+        match (&lease.receipt,lease.profile) {
+            (Receipt::Mss(held),MSS)=>if let Err(e)=held.receipt().lock().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Adsp(held),ADSP)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
+            (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Usb(held),USB)=>held.receipt().verify_held()?,
+            (Receipt::Touch(_)|Receipt::TouchCold(_)|Receipt::Mss(_)|Receipt::Adsp(_)|Receipt::Usb(_),_)=>return Err(Error::WrongType),
+            _=>{},
+        }
+        Ok(())
+    }
+    fn acquire(&mut self, profile: u64, process: &Arc<Process>, guard:&dyn OperationGuard) -> Result<LeaseArc, Error> {
+        let index = Self::index(profile)?;
+        if let Some(lease) = &self.leases[index] {
+            if lease.profile!=profile{return Err(Error::WrongType)}
+            if lease.bound(process).is_err() {
+                return Err(Error::Busy);
+            }
+            self.verify(lease)?;
+            return Ok(lease.clone());
+        }
+        let receipt = match profile {
+            UFS => {
+                let plan = self.ufs.as_mut().ok_or(Error::NotSupported)?;
+                // This read-only admission precedes every power mutation; never touch a cold/off bus.
+                let admitted = self
+                    .coordinator
+                    .observe(|io| {
+                        common::inventory::if_inherited_ufs_readable(io, || {
+                            self.stopper.admit(&self.host)
+                        })
+                    })
+                    .map_err(common_error)?
+                    .ok_or(Error::Busy)?;
+                let host = &mut self.host;
+                let stopper = &mut self.stopper;
+                // SAFETY: this kernel singleton owns the only writer, retains actual acknowledged power,
+                // and has issued no device/DMA lease or rebind before the stop returns a private receipt.
+                let held = unsafe {
+                    self.coordinator.acquire(Profile::Ufs, |io, rsc| {
+                        plan.hold(io, rsc)?;
+                        if !plan.owned() {
+                            return Err(common::Error::Poisoned);
+                        }
+                        stopper.stop(host, admitted)
+                    })
+                }
+                .map_err(common_error)?;
+                Receipt::Ufs(held)
+            }
+            GPU => {
+                if !self.gpu {
+                    return Err(Error::NotSupported);
+                }
+                let db = Database::parse(&self.database).map_err(common_error)?;
+                let mut exact_error = None;
+                // SAFETY: fixed source-qualified GPU adapter runs under the same exclusive ACK owner.
+                let held = unsafe {
+                    self.coordinator.acquire(Profile::Adreno, |io, rsc| {
+                        super::qcom_gpu_power::acquire(io, rsc, &db).map_err(|e| {
+                            exact_error = Some(e);
+                            common::Error::Mapping
+                        })
+                    })
+                };
+                Receipt::Gpu(held.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))?)
+            }
+            MSS => {
+                if !self.mss {
+                    return Err(Error::NotSupported);
+                }
+                let db = Database::parse(&self.database).map_err(common_error)?;
+                let mut exact_error = None;
+                // SAFETY: actual fixed MSS/QMP/ARC adapter under the same exclusive RSC.
+                let held = unsafe {
+                    self.coordinator.acquire(Profile::Wcn3990, |io, rsc| {
+                        super::qcom_mss_power::acquire(io, rsc, &db, guard)
+                            .map(Mutex::new)
+                            .map_err(|e| {
+                                exact_error = Some(e);
+                                common::Error::Mapping
+                            })
+                    })
+                };
+                Receipt::Mss(held.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))?)
+            }
+            TOUCH => {
+                if !self.touch {return Err(Error::NotSupported)}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: actual fixed controller-only adapter under this sole
+                // RSC owner, finite guard and retained process/epoch receipt.
+                let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
+                    super::qcom_geni_power::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Touch(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            TOUCH_COLD=> {
+                if !self.touch_cold {return Err(Error::NotSupported)}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // Same Touch coordinator slot; the borrowed actual profile5
+                // guard covers fixed cold pads/rails/reset/PIO, never RO4.
+                let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
+                    super::qcom_touch::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::TouchCold(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            ADSP => {
+                if !self.adsp{return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: fixed power-only adapter under the sole RSC/ledger,
+                // actual operation guard and independent ADSP AOP ACK custody.
+                let held=unsafe{self.coordinator.acquire(Profile::Adsp,|io,rsc|{
+                    super::qcom_adsp_power::acquire(io,rsc,&db,guard)
+                        .map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Adsp(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            USB => {
+                if !self.usb {return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: fixed source-qualified adapter under the sole RSC/ledger
+                // writer and the actual finite guard; no controller register is read.
+                let held=unsafe{self.coordinator.acquire(Profile::Usb,|io,rsc|{
+                    super::qcom_usb_power::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Usb(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            _ => return Err(Error::NotSupported),
+        };
+        let lease = Arc::new(Lease {
+            ready: common::publication::Publication::new(),
+            owner: Arc::downgrade(process),
+            epoch: self.coordinator.epoch(),
+            profile,
+            receipt,
+        });
+        self.leases[index] = Some(lease.clone());
+        crate::println!(
+            "qcom-power: profile{profile} held, epoch{}, {} RPMh acknowledgements",
+            self.coordinator.epoch(),
+            self.coordinator.completed()
+        );
+        Ok(lease)
+    }
+}
+fn with_owner<T>(operation: impl FnOnce(&mut Owner) -> Result<T, Error>) -> Result<T, Error> {
+    let mut registry = REGISTRY.lock();
+    if registry.owner.is_none() {
+        let registration = registry.registration.as_ref().ok_or(Error::NotSupported)?;
+        registry.owner = Some(Owner::new(registration)?);
+    }
+    operation(registry.owner.as_mut().unwrap())
+}
+struct LeasePublication(LeaseArc);
+impl common::publication::Owner for LeasePublication {
+    fn publication(&self) -> &common::publication::Publication {
+        &self.0.ready
+    }
+}
+pub struct Acquisition {
+    attempt: common::publication::Attempt<LeasePublication>,
+    guard: Option<core::mem::ManuallyDrop<Box<dyn OperationGuard>>>,
+    ticket: Option<common::publication::Ticket<'static>>,
+}
+impl Acquisition {
+    pub fn lease(&self) -> LeaseArc {
+        self.attempt.owner().0.clone()
+    }
+    /// Called only after the actual opaque handle entry was installed. Readiness remains false until completion.
+    pub fn complete_after_install(mut self) -> Result<(), Error> {
+        let lease = self.lease();
+        let mut registry = REGISTRY.lock();
+        let owner = registry.owner.as_mut().ok_or(Error::AccessDenied)?;
+        if self.attempt.pending_fresh() {
+            if QUARANTINED.load(Ordering::Acquire)
+                || owner.coordinator.poisoned()
+                || lease.epoch != owner.coordinator.epoch()
+                || owner
+                    .coordinator
+                    .state(Owner::state_profile(lease.profile)?)
+                    != State::Held
+                || !owner.leases[Owner::index(lease.profile)?]
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &lease))
+            {
+                return Err(Error::Busy);
+            }
+            self.guard
+                .as_mut()
+                .ok_or(Error::AccessDenied)?
+                .complete_after_healthy_publication()?;
+        } else {
+            owner.verify(&lease)?;
+        }
+        // SAFETY: the entry is installed, the new finite guard completed healthy, and the registry lock
+        // excludes any simultaneous retained operation changing this owner before readiness publication.
+        unsafe { self.attempt.finish_after_guard_and_install() }.map_err(common_error)?;
+        if let Some(mut guard) = self.guard.take() {
+            unsafe {
+                core::mem::ManuallyDrop::drop(&mut guard);
+            }
+        }
+        if let Some(ticket) = self.ticket.take() {
+            unsafe {
+                ticket.complete_healthy();
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Acquisition {
+    fn drop(&mut self) {
+        if self.attempt.pending_fresh() {
+            // No recursive REGISTRY acquisition from failure destructors. Every access checks this sticky flag.
+            QUARANTINED.store(true, Ordering::Release);
+            self.attempt.owner().0.ready.quarantine();
+        }
+        // ManuallyDrop deliberately retains an armed/uncertain guard. No Drop disarm.
+    }
+}
+fn existing(process: &Arc<Process>, profile: u64) -> Result<Option<LeaseArc>, Error> {
+    if QUARANTINED.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let registry = REGISTRY.lock();
+    let Some(owner) = &registry.owner else {
+        return Ok(None);
+    };
+    let Some(lease) = owner.leases[Owner::index(profile)?].as_ref() else {
+        return Ok(None);
+    };
+    if lease.profile!=profile{return Err(Error::WrongType)}
+    if lease.bound(process).is_err() {
+        return Err(Error::Busy);
+    }
+    owner.verify(lease)?;
+    Ok(Some(lease.clone()))
+}
+pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisition, Error> {
+    if authority.kind != Kind::PlatformPower || authority.size != 1 {
+        return Err(Error::WrongType);
+    }
+    Owner::index(authority.base)?;
+    // Optional unsupported metadata is refused before a guard/gate is consumed.
+    // No source admission or numeric profile can publish an MSS authority.
+    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD || authority.base == ADSP || authority.base == USB {
+        let registry = REGISTRY.lock();
+        let available = registry
+            .owner
+            .as_ref()
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,USB=>owner.usb,_=>owner.touch_cold})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,USB=>r.usb,_=>r.touch_cold}));
+        if !available {
+            return Err(Error::NotSupported);
+        }
+    }
+    if let Some(lease) = existing(process, authority.base)? {
+        return Ok(Acquisition {
+            attempt: common::publication::Attempt::new(LeasePublication(lease), false),
+            guard: None,
+            ticket: None,
+        });
+    }
+    let ticket = ACQUISITION_GATE.claim().map_err(common_error)?;
+    // Another acquisition may have finished between lookup and claiming the admission ticket.
+    match existing(process, authority.base) {
+        Ok(Some(lease)) => {
+            unsafe {
+                ticket.cancel_before_guard_arm();
+            }
+            return Ok(Acquisition {
+                attempt: common::publication::Attempt::new(LeasePublication(lease), false),
+                guard: None,
+                ticket: None,
+            });
+        }
+        Err(e) => {
+            unsafe {
+                ticket.cancel_before_guard_arm();
+            }
+            return Err(e);
+        }
+        _ => {}
+    }
+    let Some(provider) = *GUARD_PROVIDER.lock() else {
+        unsafe {
+            ticket.cancel_before_guard_arm();
+        }
+        return Err(Error::NotSupported);
+    };
+    let guard = match provider(authority.base) {
+        Ok(guard) => guard,
+        Err(e) => {
+            QUARANTINED.store(true, Ordering::Release);
+            return Err(e);
+        }
+    };
+    let retained = core::mem::ManuallyDrop::new(guard);
+    let lease = match with_owner(|owner| owner.acquire(authority.base, process, &**retained)) {
+        Ok(lease) => lease,
+        Err(e) => {
+            QUARANTINED.store(true, Ordering::Release);
+            let _guard = retained;
+            return Err(e);
+        }
+    };
+    Ok(Acquisition {
+        attempt: common::publication::Attempt::new(LeasePublication(lease), true),
+        guard: Some(retained),
+        ticket: Some(ticket),
+    })
+}
+
+fn with_existing_owner<T>(
+    operation: impl FnOnce(&mut Owner) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if QUARANTINED.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let mut registry = REGISTRY.lock();
+    operation(registry.owner.as_mut().ok_or(Error::AccessDenied)?)
+}
+
+fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
+    with_existing_owner(|owner| {
+        let lease = owner.leases[Owner::index(profile)?]
+            .as_ref()
+            .ok_or(Error::AccessDenied)?;
+        if lease.profile!=profile{return Err(Error::WrongType)}
+        lease.bound(process)?;
+        owner.verify(lease)?;
+        Ok(lease.clone())
+    })
+}
+impl Lease {
+    /// Check THIS passed receipt, not merely some process-held UFS lease.
+    pub(crate) fn verify_rmtfs_source(&self,process:&Arc<Process>)->Result<(),Error>{
+        self.bound(process)?;
+        if self.profile!=UFS{return Err(Error::WrongType)}
+        with_existing_owner(|owner|{
+            owner.verify(self)?;
+            match &self.receipt {
+                Receipt::Ufs(held) if held.receipt().after().transfer_run==0&&held.receipt().after().task_run==0=>Ok(()),
+                _=>Err(Error::AccessDenied),
+            }
+        })
+    }
+}
+pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
+    let lease = require(process, UFS)?;
+    match &lease.receipt {
+        Receipt::Ufs(held)
+            if held.receipt().after().transfer_run == 0 && held.receipt().after().task_run == 0 =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::AccessDenied),
+    }
+}
+/// The caller holds the live USB lease, so the controller's power domain, clocks
+/// and rails are on and its pages may be mapped and its SMMU bank installed.
+pub fn require_usb_owner(process: &Arc<Process>) -> Result<(), Error> {
+    require(process, USB).map(|_| ())
+}
+/// One USB session step for the USB lease holder: a finite borrow of the probe
+/// watchdog that pets, under the shared rule, only if the kernel itself sees the
+/// host's frames moving (`qcom_usb_power::link_live`).
+pub fn usb_session_step(process: &Arc<Process>) -> Result<u64, Error> {
+    require_usb_owner(process)?;
+    let mut guard = super::qcom_watchdog_runtime::borrow_usb_session()
+        .map_err(|e| if e == Error::Busy { Error::ShouldWait } else { e })?;
+    let (live, dsts) = super::qcom_usb_power::link_live();
+    if live { guard.complete_after_healthy_operation()? } else { guard.complete_without_progress()? }
+    Ok(live as u64 | (dsts as u64) << 32)
+}
+pub fn require_gpu_owner(process: &Arc<Process>) -> Result<(), Error> {
+    gpu_lease_for(process).map(|_| ())
+}
+pub fn gpu_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {
+    let lease = require(process, GPU)?;
+    lease.verify_gpu_owner(process)?;
+    Ok(lease)
+}
+pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(), Error> {
+    lease.bound(process)?;
+    if lease.profile != GPU {
+        return Err(Error::WrongType);
+    }
+    with_existing_owner(|owner| {
+        owner.verify(lease)?;
+        match &lease.receipt {
+            Receipt::Gpu(held) => {
+                let mut exact_error = None;
+                let result = unsafe {
+                    owner
+                        .coordinator
+                        .retained_operation(Profile::Adreno, |_, _| {
+                            held.receipt().ensure_gx_retention().map_err(|e| {
+                                exact_error = Some(e);
+                                common::Error::Mapping
+                            })
+                        })
+                };
+                result.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))
+            }
+            _ => Err(Error::WrongType),
+        }
+    })
+}
+/// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
+/// are constructed separately by the kernel and retain their permission ceiling.
+pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) || super::qcom_speaker_amp::kernel_mmio_owned(physical,bytes) {
+        return true;
+    }
+    if !ADMITTED.load(Ordering::Acquire) {
+        return false;
+    }
+    let end = physical.checked_add(bytes).unwrap_or(u64::MAX);
+    [
+        (0x100000u64, 4096u64),
+        (0x134000, 4096),
+        (0x138000, 4096),
+        (0x144000, 4096),
+        (0x152000, 4096),
+        (0x171000, 4096),
+        (0x177000, 4096),
+        (0x182000, 4096),
+        // USB: power domain, resets, rates and branches; cfg_noc and ahb2phy branches; PHY reset.
+        (0x105000, 4096),
+        (0x10f000, 4096),
+        (0x112000, 4096),
+        (0x16a000, 4096),
+        (0x17d000, 4096),
+        (0x18a000, 4096),
+        (0x18c000, 4096),
+        (0x179e0000, 0x4000),
+        (0x5090000, 0x9000),
+    ]
+    .iter()
+    .any(|&(base, len)| physical < base + len && end > base)
+}
+
+#[cfg(feature = "audit-test")]
+pub fn audit_test() {
+    // A no-provider audit is valid on QEMU/M2 and before SDM845 resource registration. No fake success or MMIO.
+    if ADMITTED.load(Ordering::Acquire) || GUARD_PROVIDER.lock().is_some() {
+        return;
+    }
+    let process =
+        Process::new_in("power-refusal-audit", crate::account::Account::new(1 << 20)).unwrap();
+    for profile in [UFS,ADSP] {
+        let authority=Resource{kind:Kind::PlatformPower,base:profile,size:1};
+        for _ in 0..2 {
+            assert!(matches!(acquire(&process,&authority),Err(Error::NotSupported)));
+            assert!(!QUARANTINED.load(Ordering::Acquire));
+            let ticket=ACQUISITION_GATE.claim().unwrap();
+            unsafe{ticket.cancel_before_guard_arm();}
+        }
+    }
+    assert_eq!(require_ufs_owner(&process), Err(Error::AccessDenied));
+    assert!(matches!(gpu_lease_for(&process), Err(Error::AccessDenied)));
+    assert!(
+        REGISTRY.lock().owner.is_none(),
+        "unguarded query initialized hardware owner"
+    );
+    crate::println!("qcom-power: uninstalled guard refuses without hardware or poisoned admission");
+}
+
+/// A cold UFS resource can be observed through READ-only inventory, but cannot derive writable data-path
+/// mappings before the real current-process power/stop lease is functional. Broader physical caps obey it too.
+pub fn authorize_mmio(
+    process: &Arc<Process>,
+    physical: u64,
+    bytes: u64,
+    writable: bool,
+) -> Result<(), Error> {
+    if !ADMITTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // An unclocked USB register read can hang the bus: no mapping at all without the lease.
+    if super::qcom_usb_power::window(physical, bytes) {
+        require_usb_owner(process)?;
+    }
+    if !writable {
+        return Ok(());
+    }
+    let end = physical.checked_add(bytes).ok_or(Error::OutOfRange)?;
+    if physical < 0x1d87000 && end > 0x1d84000 {
+        require_ufs_owner(process)?;
+    }
+    Ok(())
+}
+
+impl Lease {
+    pub(super) fn verify_mss_owner(&self, process: &Arc<Process>) -> Result<(), Error> {
+        self.bound(process)?;
+        if self.profile != MSS {
+            return Err(Error::WrongType);
+        }
+        with_existing_owner(|owner| {
+            owner.verify(self)?;
+            match &self.receipt {
+                Receipt::Mss(held) => held.receipt().lock().verify_held(),
+                _ => Err(Error::WrongType),
+            }
+        })
+    }
+    fn with_mss<T>(
+        &self,
+        process: &Arc<Process>,
+        operation: impl FnOnce(
+            &mut super::qcom_mss_power::MssHeld,
+            &mut KernelRegisters,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.bound(process)?;
+        if self.profile != MSS {
+            return Err(Error::WrongType);
+        }
+        with_existing_owner(|owner| {
+            owner.verify(self)?;
+            let Receipt::Mss(held) = &self.receipt else {
+                return Err(Error::WrongType);
+            };
+            let mut receipt = held.receipt().lock();
+            let mut exact_error = None;
+            // SAFETY: fixed trusted session operation, actual retained receipt,
+            // current process/epoch/readiness and the singleton writer lock.
+            let result = unsafe {
+                owner
+                    .coordinator
+                    .retained_operation(Profile::Wcn3990, |io, _| {
+                        receipt
+                            .verify_held()
+                            .and_then(|_| operation(&mut receipt, io))
+                            .map_err(|e| {
+                                exact_error = Some(e);
+                                common::Error::Mapping
+                            })
+                    })
+            };
+            if result.is_err() {
+                self.ready.quarantine();
+                QUARANTINED.store(true, Ordering::Release);
+            }
+            result.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))
+        })
+    }
+}
+/// WCN3990 rails and reference clock (ath10k_hw_power_on) under the retained
+/// MSS lease, after FW_READY. Votes only the plan frozen into the ledger at
+/// admission; a second call or a missing plan refuses without RPMh traffic.
+pub(super) fn mss_wlan_rails(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.bound(process)?;
+    if lease.profile != MSS {
+        return Err(Error::WrongType);
+    }
+    with_existing_owner(|owner| {
+        owner.verify(lease)?;
+        if !owner.wlan {
+            crate::println!("wlan-power: rail plan not in the frozen RPMh policy");
+            return Err(Error::NotSupported);
+        }
+        let Receipt::Mss(held) = &lease.receipt else {
+            return Err(Error::WrongType);
+        };
+        let db = Database::parse(&owner.database).map_err(common_error)?;
+        let mut plan = common::wlan::WlanPower::prepare(&db).map_err(common_error)?;
+        let mut receipt = held.receipt().lock();
+        receipt.verify_held()?;
+        receipt.claim_wlan_rails()?;
+        let before = owner.coordinator.completed();
+        let mut exact_error = None;
+        // SAFETY: fixed source-qualified plan already in the frozen ledger, the
+        // actual retained MSS receipt and the singleton writer lock.
+        let result = unsafe {
+            owner.coordinator.retained_operation(Profile::Wcn3990, |io, rsc| {
+                plan.hold(io, rsc).map_err(|e| {
+                    exact_error = Some(e);
+                    e
+                })
+            })
+        };
+        crate::println!(
+            "wlan-power: {} of {} RPMh votes acknowledged",
+            owner.coordinator.completed() - before,
+            common::wlan::COMMANDS
+        );
+        if let Err(e) = result {
+            crate::println!("wlan-power: refused {:?}", exact_error.unwrap_or(e));
+            lease.ready.quarantine();
+            QUARANTINED.store(true, Ordering::Release);
+            return Err(common_error(e));
+        }
+        Ok(())
+    })
+}
+/// The speaker amplifier's GENI SE4 controller votes (qcom_audio::speaker_power,
+/// frozen into the ledger at admission: MX/CX/XO, the QUP buses and the SE4
+/// clock enables) under this process's retained ADSP lease, once per boot. A
+/// second hold or a missing plan refuses without RPMh traffic; a failed hold
+/// quarantines like the WLAN rails.
+pub(super) fn adsp_speaker_hold(process: &Arc<Process>) -> Result<(), Error> {
+    let lease = require(process, ADSP)?;
+    with_existing_owner(|owner| {
+        owner.verify(&lease)?;
+        if !owner.speaker {
+            crate::println!("speaker-power: GENI4 votes not in the frozen RPMh policy");
+            return Err(Error::NotSupported);
+        }
+        if owner.speaker_held {
+            return Err(Error::Busy);
+        }
+        owner.speaker_held = true;
+        let db = Database::parse(&owner.database).map_err(common_error)?;
+        let mut plan = qcom_audio::speaker_power::SpeakerPower::prepare(&db).map_err(common_error)?;
+        let before = owner.coordinator.completed();
+        // SAFETY: fixed source-qualified plan already in the frozen ledger, the
+        // actual retained ADSP receipt of this process and the singleton writer lock.
+        let result = unsafe { owner.coordinator.retained_operation(Profile::Adsp, |io, rsc| plan.hold(io, rsc)) };
+        crate::println!("speaker-power: {} RPMh votes acknowledged", owner.coordinator.completed() - before);
+        if let Err(e) = result {
+            crate::println!("speaker-power: refused {e:?}");
+            lease.ready.quarantine();
+            QUARANTINED.store(true, Ordering::Release);
+            return Err(common_error(e));
+        }
+        Ok(())
+    })
+}
+/// This process still holds the ADSP lease and the speaker votes were held.
+/// Registry lock only; no RPMh traffic.
+pub(super) fn verify_adsp_speaker(process: &Arc<Process>) -> Result<(), Error> {
+    let lease = require(process, ADSP)?;
+    with_existing_owner(|owner| {
+        owner.verify(&lease)?;
+        if owner.speaker_held { Ok(()) } else { Err(Error::Busy) }
+    })
+}
+pub(super) fn mss_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {
+    let lease = require(process, MSS)?;
+    lease.verify_mss_owner(process)?;
+    Ok(lease)
+}
+pub(super) fn require_mss_owner(process: &Arc<Process>) -> Result<(), Error> {
+    mss_lease_for(process).map(|_| ())
+}
+pub(super) fn mss_resources(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<super::qcom_mss_io::Resources, Error> {
+    lease.with_mss(process, |held, _| Ok(held.resources()))
+}
+pub(super) fn mss_proxy_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.proxy_clocks(io))
+}
+pub(super) fn mss_reset_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.reset_clocks(io))
+}
+/// # Safety
+/// Exact reset FSM completed under this session's actual finite guard and epoch.
+/// No caller boolean, user operand or observed register alone establishes this.
+pub(super) unsafe fn mss_reset_completed(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<(), Error> {
+    lease.with_mss(process, |held, _| unsafe { held.reset_completed() })
+}
+pub(super) fn mss_active_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.active_clocks(io))
+}
+/// # Safety
+/// Actual authenticated modem ready+fresh handover occurred in this same guarded
+/// session. No off-vote is sent; retained shared floor ownership stays in kernel.
+pub(super) unsafe fn mss_transfer_proxy(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<(), Error> {
+    lease.with_mss(process, |held, _| unsafe {
+        held.transfer_proxy_after_handover()
+    })
+}
+
+impl Lease {
+    /// No device access: preflight grade, current process and actual registered
+    /// epoch/readiness/receipt before borrowing the finite discovery guard.
+    pub(crate) fn touch_preflight(&self, process: &Arc<Process>) -> Result<(), Error> {
+        self.bound(process)?;
+        if self.profile != TOUCH_COLD { return Err(Error::WrongType); }
+        with_existing_owner(|owner| {
+            owner.verify_metadata(self)?;
+            if !matches!(&self.receipt, Receipt::TouchCold(_)) { return Err(Error::WrongType); }
+            Ok(())
+        })
+    }
+    pub(crate) fn touch_discover(&self, process:&Arc<Process>)->Result<[u8;4096],Error>{
+        self.touch_session(process,dross_abi::touch::DISCOVER)
+    }
+    pub(crate) fn touch_session(&self, process:&Arc<Process>,operation:u64)->Result<[u8;4096],Error>{
+        self.touch_preflight(process)?;
+        with_existing_owner(|owner| {
+            owner.verify_metadata(self)?;
+            let Receipt::TouchCold(held)=&self.receipt else{return Err(Error::WrongType)};
+            let sensor=held.receipt();
+            // Registry lock serializes stage preflight through guard and IO;
+            // concurrent/repeated configuration cannot pass a stale preflight.
+            sensor.preflight_operation(operation)?;
+            let mut guard=super::qcom_watchdog_runtime::borrow_touch_session(operation)
+                .map_err(|e|if e==Error::Busy{Error::ShouldWait}else{e})?;
+            let result=(||{
+                let bytes=if operation==dross_abi::touch::DISCOVER{
+                    let d=sensor.discover(&guard)?;
+                    super::qcom_touch::encode_discovery(&d,self.epoch)
+                }else{
+                    let report=sensor.report(operation,&guard)?;
+                    super::qcom_touch::encode_report(&report,self.epoch,operation,crate::time::now_ns())
+                };
+                guard.complete_after_healthy_operation()?;Ok(bytes)
+            })();
+            if result.is_err(){sensor.poison();self.ready.quarantine();QUARANTINED.store(true,Ordering::Release);}
+            result
+        })
+    }
+
+}

@@ -1,0 +1,93 @@
+[package]
+name = "qcom-platform"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[features]
+native-api = ["dep:dross-abi", "dep:dross-rt"]
+native = ["native-api", "dross-rt/runtime"]
+
+[dependencies]
+dross-abi = { path = "../../abi", optional = true }
+dross-rt = { path = "../rt", default-features = false, optional = true }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "qcom-platform-check"
+path = "src/bin/qcom-platform-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-ufs-owner"
+path = "src/bin/qcom-ufs-owner.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-ufs-lease-check"
+path = "src/bin/qcom-ufs-lease-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-mss-start-check"
+path = "src/mss_start_check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-mss-power-check"
+path = "src/bin/qcom-mss-power-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touch-controller-check"
+path = "src/bin/qcom-touch-controller-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touch-cold-check"
+path = "src/bin/qcom-touch-cold-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touch-discovery-check"
+path = "src/bin/qcom-touch-discovery-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touch-report-check"
+path = "src/bin/qcom-touch-report-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touch-contact-check"
+path = "src/bin/qcom-touch-contact-check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "qcom-touchd"
+path = "src/bin/qcom-touchd.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Build the M2 GPU compositor, oscar-windowd-gpu, against static Honeykrisp.
+
+Builds the native C runtime, Honeykrisp (toolchain/mesa/build-asahi.py) and its native Zink tree
+(toolchain/mesa/zink/build.py) under this checkout's target/apple-m2/, then the compositor with
+toolchain/build.py. The Mesa builds reuse their trees; their records go to --evidence, a new directory
+outside target/ (default results/hallow-gpu/<UTC time>). Prints the compositor's path last.
+"""
+import argparse
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+DROSS = HERE.parents[1]
+ROOT = DROSS.parent
+
+
+def run(command, env=None):
+    print('+', ' '.join(map(str, command)), flush=True)
+    subprocess.run([str(c) for c in command], cwd=DROSS, env=env, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence', type=Path, help='new directory outside target/ for the Mesa build records')
+    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    args = parser.parse_args()
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    evidence = (args.evidence or ROOT / 'results/hallow-gpu' / stamp).resolve()
+    if evidence.is_relative_to(ROOT / 'target') or evidence.exists():
+        parser.error('--evidence must be a new directory outside target/')
+    evidence.mkdir(parents=True)
+    build = DROSS / 'toolchain/build.py'
+    sdk = DROSS / 'toolchain/target'
+    run(['python3', build, '--arch', 'aarch64', DROSS / 'toolchain/c-runtime/Cargo.toml'])
+    runtime = sdk / 'build/aarch64-unknown-dross/release/libdross_c_runtime.a'
+    mesa = ROOT / 'target/apple-m2/mesa-integration'
+    zink = ROOT / 'target/apple-m2/native-zink'
+    run(['python3', DROSS / 'toolchain/mesa/build-asahi.py', '--build-root', mesa, '--runtime-archive', runtime,
+         '--out', evidence / 'asahi', '--jobs', str(args.jobs)])
+    run(['python3', DROSS / 'toolchain/mesa/zink/build.py', '--mesa-root', mesa,
+         '--mesa-record', evidence / 'asahi/build.json', '--build-root', zink, '--out', evidence / 'zink',
+         '--jobs', str(args.jobs)])
+    env = dict(os.environ, DROSS_AGX_MESA_ROOT=str(mesa), DROSS_HONEYKRISP_ROOT=str(zink),
+               DROSS_HONEYKRISP_RECORD=str(evidence / 'zink/build.json'))
+    run(['python3', build, '--arch', 'aarch64', HERE / 'Cargo.toml', '--bin', 'oscar-windowd-gpu'], env)
+    print(sdk / 'build/aarch64-unknown-dross/release/oscar-windowd-gpu')
+
+
+if __name__ == '__main__':
+    main()

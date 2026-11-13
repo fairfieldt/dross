@@ -1,0 +1,228 @@
+{
+ "r11": {
+  "commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+  "files": [
+   {
+    "path": "asoc/codecs/max/max98927.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/codecs/max/max98927.c",
+    "sha256": "95a508f601be459649aecf484e197cc8122a0554ebad45be3a845496ad2f3e09",
+    "bytes": 71240
+   },
+   {
+    "path": "asoc/codecs/max/max98927.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/codecs/max/max98927.h",
+    "sha256": "fe54d44a88faeeb2682e73f921c0079801a012ab4c7a5852d6625eb3db61c56d",
+    "bytes": 68922
+   },
+   {
+    "path": "asoc/sdm845.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/sdm845.c",
+    "sha256": "a15fba3a0f2b2a895ef77525291ff225bf71008853386dbdddf12e3c881574fa",
+    "bytes": 225402
+   },
+   {
+    "path": "dsp/q6afe.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6afe.c",
+    "sha256": "c272a4589609307c76bb8e05753ca2a1e20536f5b0ae94f76fbefe2523a792fb",
+    "bytes": 231347
+   },
+   {
+    "path": "include/dsp/apr_audio-v2.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/apr_audio-v2.h",
+    "sha256": "e85fdd49947608f1279f849ed34c68dad49620044aa6f48ae88c9f6b45f5ef2e",
+    "bytes": 341920
+   },
+   {
+    "path": "include/dsp/q6afe-v2.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/q6afe-v2.h",
+    "sha256": "d62c8ee005212a53af9c32f1f9c499af544f33c30cb5bd0ae36b119b579439a2",
+    "bytes": 12802
+   },
+   {
+    "path": "include/ipc/apr.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/ipc/apr.h",
+    "sha256": "6802ede54f7af798cd73e33d3a435cc5f2ed50c82fc16a7c54cc59b783606802",
+    "bytes": 4895
+   },
+   {
+    "path": "ipc/apr.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/ipc/apr.c",
+    "sha256": "4f0e7e6003051ccbb243b932c4213db0c8a7caab546dcd5f093948e19b80acad",
+    "bytes": 27571
+   },
+   {
+    "path": "asoc/msm-dai-q6-v2.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/msm-dai-q6-v2.c",
+    "bytes": 276102,
+    "sha256": "131f964f8108a3d6dbc41f3bee7e9ca039440b1dd119f8dfa5eb3dcf0c41681d"
+   },
+   {
+    "path": "include/dsp/q6core.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/q6core.h",
+    "bytes": 5565,
+    "sha256": "18168db23ca93b597912b85083ac78a0a7f74a5f69d5a1758b424a7f35a710cc"
+   },
+   {
+    "path": "dsp/q6core.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6core.c",
+    "bytes": 33474,
+    "sha256": "1c7da4fd55b6cef13cf2352e6941a285b5ce5e51ba01dbbb6afacd18573e75d3"
+   },
+   {
+    "path": "dsp/q6asm.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6asm.c",
+    "sha256": "c7886a09955e4494b3a5a20abf7c394327f118b520438607a8ad71b7dc1f8fc9",
+    "bytes": 273223
+   },
+   {
+    "path": "dsp/q6adm.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6adm.c",
+    "sha256": "7e9da345d33786cf23ee8067e70dfe116c6aa55c2f4e69cf0dd7a298c4a51d37",
+    "bytes": 156211
+   },
+   {
+    "path": "dsp/msm_audio_ion.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/msm_audio_ion.c",
+    "sha256": "78addcba1f455757c03745d691da820c0328e836244d45852392d989df858ec2",
+    "bytes": 24770
+   }
+  ]
+ },
+ "linux": {
+  "commit": "adc218676eef25575469234709c2d87185ca223a",
+  "files": [
+   {
+    "path": "sound/soc/codecs/max98927.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/codecs/max98927.c",
+    "sha256": "0e2ad98f9ba5da8b4630d644d74900f8e410d3a471dffe029f30a034c722cdbe"
+   },
+   {
+    "path": "sound/soc/codecs/max98927.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/codecs/max98927.h",
+    "sha256": "d7ae25d37d86f20249dccc669df34dba5bfac7a672301cd18d1d7ad294459db7"
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6afe.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6afe.c",
+    "sha256": "6c13f197deea0dde62a055427741b492d4a25297342d7ad0372317b12af041b6"
+   },
+   {
+    "path": "include/linux/soc/qcom/apr.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/soc/qcom/apr.h",
+    "sha256": "79a8f8408031a1503e10605f7b0007e651fa926ce0fcc95e9735de3b9fa462cf"
+   },
+   {
+    "path": "drivers/base/regmap/regmap-i2c.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/base/regmap/regmap-i2c.c",
+    "sha256": "6900f436ba20cd39d8413a25e86bb4d925d09aebe6647af9b998883d0a90f4b1"
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6core.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6core.c",
+    "bytes": 8593,
+    "sha256": "b3717216aeedb78e5440b1790c47baf13920e24cbbe9ec6824ba3190d9be0e93"
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6asm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6asm.c",
+    "sha256": "dd3c780c093509b3c0965b1caef79e13b6e0c72a776f40929cb7f5446571abb0",
+    "bytes": 43429
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6adm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6adm.c",
+    "sha256": "b963f52010352bccb40d752108af82b2f8f58dad9d5ff181aee43cc83ede8eed",
+    "bytes": 15302
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6adm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6adm.h",
+    "sha256": "772259a6a47d0ee2b038208d93f9ba78632f1fc8a7d22a01434ae22752634950",
+    "bytes": 818
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6routing.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6routing.c",
+    "sha256": "29509fa35d7376cdb1986074a2440b2b5dcbab1e422f22c18df2accd7bddf8ec",
+    "bytes": 47048
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6asm-dai.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6asm-dai.c",
+    "sha256": "6d7de731eaf0b496075f8d695d122c4a72c013843b0390b2420ed92dfdb1611a",
+    "bytes": 37513
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6afe-dai.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6afe-dai.c",
+    "sha256": "6e3e33a3d0084fd3d994f7021c9d8b2579bbbe0496b0c65dbf4f34efb0fe6299",
+    "bytes": 34150
+   },
+   {
+    "path": "sound/soc/qcom/qdsp6/q6dsp-common.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6dsp-common.c",
+    "sha256": "6690240cd1d4dab753fcf7fcc6cc5cbcd4fb2920784440ce779d0468ec09e0d0",
+    "bytes": 2161
+   },
+   {
+    "path": "sound/soc/qcom/sdm845.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/sdm845.c",
+    "sha256": "1bf71a726ceeb27786da2d2cfbb9c11cc5d1d1c5f9b49ad8a2fcc267664fd5e9",
+    "bytes": 17288
+   },
+   {
+    "path": "arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "sha256": "e7af1c639d7548cb03a728aa85367a68c4964f18ef1d9ad39f91c5090dac8457",
+    "bytes": 151194
+   },
+   {
+    "path": "arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi",
+    "sha256": "56dd669ee89d28aa6da8366313836402368b7b8cc9dc5737728847d7a23ebff2",
+    "bytes": 17374
+   },
+   {
+    "path": "drivers/pinctrl/qcom/pinctrl-sdm845.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/pinctrl/qcom/pinctrl-sdm845.c",
+    "sha256": "aa1906ab1684635391dfb363c01765eeccee368f433de6118accdff659c05aed",
+    "bytes": 43208
+   }
+  ]
+ },
+ "platform": {
+  "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+  "files": [
+   {
+    "path": "drivers/clk/qcom/gcc-sdm845.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/clk/qcom/gcc-sdm845.c",
+    "bytes": 113149,
+    "sha256": "36b1f1c594dc66466ef253dd50679be12246cd3e5af0247b52702efdf54b46bf"
+   },
+   {
+    "path": "drivers/base/regmap/regmap-i2c.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/base/regmap/regmap-i2c.c",
+    "bytes": 7474,
+    "sha256": "7c55d66f3401471dc138e048ec45e36a53735641f3e6ca9a9f80d15370a6b7f6"
+   },
+   {
+    "path": "drivers/soc/qcom/peripheral-loader.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/peripheral-loader.c",
+    "bytes": 39725,
+    "sha256": "bb76e69c51781969553b08bb615e7b17cecec9bdee9857c06705bbc0a3391f2d"
+   },
+   {
+    "path": "drivers/soc/qcom/subsys-pil-tz.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/subsys-pil-tz.c",
+    "bytes": 31442,
+    "sha256": "b796b665e1093bad1ceb55cb4cff54376a807875689d26260eff5140f2806fa4"
+   },
+   {
+    "path": "drivers/pinctrl/qcom/pinctrl-sdm845-v2.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/pinctrl/qcom/pinctrl-sdm845-v2.c",
+    "bytes": 50878,
+    "sha256": "c3fcc8d84c04a00c67e8c4ed6284275f0750824df1c0e9d680c5aa608fa6b324"
+   }
+  ]
+ }
+}

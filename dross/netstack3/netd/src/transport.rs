@@ -15,6 +15,13 @@ impl Transport {
             Self::Loopback => false,
         }
     }
+    /// When the link next needs service without traffic.
+    pub fn deadline(&self) -> u64 {
+        match self {
+            Transport::Ethernet(nic) => nic.deadline(),
+            _ => u64::MAX,
+        }
+    }
     pub fn service(&mut self, e: &mut Engine, manager: Option<&mut crate::address::Manager>) -> Result<bool, Error> {
         match self {
             Self::Ethernet(x) => x.service(e, manager),

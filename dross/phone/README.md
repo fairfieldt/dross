@@ -1,4 +1,4 @@
-# OnePlus 6T (fajita)
+# OnePlus 6 / 6T boot tools
 
 This guide covers the physical-phone boot-image/handoff tools. For the persistent
 full desktop and system keyboard on stock QEMU virt, use
@@ -7,11 +7,43 @@ full desktop and system keyboard on stock QEMU virt, use
 
 Tools that make and check a phone boot image, and the first image to run on a phone.
 
-**Nothing here has run on a phone.** ABL's rules come from an offline read of OnePlus's 11.1.2.2 binary
-(`results/oneplus-6t/firmware/abl-findings.md`), and Qualcomm's reference source where that read doesn't reach. A pass from
-`abl_sim.py` means only that an image satisfies our reading. The stub has run only on QEMU `virt` under HVF. A physical boot would require its own reviewed acceptance plan.
+The OnePlus 6 (A6003, `enchilada`) booted the native kernel and init on
+2026-11-11 using OxygenOS 11.1.2.2 firmware. The C922 recording captured the
+console result; Android and authorized ADB returned automatically. See
+[the tested build](ENCHILADA.md) and `results/oneplus-6/boot-20261111/`.
+The 6T (`fajita`) has not been physically tested by this task. ABL simulation
+checks image layout, not hardware operation.
 
-**Dross needs the 11.1.2.2 ABL.** 10.3.12 writes no `rng-seed`, and dross refuses to boot without one.
+`build_enchilada.py` also builds for the 6T: give it the mainline fajita tree
+as `--mainline-dtb` and the same stock v2.1 tree, which both phones' 11.1.2.2
+`boot.img` append. The mainline tree names the board; the output is
+`dross-fajita.img`. Only the scanout height (2340) and, in the kernel, the
+6T DTBO's QUSB2 tuning differ. Inputs and the board comparison are in
+`results/oneplus-6t/port-20261112/`.
+
+## Host setup (Pinkerton)
+
+Build on Pinkerton and use its USB connection to the phone. On macOS:
+
+```sh
+brew install --cask android-platform-tools
+rustup target add aarch64-unknown-none aarch64-unknown-none-softfloat
+adb version
+fastboot --version
+adb devices -l
+```
+
+On the phone, enable Developer options by tapping **Build number** seven times
+in **Settings → About phone**. Enable **USB debugging** under
+**Settings → System → Developer options**, unlock the screen, and accept the
+computer's debugging prompt. Select the phone explicitly with `adb -s SERIAL`
+when collecting its model, firmware, slot, and battery state. An empty ADB list
+with the phone visible in USB inventory means the debugging connection is not
+ready; `unauthorized` means the phone still needs to approve the computer.
+
+The build and test commands below need no bootloader changes. QEMU tests need
+`qemu-system-aarch64` with HVF. Complete the first-contact checks before sending
+an image to the phone. Unlocking erases user data; host setup does not require it.
 
 ## Build and test
 
@@ -51,7 +83,8 @@ python3 phone/abl_sim.py target/boot.img target/loaded --ram-gib 8
 ```
 
 A rejection names ABL's function and reason, and says whether the phone would report it over fastboot or just disconnect. It
-assumes an unlocked phone on the 11.1.2.2 ABL with `dtbo` erased on the active slot.
+models the unlocked 11.1.2.2 ABL. The tested enchilada image preserves stock
+DTB IDs and phandles so the installed stock DTBO applies without erasing it.
 
 The kernel always enters at `0x80080000`, and ABL never reads `text_offset`. The DTB and ramdisk move with the ramdisk's size:
 
@@ -100,7 +133,7 @@ Use `run.py` for fastboot on a test unit:
 
 ```sh
 python3 phone/run.py boot target/boot.img
-python3 phone/run.py fastboot erase dtbo_b
+python3 phone/run.py fastboot getvar current-slot
 ```
 
 `boot` checks the image with `abl_sim.py`, then treats the `fastboot boot` as the whole session. If it fails, it issues
@@ -113,6 +146,15 @@ only a key reset gets the phone back. `fastboot` passes commands on, and denies 
 ```sh
 phone/stub/build.sh    # target/phone-stub.Image
 ```
+
+For the OnePlus 6 (enchilada), use `phone/stub/build.sh enchilada`, which writes
+`target/phone-stub-enchilada.Image` with a 1080×2280 framebuffer instead of the
+6T's 1080×2340. Test that variant with
+`DROSS_PHONE_BOARD=enchilada python3 phone/test_stub.py`. Both variants use
+`0x9d400000` and a 4320-byte stride; verify those against the handset before
+booting. Selecting the stub geometry does not adapt the 6T device tree or prove
+that the 6T firmware assumptions hold on the OnePlus 6. Use an enchilada tree
+and the phone's own firmware inventory for that board.
 
 It takes no input: fill the framebuffer at `0x9d400000`, draw one line of hex, wait 10 seconds, and issue PSCI `SYSTEM_RESET`
 with `smc`. The image contains no `hvc`. It runs at EL1 with the MMU off, from any 4 KiB-aligned address.
@@ -128,7 +170,9 @@ a kernel that doesn't start DPU, since Linux turns autorefresh off on takeover. 
 
 ## First contact
 
-Steps come from the proposal in `results/oneplus-6t/reports/`, as changed by the ABL findings. Exit criteria decide when to move on.
+The tested OnePlus 6 path is [ENCHILADA.md](ENCHILADA.md). The phases below
+describe the earlier 6T proposal in `results/oneplus-6t/reports/`; hardware
+acceptance must use the connected handset's actual board and firmware.
 
 ### Phase 3: read the phone, with no dross code
 
@@ -136,9 +180,10 @@ Steps come from the proposal in `results/oneplus-6t/reports/`, as changed by the
 2. Unlock. Put both slots on OxygenOS 11.1.2.2. Record the exact firmware build. After an MSM restore, whose newest archived
    package is Android 10, apply the 11.1.2.2 OTA before any test that depends on ABL.
 3. Back up `persist`, `modemst1`, `modemst2` and the stock images. Hash them and keep them off the phone.
-4. Show the reset key combination and EDL entry once each. The fastboot key is Vol Up + Vol Down + Power, read from the binary
-   and still to confirm. Vol Up + Power is excluded on this phone.
-5. Leave slot a stock: `fastboot erase dtbo_b`, then `fastboot set_active b`. ABL otherwise applies the stock overlay.
+4. Use authorized `adb reboot bootloader` for software control. A failed test
+   needs a verified recovery route before another image is sent.
+5. Preserve the installed DTBO and active slot for the native enchilada path.
+   Its adapted stock DTB preserves the IDs and phandles required by the overlay.
 6. Run `fastboot oem off-mode-charge 0`, so plugging in USB should no longer boot `boot_b`. Unverified on a phone.
 7. Boot mainline Linux with `fastboot boot`, using `clk_ignore_unused`. Read `/sys/firmware/fdt`, `dmesg`, `/proc/iomem`, the
    partitions, GIC and SMMU IDs, clock state and `FIFO_IF_DISABLE`. Stay off the forbidden pages: `0x03500000-0x03503fff`,
@@ -181,7 +226,8 @@ From the proposal's "Rules from the first boot" and the ABL findings. They hold 
 - Never run `fastboot oem lock` or `flashing lock` with non-stock images. It leaves a RED state that blocks flashing and
   `fastboot boot`, and recovery means EDL.
 - Never run `oem select-display-panel`.
-- Never use T-Mobile or OnePlus 6 files on this phone. Never downgrade boot firmware.
+- Use firmware for the verified board: `enchilada` for OnePlus 6, `fajita` for
+  OnePlus 6T. Never cross-flash board/carrier firmware or downgrade boot firmware.
 - Never sweep registers, in dross or in debug dumps.
 - Never issue `hvc`. It goes to QHEE with unknown effect.
 - Never reset the SMMU. Keep SMRs already valid, so the display keeps scanning.

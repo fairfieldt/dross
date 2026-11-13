@@ -8,12 +8,14 @@ pub mod client;
 pub mod coordinator;
 pub mod events;
 pub mod lid;
+pub mod participant;
 pub mod platform;
 pub mod provider;
 pub mod restart;
 pub mod service;
 pub mod smc;
 pub mod supervisor;
+pub mod suspend;
 pub mod system;
 pub mod wire;
 

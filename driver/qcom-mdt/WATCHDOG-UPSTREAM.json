@@ -1,0 +1,58 @@
+[
+  {
+    "owner": "oneplus",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "drivers/soc/qcom/watchdog_v2.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/watchdog_v2.c",
+    "bytes": 24863,
+    "sha256": "133e8e2114389e21f8683cf50e180dd670b8128b59087dd0d38332e49fc8ab2c"
+  },
+  {
+    "owner": "oneplus",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "drivers/power/reset/msm-poweroff.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/power/reset/msm-poweroff.c",
+    "bytes": 19640,
+    "sha256": "18fa1f3c1d6acb2c83fb47a9b8af4815a1ffe5557f15703d76f6a047d424e755"
+  },
+  {
+    "owner": "linux",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "path": "drivers/watchdog/qcom-wdt.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/watchdog/qcom-wdt.c",
+    "bytes": 8095,
+    "sha256": "5eca11e51e086afd8f49199cf0ad1b53cd1f4659caad38ba3ceec9a84013e8fb"
+  },
+  {
+    "owner": "linux",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "path": "drivers/power/reset/msm-poweroff.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/power/reset/msm-poweroff.c",
+    "bytes": 1328,
+    "sha256": "6c53278192f5b1f9e3e29bca8d4aa713b3f9dc3b555ee772d2074ce3606c6e3e"
+  },
+  {
+    "owner": "linux",
+    "commit": "adc218676eef25575469234709c2d87185ca223a",
+    "path": "drivers/firmware/qcom/qcom_scm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.c",
+    "bytes": 53938,
+    "sha256": "8f1fbf64363590ea3c55b5bf4267a301792948473df9d837f4efa0206b9a5001"
+  },
+  {
+    "owner": "oneplus",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "drivers/soc/qcom/scm.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/scm.c",
+    "bytes": 31536,
+    "sha256": "fd2821c9aa9278b361c60d910a4801b797786755e954e930b93685c14266f624"
+  },
+  {
+    "owner": "oneplus",
+    "commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+    "path": "include/soc/qcom/scm.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/scm.h",
+    "bytes": 6029,
+    "sha256": "e23a229ce05984e8d01a3bc575524d810424dbd4c4a484c6c2b5010974b62b63"
+  }
+]

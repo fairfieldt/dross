@@ -1,0 +1,54 @@
+[
+  {
+    "path": "drivers/soc/qcom/subsys-pil-tz.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/subsys-pil-tz.c",
+    "bytes": 31442,
+    "sha256": "b796b665e1093bad1ceb55cb4cff54376a807875689d26260eff5140f2806fa4"
+  },
+  {
+    "path": "drivers/soc/qcom/peripheral-loader.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/peripheral-loader.c",
+    "bytes": 39725,
+    "sha256": "bb76e69c51781969553b08bb615e7b17cecec9bdee9857c06705bbc0a3391f2d"
+  },
+  {
+    "path": "include/soc/qcom/scm.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/scm.h",
+    "bytes": 6029,
+    "sha256": "e23a229ce05984e8d01a3bc575524d810424dbd4c4a484c6c2b5010974b62b63"
+  },
+  {
+    "path": "drivers/soc/qcom/scm.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/scm.c",
+    "bytes": 31536,
+    "sha256": "fd2821c9aa9278b361c60d910a4801b797786755e954e930b93685c14266f624"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.c",
+    "bytes": 53938,
+    "sha256": "8f1fbf64363590ea3c55b5bf4267a301792948473df9d837f4efa0206b9a5001",
+    "flavor": "linux"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.h",
+    "bytes": 4977,
+    "sha256": "d9cc584a5ff50cf8701a7775ad0f2e94f1b46683d0549e8871847c9122394881",
+    "flavor": "linux"
+  },
+  {
+    "path": "drivers/soc/qcom/mdt_loader.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/mdt_loader.c",
+    "bytes": 12182,
+    "sha256": "ea79424add96b68c81ab9dfbde64ffac3ea5089a17259ba980c896f5d5e441ed",
+    "flavor": "linux"
+  },
+  {
+    "path": "drivers/gpu/drm/msm/adreno/adreno_gpu.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/gpu/drm/msm/adreno/adreno_gpu.c",
+    "bytes": 29592,
+    "sha256": "e6b5203fb56358d22542197bd251c1513dc2b2f1ae8aaf3f9d9fca129f6f00b7",
+    "flavor": "linux"
+  }
+]

@@ -7,6 +7,7 @@ changed. The phone's image has no hvc in it, and runs unchanged under virtualiza
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import socket
@@ -20,12 +21,15 @@ import abl_sim
 from mkboot import build
 
 HERE = Path(__file__).parent
-IMAGE = HERE.parent / 'target/phone-stub.Image'
+BOARD = os.environ.get('DROSS_PHONE_BOARD', 'fajita')
+if BOARD not in ('fajita', 'enchilada'):
+    raise ValueError('DROSS_PHONE_BOARD must be fajita or enchilada')
+IMAGE = HERE.parent / ('target/phone-stub-enchilada.Image' if BOARD == 'enchilada' else 'target/phone-stub.Image')
 DTB = (HERE / 'fixtures/sdm845-oneplus-fajita-dross.dtb').read_bytes()
 QEMU = shutil.which('qemu-system-aarch64')
-FRAMEBUFFER, WIDTH, HEIGHT, STRIDE = 0x9d400000, 1080, 2340, 4320
+FRAMEBUFFER, WIDTH, HEIGHT, STRIDE = 0x9d400000, 1080, 2280 if BOARD == 'enchilada' else 2340, 4320
 SIZE = HEIGHT * STRIDE
-SCALE, CELL, LEFT, TOP = 5, 30, 75, 1152
+SCALE, CELL, LEFT, TOP = 5, 30, 75, (HEIGHT - 35) // 2
 BACKGROUND, FAULT, NO_RESET = struct.pack('<I', 0xff006080), struct.pack('<I', 0xffa00000), struct.pack('<I', 0xffa000a0)
 TEXT = struct.pack('<I', 0xffffffff)
 SMC, HVC = 0xd4000003, 0xd4000002
@@ -202,7 +206,7 @@ def hold_run(directory, name, image, addr, background, hold=DELAY + 2):
 class StubOnQemuTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run([HERE / 'stub/build.sh'], check=True, capture_output=True)
+        subprocess.run([HERE / 'stub/build.sh', BOARD], check=True, capture_output=True)
         cls.phone = IMAGE.read_bytes()
         cls.virt = hvc_copy(cls.phone)
         faulting = bytearray(cls.virt)

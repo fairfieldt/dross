@@ -222,6 +222,11 @@ impl Client {
     pub fn is_retired(&self) -> bool {
         self.endpoint.is_none()
     }
+    /// The view itself, to hand to another program, which then is its one reader. Only for a view that has made
+    /// no request, as one fresh from `delegate`: the next reader's request IDs start again. None once retired.
+    pub fn into_endpoint(self) -> Option<OwnedHandle> {
+        self.endpoint
+    }
     /// One in-flight request, one reader. A reply timeout or malformed reply
     /// retires this local endpoint; reconnect requires a separately supplied view.
     /// Attachment arguments are consumed on every path, including pre-send
@@ -402,6 +407,18 @@ pub struct Server {
     next: u64,
     notification: OwnedHandle,
     handoff: Duration,
+    /// Where refused registrations are reported (init's end, `events` in the seed), besides the log.
+    events: Option<OwnedHandle>,
+}
+/// What the broker sends on `events` when it refuses a provider: this prefix, the name, a space and the reason.
+pub const REFUSED_PROVIDER: &str = "refused-provider ";
+fn refusal(e: ProtocolError) -> &'static str {
+    match e {
+        ProtocolError::Allocation => "out of memory",
+        ProtocolError::Limit => "identifier space exhausted",
+        ProtocolError::WrongProtocol => "endpoint could not be bound",
+        _ => "malformed registration",
+    }
 }
 impl Server {
     pub fn new() -> Result<Self, Error> {
@@ -413,6 +430,7 @@ impl Server {
             next: 1,
             notification,
             handoff: Duration::from_secs(2),
+            events: None,
         })
     }
     fn id(&mut self) -> Result<u64, ProtocolError> {
@@ -455,7 +473,21 @@ impl Server {
         });
         Ok(())
     }
+    /// Registers (or replaces) a provider. A refusal is logged and reported on `events`.
     pub fn add_provider(
+        &mut self,
+        name: &str,
+        protocol: u32,
+        rights: u32,
+        endpoint: OwnedHandle,
+    ) -> Result<(), ProtocolError> {
+        let result = self.try_add_provider(name, protocol, rights, endpoint);
+        if let Err(e) = result {
+            self.report_refusal(name, e);
+        }
+        result
+    }
+    fn try_add_provider(
         &mut self,
         name: &str,
         protocol: u32,
@@ -466,10 +498,9 @@ impl Server {
             return Err(ProtocolError::Malformed);
         }
         self.bind(&endpoint)?;
+        // Registration is an admin capability, so the table has no fixed size: it grows with the graph's
+        // providers, bounded by memory (a failed reservation refuses this one registration).
         let index = self.providers.iter().position(|p| p.name == name);
-        if index.is_none() && self.providers.len() >= MAX_PROVIDERS {
-            return Err(ProtocolError::Limit);
-        }
         let new_name = copy_name(name)?;
         if index.is_none() {
             self.providers.try_reserve(1).map_err(allocation)?;
@@ -530,6 +561,8 @@ impl Server {
                 key.push_str(n);
                 let r = decode_rules(b.value(&key).ok_or(ProtocolError::Missing)?)?;
                 s.add_view(cap.handle, r, false)?;
+            } else if name == "events" {
+                s.events = Some(cap.handle);
             } else if name.starts_with("admin/") {
                 if cap.protocol != PROTOCOL_DIRECTORY {
                     return Err(ProtocolError::WrongProtocol);
@@ -543,6 +576,15 @@ impl Server {
             return Err(ProtocolError::Missing);
         }
         Ok(s)
+    }
+    /// A refused registration leaves clients of that name Unavailable: say so in the log, and tell init.
+    fn report_refusal(&self, name: &str, e: ProtocolError) {
+        let reason = refusal(e);
+        sys::log(&alloc::format!("broker: refused provider {name}: {reason} ({} registered)", self.providers.len()));
+        if let Some(events) = &self.events {
+            let text = alloc::format!("{REFUSED_PROVIDER}{name} {reason}");
+            let _ = sys::channel_write(events.as_handle().as_raw(), text.as_bytes(), &[]);
+        }
     }
     fn queue(&mut self, view: u64, message: Message) {
         if let Some(v) = self.views.iter_mut().find(|v| v.id == view) {

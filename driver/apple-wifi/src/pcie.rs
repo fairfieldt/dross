@@ -32,6 +32,10 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// Route the function's MSI, as brcmf_pcie_request_irq does after the
+    /// rings are set up and before host-ready; the firmware traps if MSI is
+    /// switched on once it is running. Without an interrupt, the owner polls.
+    fn enable_msi(&mut self) {}
     /// Announce the next step before touching the chip. A native owner may
     /// pause here so an external log reader records the step first.
     fn step(&mut self, what: &str) {
@@ -175,7 +179,12 @@ pub const C_SET_INFRA: u32 = 20;
 pub const C_SET_AUTH: u32 = 22;
 pub const C_SET_SSID: u32 = 26;
 pub const C_GET_REVINFO: u32 = 98;
+pub const C_GET_PM: u32 = 85;
 pub const C_SET_PM: u32 = 86;
+/// BRCMF_C_SET_PM modes.
+pub const PM_OFF: u32 = 0;
+pub const PM_MAX: u32 = 1;
+pub const PM_FAST: u32 = 2;
 pub const C_SET_WSEC: u32 = 134;
 pub const C_SET_WPA_AUTH: u32 = 165;
 pub const C_SET_SCAN_CHANNEL_TIME: u32 = 185;
@@ -545,7 +554,8 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     device.console();
     device.init_rings()?;
     device.post_buffers()?;
-    // brcmf_pcie_preinit: interrupt mask and host ready.
+    // brcmf_pcie_request_irq, then brcmf_pcie_preinit: interrupt mask and host ready.
+    device.bus.enable_msi();
     device.pcie_write(MAILBOXMASK, INT_D2H_DB_64);
     if device.flags & SHARED_HOSTRDY_DB1 != 0 {
         let reg = if device.dar { H2D_MAILBOX_1_64 } else { H2D_MAILBOX_1 };
@@ -774,6 +784,16 @@ impl<B: Bus> Device<B> {
         Ok(())
     }
 
+    /// Clear doorbell status before draining the rings, so that a doorbell
+    /// rung while they drain interrupts again. Returns the bits seen.
+    pub fn acknowledge_interrupt(&mut self) -> u32 {
+        let status = self.bus.reg_read32(PCIE_ENUM + MAILBOXINT);
+        if status != 0 && status != u32::MAX {
+            self.pcie_write(MAILBOXINT, status);
+        }
+        status
+    }
+
     /// Drain all completion rings once. Returns the number of items handled.
     pub fn poll(&mut self) -> Result<usize> {
         let mut handled = 0;
@@ -964,6 +984,20 @@ impl<B: Bus> Device<B> {
     }
     pub fn set_int(&mut self, command: u32, value: u32) -> Result<()> {
         self.ioctl(0, command, &value.to_le_bytes(), 0).map(|_| ())
+    }
+    /// brcmf_cfg80211_set_power_mgmt: PM_FAST (the radio sleeps between
+    /// beacons and wakes for traffic, returning to sleep after
+    /// `pm2_sleep_ret`, which brcmfmac caps at 2 s) or PM_OFF (always awake).
+    pub fn set_power_save(&mut self, on: bool) -> Result<()> {
+        self.set_int(C_SET_PM, if on { PM_FAST } else { PM_OFF })?;
+        if on {
+            self.set_var("pm2_sleep_ret", &2000u32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    pub fn power_mode(&mut self) -> Result<u32> {
+        let v = self.ioctl(0, C_GET_PM, &[0; 4], 4)?;
+        Ok(u32::from_le_bytes(v.get(..4).ok_or(Error::Truncated)?.try_into().unwrap()))
     }
     pub fn get_var_u32(&mut self, name: &str) -> Result<u32> {
         let v = self.get_var(name, &[], 4)?;

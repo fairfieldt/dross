@@ -7,13 +7,17 @@ enum Event {
     Pcie,
     Assert,
     Radio,
+    RadioOff,
     Deassert,
     Write(Action),
     Read(Register),
 }
 struct Model {
     now: u64,
-    words: [u32; 10],
+    words: [u32; 11],
+    /// Power cycle: the link bit keeps the old link; LTSSM starts that do not train.
+    stale_link: bool,
+    missed_starts: usize,
     routes: [u32; RID2SID_ENTRIES],
     gpio: GpioState,
     radio: RadioState,
@@ -37,7 +41,7 @@ struct Model {
 }
 impl Model {
     fn new() -> Self {
-        let mut words = [0; 10];
+        let mut words = [0; 11];
         words[Register::AppClock as usize] = 0x100101;
         words[Register::Status as usize] = 1;
         words[Register::Reset as usize] = 1;
@@ -45,6 +49,8 @@ impl Model {
         Self {
             now: 1,
             words,
+            stale_link: false,
+            missed_starts: 0,
             routes: [0; RID2SID_ENTRIES],
             gpio: GpioState {
                 bank_active_stable: true,
@@ -130,6 +136,8 @@ impl Hardware for Model {
         }
         if self.now >= self.link {
             self.words[Register::LinkStatus as usize] = 1;
+            self.words[Register::Interrupts as usize] |= LINK_UP_EVENT;
+            self.link = u64::MAX;
         }
         Ok(self.words[r as usize])
     }
@@ -149,7 +157,19 @@ impl Hardware for Model {
         match a {
             Action::RequestRef0 => self.ack0 = self.now.saturating_add(self.ack_delay),
             Action::RequestRef1 => self.ack1 = self.now.saturating_add(self.ack_delay),
+            Action::StartLtssm if self.missed_starts > 0 => self.missed_starts -= 1,
             Action::StartLtssm => self.link = self.now.saturating_add(self.link_delay),
+            Action::StopLtssm => {
+                self.link = u64::MAX;
+                if self.words[Register::LinkStatus as usize] & 1 != 0 {
+                    self.words[Register::Interrupts as usize] |= 1 << 14;
+                }
+                if !self.stale_link {
+                    self.words[Register::LinkStatus as usize] = 0;
+                }
+            }
+            // Write one to clear.
+            Action::ClearLinkEvents => self.words[r] = 0,
             _ => (),
         }
         // A failed store is injected after its possible effect, not before it.
@@ -196,6 +216,13 @@ impl Hardware for Model {
         if self.regress_radio {
             self.now = self.now.saturating_sub(1);
         }
+        self.check()?;
+        Ok(self.radio)
+    }
+    fn ensure_radio_off(&mut self, _: u64) -> Result<RadioState, Fault> {
+        assert!(self.gpio.asserted && self.words[Register::Ltssm as usize] == 0);
+        self.event(Event::RadioOff);
+        self.radio.high = false;
         self.check()?;
         Ok(self.radio)
     }
@@ -670,3 +697,79 @@ fn action_readbacks_validate_known_controls_without_assuming_status_stability() 
 mod bars;
 #[path = "bus_tests.rs"]
 mod bus;
+
+#[test]
+fn power_cycles_repeat_after_bring_up_with_cold_reset_timing() {
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    for _ in 0..3 {
+        let first = model.events.len();
+        let deadline = model.now + MAX_RUN_NS;
+        let mut off = Engine::new(&mut model);
+        off.power_off(deadline).unwrap();
+        assert_eq!(off.power_off(deadline).unwrap_err().fault, Fault::Reused);
+        let deadline = model.now + MAX_RUN_NS;
+        let took = Engine::new(&mut model).relink(deadline).unwrap();
+        assert!(took >= RESET_HOLD_NS + CONFIG_WAIT_NS + model.link_delay);
+        let cycle: Vec<_> = model.events[first..].iter().filter(|(_, e)| !matches!(e, Event::Read(_))).copied().collect();
+        let kinds: Vec<_> = cycle.iter().map(|(_, e)| *e).collect();
+        assert_eq!(kinds, [
+            Event::Assert,
+            Event::Write(Action::StopLtssm),
+            Event::RadioOff,
+            Event::Radio,
+            Event::Deassert,
+            Event::Write(Action::StopLtssm),
+            Event::Write(Action::ClearLinkEvents),
+            Event::Write(Action::StartLtssm),
+            Event::Write(Action::ClearLinkEvents),
+        ]);
+        let at = |event| cycle.iter().find(|(_, value)| *value == event).unwrap().0;
+        assert!(at(Event::Deassert) - at(Event::Radio) >= RESET_HOLD_NS);
+        assert!(at(Event::Write(Action::StartLtssm)) - at(Event::Deassert) >= CONFIG_WAIT_NS);
+        // The functions get 100 ms after the link-up event.
+        assert!(model.now - at(Event::Write(Action::StartLtssm)) >= model.link_delay + CONFIG_WAIT_NS);
+        assert!(model.radio.high && !model.gpio.asserted);
+        assert_eq!(model.words[Register::LinkStatus as usize] & 5, 1);
+        // PORT_PERST_OFF stays set: the root complex keeps its configuration.
+        assert_eq!(model.words[Register::Reset as usize] & 1, 1);
+    }
+}
+
+#[test]
+fn relink_refuses_without_the_endpoint_held_in_reset() {
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    let before = model.events.len();
+    let deadline = model.now + MAX_RUN_NS;
+    let failure = Engine::new(&mut model).relink(deadline).unwrap_err();
+    assert_eq!(failure.fault, Fault::Reset);
+    assert!(!model.events[before..].iter().any(|(_, e)| matches!(e, Event::Radio | Event::Write(_))));
+}
+
+fn model_deadline() -> u64 {
+    MAX_RUN_NS
+}
+
+#[test]
+fn relink_waits_for_a_fresh_link_up_event_not_the_stale_link_bit() {
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    model.stale_link = true;
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).power_off(deadline).unwrap();
+    assert_eq!(model.words[Register::LinkStatus as usize] & 1, 1, "stale link bit");
+    // The first start after power-on does not train; the second does.
+    model.missed_starts = 1;
+    let deadline = model.now + MAX_RUN_NS;
+    let took = Engine::new(&mut model).relink(deadline).unwrap();
+    assert!(took >= LINK_NS + model.link_delay);
+    assert_eq!(model.actions().iter().rev().filter(|a| **a == Action::StartLtssm).take(2).count(), 2);
+    // Never trains: refused, with the rail still on and nothing else touched.
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).power_off(deadline).unwrap();
+    model.missed_starts = 99;
+    let deadline = model.now + MAX_RUN_NS;
+    let failure = Engine::new(&mut model).relink(deadline).unwrap_err();
+    assert!(matches!(failure.fault, Fault::LiveLink | Fault::Deadline));
+}

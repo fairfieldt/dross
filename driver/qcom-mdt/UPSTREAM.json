@@ -1,0 +1,44 @@
+[
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.c",
+    "bytes": 53938,
+    "sha256": "8f1fbf64363590ea3c55b5bf4267a301792948473df9d837f4efa0206b9a5001"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm-smc.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm-smc.c",
+    "bytes": 5356,
+    "sha256": "e9121b279b3813b8ca3e0ac27fdcbe367b1e12cbfcbf39d75c754d3bc88f8c45"
+  },
+  {
+    "path": "drivers/firmware/qcom/qcom_scm.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/firmware/qcom/qcom_scm.h",
+    "bytes": 4977,
+    "sha256": "d9cc584a5ff50cf8701a7775ad0f2e94f1b46683d0549e8871847c9122394881"
+  },
+  {
+    "path": "drivers/soc/qcom/mdt_loader.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/mdt_loader.c",
+    "bytes": 12182,
+    "sha256": "ea79424add96b68c81ab9dfbde64ffac3ea5089a17259ba980c896f5d5e441ed"
+  },
+  {
+    "path": "include/linux/arm-smccc.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/arm-smccc.h",
+    "bytes": 21198,
+    "sha256": "8500376dc10940cd9b0e645971591db995b8f806b36e92e770b791edec8048da"
+  },
+  {
+    "path": "include/linux/soc/qcom/mdt_loader.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/include/linux/soc/qcom/mdt_loader.h",
+    "bytes": 2179,
+    "sha256": "12d1c1c8b4e420ec28af0cd8255c9d0d37d56df7bf04714a61cee99479b3a8be"
+  },
+  {
+    "path": "drivers/gpu/drm/msm/adreno/adreno_gpu.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/gpu/drm/msm/adreno/adreno_gpu.c",
+    "bytes": 29592,
+    "sha256": "e6b5203fb56358d22542197bd251c1513dc2b2f1ae8aaf3f9d9fca129f6f00b7"
+  }
+]
