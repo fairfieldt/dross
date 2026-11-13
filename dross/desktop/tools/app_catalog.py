@@ -4,6 +4,7 @@ how each program is built, and the check that an image carries exactly that.
 
     app_catalog.py apps-conf PLATFORM [--with INPUT]   the launcher list PLATFORM's image carries
     app_catalog.py check PLATFORM DIR                  check a `cargo xtask image PLATFORM` output directory
+    app_catalog.py check-log PLATFORM LOG              check what a booted launcher listed, from its serial log
     app_catalog.py table                               the inventory table, as in desktop/APPS.md
 """
 from dataclasses import dataclass, field
@@ -432,6 +433,17 @@ def check(name, modules):
     return problems
 
 
+def check_log(name, text, inputs=()):
+    """Problems with what a booted launcher listed (its `launcher: lists ...` line in a serial log), against the catalog."""
+    import re
+    lists = re.findall(r'launcher: lists ([^\r\n]*)', text)
+    if not lists:
+        return ['the log has no `launcher: lists` line']
+    want = [row[0] for row in entries(apps_conf(name, inputs))]
+    have = lists[-1].split()
+    return [] if have == want else [f'the launcher listed {" ".join(have)}; the catalog has {" ".join(want)}']
+
+
 def table():
     """The inventory: each app on each platform."""
     loaded = load()
@@ -462,12 +474,23 @@ def main():
     checking = commands.add_parser('check')
     checking.add_argument('platform')
     checking.add_argument('directory', type=Path)
+    logged = commands.add_parser('check-log')
+    logged.add_argument('platform')
+    logged.add_argument('log', type=Path)
+    logged.add_argument('--with', dest='inputs', action='append', default=[])
     commands.add_parser('table')
     args = parser.parse_args()
     if args.command == 'apps-conf':
         sys.stdout.write(apps_conf(args.platform, args.inputs).decode())
     elif args.command == 'table':
         sys.stdout.write(table())
+    elif args.command == 'check-log':
+        problems = check_log(args.platform, args.log.read_text(errors='replace'), args.inputs)
+        for problem in problems:
+            print(f'app catalog: {args.platform}: {problem}', file=sys.stderr)
+        if problems:
+            sys.exit(1)
+        print(f'app catalog: {args.platform}: the launcher listed the catalog\'s apps')
     else:
         problems = check(args.platform, image_entries(args.directory))
         for problem in problems:

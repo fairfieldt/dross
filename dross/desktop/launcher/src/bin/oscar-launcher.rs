@@ -313,6 +313,8 @@ struct Desktop<'a> {
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
+    /// The commands last logged as listed, so a change in the list shows in the log once.
+    listed: String,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -523,8 +525,18 @@ impl Desktop<'_> {
             .ok()
     }
 
-    /// Finds out what can be started: the list on the disk, or else what's built in.
+    /// Finds out what can be started, and logs the list when it changes.
     fn refresh(&mut self) {
+        self.load();
+        let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
+        if listed != self.listed {
+            println!("launcher: lists {listed}");
+            self.listed = listed;
+        }
+    }
+
+    /// What can be started: the image's list, the list on the disk, or else what's built in.
+    fn load(&mut self) {
         // A full image supplies its app list with the matching program modules.
         let bundled = self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
@@ -1243,6 +1255,7 @@ fn main(bootstrap: Handle) -> i32 {
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
+        listed: String::new(),
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());

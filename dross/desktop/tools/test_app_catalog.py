@@ -162,6 +162,14 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertEqual(set(ship.PROGRAMS), app_catalog.platform('indite').programs - {'oscar-browser-window'})
 
 
+class LogCheck(unittest.TestCase):
+    def test_listed_apps(self):
+        want = ' '.join(row[0] for row in app_catalog.entries(app_catalog.apps_conf('aarch64')))
+        self.assertEqual(app_catalog.check_log('aarch64', f'x\r\nlauncher: lists {want}\r\n'), [])
+        self.assertTrue(app_catalog.check_log('aarch64', 'launcher: lists terminal notepad\n'))
+        self.assertTrue(app_catalog.check_log('aarch64', 'no launcher here\n'))
+
+
 class ImageCheck(unittest.TestCase):
     def test_every_platform_passes_with_exactly_its_apps(self):
         for name in app_catalog.load()['platforms']:
