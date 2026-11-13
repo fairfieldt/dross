@@ -19,6 +19,12 @@ E2FSCK="$fsck" python3 tests/check-recovery.py "$d/format.img"
 "$sbin/dumpe2fs" -h "$d/format.img" 2>/dev/null | grep -q '^Filesystem UUID: *5427c868-97ce-40d8-8ada-0cab94b35736$' || { echo "format: UUID"; exit 1; }
 "$sbin/debugfs" -R "cat /home/note" "$d/format.img" 2>/dev/null | grep -q 'formatted by fsd' || { echo "format: file"; exit 1; }
 "$d/adapter-test" "$d/format.img" format-refuse
+# A disk that ends inside a block group (here 8.5 groups of 128 MiB, as a phone's userdata does): the last group's
+# free count must be its own blocks', or e2fsck finds "Free blocks count wrong" (fixed in ext4_mkfs.c, PROVENANCE.md).
+truncate -s 1140850688 "$d/partial.img"
+"$d/adapter-test" "$d/partial.img" format
+"$fsck" -fn "$d/partial.img" >/dev/null || { echo "format: partial last group"; exit 1; }
+rm -f "$d/partial.img"
 head -c 67108864 /dev/zero > "$d/apfs.img"
 printf NXSB | dd of="$d/apfs.img" bs=1 seek=32 conv=notrunc 2>/dev/null
 "$d/adapter-test" "$d/apfs.img" format-refuse

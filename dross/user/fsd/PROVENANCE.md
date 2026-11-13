@@ -72,6 +72,10 @@ that revision. Local changes are recorded in `patches/`:
 - `0022-mkfs-no-checksum-seed-without-checksums.patch` stops mkfs storing a metadata checksum seed on a filesystem
   it makes without metadata checksums; e2fsck otherwise asks to clear it. fsd's `oscar_format` uses this mkfs for a
   new dross partition; `tests/run-adapter.sh` checks the result with e2fsck.
+- `0023-mkfs-partial-last-group-free-count.patch` gives a partial last block group the free count of the blocks it
+  has. Upstream counted it as a whole group, so any disk that ends inside a group (a phone's userdata, 8.5 groups,
+  100 MiB) got "Free blocks count wrong" from e2fsck; lwext4's own lazy bitmap already marked the missing blocks
+  used. `tests/run-adapter.sh` formats a disk ending in a partial group and checks it with e2fsck.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
