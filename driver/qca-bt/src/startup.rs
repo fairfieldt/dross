@@ -2,9 +2,12 @@
 //!
 //! Start-up follows `qca_setup` for WCN3990 in Linux v6.12:
 //!
-//! 1. `qca_regulator_init`: 2400 baud, flow off, `0xC0` (into boot state), wait until sent,
-//!    settle; 115200 baud, flow off, `0xFC` (power on), wait until sent, 100 ms; reopen the port
-//!    with flow on (`qca_port_reopen`). Received bytes up to here are discarded.
+//! 1. `qca_regulator_init`: 2400 baud, flow off, `0xC0` (into boot state), wait until sent, flow
+//!    on, settle; 115200 baud, flow off, `0xFC` (power on), wait until sent, flow on, 100 ms;
+//!    reopen the port with flow on (`qca_port_reopen`). Received bytes up to here are discarded.
+//!    `qca_send_power_pulse` turns flow control back on (RTS asserted) as soon as each pulse has
+//!    left (`hci_qca.c:1408-1409`); with no 2400-with-flow line state, Dross uses 115200 with
+//!    flow for both settles (no byte is sent during them).
 //! 2. `qca_read_soc_version`: vendor command `0xFC00` `[0x19]`, answered by a vendor event.
 //! 3. The caller supplies the files named after the ROM version (`qca_uart_setup` names).
 //! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off, `01 48 FC 01 11`, wait until sent, 1-10 ms,
@@ -352,6 +355,8 @@ impl<'a, P: Port> Startup<'a, P> {
                 if !drained(&mut self.link, Stage::PowerOff, now, deadline)? {
                     return Ok(Step::Wait(now + 1));
                 }
+                // qca_send_power_pulse: hci_uart_set_flow_control(hu, false) once the pulse has left.
+                self.set_line(Line::Init115200Flow)?;
                 self.state = State::OffSettle { until: now + POWER_OFF_SETTLE_MS };
                 Ok(Step::Busy)
             }
@@ -368,6 +373,8 @@ impl<'a, P: Port> Startup<'a, P> {
                 if !drained(&mut self.link, Stage::PowerOn, now, deadline)? {
                     return Ok(Step::Wait(now + 1));
                 }
+                // As after the power-off pulse: flow on (RTS asserted) for the 100 ms.
+                self.set_line(Line::Init115200Flow)?;
                 self.state = State::OnSettle { until: now + POWER_ON_SETTLE_MS };
                 Ok(Step::Busy)
             }

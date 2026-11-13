@@ -38,10 +38,11 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
 - A segment reply with a non-zero result is an error. Linux logs it and carries on.
 - Both files are checked, and the NVM file edited, before the baud switch. Linux checks each just
   before its own download, so a bad NVM file fails after the patch has been sent.
-- Linux turns flow control back on right after each power pulse has left, before its wait. The
-  fixed line states have no 2400-with-flow state, so Dross keeps flow control off from the
-  `0xC0` until the port reopen after the 100 ms wait. For the baud switch Linux sets the new rate
-  and then turns flow control on; Dross does both in one line change.
+- Linux turns flow control back on right after each power pulse has left, before its wait
+  (`qca_send_power_pulse`). The fixed line states have no 2400-with-flow state, so during the
+  settle after `0xC0` Dross runs 115200 with flow (no byte is sent then; RTS asserted as in
+  Linux). Shutdown's power-off pulse is still followed by no line change. For the baud switch
+  Linux sets the new rate and then turns flow control on; Dross does both in one line change.
 - Linux's waits of 1-10 ms are fixed here: 10 ms after the power-off pulse, 2 ms after the baud
   command has left (near the low end, so the host listens at 3.2 Mbaud well before the controller
   answers), 10 ms after the pre-shutdown command.

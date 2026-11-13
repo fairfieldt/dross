@@ -370,12 +370,16 @@ fn startup_whole_sequence() {
             Record::Pulse { byte: 0xFC, baud: 115_200, flow: false }
         ]
     );
+    // Flow on (RTS asserted) for each settle, as qca_send_power_pulse; the port reopen after the
+    // 100 ms sets it once more.
     let lines: Vec<Line> = port.lines.iter().map(|&(_, l)| l).collect();
     assert_eq!(
         lines,
         [
             Line::Boot2400NoFlow,
+            Line::Init115200Flow,
             Line::Init115200NoFlow,
+            Line::Init115200Flow,
             Line::Init115200Flow,
             Line::Init115200NoFlow,
             Line::Run3200000Flow
@@ -384,11 +388,11 @@ fn startup_whole_sequence() {
     assert_eq!(port.busy_line_changes, 0);
     assert!(!chip.confused);
     // 100 ms between the power-on pulse and the version query.
-    let on = port.lines[2].0 - port.lines[1].0;
+    let on = port.lines[4].0 - port.lines[2].0;
     assert!(on >= 100_000, "{on}");
     // The baud command left at 115200 with flow off; the switch came 1-10 ms after it had left.
     let baud_sent = port.sent.iter().find(|&&(_, l, b)| l == Line::Init115200NoFlow && b == 0x48).unwrap().0;
-    let gap = port.lines[4].0 - baud_sent;
+    let gap = port.lines[6].0 - baud_sent;
     assert!((1_000..=10_000 + 5 * 87).contains(&gap), "{gap}");
 
     let cmds: Vec<(u16, Vec<u8>, bool)> = chip.commands().map(|(o, p, r)| (o, p.to_vec(), r)).collect();
@@ -415,6 +419,45 @@ fn startup_whole_sequence() {
     let c = link.ibs().counters();
     assert_eq!((c.received_wakes, c.sent_wake_acks), (1, 1));
     assert!(link.port().chip.ibs_active());
+}
+
+/// `qca_send_power_pulse` (hci_qca.c:1401-1414): each pulse goes out with flow off, then flow
+/// comes back on (RTS asserted) as soon as it has left, before the settle; nothing is sent while
+/// flow is on until the version query.
+#[test]
+fn flow_on_as_soon_as_each_power_pulse_has_left() {
+    let mut nvm = fake::nvm_set();
+    let f = patch(10, 3);
+    let (r, mut link) = start(Knobs::default(), Config::default(), &f, &mut nvm);
+    r.unwrap();
+    let port = link.port();
+    let left = |byte: u8| {
+        let &(at, line, _) = port.sent.iter().find(|&&(_, _, b)| b == byte).unwrap();
+        // The pulse's stop bit leaves 10 bit times after it was queued.
+        (at + 10_000_000 / u64::from(line.baud()), line)
+    };
+    let (off_left, off_line) = left(0xC0);
+    let (on_left, on_line) = left(0xFC);
+    assert_eq!((off_line, on_line), (Line::Boot2400NoFlow, Line::Init115200NoFlow));
+    let changes = &port.lines[..5];
+    // After 0xC0: flow on once it has left, and within the 1 ms drain poll of it.
+    assert_eq!(changes[1].1, Line::Init115200Flow);
+    assert!((off_left..off_left + 1_100).contains(&changes[1].0), "{changes:?} {off_left}");
+    // The 10 ms settle (on the start-up's millisecond clock) runs with flow on; the power-on
+    // pulse's line follows it.
+    assert_eq!(changes[2].1, Line::Init115200NoFlow);
+    assert!(changes[2].0 - changes[1].0 >= 9_000, "{changes:?}");
+    // After 0xFC: flow on as soon as it has left, then the 100 ms, then the reopen.
+    assert_eq!(changes[3].1, Line::Init115200Flow);
+    assert!((on_left..on_left + 1_100).contains(&changes[3].0), "{changes:?} {on_left}");
+    // 100 ms, likewise on the millisecond clock.
+    assert_eq!(changes[4].1, Line::Init115200Flow);
+    assert!(changes[4].0 - changes[3].0 >= 99_000, "{changes:?}");
+    // Nothing was sent between the power-on pulse and the version query.
+    let query = port.sent.iter().position(|&(_, l, b)| l == Line::Init115200Flow && b == 0x01).unwrap();
+    assert_eq!(port.sent[query - 1].2, 0xFC);
+    assert!(port.sent[query].0 >= changes[4].0);
+    assert_eq!(port.busy_line_changes, 0);
 }
 
 #[test]
