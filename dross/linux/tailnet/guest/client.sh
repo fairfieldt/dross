@@ -24,7 +24,7 @@ LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
 LIMIT=90 bounded sbx socks $SOCKS sbx-peer:5000 15s
 if [ -f /etc/tailnet-tun ]; then
     # Where tailscaled's goroutines wait after the bulk transfer, in case the path stalled.
-    $TS debug goroutines 2>&1 | grep -E '^goroutine|tun|Tun|magicsock|netstack|wireguard-go/device|syscall\.' | sed 's/^/TAILNET-G /' | head -400
+    $TS debug daemon-goroutines > /tmp/goroutines 2>&1; grep -E '^goroutine|tun\.|magicsock|wireguard-go/device|syscall\.|^[a-z]' /tmp/goroutines | sed 's/^/TAILNET-G /' | head -600
     # Through tailscale0 by MagicDNS name, with no proxy: ICMP, HTTPS and iperf3 both ways.
     ln -sf /usr/local/bin/netbox /tmp/ping
     LIMIT=30 bounded /tmp/ping -c 20 sbx-peer | sed 's/^/TAILNET-PING /'
