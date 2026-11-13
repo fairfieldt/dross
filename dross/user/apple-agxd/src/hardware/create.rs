@@ -16,7 +16,7 @@ pub(super) fn prepare(
     })?;
     // A host-only BO grant need not stall behind another renderer. VM/queue/
     // timestamp preparation is serialized against actual device operations.
-    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.busy()) {
+    if !matches!(recipe, Create::Bo { .. }) && (h.serial.is_some() || h.engine.exclusive_busy()) {
         return Err(PrepareFailure {
             errno: -16,
             retained: None,
@@ -74,6 +74,53 @@ pub(super) fn prepare(
                     Ok(raw) => (raw, None),
                     Err(failure) => (failure.backing, Some(failure.error)),
                 };
+                *resource.record.state.borrow_mut() = State::Bo(Bo {
+                    raw: Some(raw),
+                    backing: None,
+                    bytes,
+                    private_vm,
+                    uncertain: false,
+                });
+                if let Some(error) = error {
+                    return Err(error);
+                }
+            }
+            Create::BoImport {
+                memory,
+                offset,
+                bytes,
+                flags,
+                vm,
+            } => {
+                if flags & !3 != 0 || bytes == 0 || bytes % apple_agx_service::wire::GRANULE != 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                let private_vm = if flags & 2 != 0 {
+                    let (_, vm) = vm.ok_or(Error::InvalidArgs)?;
+                    Some(h.vm(realm, vm)?)
+                } else {
+                    if vm.is_some() {
+                        return Err(Error::InvalidArgs);
+                    }
+                    None
+                };
+                // The quota bounds what a client can pin, though its Memory was its own.
+                *resource.record.charge.borrow_mut() =
+                    Some(h.quota.reserve(realm.raw(), bytes).map_err(quota_error)?);
+                // The BO keeps its own handle; the request's closes with the request.
+                let own = sys::dup(
+                    memory,
+                    rights::READ
+                        | rights::WRITE
+                        | rights::MAP
+                        | rights::DUPLICATE
+                        | rights::TRANSFER,
+                )?;
+                let (raw, error) =
+                    match bo::Buffer::import(&mut bo::Native, h.dma, own, offset, bytes) {
+                        Ok(raw) => (raw, None),
+                        Err(failure) => (failure.backing, Some(failure.error)),
+                    };
                 *resource.record.state.borrow_mut() = State::Bo(Bo {
                     raw: Some(raw),
                     backing: None,

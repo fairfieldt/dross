@@ -15,8 +15,11 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 
 [target.'cfg(not(target_os = "dross"))'.dependencies]
 ash = { version = "0.38", features = ["loaded"] }
-[target.'cfg(target_os = "dross")'.dependencies]
+# Static RADV on the D700 machines; static Honeykrisp over the AGX owner on M2.
+[target.'cfg(all(target_os = "dross", not(target_arch = "aarch64")))'.dependencies]
 dross-native-mesa = { path = "../../toolchain/native-mesa" }
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+dross-native-honeykrisp = { path = "../../toolchain/native-honeykrisp" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

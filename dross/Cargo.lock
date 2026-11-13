@@ -101,6 +101,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-dcpd"
+version = "0.1.0"
+dependencies = [
+ "apple-dcp",
+ "apple-rtkit",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [

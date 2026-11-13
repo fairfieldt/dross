@@ -52,7 +52,7 @@ def configuration(action, button=False, load=False):
 HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'native apple-usbd ', 'native apple-smc ',
             'require smcready ', 'native powerd ', 'require powerready ', 'native unix-netd ', 'require netready ',
             'check /usr/sbin/dropbearconvert ', 'start /usr/sbin/dropbear ', 'check /usr/bin/kmsg ',
-            'require sessiondone ', 'reboot ')
+            'require sessiondone ', 'reboot ', 'native apple-dcpd ')
 
 
 # --log keeps the writable USB data disk for a kernel log file that does not depend on the network.

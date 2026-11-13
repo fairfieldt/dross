@@ -16,6 +16,8 @@ static PRIVATE_PINNED: Mutex<Vec<PrivatePin>> = Mutex::new(Vec::new());
 struct PrivatePin {
     domain: u64,
     memory: Arc<Memory>,
+    /// An import holds a reference only; its bytes are not in PRIVATE_BYTES.
+    imported: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -135,9 +137,41 @@ pub fn allocate_private(domain: u64, size: u64, account: Arc<crate::account::Acc
     #[cfg(feature = "audit-test")]
     if FAIL_PRIVATE_PIN.swap(false, Ordering::AcqRel) { return Err(Error::NoMemory); }
     pinned.try_reserve(1).map_err(|_| Error::NoMemory)?;
-    pinned.push(PrivatePin { domain, memory: memory.clone() });
+    pinned.push(PrivatePin { domain, memory: memory.clone(), imported: false });
     core::mem::forget(reservation);
     Ok(Allocation { memory, unpublished: true, scope: Scope::Private(domain) })
+}
+
+/// Pin `memory` for a scope's trusted owner and return each 16 KiB granule's
+/// physical address. Only whole, aligned, physically contiguous granules of
+/// committed RAM qualify, so a granule never exposes a neighbouring page. One
+/// pin per Memory: a second import of the same Memory is refused.
+pub fn import_private(domain: u64, memory: Arc<Memory>) -> Result<Vec<u64>, Error> {
+    let size = memory.size();
+    if domain == 0 || size == 0 || size % private::GRANULE != 0 || size > private::MAX_IMPORT || !memory.is_ram() {
+        return Err(Error::InvalidArgs);
+    }
+    let pages = (private::GRANULE / 4096) as usize;
+    let mut granules = Vec::new();
+    granules.try_reserve_exact((size / private::GRANULE) as usize).map_err(|_| Error::NoMemory)?;
+    for first in (0..(size / 4096) as usize).step_by(pages) {
+        let physical = memory.page_phys(first);
+        if physical == 0 || physical % private::GRANULE != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        for page in 1..pages {
+            if memory.page_phys(first + page) != physical + page as u64 * 4096 {
+                return Err(Error::InvalidArgs);
+            }
+        }
+        granules.push(physical);
+    }
+    let mut pinned = PRIVATE_PINNED.lock();
+    if pinned.len() >= MAX_BUFFERS { return Err(Error::NoResources); }
+    if pinned.iter().any(|pin| Arc::ptr_eq(&pin.memory, &memory)) { return Err(Error::Busy); }
+    pinned.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    pinned.push(PrivatePin { domain, memory, imported: true });
+    Ok(granules)
 }
 
 /// Caller has exact-scope resource authority and proves device quiescence.
@@ -149,7 +183,9 @@ pub fn reclaim_private(domain: u64, memory: &Arc<Memory>) -> Result<(), Error> {
         if pinned[index].domain != domain { return Err(Error::AccessDenied); }
         pinned.swap_remove(index)
     };
-    PRIVATE_BYTES.fetch_sub(removed.memory.size(), Ordering::AcqRel);
+    if !removed.imported {
+        PRIVATE_BYTES.fetch_sub(removed.memory.size(), Ordering::AcqRel);
+    }
     drop(removed);
     Ok(())
 }
@@ -165,7 +201,7 @@ pub fn reclaim_private_domain(domain: u64) -> Result<u64, Error> {
     // only owned contiguous RAM, whose destruction cannot re-enter this lock.
     pinned.retain(|pin| {
         if pin.domain != domain { return true; }
-        bytes += pin.memory.size();
+        if !pin.imported { bytes += pin.memory.size(); }
         false
     });
     PRIVATE_BYTES.fetch_sub(bytes, Ordering::AcqRel);
@@ -182,6 +218,7 @@ pub fn audit_test() {
     audit_legacy();
     let before = (crate::heap::stats().2, crate::mem::stack_reclaim_pending(), crate::ipc::collection_due().is_some());
     audit_private();
+    audit_import();
     crate::syscall::audit_private_dma_publication();
     crate::syscall::audit_device_maintenance();
     crate::syscall::audit_device_timestamp();
@@ -202,6 +239,27 @@ pub fn audit_test() {
     }
     assert!(settled, "DMA audit leaves deferred reclamation at startup");
     crate::println!("dma: audit handoff heap, stack and IPC reclamation settled");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_import() {
+    let memory = Arc::new(Memory::anonymous(3 * private::GRANULE, true, false).unwrap());
+    let granules = import_private(1, memory.clone()).unwrap();
+    assert_eq!(granules.len(), 3);
+    assert!(granules.iter().all(|g| g % private::GRANULE == 0));
+    assert_eq!(granules[2], granules[0] + 2 * private::GRANULE);
+    assert!(matches!(import_private(1, memory.clone()), Err(Error::Busy)));
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0, "imports are not private allocations");
+    assert_eq!(reclaim_private(2, &memory), Err(Error::AccessDenied));
+    reclaim_private(1, &memory).unwrap();
+    import_private(1, memory.clone()).unwrap();
+    assert_eq!(reclaim_private_domain(1), Ok(0));
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
+    let small = Arc::new(Memory::anonymous(4096, true, false).unwrap());
+    assert!(matches!(import_private(1, small), Err(Error::InvalidArgs)));
+    assert!(matches!(import_private(0, memory), Err(Error::InvalidArgs)));
+    assert!(PRIVATE_PINNED.lock().is_empty());
+    crate::println!("dma: private import pins whole contiguous granules and reclaims without private bytes");
 }
 
 #[cfg(feature = "audit-test")]

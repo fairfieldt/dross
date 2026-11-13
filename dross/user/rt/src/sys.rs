@@ -91,6 +91,8 @@ pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLE
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemMemoryInfo {
     pub physical_free: u64,
+    /// The kernel heap's physical footprint: its segments and the tables mapping them. Segments come and go
+    /// as allocations move between them; free memory changes by exactly as much.
     pub heap_committed: u64,
     pub heap_used: u64,
     pub stack_tables: u64,
@@ -567,6 +569,12 @@ pub fn dma_private_buffer_create(resource: Handle, size: u64) -> Result<(Handle,
     let memory = syscall(n::DMA_BUFFER, [resource.0 as u64,
         dross_abi::dma::private::ALLOCATE_16K, size, &mut physical as *mut _ as u64, 0, 0])?;
     Ok((Handle(memory as u32), physical))
+}
+/// Pin a writable RAM Memory the owner was given; `granules` receives each
+/// 16 KiB granule's physical address. Returns the granule count.
+pub fn dma_private_import(resource: Handle, memory: Handle, granules: &mut [u64]) -> Result<usize> {
+    syscall(n::DMA_BUFFER, [resource.0 as u64, dross_abi::dma::private::IMPORT,
+        memory.0 as u64, granules.as_mut_ptr() as u64, granules.len() as u64, 0]).map(|n| n as usize)
 }
 /// The trusted owner must prove hardware cannot reach this backing before reclaim.
 pub fn dma_private_buffer_reclaim(resource: Handle, memory: Handle) -> Result<()> {
