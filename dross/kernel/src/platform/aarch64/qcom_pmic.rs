@@ -13,7 +13,7 @@ use dross_abi::{Error, io, pmic};
 use qcom_spmi::{Arbiter, Regs, SDM845, controls, inventory};
 use spin::Mutex;
 use crate::{process::Process, resource::{Kind, Resource}};
-use super::qcom_custody::{Arm, Holder, Refusal, Sources};
+use super::qcom_custody::{Arm, Refusal, Sources};
 
 /// Windows mapped for reads: (physical base, length). Each lies inside a block named by the stock node.
 const WINDOWS: [(u64, u64); 3] = [(SDM845.core, 0x2000), (SDM845.cnfg, 0x1000), (SDM845.obsrvr, 0x10000)];
@@ -248,21 +248,11 @@ const PINS: [u8; 4] = [24, 52, 124, 126];
 /// Spacing required between two vibration pulses.
 const VIBRA_GAP_NS: u64 = 500_000_000;
 
-/// The process that armed a key source. The source follows the grant: once this process stops, the next one with
-/// the grant takes it over (a restarted phone-buttonsd).
-struct Armer(Weak<Process>);
-impl Holder for Armer {
-    fn same(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.0, &other.0)
-    }
-    fn gone(&self) -> bool {
-        self.0.upgrade().is_none_or(|process| process.is_dying())
-    }
-}
-
 struct Control {
     mapped: bool,
-    armed: Sources<Armer, SOURCES>,
+    /// Each source's arming process. A source follows the grant: once that process stops, the next one with the
+    /// grant takes it over (a restarted phone-buttonsd).
+    armed: Sources<Weak<Process>, SOURCES>,
     counts: [u32; SOURCES],
     stray: [u32; 2],
     pins: [u64; 4],
@@ -436,7 +426,7 @@ pub(crate) fn control(authority: &Resource, process: &Arc<Process>, op: u64, a: 
             if b != 0 {
                 return Err(Error::InvalidArgs);
             }
-            let caller = Armer(Arc::downgrade(process));
+            let caller = Arc::downgrade(process);
             if control.armed.arm(i, &caller).map_err(refused)? == Arm::Again {
                 // Its last owner stopped with it armed: put the pin back first, as `may_take_over` wants it.
                 crate::println!("qcom-pmic: key source {i} taken over from a stopped process");
@@ -456,7 +446,7 @@ pub(crate) fn control(authority: &Resource, process: &Arc<Process>, op: u64, a: 
             if b != 0 {
                 return Err(Error::InvalidArgs);
             }
-            if control.armed.disarm(i, &Armer(Arc::downgrade(process))).map_err(refused)? {
+            if control.armed.disarm(i, &Arc::downgrade(process)).map_err(refused)? {
                 disarm(arbiter, &mut control, i)?;
                 control.armed.disarmed(i);
             }
