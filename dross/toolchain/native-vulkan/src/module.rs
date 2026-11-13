@@ -54,6 +54,21 @@ fn admit(boot: &Bootstrap) -> Result<Driver, String> {
     if status != 0 {
         return Err(format!("{family} driver: GPU admission failed: errno {status}"));
     }
+    // A factory lets the driver connect again if the GPU service restarts; without one it doesn't.
+    let factory = boot.handles.iter().find(|(name, _)| name == dross_rt::protocol::gpu::FACTORY);
+    if let (Some((_, factory)), true) = (factory, module.has(dross_driver_module::HOLD_FACTORY_END))
+        && let Some(hold) = module.hold_factory
+    {
+        match sys::dup(*factory, rights::ALL) {
+            Ok(alias) => {
+                let status = unsafe { hold(alias.0) };
+                if status != 0 {
+                    eprintln!("{family} driver: kept no GPU factory: errno {status}");
+                }
+            }
+            Err(e) => eprintln!("{family} driver: kept no GPU factory: {e:?}"),
+        }
+    }
     Ok(Driver { module, family })
 }
 
@@ -102,7 +117,7 @@ pub unsafe fn get_device_proc_addr(
 /// module keeps none.
 pub fn call_timings() -> Vec<(String, u64, u64, u64)> {
     let Ok(driver) = driver() else { return Vec::new() };
-    if (driver.module.size as usize) < size_of::<ModuleV1>() {
+    if !driver.module.has(dross_driver_module::DIAGNOSTICS_END) {
         return Vec::new();
     }
     let Some(diagnostics) = driver.module.diagnostics else { return Vec::new() };

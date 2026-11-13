@@ -242,6 +242,7 @@ fn cpu_instead(b: &dross_rt::bootstrap::Bootstrap, why: impl std::fmt::Display) 
     for (name, handle) in &b.handles {
         if !matches!(name.as_str(), "gpu" | "scanout" | "fallback/oscar-windowd")
             && name != dross_rt::protocol::gpu::VULKAN_DRIVER
+            && name != dross_rt::protocol::gpu::FACTORY
         {
             child = child.handle(name, *handle);
         }

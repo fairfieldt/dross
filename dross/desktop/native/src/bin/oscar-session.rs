@@ -66,7 +66,7 @@ fn main(bootstrap: Handle) -> i32 {
         // it, which outlives the owner. Through it the compositor reaches a restarted owner and keeps the desktop
         // (user/apple-agxd/RESTART.md). Other programs get no factory.
         let wb = match b.handle("gpu").filter(|_| native).and_then(|gpu| sys::dup(gpu, rights::ALL).ok()) {
-            Some(factory) => wb.handle("gpu-factory", factory),
+            Some(factory) => wb.handle(dross_rt::protocol::gpu::FACTORY, factory),
             None => wb,
         };
         let mut child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");

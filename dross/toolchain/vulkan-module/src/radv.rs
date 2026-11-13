@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const NAME: &CStr = c"radv";
 pub const SHUTDOWN: Option<unsafe extern "C" fn()> = None;
 pub const DIAGNOSTICS: Option<unsafe extern "C" fn(*mut u8, usize) -> usize> = None;
+pub const HOLD_FACTORY: Option<unsafe extern "C" fn(u32) -> i32> = None;
 
 static ADMITTED: AtomicBool = AtomicBool::new(false);
 
