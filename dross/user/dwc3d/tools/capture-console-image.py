@@ -37,13 +37,14 @@ p.add_argument('--session-ms', type=int,
                help='with --network: a USB session this long (/chosen dross,usb-session-ms, at most 600000): the kernel '
                     'feeds the probe watchdog while the host frames move, tcp6-relay takes ssh on the phone\'s IPv6 '
                     'link-local address, and the console runs until 11 s after the span')
-p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start', 'amp-probe', 'tone'],
+p.add_argument('--ufs-check', choices=['nv-inventory', 'wifi-gate', 'adsp-start', 'amp-probe', 'tone', 'battery'],
                help='a UFS check run by dwc3d once the console is up, on the Apps/UFS domain dwc3d installs, so its '
                     'lines reach the host even if it fails: nv-inventory, the LUN5 GPT report; wifi-gate, the RMTFS '
                     'seal, MSS start, WLFW to FW_READY and a WLAN scan (ufsd::rfsa), on its own thread; adsp-start, '
                     'the ADSP start of capture-start-image.py (power, PAS1, load, auth, ready, APR GET_STATE), on its '
                     'own thread; amp-probe, that ADSP start, then the 6T TFA9894 revision read with the amplifier left '
-                    'in reset; tone, that ADSP start, then the kernel\'s fixed speaker test tone')
+                    'in reset; tone, that ADSP start, then the kernel\'s fixed speaker test tone; battery, three '
+                    'read-only samples of the PMI8998 fuel gauge and charger (driver/pmi8998-battery)')
 # The Wi-Fi gate's firmware, as capture-rfsa-image.py takes it: the board's own OTA files.
 for name in ['mba', 'bundle', 'wlan']:
     p.add_argument('--' + name, type=Path, help='with --ufs-check wifi-gate: mba.mbn, modem.bundle (pack-modem.py), '
@@ -199,6 +200,9 @@ if wifi:
              '@module/modem=firmware/modem-bundle', '@module/wlan=firmware/wlanmdsp', '@module/bdwlan=firmware/bdwlan']
     for key, name in [('mba', 'mba.mbn'), ('bundle', 'modem.bundle'), ('wlan', 'wlanmdsp.mbn')]:
         shutil.copyfile(inputs[key], out / name)
+if a.ufs_check == 'battery':
+    # The three PMIC read grants the battery reads lie in (driver/pmi8998-battery GRANTS); no control grant.
+    args += [f'@resource/{n}=resource/{n}' for n in ['qcom-pmic-revid-read', 'qcom-pmic-charger-read', 'qcom-pmic-fg-read']]
 if adsp:
     # As capture-start-image.py gives them to phone-adsp-startcheck.
     args += ['@resource/qcom-adsp-power=resource/qcom-adsp-power',
@@ -345,7 +349,12 @@ x = {
                 'GENI FIFO controller) and one read of the TFA9894 REVISIONNUMBER (0x03 at 0x34); GPIO69 then held '
                 'high, the amplifier in reset and never written.' if a.ufs_check == 'amp-probe' else '')
              + (' Then the kernel\'s fixed speaker test tone (ADSP_SPEAKER_TONE) on the board\'s admitted amplifier, '
-                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else ''),
+                'which is turned off and held in reset afterwards on every path.' if a.ufs_check == 'tone' else '')
+             + (' Once the console is up (or 4 s after Run/Stop), a dwc3d thread takes three samples a second apart '
+                'of the PMI8998 REVID, fuel gauge (BATT_SOC, BATT_INFO) and SMB2 charger (CHGR, USBIN, MISC) '
+                'registers listed in driver/pmi8998-battery READS: SPMI reads only, through the kernel\'s '
+                'qcom-pmic-revid/charger/fg read grants; no PMIC write, no gauge SRAM access.'
+                if a.ufs_check == 'battery' else ''),
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')

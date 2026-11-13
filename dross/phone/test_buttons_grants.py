@@ -29,7 +29,7 @@ def config(mode):
 class Grants(unittest.TestCase):
     def test_table_names_are_unique(self):
         self.assertEqual(len(KERNEL_NAMES), len(set(KERNEL_NAMES)))
-        self.assertEqual(len(KERNEL_NAMES), 13)
+        self.assertEqual(len(KERNEL_NAMES), 16)
 
     def test_every_init_conf_handle_has_a_kernel_grant(self):
         for mode in SPEC['program']:
