@@ -5,7 +5,7 @@
 //! handles and values. A file on the root replaces the built-in program when it exists: `/tmp/services/NAME`
 //! unless `%shipped=PATH` (not passed on) names another; init looks at it every few seconds, and when it changes
 //! init asks the running process to stop (the bytes `stop` on its `service/stop` channel), ends it if it has
-//! not gone in five seconds, and starts the new file. A service that stops must leave its hardware safe to take
+//! not gone in five seconds (`%stop-ms=MS`, up to a minute), and starts the new file. A service that stops must leave its hardware safe to take
 //! again. Before exiting it may answer `stopped` followed by a handoff, bytes and handles that the next start
 //! reads from `service/handoff` (dross_rt::service). `service-start` tells the program which start this is,
 //! from 1. The contract is DRIVER-RESTART.md.
@@ -19,9 +19,11 @@ use alloc::{format, string::String, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{Handle, bootstrap::Builder, println, sys};
 
-/// How often the shipped file is looked at, and how long a stop request is given.
+/// How often the shipped file is looked at, and how long a stop request is given unless the line's `%stop-ms`
+/// (not passed on) says otherwise, up to a minute.
 const WATCH_MS: u64 = 3_000;
-const STOP_MS: u64 = 5_000;
+pub const STOP_MS: u64 = 5_000;
+pub const MAX_STOP_MS: u64 = 60_000;
 /// A service that exits sooner than this after starting waits this long before its next start.
 const SETTLE_MS: u64 = 5_000;
 /// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
@@ -109,25 +111,42 @@ pub struct Service {
     pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
+    /// pcid's connection, given to every run as `pci`.
+    pub pci: Option<Handle>,
+    /// How long a stop request is given before the run is ended.
+    pub stop_ms: u64,
+    /// A shipped build that failed at its start (size, sum), passed over until another is shipped.
+    pub failed: Option<(u64, u64)>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
 // SAFETY: handles are plain numbers of this process, and the supervising thread is their only user.
 unsafe impl Send for Service {}
 
-/// A file's bytes summed, to tell one shipped program from the next. None: no such file.
-fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64)> {
+/// This machine's ELF e_machine.
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = 0xb7;
+#[cfg(target_arch = "x86_64")]
+const MACHINE: u16 = 0x3e;
+#[cfg(target_arch = "riscv64")]
+const MACHINE: u16 = 0xf3;
+
+/// A shipped file: its memory, size, bytes summed (to tell one shipped program from the next), and whether it
+/// is a 64-bit little-endian ELF executable for this machine. None: no such file.
+fn identity(system: Option<Handle>, path: &str) -> Option<(Handle, u64, u64, bool)> {
     let memory = sys::unix_image(system?, path).ok()?;
     let size = sys::mem_size(memory).unwrap_or(0);
     let sum = sys::vm_map(memory, 0, size.next_multiple_of(4096).max(4096), 0, dross_abi::vm::READ).map(|at| {
         // SAFETY: mapped just now for at least `size` bytes.
         let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
         let sum = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &byte| (sum ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        let valid = bytes.len() >= 20 && bytes[..6] == *b"\x7fELF\x02\x01"
+            && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 && u16::from_le_bytes([bytes[18], bytes[19]]) == MACHINE;
         let _ = sys::vm_unmap(at, size.next_multiple_of(4096).max(4096));
-        sum
+        (sum, valid)
     });
     match sum {
-        Ok(sum) if size != 0 => Some((memory, size, sum)),
+        Ok((sum, valid)) if size != 0 => Some((memory, size, sum, valid)),
         _ => {
             let _ = sys::close(memory);
             None
@@ -139,7 +158,17 @@ impl Service {
     /// Starts the program once: the shipped file if there is one, else the built-in. Returns the process,
     /// init's end of its stop channel and the identity of the shipped file it runs.
     fn launch(&mut self, start: u64, handoff: Option<Handoff>) -> Option<(Handle, Handle, Option<(u64, u64)>)> {
-        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path));
+        // A shipped build that is not this machine's program, or that failed at its start, is passed over until
+        // another is shipped: the built-in runs instead.
+        let shipped = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
+            if valid && self.failed != Some((size, sum)) { return Some((memory, size, sum)); }
+            let _ = sys::close(memory);
+            if !valid && self.failed != Some((size, sum)) {
+                println!("service {}: the shipped file is not a program for this machine; running the built-in", self.name);
+            }
+            self.failed = Some((size, sum));
+            None
+        });
         let Some(image) = shipped.map(|(memory, ..)| memory).or(self.built_in) else {
             if let Some(handoff) = handoff { handoff.discard(); }
             return None;
@@ -158,6 +187,15 @@ impl Service {
                     boot = boot.handle(name, copy);
                 }
                 Err(error) => println!("service {}: handle {name} cannot be given again: {error:?}", self.name),
+            }
+        }
+        if let Some(pci) = self.pci {
+            match sys::dup(pci, rights::ALL) {
+                Ok(copy) => {
+                    given.push(copy);
+                    boot = boot.handle("pci", copy);
+                }
+                Err(error) => println!("service {}: no pcid connection for this start: {error:?}", self.name),
             }
         }
         for capsule in &mut self.capsules {
@@ -181,6 +219,10 @@ impl Service {
             Ok(process) => Some((process, ours, shipped.map(|(_, size, sum)| (size, sum)))),
             Err(error) => {
                 println!("service {}: {error:?}", self.name);
+                if let Some((_, size, sum)) = shipped {
+                    println!("service {}: the shipped build did not start; the next start runs the built-in", self.name);
+                    self.failed = Some((size, sum));
+                }
                 for handle in given { let _ = sys::close(handle); }
                 let _ = sys::close(ours);
                 None
@@ -207,15 +249,16 @@ impl Service {
                 match sys::process_wait(process, sys::after_ms(WATCH_MS)) {
                     Ok(code) => break code,
                     Err(_) => {
-                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).map(|(memory, size, sum)| {
+                        // A file that is not a program for this machine leaves the running one alone.
+                        let now = self.shipped.as_deref().and_then(|path| identity(self.system, path)).and_then(|(memory, size, sum, valid)| {
                             let _ = sys::close(memory);
-                            (size, sum)
+                            valid.then_some((size, sum))
                         });
                         // A file that has gone leaves the running program alone.
-                        if now.is_none() || now == running { continue; }
+                        if now.is_none() || now == running || now == self.failed { continue; }
                         println!("service {}: a new program was shipped; stopping the old one", self.name);
                         let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
-                        let deadline = sys::after_ms(STOP_MS);
+                        let deadline = sys::after_ms(self.stop_ms);
                         // A program with state to keep answers before it exits; one without just exits.
                         handoff = stopped(stop, deadline);
                         if let Some(state) = &handoff {
@@ -233,10 +276,60 @@ impl Service {
                 }
             };
             let _ = sys::close(stop);
-            let _ = sys::close(process);
             println!("service {}: exited with {code}", self.name);
+            // A shipped build that fails as soon as it starts is not used again until another is shipped.
+            if running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {
+                println!("service {}: the shipped build failed at its start; the next start runs the built-in", self.name);
+                self.failed = running;
+            }
+            // Without a handoff the next run starts its devices afresh: pcid turns off their bus mastering and
+            // interrupts and frees their domains first. With one, they stay as the run left them.
+            if handoff.is_none() { self.release_pci(process); }
+            let _ = sys::close(process);
             if sys::clock() - started < SETTLE_MS * 1_000_000 {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+            }
+        }
+    }
+}
+
+impl Service {
+    /// Asks pcid to release every PCI function the exited run `process` owned (pcid op RELEASE_ALL).
+    fn release_pci(&self, process: Handle) {
+        use dross_rt::pci::{Request, op};
+        let Some(pci) = self.pci else { return };
+        let mut reply = [0u8; 64];
+        let mut handles = [Handle(0); 4];
+        // Replies carry no request ID: drop any the run left unread.
+        while let Ok((_, n)) = sys::channel_read(pci, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..n] { let _ = sys::close(handle); }
+        }
+        let Ok(proof) = sys::dup(process, rights::WAIT | rights::TRANSFER) else { return };
+        let request = Request { op: op::RELEASE_ALL, ..Default::default() }.encode();
+        if sys::channel_write(pci, &request, &[proof]).is_err() {
+            let _ = sys::close(proof);
+            println!("service {}: pcid did not take the release", self.name);
+            return;
+        }
+        let deadline = sys::after_ms(2_000);
+        loop {
+            match sys::channel_read(pci, &mut reply, &mut handles, deadline) {
+                Ok((n, nh)) => {
+                    for &handle in &handles[..nh] { let _ = sys::close(handle); }
+                    if n < 16 { continue; }
+                    let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
+                    let value = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+                    if status == 0 && value >> 32 != op::RELEASED >> 32 { continue; }
+                    match status {
+                        0 => println!("service {}: pcid released {} functions", self.name, value & 0xffff_ffff),
+                        _ => println!("service {}: pcid keeps a function quarantined ({status})", self.name),
+                    }
+                    return;
+                }
+                Err(error) => {
+                    println!("service {}: no answer from pcid to the release: {error:?}", self.name);
+                    return;
+                }
             }
         }
     }
