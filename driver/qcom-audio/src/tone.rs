@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One short, quiet speaker test tone over APR: the packets and the reply
+//! One 5 s, -12 dBFS speaker test tone over APR: the packets and the reply
 //! checks, in the order Linux v6.12 plays PCM on QUATERNARY_MI2S_RX.
 //!
 //! Order (sound/soc/qcom/sdm845.c startup, q6afe-dai prepare, q6asm-dai
@@ -43,15 +43,24 @@ pub const BITS: u16 = 16;
 /// 1.536 MHz = 48 kHz x 2 x 16 (sdm845.c MI2S_BCLK_RATE).
 pub const BIT_CLOCK: u32 = 1_536_000;
 pub const LPASS_CLK_QUAD_MI2S_IBIT: u32 = 0x106;
-/// 100 ms periods; five of them is 0.5 s of sound.
+/// 100 ms periods; fifty of them is 5.0 s of sound.
 pub const PERIOD_FRAMES: usize = 4_800;
 pub const PERIOD_BYTES: usize = PERIOD_FRAMES * 4;
-pub const PERIODS: usize = 5;
+pub const PERIODS: usize = 50;
 pub const PCM_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// q6asm_map_memory_regions: one contiguous region, ALIGN(size, 4096).
 pub const MAPPING_BYTES: usize = PCM_BYTES.next_multiple_of(4096);
-/// -30 dBFS: 32768 x 10^(-30/20) = 1036.
-pub const PEAK: i16 = 1036;
+/// -12 dBFS: 32768 x 10^(-12/20) = 8231.
+pub const PEAK: i16 = 8231;
+/// OUTPUT CAP, until speaker protection (the board's DSM profile) exists: no
+/// sample may exceed this, whatever the table or the caller says; `pcm_at`
+/// clamps to it and the check below ties it to PEAK. Together with digital
+/// gain 0x38 and speaker gain +3 dB (max98927::DIGITAL_GAIN_CODE, SPEAKER_GAIN_CODE)
+/// this is the loudest output allowed. Evidence: the user heard exactly this
+/// tone (results/oneplus-6/port-20261111/audio/tone-diag-1/reading.md); the
+/// setting comes from audio2-source-comparison-1.json in the same directory.
+pub const MAX_PEAK: i16 = 8231;
+const _: () = assert!(PEAK <= MAX_PEAK);
 /// 20 ms linear fade in and out.
 pub const FADE_FRAMES: usize = 960;
 
@@ -684,28 +693,41 @@ impl Tone {
     }
 }
 
-/// One period of the sine, 1 kHz at 48 kHz, peak PEAK (-30 dBFS).
+/// One period of the sine, 1 kHz at 48 kHz, peak PEAK (-12 dBFS):
+/// lround(8231 sin(2 pi k / 48)).
 const WAVE: [i16; 48] = [
-    0, 135, 268, 396, 518, 631, 733, 822, 897, 957, 1001, 1027, 1036, 1027, 1001, 957, 897, 822, 733, 631, 518, 396,
-    268, 135, 0, -135, -268, -396, -518, -631, -733, -822, -897, -957, -1001, -1027, -1036, -1027, -1001, -957, -897,
-    -822, -733, -631, -518, -396, -268, -135,
+    0, 1074, 2130, 3150, 4115, 5011, 5820, 6530, 7128, 7604, 7951, 8161, 8231, 8161, 7951, 7604, 7128, 6530, 5820, 5011,
+    4115, 3150, 2130, 1074, 0, -1074, -2130, -3150, -4115, -5011, -5820, -6530, -7128, -7604, -7951, -8161, -8231, -8161,
+    -7951, -7604, -7128, -6530, -5820, -5011, -4116, -3150, -2130, -1074,
 ];
+/// Bytes `offset..offset + out.len()` of the mapping (`fill_pcm` in pieces, so
+/// the kernel needs no buffer as large as the tone). Both must be whole frames.
+pub fn pcm_at(offset: usize, out: &mut [u8]) -> Result<()> {
+    if offset % 4 != 0 || out.len() % 4 != 0 || offset.checked_add(out.len()).is_none_or(|end| end > MAPPING_BYTES) {
+        return Err(Error::Invalid);
+    }
+    let frames = PCM_BYTES / 4;
+    for (i, slot) in out.chunks_exact_mut(4).enumerate() {
+        let frame = offset / 4 + i;
+        let sample = if frame < frames {
+            let envelope = frame.min(frames - 1 - frame).min(FADE_FRAMES) as i32;
+            (i32::from(WAVE[frame % 48]) * envelope / FADE_FRAMES as i32) as i16
+        } else {
+            0
+        };
+        let pair = sample.clamp(-MAX_PEAK, MAX_PEAK).to_le_bytes();
+        slot[..2].copy_from_slice(&pair);
+        slot[2..].copy_from_slice(&pair);
+    }
+    Ok(())
+}
 /// The whole tone: identical left/right 16-bit little-endian samples with a
 /// linear fade in and out. `out` is the mapping; bytes past PCM_BYTES are zero.
 pub fn fill_pcm(out: &mut [u8]) -> Result<()> {
     if out.len() != MAPPING_BYTES {
         return Err(Error::Invalid);
     }
-    let frames = PCM_BYTES / 4;
-    out.fill(0);
-    for frame in 0..frames {
-        let envelope = frame.min(frames - 1 - frame).min(FADE_FRAMES) as i32;
-        let sample = (i32::from(WAVE[frame % 48]) * envelope / FADE_FRAMES as i32) as i16;
-        let pair = sample.to_le_bytes();
-        out[frame * 4..frame * 4 + 2].copy_from_slice(&pair);
-        out[frame * 4 + 2..frame * 4 + 4].copy_from_slice(&pair);
-    }
-    Ok(())
+    pcm_at(0, out)
 }
 
 /// Name of an opcode this sequence sends or receives.

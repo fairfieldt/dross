@@ -19,29 +19,45 @@ fn word(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 /// Packets compiled from R11 apr_audio-v2.h structs with Linux values by
-/// tools/check-tone.py (tokens from 100, map handle 0x76543210, COPP 2).
-const EXPECTED: [(&str, &str); 20] = [
+/// tools/check-tone.py (tokens from 100, map handle 0x76543210, COPP 2): the
+/// nine before the writes, the fifty writes (`write`, first and last checked
+/// literally below) and the six after.
+const HEAD: [(&str, &str); 9] = [
     ("ClockOn", "50024400040500000404000064000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000001000000"),
     ("PortConfig", "50024400040500000404000065000000ef000100061020000000000000000000000000000c0201000d0201001400000001000000100002000100010080bb000000000000"),
     ("PortStart", "50021800040500000404000066000000e500010006100000"),
-    ("Map", "50022800070500000704000067000000920d01000300010000000000000000100100000000800100"),
+    ("Map", "50022800070500000704000067000000920d01000300010000000000000000100100000000b00e00"),
     ("Open", "50022400070501010704010168000000b30d01000000000000001000680c0100a50d0100"),
     ("CoppOpen", "50023000080506100804061069000000260301000000010006100000120301000200100080bb00000102000000000000"),
     ("Route", "5002240008050000080400006a0000002503010000000000010000000100010002000000"),
     ("Format", "50022c0007050101070401016b000000980d0100140000000200100080bb0000010000000102000000000000"),
     ("Run", "5002200007050101070401016c000000aa0d0100000000000000000000000000"),
-    ("Write", "5002340007050101070401016d000000ab0d0100000000100100000010325476004b000000000000000000000000000000000000"),
-    ("Write", "5002340007050101070401016e000000ab0d0100004b00100100000010325476004b000001000000000000000000000000000000"),
-    ("Write", "5002340007050101070401016f000000ab0d0100009600100100000010325476004b000002000000000000000000000000000000"),
-    ("Write", "50023400070501010704010170000000ab0d010000e100100100000010325476004b000003000000000000000000000000000000"),
-    ("Write", "50023400070501010704010171000000ab0d0100002c01100100000010325476004b000004000000000000000000000000000000"),
-    ("Eos", "50021400070501010704010172000000db0b0100"),
-    ("Close", "50021400070501010704010173000000cd0b0100"),
-    ("Unmap", "50021800070500000704000074000000940d010010325476"),
-    ("CoppClose", "5002140008050610080402007500000027030100"),
-    ("PortStop", "50021800040500000404000076000000e600010006100000"),
-    ("ClockOff", "50024400040500000404000077000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000000000000"),
 ];
+const FIRST_WRITE: &str = "5002340007050101070401016d000000ab0d0100000000100100000010325476004b000000000000000000000000000000000000";
+const LAST_WRITE: &str = "5002340007050101070401019e000000ab0d0100005b0e100100000010325476004b000031000000000000000000000000000000";
+const TAIL: [(&str, &str); 6] = [
+    ("Eos", "5002140007050101070401019f000000db0b0100"),
+    ("Close", "500214000705010107040101a0000000cd0b0100"),
+    ("Unmap", "500218000705000007040000a1000000940d010010325476"),
+    ("CoppClose", "500214000805061008040200a200000027030100"),
+    ("PortStop", "500218000405000004040000a3000000e600010006100000"),
+    ("ClockOff", "500244000405000004040000a4000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000000000000"),
+];
+/// Write `n` (token 0x6d + n, buffer IOVA + n x 19200, sequence n).
+fn write(n: u32) -> String {
+    format!(
+        "500234000705010107040101{:08x}ab0d0100{:08x}0100000010325476004b0000{:08x}000000000000000000000000",
+        (0x6d + n).swap_bytes(),
+        (0x1000_0000 + n * 19_200).swap_bytes(),
+        n.swap_bytes()
+    )
+}
+fn expected() -> Vec<(&'static str, String)> {
+    let mut v: Vec<_> = HEAD.iter().map(|&(n, b)| (n, b.to_string())).collect();
+    v.extend((0..tone::PERIODS as u32).map(|n| ("Write", write(n))));
+    v.extend(TAIL.iter().map(|&(n, b)| (n, b.to_string())));
+    v
+}
 
 /// A reply as the phone's ADSP sends it (APR v1, 8-word header).
 fn reply(request: &[u8], kind: u16, token: u32, opcode: u32, payload: &[u8]) -> Vec<u8> {
@@ -142,9 +158,12 @@ fn stages(seen: &[Seen]) -> Vec<String> {
 fn every_packet_equals_the_compiled_r11_struct_with_linux_values() {
     let (t, seen) = drive(None, None, None);
     let tx: Vec<_> = seen.iter().filter_map(|s| if let Seen::Tx(stage, b) = s { Some((stage, b)) } else { None }).collect();
-    assert_eq!(tx.len(), EXPECTED.len());
-    for ((stage, bytes), (name, expected)) in tx.iter().zip(EXPECTED) {
-        assert_eq!(format!("{stage:?}"), name);
+    let expected = expected();
+    assert_eq!(tx.len(), expected.len());
+    assert_eq!(write(0), FIRST_WRITE);
+    assert_eq!(write(tone::PERIODS as u32 - 1), LAST_WRITE);
+    for ((stage, bytes), (name, expected)) in tx.iter().zip(&expected) {
+        assert_eq!(format!("{stage:?}"), *name);
         assert_eq!(**bytes, hex(expected), "{name}");
     }
     assert!(t.failure().is_none());
@@ -156,13 +175,10 @@ fn every_packet_equals_the_compiled_r11_struct_with_linux_values() {
 #[test]
 fn linux_order_with_the_amplifier_only_around_the_writes() {
     let (_, seen) = drive(None, None, None);
-    assert_eq!(
-        stages(&seen),
-        [
-            "ClockOn", "PortConfig", "PortStart", "Map", "Open", "CoppOpen", "Route", "Format", "Run", "AmpOn", "Write",
-            "Write", "Write", "Write", "Write", "Eos", "AmpOff", "Close", "Unmap", "CoppClose", "PortStop", "ClockOff"
-        ]
-    );
+    let mut order = vec!["ClockOn", "PortConfig", "PortStart", "Map", "Open", "CoppOpen", "Route", "Format", "Run", "AmpOn"];
+    order.extend(["Write"; tone::PERIODS]);
+    order.extend(["Eos", "AmpOff", "Close", "Unmap", "CoppClose", "PortStop", "ClockOff"]);
+    assert_eq!(stages(&seen), order);
 }
 #[test]
 fn a_dsp_error_at_each_step_closes_only_what_was_opened_in_reverse() {
@@ -306,29 +322,38 @@ fn reset_event_is_transport_loss() {
     assert!(t.done());
 }
 #[test]
-fn pcm_is_half_a_second_of_1khz_at_minus_30_dbfs_with_fades() {
+fn pcm_is_five_seconds_of_1khz_at_minus_12_dbfs_with_fades() {
     let mut pcm = vec![0xa5u8; tone::MAPPING_BYTES];
     tone::fill_pcm(&mut pcm).unwrap();
-    assert_eq!(tone::PCM_BYTES, 96_000);
-    assert_eq!(tone::MAPPING_BYTES, 98_304);
+    assert_eq!(tone::PCM_BYTES, 960_000);
+    assert_eq!(tone::MAPPING_BYTES, 962_560);
     assert!(pcm[tone::PCM_BYTES..].iter().all(|&b| b == 0));
     let samples: Vec<i16> = pcm[..tone::PCM_BYTES].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
     let frames: Vec<(i16, i16)> = samples.chunks(2).map(|c| (c[0], c[1])).collect();
-    assert_eq!(frames.len(), 24_000);
+    assert_eq!(frames.len(), 240_000);
     assert!(frames.iter().all(|(l, r)| l == r));
     let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
-    assert_eq!(peak, 1036);
-    assert!((20.0 * (f64::from(peak) / 32768.0).log10() + 30.0).abs() < 0.01);
+    assert_eq!(peak, 8231);
+    assert!((20.0 * (f64::from(peak) / 32768.0).log10() + 12.0).abs() < 0.01);
     // Fades: silent at both ends, full level only after 20 ms.
     assert_eq!(frames[0].0, 0);
-    assert_eq!(frames[23_999].0, 0);
-    assert!(frames[..480].iter().all(|(l, _)| l.unsigned_abs() <= 518));
+    assert_eq!(frames[239_999].0, 0);
+    assert!(frames[..480].iter().all(|(l, _)| l.unsigned_abs() <= 4116));
     // 1 kHz: 48 samples per period at 48 kHz.
     for (i, (l, _)) in frames[960..1008].iter().enumerate() {
-        let expected = (1036.0 * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin()).round();
+        let expected = (8231.0 * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin()).round();
         assert!((f64::from(*l) - expected).abs() <= 1.0, "{i}");
     }
     assert_eq!(tone::fill_pcm(&mut [0; 16]), Err(Error::Invalid));
+    // In pieces, as the kernel fills its buffer: the same bytes.
+    let mut pieces = vec![0x5au8; tone::MAPPING_BYTES];
+    for (i, chunk) in pieces.chunks_mut(16_384).enumerate() {
+        tone::pcm_at(i * 16_384, chunk).unwrap();
+    }
+    assert_eq!(pieces, pcm);
+    assert_eq!(tone::pcm_at(2, &mut [0; 4]), Err(Error::Invalid));
+    assert_eq!(tone::pcm_at(0, &mut [0; 6]), Err(Error::Invalid));
+    assert_eq!(tone::pcm_at(tone::MAPPING_BYTES - 4, &mut [0; 8]), Err(Error::Invalid));
 }
 
 /// MAX98927 behind a recording bus.
@@ -364,16 +389,17 @@ impl qcom_geni::I2c for Amp<'_> {
     }
 }
 #[test]
-fn amplifier_setup_is_r11_order_with_lowest_gains_and_no_transmit() {
+fn amplifier_setup_is_r11_order_with_r11_digital_gain_lowest_speaker_gain_and_no_transmit() {
     let bus = RefCell::new(Bus::default());
     bus.borrow_mut().regs.insert(0x1ff, 0x40);
     bus.borrow_mut().regs.insert(0x20, 0x03);
     assert_eq!(max98927::prepare_tone(&mut Amp(&bus)), Ok(0x40));
     let b = bus.borrow();
-    // Never enabled during setup; gains are the lowest non-mute codes.
+    // Never enabled during setup; speaker gain is the lowest non-mute code,
+    // digital gain is R11's.
     assert!(!b.writes.iter().any(|&(r, v)| [0x3a, 0xff].contains(&r) && v & 1 != 0));
     assert_eq!(b.regs[&0x3c], 0x01);
-    assert_eq!(b.regs[&0x36], 0x00);
+    assert_eq!(b.regs[&0x36], 0x38);
     // No PCM transmit, no V/I measurement.
     assert_eq!((b.regs[&0x1a], b.regs[&0x1b], b.regs[&0x1c], b.regs[&0x1d], b.regs[&0x3e]), (0, 0, 0xff, 0xff, 0));
     assert!(!b.writes.iter().any(|&(r, _)| r == 0x1e));
@@ -434,10 +460,37 @@ fn enable_follows_r11_cached_update_bits_with_no_read_right_after_power_up() {
     assert_eq!(traced.last, Some(Read(0xff)));
     assert_eq!(format!("{}", Write(0xff, 1)), "write 0x00ff=0x01");
 }
+/// The output cap (max98927.rs and tone.rs): -12 dBFS samples, digital gain
+/// 0x38, speaker gain +3 dB, enforced where the PCM and the gains are set.
+/// Evidence: results/oneplus-6/port-20261111/audio/tone-diag-1/reading.md.
+#[test]
+fn output_cap_holds_for_samples_and_gains() {
+    assert_eq!((tone::MAX_PEAK, max98927::DIGITAL_GAIN_CODE, max98927::SPEAKER_GAIN_CODE), (8231, 0x38, 0x01));
+    assert!(tone::PEAK <= tone::MAX_PEAK);
+    assert!(20.0 * (f64::from(tone::MAX_PEAK) / 32768.0).log10() <= -12.0 + 0.01);
+    let mut pcm = vec![0u8; tone::MAPPING_BYTES];
+    tone::fill_pcm(&mut pcm).unwrap();
+    assert!(pcm.chunks(2).all(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() <= tone::MAX_PEAK as u16));
+    // Louder gains are refused by the fence, and no setup row exceeds the cap.
+    for value in [0x39, 0x40, 0x7f, 0xff] {
+        assert!(!max98927::tone_write_allowed(0x36, value), "{value:#x}");
+    }
+    for value in [0x02, 0x03, 0x05, 0xff] {
+        assert!(!max98927::tone_write_allowed(0x3c, value), "{value:#x}");
+    }
+    assert!(max98927::tone_write_allowed(0x36, 0x38) && max98927::tone_write_allowed(0x3c, 0x01));
+    assert!(!max98927::within_cap(0x36, 0x39) && !max98927::within_cap(0x3c, 0x05));
+    assert!(max98927::TONE_SETUP.iter().all(|&(r, v, _)| max98927::within_cap(r, v)));
+}
 #[test]
 fn the_fence_refuses_other_amplifier_writes() {
     assert!(!max98927::tone_write_allowed(0x3c, 0x05));
-    assert!(!max98927::tone_write_allowed(0x36, 0x38));
+    assert!(max98927::tone_write_allowed(0x36, 0x38));
+    assert!(!max98927::tone_write_allowed(0x36, 0x00));
+    assert!(!max98927::tone_write_allowed(0x36, 0x7f));
+    // No flag clear, no clock monitor enable, no V/I feedback.
+    assert!(!max98927::tone_write_allowed(0x0d, 0xff));
+    assert!(!max98927::tone_write_allowed(0x11, 0x01));
     assert!(!max98927::tone_write_allowed(0x3e, 0x03));
     assert!(!max98927::tone_write_allowed(0x1a, 0x03));
     assert!(!max98927::tone_write_allowed(0x100, 0x01));
@@ -508,17 +561,16 @@ fn whole_tone_over_the_apr_channel_with_paced_write_done() {
     assert_eq!(amp, ["on", "off"]);
     let audio = peer.audio.unwrap();
     let ops: Vec<u32> = audio.requests.iter().map(|r| word(r, 16)).collect();
-    assert_eq!(
-        ops,
-        [
-            0x100f3, 0x100ef, 0x100e5, 0x10d92, 0x10db3, 0x10326, 0x10325, 0x10d98, 0x10daa, 0x10dab, 0x10dab, 0x10dab,
-            0x10dab, 0x10dab, 0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3
-        ]
-    );
+    let mut want = vec![0x100f3, 0x100ef, 0x100e5, 0x10d92, 0x10db3, 0x10326, 0x10325, 0x10d98, 0x10daa];
+    want.extend([0x10dab; tone::PERIODS]);
+    want.extend([0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
+    assert_eq!(ops, want);
     // The real map handle and COPP went into the later commands.
     assert_eq!(word(&audio.requests[9], 28), MAP_HANDLE);
     assert_eq!(u16::from_le_bytes([audio.requests[6][32], audio.requests[6][33]]), COPP_ID);
-    assert_eq!(u16::from_le_bytes([audio.requests[17][10], audio.requests[17][11]]), COPP_ID);
+    let close = 9 + tone::PERIODS + 3;
+    assert_eq!(word(&audio.requests[close], 16), 0x10327);
+    assert_eq!(u16::from_le_bytes([audio.requests[close][10], audio.requests[close][11]]), COPP_ID);
     assert_eq!(t.map_handle(), None);
     assert_eq!(t.copp(), None);
 }
@@ -530,7 +582,7 @@ fn silent_dsp_over_the_apr_channel_still_ends_with_the_amplifier_off() {
     assert_eq!(amp, ["on", "off"]);
     assert_eq!(t.cleanup_failures().0, 1);
     let ops: Vec<u32> = peer.audio.unwrap().requests.iter().map(|r| word(r, 16)).collect();
-    assert_eq!(ops[14..], [0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
+    assert_eq!(ops[9 + tone::PERIODS..], [0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
 }
 #[test]
 fn tone_2_last_reply_decodes_as_the_clock_off_success() {
