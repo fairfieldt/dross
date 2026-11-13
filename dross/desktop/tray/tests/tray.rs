@@ -3,7 +3,8 @@ use oscar_text::TextSystem;
 use oscar_tray::{
     icons,
     model::{self, Battery, Joined, Power, Wired, WifiGlyph},
-    panel::{BatteryPanel, NetworkPanel, Outcome, Wifi, WifiPanel, ZonePanel},
+    panel::{BatteryPanel, NetworkPanel, Outcome, VolumePanel, Wifi, WifiPanel, ZonePanel},
+    volume::{Client as VolumeClient, Volume},
     settings::Settings,
 };
 use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
@@ -475,5 +476,70 @@ fn zone_panel_starts_on_the_zone_in_use_and_sets_the_one_chosen() {
     assert_eq!(settle(&mut ui, &mut panel), Outcome::Close);
     assert_eq!(panel.take_chosen().as_deref(), Some("Europe/London"));
     assert_eq!(panel.take_chosen(), None, "once");
+    assert_eq!(panel.handle(&mut ui, Event::WindowFocus(false)), Outcome::Close);
+}
+
+#[test]
+fn volume_requests_never_wait_and_only_the_awaited_answer_counts() {
+    use audiod::stream::{Endpoint, Request, reply};
+    let mut client = VolumeClient::default();
+    assert!(client.idle(0) && client.volume().is_none());
+    let get = client.request(None, 1000);
+    let asked = Request::check(&get, 0, Endpoint::Control, 1000).expect("a request the service accepts");
+    assert!(!client.idle(1001), "one at a time");
+    // Not an answer, and an answer to something else.
+    assert!(!client.answer(&[0; 8]));
+    assert!(!client.answer(&reply(asked.id + 9, 0, 0, Volume { level: 1, muted: false })));
+    assert!(client.volume().is_none());
+    assert!(client.answer(&reply(asked.id, 0, 0, Volume { level: 50, muted: false })));
+    assert_eq!(client.volume(), Some(Volume { level: 50, muted: false }));
+    assert!(client.idle(1002));
+    // Setting shows at once; the service's answer is what stays.
+    let set = client.request(Some(Volume { level: 80, muted: true }), 2000);
+    let asked = Request::check(&set, 0, Endpoint::Control, 2000).unwrap();
+    assert_eq!((asked.value, asked.flag), (80, 1));
+    assert_eq!(client.volume(), Some(Volume { level: 80, muted: true }));
+    assert!(client.answer(&reply(asked.id, 0, 0, Volume { level: 75, muted: true })));
+    assert_eq!(client.volume(), Some(Volume { level: 75, muted: true }));
+    // A request the service never answers stops blocking the next once its time is up, and a late answer to it is ignored.
+    let late = Request::check(&client.request(None, 3000), 0, Endpoint::Control, 3000).unwrap();
+    assert!(!client.idle(3000 + 1_000_000_000) && client.idle(3000 + 2_000_000_000));
+    let next = Request::check(&client.request(None, 5_000_000_000), 0, Endpoint::Control, 5_000_000_000).unwrap();
+    assert!(!client.answer(&reply(late.id, 0, 0, Volume { level: 1, muted: false })));
+    assert_eq!(client.volume(), Some(Volume { level: 75, muted: true }));
+    // A refusal is no volume to show.
+    assert!(client.answer(&reply(next.id, -1, 0, Volume { level: 0, muted: false })));
+    assert_eq!(client.volume(), None);
+}
+
+#[test]
+fn volume_icon_and_panel() {
+    let at = |level, muted| icons::volume(Volume { level, muted });
+    assert!(dark(&at(10, false)) < dark(&at(50, false)) && dark(&at(50, false)) < dark(&at(100, false)));
+    assert_eq!(at(60, true), at(0, false), "muted and zero are both silence");
+    assert_ne!(at(60, true), at(60, false));
+    let mut ui = window(240, 84);
+    let mut panel = VolumePanel::build(&mut ui, Volume { level: 50, muted: false });
+    ui.frame().unwrap();
+    let find = |ui: &mut Ui<Headless>, role, name: &str| described(ui).into_iter().find(|i| i.role == role && i.name == name).unwrap();
+    let settle = |ui: &mut Ui<Headless>, panel: &mut VolumePanel| loop {
+        let clock = ui.backend().clock;
+        match ui.wait(clock).unwrap() {
+            Event::Timeout => break,
+            event => assert_eq!(panel.handle(ui, event), Outcome::Stay),
+        }
+    };
+    assert_eq!(find(&mut ui, Role::Slider, "Volume").value, "50");
+    assert_eq!(panel.take_wanted(), None);
+    ui.input(oscar_ui::Input::press(oscar_ui::Key::Right, oscar_ui::Mods::default()));
+    settle(&mut ui, &mut panel);
+    assert_eq!(panel.take_wanted(), Some(Volume { level: 55, muted: false }), "a key moves it by five");
+    let mute = find(&mut ui, Role::Checkbox, "Mute");
+    ui.invoke(mute.id, Action::Activate);
+    settle(&mut ui, &mut panel);
+    assert_eq!(panel.take_wanted(), Some(Volume { level: 55, muted: true }));
+    // What the service says shows, as when another program changed it.
+    panel.show(&mut ui, Volume { level: 20, muted: false });
+    assert_eq!(find(&mut ui, Role::Slider, "Volume").value, "20");
     assert_eq!(panel.handle(&mut ui, Event::WindowFocus(false)), Outcome::Close);
 }

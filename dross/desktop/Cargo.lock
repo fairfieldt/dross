@@ -70,6 +70,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "audiod"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1610,6 +1617,7 @@ dependencies = [
 name = "oscar-launcher"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
@@ -1671,7 +1679,9 @@ name = "oscar-quake"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "miniz_oxide 0.8.9",
  "oscar-desktop",
@@ -1689,7 +1699,9 @@ dependencies = [
 name = "oscar-quakegl"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "cc",
+ "dross-abi",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
@@ -1802,6 +1814,7 @@ dependencies = [
 name = "oscar-tray"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",

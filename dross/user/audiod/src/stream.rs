@@ -1,12 +1,16 @@
 //! Version 2: continuous streams, mixing and system volume.
 //!
 //! A `stream` endpoint carries one application stream: STREAM_WRITE moves one
-//! Memory handle with up to one second of 48 kHz S16 LE stereo at byte 0; the
+//! Memory handle with up to one second of 48 kHz S16 LE stereo at byte 0 (the
+//! object must cover the page-rounded length, as for version 1 PLAY); the
 //! service copies it into the stream's queue and replies at once with the
 //! frames still queued. A write that would queue more than QUEUE_FRAMES is
 //! refused with ShouldWait and nothing is queued, so a client paces itself on
 //! the replies (or STREAM_STATUS). A `control` endpoint (the system volume UI)
-//! accepts only VOLUME_GET and VOLUME_SET. Every request is 32 bytes:
+//! accepts only VOLUME_GET and VOLUME_SET. A `factory` endpoint answers
+//! STREAM_OPEN with a new stream endpoint (one handle in the reply), up to
+//! MAX_STREAMS at a time; the launcher holds one and gives each application
+//! its own stream. Every request is 32 bytes:
 //!
 //! | Offset | Field |
 //! | --- | --- |
@@ -29,6 +33,8 @@ pub const STREAM_WRITE: u32 = 4;
 pub const STREAM_STATUS: u32 = 5;
 pub const VOLUME_GET: u32 = 6;
 pub const VOLUME_SET: u32 = 7;
+pub const STREAM_OPEN: u32 = 8;
+pub const MAX_STREAMS: usize = 8;
 pub const MESSAGE_BYTES: usize = 32;
 pub const MAX_WRITE_FRAMES: u32 = crate::RATE;
 /// Per-stream queue bound: half a second of audio.
@@ -38,6 +44,7 @@ pub const QUEUE_FRAMES: usize = crate::RATE as usize / 2;
 pub enum Endpoint {
     Stream,
     Control,
+    Factory,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -77,6 +84,7 @@ impl Request {
         let allowed = match endpoint {
             Endpoint::Stream => matches!(r.op, STREAM_WRITE | STREAM_STATUS | VOLUME_GET | INFO | CLOSE),
             Endpoint::Control => matches!(r.op, VOLUME_GET | VOLUME_SET),
+            Endpoint::Factory => matches!(r.op, STREAM_OPEN | VOLUME_GET),
         };
         let fields = match r.op {
             STREAM_WRITE => (1..=MAX_WRITE_FRAMES).contains(&r.value) && r.flag == 0,
@@ -158,6 +166,9 @@ impl Mixer {
         if self.streams.iter().any(|s| s.key == key) {
             return Err(Error::Busy);
         }
+        if self.streams.len() >= MAX_STREAMS {
+            return Err(Error::NoResources);
+        }
         self.streams.try_reserve(1).map_err(|_| Error::NoMemory)?;
         self.streams.push(Stream { key, queue: VecDeque::new() });
         Ok(())
@@ -230,6 +241,9 @@ mod tests {
         assert!(Request::check(&ok(STREAM_WRITE, 480, 0).encode(), 1, Endpoint::Control, now).is_err());
         assert!(Request::check(&ok(VOLUME_SET, 101, 0).encode(), 0, Endpoint::Control, now).is_err());
         assert!(Request::check(&ok(VOLUME_GET, 0, 0).encode(), 0, Endpoint::Stream, now).is_ok());
+        assert!(Request::check(&ok(STREAM_OPEN, 0, 0).encode(), 0, Endpoint::Factory, now).is_ok());
+        assert!(Request::check(&ok(STREAM_OPEN, 0, 0).encode(), 0, Endpoint::Stream, now).is_err());
+        assert!(Request::check(&ok(STREAM_WRITE, 480, 0).encode(), 1, Endpoint::Factory, now).is_err());
         let late = Request { deadline: now, ..ok(VOLUME_GET, 0, 0) };
         assert_eq!(Request::check(&late.encode(), 0, Endpoint::Stream, now), Err(Error::TimedOut));
         let far = Request { deadline: now + 3_000_000_000, ..ok(VOLUME_GET, 0, 0) };
@@ -268,6 +282,10 @@ mod tests {
         m.close(1);
         assert_eq!((m.queued(1), m.streams()), (None, 1));
         assert_eq!(m.write(1, &[0; 4]), Err(Error::NotFound));
+        for key in 10..17 {
+            m.open(key).unwrap();
+        }
+        assert_eq!(m.open(17), Err(Error::NoResources));
     }
     #[test]
     fn volume_curve_is_cubic_from_silence_to_unity() {

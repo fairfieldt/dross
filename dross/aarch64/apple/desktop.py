@@ -48,7 +48,7 @@ def dcp_service(settings):
 WIFI_ROOT = '/dross-m2/wifi'
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
                  'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifistore',
-                 'channel wifiadmin', 'channel wifiui']
+                 'channel wifiadmin', 'channel wifiui', 'channel wifisuspend']
 WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
                'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
@@ -56,7 +56,14 @@ WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @
                'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0']
 WIFI_SERVICE = ('native apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma '
                 '@pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware '
-                '@wifiethernet=ethernet @wifistore=store @wifiadmin=services')
+                '@wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant')
+# Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
+# its own process. Applications get streams from the launcher's factory; the tray gets the volume control.
+AUDIO_CHANNELS = ['channel pmgraudio', 'channel speakermodel', 'channel audiofactory', 'channel audiocontrol']
+AUDIO_OWNERS = ['native dross-speaker-model @speakermodel=feedback',
+                'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
+                '@speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0']
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
 # The private store, the Wi-Fi control service, and the launcher's own view of that service.
@@ -64,7 +71,8 @@ WIFI_BROKER = ' @wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wif
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, mic=False, mic_check=None):
+                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
+                  mic=False, mic_check=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
     # then restarts or powers off through the SMC.
@@ -74,9 +82,15 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (['channel scanout', 'channel dcpready'] if windowd_gpu and dcp is not None else []) \
         + (WIFI_CHANNELS if wifi else []) + (['channel wificheck'] if wifi_check else []) \
         + (['channel shot', 'channel shotnet'] if screenshot_port else []) \
+        + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
         + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else [])
     power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
-             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin')
+             '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
+             # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
+             '@unix-power=power-menu/unix')
+    if wifi:
+        # Wi-Fi is quiesced when the lid closes and resumed when it opens (powerd::suspend).
+        power += ' @wifisuspend=participant/wifi'
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
@@ -104,12 +118,23 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                        usb, smc + (' @smcradio=radio %radio-profile=$apple-smc-radio-profile' if wifi else ''),
                        'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',
                        ' '.join(mtp)] + (WIFI_OWNERS if wifi else [])
+            if audio:
+                if not wifi:
+                    result += ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrobserve=observe @pmgrready=ready',
+                               'require pmgrready 5000 7265616479']
+                result[-len(WIFI_OWNERS) if wifi else -2] += ' @pmgraudio=audio'
+                result += AUDIO_OWNERS
             continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
             continue
         if line == 'reboot':
             line = 'reboot powersystem'
+            if observe:
+                # init keeps the network and the log up through a final sleep, then restarts:
+                # capture-network.py's capture at the runtime mark still finds the machine.
+                result.append(line)
+                line = f'sleep {observe * 1000}'
         if line.startswith('native fsd '):
             line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
                                                           f'%partition=2 %files-root={writable_root or "/"} %source-root={writable_root or "/"}')
@@ -183,6 +208,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
+                if vkcheck:
+                    # The renderer's correctness checks on this GPU, before any compositor uses it.
+                    result.append('native-check oscar-vkcheck 0 @+agx=gpu')
             if browser_url and 'browser' in start.split(','):
                 # netd is ready before the USB Ethernet link comes up (about 4 s later on hallow); a page
                 # the browser opens at boot would fail as unreachable (results/apple-m2/servo-network/hw-tls-lan-1).
@@ -198,6 +226,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 line += f' %browser-url={browser_url}'
             if wifi:
                 line += ' @wifiui=wifi'
+            if audio:
+                line += ' @audiofactory=audio @audiocontrol=volume'
         result.append(line)
         result += after
         after.clear()
@@ -205,7 +235,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
             or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
             or text.count('@powermenu=power-menu') != 2
-            or (windowd_gpu and not agx)
+            or ((windowd_gpu or vkcheck) and not agx)
             or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
@@ -225,15 +255,21 @@ def main():
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
                         help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
-                             'e.g. "%%iomfb=1 %%scanout-ms=5000 %%brightness=300"')
+                             'e.g. "%%scanout-ms=5000 %%brightness=300"')
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
                         help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
                              'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
+                        help='keep the network and log up this long after the session ends, before the restart')
+    parser.add_argument('--vkcheck', type=Path, metavar='FILE',
+                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
+    parser.add_argument('--audio', type=Path, metavar='SPEAKER_MODEL',
+                        help='speaker audio: the dross-speaker-model ELF built per toolchain/speaker-safety')
     parser.add_argument('--mic', action='store_true',
                         help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
                              'whose apps.conf line has microphone reach')
@@ -248,8 +284,8 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    if args.windowd_gpu and not args.agx:
-        parser.error('--windowd-gpu needs --agx: the compositor renders through the AGX owner.')
+    if (args.windowd_gpu or args.vkcheck) and not args.agx:
+        parser.error('--windowd-gpu and --vkcheck need --agx: they render through the AGX owner.')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
     if args.gateway not in args.address.network:
@@ -287,7 +323,7 @@ def main():
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
-                + (['apple-pmgr'] if args.wifi else []) + (['apple-dcpd'] if args.dcp is not None else []))
+                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
                    cwd=ROOT, check=True)
@@ -305,6 +341,11 @@ def main():
             subprocess.run(build + ['-p', 'oscar-wifi-control', '--features', 'native', '--bin', 'wifi-control-check'],
                            cwd=ROOT, check=True)
             services.append('wifi-control-check')
+    if args.audio:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                        '--config', 'profile.release.debug=0', '-p', 'apple-audio', '--features', 'native,feedback-native',
+                        '--bin', 'apple-audio'], cwd=ROOT, check=True)
+        services.append('apple-audio')
     mic = args.mic or args.mic_check is not None
     if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
@@ -315,13 +356,19 @@ def main():
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target
-    if args.windowd_gpu:
-        payload = args.windowd_gpu.read_bytes()
+    if args.audio:
+        target = directory / 'dross-speaker-model'
+        target.write_bytes(compact(args.audio.read_bytes()))
+        modules['dross-speaker-model'] = target
+    for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck')]:
+        if not option:
+            continue
+        payload = option.read_bytes()
         if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (2, 183):
-            parser.error('--windowd-gpu: expected a static AArch64 executable')
-        target = directory / 'oscar-windowd-gpu'
+            parser.error(f'{name}: expected a static AArch64 executable')
+        target = directory / name
         target.write_bytes(compact(payload))
-        modules['oscar-windowd-gpu'] = target
+        modules[name] = target
     if args.screenshot_port:
         subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
                         '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
@@ -349,7 +396,8 @@ def main():
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port, mic, args.mic_check))
+                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
+                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})

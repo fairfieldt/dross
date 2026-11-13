@@ -1,6 +1,9 @@
 //! QuakeSpasm in an Oscar window. The engine is unchanged: it renders with desktop OpenGL through Mesa, and calls SDL 2
 //! for everything else. `platform/gl.c` gives it a context and copies each frame to the window's native Memory.
-//! Bootstrap: `window`, and values `width` and `height`. The argument `-basedir` says where the player's data is.
+//! Bootstrap: `window`, and values `width` and `height`; `audio`, a stream from the launcher, gives it sound. The
+//! argument `-basedir` says where the player's data is.
+#[path = "../../quake/src/bin/oscar-quake/audio.rs"]
+mod audio;
 #[path = "../../quake/src/bin/oscar-quake/platform.rs"]
 mod platform;
 
@@ -44,8 +47,11 @@ fn main() {
     let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
     let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
     platform::install(window);
+    if let Some(stream) = b.handle("audio") {
+        audio::install(stream);
+    }
     let argv: Vec<String> = std::env::args().collect();
-    let (arguments, directory) = data::engine_arguments(&argv, width, height);
+    let (arguments, directory) = data::engine_arguments(&argv, width, height, audio::available());
     if let Some(message) = data::missing(&directory) {
         println!("oscar-quakegl: {message}");
         platform::show(&message);

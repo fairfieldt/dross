@@ -50,6 +50,11 @@ fn main() -> Result<()> {
     println!("graphics device: {}", gpu.device_name);
     gpu.check_queue_sync()?;
     println!("ok: empty submits, waiting for idle and semaphores");
+    // More commands than one driver submission takes (Honeykrisp: 64), in one vkQueueSubmit.
+    for count in [100, 200] {
+        gpu.check_command_batch(count)?;
+        println!("ok: {count} command buffers in one submission");
+    }
     let mut frame = Frame::new(width, height)?;
     let mut expected = Canvas::new(width, height).unwrap();
     // Exact solid/texture pixels exercise rasterization, fragment storage reads,

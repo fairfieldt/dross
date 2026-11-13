@@ -36,6 +36,7 @@ def main():
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
     parser.add_argument('--browser', type=Path, help='Servo browser ELF from desktop/browser/tools/build-m2.py --bin oscar-browser-window')
     parser.add_argument('--browser-roots', type=Path, help='PEM bundle of the certificate authorities the browser trusts; required with --browser')
+    parser.add_argument('--quake-timedemo', action='store_true', help='Quake runs `timedemo demo1` when it starts and logs the frame rate')
     args = parser.parse_args()
     if bool(args.browser) != bool(args.browser_roots):
         parser.error('--browser and --browser-roots go together')
@@ -216,7 +217,7 @@ reboot
             archive.addfile(alias)
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
         # Repeatable timedemo gain in the CPU VM: results/continuing-work-20261107/hallow-games/.
-        settings = b'r_scale 2\n'
+        settings = b'r_scale 2\n' + (b'timedemo demo1\n' if args.quake_timedemo else b'')
         config = tarfile.TarInfo('root/quake/id1/autoexec.cfg')
         config.size = len(settings)
         archive.addfile(config, io.BytesIO(settings))
