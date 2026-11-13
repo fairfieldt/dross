@@ -79,7 +79,7 @@ BOOT_UPDATE_SERVICES_LINES = [
     'service apple-ans ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                     for n in ('coprocessor', 'nvme', 'sart'))
     + f' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition={DROSSBOOT_GUID} %writable=1',
-    'service boot-update @bootslots=block @bootview=view %command=apply']
+    'service boot-update @+bootslots=block @bootview=view %command=apply']
 BOOT_UPDATE_BROKER = ' @bootview=view/bootupdate %rules/bootupdate=files:files'
 # Programs shipped to a running session (desktop/tools/ship.py), on the writable disk: fsd serves this as `programs`,
 # which the launcher prefers to its own modules, and the root's /oscar/bin/VERSION and /oscar/apps.conf point here.
