@@ -363,6 +363,80 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
+def restart_keeps_the_disk(out, accel):
+    """Three boots on one disk that outlasts them (a file behind virtio-blk, where a phone has its own storage), each
+    ended by one of the phone's two restarts. The first formats the disk, stores a file where ship.py puts programs
+    without a sync and ends with init's `reboot` (usb_console.py --restart: dwc3d says `done`, init reboots); the
+    second reads it back, stores another and runs `reboot` as an SSH session does (the Unix server resets). The third
+    reads that. Both restarts have the Unix server finish its disks first: after each, the disk must be a filesystem
+    that fsd unmounted, with nothing in its journal to replay, and no later boot may format it again."""
+    sys.path.insert(0, str(ROOT / 'phone'))
+    import stage_unix
+    import tarfile, io
+    folder = f'/oscar/bin/{ship.protocol_version()}'
+    first, second = 'stored before init restarted', 'stored before reboot'
+    scripts = {1: f'sh /etc/phone-disk.sh && mkdir -p {folder} && echo "{first}" > {folder}/first && echo "restart: stored"\n',
+               2: f'test "$(cat {folder}/first)" = "{first}" && echo "{second}" > {folder}/second && echo "restart: kept, stored" '
+                  f'&& reboot\n',
+               3: f'test "$(cat {folder}/first)" = "{first}" && test "$(cat {folder}/second)" = "{second}" '
+                  f'&& echo "restart: kept"\n'}
+    expected = {1: 'restart: stored', 2: 'restart: kept, stored', 3: 'restart: kept'}
+    target = ROOT / 'target/phone'
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='restart-', dir=target) as directory:
+        work = Path(directory)
+        disk = work / 'disk.img'
+        disk.write_bytes(b'')
+        os.truncate(disk, 64 << 20)
+        archive_path = stage_unix.stage(UNIX, work)
+        with tarfile.open(archive_path, 'a', format=tarfile.USTAR_FORMAT) as archive:
+            for boot, content in scripts.items():
+                info = tarfile.TarInfo(f'etc/restart-{boot}.sh')
+                info.size, info.mode = len(content), 0o644
+                archive.addfile(info, io.BytesIO(content.encode()))
+        for boot in scripts:
+            conf = f'''channel disk
+channel fsready
+mount root /disk
+native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk %base=$virtio-base %count=$virtio-count %irq=$virtio-irq
+native fsd @disk=block @root=service @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
+wait fsready 20000
+check /bin/busybox 0 sh /etc/restart-{boot}.sh
+reboot
+'''
+            (work / 'init.conf').write_text(conf)
+            (out / f'restart-{boot}.conf').write_text(conf)
+            bundle = work / f'modules-{boot}'
+            pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('unixd', NATIVE / 'unixd'),
+                          ('fsd', NATIVE / 'fsd'), ('rootfs.tar', archive_path), ('init.conf', work / 'init.conf')])
+            log = out / f'restart-{boot}.log'
+            command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3',
+                       '-accel', accel + (',thread=multi' if accel == 'tcg' else ''), '-cpu', 'max' if accel == 'tcg' else 'host',
+                       '-smp', '4', '-m', '1G', '-global', 'virtio-mmio.force-legacy=false',
+                       '-kernel', str(ROOT / 'target/dross-aarch64.Image'), '-initrd', str(bundle),
+                       '-drive', f'if=none,id=disk,format=raw,file={disk}', '-device', 'virtio-blk-device,drive=disk',
+                       '-display', 'none', '-serial', f'file:{log}', '-monitor', 'none', '-nic', 'none', '-no-reboot']
+            try:
+                subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'the machine did not restart; see {log}')
+            text = log.read_text(errors='replace')
+            # Boot 2 never reaches init's verdict: its script restarts the machine from inside the check.
+            if expected[boot] not in text or (boot != 2 and 'all checks passed' not in text):
+                raise RuntimeError(f'boot {boot} on the kept disk failed; see {log}')
+            if 'vfs: /disk unmounted' not in text:
+                raise RuntimeError(f'boot {boot}: the Unix server did not finish the disk before the restart; see {log}')
+            if boot > 1 and 'format: new ext4 filesystem' in text:
+                raise RuntimeError(f'boot {boot} formatted a disk that had a filesystem; see {log}')
+            # ext4's superblock, 1024 bytes in: state 1 is unmounted cleanly, and incompat bit 4 says the journal
+            # still needs replaying.
+            superblock = disk.read_bytes()[1024:2048]
+            state = int.from_bytes(superblock[58:60], 'little')
+            needs_recovery = int.from_bytes(superblock[96:100], 'little') & 4
+            if superblock[56:58] != b'\x53\xef' or state != 1 or needs_recovery:
+                raise RuntimeError(f'after boot {boot} the disk was not left clean: state {state}, needs recovery {needs_recovery}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',choices=list(DEVICES),default='6t',help='6t and 6 are the OnePlus phones')
@@ -458,7 +532,10 @@ def main():
                 qmp = Qmp(qmp_path)
                 if args.check:
                     check(qmp, out, dimensions, child,scale,cutout,panel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation\n')
+                    qmp.close(); qmp = None
+                    child.terminate(); child.wait(timeout=10)
+                    restart_keeps_the_disk(out, args.accel)
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)
