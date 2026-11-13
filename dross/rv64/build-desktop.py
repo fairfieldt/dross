@@ -20,6 +20,7 @@ OUTPUT = ROOT / 'target/rv64-gl'
 NATIVE = {
     'oscar-scrawl': ('-p', 'oscar-scrawl', '--features', 'app', '--bins'),
     'oscar-notepad': ('-p', 'oscar-notepad', '--features', 'app', '--bins'),
+    'oscar-recorder': ('-p', 'oscar-recorder', '--features', 'app', '--bin', 'oscar-recorder'),
     'oscar-lichess': ('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'),
     'oscar-webb3': ('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'),
     'oscar-chat-gui': ('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins'),

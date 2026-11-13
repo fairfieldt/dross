@@ -2,6 +2,7 @@ title = {{Open}}
 search = {{Program name}}
 terminal = {{Terminal}}
 notepad = {{Notepad}}
+recorder = {{Recorder}}
 six = {{Six}}
 scrawl = {{Scrawl}}
 chat = {{Oscar}}
@@ -13,6 +14,7 @@ python = {{Python}}
 controls = {{Every Control}}
 
 lichess = {{Lichess}}
+rag = {{Rag}}
 
 browser = {{Browser}}
 gps = {{GPS}}

@@ -122,6 +122,10 @@ impl<C: Calls> Drop for Caller<C> {
 impl Caller<Syscalls> {
     /// One further owned contiguous region at `iova`, after the fixed probe map
     /// and before any endpoint bus mastering.
+    /// The domain, to hand to the next run of the service (DRIVER-RESTART.md).
+    pub fn take_domain(&mut self) -> Option<OwnedHandle> {
+        self.domain.take()
+    }
     pub fn map_extra(&mut self, memory: &Memory, length: u64, iova: u64) -> Result<(), Error> {
         if self.state != State::Mapped {
             return Err(Error::Busy);

@@ -72,7 +72,7 @@ def main():
     if args.browser:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', 'oscar-native-supervisor', '--features', 'native', '--bin', 'oscar-native-supervisor'])
-    for package, feature in [('oscar-launcher', 'native'), ('oscar-notepad', 'app'),
+    for package, feature in [('oscar-launcher', 'native'), ('oscar-notepad', 'app'), ('oscar-recorder', 'app'),
                              ('oscar-scrawl', 'app'), ('oscar-six', 'app'), ('oscar-ui-native', 'native'),
                              ('oscar-trash', 'app'), ('oscar-tray', 'native')]:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
@@ -86,6 +86,10 @@ def main():
                  AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
     run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
          '--target', 'aarch64-unknown-none', '-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'],
+        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
+                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
+    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
+         '--target', 'aarch64-unknown-none', '-p', 'oscar-rag', '--no-default-features', '--features', 'app', '--bin', 'oscar-rag'],
         env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
                  AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
     run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
@@ -112,8 +116,8 @@ def main():
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
-                 'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal', 'oscar-tray']
+    app_names = ['oscar-term', 'oscar-notepad', 'oscar-recorder', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess', 'oscar-rag',
+                 'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     # The browser gets copies of exactly these read-only assets, checked against their lengths and hashes.
     browser_assets = [('tls-roots.pem', args.browser_roots, 'asset/tls-roots', 'tls-roots'),
@@ -141,7 +145,9 @@ channel netready
 channel netadmin
 {'channel resolver' + chr(10) if args.browser else ''}mount root /disk
 netservice netservice
-broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network
+channel tray
+channel trayview
+broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network @trayview=view/tray %rules/tray=files:files,net/connect:network
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %source-root=/home %epoch=$boot-epoch
 native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready{' @resolver=native/resolver %dns-server=10.0.2.3' if args.browser else ''}
@@ -149,13 +155,17 @@ require fsready 60000 7265616479
 check /bin/busybox 0 mkdir -p /disk/.tailscale
 check /bin/busybox 0 chmod 700 /disk/.tailscale
 start /bin/busybox sh /etc/tailscale.sh
-native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe{browser}
+native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca @module/webb3-ca=grant/oscar-rag/ca %rag=rd.tdf.sh %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe{browser}
+TRAY
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
 reboot
 '''
+    # The taskbar's status icons, run as a service so a new build can replace them on a running desktop. A touch
+    # shell has no taskbar to show them on.
+    conf = conf.replace('TRAY\n', '' if display else f'service oscar-tray @tray=tray @trayview=services {font_args}\n')
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -165,7 +175,7 @@ reboot
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
-                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
+                                          'oscar-notepad', 'oscar-recorder', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess', 'oscar-rag',
                                           'oscar-chat-gui', 'oscar-terminal', 'oscar-tray']]
     if display:
         modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]

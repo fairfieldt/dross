@@ -488,32 +488,45 @@ def tray(work, accel):
     # A disk for the desktop's settings, with the home directory fsd serves as the user's files.
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # And, for the last session, a build of the tray to put where init looks for a shipped service while the desktop
+    # runs, as `desktop/tools/ship.py --restart oscar-tray` does on a real machine (user/init/src/service.rs).
+    (home / 'staged').mkdir()
+    (home / 'test').mkdir()
+    shutil.copy(DESKTOP / 'oscar-tray', home / 'staged/oscar-tray')
+    (home / 'test/ship.sh').write_text('sleep 25\nmkdir -p /tmp/services\ncp /disk/staged/oscar-tray /tmp/services/oscar-tray.new\n'
+                                       'mv /tmp/services/oscar-tray.new /tmp/services/oscar-tray\n')
     image = work / 'disk.img'
-    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
-            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nchannel root\n'
-            'channel audiocontrol\n'
-            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-            '%rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files\n'
+            'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nmount root /disk\n'
+            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\n'
+            'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
+            '@services=view/desktop %rules/desktop=net/connect:network,files:files '
+            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
             'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
+            'native tray-mic-fake @micadmin=services MICROPHONE\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
-            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
+            f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
-            f'native oscar-launcher @launch=windowd @services=services @audiocontrol=volume @module/oscar-tray=module/oscar-tray {fonts}\n'
+            f'native oscar-launcher @launch=windowd @services=services {fonts}\n'
+            f'service oscar-tray @tray=tray @trayview=services @audiocontrol=volume {fonts}\n'
+            'SHIP'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake', 'tray-volume-fake', 'oscar-screenshot']],
+                                                     'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    def boot():
-        return Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+    def boot(microphone='', ship=''):
+        # In the first session nothing uses the microphone; in the second something does for a while. In the third
+        # the Unix side's shell ships a new tray.
+        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                      arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                                 '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                                 '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
@@ -549,7 +562,7 @@ def tray(work, accel):
             time.sleep(.08)
     WIRED, WIFI, VOLUME, BATTERY = [(14 + 22 * index, 784) for index in range(4)]
     try:
-        for marker in [b'launcher: started oscar-tray', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
+        for marker in [b'tray: started', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
                        b'tray: battery Some(Battery { percent: 82, power: Charging })', b'tray: wired Some(Wired { up: true']:
             guest.wait_for(marker, 90)
         idle = settle('the icons')
@@ -561,9 +574,10 @@ def tray(work, accel):
         print('ok four icons: wired, Wi-Fi, volume and battery, each from its service', flush=True)
         # Wi-Fi: the list, then Home with its password, all from the keyboard.
         click(qmp_path, *WIFI)
-        looking = settle('the Wi-Fi panel', idle)
-        # The panel opens saying it's looking; the networks follow at its next refresh.
-        listed = settle('the networks', looking)
+        settle('the Wi-Fi panel', idle)
+        # The panel opens saying it's looking; the networks follow at its next refresh, a second later at most.
+        time.sleep(2.5)
+        listed = settle('the networks', idle)
         shot('wifi-networks')
         # The pointer chooses a row, which shows its button; Enter then joins it, as the button would.
         click(qmp_path, 60, 493)
@@ -656,7 +670,9 @@ def tray(work, accel):
         click(qmp_path, *WIRED)
         closed = settle('the network panel closing', back)
         click(qmp_path, *WIFI)
-        panel = settle('the networks again', settle('the Wi-Fi panel again', closed))
+        settle('the Wi-Fi panel again', closed)
+        time.sleep(2.5)
+        panel = settle('the networks again', closed)
         # The switch is the first control; Shift-Tab from the list reaches it, and Space turns Wi-Fi off.
         keys(['shift-tab', 'spc'])
         guest.wait_for(b'tray: wifi Some(Off)', 30)
@@ -687,11 +703,53 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot()
-        guest.wait_for(b'tray: time zone Asia/Kolkata', 90)
-        settle('the desktop again')
+        guest = boot(' %start-ms=40000 %for-ms=8000')
+        # Every icon is up before this session's pictures: the wired one waits for its address.
+        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some']:
+            guest.wait_for(marker, 90)
+        quiet = settle('the desktop again')
         shot('next-session')
         print('ok the time zone is kept for the next session', flush=True)
+        # The microphone indicator: there only while something captures, between volume and battery.
+        if b'tray: microphone\n' not in guest.output.replace(b'\r', b'') or b'tray: microphone in use' in guest.output:
+            raise RuntimeError('the microphone service was not reached, or something already captures')
+        guest.wait_for(b'tray-mic-fake: capturing', 60)
+        guest.wait_for(b'tray: microphone in use', 10)
+        live = settle('the microphone indicator', quiet)
+        shot('microphone-in-use')
+        if icon(live, 3) == icon(quiet, 3) or icon(live, 4) != icon(quiet, 3):
+            raise RuntimeError('the microphone indicator is not between volume and battery')
+        guest.wait_for(b'tray-mic-fake: stopped', 20)
+        guest.wait_for(b'tray: microphone not in use', 10)
+        after = settle('the indicator gone', live)
+        if [icon(after, index) for index in range(4)] != [icon(quiet, index) for index in range(4)]:
+            raise RuntimeError('the microphone indicator stayed after the capture ended')
+        print('ok the microphone indicator shows only while something captures', flush=True)
+        guest.close()
+        shutil.copy(guest.log, work / 'serial-2.log')
+        # A new tray shipped to the running desktop takes over without a restart, and its icons come back.
+        guest = boot(ship='start /bin/busybox sh /disk/test/ship.sh\n')
+        for marker in [b'tray: started', b'tray: battery Some', b'tray: wired Some(Wired { up: true']:
+            guest.wait_for(marker, 90)
+        first = settle('the desktop a third time')
+        for marker in [b'service oscar-tray: a new program was shipped; stopping the old one', b'tray: stopping, as asked',
+                       b'service oscar-tray: start 2, shipped', b'tray: started, run 2']:
+            guest.wait_for(marker, 120)
+        if b'did not stop when asked' in guest.output:
+            raise RuntimeError('the tray did not leave when init asked it to')
+        deadline = time.monotonic() + 40
+        while guest.output.count(b'tray: battery Some') < 2 or guest.output.count(b'tray: wired Some(Wired { up: true') < 2:
+            guest.check()
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the shipped tray did not bring its icons back; see {guest.log}')
+            time.sleep(.2)
+        again = settle('the shipped tray')
+        shot('shipped-tray')
+        if [icon(again, index) for index in range(4)] != [icon(first, index) for index in range(4)]:
+            raise RuntimeError('the taskbar is not as it was after the tray was replaced')
+        click(qmp_path, *BATTERY)
+        settle('the shipped tray\'s battery panel', again)
+        print('ok a tray shipped to the running desktop replaces the old one through init, icons and panels working', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')

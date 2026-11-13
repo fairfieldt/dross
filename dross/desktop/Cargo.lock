@@ -1668,6 +1668,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-markdown"
+version = "0.1.0"
+dependencies = [
+ "oscar-text",
+ "oscar-ui",
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "oscar-msgc"
 version = "0.1.0"
 
@@ -1727,6 +1736,26 @@ dependencies = [
  "oscar-desktop",
  "oscar-desktop-native",
  "oscar-quake",
+]
+
+[[package]]
+name = "oscar-rag"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-http",
+ "oscar-image",
+ "oscar-intl",
+ "oscar-markdown",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-tls",
+ "oscar-ui",
+ "oscar-ui-native",
+ "pulldown-cmark",
+ "serde_json",
 ]
 
 [[package]]
@@ -1924,6 +1953,7 @@ dependencies = [
  "oscar-http",
  "oscar-image",
  "oscar-intl",
+ "oscar-markdown",
  "oscar-msgc",
  "oscar-text",
  "oscar-text-native",
@@ -1931,7 +1961,6 @@ dependencies = [
  "oscar-ui",
  "oscar-ui-native",
  "png",
- "pulldown-cmark",
  "ring",
  "serde_json",
 ]

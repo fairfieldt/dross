@@ -1158,6 +1158,10 @@ impl<B: Bus> Device<B> {
     }
 
     /// Queue one Ethernet II frame for transmission.
+    /// TX buffers the firmware has not completed yet.
+    pub fn tx_in_flight(&self) -> usize {
+        self.tx_busy.iter().filter(|b| **b).count()
+    }
     pub fn send(&mut self, frame: &[u8]) -> Result<()> {
         if frame.len() < 14 || frame.len() > TX_BUFFER_BYTES {
             return Err(Error::Malformed);

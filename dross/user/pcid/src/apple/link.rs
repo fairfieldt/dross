@@ -18,6 +18,8 @@ mod bus;
 pub mod retained_map;
 pub mod cold_deny;
 pub mod cold_progress;
+/// The Wi-Fi owner's restart handoff (DRIVER-RESTART.md).
+pub mod wifi_handoff;
 pub use bus::BusProof;
 mod bars;
 pub use bars::{

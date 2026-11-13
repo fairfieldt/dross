@@ -6,6 +6,7 @@ chainload.rs, gpt.rs and nvme.rs against it. Needs the chainloading host tools a
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -22,7 +23,8 @@ sys.path.insert(0, str(HERE))
 import stage2_slots
 
 BLOCK = 4096
-TOOLS = ROOT / 'dross/target/install-tools'
+# The chainloading host tools under test; DROSS_CHAINLOAD_TOOLS picks another build, such as one without fast reads.
+TOOLS = Path(os.environ.get('DROSS_CHAINLOAD_TOOLS', ROOT / 'dross/target/install-tools'))
 FAT_FIRST, FAT_BLOCKS = 256, 81920   # 320 MiB at 1 MiB: FAT32 needs at least 65525 clusters
 APFS = uuid.UUID('7C3457EF-0000-11AA-AA11-00306543ECAC')
 FAT_TYPE = uuid.UUID('EBD0A0A2-B9E5-4433-87C0-68B6B72699C7')
@@ -53,12 +55,14 @@ class ChainloadHostTests(unittest.TestCase):
         if not host.exists() or not shutil.which('mformat') or not shutil.which('mcopy'):
             raise unittest.SkipTest('needs host-setup.py --chainloading --out dross/target/install-tools and mtools')
         manifest = json.loads(host.read_text())
+        cls.fastread = bool(manifest.get('dross_chainload_fastread'))
         cls.work = ROOT / 'target/chainload-host-tests'
         cls.work.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, M1N1_SOURCE=manifest['source_cache'], CARGO_TARGET_DIR=str(ROOT / 'target/chainload-host'))
+        env = dict(os.environ, M1N1_SOURCE=manifest['source_cache'],
+                   CARGO_TARGET_DIR=str(ROOT / 'target/chainload-host' / TOOLS.name))
         subprocess.run(['cargo', 'build', '--offline', '--quiet', '--manifest-path', str(HERE / 'chainload-host/Cargo.toml')],
                        env=env, check=True)
-        cls.host = ROOT / 'target/chainload-host/debug/chainload-host'
+        cls.host = ROOT / 'target/chainload-host' / TOOLS.name / 'debug/chainload-host'
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=self.work))
@@ -127,6 +131,31 @@ class ChainloadHostTests(unittest.TestCase):
         self.assertEqual(self.load(f'{self.guid};dross/boot.bin')[0], (self.tmp / 'only.bin').read_bytes())
         self.assertIsNone(self.load(f'{uuid.uuid4()};dross/boot.bin')[0])
         self.assertIsNone(self.load(f'{self.guid};dross/missing.bin')[0])
+
+    def commands(self, log):
+        return int(re.search(r'NVMe read commands: (\d+)', log).group(1))
+
+    def test_large_image_in_few_commands(self):
+        if not self.fastread:
+            self.skipTest('host tools without fast reads')
+        size = 40 << 20
+        stage2_slots.install(self.root, self.make('big.bin', size, 5))
+        self.publish()
+        loaded, log = self.load(self.spec())
+        self.assertEqual(loaded, (self.tmp / 'big.bin').read_bytes())
+        # One command per MiB of data, plus GPT, FAT and directory reads; single blocks would be over 10,000.
+        self.assertLess(self.commands(log), size // (1 << 20) * 2 + 100, log)
+
+    def test_image_filling_the_partition(self):
+        # The last read-ahead runs into the end of the disk image and must fall back to the blocks asked for.
+        info = subprocess.run(['minfo', '-i', self.image, '::'], capture_output=True, text=True, check=True).stdout
+        free = subprocess.run(['mdir', '-i', self.image, '::'], capture_output=True, text=True).stdout
+        match = re.search(r'([\d ]+) bytes free', free)
+        size = int(match.group(1).replace(' ', '')) // 256 * 256 - (64 << 10)   # room for the slot files
+        stage2_slots.install(self.root, self.make('full.bin', size, 6))
+        self.publish()
+        loaded, log = self.load(f'{self.guid};dross/boot.bin')
+        self.assertEqual(loaded, (self.tmp / 'full.bin').read_bytes(), info + log)
 
     def test_rollback_needs_a_previous_image(self):
         with self.assertRaises(SystemExit):
