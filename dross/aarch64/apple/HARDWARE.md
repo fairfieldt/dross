@@ -858,7 +858,7 @@ These items are separate from the active main bring-up checklist above.
 | Item | Current position and remaining work |
 | --- | --- |
 | External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
-| USB3 and hotplug | Only the attached USB2 path has acceptance. Add PHY/ATC/role handling, hotplug/removal and both-port tests. |
+| USB3 and hotplug | Port 1 runs at SuperSpeed: apple-usbd reads each port's CD3217 over I2C (plug, orientation, role, DisplayPort pin assignment) and sets the Type-C PHY and DWC3 up for it in Linux's order, with m1n1's calibration tables. The Anker hub's USB 3 side (`2109:0817`) and its card reader enumerate at SuperSpeed beside DisplayPort pin assignment D; the Cruzer is a USB 2 stick. A 64 MB download ran at 42 Mb/s and a 16 MB Cruzer read at 3.7 MB/s (`results/apple-m2/m2-usb3/run-2-usb3`). A cable change removes the devices and rebuilds PHY and controller; that path, an orientation flip and hosting on port 0 have not run on hardware. Port 0 serves only keyboards and mice. |
 | USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
 | Bluetooth | Confirm transport/firmware and provide pairing, reconnect and a capability-based service. HID and audio profiles have separate acceptance. |
 | Webcam | Native ISP/firmware and camera service, capture formats and permissions. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
