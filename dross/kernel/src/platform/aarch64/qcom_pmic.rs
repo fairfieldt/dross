@@ -454,7 +454,7 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
         (c::PROFILE_LED, c::LED_SET) => {
             let ch = *controls::LedChannel::ALL.get(a as usize).ok_or(Error::InvalidArgs)?;
             let duty = u16::try_from(b).map_err(|_| Error::InvalidArgs)?;
-            controls::led_set(arbiter, ch, duty).map_err(ctl_failure).map(|_| 0)
+            controls::led_set(arbiter, ch, duty).map_err(ctl_failure).map(|r| r.ctl as u64 | (r.triled as u64) << 8)
         }
         (c::PROFILE_LED, c::LED_ALL_OFF) => controls::led_all_off(arbiter).map_err(ctl_failure).map(|_| 0),
         (c::PROFILE_VIBRA, c::VIBRA_PULSE) => {
@@ -465,7 +465,7 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
             if control.last_pulse_end != 0 && now < control.last_pulse_end + VIBRA_GAP_NS {
                 return Err(Error::Busy);
             }
-            controls::vibra_start(arbiter, a as u8, b as u32).map_err(ctl_failure)?;
+            let started = controls::vibra_start(arbiter, a as u8, b as u32).map_err(ctl_failure)?;
             // The kernel owns the whole pulse: wait here, then stop whatever happened, inside this call.
             let end = crate::time::now_ns() + b * 1_000_000;
             while crate::time::now_ns() < end {
@@ -474,7 +474,8 @@ pub(crate) fn control(authority: &Resource, op: u64, a: u64, b: u64) -> Result<u
             let report = controls::vibra_stop(arbiter);
             control.last_pulse_end = crate::time::now_ns();
             let r = report.map_err(ctl_failure)?;
-            Ok(r.status as u64 | (r.enable as u64) << 8 | (r.play as u64) << 16)
+            Ok(r.status as u64 | (r.enable as u64) << 8 | (r.play as u64) << 16
+                | (started.status as u64) << 24 | (started.enable as u64) << 32 | (started.play as u64) << 40)
         }
         _ => Err(Error::InvalidArgs),
     };

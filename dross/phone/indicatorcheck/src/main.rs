@@ -47,9 +47,9 @@ fn led(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
     };
     let mut ok = true;
     let mut set = |ch: u64, duty: u64, what: &str| match sys::pmic_control(control, ctl::LED_SET, ch, duty) {
-        Ok(_) => {}
+        Ok(r) => out!("led {what} duty {duty}: ctl {:02x} triled {:02x}", r & 0xff, (r >> 8) & 0xff),
         Err(e) => {
-            out!("ERR led {what} {e:?}");
+            out!("ERR led {what} duty {duty} {e:?}");
             ok = false;
         }
     };
@@ -97,6 +97,7 @@ fn vibra(boot: &Bootstrap, control: Handle, n: Handle) -> bool {
                 let (status, enable, play) = (r & 0xff, (r >> 8) & 0xff, (r >> 16) & 0xff);
                 let clean = status & 0x0a == 0 && enable == 0 && play == 0;
                 out!("pulse {ms} ms amp {sample:#04x} t={t}: status {status:02x} enable {enable:02x} play {play:02x} {}", if clean { "ok" } else { "NOT CLEAN" });
+                out!("  after start: status {:02x} enable {:02x} play {:02x}", (r >> 24) & 0xff, (r >> 32) & 0xff, (r >> 40) & 0xff);
                 ok &= clean;
             }
             Err(e) => {

@@ -40,11 +40,13 @@ pub mod control {
     pub const IRQ_COUNT: u64 = 3;
     /// (0 | 1) -> unexplained interrupts of that controller since boot.
     pub const IRQ_STRAY: u64 = 4;
-    /// (channel 0 blue, 1 green, 2 red; duty 0..=128 of 512) -> 0. Duty 0 is off.
+    /// (channel 0 blue, 1 green, 2 red; duty 0..=128 of 512) -> the channel's enable control byte in bits 0..7 and the
+    /// TRILED enable byte in bits 8..15, read after the change. Duty 0 is off.
     pub const LED_SET: u64 = 10;
     /// () -> 0. All three channels off.
     pub const LED_ALL_OFF: u64 = 11;
-    /// (sample byte 1..=0x28, milliseconds 1..=200) -> status | enable << 8 | play << 16 read after the stop.
+    /// (sample byte 1..=0x28, milliseconds 1..=200) -> status | enable << 8 | play << 16 read after the stop, and the
+    /// same three read right after the start in bits 24..47.
     /// The kernel starts, waits the time itself, stops and switches the module off inside this call. At least
     /// 500 ms must separate two pulses.
     pub const VIBRA_PULSE: u64 = 20;

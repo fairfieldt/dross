@@ -221,7 +221,39 @@ const PREDIV_EXP: u8 = 5;
 const CTL_OFF: u8 = 1 << 5 | 1 << 2;
 const CTL_ON: u8 = CTL_OFF | 1 << 7;
 
-pub fn led_set<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel, duty: u16) -> Result<(), CtlError> {
+/// What the LED registers read back at the end: the channel's enable control and the TRILED enable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LedReport {
+    pub ctl: u8,
+    pub triled: u8,
+}
+
+/// `PWM_ENABLE_CONTROL` bits 7 (output) and 5 (buffer tri-state) take effect when `PWM_SYNC` is written, as in
+/// `lpg_apply` (control, then sync): led-2 (results/oneplus-6/port-20261111/buttons/led-2) read `0x04` after writing `0xa4`
+/// and `0x24`, before the sync. The value and clock registers read back at once; the control register is
+/// checked after the sync, and only on the bits the first hardware run showed to be readable (output and PWM source).
+const CTL_VERIFIED: u8 = 1 << 7 | 1 << 2;
+
+fn led_commit<R: Regs>(g: &mut Guard<'_, R>, base: u16, ctl: u8) -> Result<u8, CtlError> {
+    g.write(3, base | PWM_ENABLE_CTL, &[ctl], &[0])?;
+    g.write(3, base | PWM_SYNC, &[1], &[0])?;
+    let back = g.read1(3, base | PWM_ENABLE_CTL)?;
+    if back & CTL_VERIFIED != ctl & CTL_VERIFIED {
+        return Err(CtlError::Readback(3, base | PWM_ENABLE_CTL, ctl & CTL_VERIFIED, back & CTL_VERIFIED));
+    }
+    Ok(back)
+}
+
+/// Write the TRILED enable bit and read it back. A mismatch is reported in the result, not an error: whether this
+/// register reads back is not yet known on the phone, and the light itself is the test.
+fn triled_update<R: Regs>(g: &mut Guard<'_, R>, mask: u8, value: u8) -> Result<u8, CtlError> {
+    let old = g.read1(3, TRILED_EN_CTL)?;
+    let new = old & !mask | value & mask;
+    g.write(3, TRILED_EN_CTL, &[new], &[0])?;
+    g.read1(3, TRILED_EN_CTL)
+}
+
+pub fn led_set<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel, duty: u16) -> Result<LedReport, CtlError> {
     if duty == 0 {
         return led_off(arb, ch);
     }
@@ -236,28 +268,35 @@ pub fn led_set<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel, duty: u16) -> Resu
     g.write(3, base | LPG_PREDIV, &[PREDIV_EXP], &[0xff])?;
     let value = [duty as u8, (duty >> 8) as u8];
     g.write(3, base | PWM_VALUE, &value, &[0xff, 0x01])?;
-    g.write(3, base | PWM_ENABLE_CTL, &[CTL_ON], &[0xff])?;
+    // Control, the value again (the hardware bug the driver works around), then the sync that commits them.
+    g.write(3, base | PWM_ENABLE_CTL, &[CTL_ON], &[0])?;
     g.write(3, base | PWM_VALUE, &value, &[0xff, 0x01])?;
     g.write(3, base | PWM_SYNC, &[1], &[0])?;
+    let ctl = g.read1(3, base | PWM_ENABLE_CTL)?;
     g.update(3, base | PWM_TYPE, GLITCH_BIT, 0)?;
-    g.update(3, TRILED_EN_CTL, ch.triled(), ch.triled())
+    if ctl & CTL_VERIFIED != CTL_ON & CTL_VERIFIED {
+        return Err(CtlError::Readback(3, base | PWM_ENABLE_CTL, CTL_ON & CTL_VERIFIED, ctl & CTL_VERIFIED));
+    }
+    let triled = triled_update(&mut g, ch.triled(), ch.triled())?;
+    Ok(LedReport { ctl, triled })
 }
 
-pub fn led_off<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel) -> Result<(), CtlError> {
+pub fn led_off<R: Regs>(arb: &mut Arbiter<R>, ch: LedChannel) -> Result<LedReport, CtlError> {
     let base = ch.base();
     let mut g = Guard::new(arb, Profile::Led);
     g.update(3, base | PWM_TYPE, GLITCH_BIT, GLITCH_BIT)?;
-    g.write(3, base | PWM_ENABLE_CTL, &[CTL_OFF], &[0xff])?;
-    g.write(3, base | PWM_SYNC, &[1], &[0])?;
+    let ctl = led_commit(&mut g, base, CTL_OFF);
     g.update(3, base | PWM_TYPE, GLITCH_BIT, 0)?;
-    g.update(3, TRILED_EN_CTL, ch.triled(), 0)
+    // The TRILED line goes off even if the control readback failed, so the LED cannot stay lit.
+    let triled = triled_update(&mut g, ch.triled(), 0)?;
+    Ok(LedReport { ctl: ctl?, triled })
 }
 
 /// Every channel off, whatever else fails; the first error is returned after all three were tried.
 pub fn led_all_off<R: Regs>(arb: &mut Arbiter<R>) -> Result<(), CtlError> {
     let mut first = Ok(());
     for ch in LedChannel::ALL {
-        let r = led_off(arb, ch);
+        let r = led_off(arb, ch).map(|_| ());
         if first.is_ok() {
             first = r;
         }
@@ -294,8 +333,9 @@ pub struct VibraReport {
 }
 
 /// Check the block is idle, an LRA, within the voltage bound and short-circuit free, then write the fixed buffer-mode
-/// configuration and start one play. Nothing is written if a precondition fails. The caller must call `vibra_stop`.
-pub fn vibra_start<R: Regs>(arb: &mut Arbiter<R>, sample: u8, ms: u32) -> Result<(), CtlError> {
+/// configuration and start one play; returns what status, enable and play read right after the start. Nothing is
+/// written if a precondition fails. The caller must call `vibra_stop`.
+pub fn vibra_start<R: Regs>(arb: &mut Arbiter<R>, sample: u8, ms: u32) -> Result<VibraReport, CtlError> {
     if sample == 0 || sample > HAP_SAMPLE_MAX || sample & 0xc1 != 0 || ms == 0 || ms > HAP_MAX_MS {
         return Err(CtlError::Invalid);
     }
@@ -323,8 +363,11 @@ pub fn vibra_start<R: Regs>(arb: &mut Arbiter<R>, sample: u8, ms: u32) -> Result
     g.write(3, HAP_RATE, &[HAP_RATE_CODE as u8, (HAP_RATE_CODE >> 8) as u8 & 0x0f], &[0xff, 0x0f])?;
     g.update(3, HAP_WF_REPEAT, 0x77, passes_log2 << 4)?;
     g.write(3, HAP_WF_S1, &[sample; 8], &[0xff; 8])?;
-    g.write(3, HAP_EN_CTL, &[0x80], &[0x80])?;
-    g.write(3, HAP_PLAY, &[0x80], &[0])
+    // Enable and play are written without a hard read-back (R11 writes them unchecked, and whether the enable bit reads
+    // back on this phone is unknown); what they read right after is reported, and the stop always checks the result.
+    g.write(3, HAP_EN_CTL, &[0x80], &[0])?;
+    g.write(3, HAP_PLAY, &[0x80], &[0])?;
+    Ok(VibraReport { status: g.read1(3, HAP_STATUS)?, enable: g.read1(3, HAP_EN_CTL)?, play: g.read1(3, HAP_PLAY)? })
 }
 
 /// Stop play and switch the module off, both always attempted; reads status, enable and play afterwards.

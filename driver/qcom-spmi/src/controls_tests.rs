@@ -304,3 +304,67 @@ fn pulse_passes_scale_with_the_request() {
         assert_eq!((a.into_regs().get(3, 0xc05e) >> 4) & 7, code, "{ms}");
     }
 }
+
+fn lpg_phone() -> FakeArbiter {
+    let mut f = phone();
+    for p in [0x3b3u16, 0x3b4, 0x3b5] {
+        f.commit_on_sync.insert(p);
+    }
+    f
+}
+
+#[test]
+fn led_works_when_enable_bits_commit_only_on_sync_as_on_the_phone() {
+    let mut a = open(lpg_phone());
+    let r = led_set(&mut a, LedChannel::Blue, 128).unwrap();
+    assert_eq!(r, LedReport { ctl: 0xa4, triled: 0x20 });
+    let off = led_off(&mut a, LedChannel::Blue).unwrap();
+    assert_eq!(off.ctl & 0x84, 0x04);
+    assert_eq!(off.triled & 0x20, 0);
+    let f = a.into_regs();
+    // The sync follows every control write, and the control register is read only after it.
+    let keys: std::vec::Vec<u32> = f.pmic_writes.iter().map(|w| w.0).collect();
+    let ctl = keys.iter().position(|&k| k == 0x3b346).unwrap();
+    assert_eq!(keys[ctl + 3], 0x3b347, "value rewrite (two bytes), then sync");
+}
+
+#[test]
+fn led_reports_a_control_register_that_never_commits() {
+    let mut f = lpg_phone();
+    f.ignore_writes.insert(0x3b347);
+    let mut a = open(f);
+    assert_eq!(led_set(&mut a, LedChannel::Blue, 128), Err(CtlError::Readback(3, 0xb346, 0x84, 0x04)));
+    // The failed run did not touch TRILED.
+    assert_eq!(a.regs().get(3, 0xd046), 0);
+}
+
+#[test]
+fn led_off_turns_the_triled_line_off_even_when_the_control_readback_fails() {
+    let mut a = open(lpg_phone());
+    led_set(&mut a, LedChannel::Red, 64).unwrap();
+    assert_eq!(a.regs().get(3, 0xd046), 0x80);
+    // Now the sync is lost: the control cannot be confirmed off, but the TRILED enable is still cleared.
+    a.regs().ignore_writes.insert(0x3b547);
+    assert!(led_off(&mut a, LedChannel::Red).is_err());
+    assert_eq!(a.regs().get(3, 0xd046), 0);
+}
+
+#[test]
+fn triled_readback_is_reported_not_enforced() {
+    let mut f = lpg_phone();
+    f.ignore_writes.insert(0x3d046);
+    let mut a = open(f);
+    let r = led_set(&mut a, LedChannel::Green, 64).unwrap();
+    assert_eq!(r.triled & 0x40, 0, "reported as not set");
+}
+
+#[test]
+fn vibra_start_reports_what_it_read_and_does_not_require_the_enable_bit_to_read_back() {
+    let mut f = phone();
+    f.ignore_writes.insert(0x3c046);
+    let mut a = open(f);
+    let r = vibra_start(&mut a, 0x14, 50).unwrap();
+    assert_eq!(r.enable, 0);
+    // The stop still turns everything off and reports.
+    assert_eq!(vibra_stop(&mut a).unwrap().enable, 0);
+}
