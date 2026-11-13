@@ -209,10 +209,16 @@ fn main(bootstrap: Handle) -> i32 {
     let said = keep.read(store::SETTINGS).unwrap_or_default();
     let settings = store::Settings::parse(&said);
     let read = keep.read(store::READ).unwrap_or_default();
+    let drafts = keep.read(store::DRAFTS).unwrap_or_default();
     app.restore(&mut ui, &settings);
     // The read state is the model's own; it is given to it once, before anything asks (2.6).
     if let Ok(text) = core::str::from_utf8(&read) {
         app.load_read(text);
+    }
+    // What was being written when the program was last closed comes back with the
+    // window that was writing it (1.8, 2.6).
+    if let Ok(text) = core::str::from_utf8(&drafts) {
+        app.load_drafts(text);
     }
     // Where qoi is, if the launcher knows. Without it every ask says what it couldn't
     // reach, and File > Server is where a person puts it (1.11).
@@ -240,16 +246,20 @@ fn main(bootstrap: Handle) -> i32 {
     let mut picture: Option<Ui<WindowBackend>> = None;
     // So is the list of keys (1.9).
     let mut keys: Option<Ui<WindowBackend>> = None;
+    // And a reply window per thing being answered: several at once is the point (1.8).
+    let mut replies: Vec<(String, Ui<WindowBackend>)> = Vec::new();
     let mut waiter = AnyWindow::new();
     loop {
         // Which window is which is said by where it is in this list, so it is worked out
         // each time rather than remembered: a window that isn't open isn't in it.
-        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(3);
+        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(3 + replies.len());
         open.push(&mut ui);
         let at_picture = open.len();
         open.extend(picture.as_mut());
         let at_keys = open.len();
         open.extend(keys.as_mut());
+        let at_replies = open.len();
+        open.extend(replies.iter_mut().map(|(_, window)| window));
         let (from, event) = match waiter.wait(&mut open, sys::clock() + 50_000_000) {
             Ok(answer) => answer,
             // A window that's gone is one the person closed; the program is told, and
@@ -269,26 +279,51 @@ fn main(bootstrap: Handle) -> i32 {
                 app.news(&mut ui, reply);
                 came = true;
             }
-            // What came is what the picture window has been waiting to show (1.7).
+            // What came is what the other windows have been waiting to say (1.7, 1.8).
             if came {
                 if let Some(window) = picture.as_mut() {
                     app.picture_refresh(window);
                 }
+                for (parent, window) in replies.iter_mut() {
+                    let parent = parent.clone();
+                    app.reply_refresh(&parent, window);
+                }
             }
-        } else if from == at_picture {
+        } else if picture.is_some() && from == at_picture {
             if let Some(window) = picture.as_mut() {
                 app.picture_event(window, event);
             }
-        } else if from == at_keys {
+        } else if keys.is_some() && from == at_keys {
             if let Some(window) = keys.as_mut() {
                 app.keys_event(window, event);
             }
+        } else if from >= at_replies {
+            // Which reply it is, is which window it came from (1.8).
+            let here = from - at_replies;
+            let Some((parent, window)) = replies.get_mut(here) else {
+                continue;
+            };
+            let parent = parent.clone();
+            app.reply_event(&parent, window, event);
         } else if event == Event::CloseRequested {
             app.closed = true;
         } else {
             app.handle(&mut ui, event);
         }
         // Opening and closing the other windows is the driver's, because they're windows.
+        if let Some((parent, quote)) = app.take_reply() {
+            if let Some(window) = app.show_reply(&mut ui, &parent, &quote) {
+                replies.push((parent.id.clone(), window));
+            }
+        }
+        for at in app.take_close_replies() {
+            replies.retain(|(parent, _)| *parent != at);
+        }
+        // What was written and not sent is kept when its window is closed (1.8, 2.6).
+        if let Some(text) = app.save_drafts() {
+            keep.write(store::DRAFTS, text.as_bytes());
+            app.drafts_saved();
+        }
         if let Some(at) = app.take_picture() {
             picture = app.open_picture(&mut ui, at);
         }

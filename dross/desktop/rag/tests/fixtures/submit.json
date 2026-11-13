@@ -1,0 +1,14 @@
+{
+ "json": {
+  "kind": "t3",
+  "data": {
+   "id": "z9",
+   "name": "t3_z9",
+   "title": "A newsreader in a week",
+   "url": "https://example.test/newsreader",
+   "permalink": "/r/rust/comments/z9/a_newsreader_in_a_week/",
+   "created_utc": 1762000700.0,
+   "errors": []
+  }
+ }
+}

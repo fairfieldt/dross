@@ -39,6 +39,7 @@ pub mod go_to;
 pub mod keys;
 pub mod menus;
 pub mod picture;
+pub mod reply;
 pub mod server;
 
 use keys::Menu;
@@ -187,6 +188,15 @@ pub struct App {
     /// driver opens it, because it's a window of its own.
     want_keys: bool,
     keys_window: Option<keys::Window>,
+    /// A reply window the program is to open, and what was selected when it was asked
+    /// for. Taken, so it's opened once (1.8).
+    want_reply: Option<(reply::Parent, String)>,
+    /// The reply windows that are open, by what each answers: several at once, one per
+    /// parent (1.8).
+    replies: BTreeMap<String, reply::Window>,
+    /// What was written and never sent (1.8, 2.6). What a composer holds when it's
+    /// closed with anything in it, and what it opens with again.
+    drafts: store::Drafts,
     /// Where the window asks. The launcher says it, these files do, or the person does
     /// through the Server dialog (1.11).
     address: Option<String>,
@@ -368,6 +378,9 @@ impl App {
             remembered: BTreeMap::new(),
             want_keys: false,
             keys_window: None,
+            want_reply: None,
+            replies: BTreeMap::new(),
+            drafts: store::Drafts::default(),
             address: None,
             waiting_about: None,
             next_address: None,
@@ -449,6 +462,30 @@ impl App {
         self.model.read.saved();
     }
 
+    /// What was being written and never sent, from the file (2.6).
+    pub fn load_drafts(&mut self, said: &str) {
+        self.drafts = store::Drafts::parse(said.as_bytes());
+    }
+
+    /// What to write down of what's being written (2.6). Says nothing when nothing has
+    /// changed since it was last written.
+    pub fn save_drafts(&self) -> Option<String> {
+        self.drafts
+            .changed()
+            .then(|| String::from_utf8(self.drafts.bytes()).expect("what was written"))
+    }
+
+    /// That the drafts were written down (2.6). A composer that closes is what asks for
+    /// this, and it's the only time they're written (1.8).
+    pub fn drafts_saved(&mut self) {
+        self.drafts.saved();
+    }
+
+    /// The reply windows that are open, by what they answer (1.8).
+    pub fn open_replies(&self) -> Vec<String> {
+        self.replies.keys().cloned().collect()
+    }
+
     /// The sort row's two choices: how a group is being read, and over what period. For
     /// a program or a test that needs to use them (1.5).
     pub fn sort_row(&self) -> (Id<Select>, Id<Select>) {
@@ -482,6 +519,170 @@ impl App {
         // Its first frame is what the person should see first, as with any other window.
         let _ = window.frame();
         Some(window)
+    }
+
+    /// What a reply answers, and who wrote it (1.8). The current comment if there is
+    /// one, and the post when nothing is current.
+    fn answering(&self) -> Option<reply::Parent> {
+        let thread = self.model.thread.as_ref()?;
+        let (id, author) = match self.current() {
+            Some(at) => (
+                at.to_string(),
+                thread
+                    .comment(at)
+                    .map(|node| node.author.clone())
+                    .unwrap_or_default(),
+            ),
+            None => (thread.post.id.clone(), thread.post.author.clone()),
+        };
+        Some(reply::Parent { id, author })
+    }
+
+    /// Reply (1.8). Writing needs an account; without one the line is disabled and this
+    /// is never reached, but the key isn't, so it says nothing rather than half a thing.
+    fn open_reply(&mut self) {
+        if !self.model.groups.signed_in {
+            return;
+        }
+        let Some(here) = self.answering() else {
+            return;
+        };
+        // One window per parent: asking again for one that's open brings nothing new.
+        if self.replies.contains_key(&here.id) {
+            return;
+        }
+        self.want_reply = Some((here, String::new()));
+    }
+
+    /// A reply window to open, and what was selected when it was asked for. Taken, so
+    /// it's opened once (1.8).
+    pub fn take_reply(&mut self) -> Option<(reply::Parent, String)> {
+        self.want_reply.take()
+    }
+
+    /// The reply window (1.8): 560x360, with what was being written here before, or the
+    /// words that were selected quoted as what's being answered.
+    pub fn show_reply<B: Backend>(
+        &mut self,
+        ui: &mut Ui<B>,
+        parent: &reply::Parent,
+        quote: &str,
+    ) -> Option<Ui<B>> {
+        let title = m::reply_title(parent.author.clone());
+        let mut window = ui
+            .open_child(reply::WIDTH, reply::HEIGHT, &title, Relation::Child)
+            .ok()?;
+        let said = self.drafts.get(&parent.id).cloned();
+        let words = reply::quoted(quote);
+        let shown = reply::Window::build(&mut window, parent, said.as_ref(), &words);
+        self.replies.insert(parent.id.clone(), shown);
+        let _ = window.frame();
+        Some(window)
+    }
+
+    /// One event from a reply window (1.8). Sending asks once; closing keeps what's in
+    /// it as a draft for that parent, which is what makes it come back next time.
+    pub fn reply_event<B: Backend>(&mut self, at: &str, window: &mut Ui<B>, event: Event) {
+        let Some(shown) = self.replies.get_mut(at) else {
+            return;
+        };
+        match shown.event(window, &event) {
+            reply::Done::Held => {}
+            reply::Done::Sending(words) => self.ask(Request::Comment {
+                parent: at.to_string(),
+                text: words,
+            }),
+            reply::Done::Closed(words) => {
+                // Taking it away is what an empty window does: there's nothing to come
+                // back to (1.8).
+                self.drafts.put(
+                    at,
+                    store::Draft {
+                        text: words,
+                        ..Default::default()
+                    },
+                );
+                self.replies.remove(at);
+            }
+        }
+    }
+
+    /// A reply window's field and Send button (1.8).
+    pub fn reply_controls(&self, at: &str) -> Option<(Id<TextArea>, Id<Button>)> {
+        self.replies.get(at).map(|shown| shown.controls())
+    }
+
+    /// The reply windows the program can stop keeping: a send that worked, or a window
+    /// closed in a way this didn't see. Taken, so each is closed once.
+    pub fn take_close_replies(&mut self) -> Vec<String> {
+        let gone = self
+            .replies
+            .iter()
+            .filter(|(_, shown)| shown.closed())
+            .map(|(at, _)| at.clone())
+            .collect::<Vec<_>>();
+        for at in &gone {
+            self.replies.remove(at);
+        }
+        gone
+    }
+
+    /// What an answer to a reply does to the window that sent it (1.8). Success closes
+    /// it and takes the draft away; a refusal leaves it exactly as it was, with the
+    /// reason above the buttons. The window itself is told when it's next drawn: it's a
+    /// window of its own, and this is the main one.
+    fn answered_comment(&mut self, at: &str, answer: &Answer, intl: &oscar_intl::Intl) {
+        let Some(shown) = self.replies.get_mut(at) else {
+            return;
+        };
+        match answer {
+            Answer::Wrote(wrote) => match wrote.as_ref() {
+                api::Write::Done { .. } => {
+                    shown.finish();
+                    self.drafts.drop(at);
+                }
+                // Reddit's own reason, as it said it (1.8).
+                api::Write::Refused(reason) => shown.answered(reply::Said::Refused(reason.clone())),
+            },
+            Answer::Failed(why) => {
+                shown.answered(reply::Said::Refused(rows::words(why, intl)));
+            }
+            _ => {}
+        }
+    }
+
+    /// What an answer said to a reply window, when it's next drawn (1.8).
+    pub fn reply_refresh<B: Backend>(&mut self, at: &str, window: &mut Ui<B>) {
+        let Some(shown) = self.replies.get_mut(at) else {
+            return;
+        };
+        let Some(reply::Said::Refused(why)) = shown.take_said() else {
+            return;
+        };
+        shown.refused(window, &why);
+    }
+
+    /// A comment that was just written, put where Reddit said it went, made the current
+    /// one, and brought into view (1.8).
+    fn shown_made<B: Backend>(&mut self, ui: &mut Ui<B>, made: &api::Made) {
+        let here = self.now.unwrap_or(0);
+        let changed = self.model.added(made, here);
+        if !changed.thread {
+            return;
+        }
+        // The section is the top-level comment the new one is under: that's what the
+        // reading pane is divided by (1.6).
+        let above = self
+            .model
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.lineage(&made.id))
+            .and_then(|line| line.first().cloned());
+        let section = thread_doc::key(above.as_deref().unwrap_or(made.id.as_str()));
+        self.show_reading(ui);
+        ui.update(self.ids.reading, |document, cx| {
+            document.scroll_to_section(cx, &section, true)
+        });
     }
 
     /// One event from the Keys window: Escape or its close box ends it (1.9).
@@ -780,7 +981,14 @@ impl App {
             asked,
             Request::Me | Request::Accounts | Request::Subs | Request::SelectAccount { .. }
         );
-        let failed = matches!(reply.answer, Answer::Failed(_));
+        // A write Reddit refused — its own reason, inside a 200 — is a failure the same
+        // way one that never answered is: what was guessed at goes back, and the reason
+        // is said (1.8).
+        let failed = match &reply.answer {
+            Answer::Failed(_) => true,
+            Answer::Wrote(wrote) => matches!(wrote.as_ref(), api::Write::Refused(_)),
+            _ => false,
+        };
         if groups_lane {
             // The groups pane is asked for by two requests at once and has no generation
             // of its own, so its answer is taken here and not by the model (1.4).
@@ -810,6 +1018,22 @@ impl App {
             self.refresh(ui);
             return;
         }
+        // A reply is the window's to answer as well as the model's: the window that sent
+        // it is the one that says what happened (1.8).
+        if let Request::Comment { parent, .. } = &asked {
+            let at = parent.clone();
+            let answer = &reply.answer;
+            self.answered_comment(&at, answer, ui.intl());
+            // The comment it made goes under its parent, which is the one thing the
+            // reading pane has to do about a write (1.8).
+            if let Answer::Wrote(wrote) = answer
+                && let api::Write::Done {
+                    made: Some(made), ..
+                } = wrote.as_ref()
+            {
+                self.shown_made(ui, made);
+            }
+        }
         // A vote that didn't work is taken back: the numbers were shown as if it had
         // (1.8). Any other write has nothing to take back.
         if let (Request::Vote { id, .. }, true) = (&asked, failed) {
@@ -838,6 +1062,12 @@ impl App {
         } else if let Answer::Failed(why) = &reply.answer {
             self.error = Some(why.clone());
             self.failed_at = self.now;
+        } else if let Answer::Wrote(wrote) = &reply.answer {
+            // Not an error the network made, so nothing is waited out and no pane says
+            // "try again": it's a sentence from Reddit, and it's said as one (1.8).
+            if let api::Write::Refused(reason) = wrote.as_ref() {
+                self.notice = Some(reason.clone());
+            }
         }
         if changed.list {
             self.show_sorts(ui);
@@ -1044,7 +1274,8 @@ impl App {
                     self.open_find(ui);
                 }
             }
-            NewPost | Reply | Keys => {}
+            Reply => self.open_reply(),
+            NewPost | Keys => {}
         }
     }
 

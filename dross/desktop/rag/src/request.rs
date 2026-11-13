@@ -21,7 +21,8 @@ pub const JSON: &str = "application/json";
 /// What `/media` says it accepts.
 pub const IMAGE: &str = "image/jpeg, image/png";
 /// The longest reply a person can reasonably send.
-const MAX_REPLY: usize = 40_000;
+/// How long a reply can be, which is what the field holds to (1.8, 2.2).
+pub const MAX_REPLY: usize = 40_000;
 /// The longest title that can be posted.
 const MAX_TITLE: usize = 300;
 /// The longest address that can be asked for or posted.

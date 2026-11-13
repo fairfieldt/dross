@@ -187,6 +187,12 @@ fn said(request: &Request) -> (u16, Vec<u8>) {
         // A picture is its bytes, and this one has three: a picture, something that isn't,
         // and whatever else is asked for (1.7).
         Request::Picture { url } => (200, picture(url)),
+        // A reply is answered with the comment it made, or refused (1.8).
+        Request::Comment { .. } if REFUSED.with(|r| r.get()) => (200, body("write-refused.json")),
+        Request::Comment { .. } => (200, body("comment.json")),
+        // A new post, the same way (1.8).
+        Request::Submit { .. } if REFUSED.with(|r| r.get()) => (200, body("write-refused.json")),
+        Request::Submit { .. } => (200, body("submit.json")),
         _ => (204, Vec::new()),
     }
 }
@@ -202,9 +208,16 @@ fn picture(url: &str) -> Vec<u8> {
     fs::read(format!("{path}{name}")).expect("the fixture picture is there")
 }
 
-// What the fake server answers a `more` request with, when it isn't answering (1.6).
+// What the fake server answers a `more` request with, when it isn't answering (1.6), and
+// whether a write is refused rather than done (1.8).
 thread_local! {
     static MORE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next write is refused, or isn't (1.8).
+fn refused(no: bool) {
+    REFUSED.with(|r| r.set(no));
 }
 
 /// The posts of both pages the fake server has, which is where a thread's title comes
@@ -2210,4 +2223,197 @@ fn a_window_with_nothing_to_read_starts_where_it_was_not_told() {
     assert_eq!(app.address(), Some("rd.tdf.sh"));
     let asked = server(&mut ui, &mut app);
     assert!(asked.contains(&Request::Me), "{asked:?}");
+}
+
+/// A control of a window, by what it says on it.
+fn control(ui: &mut Ui<Headless>, role: Role, words: &str) -> Option<Info> {
+    ui.describe()
+        .into_iter()
+        .find(|info| info.role == role && plain(&info.name) == words)
+}
+
+/// What the field of a window holds.
+fn held(ui: &mut Ui<Headless>) -> String {
+    ui.describe()
+        .into_iter()
+        .find(|info| info.role == Role::TextField)
+        .map(|info| info.value)
+        .unwrap_or_default()
+}
+
+/// A thread being read, and the reply window `R` opened on the post (1.8).
+fn replying() -> (Ui<Headless>, App, Ui<Headless>) {
+    replying_at(HEIGHT)
+}
+
+/// The same, in a window `height` tall, so that a thread has a part out of sight.
+fn replying_at(height: u32) -> (Ui<Headless>, App, Ui<Headless>) {
+    let (mut ui, mut app) = thread_at(height);
+    read_with_keyboard(&mut ui, &mut app);
+    press(&mut ui, &mut app, 'r');
+    let child = opening_reply(&mut ui, &mut app, "t3_z1", "seaofbroccoli");
+    (ui, app, child)
+}
+
+/// The reply window the window just asked for, opened, and its parent checked.
+fn opening_reply(ui: &mut Ui<Headless>, app: &mut App, at: &str, by: &str) -> Ui<Headless> {
+    let (parent, quote) = app.take_reply().expect("R opens a reply window");
+    assert_eq!(parent.id, at);
+    assert_eq!(parent.author, by);
+    assert!(quote.is_empty(), "nothing was selected");
+    app.show_reply(ui, &parent, &quote)
+        .expect("the reply window opens")
+}
+
+/// Everything the reply window has been given, to the program, as the driver would give
+/// it. Typing is what makes Send be there to use, so this is what a person does before
+/// they use it (1.8).
+fn route(app: &mut App, at: &str, child: &mut Ui<Headless>) {
+    loop {
+        let event = match child.wait(0).unwrap() {
+            Event::Timeout => break,
+            event => event,
+        };
+        app.reply_event(at, child, event);
+    }
+}
+
+/// What an answer said, given to the window it was about (1.8). The program hears the
+/// answer; the window is a window of its own and is told when it's next drawn.
+fn refresh(app: &mut App, at: &str, child: &mut Ui<Headless>) {
+    app.reply_refresh(at, child);
+    child.frame().unwrap();
+}
+
+/// Send, as the person using it would.
+fn send_reply(app: &mut App, at: &str, child: &mut Ui<Headless>) {
+    let (_, send) = app.reply_controls(at).expect("the window is open");
+    app.reply_event(at, child, Event::Activated(AnyId::from(send)));
+    child.frame().unwrap();
+}
+
+#[test]
+fn a_reply_asks_once_and_waits_for_the_answer() {
+    // A short window, so that the comment that arrives is out of sight until the reading
+    // pane comes down to it (1.8).
+    let (mut ui, mut app, mut child) = replying_at(MIN_HEIGHT);
+    // Nothing to send yet, so the button isn't there to use (1.8).
+    assert!(
+        !control(&mut child, Role::Button, "Send").is_some_and(|info| info.enabled),
+        "an empty reply can't be sent"
+    );
+    child.type_text("Thanks.");
+    child.frame().unwrap();
+    route(&mut app, "t3_z1", &mut child);
+    assert!(control(&mut child, Role::Button, "Send").is_some_and(|info| info.enabled));
+    send_reply(&mut app, "t3_z1", &mut child);
+    // While it's on its way the button says so (1.8).
+    let sending = control(&mut child, Role::Button, "Sending…").expect("it says what it's doing");
+    assert!(!sending.enabled);
+    // Using Send again asks for nothing: a send is never repeated by itself (1.8).
+    send_reply(&mut app, "t3_z1", &mut child);
+    let asked = answering(&mut ui, &mut app, from_server);
+    assert!(
+        matches!(asked.as_slice(), [Request::Comment { parent, text }]
+            if parent == "t3_z1" && text == "Thanks."),
+        "{asked:?}"
+    );
+    // It worked: the window is done with, and the words are in the thread (1.8).
+    assert_eq!(app.take_close_replies(), vec!["t3_z1".to_string()]);
+    assert!(app.open_replies().is_empty());
+    let lines = reading(&mut ui);
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("u/dross"))
+        .expect("the new comment is in the thread");
+    assert!(lines[at + 1].contains("Thanks."), "{lines:?}");
+    // It is the comment commands act on, and the reading pane came down to it (1.8).
+    assert!(place(&mut ui).0 > 0, "the reading pane moved to it");
+}
+
+#[test]
+fn a_reply_that_was_refused_stays_and_says_why() {
+    let (mut ui, mut app, mut child) = replying();
+    child.type_text("Thanks.");
+    child.frame().unwrap();
+    route(&mut app, "t3_z1", &mut child);
+    refused(true);
+    send_reply(&mut app, "t3_z1", &mut child);
+    let asked = answering(&mut ui, &mut app, from_server);
+    refused(false);
+    refresh(&mut app, "t3_z1", &mut child);
+    assert!(
+        matches!(asked.as_slice(), [Request::Comment { .. }]),
+        "{asked:?}"
+    );
+    // The window stays with the words as they were, and says Reddit's own reason (1.8).
+    assert!(app.take_close_replies().is_empty());
+    assert_eq!(held(&mut child), "Thanks.");
+    assert!(
+        control(&mut child, Role::Label, "that comment was deleted").is_some(),
+        "the reason is said above the buttons"
+    );
+    // Send is Send again, and nothing has been asked since (1.8).
+    let send = control(&mut child, Role::Button, "Send").expect("the button is itself again");
+    assert!(send.enabled);
+    assert!(app.take_jobs().is_empty());
+    // The status line says it too, and the thread is as it was (1.11).
+    let said = status(&mut ui);
+    assert!(said.contains("that comment was deleted"), "{said}");
+    assert!(!reading(&mut ui).iter().any(|line| line == "Thanks."));
+}
+
+#[test]
+fn a_reply_closed_with_words_in_it_comes_back_for_the_same_thing() {
+    let (mut ui, mut app, mut child) = replying();
+    child.type_text("Half written.");
+    child.frame().unwrap();
+    // Closing it keeps the words for that parent (1.8).
+    app.reply_event("t3_z1", &mut child, Event::CloseRequested);
+    assert!(app.open_replies().is_empty());
+    let said = app.save_drafts().expect("there's something to keep");
+    assert!(said.contains("Half written."), "{said}");
+    app.drafts_saved();
+    assert!(app.save_drafts().is_none(), "it was written down");
+    // Reply on the same thing opens with them again (1.8).
+    press(&mut ui, &mut app, 'r');
+    let mut again = opening_reply(&mut ui, &mut app, "t3_z1", "seaofbroccoli");
+    assert_eq!(held(&mut again), "Half written.");
+    // Emptying the field and closing takes the draft away (1.8).
+    let (field, _) = app.reply_controls("t3_z1").expect("the window is open");
+    again.update(field, |pane, cx| pane.set_text(cx, ""));
+    let at = AnyId::from(field);
+    app.reply_event("t3_z1", &mut again, Event::Changed(at));
+    app.reply_event("t3_z1", &mut again, Event::CloseRequested);
+    let said = app
+        .save_drafts()
+        .expect("the file has to say it isn't there");
+    assert!(!said.contains("Half written."), "{said}");
+}
+
+#[test]
+fn a_reply_answers_the_comment_that_is_current() {
+    let (mut ui, mut app) = with_thread();
+    read_with_keyboard(&mut ui, &mut app);
+    // J makes the first comment the one being answered (1.6, 1.8).
+    press(&mut ui, &mut app, 'j');
+    press(&mut ui, &mut app, 'r');
+    let (parent, quote) = app.take_reply().expect("R opens a reply window");
+    assert_eq!(parent.id, "t1_c1");
+    assert_eq!(parent.author, "seaofbroccoli");
+    assert!(quote.is_empty());
+}
+
+#[test]
+fn what_was_selected_is_quoted_line_by_line() {
+    // Quoted with `> ` on each line and a blank line after, so the answer starts on its
+    // own (1.8).
+    assert_eq!(
+        window::reply::quoted("Borrow it.\nOr move it."),
+        "> Borrow it.\n> Or move it.\n\n"
+    );
+    // Nothing selected is nothing quoted, not a window that starts with a blank line.
+    assert_eq!(window::reply::quoted(""), "");
+    // One line is still quoted, and still followed by the blank line.
+    assert_eq!(window::reply::quoted("One line."), "> One line.\n\n");
 }

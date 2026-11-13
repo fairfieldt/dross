@@ -276,3 +276,23 @@ search_status = .input {$words :string} .input {$count :number}
 
 # Find in Thread (1.9). The field above the reading pane; the matches are asked for with Enter.
 find_prompt = {{Find in thread}}
+
+# Writing (1.8). The two windows a person writes in, and what their buttons say while
+# something is on its way. Neither is repeated on its own: a send is what the button is
+# for, and a window that's still open after a failure says why in its own space.
+reply_title = {{Reply to u/{$author}}}
+markdown_hint = {{Markdown works here.}}
+cancel = {{Cancel}}
+send = {{Send}}
+sending = {{Sending…}}
+new_post = {{New post}}
+post_group = {{Group}}
+post_title = {{Title}}
+post_kind = {{What it is}}
+kind_text = {{Text}}
+kind_link = {{Link}}
+post_text = {{Text}}
+post_url = {{Address}}
+post_nsfw = {{Mark as NSFW}}
+post_send = {{Post}}
+posting = {{Posting…}}

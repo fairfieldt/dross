@@ -5,7 +5,7 @@
 use oscar_rag::{
     read::{MAX_POSTS, Read},
     request::{Sort, Top},
-    store::{self, Settings},
+    store::{self, Draft, Drafts, MAX_DRAFT, MAX_DRAFTS, Settings},
 };
 
 fn said(words: &str) -> Settings {
@@ -178,4 +178,138 @@ fn post(id: &str, comments: u64) -> oscar_rag::api::Post {
     one["link_id"] = serde_json::json!(id.trim_start_matches("t3_"));
     one["comments"] = serde_json::json!(comments);
     oscar_rag::api::post(&one).expect("the fixture post is a post")
+}
+
+/// What was being written, said the way the window would say it.
+fn writing(text: &str) -> Draft {
+    Draft {
+        text: text.to_string(),
+        ..Default::default()
+    }
+}
+
+fn drafts(bytes: &str) -> Drafts {
+    Drafts::parse(bytes.as_bytes())
+}
+
+/// Two replies being written at once: several windows can be open, one per parent (1.8).
+fn two() -> Drafts {
+    let mut kept = Drafts::default();
+    kept.put("t1_c1", writing("First."));
+    kept.put("t1_c2", writing("Second."));
+    kept
+}
+
+#[test]
+fn what_was_being_written_comes_back_as_it_was_written() {
+    let mut kept = Drafts::default();
+    kept.put("t1_c1", writing("> quoted\n\nAnswering."));
+    let post = Draft {
+        text: String::new(),
+        title: Some("A parser in 400 lines".to_string()),
+        group: Some("rust".to_string()),
+        link: true,
+        url: Some("https://example.test/parser".to_string()),
+    };
+    kept.put(store::NEW, post.clone());
+    assert!(kept.changed());
+    let again = Drafts::parse(&kept.bytes());
+    assert_eq!(
+        again.get("t1_c1").map(|d| d.text.as_str()),
+        Some("> quoted\n\nAnswering.")
+    );
+    assert_eq!(again.get(store::NEW), Some(&post));
+    // An empty reply is nothing to keep — that's what emptying the text does. A post
+    // with nothing typed in its body but a title in it is still being written (1.8).
+    let mut nothing = Drafts::default();
+    nothing.put("t1_c1", writing(""));
+    assert_eq!(nothing.get("t1_c1"), None);
+    assert_eq!(nothing.bytes(), b"{}".as_slice());
+}
+
+#[test]
+fn a_reply_comes_back_for_the_thing_it_was_answering() {
+    let mut kept = Drafts::default();
+    kept.put("t1_c1", writing("First."));
+    kept.put("t1_c2", writing("Second."));
+    let again = Drafts::parse(&kept.bytes());
+    assert_eq!(again.get("t1_c1").map(|d| d.text.as_str()), Some("First."));
+    assert_eq!(again.get("t1_c2").map(|d| d.text.as_str()), Some("Second."));
+    // Sending is what takes one away, and emptying the text is the same (1.8).
+    let mut sent = two();
+    sent.drop("t1_c1");
+    assert_eq!(sent.get("t1_c1"), None);
+    assert!(sent.get("t1_c2").is_some());
+    let mut emptied = two();
+    emptied.put("t1_c2", writing(""));
+    assert_eq!(emptied.get("t1_c2"), None);
+}
+
+#[test]
+fn the_drafts_are_kept_to_the_bound_and_the_last_one_written_is_the_last_to_go() {
+    let mut kept = Drafts::default();
+    for at in 0..(MAX_DRAFTS + 10) {
+        kept.put(&format!("t1_{at}"), writing("words"));
+    }
+    let again = Drafts::parse(&kept.bytes());
+    let said = (0..(MAX_DRAFTS + 10))
+        .filter(|at| again.get(&format!("t1_{at}")).is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(said.len(), MAX_DRAFTS);
+    // What was touched last is what's kept, not the lowest number (2.6).
+    assert_eq!(said.first().unwrap(), &10);
+    assert_eq!(said.last().unwrap(), &(MAX_DRAFTS + 9));
+}
+
+#[test]
+fn a_draft_too_long_is_not_kept_and_never_was_written() {
+    let mut kept = Drafts::default();
+    // Text alone as long as a whole draft may be, so with its own JSON it's past it (2.6).
+    kept.put("t1_c1", writing(&"a".repeat(MAX_DRAFT)));
+    assert_eq!(kept.get("t1_c1"), None);
+    // The same, read from a file written by something that didn't check.
+    let again = drafts(&format!(
+        "{{\"t1_c1\":{{\"text\":\"{}\"}}}}",
+        "a".repeat(MAX_DRAFT + 1)
+    ));
+    assert_eq!(again.get("t1_c1"), None);
+}
+
+#[test]
+fn a_file_that_isnt_drafts_says_nothing() {
+    for words in [
+        "",
+        "not json",
+        "[]",
+        "null",
+        "{\"new\": 4}",
+        "{\"new\": {}}",
+    ] {
+        let said = drafts(words);
+        assert_eq!(said.get(store::NEW), None, "{words:?}");
+        assert_eq!(said.bytes(), b"{}".as_slice(), "{words:?}");
+    }
+}
+
+#[test]
+fn a_group_that_isn_t_one_is_kept_as_no_group() {
+    // A draft written before a group was renamed, or said in a way that can't be one.
+    let said = drafts("{\"new\":{\"text\":\"words\",\"group\":\"not a group\",\"title\":\"T\"}}");
+    let draft = said.get(store::NEW).expect("the words are kept");
+    assert_eq!(draft.text, "words");
+    assert_eq!(draft.title.as_deref(), Some("T"));
+    assert_eq!(draft.group, None);
+}
+
+#[test]
+fn what_has_been_written_is_not_new_again() {
+    let mut kept = Drafts::default();
+    assert!(!kept.changed());
+    kept.put("t1_c1", writing("words"));
+    assert!(kept.changed());
+    kept.saved();
+    assert!(!kept.changed());
+    // Taking it away is a change too: the file has to say it isn't there.
+    kept.drop("t1_c1");
+    assert!(kept.changed());
 }

@@ -168,3 +168,162 @@ pub fn is_host(words: &str) -> bool {
             .bytes()
             .all(|at| at.is_ascii_graphic() && !matches!(at, b'/' | b':' | b'@' | b'[' | b']'))
 }
+
+/// What a composer holds that hasn't been sent (1.8, 2.6). A reply is only text; a post
+/// being written has a group, a title, and either words or an address to link.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// What's been typed. Always there, even when it's nothing: an empty draft is what
+    /// says a reply window was opened and emptied.
+    pub text: String,
+    pub title: Option<String>,
+    pub group: Option<String>,
+    /// Whether the post being written is a link rather than text (1.8).
+    pub link: bool,
+    pub url: Option<String>,
+}
+
+impl Draft {
+    fn parse(value: &Value) -> Option<Self> {
+        let said = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|words| !words.is_empty())
+        };
+        Some(Self {
+            text: value.get("text").and_then(Value::as_str)?.to_string(),
+            title: said("title"),
+            group: said("group").filter(|name| api::group_ok(name).is_some()),
+            link: value.get("kind").and_then(Value::as_str) == Some("link"),
+            url: said("url"),
+        })
+    }
+
+    fn value(&self) -> Value {
+        json!({
+            "text": self.text,
+            "title": self.title.as_deref().map(Value::from).unwrap_or(Value::Null),
+            "group": self.group.as_deref().map(Value::from).unwrap_or(Value::Null),
+            "kind": if self.link { "link" } else { "text" },
+            "url": self.url.as_deref().map(Value::from).unwrap_or(Value::Null),
+        })
+    }
+
+    /// How long this is on its own. Past this the file doesn't keep it (2.6).
+    fn too_long(&self) -> bool {
+        self.value().to_string().len() > MAX_DRAFT
+    }
+}
+
+/// The key of the draft for a post being written, where a reply's is what it replies to (2.6).
+pub const NEW: &str = "new";
+
+/// How many drafts are kept, and how long one may be (2.6).
+pub const MAX_DRAFTS: usize = 50;
+pub const MAX_DRAFT: usize = 40_000;
+
+/// What was being written and never sent (1.8, 2.6). What a draft belongs to is a
+/// comment's fullname, or [`NEW`] for a post; a reply on the same parent opens with the
+/// words again, and sending or emptying takes the draft away.
+///
+/// Like the read state, this is bytes in and bytes out: where they live is the
+/// program's, and a test restarts a window against a file of its own making.
+#[derive(Default)]
+pub struct Drafts {
+    /// Oldest touched first: what was last written is the last to go (2.6).
+    order: Vec<String>,
+    items: BTreeMap<String, Draft>,
+    changed: bool,
+}
+
+impl Drafts {
+    /// Reads the file. One draft that can't be read is dropped; the rest are kept (2.6).
+    pub fn parse(bytes: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+            return Self::default();
+        };
+        let mut me = Self::default();
+        let Some(object) = value.as_object() else {
+            return me;
+        };
+        for (at, draft) in object {
+            if let Some(draft) = Draft::parse(draft).filter(|said| !said.too_long()) {
+                me.order.push(at.clone());
+                me.items.insert(at.clone(), draft);
+            }
+        }
+        me.trim();
+        me
+    }
+
+    /// Writes the whole file.
+    pub fn bytes(&self) -> Vec<u8> {
+        let said = self
+            .items
+            .iter()
+            .map(|(at, draft)| (at.clone(), draft.value()));
+        json!(said.collect::<serde_json::Map<_, _>>())
+            .to_string()
+            .into_bytes()
+    }
+
+    /// What was being written for this, if anything (1.8).
+    pub fn get(&self, at: &str) -> Option<&Draft> {
+        self.items.get(at)
+    }
+
+    /// Keeps what's being written now. An empty reply is nothing to keep, and taking it
+    /// away is what emptying the text does (1.8).
+    pub fn put(&mut self, at: &str, draft: Draft) {
+        let empty = draft.text.is_empty()
+            && draft.title.is_none()
+            && draft.group.is_none()
+            && draft.url.is_none();
+        if !empty && !draft.too_long() {
+            if self.items.get(at) != Some(&draft) {
+                self.items.insert(at.to_string(), draft);
+                self.touch(at);
+                self.changed = true;
+            }
+            return;
+        }
+        self.drop(at);
+    }
+
+    /// Forgets a draft: sending is what does this (1.8).
+    pub fn drop(&mut self, at: &str) {
+        if self.items.remove(at).is_some() {
+            self.order.retain(|was| was != at);
+            self.changed = true;
+        }
+    }
+
+    /// That the file was written (2.6).
+    pub fn saved(&mut self) {
+        self.changed = false;
+    }
+
+    /// Whether there's anything new to write.
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// What was touched is the last to go.
+    fn touch(&mut self, at: &str) {
+        self.order.retain(|was| was != at);
+        self.order.push(at.to_string());
+        self.trim();
+    }
+
+    /// The bound (2.6): at most [`MAX_DRAFTS`], the oldest touched going first.
+    fn trim(&mut self) {
+        self.order.retain(|at| self.items.contains_key(at));
+        while self.order.len() > MAX_DRAFTS {
+            let at = self.order.remove(0);
+            self.items.remove(&at);
+            self.changed = true;
+        }
+    }
+}

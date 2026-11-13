@@ -750,6 +750,43 @@ impl Thread {
         true
     }
 
+    /// A comment that was just written, put under what it answers (1.8). Where it goes is
+    /// what Reddit said rather than what was asked for: it is the one that knows where it
+    /// put it. A comment whose parent isn't here at all — a thread that has moved on, a
+    /// parent that was never fetched — is not shown, and the caller says nothing about it.
+    pub fn added(&mut self, made: &api::Made, at: i64) -> bool {
+        let parent = made.parent.clone().unwrap_or_else(|| self.post.id.clone());
+        let node = api::Node {
+            id: made.id.clone(),
+            author: made.author.clone().unwrap_or_default(),
+            // A comment that was just made has one point and no vote on it, which is
+            // what it will have when it's read back (1.8).
+            score: 1,
+            likes: None,
+            created: made.created.unwrap_or(at),
+            body: made.body.clone().unwrap_or_default(),
+            stickied: false,
+            distinguished: api::Distinguished::None,
+            is_op: made.author.is_some()
+                && made.author.as_deref() == Some(self.post.author.as_str()),
+            children: Vec::new(),
+            more: None,
+            parent: parent.clone(),
+        };
+        let here = if parent == self.post.id {
+            self.comments.push(Thing::Comment(Box::new(node)));
+            true
+        } else {
+            put_under(&mut self.comments, &parent, node)
+        };
+        // What was just written is what commands act on, and what the reading pane
+        // scrolls to (1.8).
+        if here {
+            self.current = Some(made.id.clone());
+        }
+        here
+    }
+
     /// That the row at `path` was used: one click, one request (1.6).
     pub fn more(&mut self, path: &Path) -> Option<request::Request> {
         let marker = self.marker(path)?;
@@ -1503,6 +1540,27 @@ impl Model {
         }
     }
 
+    /// A comment that was just written (1.8). It goes under its parent and becomes the
+    /// current one; a thread that isn't open, or a comment that arrived where nothing
+    /// is, changes nothing.
+    pub fn added(&mut self, made: &api::Made, at: i64) -> Changed {
+        let shown = self
+            .thread
+            .as_mut()
+            .is_some_and(|thread| thread.added(made, at));
+        Changed {
+            thread: shown,
+            ..Changed::default()
+        }
+    }
+
+    /// A post that was just written (1.8). Nothing is shown of it here: the window opens
+    /// the group by New and reads the new post from there, which is the only way its
+    /// own words and its place in the list are the server's rather than a guess.
+    pub fn posted(&mut self) -> Changed {
+        Changed::default()
+    }
+
     /// What a write did to the state that isn't a vote.
     fn wrote(&mut self, wrote: &api::Write) -> Changed {
         match wrote {
@@ -1559,4 +1617,21 @@ impl Model {
             .unwrap_or_default();
         self.read.mark_all_read(&posts, at)
     }
+}
+
+/// Puts a comment among the replies of the comment with this id, however deep it is (1.8).
+fn put_under(things: &mut [Thing], id: &str, node: api::Node) -> bool {
+    for child in things.iter_mut() {
+        let Thing::Comment(here) = child else {
+            continue;
+        };
+        if here.id == id {
+            here.children.push(Thing::Comment(Box::new(node)));
+            return true;
+        }
+        if put_under(&mut here.children, id, node.clone()) {
+            return true;
+        }
+    }
+    false
 }
