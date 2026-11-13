@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import shutil
 import sys
 import time
 import tomllib
@@ -188,6 +189,11 @@ def main():
             image = OUT/'m2-build/aarch64-unknown-dross/release'/args.bin
             elf = module('m2_elf', SDK/'elf.py')
             record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), 'aarch64')
+            if args.bin == 'oscar-browser-window':
+                # The latest browser, where tools/ship.py takes it from.
+                latest = OUT/'m2'/args.bin
+                latest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(record['native_elf']['staged'], latest)
         (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
         return record['returncode']
 if __name__ == '__main__':

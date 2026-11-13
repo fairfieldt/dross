@@ -88,9 +88,23 @@
  };
  
  enum dross_gl_create_stage {
+@@ -91,6 +91,13 @@
+  * live; dross_gl_drain retrieves that retained failure. A later driver failure
+  * during deletion retains the process in custody instead of returning success. */
+ int dross_gl_destroy(struct dross_gl_context *context);
++/* Persistent shader and pipeline cache for hardware contexts. put stores value
++ * under key; get copies the stored value into value when it fits and returns its
++ * size, or 0 if there is none. Both may be called from driver threads. Call before
++ * the first hardware context; later calls do not affect a screen already made. */
++typedef void (*dross_gl_blob_put)(const void *key, long key_size, const void *value, long value_size);
++typedef long (*dross_gl_blob_get)(const void *key, long key_size, void *value, long value_size);
++void dross_gl_set_blob_cache(dross_gl_blob_put put, dross_gl_blob_get get);
+ typedef void (*dross_gl_proc)(void);
+ dross_gl_proc dross_gl_get_proc_address(const char *name);
+ 
 --- a/zink-honeykrisp.c
 +++ b/zink-honeykrisp.c
-@@ -1,6 +1,6 @@
+@@ -1,13 +1,24 @@
  /* Private implementation of an explicitly selected native Gallium backend.
   * Vulkan stays behind the shared GL API; no ICD path or dynamic loader exists. */
 -#include "zink-radv.h"
@@ -98,7 +112,25 @@
  #include <errno.h>
  #include <limits.h>
  #include <pthread.h>
-@@ -46,7 +46,7 @@
+ #include <stdlib.h>
+ #include "pipe/p_screen.h"
+ #include "zink/zink_public.h"
++#include "util/disk_cache.h"
++#include "dross_gl.h"
+ 
++static dross_gl_blob_put blob_put;
++static dross_gl_blob_get blob_get;
++
++void dross_gl_set_blob_cache(dross_gl_blob_put put, dross_gl_blob_get get)
++{
++    blob_put = put;
++    blob_get = get;
++}
++
+ /* One delegated device per process. A screen is shared by independent GL
+  * contexts, as Gallium expects; GL objects are not implicitly shared. Zink's
+  * process settings must not be reinitialized while its workers still run. */
+@@ -46,7 +57,7 @@
      return error;
  }
  
@@ -107,7 +139,7 @@
  {
      struct zink_native_drain_error native;
      if (zink_native_drain(screen, &native)) {
-@@ -64,24 +64,24 @@
+@@ -64,24 +75,24 @@
  }
  
  VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -137,7 +169,19 @@
  {
      lock_screen();
      if (screen_state == SCREEN_LIVE) {
-@@ -113,7 +113,7 @@
+@@ -105,6 +116,11 @@
+     /* Offscreen resources are read back and presented by the native window
+      * client. They do not import a display-server fd or require DRM WSI. */
+     struct pipe_screen *screen = zink_create_screen(NULL, NULL);
++    if (screen && blob_put && blob_get && screen->get_disk_shader_cache) {
++        struct disk_cache *cache = screen->get_disk_shader_cache(screen);
++        if (cache)
++            disk_cache_set_callbacks(cache, blob_put, blob_get);
++    }
+     lock_screen();
+     shared_screen = screen;
+     screen_users = screen ? 1 : 0;
+@@ -113,7 +129,7 @@
      return screen;
  }
  

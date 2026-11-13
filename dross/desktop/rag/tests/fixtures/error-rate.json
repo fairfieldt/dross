@@ -1,0 +1,5 @@
+{
+ "error": "Reddit is rate limiting",
+ "code": "rate_limited",
+ "retry_after": 30
+}

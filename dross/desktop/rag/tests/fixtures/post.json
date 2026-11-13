@@ -1,0 +1,42 @@
+{
+ "id": "t3_z2",
+ "link_id": "z2",
+ "title": "A parser in 400 lines",
+ "author": "someone_else",
+ "sub": "rust",
+ "score": 0,
+ "likes": null,
+ "comments": 0,
+ "created": 1761900000.0,
+ "permalink": "https://reddit.com/r/rust/comments/z2/a_parser_in_400_lines/",
+ "path": "/r/rust/comments/z1/how_to_borrow_without_copying/",
+ "domain": "example.com",
+ "url": "https://example.com/a",
+ "over18": false,
+ "stickied": false,
+ "distinguished": "",
+ "hint": "link",
+ "media": {
+  "kind": "link",
+  "src": "https://example.com/a",
+  "width": null,
+  "height": null,
+  "poster": null,
+  "preview": {
+   "src": "https://i.redd.it/z2.jpg",
+   "width": 640,
+   "height": 480
+  }
+ },
+ "thumb": null,
+ "full": null,
+ "gallery": null,
+ "gallery_thumbs": null,
+ "video": null,
+ "video_width": null,
+ "video_height": null,
+ "yt": null,
+ "selftext": "",
+ "selftext_html": null,
+ "subscribers": null
+}

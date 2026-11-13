@@ -129,6 +129,21 @@ static void reset(void){calls=prepared=booted=phase=prep_result=0;kernel=fdt=NUL
 int main(void){reset();ready=false;assert(payload_run()==-1&&!calls&&!prepared&&!booted);reset();fault="before";assert(payload_run()==-1&&phase==1&&!prepared&&!booted);reset();fault="after";assert(payload_run()==-1&&phase==2&&prepared==1&&!booted);reset();fault="prepare-fail";assert(payload_run()==-1&&phase==3&&prepared==1&&!booted);reset();prep_result=-1;assert(payload_run()==-1&&phase==3&&!booted);reset();assert(payload_run()==0&&phase==4&&prepared==1&&booted==1);return 0;}
 ''')
 
+class GuardOffsetTests(unittest.TestCase):
+    def test_recorded_offsets_point_at_the_guard_in_the_binary(self):
+        # m1n1.bin starts above ELF address 0; the offsets host-setup records must be from the load base.
+        host=ROOT/'dross/target/independent-tools/host-tools.json'
+        if not host.exists():self.skipTest('host-setup.py --out dross/target/independent-tools')
+        manifest=json.loads(host.read_text())
+        build=Path(manifest['source_cache'])/'build'
+        from m1n1_symbols import symbols,file_bytes
+        elf=(build/'m1n1.elf').read_bytes();binary=(build/'m1n1.bin').read_bytes()
+        address,size=symbols(build/'m1n1.elf')['wdt_dross_guard_ready']
+        at=manifest['dross_guard_code_offset']
+        self.assertEqual(manifest['dross_guard_code_size'],size)
+        self.assertEqual(binary[at:at+size],file_bytes(elf,address,size))
+        self.assertEqual(at-manifest['dross_ram_phase_offset'],address-symbols(build/'m1n1.elf')['dross_ram_phase'][0])
+
 class PanicCounterTests(unittest.TestCase):
     """iBoot sends the Mac to Recovery Assistant after enough uncleared watchdog resets; every chainload clears it."""
 
@@ -204,7 +219,10 @@ class PanicCounterTests(unittest.TestCase):
         users=sorted(p.name for p in here.glob('*.py') if 'chainload.py' in p.read_text() and not p.name.startswith('test'))
         # run.py runs the stock tool, which imports stock m1n1.setup and so clears the counter itself;
         # ram_payload_client.py replaces that setup and must clear it (tested above); ram_guard.py only pins its hash.
-        self.assertEqual(users,['ram_guard.py','ram_payload_client.py','run.py'])
+        # chainload-probe.py only reads through a proxy that the stock chainload.py started; it dispatches nothing.
+        probe=(here/'chainload-probe.py').read_text()
+        self.assertNotIn('P_VECTOR',probe);self.assertNotIn('.reload(',probe)
+        self.assertEqual(users,['chainload-probe.py','ram_guard.py','ram_payload_client.py','run.py'])
         run=(here/'run.py').read_text()
         self.assertNotIn('m1n1.setup',run)
         self.assertIn("proxyclient/tools/chainload.py'",run)
