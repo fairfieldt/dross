@@ -20,6 +20,19 @@ fn compare(actual: &[u32], expected: &[u32], tolerance: i32) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    // Natively, init's `gpu` is a factory: ask it for a connection of our
+    // own, as oscar-session does for windowd, and use that.
+    #[cfg(target_os = "dross")]
+    {
+        let mut b = oscar_desktop_gpu::provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
+        for (name, handle) in b.handles.iter_mut() {
+            if name == "gpu" {
+                *handle = dross_rt::protocol::gpu::connect(*handle)
+                    .map_err(|e| anyhow::anyhow!("gpu connection: {e:?}"))?;
+            }
+        }
+        oscar_desktop_gpu::provider::initialize(&b).map_err(anyhow::Error::msg)?;
+    }
     let args: Vec<_> = std::env::args().collect();
     let value = |name: &str| {
         args.iter()

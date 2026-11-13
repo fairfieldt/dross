@@ -379,6 +379,13 @@ pub mod dma {
         /// The trusted supervisor has stopped allocations and proved reset/quiescence
         /// for the entire scope. Returns bytes unpinned, not bytes physically freed.
         pub const RECLAIM_DOMAIN: u64 = 3;
+        /// Pin an existing RAM Memory handle the owner was given, whose every
+        /// 16 KiB granule is aligned and physically contiguous, and copy out one
+        /// u64 physical address per granule. RECLAIM ends the pin. The bytes stay
+        /// charged to their creator and do not count against the private budget.
+        pub const IMPORT: u64 = 4;
+        /// Largest imported Memory.
+        pub const MAX_IMPORT: u64 = 64 << 20;
         pub const GRANULE: u64 = 16 << 10;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
         /// Conservative default total across private custody scopes, independent

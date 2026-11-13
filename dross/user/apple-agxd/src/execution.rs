@@ -5,7 +5,10 @@ use crate::{
     bootstrap::Graph,
     owner::Preflight,
     submission::{self, Operation, Plan},
-    uat::{FlushRequest, MappingId, OwnerBuffer, OwnerUseLease, Uat, UnmapId, UseLease, VmId},
+    uat::{
+        FlushRequest, MappingId, OwnerBuffer, OwnerRole, OwnerUseLease, Uat, UnmapId, UseLease,
+        VmId,
+    },
 };
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use apple_agx::{bootstrap::Region, event, mailbox::QueueKind, queue, render};
@@ -26,6 +29,9 @@ const OPERATION_NS: u64 = 5_000_000_000;
 const LOWER_ALIGN: u64 = 0x8000;
 const UPPER_ALIGN: u64 = 0x4000;
 const RING_ENTRIES: u32 = 0x500;
+/// Bounds on a queue's idle metadata pool; beyond them buffers are unmapped as before.
+const SPARE_COUNT: usize = 512;
+const SPARE_BYTES: u64 = 64 << 20;
 const PIPE_KINDS: [QueueKind; 3] = [QueueKind::Tiler, QueueKind::Render, QueueKind::Compute];
 
 pub(crate) type QueueRef = Rc<RefCell<Queue>>;
@@ -214,6 +220,8 @@ struct Pipe {
     info: OwnerBuffer,
     scratch: OwnerBuffer,
     wptr: u32,
+    /// Ring entries written for jobs that have not been detached yet.
+    pending: u32,
     stamp: event::StampValue,
     sequence: u64,
     new: bool,
@@ -231,6 +239,42 @@ struct Tvb {
     blocks: Vec<OwnerBuffer>,
     initialized: bool,
 }
+/// An idle, still-mapped metadata buffer and the request it was made for.
+struct Spare {
+    role: OwnerRole,
+    bytes: u64,
+    buffer: OwnerBuffer,
+}
+/// One job's per-command metadata, with the role and size each was requested at.
+#[derive(Default)]
+struct Metadata {
+    buffers: Vec<OwnerBuffer>,
+    keys: Vec<(OwnerRole, u64)>,
+}
+impl Metadata {
+    /// After the job's completion proof and the end of its uses, keep what fits
+    /// in the queue's pool; what remains must be unmapped.
+    fn recycle(&mut self, spare: &mut Vec<Spare>) {
+        let mut held: u64 = spare.iter().map(|s| s.buffer.len()).sum();
+        let mut rest = Vec::new();
+        for (buffer, (role, bytes)) in self.buffers.drain(..).zip(self.keys.drain(..)) {
+            if spare.len() < SPARE_COUNT
+                && held + buffer.len() <= SPARE_BYTES
+                && spare.try_reserve(1).is_ok()
+            {
+                held += buffer.len();
+                spare.push(Spare {
+                    role,
+                    bytes,
+                    buffer,
+                });
+            } else {
+                rest.push(buffer);
+            }
+        }
+        self.buffers = rest;
+    }
+}
 struct QueueMemory {
     pipes: [Pipe; 3],
     context: OwnerBuffer,
@@ -241,6 +285,8 @@ struct QueueMemory {
     firmware_stamps: OwnerBuffer,
     tvb: Tvb,
     buffers: Vec<OwnerBuffer>,
+    /// Idle metadata from completed jobs; unmapped with `buffers` at queue retirement.
+    spare: Vec<Spare>,
     leases: Vec<OwnerUseLease>,
     threshold_value: u64,
     counter: u64,
@@ -250,6 +296,8 @@ struct StageTarget {
     target: event::StampValue,
     wptr: u32,
     seen: bool,
+    /// The slot's event count when this target was exposed.
+    mark: u64,
     last_index: u32,
 }
 struct CommandImage {
@@ -264,7 +312,9 @@ struct RingEntries {
 struct Running {
     images: Vec<CommandImage>,
     next: usize,
-    metadata: Vec<OwnerBuffer>,
+    /// Every image was exposed at once; `next` names the last one.
+    batched: bool,
+    metadata: Metadata,
     vm_use: Option<UseLease>,
     owner_use: Option<OwnerUseLease>,
     retirement: Retirement,
@@ -289,7 +339,6 @@ impl Retirement {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OperationKey {
-    Job(u64),
     Queue(usize),
     Unmap(UnmapId),
     Materialize(usize),
@@ -299,18 +348,49 @@ struct Active {
     deadline: u64,
     external: Retirement,
 }
+/// A published job. Jobs on different queues overlap; on one queue only
+/// compute-only jobs do, since the compute ring runs them in order.
+struct InFlight {
+    ticket: u64,
+    queue: usize,
+    compute: bool,
+    deadline: u64,
+}
+/// Whether a job on `queue` may join `jobs`: below the limit, and on its own
+/// queue only alongside compute-only jobs when it is compute-only itself.
+fn admits(jobs: &[InFlight], queue: usize, compute: bool) -> bool {
+    jobs.len() < MAX_IN_FLIGHT
+        && !jobs
+            .iter()
+            .any(|job| job.queue == queue && !(job.compute && compute))
+}
+/// Most jobs in flight at once, and most unconsumed TVB growth requests.
+const MAX_IN_FLIGHT: usize = 32;
+const MAX_GROWS: usize = 128;
+/// How long a waiting exclusive operation holds back new jobs.
+const DRAIN_NS: u64 = 50_000_000;
 
 pub(crate) struct Engine<'a> {
     preflight: &'a Preflight,
     graph: &'a mut Graph,
     kit: &'a mut apple_rtkit::Rtkit,
     space: Rc<RefCell<Uat>>,
+    /// An exclusive operation (queue setup or retirement, unmap); never
+    /// alongside jobs.
     active: Option<Active>,
+    jobs: Vec<InFlight>,
+    /// Until this time no job is admitted, so a waiting exclusive operation
+    /// sees the jobs in flight finish.
+    drain_until: u64,
     failed: Option<Error>,
     next: u64,
     event_slots: [bool; 128],
     buffer_slots: [bool; 127],
-    pending_events: VecDeque<event::Event>,
+    /// Events seen per event slot; a target is seen once its slot's count
+    /// passes the count when it was exposed.
+    fired: [u64; 128],
+    /// TVB growth requests (context, buffer slot, counter) awaiting their job.
+    grows: VecDeque<(apple_agx::uat::ContextId, u32, u32)>,
 }
 impl<'a> Engine<'a> {
     pub fn new(
@@ -325,15 +405,34 @@ impl<'a> Engine<'a> {
             kit,
             space,
             active: None,
+            jobs: Vec::new(),
+            drain_until: 0,
             failed: None,
             next: 1,
             event_slots: [false; 128],
             buffer_slots: [false; 127],
-            pending_events: VecDeque::new(),
+            fired: [0; 128],
+            grows: VecDeque::new(),
         }
     }
+    /// Whether an exclusive operation must wait: jobs or another operation run.
     pub fn busy(&self) -> bool {
-        self.failed.is_some() || self.active.is_some()
+        self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()
+    }
+    /// Whether a job may be published now; `publish` applies the per-queue rule.
+    pub fn can_publish(&self) -> bool {
+        self.failed.is_none()
+            && self.active.is_none()
+            && self.jobs.len() < MAX_IN_FLIGHT
+            && dross_rt::sys::clock() >= self.drain_until
+    }
+    /// As `busy`, for a caller that wants to start an exclusive operation:
+    /// while jobs run, hold back new ones for a bounded time.
+    pub fn exclusive_busy(&mut self) -> bool {
+        if self.failed.is_none() && self.active.is_none() && !self.jobs.is_empty() {
+            self.drain_until = dross_rt::sys::clock().saturating_add(DRAIN_NS);
+        }
+        self.busy()
     }
     pub fn owner_step(&mut self, now: u64) -> Result<(), Failure> {
         progress::owner_step(self, now)
@@ -357,12 +456,13 @@ impl<'a> Engine<'a> {
         if let Some(error) = self.failed {
             return Err(Failure::Unknown(error));
         }
-        if self.active.is_some() {
+        if self.active.is_some() || !self.jobs.is_empty() {
             return Err(Failure::Rejected(Error::Busy));
         }
         let deadline = dross_rt::sys::clock()
             .checked_add(OPERATION_NS)
             .ok_or(Failure::Rejected(Error::OutOfRange))?;
+        self.drain_until = 0;
         self.active = Some(Active {
             key,
             deadline,
@@ -377,6 +477,65 @@ impl<'a> Engine<'a> {
         let kick = apple_agx::mailbox::kick_firmware();
         self.kit.send(kick.endpoint(), kick.word());
         Ok(())
+    }
+    /// Admit a job. The power vote is taken by the first job in flight and
+    /// held until the last one finishes.
+    fn begin_job(&mut self, ticket: u64, queue: usize, compute: bool) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        if self.active.is_some() || !admits(&self.jobs, queue, compute) {
+            return Err(Failure::Rejected(Error::Busy));
+        }
+        let deadline = dross_rt::sys::clock()
+            .checked_add(OPERATION_NS)
+            .ok_or(Failure::Rejected(Error::OutOfRange))?;
+        self.jobs
+            .try_reserve(1)
+            .map_err(|_| Failure::Rejected(Error::NoMemory))?;
+        if self.jobs.is_empty() {
+            let result = self
+                .graph
+                .begin_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
+        }
+        self.jobs.push(InFlight {
+            ticket,
+            queue,
+            compute,
+            deadline,
+        });
+        let kick = apple_agx::mailbox::kick_firmware();
+        self.kit.send(kick.endpoint(), kick.word());
+        Ok(())
+    }
+    fn finish_job(&mut self, ticket: u64) -> Result<(), Failure> {
+        let index = self
+            .jobs
+            .iter()
+            .position(|job| job.ticket == ticket)
+            .ok_or(Failure::Rejected(Error::AccessDenied))?;
+        if self.jobs.len() == 1 {
+            let result = self
+                .graph
+                .owner_finish_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
+        }
+        self.jobs.swap_remove(index);
+        Ok(())
+    }
+    fn job_deadline(&mut self, ticket: u64) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        match self.jobs.iter().find(|job| job.ticket == ticket) {
+            Some(job) if dross_rt::sys::clock() < job.deadline => Ok(()),
+            _ => Err(self.unknown(Error::TimedOut)),
+        }
     }
     fn finish(&mut self) -> Result<(), Failure> {
         let result = self
@@ -415,19 +574,38 @@ fn priority(drm: u8) -> Result<queue::Priority, Error> {
     }
     protocol(queue::Priority::new(3 - drm))
 }
+/// Whether a stage is complete. Later jobs on the same pipe may already be
+/// published (`write` past `tail`) and even finished (`stamp` past `target`),
+/// so both are "reached or passed": the stamp lies between the target and the
+/// latest stamp issued on the pipe, and the read pointer has consumed through
+/// `tail`, counting back from the current write pointer.
 fn stage_complete(
     seen: bool,
     stamp: u32,
     target: u32,
+    latest: u32,
     read: u32,
     done: u32,
     write: u32,
     tail: u32,
 ) -> Result<bool, Error> {
-    if read >= RING_ENTRIES || done >= RING_ENTRIES || write != tail {
+    if read >= RING_ENTRIES || done >= RING_ENTRIES || write >= RING_ENTRIES || tail >= RING_ENTRIES
+    {
         return Err(Error::InvalidArgs);
     }
-    Ok(seen && stamp == target && read == tail)
+    let (stamp, target, latest) = (
+        event::StampValue::from_raw(stamp),
+        event::StampValue::from_raw(target),
+        event::StampValue::from_raw(latest),
+    );
+    if latest.delta(target) < 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let reached = (stamp.raw() ^ target.raw()) & 0xff == 0
+        && stamp.delta(target) >= 0
+        && stamp.delta(latest) <= 0;
+    let behind = |position: u32| (write + RING_ENTRIES - position) % RING_ENTRIES;
+    Ok(seen && reached && behind(read) <= behind(tail))
 }
 fn event_error(event: event::Event) -> Option<Error> {
     match event {

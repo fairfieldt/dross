@@ -114,6 +114,20 @@ fn check_reply(info: Info) -> Result<(), Error> {
     }
     Ok(())
 }
+/// An imported BO's Memory: ordinary RAM the GPU may read and write, which
+/// the owner may duplicate for its own BO handle.
+fn check_import(info: Info) -> Result<(), Error> {
+    let needed = rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE;
+    if info.kind != MEMORY_KIND
+        || info.rights & needed != needed
+        || info.flags & RAM == 0
+        || info.flags & PAGER != 0
+        || info.bytes == 0
+    {
+        return Err(Error::Capability);
+    }
+    Ok(())
+}
 fn check_body(info: Info, bytes: u32) -> Result<(), Error> {
     if info.kind != MEMORY_KIND
         || info.rights & (rights::READ | rights::MAP) != rights::READ | rights::MAP
@@ -165,6 +179,8 @@ fn copy_body(memory: &Memory, bytes: u32) -> Result<Vec<u8>, Error> {
 /// Retain this or the lifetime core's owned job snapshot through execution.
 pub(crate) struct OwnedRequest {
     packet: RequestPacket,
+    /// A BoImport's checked RAM Memory; closed when the request is dropped.
+    import: Option<Memory>,
 }
 impl OwnedRequest {
     pub fn id(&self) -> u64 {
@@ -175,6 +191,11 @@ impl OwnedRequest {
     }
     pub fn request(&self) -> &Request {
         &self.packet.request
+    }
+    pub fn import_memory(&self) -> Option<Handle> {
+        self.import
+            .as_ref()
+            .map(|memory| memory.as_handle().as_raw())
     }
 }
 pub(crate) struct Received {
@@ -233,13 +254,25 @@ pub(crate) fn decode_message(mut message: Message) -> Result<Received, Error> {
     } else {
         None
     };
+    let import = if header.import_memory {
+        let index = 1 + usize::from(header.body_memory);
+        let memory = message.take_handle(index).ok_or(Error::Protocol)?;
+        check_import(info(memory.as_handle().as_raw())?)?;
+        Some(
+            memory
+                .try_into_memory()
+                .map_err(|failure| Error::Native(failure.error))?,
+        )
+    } else {
+        None
+    };
     let packet = wire::decode_request(message.bytes(), body.as_deref())?;
     let bo = match packet.request {
         Request::BoMap { bo } => Some(bo),
         _ => None,
     };
     Ok(Received {
-        request: OwnedRequest { packet },
+        request: OwnedRequest { packet, import },
         reply: ReplyEndpoint {
             request_id: header.request_id,
             op: header.op,

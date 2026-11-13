@@ -31,6 +31,22 @@ int dross_agx_call_map_cookie(const struct dross_agx_call *call, uint32_t bo, ui
 int dross_agx_call_rpc_body(const struct dross_agx_call *call, uint16_t op,
                           const uint8_t *body, size_t count, uint8_t *reply,
                           size_t capacity, size_t *reply_count);
+/* A BO over the caller's own mapped Memory at `address`; whole 16 KiB granules. */
+int dross_agx_call_import_host(const struct dross_agx_call *call, uint64_t address,
+                             uint64_t size, uint32_t flags, uint32_t vm, uint32_t *bo);
+
+/* Dross-private ioctl behind VK_EXT_external_memory_host. The owner pins the
+ * Memory mapped at addr..addr+size; the caller keeps its mapping. */
+struct dross_asahi_gem_import_host {
+    uint64_t addr;
+    uint64_t size;
+    uint32_t flags;
+    uint32_t vm_id;
+    uint32_t handle;
+    uint32_t pad;
+};
+#define DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST \
+    (0xc0000000u | ((uint32_t)sizeof(struct dross_asahi_gem_import_host) << 16) | ('d' << 8) | 0x7f)
 
 enum agx_operation {
     AGX_HELLO=1, AGX_GET_CAP, AGX_GET_PARAMS, AGX_GET_TIME, AGX_VM_CREATE,
@@ -38,6 +54,7 @@ enum agx_operation {
     AGX_OBJECT_BIND, AGX_OBJECT_UNBIND, AGX_QUEUE_CREATE, AGX_QUEUE_DESTROY,
     AGX_SUBMIT, AGX_SYNC_CREATE, AGX_SYNC_DESTROY, AGX_SYNC_RESET,
     AGX_SYNC_SIGNAL, AGX_SYNC_TRANSFER, AGX_SYNC_WAIT, AGX_SYNC_QUERY,
+    AGX_BO_IMPORT,
 };
 #define AGX_MAX_BODY (1u << 20)
 #define AGX_MAX_ARRAY 4096u
