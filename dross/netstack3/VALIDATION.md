@@ -67,6 +67,13 @@ python3 dross/protocol/tests/check_network.py
 python3 dross/protocol/tests/check_network_extensions.py
 ```
 
+Two links in one engine (`two-link-test`) run the same way, and on AArch64 under
+HVF or KVM with `--arch aarch64` (all four engine programs): build them with
+`cargo build --locked -p oscar-netstack3-engine --bins --target aarch64-unknown-none --release`.
+The service with two NICs runs on x86_64 with `python3 two-link-vm.py` and on
+AArch64 with `python3 ../aarch64/test-virtio.py two-links wifi-only` after
+`../aarch64/build.sh` and the native programs it packs (see that script).
+
 `vm-test.py` boots the selected finite native program as init and stops on its
 success marker or a failure/timeout. For `native-net-test` it supplies the netd
 and fixture executable images as boot modules; the fixture spawns its own peers

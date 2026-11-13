@@ -28,6 +28,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "two-link-check"
+path = "src/bin/two-link-check.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "native-net-test"
 path = "src/bin/network-test.rs"
 test = false
