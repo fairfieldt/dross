@@ -67,7 +67,7 @@ class Mic(unittest.TestCase):
         self.assertEqual(rules, ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files'])
         for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
             self.assertEqual(broker.split().count(word), 1, word)
-        for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'service apple-pcie-link ']:
+        for owner in ['native apple-aop ', 'service apple-audio ', 'service dross-speaker-model ', 'service apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
         launcher = next(l for l in text.splitlines() if l.startswith('native oscar-launcher '))
         self.assertIn(' @audiofactory=audio', launcher)
@@ -75,9 +75,9 @@ class Mic(unittest.TestCase):
         tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))
         self.assertIn(' @wifiui=wifi', tray)
         self.assertIn(' @audiocontrol=volume', tray)
-        # Two move-only capsules, each to its one owner.
+        # The AOP capsule is move-only, to its one owner; the speaker capsules go to apple-audio's service line.
         self.assertEqual(text.count('@!hardware/apple-aop=hardware'), 1)
-        self.assertEqual(text.count('@!hardware/apple-audio-playback=playback'), 1)
+        self.assertEqual(text.count(' @hardware/apple-audio-playback=playback '), 1)
         # init's capacities and move-only grants hold for the combined graph (the check every image build runs).
         sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
         import init_conf_check
