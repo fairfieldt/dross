@@ -55,6 +55,8 @@ pub struct Ufs {
     broken: bool,
     /// The disk has been looked at for Android's file system, which happens once per boot.
     checked: bool,
+    /// `%disk-fresh=1`: clear the disk's head on its first open whatever it holds (test images only).
+    fresh: bool,
 }
 // SAFETY: a `Ufs` is only ever reached through `Owner`'s mutex, so one thread at a time uses the controller mapping,
 // the domain and the probe; nothing in it is tied to the thread that made it.
@@ -68,7 +70,7 @@ pub fn take(boot: &Bootstrap) -> Option<(Handle, Owner)> {
     let regs = boot.handle("resource/qcom-ufs-regs")?;
     let lease = sys::platform_power_acquire(power).inspect_err(|e| println!("modemd: UFS power {e:?}")).ok()?;
     let space = ufsd::native::sdm845_dma(boot).inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}")).ok()?;
-    let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false, checked: false };
+    let ufs = Ufs { space: ManuallyDrop::new(space), power, regs, disk: None, broken: false, checked: false, fresh: boot.value("disk-fresh") == Some("1") };
     Some((lease, Arc::new(Mutex::new(ufs))))
 }
 
@@ -132,6 +134,18 @@ impl Ufs {
                         v.first + v.blocks - 1,
                         (v.blocks * 4096) >> 20
                     );
+                    if !self.checked && self.fresh {
+                        // A test image's request (`%disk-fresh=1`): whatever is there goes, once per boot.
+                        match disk.clear_head() {
+                            Ok(()) => println!("modemd: disk: cleared on request (%disk-fresh); fsd formats a new disk"),
+                            Err(e) => {
+                                println!("modemd: disk: not cleared ({e:?}); not served");
+                                self.broken = disk.uncertain() || disk.stop().is_err();
+                                return None;
+                            }
+                        }
+                        self.checked = true;
+                    }
                     if !self.checked {
                         match disk.replace_android() {
                             Ok(Some(old)) => println!("modemd: disk: Android's {old:?} cleared; fsd formats a new disk"),

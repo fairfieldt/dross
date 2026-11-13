@@ -320,6 +320,12 @@ static int write_bgroup_block(struct ext4_blockdev *bd,
 			blk_off += info->bg_desc_reserve_blocks;
 		}
 
+		/* Dross: only groups with a superblock backup hold a copy of
+		 * the descriptors (sparse_super); elsewhere these blocks are
+		 * free space, and a copy there was junk nobody reads. */
+		if (!has_superblock(info, j))
+			continue;
+
 		uint64_t dsc_blk = bg_start_block + blk;
 
 		r = ext4_block_get_noread(bd, &b, dsc_blk);
@@ -414,22 +420,29 @@ static int write_bgroups(struct ext4_blockdev *bd, struct fs_aux_info *aux_info,
 
 		sb_free_blk += bg_free_blk;
 
-		r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 1);
-		if (r != EOK)
-			return r;
-		memset(b.data, 0, block_size);
-		ext4_bcache_set_dirty(b.buf);
-		r = ext4_block_set(bd, &b);
-		if (r != EOK)
-			return r;
-		r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 2);
-		if (r != EOK)
-			return r;
-		memset(b.data, 0, block_size);
-		ext4_bcache_set_dirty(b.buf);
-		r = ext4_block_set(bd, &b);
-		if (r != EOK)
-			return r;
+		/* Dross: a group left uninitialized (init_bgs) gets its
+		 * bitmaps built when it is first used; only the others need
+		 * them zeroed here. */
+		bool lazy = (info->feat_ro_compat & EXT4_FRO_COM_GDT_CSUM) &&
+			    i != 0 && i != aux_info->groups - 1;
+		if (!lazy) {
+			r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 1);
+			if (r != EOK)
+				return r;
+			memset(b.data, 0, block_size);
+			ext4_bcache_set_dirty(b.buf);
+			r = ext4_block_set(bd, &b);
+			if (r != EOK)
+				return r;
+			r = ext4_block_get_noread(bd, &b, bg_start_block + blk_off + 2);
+			if (r != EOK)
+				return r;
+			memset(b.data, 0, block_size);
+			ext4_bcache_set_dirty(b.buf);
+			r = ext4_block_set(bd, &b);
+			if (r != EOK)
+				return r;
+		}
 
 		if (++k != dsc_per_block)
 			continue;

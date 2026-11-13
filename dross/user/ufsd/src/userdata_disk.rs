@@ -127,6 +127,13 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> UserdataDisk<H, 
         head.extend(self.probe.read_one(self.view.first + 1)?);
         self.stats.reads += 2;
         let Some(found) = android_filesystem(&head) else { return Ok(None) };
+        self.clear_head()?;
+        Ok(Some(found))
+    }
+    /// Zeroes the partition's first CLEARED_BLOCKS blocks and syncs, whatever they hold, so fsd formats it anew: for
+    /// a test image that must start from a fresh disk (phone-modemd's `%disk-fresh=1`). Everything on it is lost.
+    pub fn clear_head(&mut self) -> Result<()> {
+        self.renew();
         let bytes = CLEARED_BLOCKS as usize * 4096;
         for offset in (0..bytes).step_by(4096) {
             self.data.write(offset, &[0; 4096]);
@@ -134,8 +141,7 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow, D: DmaMemory> UserdataDisk<H, 
         self.data.flush(0, bytes);
         let cdb = scsi::read_write_10(scsi::WRITE_10, self.view.first, CLEARED_BLOCKS as u32).ok_or(Error::OutOfRange)?;
         self.transfer(&cdb)?;
-        self.flush()?;
-        Ok(Some(found))
+        self.flush()
     }
     fn renew(&mut self) {
         self.probe.deadline = self.probe.hci.deadline(REQUEST_BUDGET_MS);

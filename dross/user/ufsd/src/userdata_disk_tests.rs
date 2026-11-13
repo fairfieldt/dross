@@ -307,3 +307,22 @@ fn every_command_is_a_read_a_write_inside_or_a_sync() {
         }
     }
 }
+
+#[test]
+fn a_forced_clear_zeroes_the_head_of_any_file_system_and_nothing_past_it() {
+    let r = rig();
+    // Dross's own ext4, which replace_android leaves alone.
+    put(&r, FIRST, ext4(0x2c2, b""));
+    put(&r, FIRST + CLEARED_BLOCKS, vec![0x44; 4096]);
+    let mut d = open(&r);
+    assert_eq!(d.replace_android(), Ok(None));
+    d.clear_head().unwrap();
+    d.stop().unwrap();
+    assert_eq!(writes(&r), [(0, scsi::WRITE_10, FIRST, CLEARED_BLOCKS as u32), (0, scsi::SYNCHRONIZE_CACHE_10, 0, 0)]);
+    let f = r.fake.borrow();
+    let s = f.luns[&0].sparse.as_ref().unwrap();
+    for lba in FIRST..FIRST + CLEARED_BLOCKS {
+        assert_eq!(s.stable[&lba], vec![0; 4096], "{lba}");
+    }
+    assert_eq!(s.stable[&(FIRST + CLEARED_BLOCKS)], vec![0x44; 4096]);
+}

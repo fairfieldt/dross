@@ -103,7 +103,7 @@ DISK_UUID = '0f5ca7d1-5c00-4d15-8000-70686f6e6521'
 TAIL_MS = 11_000
 
 
-def configuration(board, probe_ms, bluetooth=False):
+def configuration(board, probe_ms, bluetooth=False, fresh_disk=False):
     """init.conf for normal use, or with `probe_ms` for a test session that long under the probe watchdog."""
     width, height = PANEL[board]['size']
     cutout = PANEL[board]['cutout']
@@ -133,7 +133,7 @@ def configuration(board, probe_ms, bluetooth=False):
         + '%rules/desktop=location/control:location,files:files,programs:files'
         + (',bluetooth/control:bluetooth' if bluetooth else ''),
         # Before the console, so the Apps/UFS domain is installed before the USB bank, as on every earlier boot.
-        'native phone-modemd @locadmin=services ' + ' '.join(MODEM) + ' ' + DISK,
+        'native phone-modemd @locadmin=services ' + ' '.join(MODEM) + ' ' + DISK + (' %disk-fresh=1' if fresh_disk else ''),
         'native dwc3d @usbdone=done @ethernet=ethernet ' + ' '.join(USB) + ' ' + usb,
         # Bluetooth's owner, as phone/btcheck/src/btd.rs gives the line: it starts with Bluetooth off and touches
         # nothing until something asks for power.
@@ -192,6 +192,9 @@ def main():
     p.add_argument('--without', action='append', default=[], metavar='PROGRAM',
                    help="leave a program of the table out of the image, with the files the launcher grants it: ABL takes "
                         "at most 83.49 MiB of kernel and ramdisk (phone/mkboot.py); ship.py puts it on the running phone")
+    p.add_argument('--fresh-disk', action='store_true',
+                   help="a test image whose disk starts empty: phone-modemd clears the userdata partition's file system "
+                        'at boot and fsd formats it anew; everything on the disk is lost, at every boot of this image')
     p.add_argument('--probe', type=int, metavar='SESSION_MS',
                    help='a test image: the probe watchdog, a USB session this long (10000..600000), then a reboot')
     a = p.parse_args()
@@ -237,7 +240,7 @@ def main():
                 subprocess.run(['mcopy', '-i', str(source), '::' + path, str(out / name)], check=True)
             if (out / name).stat().st_size != length or sha(out / name) != digest:
                 p.error(f'{path} in {a.bluetooth} is not the pinned file')
-    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth)))
+    (out / 'input.conf').write_text(configuration(board, a.probe, bool(a.bluetooth), a.fresh_disk))
     commands = []
     env = dict(os.environ, CARGO_NET_OFFLINE='true')
     began = time.time_ns()
@@ -304,7 +307,8 @@ def main():
         'board': board, 'base_commit': head, 'worktree_clean': clean and git('rev-parse', 'HEAD') == head
         and git('status', '--porcelain') == '',
         'time_started_ns': began, 'time_finished_ns': time.time_ns(),
-        'mode': 'normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms',
+        'mode': ('normal use: no session and no end' if a.probe is None else f'probe: USB session of {a.probe} ms')
+                + ('; fresh disk: userdata cleared and formatted at every boot' if a.fresh_disk else ''),
         'panel': PANEL[board], 'scale': SCALE, 'config': (out / 'input.conf').read_text(),
         'inputs': {k: {'path': str(f), 'bytes': f.stat().st_size, 'sha256': sha(f)} for k, f in inputs.items()},
         'fonts': {name: sha(ROOT / 'desktop/fonts' / name) for name in FONTS},

@@ -373,12 +373,13 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     }
     return 0;
 }
+static int formatting;
 static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) {
     (void)b;if(discarding)return 0;
     if(ov_on){for(uint32_t i=0;i<n;i++){int e=ov_put(at+i,(const unsigned char*)buf+i*(size_t)ov_block);if(e)return e;}return 0;}
     if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
-    int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
+    int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:formatting?0:flush_device();
 }
 static int q_covers(uint64_t at,uint32_t n){
     if(!q_on || !q_count)return 0;
@@ -422,7 +423,8 @@ int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uin
     static struct ext4_fs fs;memset(&fs,0,sizeof fs);
     struct ext4_mkfs_info info;memset(&info,0,sizeof info);
     info.block_size=4096;info.journal=true;info.label=label;memcpy(info.uuid,uuid,16);
-    e=ext4_mkfs(&fs,&device,&info,F_SET_EXT4);
+    /* A new filesystem nobody uses yet: its writes needn't each be flushed, only all of them before it is mounted. */
+    formatting=1;e=ext4_mkfs(&fs,&device,&info,F_SET_EXT4);formatting=0;
     if(!e)e=flush_device();
     int u=ext4_device_unregister("disk");
     return e?e:u?u:io_error;
