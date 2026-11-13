@@ -9,3 +9,6 @@
 /dross/target/
 /dross/linux/posixtest/target/
 __pycache__/
+
+# Cargo also puts build output under each package directory (from 83877bb7 on phone/gps).
+**/target/
