@@ -802,7 +802,8 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
   owner 37.0 MB and netd 20.1 MB resident throughout (no growth). A rejoin
   that the AP followed with a disassociation made the link flap (stale join
   events), fixed in 2d0512b2. HTTPS over Wi-Fi: no drops between radio and
-  netd; 6 Mbit/s from a 180 ms-away server (TCP window bound), 72-90 Mbit/s
+  netd; 6 Mbit/s from a 180 ms-away server (netd's fixed 128 KiB TCP
+  buffers), 72-90 Mbit/s
   from a near one. Evidence `results/apple-m2/wifi-pcie/run-26.md` ..
   `run-28.md`.
 - [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
