@@ -1,6 +1,7 @@
 //! oscar-tray: the taskbar's status icons. The launcher starts it. Bootstrap: `tray`, its private channel to the
 //! window server (`ICON`, `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power` and `net/connect`; fonts as `file/NAME`; value `locale`.
+//! `wifi/control`, `power` and `net/connect`; optionally `wifi`, a view holding `wifi/control` alone, asked first;
+//! fonts as `file/NAME`; value `locale`.
 //!
 //! An icon is drawn only while its service answers, so a machine shows what it has: no Wi-Fi service, no Wi-Fi icon.
 //! Services are asked again every few seconds, which is also how one that starts late, or comes back, gets its icon.
@@ -76,6 +77,8 @@ impl Wifi for WifiService {
 /// The connections, each present only while its service is.
 struct Services {
     directory: Option<directory::Client>,
+    /// A view for Wi-Fi control alone, on a machine whose session gives one.
+    wifi_directory: Option<directory::Client>,
     wifi: Option<WifiService>,
     power: Option<powerd::client::Client>,
     network: Option<Network>,
@@ -88,9 +91,13 @@ impl Services {
             return;
         }
         self.next_connect = sys::after_ms(CONNECT_MS);
-        let Some(directory) = self.directory.as_mut().filter(|d| !d.is_retired()) else { return };
+        let wifi_view = match self.wifi_directory.as_mut().filter(|d| !d.is_retired()) {
+            Some(view) => Some(view),
+            None => self.directory.as_mut().filter(|d| !d.is_retired()),
+        };
         if self.wifi.is_none()
-            && let Ok(connection) = directory.connect(client::SERVICE, PROTOCOL_WIFI_CONTROL, ENDPOINT_RIGHTS, soon(4000))
+            && let Some(view) = wifi_view
+            && let Ok(connection) = view.connect(client::SERVICE, PROTOCOL_WIFI_CONTROL, ENDPOINT_RIGHTS, soon(4000))
         {
             let mut client = client::Client::new(connection.endpoint);
             if let Ok(description) = client.describe(soon(3000)) {
@@ -98,6 +105,7 @@ impl Services {
                 self.wifi = Some(WifiService { client, operations: description.operations, failed: false });
             }
         }
+        let Some(directory) = self.directory.as_mut().filter(|d| !d.is_retired()) else { return };
         if self.power.is_none()
             && !directory.is_retired()
             // powerd takes no deadline further off than two seconds.
@@ -379,6 +387,8 @@ fn main(bootstrap: Handle) -> i32 {
         services: Services {
             // SAFETY: the bootstrap's handle, which only this uses.
             directory: b.handle("services").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
+            // SAFETY: as above.
+            wifi_directory: b.handle("wifi").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
             wifi: None,
             power: None,
             network: None,

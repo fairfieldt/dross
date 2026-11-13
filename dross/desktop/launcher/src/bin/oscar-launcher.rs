@@ -10,7 +10,8 @@
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
-//! See `tools/ship.py`.
+//! See `tools/ship.py`. With `module/oscar-tray` (or one shipped), it starts the taskbar's status icons, giving them the
+//! status services of its `services` view and an optional `wifi` view holding `wifi/control`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -279,6 +280,8 @@ struct Desktop<'a> {
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
+    /// A view of the broker holding only `wifi/control`, where the session gives one, until the tray has it.
+    grants_wifi: Option<Handle>,
     services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
@@ -995,25 +998,37 @@ impl Desktop<'_> {
         result
     }
     fn run_tray(&mut self, image: Handle) -> Result<(), Error> {
-        let Some(broker) = self.services.as_mut() else { return Ok(()) };
         let until = || Deadline::from_now(Duration::from_secs(10));
-        let rules: Vec<_> = broker
-            .list(until())
-            .map_err(|_| Error::NoResources)?
-            .into_iter()
-            .filter(|rule| TRAY_SERVICES.iter().any(|(name, protocol)| rule.name == *name && rule.protocol == *protocol))
-            .collect();
-        if rules.is_empty() {
+        let mut view = None;
+        if let Some(broker) = self.services.as_mut() {
+            let rules: Vec<_> = broker
+                .list(until())
+                .map_err(|_| Error::NoResources)?
+                .into_iter()
+                .filter(|rule| TRAY_SERVICES.iter().any(|(name, protocol)| rule.name == *name && rule.protocol == *protocol))
+                .collect();
+            if !rules.is_empty() {
+                view = broker.delegate(&rules, until()).map_err(|_| Error::NoResources)?.into_endpoint();
+            }
+        }
+        // A machine's Wi-Fi control can also come as a view of its own, `wifi`, which then goes to the tray whole.
+        let wifi = self.grants_wifi.take();
+        if view.is_none() && wifi.is_none() {
             return Ok(());
         }
-        let view = broker.delegate(&rules, until()).map_err(|_| Error::NoResources)?.into_endpoint().ok_or(Error::NoResources)?;
         let (ours, theirs) = sys::channel_create()?;
         if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_TRAY, &[theirs]) {
             let _ = sys::close(ours);
             let _ = sys::close(theirs);
             return Err(error);
         }
-        let mut boot = Builder::default().handle("tray", ours).handle("services", view.into_raw());
+        let mut boot = Builder::default().handle("tray", ours);
+        if let Some(view) = view {
+            boot = boot.handle("services", view.into_raw());
+        }
+        if let Some(wifi) = wifi {
+            boot = boot.handle("wifi", wifi);
+        }
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
@@ -1162,6 +1177,7 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
+        grants_wifi: b.handle("wifi"),
         // SAFETY: the bootstrap's handle, which only this uses.
         services: b
             .handle("services")

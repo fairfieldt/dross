@@ -45,10 +45,17 @@ There are no invented filesystem entries. Pipes, redirection, expansion, and
 external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
 
-The desktop taskbar uses the existing theme, reserves an empty tray area on the left, and shows the OS wall clock
+The desktop taskbar uses the existing theme, has a tray of status icons on the left, and shows the OS wall clock
 in UTC on the right (or `--:--` when unavailable). Mobile profiles keep their existing navigation. Shared windows
 that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
 trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
+
+`tray/` is the tray: `oscar-tray`, which the launcher starts where its image is present. It draws a Wi-Fi icon from
+`wifi/control`, a battery icon from powerd's `power` and a wired-network icon from netd's `NETWORK_LINKS`, each only
+while its service answers, so a machine shows what it has. A press opens that icon's panel above the tray: the Wi-Fi
+list (join with a password, disconnect, forget, radio on and off), the battery's level, the wired address. The window
+server only draws the 16×16 pictures it is sent and reports presses (`TRAY_ICON`, `TRAY_PRESSED` in `native/src/windowd.rs`).
+Icon number 30 is kept for volume. `aarch64/test-virtio.py tray` runs it under HVF with `wifi-fake` and a fake battery.
 
 `ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
 focus using real USB input in an isolated QEMU guest. `OSCAR_UI_QEMU_OUT` can name a short output path on hosts
@@ -89,6 +96,7 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
+| `tray/` | The taskbar's status icons and their panels: Wi-Fi, battery, wired network |
 | `chat/` | The chat command and window's program, on the chat window and `http/`. See [Oscar chat](#oscar-chat) |
 | `oscar/`, `tools/` | What's on the root disk and how it starts for each machine, and `ship.py` to put it there. See [Shipping a program](#shipping-a-program) |
 | `webb3/` | A webb3 client: a sidebar of sections, search, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts, shared files, the board; native program with TLS or plain HTTP and a device key |
