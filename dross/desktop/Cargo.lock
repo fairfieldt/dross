@@ -1659,6 +1659,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-rag"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-http",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-tls",
+ "oscar-ui",
+ "oscar-ui-native",
+ "serde_json",
+]
+
+[[package]]
 name = "oscar-scrawl"
 version = "0.1.0"
 dependencies = [

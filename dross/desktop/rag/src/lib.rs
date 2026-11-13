@@ -1,0 +1,14 @@
+//! Rag: a newsreader for qoi. Reddit read the way a Usenet reader read news —
+//! groups on the left, posts above, the article and its replies below.
+//!
+//! `api` and `request` are the server's shapes and the asking; `net` is the thread that
+//! carries them; `model` is everything that isn't a control; `window` is the window.
+//! The whole behaviour is written out in `SPEC.md`.
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+pub mod api;
+pub mod request;
+
+include!(concat!(env!("OUT_DIR"), "/messages.rs"));
