@@ -6,9 +6,6 @@
 mod audio;
 #[path = "../../quake/src/bin/oscar-quake/platform.rs"]
 mod platform;
-// The same SDL audio as oscar-quake: the engine's platform/sdl.c calls it, and an `audio` stream from the launcher gives sound.
-#[path = "../../quake/src/bin/oscar-quake/audio.rs"]
-mod audio;
 
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::Window;
