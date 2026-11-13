@@ -9,14 +9,20 @@
 //!    left (`hci_qca.c:1408-1409`); with no 2400-with-flow line state, Dross uses 115200 with
 //!    flow for both settles (no byte is sent during them).
 //! 2. `qca_read_soc_version`: vendor command `0xFC00` `[0x19]`, answered by a vendor event.
+//!    The controller follows it with a Command Complete for `0xFC00`; Dross waits up to
+//!    [`VERSION_CC_WAIT_MS`] for it before the baud switch drops RTS (Linux moves on at once).
 //! 3. The caller supplies the files named after the ROM version (`qca_uart_setup` names).
 //! 4. `qca_set_speed(QCA_OPER_SPEED)`: flow off (RTS not ready), `01 48 FC 01 11`, wait until
-//!    sent, 1-10 ms ([`Config::baud_settle_us`], default 10 ms), 3.2 Mbaud, flow on, then up to
+//!    sent, 1-10 ms ([`Config::baud_settle_us`], default 2 ms), 3.2 Mbaud, flow on, then up to
 //!    100 ms for the controller's vendor event at the new speed. Linux sets
 //!    `QCA_DROP_VENDOR_EVENT` before the command goes and its receive path runs throughout, so
 //!    every event from the command on is dropped and the first vendor event ends the wait, even
 //!    one that arrives before the host has changed rate (`hci_qca.c:1499-1503`, `:1197-1215`,
-//!    `:1536-1545`). Dross reads the port during the settle too, for the same reason.
+//!    `:1536-1545`). Dross reads the port during the settle too, for the same reason. Before the
+//!    command it drops whatever is left of earlier answers, an unfinished event included: that
+//!    is what lost the reply on the phone (bt-stage3-9; [`Receiver`](crate::h4::Receiver) skips
+//!    the junk around it). Command Completes in the window (the phone sent one for opcode 0x0000
+//!    after its reply) are dropped like every other event.
 //! 5. `qca_uart_setup`: the patch in segments (`qca_download_firmware`), 10 ms, the NVM file in
 //!    segments, every one answered, then `HCI_Reset`.
 //!
@@ -25,8 +31,11 @@
 //! Where Dross differs from Linux it says so: transmitter-empty waits that time out are errors
 //! (Linux carries on), the patch header is checked against the controller and the expected
 //! product (Linux only logs it), a segment reply with a non-zero result is an error (Linux logs
-//! it), and both files are checked before the baud switch (Linux checks each just before its
-//! download). Linux's three power-on retries are the caller's choice.
+//! it), a vendor event of another type while a segment answer is awaited is dropped (Linux takes
+//! any vendor event as the answer and fails on its type, `btqca.c:475-495`), and both files are
+//! checked before the baud switch (Linux checks each just before its download). The receiver
+//! runs with start-up rules until HCI_Reset is answered ([`Link::set_strict`]). Linux's three
+//! power-on retries are the caller's choice.
 
 use crate::h4::PacketType;
 use crate::link::{Link, LinkError};
@@ -47,13 +56,17 @@ pub const POWER_OFF_SETTLE_MS: u64 = 10;
 /// Default wait, in microseconds, after the baud command has left, with RTS held not ready:
 /// Linux `usleep_range(1000, 10000)` (`qca_set_baudrate`, hci_qca.c:1351-1365), then two
 /// `set_termios` before RTS is ready again (`host_set_baudrate`, then flow on: :1515, :1526).
-/// An hrtimer range sleep is programmed for its upper end and ends earlier only if another
-/// interrupt runs the timer queue after the lower end (kernel/time/timer.c:2802-2814,
-/// hrtimer.c:527, :1752), so on an idle CPU Linux waits close to 10 ms. Neither end worked on
-/// the phone: 2 ms brought bytes with a framing error and a break and no vendor event
-/// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-7); 10 ms (11.9 ms from the send to
-/// the switch) brought nothing (bt-stage3-boot-8).
-pub const BAUD_SETTLE_US: u64 = 10_000;
+/// On the phone 2 ms brought the reply at 3.2 Mbaud as soon as RTS was ready (2.8 ms from the
+/// send, results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000), and 10 ms brought
+/// nothing at either rate (10.8 ms, bt-stage3-boot-9; also bt-stage3-boot-8), so the wait is
+/// 2 ms, inside Linux's range. (An idle Linux waits close to 10 ms: an hrtimer range sleep is
+/// programmed for its upper end, kernel/time/timer.c:2802-2814, hrtimer.c:527, :1752.)
+pub const BAUD_SETTLE_US: u64 = 2_000;
+/// After the version reply, how long to wait for the Command Complete the controller sends
+/// behind it, before the baud switch drops RTS. 7 bytes take 0.6 ms at 115200; on the phone the
+/// start-up dropped RTS while that event was arriving and kept its first bytes as an unfinished
+/// event (bt-stage3-boot-9-wait2000). Not in Linux.
+pub const VERSION_CC_WAIT_MS: u64 = 10;
 /// The range Linux's `usleep_range(1000, 10000)` allows.
 pub const BAUD_SETTLE_RANGE_US: core::ops::RangeInclusive<u64> = 1_000..=10_000;
 /// `wait_for_completion_timeout(&qca->drop_ev_comp, msecs_to_jiffies(100))`.
@@ -165,6 +178,12 @@ pub struct Report {
     pub nvm_segments: u32,
     /// Events that were not the awaited answer, including the baud reply.
     pub events_dropped: u32,
+    /// Bytes of an unfinished event dropped before the baud command.
+    pub stale_bytes: usize,
+    /// Bytes the receiver skipped as junk during start-up, `stale_bytes` included, and how many
+    /// times it skipped.
+    pub skipped: u64,
+    pub skips: u32,
     pub timings: Timings,
 }
 
@@ -226,6 +245,7 @@ enum State {
     OnSettle { until: u64 },
     Version { deadline: u64 },
     Files,
+    VersionTail { until: u64 },
     BaudStart,
     BaudDrain { deadline: u64 },
     BaudSettle { until_us: u64 },
@@ -253,13 +273,18 @@ pub struct Startup<'a, P> {
     events_dropped: u32,
     /// A vendor event came between the baud command and the host's line change.
     baud_answered_early: bool,
+    /// When the version reply came (milliseconds).
+    version_at: u64,
+    stale_bytes: usize,
     timings: Timings,
 }
 
 impl<'a, P: Port> Startup<'a, P> {
     pub fn new(port: P, config: Config) -> Self {
+        let mut link = Link::new(port);
+        link.set_strict(true);
         Self {
-            link: Link::new(port),
+            link,
             config,
             state: State::Begin,
             start: None,
@@ -272,6 +297,8 @@ impl<'a, P: Port> Startup<'a, P> {
             counts: [0; 3],
             events_dropped: 0,
             baud_answered_early: false,
+            version_at: 0,
+            stale_bytes: 0,
             timings: Timings::default(),
         }
     }
@@ -314,8 +341,16 @@ impl<'a, P: Port> Startup<'a, P> {
             patch_replies: self.counts[1],
             nvm_segments: self.counts[2],
             events_dropped: self.events_dropped,
+            stale_bytes: self.stale_bytes,
+            skipped: self.link.stats().skipped,
+            skips: self.link.stats().framing_errors,
             timings: self.timings,
         })
+    }
+
+    /// Bytes of an unfinished event dropped before the baud command.
+    pub fn stale_bytes(&self) -> usize {
+        self.stale_bytes
     }
 
     /// Supply the files named by [`Step::NeedFiles`]. The patch is checked against the
@@ -341,7 +376,7 @@ impl<'a, P: Port> Startup<'a, P> {
         })?;
         self.patch = Some((patch, header));
         self.nvm = Some((nvm, edits));
-        self.state = State::BaudStart;
+        self.state = State::VersionTail { until: self.version_at + VERSION_CC_WAIT_MS };
         Ok(())
     }
 
@@ -376,7 +411,8 @@ impl<'a, P: Port> Startup<'a, P> {
     }
 
     /// `qca_recv_event` with `QCA_DROP_VENDOR_EVENT` set, between the baud command and the line
-    /// change: every event is dropped; a vendor event completes the wait.
+    /// change: every event is dropped, Command Completes included; a vendor event completes the
+    /// wait (hci_qca.c:1197-1215).
     fn baud_listen(&mut self) -> Result<(), Error<P::Error>> {
         while let Some(e) = next_event(&mut self.link, Stage::Baud)? {
             self.events_dropped += 1;
@@ -451,6 +487,7 @@ impl<'a, P: Port> Startup<'a, P> {
                 Some(e) if e.code == HCI_EV_VENDOR => {
                     let v = SocVersion::parse(e.params()).map_err(Error::Version)?;
                     self.version = Some(v);
+                    self.version_at = now;
                     self.timings.version = self.elapsed(now);
                     self.state = State::Files;
                     Ok(Step::NeedFiles(v.file_names()))
@@ -466,8 +503,28 @@ impl<'a, P: Port> Startup<'a, P> {
                 None => Ok(self.wait(deadline)),
             },
             State::Files => Ok(Step::NeedFiles(self.version.ok_or(Error::Unexpected)?.file_names())),
+            State::VersionTail { until } => match next_event(&mut self.link, Stage::Version)? {
+                Some(e) => {
+                    self.events_dropped += 1;
+                    if e.status_for(EDL_PATCH_CMD_OPCODE).is_some() {
+                        self.state = State::BaudStart;
+                    }
+                    Ok(Step::Busy)
+                }
+                None if now >= until => {
+                    self.state = State::BaudStart;
+                    Ok(Step::Busy)
+                }
+                None => Ok(self.wait(until)),
+            },
             State::BaudStart => {
                 self.set_line(Line::Init115200NoFlow)?;
+                // Nothing before the command can be its answer: read what the line change kept,
+                // drop the whole events, then any unfinished one.
+                while next_event(&mut self.link, Stage::Baud)?.is_some() {
+                    self.events_dropped += 1;
+                }
+                self.stale_bytes += self.link.drop_partial();
                 self.link.send_raw(&vendor::baud_frame(QCA_BAUDRATE_3200000)).map_err(link_err(Stage::Baud))?;
                 self.state = State::BaudDrain { deadline: now + TX_EMPTY_TIMEOUT_MS };
                 Ok(Step::Busy)
@@ -542,6 +599,7 @@ impl<'a, P: Port> Startup<'a, P> {
                         (HCI_EV_CMD_COMPLETE, Some(0)) => {
                             self.timings.reset = self.elapsed(now);
                             self.link.set_ibs(true);
+                            self.link.set_strict(false);
                             self.state = State::Done;
                             return Ok(Step::Done);
                         }
@@ -566,6 +624,11 @@ impl<'a, P: Port> Startup<'a, P> {
         let event = next_event(&mut self.link, stage)?;
         if let Some((index, deadline)) = self.awaiting {
             return match event {
+                Some(e) if e.code == HCI_EV_VENDOR && !vendor::is_segment_reply(e.params()) => {
+                    // A late baud reply, say: Linux would take it as the answer and fail.
+                    self.events_dropped += 1;
+                    Ok(Some(Step::Busy))
+                }
                 Some(e) if e.code == HCI_EV_VENDOR => {
                     vendor::parse_segment_reply(e.params()).map_err(|error| Error::Segment { stage, index, error })?;
                     if stage == Stage::Patch {

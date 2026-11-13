@@ -1,9 +1,25 @@
 //! H4 framing: a packet-type byte, then the HCI packet.
 //!
-//! The receiver follows `h4_recv_buf` as `hci_qca.c` configures it (`qca_recv_pkts`): ACL, SCO
-//! and event packets, and the three in-band sleep bytes, which are one-byte "packets" and so are
-//! only recognised between packets. A type byte that is none of these is an error; the receiver
-//! then starts again at the next byte, as Linux drops the partial frame.
+//! The receiver follows `h4_recv_buf` as `hci_qca.c` configures it (`qca_recv_pkts`,
+//! hci_qca.c:1250-1257): ACL, SCO and event packets, and the three in-band sleep bytes, which are
+//! one-byte "packets" and so are only recognised between packets.
+//!
+//! Where it differs is junk. Linux v6.12 `h4_recv_buf` returns `-EILSEQ` on a type byte it does
+//! not know (hci_h4.c:176-193) and `-EMSGSIZE` on a length beyond the buffer (:228-246);
+//! `qca_recv` then logs "Frame reassembly failed", drops the partial packet and returns
+//! (hci_qca.c:1266-1273), so the rest of that read is lost too, and the next read starts as if at
+//! a packet boundary. A partial packet is kept across reads whatever comes, so a stale partial
+//! packet takes the first bytes of the next real one as its own. This receiver instead skips one
+//! byte and looks again: an unknown type byte, a type the controller never sends (0x01, a
+//! command; during start-up also ACL and SCO), or a header with a length that packet cannot have
+//! is dropped, and the bytes after it are examined afresh. Bytes stay in order, so a real packet
+//! behind junk is still found; skipped bytes are counted ([`Receiver::skipped`]). That is safe
+//! here because nothing is lost that Linux would keep: every start-up answer is waited for with a
+//! bound, and a real packet never begins with a byte the receiver rejects.
+//!
+//! During start-up ([`Receiver::set_strict`]) only events are expected, with the codes and sizes
+//! the start-up gets, and a whole event that begins inside an unfinished one wins over it, so a
+//! false header in junk cannot hold a real answer back.
 
 /// HCI command packet type.
 pub const COMMAND: u8 = 0x01;
@@ -129,7 +145,7 @@ pub fn check(kind: PacketType, packet: &[u8]) -> Result<(), FrameError> {
     Ok(())
 }
 
-/// What a receiver byte completed.
+/// What the receiver found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item {
     /// A whole packet; read it with [`Receiver::packet`] before the next push.
@@ -138,22 +154,68 @@ pub enum Item {
     Ibs(IbsByte),
 }
 
+/// Why bytes were skipped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RxError {
     /// A byte between packets that is no accepted packet type or sleep byte (Linux `-EILSEQ`).
     UnknownType(u8),
     /// A packet whose declared length exceeds [`RX_CAPACITY`] (Linux `-EMSGSIZE`).
     TooLong { kind: PacketType, len: usize },
+    /// An event header that cannot be real: a parameter length its code cannot have, or, during
+    /// start-up, a code the start-up never gets or more than [`STRICT_MAX_EVENT`] bytes.
+    BadEvent { code: u8, len: Option<usize> },
+    /// During start-up, a whole event began inside an unfinished one, which was dropped.
+    Overtaken { len: usize },
+    /// An unfinished packet dropped by [`Receiver::drop_partial`].
+    Abandoned { len: usize },
 }
 
-/// Streaming H4 receiver. Holds at most one packet.
+/// Longest event parameters accepted during start-up. Its answers are 2 (baud reply), 3 (segment
+/// reply), 4 (Command Complete) and 14 (version) bytes (`btqca.h` `struct edl_event_hdr`,
+/// `struct tlv_seg_resp`, `struct qca_btsoc_version`).
+pub const STRICT_MAX_EVENT: usize = 64;
+/// Event codes accepted during start-up: Command Complete, Command Status, Hardware Error and
+/// vendor events.
+pub const STRICT_EVENTS: [u8; 4] = [0x0e, 0x0f, 0x10, 0xff];
+
+/// Parameter lengths an event code can have, for the codes this crate and `bt-host` receive
+/// (Linux v6.12 `include/net/bluetooth/hci.h`): Disconnection Complete 4 (:2197-2202), Command
+/// Complete at least 3 (:2260-2264), Command Status 4 (:2266-2271), Hardware Error 1
+/// (:2273-2276), Number Of Completed Packets 1 + 4 per handle (:2285-2294), LE Meta at least 1
+/// (:2487-2490). Other codes: any length.
+pub fn event_len_ok(code: u8, len: usize) -> bool {
+    match code {
+        0x05 | 0x0f => len == 4,
+        0x0e => len >= 3,
+        0x10 => len == 1,
+        0x13 => len >= 1 && (len - 1).is_multiple_of(4),
+        0x3e => len >= 1,
+        _ => true,
+    }
+}
+
+/// Bytes the receiver holds: the longest packet with its type byte.
+const WINDOW: usize = 1 + RX_CAPACITY;
+
+enum Candidate {
+    Ibs(IbsByte),
+    Junk(RxError),
+    Partial,
+    /// A whole packet of this many bytes, type byte included.
+    Whole(PacketType, usize),
+}
+
+/// Streaming H4 receiver that skips junk. Holds at most one packet and the bytes after it.
 pub struct Receiver {
-    buf: [u8; RX_CAPACITY],
+    win: [u8; WINDOW],
     len: usize,
-    need: usize,
-    kind: Option<PacketType>,
-    complete: bool,
+    /// Bytes at the front that the last item took; dropped on the next push.
+    taken: usize,
     controller: bool,
+    strict: bool,
+    skipped: u64,
+    drops: u32,
+    last_drop: Option<RxError>,
 }
 
 impl Default for Receiver {
@@ -165,7 +227,16 @@ impl Default for Receiver {
 impl Receiver {
     /// Host side: accepts ACL, SCO and event packets from the controller (`qca_recv_pkts`).
     pub const fn new() -> Self {
-        Self { buf: [0; RX_CAPACITY], len: 0, need: 0, kind: None, complete: false, controller: false }
+        Self {
+            win: [0; WINDOW],
+            len: 0,
+            taken: 0,
+            controller: false,
+            strict: false,
+            skipped: 0,
+            drops: 0,
+            last_drop: None,
+        }
     }
 
     /// Controller side, for fakes: accepts command, ACL and SCO packets from the host.
@@ -175,65 +246,165 @@ impl Receiver {
         r
     }
 
+    /// Start-up rules: events only, with [`STRICT_EVENTS`] codes and at most
+    /// [`STRICT_MAX_EVENT`] parameter bytes; a whole event beginning inside an unfinished one
+    /// wins over it.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
+    pub fn strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Bytes skipped as junk so far.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Times bytes were skipped.
+    pub fn drops(&self) -> u32 {
+        self.drops
+    }
+
+    /// Why bytes were skipped last.
+    pub fn last_drop(&self) -> Option<RxError> {
+        self.last_drop
+    }
+
     fn accepts(&self, kind: PacketType) -> bool {
         match kind {
-            PacketType::Acl | PacketType::Sco => true,
+            PacketType::Acl | PacketType::Sco => !self.strict,
             PacketType::Command => self.controller,
             PacketType::Event => !self.controller,
         }
     }
 
-    /// Drop any partial packet.
+    /// Drop everything held, uncounted (a flush or a port reopen).
     pub fn reset(&mut self) {
         self.len = 0;
-        self.need = 0;
-        self.kind = None;
-        self.complete = false;
+        self.taken = 0;
     }
 
-    /// True while a packet has started but not finished.
+    /// Drop what is held after the last item, counted as skipped. Returns the bytes dropped.
+    pub fn drop_partial(&mut self) -> usize {
+        self.release();
+        let n = self.len;
+        if n > 0 {
+            self.skip(n, RxError::Abandoned { len: n });
+        }
+        n
+    }
+
+    /// True while bytes are held that are not yet a whole packet.
     pub fn in_packet(&self) -> bool {
-        self.kind.is_some() && !self.complete
+        self.len > self.taken
     }
 
-    /// The packet completed by the last push, without its type byte.
+    /// The packet the last item was, without its type byte (empty after a sleep byte).
     pub fn packet(&self) -> &[u8] {
-        &self.buf[..self.len]
+        &self.win[1.min(self.taken)..self.taken]
     }
 
-    pub fn push(&mut self, byte: u8) -> Result<Option<Item>, RxError> {
-        if self.complete {
-            self.reset();
+    /// Add a byte and return the first item it completes, if any. Then call
+    /// [`Receiver::next_item`] until `None`: skipping junk can leave more than one item.
+    pub fn push(&mut self, byte: u8) -> Option<Item> {
+        self.release();
+        if self.len == WINDOW {
+            // Not reached: nothing longer than the window is ever waited for.
+            self.skip(1, RxError::UnknownType(self.win[0]));
         }
-        let Some(kind) = self.kind else {
-            if let Some(ibs) = IbsByte::from_byte(byte) {
-                return Ok(Some(Item::Ibs(ibs)));
-            }
-            return match PacketType::from_byte(byte) {
-                Some(kind) if self.accepts(kind) => {
-                    self.kind = Some(kind);
-                    self.need = kind.header().0;
-                    Ok(None)
-                }
-                _ => Err(RxError::UnknownType(byte)),
-            };
-        };
-        self.buf[self.len] = byte;
+        self.win[self.len] = byte;
         self.len += 1;
-        let hlen = kind.header().0;
-        if self.len == hlen {
-            let total = hlen + kind.payload_len(&self.buf[..hlen]);
-            if total > RX_CAPACITY {
-                self.reset();
-                return Err(RxError::TooLong { kind, len: total });
+        self.parse()
+    }
+
+    /// The next item the bytes already held complete, if any.
+    pub fn next_item(&mut self) -> Option<Item> {
+        self.release();
+        self.parse()
+    }
+
+    fn release(&mut self) {
+        if self.taken > 0 {
+            self.win.copy_within(self.taken..self.len, 0);
+            self.len -= self.taken;
+            self.taken = 0;
+        }
+    }
+
+    fn skip(&mut self, n: usize, why: RxError) {
+        self.win.copy_within(n..self.len, 0);
+        self.len -= n;
+        self.skipped += n as u64;
+        self.drops += 1;
+        self.last_drop = Some(why);
+    }
+
+    fn parse(&mut self) -> Option<Item> {
+        while self.len > 0 {
+            match self.candidate(0) {
+                Candidate::Ibs(b) => {
+                    self.taken = 1;
+                    return Some(Item::Ibs(b));
+                }
+                Candidate::Whole(kind, n) => {
+                    self.taken = n;
+                    return Some(Item::Packet(kind));
+                }
+                Candidate::Junk(why) => self.skip(1, why),
+                Candidate::Partial => return self.overtake(),
             }
-            self.need = total;
         }
-        if self.len == self.need {
-            self.complete = true;
-            return Ok(Some(Item::Packet(kind)));
+        None
+    }
+
+    /// Start-up only: the first whole event that begins inside the unfinished one at the front.
+    fn overtake(&mut self) -> Option<Item> {
+        if !self.strict {
+            return None;
         }
-        Ok(None)
+        for at in 1..self.len {
+            if let Candidate::Whole(kind, n) = self.candidate(at) {
+                self.skip(at, RxError::Overtaken { len: at });
+                self.taken = n;
+                return Some(Item::Packet(kind));
+            }
+        }
+        None
+    }
+
+    fn candidate(&self, at: usize) -> Candidate {
+        let w = &self.win[at..self.len];
+        let first = w[0];
+        if let Some(ibs) = IbsByte::from_byte(first) {
+            return Candidate::Ibs(ibs);
+        }
+        let kind = match PacketType::from_byte(first) {
+            Some(kind) if self.accepts(kind) => kind,
+            _ => return Candidate::Junk(RxError::UnknownType(first)),
+        };
+        if kind == PacketType::Event && self.strict && w.len() >= 2 && !STRICT_EVENTS.contains(&w[1]) {
+            return Candidate::Junk(RxError::BadEvent { code: w[1], len: None });
+        }
+        let hlen = kind.header().0;
+        if w.len() < 1 + hlen {
+            return Candidate::Partial;
+        }
+        let header = &w[1..1 + hlen];
+        let plen = kind.payload_len(header);
+        if hlen + plen > RX_CAPACITY {
+            return Candidate::Junk(RxError::TooLong { kind, len: hlen + plen });
+        }
+        if kind == PacketType::Event {
+            let code = header[0];
+            let strict_bad = self.strict && (plen > STRICT_MAX_EVENT || (code == 0xff && plen == 0));
+            if strict_bad || !event_len_ok(code, plen) {
+                return Candidate::Junk(RxError::BadEvent { code, len: Some(plen) });
+            }
+        }
+        let total = 1 + hlen + plen;
+        if w.len() < total { Candidate::Partial } else { Candidate::Whole(kind, total) }
     }
 }
 

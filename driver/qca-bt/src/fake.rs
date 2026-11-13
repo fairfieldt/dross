@@ -74,10 +74,37 @@ pub struct Knobs {
     /// From the baud command to its answer being ready (it then waits for the switch and the
     /// host's RTS).
     pub baud_reply_us: u64,
-    /// From the baud command to the chip's UART running at the new rate. Not known for the real
-    /// controller; Linux gives it 1-10 ms plus two line changes before RTS is ready. 5 ms is this
-    /// fake's choice.
+    /// From the baud command to the chip's UART running at the new rate. Linux gives it 1-10 ms
+    /// plus two line changes before RTS is ready. The phone's controller answered at 3.2 Mbaud as
+    /// soon as the host was there, 2.4 ms after the command had left
+    /// (results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000), so it had switched by
+    /// then; 1 ms is this fake's choice.
     pub baud_switch_us: u64,
+    /// Parameters of the vendor event answering the baud command. The phone's: `92 01`
+    /// (bt-stage3-boot-9-wait2000: `04 ff 02 92 01`).
+    pub baud_reply: Vec<u8>,
+    /// A Command Complete with this opcode after the baud reply, at the new rate. The phone sent
+    /// opcode 0x0000 (`04 0e 04 01 00 00 00`).
+    pub baud_reply_cc: Option<u16>,
+    /// The chip drops its baud reply, and stops answering anything, when the host's RTS is still
+    /// not ready this long after the command arrived. On the phone the reply came with the host
+    /// at 3.2 Mbaud 2.8 ms after the command was sent, and never with 10.8 ms
+    /// (bt-stage3-boot-9-wait2000, bt-stage3-boot-9; the version queries after it went
+    /// unanswered at both rates). The limit itself is not known.
+    pub baud_reply_hold_limit_us: Option<u64>,
+    /// Follow each vendor event that answers a vendor command (version, answered segments) with
+    /// a Command Complete for 0xFC00, as the phone's controller did after the version query
+    /// (bt-stage3-boot-9-wait2000, the query at 3.2 Mbaud: `04 ff 0e .. 40` then `04 0e 04 ..`).
+    pub vendor_cc: bool,
+    /// Only the first N bytes of the version's Command Complete are ever sent. On the phone the
+    /// start-up dropped RTS for the baud command while that event was still arriving.
+    pub version_cc_cut: Option<usize>,
+    /// Bytes the host receives at its first line change after the version reply, whatever the
+    /// rate and RTS: the phone's `01 20`, caught across the change before the baud command.
+    pub line_change_junk: Vec<u8>,
+    /// Bytes sent at the chip's rate ahead of each vendor event from the baud reply on: junk the
+    /// host must skip.
+    pub junk_before_replies: Vec<u8>,
 }
 
 impl Default for Knobs {
@@ -96,7 +123,14 @@ impl Default for Knobs {
             boot_ms: 50,
             reply_us: 300,
             baud_reply_us: 300,
-            baud_switch_us: 5_000,
+            baud_switch_us: 1_000,
+            baud_reply: alloc::vec![EDL_SET_BAUDRATE_RSP_EVT, 0x01],
+            baud_reply_cc: None,
+            baud_reply_hold_limit_us: None,
+            vendor_cc: false,
+            version_cc_cut: None,
+            line_change_junk: Vec::new(),
+            junk_before_replies: Vec::new(),
         }
     }
 }
@@ -170,6 +204,14 @@ pub struct FakeChip {
     pub framing_errors: u32,
     /// Set by a corrupting line change or a malformed segment; the chip stops answering.
     pub confused: bool,
+    /// When the baud command arrived, while its reply waits for the host's RTS.
+    baud_heard: Option<u64>,
+    /// The baud reply was dropped: RTS was not ready within [`Knobs::baud_reply_hold_limit_us`].
+    pub baud_reply_dropped: bool,
+    /// [`Knobs::line_change_junk`] is due at the host's next line change.
+    junk_due: bool,
+    /// The baud command has been heard: vendor events get [`Knobs::junk_before_replies`].
+    switched: bool,
 }
 
 impl FakeChip {
@@ -195,6 +237,10 @@ impl FakeChip {
             lost: 0,
             framing_errors: 0,
             confused: false,
+            baud_heard: None,
+            baud_reply_dropped: false,
+            junk_due: false,
+            switched: false,
         }
     }
 
@@ -263,8 +309,35 @@ impl FakeChip {
     }
 
     fn command_complete(&mut self, now: u64, opcode: u16) {
-        let [lo, hi] = opcode.to_le_bytes();
-        self.send_event(now, HCI_EV_CMD_COMPLETE, &[1, lo, hi, 0]);
+        self.send_packet(now, &cc_frame(opcode));
+    }
+
+    /// A vendor event answering a vendor command: junk first once switched, a Command Complete
+    /// after it with [`Knobs::vendor_cc`].
+    fn vendor_reply(&mut self, now: u64, params: &[u8]) {
+        if self.switched && !self.knobs.junk_before_replies.is_empty() {
+            let junk = self.knobs.junk_before_replies.clone();
+            self.send_at(now + self.knobs.reply_us, self.baud, &junk);
+        }
+        self.send_event(now, HCI_EV_VENDOR, params);
+        if self.knobs.vendor_cc {
+            self.command_complete(now + self.wire_us(3 + params.len()), EDL_PATCH_CMD_OPCODE);
+        }
+    }
+
+    /// Time `bytes` take on the wire at the chip's rate, ten bits each: a packet sent after
+    /// another leaves when that one has.
+    fn wire_us(&self, bytes: usize) -> u64 {
+        (bytes as u64 * 10_000_000).div_ceil(u64::from(self.baud))
+    }
+
+    /// [`Knobs::line_change_junk`], once, at the host's first line change after the version.
+    pub fn take_line_change_junk(&mut self) -> Vec<u8> {
+        if !self.junk_due {
+            return Vec::new();
+        }
+        self.junk_due = false;
+        self.knobs.line_change_junk.clone()
     }
 
     /// Bytes from the host at `now` (microseconds) on `line`.
@@ -302,21 +375,24 @@ impl FakeChip {
                     self.unheard += 1;
                     return;
                 }
-                match self.rx.push(b) {
-                    Ok(None) => {}
-                    Ok(Some(Item::Ibs(ibs))) => self.host_ibs(now, ibs),
-                    Ok(Some(Item::Packet(kind))) => {
-                        let packet = self.rx.packet().to_vec();
-                        if self.ibs && !self.rx_awake {
-                            self.log.push(Record::DroppedAsleep(packet));
-                        } else if kind == PacketType::Command {
-                            self.command(now, &packet);
-                        } else {
-                            self.log.push(Record::Acl(packet));
+                let mut item = self.rx.push(b);
+                while let Some(i) = item {
+                    match i {
+                        Item::Ibs(ibs) => self.host_ibs(now, ibs),
+                        Item::Packet(kind) => {
+                            let packet = self.rx.packet().to_vec();
+                            if self.ibs && !self.rx_awake {
+                                self.log.push(Record::DroppedAsleep(packet));
+                            } else if kind == PacketType::Command {
+                                self.command(now, &packet);
+                            } else {
+                                self.log.push(Record::Acl(packet));
+                            }
                         }
                     }
-                    Err(_) => self.framing_errors += 1,
+                    item = self.rx.next_item();
                 }
+                self.framing_errors = self.rx.drops();
             }
         }
     }
@@ -360,14 +436,30 @@ impl FakeChip {
         match opcode {
             EDL_PATCH_CMD_OPCODE if params == [EDL_PATCH_VER_REQ_CMD] => {
                 let reply = self.knobs.version_reply.clone().unwrap_or_else(|| self.knobs.version.encode().to_vec());
-                self.send_event(now, HCI_EV_VENDOR, &reply);
+                match self.knobs.version_cc_cut {
+                    Some(n) => {
+                        self.send_event(now, HCI_EV_VENDOR, &reply);
+                        let cc = cc_frame(EDL_PATCH_CMD_OPCODE);
+                        // Already out when the host drops RTS: btcheck printed the version and
+                        // checked both files in between.
+                        self.send_at(now + self.knobs.reply_us, self.baud, &cc[..n.min(cc.len())]);
+                    }
+                    None => self.vendor_reply(now, &reply),
+                }
+                self.junk_due = !self.knobs.line_change_junk.is_empty();
             }
             EDL_PATCH_CMD_OPCODE if params.first() == Some(&EDL_PATCH_TLV_REQ_CMD) => {
                 replied = self.segment(now, params);
             }
             SET_BAUDRATE_OPCODE if params.len() == 1 => match baud_for_index(params[0]) {
                 Some(rate) => {
-                    let reply = [h4::EVENT, HCI_EV_VENDOR, 2, 0x00, EDL_SET_BAUDRATE_RSP_EVT];
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&self.knobs.junk_before_replies);
+                    reply.extend_from_slice(&[h4::EVENT, HCI_EV_VENDOR, self.knobs.baud_reply.len() as u8]);
+                    reply.extend_from_slice(&self.knobs.baud_reply);
+                    if let Some(opcode) = self.knobs.baud_reply_cc {
+                        reply.extend_from_slice(&cc_frame(opcode));
+                    }
                     let switch_at = now + self.knobs.baud_switch_us;
                     if self.knobs.baud_reply_at_old_speed {
                         self.send_at(now + self.knobs.baud_reply_us, self.baud, &reply);
@@ -375,6 +467,8 @@ impl FakeChip {
                         self.send_at(switch_at.max(now + self.knobs.baud_reply_us), rate, &reply);
                     }
                     self.switch = Some((switch_at, rate));
+                    self.switched = true;
+                    self.baud_heard = Some(now);
                     self.tick(now);
                 }
                 None => replied = false,
@@ -418,7 +512,7 @@ impl FakeChip {
             (true, result)
         };
         if reply {
-            self.send_event(now, HCI_EV_VENDOR, &[0x00, 0x04, result]);
+            self.vendor_reply(now, &[0x00, 0x04, result]);
         }
         reply
     }
@@ -484,6 +578,16 @@ impl FakeChip {
     pub fn deliver(&mut self, now: u64, line: Line, host_rts_ready: bool, rx: &mut VecDeque<u8>) {
         self.tick(now);
         let clear = host_rts_ready || self.knobs.ignores_host_rts;
+        if let Some(heard) = self.baud_heard {
+            if clear {
+                self.baud_heard = None;
+            } else if self.knobs.baud_reply_hold_limit_us.is_some_and(|limit| now > heard + limit) {
+                self.baud_heard = None;
+                self.baud_reply_dropped = true;
+                self.confused = true;
+                self.out.clear();
+            }
+        }
         while let Some(&(at, baud, b)) = self.out.front() {
             if at > now || !clear {
                 break;
@@ -516,6 +620,8 @@ pub struct FakePort {
     pub rts_never_ready: bool,
     /// Each receive that returned bytes: time, line, count.
     pub received: Vec<(u64, Line, usize)>,
+    /// Every byte the host received, in order.
+    pub got: Vec<u8>,
 }
 
 impl FakePort {
@@ -533,6 +639,7 @@ impl FakePort {
             sent: Vec::new(),
             rts_never_ready: false,
             received: Vec::new(),
+            got: Vec::new(),
         }
     }
 
@@ -625,12 +732,15 @@ impl Port for FakePort {
         }
         if n > 0 {
             self.received.push((self.now, self.line, n));
+            self.got.extend_from_slice(&buf[..n]);
         }
         Ok(n)
     }
 
     fn set_line(&mut self, line: Line) -> Result<(), Self::Error> {
         self.cost();
+        let junk = self.chip.take_line_change_junk();
+        self.rx.extend(junk);
         if self.tx_busy() {
             self.busy_line_changes += 1;
             self.chip.confused = true;
@@ -719,6 +829,12 @@ pub fn pump(link: &mut crate::link::Link<FakePort>, until_ms: u64) -> Vec<(Packe
         }
         link.port().advance_to_us(next.max(now + 1));
     }
+}
+
+/// `04 0e 04 01 lo hi 00`: Command Complete, one credit, status 0.
+fn cc_frame(opcode: u16) -> [u8; 7] {
+    let [lo, hi] = opcode.to_le_bytes();
+    [h4::EVENT, HCI_EV_CMD_COMPLETE, 4, 1, lo, hi, 0]
 }
 
 /// Body byte `i` of a synthetic patch.

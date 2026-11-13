@@ -85,9 +85,11 @@ pub struct Stats {
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub packets_received: u32,
-    /// Bytes that were no packet type or sleep byte, or packets too long (Linux: "Frame
-    /// reassembly failed"). The receiver starts again at the next byte.
+    /// Times the receiver skipped junk (Linux: "Frame reassembly failed"): a byte that was no
+    /// packet type or sleep byte, a header no real packet has, or an unfinished packet dropped.
     pub framing_errors: u32,
+    /// Bytes skipped as junk.
+    pub skipped: u64,
 }
 
 /// A received packet, without its type byte.
@@ -151,7 +153,23 @@ impl<P: Port> Link<P> {
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats
+        Stats { framing_errors: self.rx.drops(), skipped: self.rx.skipped(), ..self.stats }
+    }
+
+    /// Start-up receive rules ([`Receiver::set_strict`]): events only, junk skipped strictly.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.rx.set_strict(strict);
+    }
+
+    /// Why the receiver last skipped bytes.
+    pub fn last_drop(&self) -> Option<h4::RxError> {
+        self.rx.last_drop()
+    }
+
+    /// Drop an unfinished packet, counted as skipped; bytes read but not yet examined are kept.
+    /// Returns the bytes dropped.
+    pub fn drop_partial(&mut self) -> usize {
+        self.rx.drop_partial()
     }
 
     /// Nothing queued or held.
@@ -316,32 +334,40 @@ impl<P: Port> Link<P> {
         self.pump()?;
         let mut read = false;
         loop {
-            if self.input_pos == self.input_len {
-                if read {
-                    break;
+            // Items the held bytes complete first (skipping junk can leave more than one).
+            let item = match self.rx.next_item() {
+                Some(item) => item,
+                None => {
+                    if self.input_pos == self.input_len {
+                        if read {
+                            break;
+                        }
+                        read = true;
+                        self.input_len = self.port.recv(&mut self.input).map_err(LinkError::Port)?;
+                        self.input_pos = 0;
+                        self.stats.bytes_received += self.input_len as u64;
+                        if self.input_len == 0 {
+                            break;
+                        }
+                    }
+                    let byte = self.input[self.input_pos];
+                    self.input_pos += 1;
+                    match self.rx.push(byte) {
+                        Some(item) => item,
+                        None => continue,
+                    }
                 }
-                read = true;
-                self.input_len = self.port.recv(&mut self.input).map_err(LinkError::Port)?;
-                self.input_pos = 0;
-                self.stats.bytes_received += self.input_len as u64;
-                if self.input_len == 0 {
-                    break;
-                }
-            }
-            let byte = self.input[self.input_pos];
-            self.input_pos += 1;
-            match self.rx.push(byte) {
-                Ok(None) => {}
-                Ok(Some(Item::Ibs(b))) => {
+            };
+            match item {
+                Item::Ibs(b) => {
                     self.sleep_byte(b, now)?;
                     self.pump()?;
                 }
-                Ok(Some(Item::Packet(kind))) => {
+                Item::Packet(kind) => {
                     self.stats.packets_received += 1;
                     self.pump()?;
                     return Ok(Some(Packet { kind, bytes: self.rx.packet() }));
                 }
-                Err(_) => self.stats.framing_errors += 1,
             }
         }
         self.pump()?;

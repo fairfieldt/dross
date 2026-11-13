@@ -13,7 +13,7 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
 
 | Rust | Linux v6.12 |
 |---|---|
-| `h4::Receiver` | `h4_recv_buf` with `qca_recv_pkts`: ACL, SCO and event packets; `0xFE`, `0xFD`, `0xFC` as one-byte packets between packets |
+| `h4::Receiver` | `h4_recv_buf` (`hci_h4.c`) with `qca_recv_pkts`: ACL, SCO and event packets; `0xFE`, `0xFD`, `0xFC` as one-byte packets between packets; junk skipped (below) |
 | `ibs::Ibs::enqueue` | `qca_enqueue` with IBS enabled, and `qca_wq_awake_device` |
 | `ibs::Ibs::received` | `device_want_to_wakeup` (with `qca_wq_awake_rx`), `device_want_to_sleep`, `device_woke_up` |
 | `ibs::Ibs::poll` | `hci_ibs_wake_retrans_timeout` (100 ms), `hci_ibs_tx_idle_timeout` (2 s) |
@@ -45,11 +45,32 @@ The plan is `dross/phone/plans/bluetooth.md` (sections 4, 6, 7 and 11).
   Linux sets the new rate and then turns flow control on; Dross does both in one line change.
 - Linux's waits of 1-10 ms are fixed here at the upper end: 10 ms after the power-off pulse and
   after the pre-shutdown command. The wait after the baud command has left is
-  `Config::baud_settle_us`, 1000-10000 us, default 10000: Linux's `usleep_range` is an hrtimer
-  programmed for its upper end, which ends earlier only if another interrupt runs the timer queue
-  first (`kernel/time/timer.c:2802-2814`, `hrtimer.c:527`, `:1752`). The start-up reads the port
-  during that wait, as Linux's receive path runs then with `QCA_DROP_VENDOR_EVENT` already set:
-  a vendor event arriving before the line change completes the wait.
+  `Config::baud_settle_us`, 1000-10000 us, default 2000: on the phone 2 ms brought the reply and
+  10 ms lost it (`results/oneplus-6/bluetooth-20261112/bt-stage3-boot-9-wait2000`,
+  `bt-stage3-boot-9`). An idle Linux waits close to 10 ms (`usleep_range` is an hrtimer
+  programmed for its upper end, `kernel/time/timer.c:2802-2814`, `hrtimer.c:527`, `:1752`). The
+  start-up reads the port during that wait, as Linux's receive path runs then with
+  `QCA_DROP_VENDOR_EVENT` already set: a vendor event arriving before the line change completes
+  the wait. Command Completes in the window (the phone sent one for opcode 0x0000) are dropped
+  like every event (`qca_recv_event`, `hci_qca.c:1197-1215`).
+- After the version reply the start-up waits up to 10 ms for the Command Complete the controller
+  sends behind it, and before the baud command it drops whatever is left of earlier answers, an
+  unfinished event included. Linux does neither. On the phone the start-up dropped RTS while that
+  Command Complete was arriving; its first three bytes `04 0e 04` stayed in the receiver and took
+  `01 20 04 ff` as its parameters, and the baud reply was lost (`bt-stage3-boot-9-wait2000`).
+- The H4 receiver skips junk one byte at a time instead of failing the read. Linux's
+  `h4_recv_buf` (`drivers/bluetooth/hci_h4.c`, pinned below) returns `-EILSEQ` for an unknown
+  type byte (`:176-193`) and `-EMSGSIZE` for a length beyond the buffer (`:228-246`); `qca_recv`
+  drops the partial packet and the rest of that read (`hci_qca.c:1266-1273`), and a partial packet
+  is otherwise kept across reads whatever comes. Here an unknown type byte, a type a controller
+  does not send (0x01; during start-up also ACL and SCO), or a header with a length its packet
+  cannot have (`event_len_ok`, from `include/net/bluetooth/hci.h`) is skipped and the bytes after
+  it are looked at again; skipped bytes are counted. During start-up only Command Complete,
+  Command Status, Hardware Error and vendor events of at most 64 parameter bytes are taken, and a
+  whole event beginning inside an unfinished one wins over it. Sleep bytes between packets keep
+  their meaning.
+- While a segment answer is awaited, a vendor event of another type (not `00 04`) is dropped.
+  Linux takes any vendor event as the answer and fails on its type (`btqca.c:475-495`).
 - Linux's three power-on retries, firmware fallbacks (`-ENOENT`, ROM firmware), the injected
   Command Complete after a download without replies, address checks and memory dumps are not
   here. The caller decides whether to retry.
@@ -75,19 +96,22 @@ synthetic patch and NVM files with the `btqca.h` structures and runs:
 fake controller heard it from `Startup`, the version results, the pre-shutdown command from
 `Shutdown`, and the IBS trace through `Link`. All 273 lines match.
 
-Not compared with Linux: the H4 receiver (`h4_recv_buf` lives in `hci_h4.c`, not pinned), the
-power-pulse and baud-switch ordering (serdev calls; checked against the fake and read from
-`hci_qca.c`), and timings.
+Not compared with Linux: the H4 receiver (it differs on junk on purpose, above; read against
+`hci_h4.c` and `include/net/bluetooth/hci.h` at the same commit, SHA-256 `c29fbc69...cce1` and
+`a81264ac...0115`, not in `UPSTREAM.json`), the power-pulse and baud-switch ordering (serdev
+calls; checked against the fake and read from `hci_qca.c`), and timings.
 
 ## Unconfirmed
 
-- What this phone's controller answers to the version query. The fake's SoC id `0x40010214` is a
-  placeholder; product `0x0a`, ROM `0x0201` and patch `0x0002` come from the `crbtfw21.tlv` header
-  the plan records. Whether the patch's ROM build always equals the controller's ROM version is
-  inferred from the file names, not seen.
-- The baud reply's contents (Linux only waits for any vendor event), whether the controller's
-  answers during start-up come behind in-band sleep wakes, and the controller's sleep timing are
-  the fake's choices.
+- The phone's controller answered the version query with product `0x0a`, patch `0x0001`, ROM
+  `0x0201` (bt-stage3-boot-7, -9); the fake's patch `0x0002` and SoC id `0x40010214` are its own.
+  Whether the patch's ROM build always equals the controller's ROM version is inferred from the
+  file names, not seen.
+- The fake's baud reply `04 ff 02 92 01`, the Command Complete for opcode 0x0000 after it, and the
+  Command Complete after the version reply are the phone's (bt-stage3-boot-9-wait2000). Whether
+  the controller follows segment replies with a Command Complete, when it switches rate, how long
+  it keeps its baud reply while RTS is not ready, whether its answers after the reset come behind
+  in-band sleep wakes, and its sleep timing are the fake's choices.
 - How the real patch's `type_len` length relates to the file size; the fake uses it to find the
   last segment, Dross does not check it.
 

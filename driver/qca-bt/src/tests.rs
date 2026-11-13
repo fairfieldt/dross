@@ -54,16 +54,25 @@ fn command_frames() {
     assert_eq!(h4::check(PacketType::Acl, &[1, 0, 2, 0, 9]), Err(h4::FrameError::Length));
 }
 
-fn feed(r: &mut Receiver, bytes: &[u8]) -> Vec<Result<Item, RxError>> {
+/// Items, with each packet's bytes (without the type byte), as the link drains them.
+fn feed(r: &mut Receiver, bytes: &[u8]) -> Vec<(Item, Vec<u8>)> {
     let mut out = Vec::new();
     for &b in bytes {
-        match r.push(b) {
-            Ok(Some(i)) => out.push(Ok(i)),
-            Ok(None) => {}
-            Err(e) => out.push(Err(e)),
+        let mut item = r.push(b);
+        while let Some(i) = item {
+            out.push((i, r.packet().to_vec()));
+            item = r.next_item();
         }
     }
     out
+}
+
+fn ev(bytes: &[u8]) -> (Item, Vec<u8>) {
+    (Item::Packet(PacketType::Event), bytes.to_vec())
+}
+
+fn ibs(b: IbsByte) -> (Item, Vec<u8>) {
+    (Item::Ibs(b), vec![])
 }
 
 #[test]
@@ -71,35 +80,82 @@ fn receiver_frames_and_sleep_bytes() {
     let mut r = Receiver::new();
     // Wake, an event whose payload holds 0xFD and 0xFC, sleep, an ACL packet.
     let got = feed(&mut r, &[0xFD, 0x04, 0x0E, 0x03, 0xFD, 0xFC, 0xFE]);
-    assert_eq!(got, [Ok(Item::Ibs(IbsByte::Wake)), Ok(Item::Packet(PacketType::Event))]);
-    assert_eq!(r.packet(), [0x0E, 0x03, 0xFD, 0xFC, 0xFE]);
+    assert_eq!(got, [ibs(IbsByte::Wake), ev(&[0x0E, 0x03, 0xFD, 0xFC, 0xFE])]);
     assert!(!r.in_packet());
     let got = feed(&mut r, &[0xFE, 0x02, 0x01, 0x20, 0x02, 0x00]);
-    assert_eq!(got, [Ok(Item::Ibs(IbsByte::Sleep))]);
+    assert_eq!(got, [ibs(IbsByte::Sleep)]);
     assert!(r.in_packet());
     let got = feed(&mut r, &[0xAA, 0xBB, 0xFC]);
-    assert_eq!(got, [Ok(Item::Packet(PacketType::Acl)), Ok(Item::Ibs(IbsByte::WakeAck))]);
+    assert_eq!(got, [(Item::Packet(PacketType::Acl), vec![0x01, 0x20, 0x02, 0x00, 0xAA, 0xBB]), ibs(IbsByte::WakeAck)]);
     // Zero-length event completes on its header.
-    assert_eq!(feed(&mut r, &[0x04, 0x10, 0x00]), [Ok(Item::Packet(PacketType::Event))]);
-    assert_eq!(r.packet(), [0x10, 0x00]);
+    assert_eq!(feed(&mut r, &[0x04, 0x30, 0x00]), [ev(&[0x30, 0x00])]);
+    assert_eq!((r.skipped(), r.drops()), (0, 0));
 }
 
+/// Linux's `h4_recv_buf` fails the read on an unknown type byte (`-EILSEQ`, hci_h4.c:191-193)
+/// and `qca_recv` drops the rest of it (hci_qca.c:1268-1273). This receiver skips one byte and
+/// looks again, counting what it skipped.
 #[test]
-fn receiver_errors_and_resync() {
+fn receiver_skips_junk_and_finds_the_next_packet() {
     let mut r = Receiver::new();
-    // A command from the controller and an unknown byte are refused; the next packet is fine.
+    // A command type byte (never sent by a controller) and an unknown byte before an event.
     let got = feed(&mut r, &[0x01, 0x00, 0x04, 0x0F, 0x04, 0x00, 0x01, 0x03, 0x0C]);
-    assert_eq!(got, [Err(RxError::UnknownType(1)), Err(RxError::UnknownType(0)), Ok(Item::Packet(PacketType::Event))]);
-    // ACL longer than the buffer.
-    let got = feed(&mut r, &[0x02, 0x01, 0x00, 0x01, 0x04]);
-    assert_eq!(got, [Err(RxError::TooLong { kind: PacketType::Acl, len: 4 + 0x401 })]);
-    assert!(!r.in_packet());
+    assert_eq!(got, [ev(&[0x0F, 0x04, 0x00, 0x01, 0x03, 0x0C])]);
+    assert_eq!((r.skipped(), r.drops(), r.last_drop()), (2, 2, Some(RxError::UnknownType(0))));
+    // An ACL header longer than the buffer is junk; the bytes after its type byte are looked at
+    // again, and the event among them is found.
+    let got = feed(&mut r, &[0x02, 0x01, 0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00]);
+    assert_eq!(got, [ev(&[0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00])]);
+    assert_eq!(r.skipped(), 4);
+    // A Command Status must have 4 parameter bytes: `04 0f 02` is junk, not an event that takes
+    // the next two bytes; then `02 04 10 01 07` is no ACL header either (1793 bytes).
+    let got = feed(&mut r, &[0x04, 0x0F, 0x02, 0x04, 0x10, 0x01, 0x07]);
+    assert_eq!(got, [ev(&[0x10, 0x01, 0x07])]);
+    assert_eq!(r.last_drop(), Some(RxError::TooLong { kind: PacketType::Acl, len: 4 + 0x0701 }));
+    // Sleep bytes between packets keep their meaning after junk.
+    let got = feed(&mut r, &[0x00, 0xFD, 0x20, 0xFE]);
+    assert_eq!(got, [ibs(IbsByte::Wake), ibs(IbsByte::Sleep)]);
     // The controller side takes commands and refuses events.
     let mut c = Receiver::controller();
-    assert_eq!(feed(&mut c, &[0x01, 0x03, 0x0C, 0x00]), [Ok(Item::Packet(PacketType::Command))]);
-    assert_eq!(feed(&mut c, &[0x04]), [Err(RxError::UnknownType(4))]);
+    assert_eq!(feed(&mut c, &[0x01, 0x03, 0x0C, 0x00]), [(Item::Packet(PacketType::Command), vec![0x03, 0x0C, 0x00])]);
+    assert_eq!(feed(&mut c, &[0x04]), []);
+    assert_eq!(c.last_drop(), Some(RxError::UnknownType(4)));
     assert_eq!(h4::event(&[0x0E, 0x01, 0x05]), Some((0x0E, &[5u8][..])));
     assert_eq!(h4::event(&[0x0E, 0x02, 0x05]), None);
+}
+
+/// Start-up rules: events only, with the codes and sizes the start-up gets; the phone's stream
+/// after a fresh start parses; a whole event inside a false vendor header wins; an unfinished
+/// event can be dropped on purpose.
+#[test]
+fn receiver_start_up_rules() {
+    let mut r = Receiver::new();
+    r.set_strict(true);
+    // The phone's bytes from the baud command on (bt-stage3-boot-9-wait2000).
+    let phone = [0x01, 0x20, 0x04, 0xff, 0x02, 0x92, 0x01, 0x04, 0x0e, 0x04, 0x01, 0x00, 0x00, 0x00];
+    assert_eq!(feed(&mut r, &phone), [ev(&[0xff, 0x02, 0x92, 0x01]), ev(&[0x0e, 0x04, 0x01, 0x00, 0x00, 0x00])]);
+    assert_eq!(r.skipped(), 2);
+    // ACL and SCO, an event code the start-up never gets (`04 01 20` would take 32 bytes), and
+    // a vendor event longer than STRICT_MAX_EVENT are junk.
+    let got = feed(&mut r, &[0x02, 0x03, 0x04, 0x01, 0x20, 0x04, 0xff, 0x41, 0x04, 0xff, 0x01, 0x05]);
+    assert_eq!(got, [ev(&[0xff, 0x01, 0x05])]);
+    assert_eq!(r.last_drop(), Some(RxError::UnknownType(0x41)));
+    // `04 ff 07` would hold the next 7 bytes; the segment reply inside them comes out whole.
+    let got = feed(&mut r, &[0x04, 0xff, 0x07, 0x04, 0xff, 0x03, 0x00, 0x04, 0x00]);
+    assert_eq!(got, [ev(&[0xff, 0x03, 0x00, 0x04, 0x00])]);
+    assert_eq!(r.last_drop(), Some(RxError::Overtaken { len: 3 }));
+    // The phone's failure: `04 0e 04` left over from the version's Command Complete took
+    // `01 20 04 ff` as its parameters. Dropped first, the rest parses.
+    let before = r.skipped();
+    assert_eq!(feed(&mut r, &[0x04, 0x0e, 0x04]), []);
+    assert_eq!(r.drop_partial(), 3);
+    assert_eq!(feed(&mut r, &phone).len(), 2);
+    assert_eq!(r.skipped() - before, 3 + 2);
+    // Without the start-up rules the same leftover swallows the reply.
+    let mut loose = Receiver::new();
+    let mut stream = vec![0x04, 0x0e, 0x04];
+    stream.extend_from_slice(&phone);
+    assert!(!feed(&mut loose, &stream).iter().any(|(_, p)| p.first() == Some(&0xff)));
 }
 
 // ---- In-band sleep ----
@@ -603,14 +659,14 @@ fn bad_tlv_lengths() {
     assert!(!link.port().chip.commands().any(|(o, _, _)| o == 0xFC48));
 }
 
-/// The baud command's answer leaves at the new rate once the chip has switched (5 ms in this
-/// fake) and the host's RTS is ready. RTS ready 2 ms after the command (bt-stage3-7's settle)
-/// comes before the chip's switch: the answer still arrives, at 3.2 Mbaud, when the chip is
-/// ready. At 10 ms it is waiting and arrives at once.
+/// The baud command's answer leaves at the new rate once the chip has switched and the host's
+/// RTS is ready. A chip switching 5 ms after the command, with RTS ready after 2 ms: the answer
+/// arrives at 3.2 Mbaud when the chip is ready. A chip switching after 1 ms (the default): it is
+/// waiting at 2 ms or 10 ms and arrives at once. Its bytes are the phone's, `04 ff 02 92 01`.
 #[test]
 fn the_baud_answer_leaves_at_the_new_rate_once_switched_and_rts_is_ready() {
-    for settle_us in [2_000, startup::BAUD_SETTLE_US] {
-        let mut p = FakePort::new(Knobs::default());
+    for (switch_us, settle_us) in [(5_000, 2_000), (1_000, 2_000), (1_000, 10_000)] {
+        let mut p = FakePort::new(Knobs { baud_switch_us: switch_us, ..Knobs::default() });
         p.set_line(Line::Init115200NoFlow).unwrap();
         p.send(&[0xFC]).unwrap();
         p.advance_to_ms(100);
@@ -627,7 +683,7 @@ fn the_baud_answer_leaves_at_the_new_rate_once_switched_and_rts_is_ready() {
         let mut buf = [0; 16];
         let n = p.recv(&mut buf).unwrap();
         assert_eq!((p.busy_line_changes, p.chip.confused), (0, false));
-        assert_eq!(buf[..n], [h4::EVENT, vendor::HCI_EV_VENDOR, 2, 0x00, vendor::EDL_SET_BAUDRATE_RSP_EVT]);
+        assert_eq!(buf[..n], [h4::EVENT, vendor::HCI_EV_VENDOR, 2, vendor::EDL_SET_BAUDRATE_RSP_EVT, 0x01]);
         assert_eq!(p.chip.lost, 0);
         assert_eq!(p.chip.baud(), 3_200_000);
     }
@@ -695,6 +751,134 @@ fn a_chip_that_switches_after_the_reply_window_fails_the_baud_switch() {
     let chip = &link.port().chip;
     assert!(chip.patch.is_empty());
     assert!(chip.waiting() > 0, "its answer not yet sent");
+}
+
+/// The phone's byte stream around the baud switch (results/oneplus-6/bluetooth-20261112/
+/// bt-stage3-boot-9-wait2000, 2 ms wait): the version's vendor event, then only `04 0e 04` of the
+/// Command Complete the controller sends after it (its query at 3.2 Mbaud later showed the whole
+/// pair) before RTS went not ready for the baud command; `01 20` caught across that line change;
+/// then at 3.2 Mbaud, as soon as RTS was ready, the baud reply `04 ff 02 92 01` and a Command
+/// Complete for opcode 0x0000, `04 0e 04 01 00 00 00`.
+fn phone_knobs() -> Knobs {
+    Knobs {
+        version_cc_cut: Some(3),
+        line_change_junk: vec![0x01, 0x20],
+        baud_reply_cc: Some(0x0000),
+        ..Knobs::default()
+    }
+}
+
+/// What the host received after the version's vendor event and before the patch's first byte.
+fn between_version_and_patch(port: &FakePort) -> Vec<u8> {
+    let version = 3 + vendor::SocVersion::REPLY_LEN;
+    port.got[version..].iter().take(3 + 2 + 5 + 7).copied().collect()
+}
+
+/// bt-stage3-9 (2 ms) took the stale `04 0e 04` with `01 20 04 ff` as one Command Complete and
+/// lost the vendor event: FAIL at the baud switch. The start-up now drops what is left of the
+/// version's events when it sends the baud command, and skips junk, so the same stream reaches
+/// HCI ready.
+#[test]
+fn the_phones_baud_switch_stream_reaches_hci_ready() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_set();
+    let config = Config { baud_settle_us: 2_000, ..Config::default() };
+    let mut s = Startup::new(FakePort::new(phone_knobs()), config);
+    let r = fake::run(&mut s, &f, &mut nvm);
+    let port = s.port();
+    assert_eq!(
+        between_version_and_patch(port),
+        [0x04, 0x0e, 0x04, 0x01, 0x20, 0x04, 0xff, 0x02, 0x92, 0x01, 0x04, 0x0e, 0x04, 0x01, 0x00, 0x00, 0x00],
+        "the phone's bytes"
+    );
+    let r = r.unwrap();
+    assert_eq!((r.patch_segments, r.patch_replies), (5, 1));
+    assert_eq!(port.chip.patch, f);
+    assert!(!port.chip.confused);
+    // `04 0e 04` and the `01 20` the line change brought, dropped before the command.
+    assert_eq!((r.stale_bytes, r.skipped), (5, 5));
+    // The version's event never finished, so the start-up waited VERSION_CC_WAIT_MS for it.
+    assert!(r.timings.baud >= r.timings.version + startup::VERSION_CC_WAIT_MS);
+}
+
+/// The controller sends a Command Complete after its version reply; the start-up waits for it
+/// before dropping RTS for the baud command, so nothing is cut.
+#[test]
+fn the_versions_command_complete_is_read_before_the_baud_command() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_set();
+    let knobs = Knobs { vendor_cc: true, baud_reply_cc: Some(0x0000), ..Knobs::default() };
+    let mut s = Startup::new(FakePort::new(knobs), Config::default());
+    fake::run(&mut s, &f, &mut nvm).unwrap();
+    let port = s.port();
+    let cc = [0x04, 0x0e, 0x04, 0x01, 0x00, 0xfc, 0x00];
+    let version = 3 + vendor::SocVersion::REPLY_LEN;
+    assert_eq!(port.got[version..version + 7], cc);
+    // Received at 115200 with flow, before the line went to 115200 without flow for the command.
+    let no_flow = port.lines.iter().rev().find(|&&(_, l)| l == Line::Init115200NoFlow).unwrap().0;
+    let mut seen = 0;
+    let cc_at = port.received.iter().find(|r| {
+        seen += r.2;
+        seen >= version + 7
+    });
+    assert!(cc_at.unwrap().0 < no_flow, "{:?} {no_flow}", port.received);
+}
+
+/// bt-stage3-boot-9 (10 ms): no reply at 3.2 Mbaud, and the probes after it unanswered at both
+/// rates. The fake drops its reply when RTS is still not ready 5 ms after the command (the real
+/// limit is not known; 2.8 ms worked and 10.8 ms did not). The start-up then stops at the baud
+/// switch with nothing downloaded; 2 ms, the default, gets through.
+#[test]
+fn a_baud_reply_lost_to_a_long_wait_fails_the_baud_switch_cleanly() {
+    let knobs = Knobs { baud_reply_hold_limit_us: Some(5_000), ..phone_knobs() };
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_set();
+    let config = Config { baud_settle_us: 10_000, ..Config::default() };
+    let (r, mut link) = start(knobs.clone(), config, &f, &mut nvm);
+    assert_eq!(r.unwrap_err(), Error::Timeout(Stage::Baud));
+    let chip = &link.port().chip;
+    assert!(chip.baud_reply_dropped && chip.patch.is_empty());
+
+    let mut nvm = fake::nvm_set();
+    let (r, _) = start(knobs, Config::default(), &f, &mut nvm);
+    r.unwrap();
+}
+
+/// Junk before every vendor event from the baud reply on, in the baud switch and through both
+/// downloads: an unknown byte, a command type byte (never sent by a controller) and `04 01 20`,
+/// an event header with a code the start-up never gets, which would take the next 32 bytes.
+#[test]
+fn junk_before_each_reply_is_skipped_through_baud_patch_and_nvm() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_file(&[(40, &[7; 600])]);
+    let knobs = Knobs {
+        vendor_cc: true,
+        baud_reply_cc: Some(0x0000),
+        junk_before_replies: vec![0x00, 0x01, 0x20, 0xc0, 0x04, 0x01, 0x20],
+        ..Knobs::default()
+    };
+    let (r, mut link) = start(knobs, Config::default(), &f, &mut nvm);
+    let r = r.unwrap();
+    assert_eq!((r.patch_replies, r.nvm_segments), (1, 3));
+    assert!(link.port().chip.ibs_active());
+    // Seven bytes before the baud reply, the patch's last answer and three NVM answers.
+    assert_eq!((r.stale_bytes, r.skipped), (0, 5 * 7));
+    // Every Command Complete after a vendor event was dropped, not taken as an answer.
+    assert!(r.events_dropped >= 5, "{}", r.events_dropped);
+    assert!(!link.port().chip.confused);
+}
+
+/// A plausible vendor header in the junk (`04 ff 07`) would take the next 7 bytes, the real reply
+/// among them. During start-up a whole event that begins inside it wins.
+#[test]
+fn a_whole_event_inside_a_false_vendor_header_is_taken() {
+    let f = patch(SMALL_BODY, 3);
+    let mut nvm = fake::nvm_set();
+    let knobs = Knobs { vendor_cc: true, junk_before_replies: vec![0x04, 0xff, 0x07], ..Knobs::default() };
+    let (r, _) = start(knobs, Config::default(), &f, &mut nvm);
+    let r = r.unwrap();
+    assert_eq!(r.patch_replies, 1);
+    assert!(r.skipped >= 3 * 2, "{}", r.skipped);
 }
 
 #[test]
@@ -932,7 +1116,7 @@ fn link_holds_packets_and_keeps_room_for_sleep_bytes() {
     assert_eq!(queued, 9);
     assert_eq!(link.send_command(0xFC00, &params), Err(crate::link::LinkError::QueueFull));
     // The controller wakes while the queues are full: the acknowledgement still fits.
-    link.port().inbox.extend([h4::IBS_WAKE, 0x04, 0x0E, 0x00]);
+    link.port().inbox.extend([h4::IBS_WAKE, 0x04, 0x0E, 0x03, 0x01, 0x00, 0x00]);
     assert_eq!(link.poll().unwrap().map(|p| p.kind), Some(PacketType::Event));
     link.port().blocked = false;
     link.port().now = 50;
@@ -946,7 +1130,7 @@ fn link_holds_packets_and_keeps_room_for_sleep_bytes() {
     assert!(sent.chunks(204).all(|f| f[..4] == [1, 0, 0xFC, 200] && f[4..] == params));
     assert!(link.idle());
     // A byte that starts no packet is counted and skipped.
-    link.port().inbox.extend([0x07, 0x04, 0x0E, 0x00]);
+    link.port().inbox.extend([0x07, 0x04, 0x0E, 0x03, 0x01, 0x00, 0x00]);
     assert!(link.poll().unwrap().is_some());
     assert_eq!(link.stats().framing_errors, 1);
 }

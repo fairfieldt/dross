@@ -195,6 +195,12 @@ pub struct FileNames {
     pub nvm: Name,
 }
 
+/// A vendor event of the segment answer's type (`EDL_CMD_REQ_RES_EVT`, `EDL_TVL_DNLD_RES_EVT`),
+/// whatever its length.
+pub fn is_segment_reply(params: &[u8]) -> bool {
+    params.len() >= 2 && params[0] == EDL_CMD_REQ_RES_EVT && params[1] == EDL_TVL_DNLD_RES_EVT
+}
+
 /// Vendor event parameters answering a segment, as `qca_tlv_send_segment` checks them for SoCs
 /// before WCN3991.
 pub fn parse_segment_reply(params: &[u8]) -> Result<(), ReplyError> {
