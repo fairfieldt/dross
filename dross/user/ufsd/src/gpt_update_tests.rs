@@ -3,13 +3,13 @@ use crate::fake::{self, Event, Rig};
 use crate::gpt::image;
 use crate::gpt_edit::{DROSS_TYPE, KEEP_MIN_BLOCKS};
 
-const BLOCKS: u64 = 3_000_000;
+pub(crate) const BLOCKS: u64 = 3_000_000;
 const LAST_USABLE: u64 = BLOCKS - 6;
 const UNIQUE: [u8; 16] = [0x5a; 16];
 
 /// LUN 0 shaped as the phones' (32 entry slots in one block, userdata to the end of the usable range), on a sparse
 /// medium whose every other block reads as filler.
-fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let r = Rig::phone();
     r.bring_up().unwrap().into_parts();
     let mut h = r.hci();
@@ -46,10 +46,10 @@ fn rig() -> Rig {
     }
     r
 }
-fn plan() -> Plan {
+pub(crate) fn plan() -> Plan {
     Plan { lun_blocks: BLOCKS, block_bytes: 4096, userdata: (9200, LAST_USABLE), take: 524_288, unique: UNIQUE }
 }
-fn writes(r: &Rig) -> Vec<(u8, u8, u64)> {
+pub(crate) fn writes(r: &Rig) -> Vec<(u8, u8, u64)> {
     r.fake
         .borrow()
         .log

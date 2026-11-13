@@ -129,76 +129,20 @@ impl<H: Hardware, C: DmaMemory> GptUpdate<H, C> {
             return Err(Error::Refused(Refusal::Gate));
         }
         self.sealed.pop_front();
-        let p = &mut self.probe;
-        p.healthy()?;
-        if p.hci.read(reg::UTRLDBR) != 0 {
-            return p.fail(Error::NotRunning);
-        }
-        let request = upiu::command(0, 0, Direction::ToDevice, bytes.len() as u32, cdb);
-        p.control.write(UCD, &request);
-        p.control.flush(UCD, 32);
-        p.control.write(RESPONSE, &[0; RESPONSE_BYTES]);
-        p.control.flush(RESPONSE, RESPONSE_BYTES);
-        // A CPU-owned source: cleaned once, never invalidated as a FromDevice destination would be.
-        p.control.write(SMALL, bytes);
-        p.control.flush(SMALL, SMALL_BYTES);
-        p.control.write(PRDT, &upiu::prd(p.control.device_address() + SMALL as u64, bytes.len() as u32));
-        p.control.flush(PRDT, upiu::PRD_BYTES);
-        p.control.write(
-            0,
-            &upiu::utrd(Direction::ToDevice, p.control.device_address() + UCD as u64, 512, RESPONSE_BYTES, 1024, 1),
-        );
-        p.control.flush(0, 128);
         self.owed = true;
-        p.hci.write(reg::UTRLDBR, 1);
-        let end = p.hci.deadline(REQUEST_MS);
-        let mut complete = false;
-        for _ in 0..1_000_000 {
-            p.healthy()?;
-            if p.hci.read(reg::UTRLDBR) == 0 {
-                complete = true;
-                break;
-            }
-            if p.hci.expired(end) {
-                return p.fail(Error::Timeout);
-            }
-            p.hci.pause()
-        }
-        if !complete {
-            return p.fail(Error::Timeout);
-        }
-        p.control.invalidate(0, 128);
-        p.control.invalidate(RESPONSE, RESPONSE_BYTES);
-        let mut descriptor = [0; 32];
-        p.control.read(0, &mut descriptor);
-        if descriptor[8] & 15 != 0 {
-            return p.fail(Error::Ocs(descriptor[8] & 15));
-        }
-        let mut response = [0; RESPONSE_BYTES];
-        p.control.read(RESPONSE, &mut response);
-        if let Err(e) = scratch::completion(&response) {
-            return p.fail(e);
-        }
-        Ok(())
+        self.probe.write_one(cdb, bytes)
     }
     /// SYNCHRONIZE CACHE(10) of the whole unit, only when blocks were written since the last.
     fn sync(&mut self) -> Result<()> {
         if !self.owed || self.probe.lun != MetadataLun::Os || self.probe.unit_write_protect != Some(0) {
             return Err(Error::Refused(Refusal::Gate));
         }
-        let cdb = scsi::synchronize_cache();
-        let result =
-            self.probe.transact(&upiu::command(0, 0, Direction::None, 0, &cdb), 0).and_then(|r| scratch::completion(&r));
-        match result {
-            Ok(()) => {
-                self.owed = false;
-                Ok(())
-            }
-            Err(e) => self.probe.fail(e),
-        }
+        self.probe.sync_unit()?;
+        self.owed = false;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 #[path = "gpt_update_tests.rs"]
-mod tests;
+pub(super) mod tests;
