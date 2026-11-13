@@ -142,6 +142,13 @@ mod runtime {
             length: words[2],
         })
     }
+    /// What the image is served as: a program's read-only `assets`, or the user's `files`, read-only, for an image
+    /// with no disk (the Mac Pro benchmark's Quake folder).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Serve {
+        Assets,
+        Files,
+    }
     impl Assets {
         /// image/fsd are borrowed boot Memories; admin is consumed. No writable
         /// mount flag, physical device or ambient path is accepted.
@@ -150,6 +157,17 @@ mod runtime {
             fsd: Handle,
             admin: OwnedHandle,
             epoch: &str,
+        ) -> Result<Self, StartFailure> {
+            Self::serve(image, fsd, admin, epoch, Serve::Assets)
+        }
+
+        /// As `start`, served as `serve` says.
+        pub fn serve(
+            image: Handle,
+            fsd: Handle,
+            admin: OwnedHandle,
+            epoch: &str,
+            serve: Serve,
         ) -> Result<Self, StartFailure> {
             let mut assets = None;
             let result = (|| {
@@ -228,9 +246,12 @@ mod runtime {
                     state,
                     stopped: false,
                 });
-                let text = format!(
-                    "@block\n@service\n@services\n@ready\nassets-root /\nassets-only 1\nepoch {epoch}\n"
-                );
+                let roots = match serve {
+                    Serve::Assets => "assets-root /\nassets-only 1\n",
+                    // No `writable`: fsd serves it read-only.
+                    Serve::Files => "files-root /\n",
+                };
+                let text = format!("@block\n@service\n@services\n@ready\n{roots}epoch {epoch}\n");
                 let mut message = Message::try_from_bytes(text.as_bytes())?;
                 for handle in [
                     block.into_untyped(),
@@ -313,7 +334,7 @@ mod runtime {
     }
 }
 #[cfg(not(test))]
-pub use runtime::{Assets, StartFailure, StopError};
+pub use runtime::{Assets, Serve, StartFailure, StopError};
 
 #[cfg(test)]
 mod tests {

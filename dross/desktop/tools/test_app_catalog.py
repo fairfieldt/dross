@@ -183,9 +183,10 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertIn('--bin', table['oscar-webb3'][0])
         self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
         self.assertIn('oscar-python', unbuilt)
-        self.assertNotIn('oscar-quake', table)
+        # Native Quake, one binary per architecture: ship.py runs its build script told the architecture.
+        self.assertEqual(table['oscar-quake'][0][1:], ('--arch', 'aarch64'))
         x86, _ = app_catalog.ship_programs('x86_64')
-        self.assertIn('oscar-quake', x86)
+        self.assertEqual(x86['oscar-quake'][0][1:], ('--arch', 'x86_64'))
         self.assertNotIn('oscar-quakegl', x86)
 
     def test_phone_images_carry_native_apps_and_the_list(self):
@@ -253,7 +254,7 @@ class Data(unittest.TestCase):
         catalog['apps']['quake']['reach'] = ['audio', 'folder']
         self.assertEqual(app_catalog.validate(catalog), [])
         line = app_catalog.apps_conf('deck', catalog=catalog).decode()
-        self.assertIn('quake oscar-quake linux 960x600 audio,folder:Quake Quake\n', line)
+        self.assertIn('quake oscar-quake native 960x600 audio,folder:Quake Quake\n', line)
         catalog['apps']['quake']['reach'] = ['files', 'folder']
         self.assertTrue(app_catalog.validate(catalog))
 
