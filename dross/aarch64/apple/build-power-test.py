@@ -59,7 +59,7 @@ HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'ser
 DISK = ('mount root ', 'native fsd ', 'require fsready ')
 NETLOG = '''#!/bin/sh
 # Kernel log snapshots on the USB data disk every 3 s, for boots whose network fails.
-d=/disk/dross-m2/home/.netlog
+d=/disk/home/.netlog
 mkdir -p $d
 while :; do
   /usr/bin/kmsg $d/boot.tmp && mv $d/boot.tmp $d/boot.log
@@ -77,7 +77,7 @@ def headless(desktop, out, replace=(), load=0, log=False, smc_events=True, whole
              if whole or conf or line.replace('/usr/lib/dross/modules/', '').startswith(keep)]
     if log:
         fsd = [l for l in lines if l.startswith('native fsd ')]
-        assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/dross-m2/home' in fsd[0], 'needs a writable hallow desktop'
+        assert len(fsd) == 1 and '%writable=1' in fsd[0] and '%files-root=/home' in fsd[0], 'needs a writable hallow desktop'
         at = next(i for i, l in enumerate(lines) if l.startswith('check /usr/bin/kmsg '))
         lines.insert(at + 1, 'start /bin/busybox sh /etc/netlog.sh')
     if not smc_events:
@@ -149,7 +149,7 @@ def main():
                         help='with --headless, swap one module (in the bundle or the root archive) for an A/B comparison')
     parser.add_argument('--log', action='store_true',
                         help='with --headless, keep the writable USB data disk and write kernel log snapshots to '
-                             '/dross-m2/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
+                             '/home/.netlog/boot.log every 3 s; the session still ends with a clean unmount')
     parser.add_argument('--whole', action='store_true',
                         help='with --headless, keep the whole desktop graph: only --replace swaps modules')
     parser.add_argument('--conf', type=Path,

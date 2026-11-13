@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
-import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
+import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 import app_catalog
@@ -195,11 +195,11 @@ def put(host, path, content, keep=False, mode=None):
 
 def user_files(host):
     """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
-    for path in ['/disk/dross-m2/home', '/disk/home']:
+    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
+    for path in ['/disk/home', '/disk/dross-m2/home']:
         if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
             return path
-    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
 
 
 def ship_data(host, app, directory):
@@ -442,6 +442,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
                         "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
@@ -469,6 +470,8 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
+    if args.port:
+        ssh_options.extend(['-p', str(args.port)])
     if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
         parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
     # The same address may be the machine's Linux.
@@ -479,6 +482,14 @@ def main():
     if machine not in ARCHITECTURES:
         sys.exit(f'{args.host} is {machine}: no program table for it')
     use_architecture(ARCHITECTURES[machine])
+    # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
+    record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+    # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
+    replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
+    if record.strip() and not args.platform:
+        known = json.loads(record)
+        PLATFORM = known['platform']
+        WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
@@ -509,11 +520,11 @@ def main():
         put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
-            print('A new launcher went with it, as the list needs one. Reboot to use it.')
+            print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = ('Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:

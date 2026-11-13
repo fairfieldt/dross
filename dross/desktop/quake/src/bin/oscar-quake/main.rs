@@ -62,6 +62,15 @@ fn prepare(_: &Bootstrap, directory: &str) -> Result<(), String> {
 #[cfg(target_os = "dross")]
 fn prepare(b: &Bootstrap, _: &str) -> Result<(), String> {
     dross_c_runtime::link();
+    // The engine ends the process itself (Sys_Quit); this line is how a benchmark knows it did (deck/build-desktop.py).
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> c_int;
+    }
+    extern "C" fn quit() {
+        println!("oscar-quake: quit");
+    }
+    // SAFETY: registers a function with no preconditions, run once at exit.
+    unsafe { atexit(quit) };
     if let Err(error) = dross_native_vulkan::initialize(b) {
         println!("oscar-quake: GPU: {error}");
         return Err(String::from("Quake can't use the GPU."));

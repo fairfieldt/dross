@@ -49,7 +49,7 @@ class GpuCompositor(unittest.TestCase):
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
         text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
         dcpd = line(text, 'service apple-dcpd ')
-        self.assertIn(' %iomfb=1 @scanout=scanout @dcpready=ready', dcpd)
+        self.assertLessEqual({'%iomfb=1', '@scanout=scanout', '@dcpready=ready'}, set(dcpd.split()))
         self.assertIn('channel scanout\n', text)
         self.assertIn('channel dcpready\n', text)
         self.assertIn(' @scanout=scanout', line(text, 'native oscar-session '))
@@ -60,12 +60,12 @@ class GpuCompositor(unittest.TestCase):
     def test_gpu_programs_get_the_driver_module_with_their_connections(self):
         text = configure(agx=True, windowd_gpu=True, vkcheck=True, vulkan_driver=True)
         grant = ' @module/vulkan-honeykrisp=vulkan-driver'
-        for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'native oscar-launcher ']:
+        for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'service oscar-launcher ']:
             found = line(text, prefix)
             self.assertIn(' @+agx=gpu', found)
             self.assertIn(grant, found)
         self.assertEqual(text.count(grant), 3)
-        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'native oscar-launcher '))
+        self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
         self.assertNotIn('vulkan-driver', configure(agx=True, windowd_gpu=True))
 
     def test_default_desktop_is_unchanged(self):

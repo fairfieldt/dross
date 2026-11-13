@@ -15,7 +15,8 @@
 //!                          `%slot=` (init's $dross-boot-slot, what stage 1 loaded) then settles a trial: `trial`
 //!                          confirms it once this start has run TRIAL_OK_SECONDS (the line comes late in the graph,
 //!                          after the desktop); `previous` with the trial marker still set means the trial failed
-//!                          and stage 1 fell back, so the slots are put back (the failed image kept as failed.bin)
+//!                          and stage 1 fell back, so the slots are put back (the failed image kept as failed.bin);
+//!                          a confirmation is also sent on `@watchdog`, so apple-watchdog stops the trial's timer
 //! Files come from `@files` (an fsd directory) or `@view` (a broker view with `files:files`).
 //! Run from a `service` line it stays up after its command, idle, until init asks it to stop: init restarts a
 //! service that exits, and a restart (ship.py --restart boot-update) is how a staged image applies without a reboot.
@@ -212,6 +213,10 @@ fn settle(boot: &Bootstrap, root: &mut Directory, fs: &fatfs::FileSystem<boot_sl
             dross_rt::thread::sleep(Duration::from_secs(TRIAL_OK_SECONDS));
             boot_slots::confirm(fs)?;
             let _ = write_file(root, RESULT, "confirmed: the trial image booted OK and is now the current one\n");
+            // apple-watchdog stops stage 1's recovery timer on this.
+            if let Some(watchdog) = boot.handle("watchdog") {
+                let _ = sys::channel_write(watchdog, b"ok", &[]);
+            }
             println!("boot-update: trial confirmed");
         }
         Some("previous") => {

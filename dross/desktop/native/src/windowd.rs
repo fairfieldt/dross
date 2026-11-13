@@ -1194,6 +1194,9 @@ fn run_common(
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
                     }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
+                        // Every start begins here, and a stopping launcher starts nothing: a launcher that asks is
+                        // running again (a shipped build after a restart), so its apps are no longer being closed.
+                        server.resume_apps();
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
                         let result = server.activate_app(name);
                         let found = result.is_some();

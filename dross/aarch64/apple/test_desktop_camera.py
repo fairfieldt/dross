@@ -47,7 +47,8 @@ class Camera(unittest.TestCase):
         self.assertIn(' @/usr/lib/dross/firmware/isp-imx558.dat=calibration', driver)
         self.assertNotIn('%frames', driver)
         broker = line(text, 'broker ')
-        self.assertIn('%rules/desktop=camera:camera,camera/status:camera,power:power,files:files', broker)
+        rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
+        self.assertLessEqual({'camera:camera', 'camera/status:camera', 'power:power', 'files:files'}, set(rules))
         self.assertIn(' @camadmin=admin/camera', broker)
         self.assertIn('channel camadmin\n', text)
         self.assertNotIn('camera-check', text)
@@ -61,7 +62,7 @@ class Camera(unittest.TestCase):
         self.assertLess(text.index('service apple-isp '), text.index('service camera-check '))
 
     def test_check_reaches_files_only_with_writable_storage(self):
-        text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/dross-m2/home',
+        text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/home',
                          filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
         self.assertIn('%rules/camcheck=camera:camera,camera/status:camera,files:files ', line(text, 'broker '))
         self.assertNotIn('files:files @camdenied', line(configure(camera=True, camera_check=''), 'broker '))
@@ -74,7 +75,8 @@ class Camera(unittest.TestCase):
 
     def test_default_desktop_has_no_camera(self):
         text = configure()
-        for word in ['apple-isp', 'camera', 'camadmin']:
+        # The camera app ships everywhere (desktop/oscar/catalog.toml) and says there is no camera.
+        for word in ['apple-isp', 'camera:camera', 'camadmin', 'camera-check']:
             self.assertNotIn(word, text)
 
 

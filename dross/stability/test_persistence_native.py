@@ -5,7 +5,7 @@ class Native(unittest.TestCase):
         seed=configuration('seed','a'*32);cold=configuration('cold','a'*32)
         self.assertEqual(seed.replace('%phase=seed','%phase=cold'),cold)
         for phase,text in [('seed',seed),('cold',cold)]:
-            self.assertIn('%partition=2 %uuid='+UUID+' %files-root=/dross-m2/home',text)
+            self.assertIn('%partition=2 %uuid='+UUID+' %files-root=/home',text)
             self.assertNotIn('native fsd ',text)
             self.assertNotIn('mount root /disk',text)
             self.assertIn('start /usr/sbin/dropbear -F -s -p 192.168.0.206:22',text)

@@ -28,7 +28,7 @@ reboot
 def configure(**options):
     return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
                                  ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal,browser', '/dross-m2/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+                                 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
 
 
 def line(text, prefix):
@@ -39,7 +39,7 @@ def line(text, prefix):
 class Browser(unittest.TestCase):
     def test_agx_owner_and_grant(self):
         text = configure(agx=True, browser_url='https://example.com/')
-        launcher = line(text, 'native oscar-launcher ')
+        launcher = line(text, 'service oscar-launcher ')
         self.assertIn(' @+agx=gpu', launcher)
         self.assertIn(' %browser-url=https://example.com/', launcher)
         self.assertIn('%start=terminal,browser', launcher)

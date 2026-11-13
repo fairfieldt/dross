@@ -361,16 +361,33 @@ done
 BENCH_QUAKE_CFG = ('alias w10 "' + '; '.join(['wait'] * 10) + '"\n'
                    + 'alias w100 "' + '; '.join(['w10'] * 10) + '"\n'
                    + 'timedemo demo1\n' + 'w100\n' * 13 + 'quit\n')
-# Before the reboot: whether Quake ended by itself; if not, it's stopped, so the drain can still prove the GPUs idle.
+# Before the reboot: whether Quake ended by itself, which native Quake logs as it exits (`oscar-quake: quit`). A native
+# program isn't a Linux process, so nothing here can stop one that didn't; init's drain then reports it.
 BENCH_QUAKE_DONE = '''#!/bin/sh
-if pidof oscar-quake > /dev/null; then
-    echo "BENCH quake-exit self=0"
-    killall oscar-quake
-    sleep 3
-else
+kmsg /tmp/quake-done.log
+if grep -q 'oscar-quake: quit' /tmp/quake-done.log; then
     echo "BENCH quake-exit self=1"
+else
+    echo "BENCH quake-exit self=0"
 fi
 '''
+
+
+def bench_quake_files(quake_data, out):
+    """The benchmark's user files, in RAM: Quake/id1 with the player's pak0.pak and the timedemo's autoexec.cfg, as an
+    ext4 image ram-assets serves read-only as `files` (%serve=files). No data volume is read or written."""
+    import tempfile
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
+        id1 = Path(temporary) / 'Quake/id1'
+        id1.mkdir(parents=True)
+        shutil.copyfile(quake_data / 'id1/pak0.pak', id1 / 'pak0.pak')
+        (id1 / 'autoexec.cfg').write_text(BENCH_QUAKE_CFG)
+        mib = (id1 / 'pak0.pak').stat().st_size // (1 << 20) + 16
+        out.unlink(missing_ok=True)
+        subprocess.run(['mke2fs', '-q', '-F', '-t', 'ext4', '-b', '4096', '-O', '^has_journal,^orphan_file,^metadata_csum_seed',
+                        '-E', 'lazy_itable_init=0', '-d', temporary, out, f'{mib}M'], check=True)
+    return out.read_bytes()
 # The fork/exec loop's size: N starts, REPS times.
 BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
 # The pipe's size and repetitions.
@@ -395,6 +412,10 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         f'check busybox 0 sh /{BENCH_DIR}/parallel.sh {BENCH_PARALLEL_ITERS} {BENCH_PARALLEL_REPS} '
         + ' '.join(map(str, BENCH_PARALLEL_PROCS)),
         *gpuds,
+        # The user's files, in RAM and read-only, with Quake/id1 (bench_quake_files): the launcher gives Quake that folder.
+        'native ram-assets @module/quake-files=image @module/fsd=fsd @fsadmin=admin @fsready=ready @benchfiles=control '
+            '%serve=files %boot-epoch=$boot-epoch',
+        'require fsready 60000 7265616479',
         'sleep 3000',
         # A Linux program's lines carry the name of the image it started as, here busybox, so the D700s take turns:
         # 02:00.0 for a second before anything draws, then 06:00.0, where Quake runs, until Quake has quit.
@@ -554,7 +575,8 @@ def main(profile="deck"):
     environment = dict(os.environ, DROSS_MUSL_LIBC=str(mesa / 'lib/ld-musl-x86_64.so.1'))
     subprocess.run(['sh', 'gpu/build-musl.sh'], cwd=desktop, env=environment, check=True)
     run(['python3', desktop / 'gpu/build-native.py'])
-    subprocess.run(['sh', 'quake/build-musl.sh'], cwd=desktop, check=True)
+    # Quake is native, on the granted driver module (desktop/quake/README.md).
+    run(['python3', desktop / 'quake/build-native.py', '--arch', 'x86_64'])
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     environment.update(CC=str(desktop / 'target/gpu-musl/tools/cc'),
         OSCAR_MUSL_SHARED=environment['DROSS_MUSL_LIBC'],
@@ -571,6 +593,9 @@ def main(profile="deck"):
          '--target', 'x86_64-unknown-none', '--target-dir', target])
     if args.bench:
         run(['cargo', 'build', '-p', 'selftest', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
+        # The benchmark's user files in RAM (bench_quake_files).
+        run(['cargo', 'build', '-p', 'rv-storage', '--bin', 'ram-assets', '--release', '--target', 'x86_64-unknown-none',
+             '--target-dir', OUT / 'ram-assets-cargo'])
     if args.s3_cycles:
         run(['cargo', 'build', '-p', 'system-pmcheck', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
         run(['cargo', 'build', '-p', 'deck-park', '--features', 'native', '--release',
@@ -777,7 +802,9 @@ def stage_mac(args, mesa, target):
                   'rootfs.tar': runtime_root(args, mesa)})
     if bench:
         files['selftest-bench'] = (binaries / 'selftest').read_bytes()
-        files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
+        files['oscar-quake'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-quake').read_bytes()
+        files['ram-assets'] = (OUT / 'ram-assets-cargo/x86_64-unknown-none/release/ram-assets').read_bytes()
+        files['quake-files'] = bench_quake_files(args.quake_data, OUT / 'bench-quake-files.ext4')
         files['apps.conf'] = app_catalog.apps_conf(args.profile)
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
@@ -821,7 +848,7 @@ def stage_mac(args, mesa, target):
     conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
-            'channel tray', 'channel trayview',
+            'channel tray', 'channel trayview', *(['channel benchfiles'] if bench else []),
             *channels0, *channels1, *full_check_channels(args),
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
                 '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network '
@@ -950,9 +977,6 @@ def runtime_root(args, mesa):
             data(f'{BENCH_DIR}/pipe.sh', BENCH_PIPE.encode(), 0o755)
             data(f'{BENCH_DIR}/parallel.sh', BENCH_PARALLEL.encode(), 0o755)
             data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
-            # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
-            data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())
-            data('root/quake/id1/autoexec.cfg', BENCH_QUAKE_CFG.encode())
         if args.check and not args.full_check:
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())

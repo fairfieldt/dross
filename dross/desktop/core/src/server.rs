@@ -595,6 +595,10 @@ impl Server {
         self.windows.iter().filter(|w| self.launcher_owns(w.owner) && !w.popup)
             .map(|w| Self::delivery(w, 0, Message::CloseRequested)).collect()
     }
+    /// The launcher is starting apps again (a new run, after a stop closed its apps): their windows stay open.
+    pub fn resume_apps(&mut self) {
+        self.closing_apps = false;
+    }
     fn launcher_owns(&self, client: Client) -> bool {
         self.text_seat.apps.iter().any(|(owner, _)| *owner == client)
     }
