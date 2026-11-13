@@ -310,7 +310,7 @@ fn side_check(boot: &Bootstrap, slot: &mut Option<Ufs>, started: u64) -> Option<
     }
     if name == "modem-partition" {
         modem_partition(boot, slot, started);
-        return;
+        return None;
     }
     if name != "nv-inventory" {
         println!("usb: UFS check {name}: unknown; nothing run");
