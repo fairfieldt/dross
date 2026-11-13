@@ -1003,6 +1003,20 @@ pub(super) fn granted(p: &Process, reach: &str, flags: u32) -> Result<Arc<File>,
     }
 }
 
+/// `/dev/open/NAME`: the shell's `open NAME`. The user's session starts the app as a click would; the open file is
+/// an empty one. ENOENT for no such app, EACCES with no session to start it in.
+pub(super) fn opened(p: &Process, app: &str, flags: u32) -> Result<Arc<File>, Errno> {
+    if app.is_empty() || app.contains('/') {
+        return Err(ENOENT);
+    }
+    let command = super::unix::procfs::comm(p);
+    match crate::qemu::request_open(app, &command, p.pid()) {
+        Some(0) => open_path("/dev/null", flags),
+        Some(status) if status == dross_rt::Error::NotFound as i32 => Err(ENOENT),
+        _ => Err(EACCES),
+    }
+}
+
 /// Opens a path in the tree or a device.
 pub(super) fn open_path(path: &str, flags: u32) -> Result<Arc<File>, Errno> {
     let n = normalize(path);

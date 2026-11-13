@@ -37,7 +37,8 @@ class Mic(unittest.TestCase):
         text = configure()
         self.assertNotIn('apple-aop', text)
         self.assertNotIn('microphone', text)
-        self.assertNotIn('unix-grants', text)
+        # The shell's `open` uses the same channel, so every image has it.
+        self.assertEqual(text.count('@unix-grants=shell-grants'), 1)
 
     def test_service_starts_one_owner_with_the_broker_admin_and_both_rules(self):
         text = configure(mic=True)

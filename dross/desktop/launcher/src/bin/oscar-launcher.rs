@@ -1221,6 +1221,13 @@ impl Desktop<'_> {
                 let _ = sys::close(*handle);
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
+            if request.kind == shell_grant::Kind::Open {
+                let status = self.open_from_shell(&request);
+                if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
+                    return;
+                }
+                continue;
+            }
             let sent = match self.decide_shell(&request, notify) {
                 Some(connection) => {
                     let handle = connection.into_raw();
@@ -1234,6 +1241,23 @@ impl Desktop<'_> {
             };
             if sent.is_err() {
                 return;
+            }
+        }
+    }
+    /// The shell's `open NAME`: starts the app by its catalog name (or program) in the user's session, with the same
+    /// grants as when it is chosen here. 0, or the Error it failed with as i32.
+    fn open_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        self.refresh();
+        let Some(entry) = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach).cloned() else {
+            println!("launcher: open {} from a shell (pid {}): no such app", request.reach, request.pid);
+            return Error::NotFound as i32;
+        };
+        println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
+        match self.start(&entry) {
+            Ok(()) => 0,
+            Err(error) => {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+                error as i32
             }
         }
     }

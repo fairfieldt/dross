@@ -39,6 +39,33 @@ pub fn initialize_grants(channel: dross_rt::Handle) {
 /// Asks the user's session for `reach` on behalf of a Linux program, and waits for the answer: a standing
 /// grant, or the user's reply to a prompt, for at most `shell_grant::ANSWER_MS`. The connection on success.
 /// No session, a refusal and no answer in time are all a refusal here.
+/// The shell's `open NAME`: asks the user's session to start an app, on the same channel and turn as a grant.
+/// The launcher's status, or None with no session or no answer in time.
+pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
+    use dross_rt::{shell_grant, sys};
+    let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
+    if channel.0 == 0 {
+        return None;
+    }
+    let _turn = GRANT_TURN.try_lock()?;
+    let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
+    let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
+    sys::channel_write(channel, &request.encode(), &[]).ok()?;
+    let until = sys::after_ms(10_000);
+    loop {
+        let mut bytes = [0u8; 16];
+        let mut handles = [dross_rt::Handle(0); 2];
+        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        for handle in &handles[..count] {
+            let _ = sys::close(*handle);
+        }
+        // Answers to requests this side gave up on are skipped by id.
+        if let Some((got, status)) = shell_grant::decode_reply(&bytes[..length]) && got == id {
+            return Some(status);
+        }
+    }
+}
+
 pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::Handle> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
@@ -47,7 +74,7 @@ pub fn request_grant(reach: &str, command: &str, pid: u32) -> Option<dross_rt::H
     }
     let _turn = GRANT_TURN.try_lock()?;
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { id, pid, reach: reach.into(), command: command.into() };
+    let request = shell_grant::Request { kind: shell_grant::Kind::Grant, id, pid, reach: reach.into(), command: command.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(shell_grant::ANSWER_MS);
     loop {

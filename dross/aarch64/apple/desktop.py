@@ -280,9 +280,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             # With --tailscale, tailscaled's SOCKS proxy reaches tailnet-only servers (webb3, Rag's rd.tdf.sh).
             line = (line if tailscale else line.replace(' %proxy=127.0.0.1:1055', '')) + ' @powermenu=power-menu'
-            if mic:
-                # A program started from a shell that opens /dev/microphone asks the user here (init's unix-grants).
-                line += ' @unix-grants=shell-grants'
+            # A shell's `open NAME`, and a program that opens /dev/microphone, ask the user's session here
+            # (init's unix-grants).
+            line += ' @unix-grants=shell-grants'
             if tailscale and '%rag=' in line:
                 line += f' %rag-at={RAG_TAILNET_ADDRESS}'
             # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
