@@ -150,9 +150,6 @@ struct Run {
     prompted: [bool; 3],
     satisfied: [bool; 3],
     stray: u32,
-    /// Real-time PON bit 1 (RESIN) seen while the key was down.
-    resin: [bool; 3],
-    resin_any: bool,
     first_raw: [Option<u32>; 3],
     continued: [Option<u32>; 3],
     pin_last: [bool; 4],
@@ -162,7 +159,7 @@ struct Run {
 /// One poll: raw levels, RESIN tracking, debounce, and the events it produced.
 fn poll(hw: &mut Hw, run: &mut Run) {
     let now = hw.now_ms();
-    let (raw, status) = hw.raw();
+    let (raw, _) = hw.raw();
     let pins = hw.pins();
     for i in 0..4 {
         if pins[i] != run.pin_last[i] {
@@ -170,17 +167,11 @@ fn poll(hw: &mut Hw, run: &mut Run) {
             run.pin_last[i] = pins[i];
         }
     }
-    if status & 2 != 0 {
-        run.resin_any = true;
-    }
     for k in Key::ALL {
         let i = k.index();
         if raw.pressed(k) {
             if run.first_raw[i].is_none() {
                 run.first_raw[i] = Some(now);
-            }
-            if status & 2 != 0 {
-                run.resin[i] = true;
             }
         }
     }
@@ -275,7 +266,7 @@ fn run(handle: Handle) -> i32 {
     }
     let (first, _) = hw.raw();
     let mut run = Run {
-        keys: Keys::new(first, 0), prompted: [false; 3], satisfied: [false; 3], stray: 0, resin: [false; 3], resin_any: false,
+        keys: Keys::new(first, 0), prompted: [false; 3], satisfied: [false; 3], stray: 0,
         first_raw: [None; 3], continued: [None; 3], pin_last: hw.pins(), pin_trans: [0; 4],
     };
     let (s126, s52, s24) = hw.slider();
@@ -338,9 +329,6 @@ fn run(handle: Handle) -> i32 {
     out!("keys: power {}/{} volup {}/{} voldown {}/{}", r.presses[0], r.releases[0], r.presses[1], r.releases[1], r.presses[2], r.releases[2]);
     if mode == "slider" {
         out!("slider: {slider_ok}/3");
-    }
-    if mode == "keys" {
-        out!("resin bit1 while down: power {} volup {} voldown {}; ever {}", run.resin[0] as u8, run.resin[1] as u8, run.resin[2] as u8, run.resin_any as u8);
     }
     out!("pon config {}", if before == after { "unchanged" } else { "CHANGED" });
     if before != after {

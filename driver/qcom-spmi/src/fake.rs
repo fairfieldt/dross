@@ -41,6 +41,8 @@ pub struct FakeArbiter {
     /// LPG channels (PPIDs) whose enable control bits 7 and 5 take effect only when `0x47` is written, as on the phone.
     pub commit_on_sync: HashSet<u16>,
     pending_ctl: HashMap<u16, u8>,
+    /// Refuse to map a channel page for a read-only look at a foreign channel.
+    pub deny_map: bool,
     pending: HashMap<u64, u32>,
     rdata: HashMap<u64, [u32; 2]>,
     wdata: HashMap<u64, [u32; 2]>,
@@ -69,6 +71,7 @@ impl FakeArbiter {
             ignore_writes: HashSet::new(),
             commit_on_sync: HashSet::new(),
             pending_ctl: HashMap::new(),
+            deny_map: false,
             pending: HashMap::new(),
             rdata: HashMap::new(),
             wdata: HashMap::new(),
@@ -288,5 +291,9 @@ impl Regs for FakeArbiter {
 
     fn pause(&mut self) {
         self.pauses += 1;
+    }
+
+    fn map_channel(&mut self, _page: u64) -> bool {
+        !self.deny_map
     }
 }

@@ -367,3 +367,112 @@ fn only_the_source_bit_of_the_control_register_is_verified_because_only_it_reads
     let mut a = open(f);
     assert_eq!(led_set(&mut a, LedChannel::Blue, 64), Err(CtlError::Readback(3, 0xb346, 0x04, 0x00)));
 }
+
+fn armed_all(a: &mut Arbiter<FakeArbiter>) {
+    for i in 0..3 {
+        irq_arm(a, i).unwrap();
+    }
+}
+
+#[test]
+fn a_second_edge_after_the_first_ack_is_counted_by_a_second_service() {
+    // irq-keys-2 saw one wake and then nothing: every edge must be serviced, press then release, again and again.
+    let mut a = open(phone());
+    armed_all(&mut a);
+    let mut counts = IrqCounts::default();
+    for round in 1..=5u32 {
+        a.regs().fire(0x0c4, 0);
+        assert_eq!(irq_service(&mut a, [true; 3], &mut counts), Serviced { edges: 1, stray: false }, "round {round}");
+        assert_eq!(counts.edges, [0, round, 0]);
+    }
+    assert_eq!(counts.stray, 0);
+    assert_eq!(a.irq_status(189), 0);
+    assert_eq!(a.acc_status(189 / 32), 0);
+}
+
+#[test]
+fn pending_foreign_channels_that_cannot_raise_the_line_are_ignored() {
+    // The accumulated status shows pending channels whether or not their accumulation is enabled.
+    let mut f = phone();
+    f.arb_status.insert(246, 1);
+    f.arb_status.insert(251, 0x20);
+    let mut a = open(f);
+    armed_all(&mut a);
+    a.regs().fire(0x0c4, 0);
+    let mut counts = IrqCounts::default();
+    assert_eq!(irq_service(&mut a, [true; 3], &mut counts), Serviced { edges: 1, stray: false });
+    assert_eq!(counts, IrqCounts { edges: [0, 1, 0], stray: 0, last_stray: 0 });
+    // And the foreign bits were not cleared: they are not ours.
+    assert_eq!(a.irq_status(246), 1);
+}
+
+#[test]
+fn a_foreign_channel_with_accumulation_enabled_is_a_stray_and_leaves_the_line_masked() {
+    let mut f = phone();
+    f.arb_status.insert(246, 1);
+    f.acc_enable.insert(246, true);
+    let mut a = open(f);
+    armed_all(&mut a);
+    a.regs().fire(0x0c5, 0);
+    let mut counts = IrqCounts::default();
+    let r = irq_service(&mut a, [true; 3], &mut counts);
+    assert_eq!(r, Serviced { edges: 1, stray: true });
+    assert_eq!((counts.stray, counts.last_stray), (1, 246));
+}
+
+#[test]
+fn a_foreign_channel_that_cannot_be_read_counts_as_a_stray() {
+    let mut f = phone();
+    f.arb_status.insert(246, 1);
+    f.deny_map = true;
+    let mut a = open(f);
+    armed_all(&mut a);
+    let mut counts = IrqCounts::default();
+    assert!(irq_service(&mut a, [true; 3], &mut counts).stray);
+}
+
+#[test]
+fn a_wake_with_nothing_pending_is_a_stray() {
+    let mut a = open(phone());
+    armed_all(&mut a);
+    let mut counts = IrqCounts::default();
+    assert_eq!(irq_service(&mut a, [true; 3], &mut counts), Serviced { edges: 0, stray: true });
+    assert_eq!((counts.stray, counts.last_stray), (1, u16::MAX));
+}
+
+#[test]
+fn several_sources_pending_together_are_all_counted_and_acknowledged() {
+    let mut a = open(phone());
+    armed_all(&mut a);
+    for p in [0x008u16, 0x0c4, 0x0c5] {
+        a.regs().fire(p, 0);
+    }
+    let mut counts = IrqCounts::default();
+    assert_eq!(irq_service(&mut a, [true; 3], &mut counts), Serviced { edges: 3, stray: false });
+    assert_eq!(counts.edges, [1, 1, 1]);
+    for apid in [172, 189, 190] {
+        assert_eq!(a.irq_status(apid), 0);
+    }
+}
+
+#[test]
+fn other_interrupt_bits_of_an_armed_peripheral_are_neither_counted_nor_cleared() {
+    let mut a = open(phone());
+    armed_all(&mut a);
+    a.regs().arb_status.insert(172, 0b10);
+    a.regs().fire(0x008, 0);
+    let mut counts = IrqCounts::default();
+    assert_eq!(irq_service(&mut a, [true; 3], &mut counts), Serviced { edges: 1, stray: false });
+    assert_eq!(a.irq_status(172), 0b10);
+}
+
+#[test]
+fn an_unarmed_source_is_not_serviced() {
+    let mut a = open(phone());
+    irq_arm(&mut a, 1).unwrap();
+    a.regs().fire(0x0c4, 0);
+    let mut counts = IrqCounts::default();
+    // The caller says power and volume up are not armed: their channels are then foreign, enabled or not.
+    let r = irq_service(&mut a, [false, true, false], &mut counts);
+    assert_eq!(r.edges, 1);
+}

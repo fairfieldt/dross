@@ -8,7 +8,7 @@
 //! (`qpnpint_irq_unmask/mask/ack/set_type`) and R11 `leds-qpnp-haptics.c` (buffer mode, LRA);
 //! see PROVENANCE.md. Values for this phone come from the stock tree and the pmic-inv-2 console
 //! (results/oneplus-6/port-20261111/buttons/pmic-inv-2/console-transcript.txt).
-use crate::{Arbiter, Error, Regs};
+use crate::{Arbiter, Error, Regs, MAX_PERIPHS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
@@ -387,4 +387,68 @@ pub fn vibra_stop<R: Regs>(arb: &mut Arbiter<R>) -> Result<VibraReport, CtlError
     a?;
     b?;
     Ok(report)
+}
+
+// ------------------------------------------------------------------------------------------ interrupt servicing
+
+/// Counters for the key interrupt sources (`IRQ_SOURCES` order) and unexplained interrupts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IrqCounts {
+    pub edges: [u32; 3],
+    pub stray: u32,
+    /// The channel of the latest foreign stray, or `u16::MAX` when the line was up with nothing pending.
+    pub last_stray: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Serviced {
+    pub edges: u32,
+    /// The interrupt line had no explanation among the armed sources; the caller leaves the GIC line masked.
+    pub stray: bool,
+}
+
+/// Service one SPMI arbiter interrupt: read the accumulated status, count and acknowledge the armed sources that are
+/// pending, and ignore pending bits that cannot have raised the line. The accumulated status shows every pending
+/// peripheral interrupt of this EE, enabled or not (`pmic_arb_chained_irq` dispatches a channel only when its
+/// accumulation is enabled), so a foreign channel is a stray only when its accumulation is enabled. irq-keys-2
+/// (results/oneplus-6/port-20261111/buttons/irq-keys-2) masked the line at the first press because pending foreign
+/// bits that had not raised it were counted as strays.
+pub fn irq_service<R: Regs>(arb: &mut Arbiter<R>, armed: [bool; 3], counts: &mut IrqCounts) -> Serviced {
+    let mut apids = [None; 3];
+    for (i, slot) in apids.iter_mut().enumerate() {
+        if armed[i] {
+            *slot = irq_apid(arb, i).ok();
+        }
+    }
+    let (mut edges, mut stray) = (0u32, false);
+    for word in 0..MAX_PERIPHS / 32 {
+        let bits = arb.acc_status(word);
+        for bit in 0..32 {
+            if bits & (1 << bit) == 0 {
+                continue;
+            }
+            let apid = (word * 32 + bit) as u16;
+            if let Some(i) = (0..3).find(|&i| apids[i] == Some(apid)) {
+                let pending = arb.irq_status(apid);
+                if pending & (1 << IRQ_SOURCES[i].bit) != 0 {
+                    counts.edges[i] = counts.edges[i].wrapping_add(1);
+                    edges += 1;
+                    let _ = irq_ack(arb, i);
+                }
+                // Other bits of an armed peripheral are not ours to clear or count.
+            } else if arb.acc_enabled(apid) != Some(false) {
+                // Enabled by someone else (or unreadable): it may be what raised the line, and it is not ours.
+                counts.stray += 1;
+                counts.last_stray = apid;
+                stray = true;
+            }
+        }
+    }
+    if edges == 0 && !stray {
+        // The line was up with nothing pending that we can see.
+        counts.stray += 1;
+        counts.last_stray = u16::MAX;
+        stray = true;
+    }
+    Serviced { edges, stray }
 }

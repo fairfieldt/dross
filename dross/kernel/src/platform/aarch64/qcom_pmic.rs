@@ -21,7 +21,7 @@ const BLOCKS: [(u64, u64); 5] =
     [(0x0c44_0000, 0x1100), (0x0c60_0000, 0x200_0000), (0x0e60_0000, 0x10_0000), (0x0e70_0000, 0xa_0000), (0x0c40_a000, 0x2_6000)];
 /// Mapped windows: (physical base, length, virtual base). Fixed read windows first, write-channel pages added on demand.
 struct Mmio {
-    windows: [(u64, u64, u64); 16],
+    windows: [(u64, u64, u64); 64],
     count: usize,
 }
 impl Mmio {
@@ -58,6 +58,20 @@ impl Regs for Mmio {
         );
         io::write32(self.address(address), value);
         io::device_fence();
+    }
+    fn map_channel(&mut self, page: u64) -> bool {
+        // Read-only use: only the accumulation-enable register of a channel that the hardware reports as pending.
+        if !(SDM845.chnls..SDM845.chnls + 0x200_0000).contains(&page) {
+            return false;
+        }
+        if self.windows[..self.count].iter().any(|&(base, len, _)| page >= base && page < base + len) {
+            return true;
+        }
+        if self.count >= self.windows.len() {
+            return false;
+        }
+        self.map(page, 0x1000);
+        true
     }
     fn pause(&mut self) {
         let end = crate::time::now_ns() + 1000;
@@ -133,7 +147,7 @@ fn ensure(service: &mut Service) -> Result<(), Error> {
     if service.arbiter.is_some() {
         return Ok(());
     }
-    let mut mmio = Mmio { windows: [(0, 0, 0); 16], count: 0 };
+    let mut mmio = Mmio { windows: [(0, 0, 0); 64], count: 0 };
     for (base, len) in WINDOWS {
         mmio.map(base, len);
     }
@@ -333,50 +347,15 @@ fn tlmm_disarm(control: &mut Control, i: usize) -> Result<(), Error> {
 }
 
 fn service_pmic(arbiter: &mut Arbiter<Mmio>, control: &mut Control) -> u64 {
-    let mut serviced = 0u32;
-    let mut stray = false;
-    // Channel of each armed PMIC source.
-    let mut apids = [None; 3];
-    for (i, slot) in apids.iter_mut().enumerate() {
-        if control.armed[i] {
-            *slot = controls::irq_apid(arbiter, i).ok();
-        }
+    let mut counts = controls::IrqCounts { edges: [control.counts[0], control.counts[1], control.counts[2]], stray: 0 };
+    let armed = [control.armed[0], control.armed[1], control.armed[2]];
+    let r = controls::irq_service(arbiter, armed, &mut counts);
+    control.counts[..3].copy_from_slice(&counts.edges);
+    control.stray[0] += counts.stray;
+    if counts.stray != 0 {
+        crate::println!("qcom-pmic: stray spmi interrupt, channel {} (65535 = nothing pending)", counts.last_stray);
     }
-    for word in 0..16usize {
-        let bits = arbiter.acc_status(word);
-        for bit in 0..32 {
-            if bits & (1 << bit) == 0 {
-                continue;
-            }
-            let apid = (word * 32 + bit) as u16;
-            match (0..3).find(|&i| apids[i] == Some(apid)) {
-                Some(i) => {
-                    let pending = arbiter.irq_status(apid);
-                    let ours = 1u8 << controls::IRQ_SOURCES[i].bit;
-                    if pending & ours != 0 {
-                        control.counts[i] = control.counts[i].wrapping_add(1);
-                        serviced += 1;
-                        let _ = controls::irq_ack(arbiter, i);
-                    }
-                    if pending & !ours != 0 {
-                        // Another interrupt of the same peripheral: clear at the arbiter only, as `cleanup_irq` does.
-                        control.stray[0] += 1;
-                        let _ = arbiter.irq_clear(apid, pending & !ours);
-                    }
-                }
-                None => {
-                    // A channel we did not arm; its status page is not mapped and not ours to clear.
-                    control.stray[0] += 1;
-                    stray = true;
-                }
-            }
-        }
-    }
-    if serviced == 0 && !stray {
-        control.stray[0] += 1;
-        stray = true;
-    }
-    serviced as u64 | if stray { 1 << 31 } else { 0 }
+    r.edges as u64 | if r.stray { 1 << 31 } else { 0 }
 }
 
 fn service_tlmm(control: &mut Control) -> u64 {

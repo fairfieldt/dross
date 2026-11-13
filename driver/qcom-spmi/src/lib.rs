@@ -74,6 +74,11 @@ pub trait Regs {
     fn write32(&mut self, address: u64, value: u32);
     /// Wait about one microsecond between status polls.
     fn pause(&mut self);
+    /// Make the 4 KiB channel page at `page` (physical) readable, if this implementation maps on demand.
+    /// False means it cannot, and the caller must not read it.
+    fn map_channel(&mut self, _page: u64) -> bool {
+        true
+    }
 }
 
 /// Where the arbiter's blocks are. The SDM845 values come from the stock tree node `/soc/qcom,spmi@c440000`.
@@ -201,6 +206,14 @@ impl<R: Regs> Arbiter<R> {
     /// Accumulated status word `word` (APIDs `32 * word ..`) for this EE.
     pub fn acc_status(&mut self, word: usize) -> u32 {
         self.regs.read32(self.layout.intr + INTR_EE_STRIDE * self.ee as u64 + 4 * word as u64)
+    }
+    /// Whether the channel's interrupt accumulation is enabled; None if its page cannot be read. Reads only.
+    pub fn acc_enabled(&mut self, apid: u16) -> Option<bool> {
+        let page = self.layout.chnls + CHNL_APID_STRIDE * apid as u64;
+        if !self.regs.map_channel(page) {
+            return None;
+        }
+        Some(self.regs.read32(page + CHNL_ACC_ENABLE) & 1 != 0)
     }
     /// The channel's pending peripheral interrupts, one bit per interrupt 0..7.
     pub fn irq_status(&mut self, apid: u16) -> u8 {
