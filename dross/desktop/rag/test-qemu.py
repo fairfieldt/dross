@@ -175,7 +175,9 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob('*.ppm'):
+    # What a previous run drew is not what this one will; screens are left only by the
+    # run that made them.
+    for old in [*out.glob('*.ppm'), *out.glob('*.png')]:
         old.unlink()
 
     if not args.no_build:
