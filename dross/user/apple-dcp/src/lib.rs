@@ -3,13 +3,32 @@
 //! shared-memory access; nothing here maps memory or touches hardware.
 #![no_std]
 #![forbid(unsafe_code)]
-pub mod afk;
 pub mod call;
 pub mod dict;
-pub mod iboot;
 pub mod iomfb;
 pub mod scanout;
 pub mod timing;
+
+/// Memory the coprocessor also reads and writes. Offsets are bytes from the
+/// start of the shared buffer. `fence` must order all earlier accesses before
+/// later ones, as seen by the device.
+pub trait Shared {
+    fn len(&self) -> usize;
+    fn read(&self, offset: usize, out: &mut [u8]);
+    fn write(&mut self, offset: usize, data: &[u8]);
+    fn fence(&mut self) {}
+}
+impl Shared for [u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+    fn read(&self, offset: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self[offset..offset + out.len()]);
+    }
+    fn write(&mut self, offset: usize, data: &[u8]) {
+        self[offset..offset + data.len()].copy_from_slice(data);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

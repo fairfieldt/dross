@@ -184,7 +184,7 @@ def main():
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
                         help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
-                             'e.g. "%%iomfb=1 %%scanout-ms=5000 %%brightness=300"')
+                             'e.g. "%%scanout-ms=5000 %%brightness=300"')
     parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-check', choices=['read', 'cycle'],
                         help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')

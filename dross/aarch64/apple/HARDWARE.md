@@ -291,22 +291,23 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
-  apple-dcpd now drives the running DCP on hallow through iBoot's display
-  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
-  streams on iBoot's tables, which sit in a carveout above the RAM it hands
-  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
-  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
-  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
-  faults. The window server's `scanout` channel uses that path, so a
-  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
-  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
-  IOMFB, needed for brightness, modes and swap completion, also works
-  (`m2/dcp` c68d7e95, `probe-3g/run-1`): the kernel maps the display registers
-  into the DCP's DART itself, apple-dcpd maps the DCP's buffers for PIODMA and
-  prints its syslog; start takes 48 ms and power-on 10 ms, the 2560×1664 60 Hz
-  mode is set, the first swap (with backlight 300) completes in 9.1 ms, 301
-  swaps complete in 5.009 s and iBoot's framebuffer is restored by swap, with
-  no DART faults. The brightness change was accepted but not observed.
+  apple-dcpd drives the running DCP on hallow through its IOMFB endpoint, as
+  Asahi Linux does. The kernel adopts the DCP, display and PIODMA DART streams on
+  iBoot's tables, which sit in a carveout above the RAM it hands over, and maps
+  the display registers into the DCP's DART itself. Start takes about 40 ms and
+  power-on under 10 ms; the panel's one mode, 2560×1664 at 60 Hz, is set (the
+  firmware reports 8000000b and digital-out state 1: already active); swaps
+  complete at the frame (301 in 5.009 s) and iBoot's framebuffer is restored by
+  swap, with no DART faults. A backlight value in a swap is accepted but its
+  effect was not observed (no camera). Evidence:
+  `results/apple-m2/m2-dcp/probe-3g/run-1`, `mode-state-1/run-1`.
+  The window server's `scanout` channel presents through those swaps, so a
+  GPU-rendered frame is scanned out with no CPU copy: oscar-windowd-gpu on
+  Honeykrisp imports the DCP surface and presented through IOMFB for a 60 s
+  desktop session without faults (`gpu-iomfb-1/run-1`), and the standard
+  desktop still boots with apple-dcpd in it (`merge-aa4ba34c/desktop-1`).
+  iBoot's display service also drove scanout (`probe-2c/run-1`) and was removed
+  once IOMFB covered it.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked

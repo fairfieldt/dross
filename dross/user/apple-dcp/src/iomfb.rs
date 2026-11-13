@@ -10,7 +10,7 @@
 //! Rosenzweig and the Asahi Linux contributors. Layouts were checked against
 //! those headers compiled for 13.3 (see the tests).
 use crate::Error;
-use crate::afk::Shared;
+use crate::Shared;
 
 pub const ENDPOINT: u8 = 0x37;
 pub const SHMEM: usize = 0x10_0000;

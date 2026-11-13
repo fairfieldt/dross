@@ -6,8 +6,7 @@
 use super::{Dcp, Result, Shared};
 use alloc::{boxed::Box, vec, vec::Vec};
 use apple_dcp::{
-    afk::Shared as _,
-    dict,
+    Shared as _, dict,
     iomfb::{self, Context, Event, Method, Rpc, Surface, callback, request},
 };
 use dross_abi::dma;
