@@ -7,6 +7,8 @@
 //! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
 //! The window server hears the list of programs as `APPS`, for the touch shell's Home, and says `OPEN` with a command tapped there.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
+//! Run as an init `service` (with `%shipped`), a stop on `service/stop` does the same, and the shipped build starts in its
+//! place on the same windowd channel; a later run skips `%start`.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
@@ -26,10 +28,11 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
+    shell_grant,
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
@@ -38,7 +41,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
+use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
 use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
@@ -47,6 +50,24 @@ use oscar_ui_native::{WindowBackend, preferences};
 
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
+
+/// The broker service behind a reach: bootstrap name, service, protocol. One table for an application's
+/// catalog line and for a program started from a shell that asks for a reach.
+fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
+    match reach {
+        Reach::Files => Some(FILES),
+        Reach::Source => Some(SOURCE),
+        Reach::Assets => Some(ASSETS),
+        Reach::Network => Some(NETWORK),
+        Reach::Datagram => Some(DATAGRAM),
+        Reach::Camera => Some(CAMERA),
+        Reach::Microphone => Some(MICROPHONE),
+        Reach::Location => Some(LOCATION),
+        Reach::Linux | Reach::Gpu | Reach::Audio => None,
+    }
+}
+/// What a program started from a shell may ask the user for.
+const SHELL_REACHES: &[Reach] = &[Reach::Microphone];
 
 /// What it takes to start one program.
 struct Entry {
@@ -72,6 +93,8 @@ const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
 const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
 const MICROPHONE: (&str, &str, u32) = ("microphone", "microphone", dross_rt::protocol::schema::PROTOCOL_MICROPHONE);
+/// Only a program whose entry names this can turn the camera on.
+const CAMERA: (&str, &str, u32) = ("camera", "camera", PROTOCOL_CAMERA);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +135,18 @@ const ENTRIES: &[Entry] = &[
         environment: Environment::Native,
         gpu: false,
         services: &[FILES],
+        helper: None,
+        audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "recorder",
+        module: "module/oscar-recorder",
+        name: m::recorder,
+        size: (320, 132),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[FILES, MICROPHONE],
         helper: None,
         audio: false,
         folder: None,
@@ -265,6 +300,18 @@ const ENTRIES: &[Entry] = &[
         audio: false,
         folder: None,
     },
+    Entry {
+        command: "camera",
+        module: "module/oscar-camera-view",
+        name: m::camera,
+        size: (640, 400),
+        environment: Environment::Native,
+        gpu: false,
+        services: &[CAMERA],
+        helper: None,
+        audio: false,
+        folder: None,
+    },
 ];
 /// A program that can be started, from either list.
 #[derive(Clone)]
@@ -312,16 +359,7 @@ impl App {
             services: line
                 .reach
                 .iter()
-                .filter_map(|reach| match reach {
-                    Reach::Files => Some(FILES),
-                    Reach::Source => Some(SOURCE),
-                    Reach::Assets => Some(ASSETS),
-                    Reach::Network => Some(NETWORK),
-                    Reach::Datagram => Some(DATAGRAM),
-                    Reach::Microphone => Some(MICROPHONE),
-                    Reach::Location => Some(LOCATION),
-                    Reach::Linux | Reach::Gpu | Reach::Audio => None,
-                })
+                .filter_map(reach_service)
                 .collect(),
             helper,
             audio: line.reach.contains(&Reach::Audio),
@@ -354,6 +392,10 @@ struct Desktop<'a> {
     listed: String,
     /// What the list has that this machine can't run, by command.
     hidden: String,
+    /// This run, when init runs the launcher as a service a shipped build replaces.
+    service: dross_rt::service::Service,
+    /// Shipped files retired because this image is newer than what they were built from, logged once each.
+    retired: Vec<String>,
 }
 impl Desktop<'_> {
     /// A fresh playback stream from the audio service's factory, or none: the
@@ -377,6 +419,10 @@ impl Desktop<'_> {
         Some(handles[0])
     }
     fn stop_requested(&mut self) -> bool {
+        // Init's `service` line: a shipped launcher is replacing this one (dross_rt::service).
+        if self.service.stop_requested() {
+            self.stopping = true;
+        }
         if let Some(control) = self.b.handle("control") {
             let mut bytes = [0; 16];
             match sys::channel_read(control, &mut bytes, &mut [], 0) {
@@ -516,6 +562,11 @@ impl Desktop<'_> {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
+                // No camera on this machine: the program says so itself.
+                Err(error) if *protocol == PROTOCOL_CAMERA => {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
                 Err(error) => {
                     println!("launcher: {service}: {error:?}");
                     return Err(Error::NoResources);
@@ -528,7 +579,8 @@ impl Desktop<'_> {
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let bytes = self.read_shipped(&format!("bin/{VERSION}/{program}"))?;
+        let own = self.b.handle(&format!("module/{program}")).is_some();
+        let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
         let at = sys::vm_map(
@@ -564,6 +616,30 @@ impl Desktop<'_> {
             return Ok(Some(unsafe { OwnedHandle::from_raw(driver?) }));
         }
         Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
+    }
+
+    /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
+    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// record, or an older one, is retired, and the log says so once.
+    fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
+        let bytes = self.read_shipped(path)?;
+        let Some(image) = self.b.value("image-time").and_then(|time| time.parse::<u64>().ok()).filter(|_| own) else {
+            return Some(bytes);
+        };
+        let record = self.read_shipped(&format!("{path}.source")).and_then(|bytes| String::from_utf8(bytes).ok()).and_then(|text| {
+            let (sha, time) = text.trim().split_once(' ')?;
+            Some((String::from(sha), time.parse::<u64>().ok()?))
+        });
+        let why = match record {
+            None => String::from("no record of what it was built from"),
+            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
+            Some(_) => return Some(bytes),
+        };
+        if !self.retired.iter().any(|retired| retired == path) {
+            println!("launcher: the shipped {path} ({why}) is retired; using the image's");
+            self.retired.push(String::from(path));
+        }
+        None
     }
 
     /// A file from the `programs` service, if it's there.
@@ -603,8 +679,9 @@ impl Desktop<'_> {
     fn load(&mut self) {
         // A list shipped to the running machine (tools/ship.py --apps) comes first, so a new app shows without a new
         // image; then the one a full image supplies with its program modules.
+        let own = self.b.handle("apps").is_some();
         let shipped = self
-            .read_shipped("apps.conf")
+            .current_shipped("apps.conf", own)
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let bundled = || self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
@@ -1186,6 +1263,126 @@ impl Desktop<'_> {
     }
 
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
+    /// Answers programs started from a shell that ask for a reach (dross_rt::shell_grant, from unixd on
+    /// `shell-grants`): by the user's standing grant, or by asking. A yes is the connection an application with
+    /// that reach in its catalog line gets, from the same view. Nothing here outlives the request: the standing
+    /// grants are in the user's files.
+    fn shell_grants(&mut self, notify: Handle) {
+        let Some(channel) = self.b.handle("shell-grants") else { return };
+        loop {
+            let mut bytes = [0u8; 160];
+            let mut handles = [Handle(0); 2];
+            let Ok((length, count)) = sys::channel_read(channel, &mut bytes, &mut handles, 0) else { return };
+            for handle in &handles[..count] {
+                let _ = sys::close(*handle);
+            }
+            let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
+            if request.kind == shell_grant::Kind::Open {
+                let status = self.open_from_shell(&request);
+                if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let sent = match self.decide_shell(&request, notify) {
+                Some(connection) => {
+                    let handle = connection.into_raw();
+                    let sent = sys::channel_write(channel, &shell_grant::reply(request.id, 0), &[handle]);
+                    if sent.is_err() {
+                        let _ = sys::close(handle);
+                    }
+                    sent
+                }
+                None => sys::channel_write(channel, &shell_grant::reply(request.id, Error::AccessDenied as i32), &[]),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+    /// The shell's `open NAME`: starts the app by its catalog name (or program) in the user's session, with the same
+    /// grants as when it is chosen here. 0, or the Error it failed with as i32.
+    fn open_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        self.refresh();
+        let Some(entry) = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach).cloned() else {
+            println!("launcher: open {} from a shell (pid {}): no such app", request.reach, request.pid);
+            return Error::NotFound as i32;
+        };
+        println!("launcher: open {} from a shell (pid {})", entry.command, request.pid);
+        match self.start(&entry) {
+            Ok(()) => 0,
+            Err(error) => {
+                println!("launcher: {} didn't start: {error:?}", entry.command);
+                error as i32
+            }
+        }
+    }
+    fn decide_shell(&mut self, request: &shell_grant::Request, notify: Handle) -> Option<OwnedHandle> {
+        let reach = oscar_launcher::reach_word(&request.reach).filter(|reach| SHELL_REACHES.contains(reach))?;
+        let (_, service, protocol) = reach_service(&reach)?;
+        let standing = self.permissions().is_some_and(|text| shell_grant::standing::allows(&text, &request.reach));
+        if !standing {
+            let decision = self.ask(notify, &reach, &request.command).unwrap_or(Decision::Deny);
+            println!("launcher: shell program {} (pid {}) asked for {}: {decision:?}", request.command, request.pid, request.reach);
+            match decision {
+                Decision::Deny => return None,
+                Decision::Always => self.remember(&request.reach),
+                Decision::Once => {}
+            }
+        } else {
+            println!("launcher: shell program {} (pid {}) has {} by the standing grant", request.command, request.pid, request.reach);
+        }
+        let until = Deadline::from_now(Duration::from_secs(10));
+        self.services.as_mut()?.connect(service, protocol, ENDPOINT_RIGHTS, until).ok().map(|connection| connection.endpoint)
+    }
+    fn settings_files(&mut self) -> Option<Directory> {
+        let until = Deadline::from_now(Duration::from_secs(5));
+        let connection = self.services.as_mut()?.connect(FILES.1, PROTOCOL_FILES, ENDPOINT_RIGHTS, until).ok()?;
+        Directory::new(connection.endpoint).ok()
+    }
+    /// The user's standing grants file, if there is one.
+    fn permissions(&mut self) -> Option<String> {
+        let until = || Deadline::from_now(Duration::from_secs(5));
+        let mut files = self.settings_files()?;
+        let bytes = files.open(shell_grant::standing::PATH, open_flags::READ, until()).and_then(|mut file| file.read_to_end(shell_grant::standing::MAX_BYTES, until())).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+    fn remember(&mut self, reach: &str) {
+        let until = || Deadline::from_now(Duration::from_secs(5));
+        let text = shell_grant::standing::allow(&self.permissions().unwrap_or_default(), reach);
+        let saved = self.settings_files().is_some_and(|mut files| {
+            let _ = files.create_directory(shell_grant::standing::DIRECTORY, until());
+            files
+                .open(shell_grant::standing::PATH, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, until())
+                .and_then(|mut file| file.write_all(0, text.as_bytes(), until()).and_then(|()| file.sync(until())))
+                .is_ok()
+        });
+        if !saved {
+            println!("launcher: the standing grant for {reach} wasn't saved; it will be asked again");
+        }
+    }
+    /// Puts the question in a window of its own and waits for the user, a little less long than the asker does.
+    fn ask(&mut self, notify: Handle, reach: &Reach, command: &str) -> Result<Decision, BackendError> {
+        let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
+        sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs]).map_err(|_| BackendError::Disconnected)?;
+        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        let intl = Intl::new(&tags);
+        let title = intl.format(&m::permission_title());
+        let (width, height) = self.fit((PERMISSION_WIDTH, PERMISSION_HEIGHT));
+        let backend = WindowBackend::open_shared(ours, width, height, &title, notify).map_err(|_| BackendError::Disconnected)?;
+        let mut ui = Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(), intl })?;
+        let Some(prompt) = Permission::build(&mut ui, reach, command) else { return Ok(Decision::Deny) };
+        let until = sys::after_ms(shell_grant::ANSWER_MS - 2000);
+        loop {
+            if self.stop_requested() || sys::clock() >= until {
+                return Ok(Decision::Deny);
+            }
+            let event = ui.wait(sys::after_ms(100))?;
+            if let Some(decision) = prompt.handle(&event) {
+                return Ok(decision);
+            }
+        }
+    }
     fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
         self.refresh();
         self.publish();
@@ -1345,10 +1542,12 @@ fn main(bootstrap: Handle) -> i32 {
         stopping: false,
         b: &b,
         grants,
-        // SAFETY: the bootstrap's handle, which only this uses.
-        services: b
-            .handle("services")
-            .map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
+        // SAFETY: the bootstrap's handle, which only this uses. Run as a service, a later run reuses the same view,
+        // whose request IDs must go on rising past the earlier run's (Client::resumed).
+        services: b.handle("services").map(|h| {
+            let endpoint = unsafe { OwnedHandle::from_raw(h) };
+            if dross_rt::service::Service::from(&b).supervised() { Client::resumed(endpoint) } else { Client::new(endpoint) }
+        }),
         windowd,
         font_bytes,
         tags,
@@ -1359,12 +1558,16 @@ fn main(bootstrap: Handle) -> i32 {
         checked_exits: CheckedExits::default(),
         listed: String::new(),
         hidden: String::new(),
+        service: dross_rt::service::Service::from(&b),
+        retired: Vec::new(),
     };
     desktop.refresh();
     desktop.publish();
     println!("launcher: {} programs", desktop.available.len());
     // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
-    for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
+    // A later run of the service is a shipped launcher taking over: the user's session goes on without `%start`.
+    let first_run = desktop.service.start() == 1;
+    for requested in b.value("start").into_iter().filter(|_| first_run).flat_map(|value| value.split(',')) {
         let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();
         if let Some(entry) = entry && let Err(error) = desktop.start(&entry) {
             println!("launcher: {} didn't start: {error:?}", entry.command);
@@ -1379,6 +1582,7 @@ fn main(bootstrap: Handle) -> i32 {
             Err(_) => break 1,
         }
         desktop.reap();
+        desktop.shell_grants(notify);
         let pressed = desktop.hot_key_pressed();
         desktop.open_tapped();
         if !pressed {

@@ -144,6 +144,19 @@ uses the same PTY implementation as Dropbear. It requires no change to the windo
 protocol or terminal parser. Full desktop session/windowd owns the exclusive
 display/input handoff; a terminal client does not receive those capabilities.
 
+## Kernel log on disk
+
+Where an image has a writable data disk, `logd` (`probe/logd.c`, an init `service`) appends the kernel log to it
+and syncs at most once a second, so a reset loses at most the last second. On hallow (`aarch64/apple/desktop.py
+--writable-files-root`) the directory is `/disk/log`:
+
+* `kernel.log`: this boot, as /dev/kmsg records (`6,SEQ,USEC,-;MESSAGE`).
+* `kernel.1.log`: the previous boot; `kernel.2.log` and `kernel.3.log` the two before it.
+
+After a reset, read the previous boot's log over SSH: `ssh root@ADDRESS cat /disk/log/kernel.1.log`.
+A line `logd: N kernel log records were lost` means the kernel's 1 MiB ring dropped records before logd read
+them. Test: `probe/test-logd-vm.py` (two boots on one disk, AArch64 QEMU under HVF).
+
 ## Implemented semantics and limits
 
 * Copy-on-write private-memory fork with shared open descriptions, shared mappings, child

@@ -1,0 +1,277 @@
+"""The one desktop graph: the init.conf every platform's desktop image runs (desktop/APPS.md).
+
+The desktop is the same everywhere: the broker and its views, the user's files and the programs folder on the data
+disk (fsd), the network (unix-netd), SSH, the session, the launcher and the tray as `service` lines that a shipped
+build replaces on the running machine, and the catalog's apps with their grants. A platform adds only what its
+devices need, from desktop/oscar/platforms/NAME.toml: channels, driver and service lines, and the words its drivers
+add to the graph's lines (a broker rule for a service they register, a grant for the launcher). Optional devices are
+feature groups there, enabled by name.
+
+The Linux side sees the data disk at /disk, so the user's files are /disk/home and the programs folder /disk/oscar
+(with /oscar a link to it) on every platform; /etc/dross-platform says so to tools/ship.py.
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import subprocess
+import tomllib
+
+import app_catalog
+
+PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
+# On the data disk, as fsd serves them: the user's files and the programs folder ship.py writes.
+FILES_ROOT, PROGRAMS_ROOT = '/home', '/oscar'
+# The kernel log of this boot and the three before it (unix/probe/logd.c), on the data disk.
+LOG_ROOT = '/log'
+READY = 'require fsready 60000 7265616479'
+# A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
+LAUNCHER_STOP_MS = 25000
+# Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
+WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
+# drivers: before the disk and network; services: once the disk is ready, before the network is waited for;
+# late: after SSH, before the session; after-session; end: how the session ends.
+LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
+# `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+# The graph's own features, which a platform describes rather than spells out:
+#   gpu: the platform's GPU driver, and a connection to it for the launcher;
+#   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
+#   vulkan-driver: the platform's Vulkan driver module goes to the GPU's clients.
+#   touch: an on-screen keyboard, for a platform whose catalog entry provides `touch` (the platform's [touch] words).
+GRAPH_FEATURES = {'gpu', 'gpu-session', 'vulkan-driver', 'touch'}
+# A platform's [gpu]: `driver` lines (in `driver-slot`, drivers by default; {serve} is every client's `serve` words),
+# `channels`, a client's words (`client`, `channel`, `serve`; {client} is session or launcher), the Vulkan driver
+# module's name, and words for a GPU `session` and `launcher`.
+GPU_KEYS = {'driver', 'driver-slot', 'channels', 'client', 'channel', 'serve', 'vulkan-driver', 'session', 'launcher'}
+
+
+def fonts():
+    """The fonts every image carries, and the launcher's and tray's grants for them (file/NAME from /usr/share/fonts)."""
+    directory = app_catalog.DESKTOP / 'fonts'
+    found = sorted(directory.glob('*.ttf')) + sorted(directory.glob('*.otf')) + sorted((directory / 'cjk').glob('*.otf'))
+    return found, ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in found)
+
+
+# What the browser is given besides its program: read-only assets the launcher hands it, checked against their lengths
+# and hashes. Module name -> (grant, key).
+BROWSER_ASSETS = {'tls-roots.pem': ('asset/tls-roots', 'tls-roots'), 'NotoSans-Regular.ttf': ('font/noto-sans', 'noto-sans'),
+                  'NotoSans-Bold.ttf': ('font/noto-sans-bold', 'noto-sans-bold')}
+
+
+def browser_words(assets):
+    """The launcher's words for the browser's assets, {module name: bytes}."""
+    words = []
+    for name, (role, key) in BROWSER_ASSETS.items():
+        data = assets[name]
+        if not 0 < len(data) <= 1 << 20:
+            raise ValueError(f'{name}: {len(data)} bytes')
+        kind = 'asset' if role.startswith('asset/') else 'font'
+        words.append(f'@module/{name}={role} %{kind}-bytes/{key}={len(data)} %{kind}-sha256/{key}={hashlib.sha256(data).hexdigest()}')
+    return ' '.join(words)
+
+
+def platform_data(name):
+    path = PLATFORMS / f'{name}.toml'
+    if not path.is_file():
+        raise ValueError(f'{name}: no desktop/oscar/platforms/{name}.toml')
+    data = tomllib.loads(path.read_text())
+    unknown = set(data) - {'arch', 'base', 'features', 'writable', 'gpu', 'touch', 'ssh-hostkey'}
+    unknown |= {f'gpu.{key}' for key in set(data.get('gpu', {})) - GPU_KEYS}
+    for group in [data.get('base', {}), *data.get('features', {}).values()]:
+        unknown |= set(group) - KEYS
+    if unknown:
+        raise ValueError(f'{path}: unknown keys {sorted(unknown)}')
+    return data
+
+
+def touch_group(data):
+    """The graph's touch feature: the session's on-screen keyboard and its client size (the platform's [touch])."""
+    touch = data.get('touch', {})
+    return {'channels': ['channel keyboard'],
+            'session': joined('@keyboard=client/keyboard %mobile=1', touch.get('session', '')),
+            'after-session': [joined('native oscar-keyboard @keyboard=window', touch.get('keyboard', ''))]}
+
+
+def gpu_group(data, features, values):
+    """The graph's GPU feature as a group: the platform's driver and a connection to it for each client."""
+    gpu = data.get('gpu')
+    if not gpu or 'gpu' not in features:
+        if features & (GRAPH_FEATURES - {'touch'}):
+            raise ValueError(f'{sorted(features & GRAPH_FEATURES)} need the platform\'s [gpu]')
+        return {}
+    clients = ['launcher', *(['session'] if 'gpu-session' in features else [])]
+    module = gpu.get('vulkan-driver') if 'vulkan-driver' in features else None
+    serve = ' '.join(gpu['serve'].format(client=c) for c in clients) if gpu.get('serve') else ''
+    driver = [line.format(serve=serve, **values) for line in gpu.get('driver', [])]
+    group = {'channels': [*gpu.get('channels', []), *([gpu['channel'].format(client=c) for c in clients] if gpu.get('channel') else [])],
+             gpu.get('driver-slot', 'drivers'): driver,
+             'launcher': joined(gpu['client'].format(client='launcher'), gpu.get('launcher', ''),
+                                f'@module/{module}=vulkan-driver %vulkan-driver={module}' if module else '')}
+    if 'gpu-session' in features:
+        group['session'] = joined('@module/oscar-windowd-gpu=module/oscar-windowd-gpu', gpu['client'].format(client='session'),
+                                  gpu.get('session', ''), f'@module/{module}=vulkan-driver' if module else '')
+    # Braces are the platform's own words here, already filled.
+    return {key: [line.replace('{', '{{').replace('}', '}}') for line in value] if isinstance(value, list)
+            else value.replace('{', '{{').replace('}', '}}') for key, value in group.items()}
+
+
+def groups(data, features, values=None):
+    """The base group, the graph's GPU feature and the enabled feature groups, with those they require, in the order
+    the file lists them."""
+    features = set(features)
+    gpu = gpu_group(data, features & GRAPH_FEATURES, values or {})
+    touch = touch_group(data) if 'touch' in features else None
+    features -= GRAPH_FEATURES
+    available = data.get('features', {})
+    enabled, pending = set(), list(features)
+    while pending:
+        name = pending.pop()
+        if name not in available:
+            raise ValueError(f'no such feature: {name}')
+        if name not in enabled:
+            enabled.add(name)
+            pending += available[name].get('requires', [])
+    return ([data.get('base', {}), *([gpu] if gpu else []), *([touch] if touch else [])]
+            + [group for name, group in available.items() if name in enabled])
+
+
+def program(line):
+    """The program a line starts, by name: `native /usr/lib/dross/modules/apple-smc ...` is apple-smc."""
+    words = line.split()
+    if len(words) < 2 or words[0] not in ('native', 'native-check', 'service', 'start', 'check'):
+        return None
+    return words[1].rsplit('/', 1)[-1]
+
+
+def added(conf, selected, values):
+    """Each group's `add.PROGRAM` words, on the line that starts PROGRAM; one such line must exist."""
+    for group in selected:
+        for name, more in group.get('add', {}).items():
+            matches = [i for i, line in enumerate(conf) if program(line) == name]
+            if len(matches) != 1:
+                raise ValueError(f'add.{name}: {len(matches)} lines start it')
+            conf[matches[0]] += ' ' + more.format(**values)
+    return conf
+
+
+def words(selected, key, values):
+    return ' '.join(group[key].format(**values) for group in selected if group.get(key))
+
+
+def lines(selected, key, values):
+    """A group's lines for `key`; a line that is only `{NAME}` takes NAME's lines from `values` (a list)."""
+    out = []
+    for group in selected:
+        for line in group.get(key, []):
+            name = line[1:-1] if line.startswith('{') and line.endswith('}') and line.count('{') == 1 else None
+            out += [part.rstrip() for part in values[name]] if name and isinstance(values.get(name), list) else [line.format(**values).rstrip()]
+    return out
+
+
+def overriding(line):
+    """A line whose later `%KEY=` words replace earlier ones with the same key: a platform's own value wins."""
+    words, keys = line.split(), {}
+    for i, word in enumerate(words):
+        if word.startswith('%') and '=' in word:
+            keys[word.split('=', 1)[0]] = i
+    return ' '.join(w for i, w in enumerate(words) if not (w.startswith('%') and '=' in w and keys[w.split('=', 1)[0]] != i))
+
+
+def joined(*parts):
+    return ' '.join(part for part in parts if part)
+
+
+def unix_tools(arch, out):
+    """The desktop's own Linux programs every image's root carries, built for `arch`: {path in the root: file}."""
+    root = app_catalog.DESKTOP.parent
+    tools = {}
+    for tool in ['logd']:
+        target = Path(out) / tool
+        subprocess.run([str(root / 'unix/cc'), '-O2', '-static', str(root / f'unix/probe/{tool}.c'), '-o', str(target)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH=arch), check=True)
+        tools[f'usr/bin/{tool}'] = target
+    return tools
+
+
+def source_time(sha):
+    """The commit time (seconds) of the image's source, which init and the launcher compare with a shipped build's
+    (ship.py's NAME.source): a shipped build older than the image is retired. None where git can't tell."""
+    result = subprocess.run(['git', 'show', '-s', '--format=%ct', sha], cwd=app_catalog.DESKTOP.parent,
+                            capture_output=True, text=True)
+    return int(result.stdout) if result.returncode == 0 and result.stdout.strip().isdigit() else None
+
+
+def record(name, inputs=(), features=(), data=None):
+    """/etc/dross-platform: what tools/ship.py needs to know of a machine, from the machine."""
+    files, programs = FILES_ROOT, PROGRAMS_ROOT
+    return (json.dumps({'platform': name, 'inputs': sorted(inputs), 'features': sorted(features),
+                        'files': '/disk' + files, 'programs': '/disk' + programs}, indent=2) + '\n').encode()
+
+
+def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
+              launcher_extra='', catalog=None, grant_prefix='@module/'):
+    """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
+    platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
+    checked assets)."""
+    data = platform_data(name)
+    values = dict(values or {})
+    # A touch screen gets the on-screen keyboard (the catalog's `touch` capability).
+    features = set(features) | ({'touch'} if 'touch' in app_catalog.load()['platforms'][catalog or name].get('provides', []) else set())
+    selected = groups(data, features, values)
+    shipped = app_catalog.platform(catalog or name, inputs)
+    files, programs = FILES_ROOT, PROGRAMS_ROOT
+    version = app_catalog.protocol_version()
+    # A shipped launcher, tray, program or app list older than this image's source gives way to the image's own.
+    when = source_time(source_sha)
+    image_time = f'%image-time={when}' if when else ''
+    unlisted = {e.program for e in shipped.entries if not e.listed}
+    apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
+    tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
+    writable = ' %writable=1' if data.get('writable', True) else ''
+    key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
+    conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
+            'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
+            'mount root /disk', 'netservice netservice',
+            joined('broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop', f'%rules/desktop={rules}',
+                   f'@trayview=view/tray %rules/tray={tray_rules}', words(selected, 'broker', values)),
+            *lines(selected, 'drivers', values),
+            overriding(joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
+                              f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
+                              words(selected, 'fsd', values)) + writable),
+            joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
+                   words(selected, 'netd', values)),
+            READY,
+            # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
+            f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
+            # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
+            *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
+            *lines(selected, 'services', values),
+            'require netready 30000 7265616479',
+            # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
+            # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
+            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
+            f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}']
+    if tailscale:
+        conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
+                 'start /bin/busybox sh /etc/tailscale.sh']
+    conf += lines(selected, 'late', values)
+    conf += [
+        joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',
+               '@tray=tray %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format',
+               words(selected, 'session', values)),
+        # A build shipped to /oscar/bin/VERSION/oscar-launcher replaces this one on the running machine.
+        overriding(joined(f'service oscar-launcher %shipped=/oscar/bin/{version}/oscar-launcher %stop-ms={LAUNCHER_STOP_MS}', image_time,
+               # A shell's `open NAME`, and a Linux program that opens /dev/microphone, ask the session here; init
+               # gives unixd the other end.
+               '@launch=windowd @services=services @unix-grants=shell-grants', apps, fonts, shipped.launcher_grants(grant_prefix), shipped.launcher_values(),
+               f'%start={start}', '%proxy=127.0.0.1:1055' if tailscale else '', f'%source-path=/disk{files}',
+               '%epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake', words(selected, 'launcher', values),
+               launcher_extra)),
+        joined(f'service oscar-tray %shipped=/oscar/bin/{version}/oscar-tray', image_time, '@tray=tray @trayview=services', fonts,
+               words(selected, 'tray', values)),
+        *lines(selected, 'after-session', values),
+        f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={source_sha}', 'check /bin/busybox 0 uname -m',
+        *lines(selected, 'end', values)]
+    return '\n'.join(added(conf, selected, values)) + '\n'

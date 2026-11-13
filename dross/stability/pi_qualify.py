@@ -109,8 +109,8 @@ def qualify(native_ssh_argv,out,source,target,ticket):
     (out/'native-source.log').write_bytes(result.stdout)
     token=uuid.uuid4().hex;base='/tmp/dross-pi-'+token;files=fixture()
     files['env.cjs']=("const a=require('node:assert/strict');a.equal(process.env.HOME,'/root');"
-        "a.equal(process.env.PI_CODING_AGENT_DIR,'/data/home/.pi/agent');"
-        "a.equal(process.env.WEBB3_STATE_DIR,'/data/home/.local/state/webb3');"
+        "a.equal(process.env.PI_CODING_AGENT_DIR,'/disk/home/.pi/agent');"
+        "a.equal(process.env.WEBB3_STATE_DIR,'/disk/home/.local/state/webb3');"
         "console.log('DROSS-PI-DEFAULT-ENV PASS');\n").encode()
     stream=io.BytesIO()
     with tarfile.open(fileobj=stream,mode='w') as archive:
@@ -143,7 +143,7 @@ def qualify(native_ssh_argv,out,source,target,ticket):
         (out/'entrypoints.log').write_bytes(b'\n'.join(version_logs))
         result.check_returncode();version_results[label]=result
     if (b'DROSS-PI-DEFAULT-ENV PASS' not in version_results['pi'].stdout or b'1.3.0' not in version_results['pi'].stdout or
-        b'/data/home/.pi/agent' not in version_results['daemon'].stderr or b'/data/home/.local/state/webb3' not in version_results['daemon'].stderr):
+        b'/disk/home/.pi/agent' not in version_results['daemon'].stderr or b'/disk/home/.local/state/webb3' not in version_results['daemon'].stderr):
         raise RuntimeError('native Pi/daemon default state directories differ')
     lease(target,ticket)
     command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',

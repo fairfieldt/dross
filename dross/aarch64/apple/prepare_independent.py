@@ -45,7 +45,7 @@ def configuration(base,fonts,apps):
         if line.startswith('broker '):line+=' @bootstate=view/bootstate %rules/bootstate=files:files'
         if line.startswith('native apple-smc '):line+=' @smcpower=power @smcsystem=restart'
         if line.startswith('native fsd '):
-            if f'%uuid={UUID}' not in line or '%partition=2' not in line or '%files-root=/dross-m2/home' not in line:raise ValueError('external filesystem identity changed')
+            if f'%uuid={UUID}' not in line or '%partition=2' not in line or '%files-root=/home' not in line:raise ValueError('external filesystem identity changed')
             line+=' %writable=1'
         lines.append(line)
         if line.startswith('require smcready '):
@@ -56,7 +56,7 @@ def configuration(base,fonts,apps):
     fonts=' '.join('@/usr/share/fonts/'+name+'=file/'+name for name in fonts)
     lines.extend([
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format %scale=2',
-        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/dross-m2/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe @powermenu=power-menu',
+        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe @powermenu=power-menu',
         # SSH after the desktop: the wait is bounded and non-fatal without Ethernet. The
         # host key is created on first use (-R) under /etc/dropbear, which points at the
         # external disk outside the Files root, so it persists across boots and updates.
@@ -119,7 +119,7 @@ def main():
     modules,conf=relocate(modules,conf);modules['init.conf']=conf.encode()
     out.mkdir(parents=True);(out/'desktop.bundle').write_bytes(encode(modules.items()));shutil.copyfile(kernel,out/'kernel.Image');(out/'init.conf').write_text(conf)
     record={'source':source,'dirty':False,'root_union':'14985a81b3d968576b61f4406f8b08f2749a3604','board':'apple,j413','application_count':11,'module_count':len(modules),
-            'filesystem_uuid':UUID,'filesystem_root':'/dross-m2/home','filesystem_writable':True,
+            'filesystem_uuid':UUID,'filesystem_root':'/home','filesystem_writable':True,
             'inputs':PINS,'executables':builds,'root_services':relocated_manifest,
             'data_provenance':'Byte-exact accepted rootfs/trackpad donor receipts, current tracked fonts/dictionary/CAs. Embedded hosted root utilities retain their accepted generation; production unixd loader compatibility checked on CPU, no rebuilt-utility claim.',
             'clock':'Requires native target RTC counter/offset; no host/bundled epoch or entropy',

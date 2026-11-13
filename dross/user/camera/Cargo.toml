@@ -1,0 +1,27 @@
+[package]
+name = "oscar-camera"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Camera service protocol, client and server"
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "camera-fake"
+path = "src/bin/camera-fake.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "camera-check"
+path = "src/bin/camera-check.rs"
+required-features = ["native"]
+test = false
+bench = false

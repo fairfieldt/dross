@@ -4,7 +4,7 @@
 The machine's architecture chooses the build: the same program table for x86_64 and AArch64 machines. A phone is reached
 at its USB network's IPv6 link-local address, with the Mac's interface after a percent sign, as --host or OSCAR_HOST:
 fe80::64:72ff:fe6f:7373%en7 (dross/phone/usb_host.py names the interface)."""
-import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
+import argparse, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 import app_catalog
@@ -169,8 +169,18 @@ def built(name, build, directory, *, env=None):
         return Path(stripped.name).read_bytes()
 
 
-def put(host, path, content, keep=False, mode=None):
-    """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
+def source_record():
+    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
+    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
+    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
+    dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
+    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+
+
+def put(host, path, content, keep=False, mode=None, record=False):
+    """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same.
+    `record`: write what it was built from beside it (NAME.source), kept and rolled back with it."""
     digest = hashlib.sha256(content).hexdigest()
     # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
     # the launcher reads the file it names.
@@ -181,6 +191,9 @@ def put(host, path, content, keep=False, mode=None):
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
     if there and there[0] == digest:
+        if record:
+            # The same bytes, perhaps from a newer commit: the record says so, so a newer image doesn't retire it.
+            remote(host, f'cat > {path}.source.new && mv {path}.source.new {path}.source && sync', input=source_record())
         return False
     remote(host, f'mkdir -p {folder} && cat > {new}', input=content)
     arrived = remote(host, f'sha256sum {new}', capture_output=True, text=True).stdout.split()[0]
@@ -188,18 +201,23 @@ def put(host, path, content, keep=False, mode=None):
         remote(host, f'rm -f {new}')
         sys.exit(f'the copy of {path} on {host} differs: {arrived}, not {digest}')
     keeping = f'{{ ! test -e {path} || ln -f {path} {previous}; }} && ' if keep else ''
+    if keep and record:
+        keeping += f'{{ ! test -e {path}.source || ln -f {path}.source {path}.source.prev; }} && '
     chmod = f'chmod {mode} {new} && ' if mode else ''
-    remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
+    if record:
+        remote(host, f'cat > {path}.source.new', input=source_record())
+    # The record goes first: init and the launcher judge a new file by the record beside it.
+    remote(host, f'{chmod}sync && {keeping}' + (f'mv {path}.source.new {path}.source && ' if record else '') + f'mv {new} {path} && sync')
     return True
 
 
 def user_files(host):
     """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
-    for path in ['/disk/dross-m2/home', '/disk/home']:
+    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
+    for path in ['/disk/home', '/disk/dross-m2/home']:
         if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
             return path
-    sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
+    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
 
 
 def ship_data(host, app, directory):
@@ -283,7 +301,8 @@ def ship_launcher_for_apps(host):
     fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
     if not any(',' in words[4] for words in fields):
         return False
-    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True)
+    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True,
+               record=True)
 
 
 def gpud_client():
@@ -329,7 +348,7 @@ def ship_system(host, machine):
         sys.exit(f'missing: {" ".join(missing)}')
     changed = 0
     for name, (build, directory) in {**CORE, **PROGRAMS}.items():
-        changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True)
+        changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True, record=True)
     changed += put(host, '/oscar/bin/gpud', (dross / 'target/linux/gpud').read_bytes(), keep=True)
     changed += put(host, '/usr/lib/libgpud-new.so', gpud_client(), keep=True)
     for font in FONTS:
@@ -337,7 +356,7 @@ def ship_system(host, machine):
     for name, path in DATA.items():
         changed += put(host, f'/oscar/data/{name}', path.read_bytes())
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
-    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
+    changed += put(host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
     for name, content in tailscale_binaries():
         changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
@@ -415,11 +434,28 @@ def ship_tools(host):
     return len(listed.splitlines())
 
 
+def ship_net_tools(host):
+    """The catalog's command-line tools for the machine's platform, as its image carries them (curl, iperf3, the
+    network applets, sftp-server for scp), built for its architecture. A root that has trusted roots keeps its own."""
+    files, links = app_catalog.tool_root(PLATFORM)
+    bundle = 'etc/ssl/certs/ca-certificates.crt'
+    if bundle in files and remote(host, f'test -s /{bundle} && echo yes || true', capture_output=True,
+                                  text=True).stdout.strip() == 'yes':
+        del files[bundle]
+    for place, (data, mode) in sorted(files.items()):
+        changed = put(host, f'/{place}', data, keep=place.startswith('usr/'), mode=f'{mode:o}')
+        print(f'/{place}: {"shipped" if changed else "already there"}')
+    if links:
+        remote(host, ' && '.join(f'ln -sf {target} /{place}' for place, target in sorted(links.items())))
+        print('links: ' + ', '.join(f'/{place}' for place in sorted(links)))
+
+
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
+    parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
                         "(a phone image's own: its phone-client file)")
     what = parser.add_mutually_exclusive_group()
@@ -432,6 +468,9 @@ def main():
                         "an AArch64 machine, indite for an x86_64 one; `phone` for a phone)")
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
+    what.add_argument('--net-tools', action='store_true',
+                      help="the catalog's command-line tools for the machine's platform (curl, iperf3, ping, nslookup, "
+                           "traceroute, sftp-server for scp)")
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
@@ -445,8 +484,10 @@ def main():
         parser.error('set OSCAR_HOST or use --host')
     if args.key:
         ssh_options.extend(['-i', str(args.key.resolve()), '-o', 'IdentitiesOnly=yes'])
-    if not (args.program or args.apps or args.system or args.tools or args.restart or args.data):
-        parser.error('name a program, or use --apps, --system, --tools, --restart or --data')
+    if args.port:
+        ssh_options.extend(['-p', str(args.port)])
+    if not (args.program or args.apps or args.system or args.tools or args.net_tools or args.restart or args.data):
+        parser.error('name a program, or use --apps, --system, --tools, --net-tools, --restart or --data')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
@@ -455,6 +496,14 @@ def main():
     if machine not in ARCHITECTURES:
         sys.exit(f'{args.host} is {machine}: no program table for it')
     use_architecture(ARCHITECTURES[machine])
+    # What the machine says it is (/etc/dross-platform, written by the one desktop graph): its platform and inputs.
+    record = remote(args.host, 'cat /etc/dross-platform 2>/dev/null || true', capture_output=True, text=True).stdout
+    # A machine from the one desktop graph runs the launcher and the tray as services: a shipped build replaces them.
+    replaced = 'It replaces the running one within a few seconds; open apps close.' if record.strip() else 'Reboot to use it.'
+    if record.strip() and not args.platform:
+        known = json.loads(record)
+        PLATFORM = known['platform']
+        WITH.update(known.get('inputs', []) or INPUTS.get(PLATFORM, set()))
     if args.platform:
         if app_catalog.load()['platforms'][args.platform]['arch'] != ARCHITECTURES[machine]:
             sys.exit(f'{args.host} is {machine}, and {args.platform} is not')
@@ -465,6 +514,9 @@ def main():
     if (args.system or args.tools) and ARCHITECTURES[machine] != 'x86_64':
         sys.exit('--system and --tools ship the Mac Pro\'s desktop (its GPU server, boot lines and x86_64 tools); '
                  'ship programs to this machine one at a time')
+    if args.net_tools:
+        ship_net_tools(args.host)
+        return
     if args.system:
         ship_system(args.host, args.system)
         return
@@ -479,25 +531,26 @@ def main():
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)
-        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())))
+        put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
-            print('A new launcher went with it, as the list needs one. Reboot to use it.')
+            print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = ('Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:
-        remote(args.host, f'test -e {previous} && mv {previous} {path} && sync')
+        remote(args.host, f'test -e {previous} && mv {previous} {path} && '
+                          f'{{ ! test -e {path}.source.prev || mv {path}.source.prev {path}.source; }} && sync')
         print(f'{args.program} rolled back. {after}')
     elif args.remove:
-        remote(args.host, f'rm -f {path} {previous} && sync')
+        remote(args.host, f'rm -f {path} {previous} {path}.source {path}.source.prev && sync')
         print(f'{args.program} removed. {after}')
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
-        put(args.host, path, content, keep=True)
+        put(args.host, path, content, keep=True, record=True)
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
 
 

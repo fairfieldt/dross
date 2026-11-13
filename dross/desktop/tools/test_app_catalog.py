@@ -31,12 +31,35 @@ def bundle(modules):
     return data.getvalue()
 
 
-def image(name, inputs=(), launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps'):
+RECEIVES = ['native fsd @disk=block %files-root=/home %programs-root=/oscar',
+            'broker @services=view/desktop %rules/desktop=programs:files,files:files',
+            'start /usr/sbin/dropbear -F -s -p 22 -r /tmp/hostkey']
+
+
+def root(names, links=None):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w') as tar:
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = tarfile.SYMTYPE, target
+            tar.addfile(info)
+        for name in names:
+            info = tarfile.TarInfo(name)
+            if name == 'oscar':
+                info.type, info.linkname = tarfile.SYMTYPE, '/disk/oscar'
+            tar.addfile(info, io.BytesIO(b''))
+    return data.getvalue()
+
+
+def image(name, inputs=(), launcher='service oscar-launcher %shipped=/oscar/bin/3/oscar-launcher @launch=windowd @module/apps.conf=apps'):
     shipped = app_catalog.platform(name, inputs)
     modules = {program: b'\x7fELF fixture' for program in shipped.programs}
+    places = app_catalog.tool_places(name)
+    modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform', *[p for p, target in places.items() if target is None]],
+                                 {p: target for p, target in places.items() if target})
     modules.update({module: path.read_bytes() for module, path in shipped.grant_files.items()})
     modules.update({'oscar-launcher': b'\x7fELF launcher', 'apps.conf': app_catalog.apps_conf(name, inputs),
-                    'init.conf': f'{launcher} %start=terminal\n'.encode()})
+                    'init.conf': '\n'.join([*RECEIVES, f'{launcher} %start=terminal']).encode() + b'\n'})
     return modules
 
 
@@ -183,9 +206,10 @@ class NoBuilderKeepsItsOwnList(unittest.TestCase):
         self.assertIn('--bin', table['oscar-webb3'][0])
         self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
         self.assertIn('oscar-python', unbuilt)
-        self.assertNotIn('oscar-quake', table)
+        # Native Quake, one binary per architecture: ship.py runs its build script told the architecture.
+        self.assertEqual(table['oscar-quake'][0][1:], ('--arch', 'aarch64'))
         x86, _ = app_catalog.ship_programs('x86_64')
-        self.assertIn('oscar-quake', x86)
+        self.assertEqual(x86['oscar-quake'][0][1:], ('--arch', 'x86_64'))
         self.assertNotIn('oscar-quakegl', x86)
 
     def test_phone_images_carry_native_apps_and_the_list(self):
@@ -253,7 +277,7 @@ class Data(unittest.TestCase):
         catalog['apps']['quake']['reach'] = ['audio', 'folder']
         self.assertEqual(app_catalog.validate(catalog), [])
         line = app_catalog.apps_conf('deck', catalog=catalog).decode()
-        self.assertIn('quake oscar-quake linux 960x600 audio,folder:Quake Quake\n', line)
+        self.assertIn('quake oscar-quake native 960x600 audio,folder:Quake Quake\n', line)
         catalog['apps']['quake']['reach'] = ['files', 'folder']
         self.assertTrue(app_catalog.validate(catalog))
 
@@ -281,12 +305,92 @@ class Grants(unittest.TestCase):
         modules = image('deck')
         data = modules.pop('lichess-ca')
         root = io.BytesIO()
-        with tarfile.open(fileobj=root, mode='w') as tar:
+        with tarfile.open(fileobj=root, mode='w') as tar, tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as base:
+            for member in base:
+                tar.addfile(member, base.extractfile(member) if member.isfile() else None)
             info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
         modules['rootfs.tar'] = root.getvalue()
         self.assertEqual(app_catalog.check('deck', modules), [])
+
+
+class Ship(unittest.TestCase):
+    def test_image_takes_ship_py(self):
+        self.assertEqual(app_catalog.ship_problems(image('aarch64')), [])
+
+    def test_each_missing_piece_is_named(self):
+        for drop, problem in [(0, 'programs folder'), (1, '`programs` rule'), (2, 'SSH')]:
+            modules = image('aarch64')
+            lines = modules['init.conf'].decode().splitlines()
+            del lines[drop]
+            modules['init.conf'] = '\n'.join(lines).encode()
+            self.assertTrue(any(problem in p for p in app_catalog.check('aarch64', modules)), (problem, app_catalog.check('aarch64', modules)))
+        modules = image('aarch64', launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps')
+        self.assertIn('ship.py: the launcher is not a service with a %shipped build', app_catalog.check('aarch64', modules))
+        modules = image('aarch64')
+        modules['rootfs.tar'] = root(['etc/dross-platform'])
+        self.assertIn('ship.py: the root has no /oscar', app_catalog.check('aarch64', modules))
+
+    def test_virt_graph_takes_ship_py(self):
+        import desktop_graph
+        conf = desktop_graph.init_conf('aarch64', source_sha='a' * 40, fonts='@/f=file/f')
+        modules = image('aarch64')
+        modules['init.conf'] = conf.encode()
+        self.assertEqual(app_catalog.ship_problems(modules), [])
+        self.assertEqual(app_catalog.check('aarch64', modules), [])
+
+
+    def test_graph_keeps_the_kernel_log_once_the_disk_is_ready(self):
+        import desktop_graph
+        sys.path.insert(0, str(app_catalog.DESKTOP.parent / 'user/init/tools'))
+        import init_conf_check
+        conf = desktop_graph.init_conf('aarch64', source_sha='a' * 40, fonts='@/f=file/f')
+        lines = conf.splitlines()
+        logd = lines.index('service /usr/bin/logd %unix=1 /disk/log')
+        self.assertFalse([line for line in lines if '%link=' in line])
+        self.assertLess(lines.index(desktop_graph.READY), logd)
+        self.assertEqual([e for e in init_conf_check.check(conf) if 'logd' in e], [])
+
+
+    def test_the_launcher_reads_every_reach_word(self):
+        # A word apps.conf names that the launcher's parser doesn't know drops the app from the list without a word.
+        import re
+        source = (app_catalog.DESKTOP / 'launcher/src/lib.rs').read_text()
+        known = set(re.findall(r'"([a-z]+)" => Reach::', source)) | {'folder'}
+        self.assertEqual(set(app_catalog.REACH) - known, set())
+
+
+    def test_a_linux_root_carries_the_catalogs_tools(self):
+        self.assertIn('usr/bin/curl', app_catalog.tool_places('deck'))
+        self.assertEqual(app_catalog.tool_places('aarch64')['usr/bin/ping'], 'netbox')
+        self.assertEqual(app_catalog.tool_places('phone'), {})
+        modules = image('aarch64')
+        modules['rootfs.tar'] = root(['oscar', 'etc/dross-platform'])
+        self.assertIn('the root lacks the tool /usr/bin/curl', app_catalog.check('aarch64', modules))
+        self.assertIn('the root lacks the tool /usr/bin/ping (a link to netbox)', app_catalog.check('aarch64', modules))
+
+    def test_tools_are_built_for_the_platforms_architecture_and_added_to_a_root(self):
+        import tempfile
+        ran = []
+        catalog = app_catalog.load()
+        with tempfile.TemporaryDirectory() as out:
+            tool = dict(catalog['tools']['nettools'], out=out)
+            catalog = dict(catalog, tools={'nettools': tool})
+            for built in tool['files']:
+                path = Path(out) / built.format(arch='riscv64')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'\x7fELF tool' if '/bin/' in built else b'roots')
+            files, links = app_catalog.tool_root('five', run=lambda command, **_: ran.append(command), catalog=catalog)
+        self.assertEqual(ran[0][-2:], ['--arch', 'riscv64'])
+        self.assertEqual(files['usr/bin/curl'], (b'\x7fELF tool', 0o755))
+        self.assertEqual(files['etc/ssl/certs/ca-certificates.crt'], (b'roots', 0o644))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as archive:
+            app_catalog.add_tools(archive, 'five', (files, links))
+        with tarfile.open(fileobj=io.BytesIO(data.getvalue())) as archive:
+            self.assertEqual(archive.getmember('usr/bin/ping').linkname, 'netbox')
+            self.assertEqual(archive.getmember('usr/libexec/sftp-server').mode, 0o755)
 
 
 class LogCheck(unittest.TestCase):

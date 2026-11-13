@@ -70,7 +70,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=N
             project = '' if (tree / 'src/Cargo.toml').exists() else '/dross' if (tree / 'src/dross/Cargo.toml').exists() else None
             if project is not None:
                 config.parent.mkdir(parents=True, exist_ok=True)
-                config.write_text(f'rundir = "/data/src{project}"\n')
+                config.write_text(f'rundir = "/disk/src{project}"\n')
         for command in [['init', '-q'], ['add', '.'],
                         ['-c', 'user.name=Dross source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'Packaged source']]:
             subprocess.run(['git', '-C', tree / 'src', *command], check=True)

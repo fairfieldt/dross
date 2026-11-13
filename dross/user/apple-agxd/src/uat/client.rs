@@ -406,6 +406,41 @@ impl Clients {
             kernel_quarantined: false,
         }
     }
+    /// Whether this ledger can go to the next run (RESTART.md, stop step 4a): every VM retired and unused,
+    /// nothing bound, in use, being retired or released, no unmap pending or quarantined, identity certain.
+    pub(super) fn settled(&self) -> bool {
+        self.vms.iter().all(|vm| {
+            vm.phase == VmPhase::Retired && !vm.root_visible && vm.uses.is_empty() && vm.unmap.is_none()
+        }) && self.backings.iter().all(|backing| backing.released && !backing.uncertain)
+            && self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain)
+            && self.retirements.iter().all(Option::is_none)
+            && self.owner_uses.is_empty()
+            && self.timestamp_unmap.is_none() && !self.timestamp_quarantined
+            && self.kernel_unmap.is_none() && !self.kernel_quarantined
+            && !self.identity_uncertain
+    }
+    /// A settled ledger for the next run: what it must not repeat. Ids come from `next`, so no retired VM's
+    /// generation or receipt is issued again; firmware timestamp addresses come from the arena's cursor.
+    /// Retired rows, released backings, receipts and free VA extents stay behind: the next run does not
+    /// reuse those ranges, and orphans and table pages stay pinned by the kernel and among the blocks.
+    pub(super) fn export(&self, out: &mut Writer) -> Result<(), Error> {
+        if !self.settled() {
+            return Err(Error::Busy);
+        }
+        out.u64(self.next).u64(self.timestamp.next).u64(self.timestamp.end);
+        Ok(())
+    }
+    pub(super) fn adopt(from: &mut Reader) -> Result<Self, Error> {
+        let mut clients = Self::new();
+        let field = |value: Option<u64>| value.ok_or(Error::InvalidArgs);
+        let (next, timestamp, end) = (field(from.u64())?, field(from.u64())?, field(from.u64())?);
+        if next == 0 || end != TIMESTAMP_END || !(TIMESTAMP_BASE..=TIMESTAMP_END).contains(&timestamp) {
+            return Err(Error::InvalidArgs);
+        }
+        clients.next = next;
+        clients.timestamp.next = timestamp;
+        Ok(clients)
+    }
     fn nonce(&mut self) -> Result<u64, Error> {
         let value = self.next;
         self.next = value.checked_add(1).ok_or(Error::NoResources)?;

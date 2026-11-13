@@ -28,7 +28,7 @@ reboot
 def configure(**options):
     return desktop.configuration(BASE, ipaddress.IPv4Interface('192.168.0.206/24'),
                                  ipaddress.IPv4Address('192.168.0.1'), ipaddress.IPv4Address('192.168.0.1'),
-                                 'terminal,browser', '/dross-m2/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
+                                 'terminal,browser', '/home', '5427c868-97ce-40d8-8ada-0cab94b35735', **options)
 
 
 def line(text, prefix):
@@ -39,14 +39,14 @@ def line(text, prefix):
 class Browser(unittest.TestCase):
     def test_agx_owner_and_grant(self):
         text = configure(agx=True, browser_url='https://example.com/')
-        launcher = line(text, 'native oscar-launcher ')
+        launcher = line(text, 'service oscar-launcher ')
         self.assertIn(' @+agx=gpu', launcher)
         self.assertIn(' %browser-url=https://example.com/', launcher)
         self.assertIn('%start=terminal,browser', launcher)
         self.assertNotIn('gpu-software', launcher)
         self.assertNotIn('%proxy=', launcher)
-        self.assertEqual(text.count('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve'), 1)
-        self.assertLess(text.index('native apple-agxd '), text.index('native oscar-session '))
+        self.assertEqual(text.count('service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve'), 1)
+        self.assertLess(text.index('service apple-agxd '), text.index('native oscar-session '))
         self.assertIn('channel agx\n', text)
         self.assertLess(text.index('check /bin/busybox 0 sleep 10'), text.index('native oscar-session '))
         self.assertIn('\nreboot powersystem\n', text)

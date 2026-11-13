@@ -88,6 +88,11 @@ fn main(boot: Handle) -> i32 {
     // gives powerd that channel (`@unix-power=power-menu/unix`): unixd holds the other end as `power-request`.
     let unix_power = (b.handle("module/unixd").is_some() && conf.contains("@unix-power="))
         .then(|| sys::channel_create().expect("unix power request channel"));
+    // A Linux program that opens a reach's device node (`/dev/microphone`) asks the user's session through
+    // `unix-grants`, when init.conf gives the launcher that channel (`@unix-grants=shell-grants`): unixd holds
+    // the other end as `grant-request` (dross_rt::shell_grant).
+    let unix_grants = (b.handle("module/unixd").is_some() && conf.contains("@unix-grants="))
+        .then(|| sys::channel_create().expect("unix grant request channel"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -104,6 +109,9 @@ fn main(boot: Handle) -> i32 {
         if let Some((_, theirs)) = unix_power {
             seed = seed.handle("power-request", theirs);
         }
+        if let Some((_, theirs)) = unix_grants {
+            seed = seed.handle("grant-request", theirs);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
@@ -118,6 +126,9 @@ fn main(boot: Handle) -> i32 {
     let mut channels: Channels = alloc::vec::Vec::new();
     if let Some((ours, _)) = unix_power {
         channels.push(("unix-power", alloc::vec![ours]));
+    }
+    if let Some((ours, _)) = unix_grants {
+        channels.push(("unix-grants", alloc::vec![ours]));
     }
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -468,6 +479,30 @@ fn drain_graphics() -> bool {
             println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
             return false;
         }
+        // Before a platform reset an owner that can't prove its drain doesn't hold the machine up: the reset
+        // stops its DMA with everything else. Without one, its custody is kept until reset, as before.
+        let mut undrained = false;
+        // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
+        // it ends its programs, waits for them, and exits 0. It is not started again.
+        if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
+            && let Some((process, stop)) = service::halt("oscar-launcher")
+        {
+            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let status = sys::process_wait(process, sys::after_ms(40_000));
+            let _ = sys::close(stop);
+            let _ = sys::close(process);
+            if status != Ok(0) {
+                if platform_reset {
+                    println!("graphics shutdown: the oscar-launcher service did not exit normally after stop ({status:?}); the platform reset stops it");
+                    undrained = true;
+                } else {
+                    println!("graphics shutdown: the oscar-launcher service did not exit normally after stop ({status:?}); custody retained");
+                    return false;
+                }
+            } else {
+                println!("graphics shutdown: the oscar-launcher service stopped its programs and exited");
+            }
+        }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
@@ -492,6 +527,11 @@ fn drain_graphics() -> bool {
                 };
                 let status = sys::process_wait(*process, sys::after_ms(5000));
                 if !acknowledged || status != Ok(0) {
+                    if platform_reset {
+                        println!("graphics shutdown: {name} did not prove checked drain and normal exit; the platform reset stops it");
+                        undrained = true;
+                        continue;
+                    }
                     println!("graphics shutdown: {name} did not prove checked drain and normal exit; custody retained");
                     return false;
                 }
@@ -504,7 +544,9 @@ fn drain_graphics() -> bool {
                 *control = Handle(0);
             }
         }
-        println!("graphics shutdown: native applications, display and GPU drained");
+        if !undrained {
+            println!("graphics shutdown: native applications, display and GPU drained");
+        }
         true
     })
 }
@@ -589,7 +631,7 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
     started
 }
 
-/// A `service` line: a native program init starts again whenever it exits (service.rs).
+/// A `service` line: a native program, or with `%unix=1` a Unix one, init starts again whenever it exits (service.rs).
 /// `pci`: its pcid connection, which init keeps so the runs share it, and releases between them (service.rs).
 fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let mut args = take_ends(b, channels, &words[1..]);
@@ -605,6 +647,11 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
     let stop_ms = args.values.iter().position(|(key, _)| key == "stop-ms").map(|at| args.values.remove(at).1)
         .and_then(|ms| ms.parse::<u64>().ok()).map_or(service::STOP_MS, |ms| ms.clamp(1, service::MAX_STOP_MS));
     let cpu = args.values.iter().find(|(key, _)| key == "cpu").and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(u64::MAX);
+    let image_time = args.values.iter().find(|(key, _)| key == "image-time").and_then(|(_, v)| v.parse::<u64>().ok());
+    let unix = args.values.iter().position(|(key, value)| key == "unix" && value == "1").map(|at| {
+        args.values.remove(at);
+        service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
+    });
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
     let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
     // Every service can be replaced by shipping a build: ship.py --restart NAME writes this path.
@@ -630,7 +677,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         }
     }
     service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
-        values: core::mem::take(&mut args.values), cpu })
+        values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None })
 }
 
 /// `wait CHANNEL [MS]`: false if nothing came.
@@ -848,6 +895,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
                 Some((service, "bluetooth")) => Some((service, schema::PROTOCOL_BLUETOOTH_CONTROL)),
                 Some((service, "wifi")) => Some((service, schema::PROTOCOL_WIFI_CONTROL)),
+                Some((service, "camera")) => Some((service, schema::PROTOCOL_CAMERA)),
                 Some((service, "microphone")) => Some((service, schema::PROTOCOL_MICROPHONE)),
                 Some((service, "location")) => Some((service, schema::PROTOCOL_LOCATION_CONTROL)),
                 _ => None,
@@ -928,10 +976,9 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             return None;
         }
     };
-    let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
     let process = if let Some(endpoint) = b.handle("personality") {
-        sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
-    } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
+        sys::spawn_linux_served(endpoint, img, &argv, &LINUX_ENV, Some(boot), None)
+    } else { sys::spawn_linux(img, &argv, &LINUX_ENV, Some(boot)) };
     match process {
         Ok(p) => {
             terminal_observed::record(&args.argv[0], p);
@@ -949,6 +996,9 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
         }
     }
 }
+
+/// The environment of a Unix program init starts.
+pub const LINUX_ENV: [&str; 5] = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
 
 /// A path is a file on the root; anything else a boot module.
 fn image(b: &Bootstrap, program: &str) -> Option<Handle> {

@@ -42,12 +42,13 @@ class Capacities(unittest.TestCase):
         self.assertIn('handles', ' '.join(checker.check(f'native prog {handles}\n')))
 
     def test_a_capsule_without_duplicate_must_be_moved(self):
-        # #2024: the audio transport boot granted the playback capsule with `@` (6c374d57 moved it with `@!`).
-        line = 'native apple-audio @hardware/apple-audio-playback=playback %cpu=0\n'
+        # #2024's audio transport boot granted its playback capsule with `@` (6c374d57 moved it with `@!`). That capsule
+        # is duplicable now (m2/audio), so this uses one the kernel still issues without DUPLICATE.
+        line = 'native apple-platform @hardware/apple-platform=platform %cpu=0\n'
         errors = checker.check(line)
         self.assertEqual(len(errors), 1)
-        self.assertIn('hardware/apple-audio-playback has no DUPLICATE right', errors[0])
-        self.assertIn('@!hardware/apple-audio-playback=', errors[0])
+        self.assertIn('hardware/apple-platform has no DUPLICATE right', errors[0])
+        self.assertIn('@!hardware/apple-platform=', errors[0])
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware')), [])
 
     def test_the_aop_capsule_from_its_kernel_source(self):
@@ -59,12 +60,13 @@ class Capacities(unittest.TestCase):
         self.assertEqual(checker.check(line.replace('@hardware', '@!hardware'), move_only=move_only), [])
 
     def test_a_capsule_is_moved_once(self):
-        line = 'native apple-audio @!hardware/apple-audio-playback=playback\n'
+        line = 'native apple-platform @!hardware/apple-platform=platform\n'
         self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))
 
     def test_the_kernel_table_is_read_from_source(self):
         move_only = checker.move_only_grants()
-        self.assertIn('hardware/apple-audio-playback', move_only)
+        self.assertIn('hardware/apple-platform', move_only)
+        self.assertNotIn('hardware/apple-audio-playback', move_only)  # duplicable since m2/audio's restart path
         self.assertNotIn('hardware/apple-pcie-dma', move_only)  # Entry::new: every kind has DUPLICATE
 
     def test_a_service_shipped_on_a_disk_comes_after_the_disk_is_ready(self):
@@ -83,6 +85,22 @@ class Capacities(unittest.TestCase):
         # The default /tmp/services and a line with no %shipped are never on a disk.
         for line in ('service apple-dcpd\n', 'service apple-dcpd %shipped=/tmp/services/dcp\n'):
             self.assertEqual(checker.check(HALLOW.replace(ready, line + ready)), [])
+
+    def test_a_unix_service_on_a_disk_comes_after_the_disk_is_ready(self):
+        # logd's directory is on the data disk: started before fsd is ready, its first start finds no disk.
+        line = 'service /usr/bin/logd %unix=1 /disk/log\n'
+        ready = 'require fsready 60000 7265616479\n'
+        errors = checker.check(HALLOW.replace(ready, line + ready))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn('argument /disk/log may be on the disk mounted at /disk', errors[0])
+        self.assertEqual(checker.check(HALLOW.replace(ready, ready + line)), [])
+        # Without %unix=1 the arguments are not a Unix program's, and init passes them to no one.
+        self.assertEqual(checker.check(HALLOW.replace(ready, line.replace(' %unix=1', '') + ready)), [])
+
+    def test_unix_is_a_service_value(self):
+        self.assertIn('%unix=1 on a service line only', ' '.join(checker.check('native x %unix=1\n')))
+        self.assertIn('%unix=yes', ' '.join(checker.check('service x %unix=yes\n')))
+        self.assertEqual(checker.check('service /usr/bin/x %unix=1 /tmp/x\n'), [])
 
     def test_a_service_shipped_on_the_root_comes_after_the_root_moves(self):
         conf = 'channel r\nchannel ready\nroot r ready\nnative fsd @r=service @ready=ready\n'

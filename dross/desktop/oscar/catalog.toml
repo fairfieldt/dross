@@ -16,7 +16,7 @@
 #   runs      native: a Dross program; linux: a Linux program, under the compatibility layer
 #   size      the window the launcher asks for
 #   reach     what the launcher gives it: files, source, assets, network, datagram, gpu, linux, audio, location,
-#             microphone, folder (its data folder)
+#             microphone, camera, folder (its data folder)
 #   helpers   other programs it starts, which ship with it
 #   needs     capabilities it can't run without
 #   uses      capabilities it uses when the platform has them, and what it does without
@@ -61,6 +61,14 @@ size = "800x600"
 reach = ["files"]
 uses = { files = "edits without saving" }
 grants = { "file/en-words.txt" = { module = "en-words.txt", file = "desktop/scrawl/data/en-words.txt" } }
+
+[apps.recorder]
+name = "Recorder"
+program = "oscar-recorder"
+runs = "native"
+size = "320x132"
+reach = ["files", "microphone"]
+uses = { microphone = "says No microphone.", files = "keeps no recordings" }
 
 [apps.six]
 name = "Six"
@@ -131,6 +139,14 @@ size = "340x300"
 reach = ["location"]
 uses = { location = "says there is no receiver" }
 
+[apps.camera]
+name = "Camera"
+program = "oscar-camera-view"
+runs = "native"
+size = "640x400"
+reach = ["camera"]
+uses = { camera = "says there is no camera" }
+
 [apps.doom]
 name = "Doom"
 program = "oscar-doom"
@@ -142,17 +158,14 @@ data = { folder = "Doom", from = "desktop/target/freedoom/freedoom1.wad", into =
 [apps.quake]
 name = "Quake"
 program = "oscar-quake"
-runs = "linux"
+runs = "native"
 size = "960x600"
-reach = ["audio"]
+# A native program on the platform's Vulkan driver module (Honeykrisp, RADV), with its data, saves and settings in
+# its folder of the user's files (desktop/quake/README.md).
+reach = ["gpu", "audio", "folder"]
 needs = ["vulkan"]
-uses = { gpu = "renders on the CPU through lavapipe", audio = "plays silent" }
+uses = { audio = "plays silent" }
 data = { folder = "Quake", from = "quake-data", into = "id1" }
-# On AArch64 the same engine is a native program on the platform's Vulkan driver module (Honeykrisp on hallow, task
-# #2056), with its data folder, Quake, from the user's files. x86 runs it as a Linux program on RADV through gpud until
-# the native build (static RADV, dross-native-mesa) replaces it there too; then `runs` becomes native for all and this
-# line goes.
-on.aarch64 = { runs = "native", reach = ["gpu", "audio", "folder"] }
 
 [apps.quake-wgpu]
 name = "Quake wgpu"
@@ -193,7 +206,6 @@ lichess = "Its CA roots are a boot-image Memory grant (ca); they move to a read-
 rag = "Its CA roots (webb3's) are a boot-image Memory grant (ca); they move to a read-only resource service."
 browser = "Its CA roots and fonts are checked boot-image Memory grants; they move to a read-only resource service."
 doom = "Linux Doom reads the IWAD at /freedoom1.wad in the Linux root (%iwad), not from Doom/ in the user's files."
-quake = "Quake reads %quake (/root/quake in the RAM root, /data/quake on x86's data volume); task #2056 moves it to its Quake folder."
 quake-wgpu = "Its paks come through the `assets` service from a separate root (x86 /quake, the Unmatched's quake-assets disk)."
 fonts = "The launcher gives every app the system fonts as boot-image Memory (file/NAME)."
 
@@ -203,10 +215,19 @@ runs = "linux"
 size = "640x400"
 reach = ["audio"]
 
+# Command-line programs in the Linux root of every image whose platform provides `linux`, which tools/ship.py
+# --net-tools also sends. `builder` runs with --arch ARCH and writes under `out`; `files` maps what it writes ({arch}:
+# the architecture) to a place in the root, and `links` are symbolic links there.
+[tools.nettools]
+builder = "linux/nettools/build.py"
+out = "target/nettools"
+files = { "{arch}/bin/curl" = "/usr/bin/curl", "{arch}/bin/iperf3" = "/usr/bin/iperf3", "{arch}/bin/netbox" = "/usr/bin/netbox", "{arch}/bin/sftp-server" = "/usr/libexec/sftp-server", "ca-certificates.crt" = "/etc/ssl/certs/ca-certificates.crt" }
+links = { "/usr/bin/nslookup" = "netbox", "/usr/bin/ping" = "netbox", "/usr/bin/ping6" = "netbox", "/usr/bin/traceroute" = "netbox" }
+
 [platforms.deck]
 arch = "x86_64"
 builder = "deck/build-desktop.py"
-provides = ["gpu", "vulkan", "network", "files", "linux"]
+provides = ["gpu", "vulkan", "network", "files", "linux", "touch"]
 
 [platforms.indite]
 arch = "x86_64"
@@ -214,6 +235,7 @@ builder = "desktop/tools/build-mac-desktop.py"
 provides = ["gpu", "vulkan", "network", "files", "linux"]
 
 [platforms.five]
+ship-exception = "rv-desktop builds its graph in code and starts the launcher itself; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "riscv64"
 builder = "rv64/build-desktop.py"
 provides = ["gpu", "gl", "network", "files", "linux"]
@@ -233,6 +255,7 @@ when = { audio = "--audio", microphone = "--mic", gpu = "--agx", vulkan = "--agx
 # The OnePlus 6 and 6T touch shell (phone/shell_image.py) and its QEMU twin (aarch64/phone.py): not a cargo xtask
 # image. It carries native programs only, until the phone has a root to ship programs to.
 [platforms.phone]
+ship-exception = "The phone image has no disk for a programs folder yet."
 arch = "aarch64"
 builder = "phone/shell_image.py"
 image = "phone"
@@ -250,8 +273,7 @@ reason = "No Vulkan here yet: the pinned AArch64 Mesa is built without LLVM, so 
 
 [platforms.hallow.exceptions.quake]
 unless = "agx"
-substitute = "oscar-quakegl"
-reason = "Native Quake renders on the AGX, so an image with its owner (--agx; xtask hallow adds it with its GPU options) ships it. Until task #2056 reports it running on hallow, an image without the AGX owner runs QuakeSpasm on softpipe."
+reason = "Native Quake renders on the AGX: every image with its owner (--agx; cargo xtask image hallow adds it with its GPU options) ships it. Hallow has no other Quake."
 
 # Quake wgpu: a second Quake renderer, through wgpu.
 [platforms.aarch64.exceptions.quake-wgpu]
@@ -285,7 +307,7 @@ reason = "A Linux program: the phone image has no Linux root yet, only native pr
 reason = "A Linux program: the phone image has no Linux root yet, only native programs."
 
 [platforms.phone.exceptions.quake]
-reason = "Needs Vulkan, and runs as a Linux program on x86; the phone image has neither yet."
+reason = "Needs a Vulkan driver module, and the phone's Turnip is still linked into programs rather than a module."
 
 [platforms.phone.exceptions.quake-wgpu]
 reason = "Needs a GPU renderer for programs; the phone image has none yet (Adreno 630 work is separate)."

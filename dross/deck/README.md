@@ -474,7 +474,7 @@ and firmware ownership restored. The display currently uses the panel's
 
 The dock's CDC-ECM endpoint now also feeds the existing Netstack3 service. Its
 static IPv4 address reused the dock's active DHCP lease, 192.168.0.206/24, with
-gateway 192.168.0.1. Authenticated Dropbear SSH on port 2222 executed commands
+gateway 192.168.0.1. Authenticated Dropbear SSH on port 22 executed commands
 inside dross over Ethernet. This is separate from SteamOS SSH on port 22.
 The image used a dedicated development client key and host key, kept in
 private local identity storage; it does not reuse the QEMU suite's identities. Dropbear
@@ -747,7 +747,7 @@ manual startup uses persistent `/data/var/lib/tailscale`. No auth key is packed.
 
 `--check` retains the small bounded presentation/restore fixture and reboot;
 it does not build the full apps or need source/game inputs. SSH listens on the
-supplied IPv4 address, port 2222. `logdump` drains the current kernel log.
+supplied IPv4 address, port 22. `logdump` drains the current kernel log.
 
 RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
 unchanged Linux chip/RF code. Boot72 accepted WPA2/CCMP and exact 8 MiB SSH
@@ -774,7 +774,7 @@ For the dedicated keys created during this bring-up, from this worktree root:
 ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
   -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile=~/.config/dross/deck-ssh/known_hosts \
-  -i ~/.config/dross/deck-ssh/client -p 2222 root@192.168.0.206
+  -i ~/.config/dross/deck-ssh/client root@192.168.0.206
 ```
 
 Inside this RAM-root development image, `reboot -f` returns to the ordinary

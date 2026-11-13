@@ -1,5 +1,10 @@
 # PCIe retained-mapping qualification
 
+`cargo test` in this directory runs every host test: the pinned J413 tree is fixtures/t8112-j413.dtb (sha256
+b1ad35f2...), and .cargo/config.toml runs the tests on one thread, because they share the kernel's process-wide
+DART group registry and a PCIe reservation is permanent. Running them in parallel, or without the tree, fails 62
+of them for those reasons alone.
+
 Run qualify.py with a fresh task directory under this checkout's
 `target/apple-m2/pcie-retained-check`, a primary results directory, the pinned
 bootstrap DTB, and a qualified same-checkout AArch64 init ELF. It runs the

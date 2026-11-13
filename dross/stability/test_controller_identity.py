@@ -23,6 +23,7 @@ class ControllerIdentityTests(unittest.TestCase):
     def test_vm_network_probe_forces_cli_before_binding_or_boot(self):
         guest = types.ModuleType('guest')
         guest.Guest, guest.ROOT, guest.UNIX, guest.VIRTIOD = object, Path('/fixture'), Path('/fixture'), ''
+        guest.NATIVE = Path('/fixture')
         path = Path(__file__).parents[1]/'aarch64/test-virtio.py'
         spec = importlib.util.spec_from_file_location('virtio_cli_probe', path)
         module = importlib.util.module_from_spec(spec)

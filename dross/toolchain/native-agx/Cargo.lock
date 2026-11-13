@@ -14,17 +14,9 @@ version = "0.1.0"
 name = "dross-c-runtime"
 version = "0.1.0"
 dependencies = [
- "dross-host",
  "dross-rt",
  "libm",
  "serde_json",
-]
-
-[[package]]
-name = "dross-host"
-version = "0.1.0"
-dependencies = [
- "dross-rt",
 ]
 
 [[package]]

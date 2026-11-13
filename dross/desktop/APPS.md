@@ -48,8 +48,7 @@ The data goes in the same way everywhere:
   volume's `home/` (`deck`, `indite` with `--data`), and the AArch64 QEMU disk's `home/` (`aarch64`, made once per
   output directory).
 - Where the user's files live outside any image (hallow's USB disk, the Unmatched's NVMe home), copy the folder there
-  once. Over SSH it is `FILES/Quake/id1/`, where FILES is the launcher's `%source-path` in the image's init.conf (for
-  example `/disk/dross-m2/home` on hallow). An app whose folder is empty says what to put there.
+  once. Over SSH it is `/disk/home/Quake/id1/`. An app whose folder is empty says what to put there.
 
 A launcher entry reaches its folder as `folder:NAME` (task #2056's launcher): that folder alone, created if missing.
 
@@ -57,13 +56,39 @@ These still read data another way, under `[transitional]` in the catalog. The li
 
 | What | How it reads data now |
 | --- | --- |
-| Quake | `%quake`: `/root/quake` in the RAM root, `/data/quake` on x86. Task #2056 moves it to `Quake/`. |
 | Quake wgpu | The `assets` service, from a separate root (x86 `/quake`, the Unmatched's quake-assets disk) |
 | Doom | The IWAD at `/freedoom1.wad` in the Linux root |
 | Scrawl | Its word list as boot-image Memory |
 | webb3, Lichess, Rag | Their CA roots as boot-image Memory |
 | Browser | Its CA roots and fonts as checked boot-image Memory |
 | Every app | The system fonts, from the launcher as boot-image Memory |
+
+## The data disk
+
+Every data disk has the same folders at its root, which the Linux side sees at `/disk` (`desktop/tools/desktop_graph.py`):
+
+| Folder | What |
+| --- | --- |
+| `home/` | The user's files, apps' folders among them |
+| `oscar/` | Programs and the app list shipped with `tools/ship.py`; `/oscar` links to it |
+| `log/` | The kernel log of this boot and the three before it (`unix/probe/logd.c`) |
+| `.tailscale/` | tailscaled's state |
+| `wifi/` | The saved Wi-Fi network, hidden from Linux programs (fsd's `%wifi-root`) |
+
+A disk laid out before this keeps its folders where they are, because older images it can still boot (an installed
+system, a rollback slot) read them there. fsd's `%link=NEW:OLD,...` makes each shared name a link to the old folder,
+and fsd serves a root given by such a link from the folder it leads to. Hallow's USB disk is one: `/home` leads to
+`dross-m2/home`, and likewise `oscar` and `wifi`. Every link is checked first; if anything is unexpected nothing
+changes, and the kernel log says `fsd: layout: ... files left in place under /dross-m2`. `aarch64/test-virtio.py
+layout` runs it on a copy of hallow's folders, then boots the installed system's fsd on the result.
+
+## Shipped programs and newer images
+
+`tools/ship.py` writes what each shipped program and app list was built from beside it, as `NAME.source`: the commit
+and its time. The image gives the launcher and tray lines `%image-time`, its own source's commit time. A shipped file
+whose record is older than that, or that has none, is retired: init runs the image's launcher or tray, the launcher
+starts the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). Nothing is
+deleted, and shipping a newer build brings it back. `aarch64/test-virtio.py shipped-age` checks init's side.
 
 ## What each platform ships
 
@@ -78,6 +103,7 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Terminal (`oscar-term`) | linux | linux | linux | linux | linux | no |
 | Notepad (`oscar-notepad`) | native | native | native | native | native | native |
 | Scrawl (`oscar-scrawl`) | native | native | native | native | native | native |
+| Recorder (`oscar-recorder`) | native | native | native | native | native | native |
 | Six (`oscar-six`) | native | native | native | native | native | native |
 | Oscar (`oscar-chat-gui`) | native | native | native | native | native | native |
 | Lichess (`oscar-lichess`) | native | native | native | native | native | native |
@@ -86,8 +112,9 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
+| Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | linux | linux | oscar-quakegl (linux) | oscar-quakegl (linux) | oscar-quakegl (linux) | no |
+| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
@@ -97,7 +124,7 @@ What isn't the catalog's own app, and why:
 | --- | --- | --- |
 | Quake | five | No Vulkan yet: Cedar has no Vulkan driver, and the pinned RISC-V Mesa has no LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL in its place. |
 | Quake | aarch64 | No Vulkan yet: the pinned AArch64 Mesa has no LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe. |
-| Quake | hallow | Native Quake on Honeykrisp ships in every image with the AGX owner (`--agx`; `cargo xtask image hallow` adds it with its GPU options). Only an image without it runs QuakeSpasm on softpipe, until task #2056 reports native Quake running on hallow. |
+| Quake | hallow | Native Quake renders on the AGX: every image with its owner (`--agx`) ships it, and hallow has no other Quake. |
 | Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
 | Browser | deck, indite, five | Servo is built only for AArch64 so far. |
 | Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |

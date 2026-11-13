@@ -245,9 +245,6 @@ int main(void) {
             subprocess.run([str(binary)], check=True)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 class IntegrationSafety(unittest.TestCase):
     def modules(self):
         return dict(init=native_elf(), unixd=native_elf(), **{'rootfs.tar': archive()}, **{name:native_elf(name.encode())for name in APPLE_SERVICES})
@@ -265,9 +262,30 @@ class IntegrationSafety(unittest.TestCase):
         at=result['rootfs.tar'].index((PREFIX+'apple-usbd').encode())
         self.assertEqual(result['rootfs.tar'][:at],original[:at])
         with tarfile.open(fileobj=io.BytesIO(result['rootfs.tar']))as tar:self.assertEqual(tar.extractfile('usr/lib/long/'+('x'*110)).read(),b'old')
+    def test_driver_module_inventory(self):
+        # A Vulkan driver module (toolchain/driver-module): a shared object with code and no entry, never run by init.
+        module = bytearray(native_elf())
+        struct.pack_into('<H', module, 16, 3)
+        struct.pack_into('<Q', module, 24, 0)
+        struct.pack_into('<QQ', module, 80, 0, 0)
+        records = standalone.module_inventory({'init': native_elf(), 'vulkan-honeykrisp': bytes(module), 'init.conf': b''})
+        self.assertEqual(records['vulkan-honeykrisp']['class'], 'driver-module')
+        # A native line may not name it, and an executable with no entry is still refused.
+        with self.assertRaises(ValueError):
+            standalone.module_inventory({'init': native_elf(), 'vulkan-honeykrisp': bytes(module),
+                                         'init.conf': b'native vulkan-honeykrisp\n'})
+        noentry = bytearray(native_elf())
+        struct.pack_into('<Q', noentry, 24, 0)
+        with self.assertRaises(ValueError):
+            standalone.module_inventory({'init': native_elf(), 'tool': bytes(noentry), 'init.conf': b''})
+
     def test_native_elf_malformed_dynamic_wx_and_wrong_arch_reject(self):
         from native_elf import inspect
         good=native_elf();self.assertEqual(inspect(good)['entry'],0x10080)
         for at,fmt,value in [(18,'<H',62),(64,'<I',3),(68,'<I',7),(24,'<Q',0),(104,'<Q',2**64-1)]:
             bad=bytearray(good);struct.pack_into(fmt,bad,at,value)
             with self.assertRaises(ValueError):inspect(bad)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -23,7 +23,8 @@ A driver or service that must be replaceable runs from an init `service` line (u
 - When the process exits, for any reason, init starts it again with the same grants; a run that ends within
   five seconds of starting waits five seconds first.
 - A new build replaces the running one when it appears at `/tmp/services/NAME` (or `%shipped=PATH`). Init looks
-  every three seconds; when the file differs from what runs, it asks the program to stop and starts the file.
+  every three seconds; when the file differs from what runs (its exact length or SHA-256), it asks the program to
+  stop and starts the file.
 - At boot, a valid build already at the shipped path runs from the first start: the built-in never runs first
   only to be replaced. So a line whose `%shipped` path is on a disk goes after the `require`/`wait` that the disk's
   server signals; otherwise the path is missing when the line runs. user/init/tools/init_conf_check.py enforces
@@ -34,6 +35,11 @@ A driver or service that must be replaceable runs from an init `service` line (u
   replaces a running build. A shipped build that does not start, or exits with an error within five seconds of
   starting, gives way to the built-in, which runs until a different build is shipped.
 - Each run gets `service/stop`, `service-start` (1, 2, ...) and, after a handoff, `service/handoff`.
+- A Unix program runs as a service with `%unix=1`: `service /usr/bin/logd %unix=1 /disk/log`. init
+  starts it like a `start` line (its arguments are its argv; the line's handles and values its bootstrap) and
+  everything above applies, but a Unix program cannot read `service/stop`: when a build is shipped, init ends
+  the old run once `%stop-ms` has passed, with no handoff. Its path arguments are on a disk only after the disk is
+  ready, so init_conf_check holds them to the `%shipped` rule.
 
 ### 2. Stop: quiesce, optionally hand over, exit
 

@@ -7,7 +7,7 @@
 Both can be given. Exit status 0 only if every item passes. Items: the SMC owner's event route (power button,
 lid), powerd's broker registration (the read-only `power` service the tray reads), the shell route (`reboot` and
 `poweroff` over SSH), the SPMI grant (PMU shutdown flag for power-off), the session end through powerd, and with
-Wi-Fi its suspend participant; then, live, the log lines that show each of those came up.
+Wi-Fi and the display their suspend participants; then, live, the log lines that show each of those came up.
 """
 import argparse
 from pathlib import Path
@@ -22,8 +22,12 @@ CONF = [
     ('reboot/poweroff from a shell reach powerd', lambda c: '@unix-power=power-menu/unix' in c),
     ('SMC owner has the SPMI grant', lambda c: '@resource/apple-smc-spmi=spmi' in c),
     ('session ends through powerd', lambda c: '\nreboot powersystem\n' in c and '@sessiondone=session' in c),
+    ('a session end that hangs still resets (watchdog told)',
+     lambda c: '@watchdogend=watchdog' in c and '@watchdogend=ending' in c),
     ('Wi-Fi is a suspend participant (Wi-Fi images)',
      lambda c: 'apple-pcie-link %mode=wifi' not in c or ('@wifisuspend=participant/wifi' in c and '@wifisuspend=power-participant' in c)),
+    ('display is a suspend participant (display images)',
+     lambda c: 'service apple-dcpd ' not in c or ('@dcpsuspend=participant/display' in c and '@dcpsuspend=power-participant' in c)),
 ]
 LOG = [
     ('SMC notifications enabled', lambda k: 'SMC: notifications enabled' in k),

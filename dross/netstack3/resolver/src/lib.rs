@@ -8,7 +8,9 @@ use oscar_netstack3_engine::{
     Endpoint, Endpoint6, Engine, Error as NetError, Family, IpEndpoint, SocketId,
 };
 
-pub const MAX_JOBS: usize = 8;
+/// Lookups the service holds at once, for all its clients: each takes a UDP socket and 16 KiB. A page of images asks
+/// for A and AAAA for each of its hosts together; eight failed 54 of a page's 98 lookups.
+pub const MAX_JOBS: usize = 64;
 pub const MAX_LIFETIME_NS: u64 = 10_000_000_000;
 const UDP_RETRY_NS: [u64; 3] = [2_000_000_000, 4_000_000_000, 4_000_000_000];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

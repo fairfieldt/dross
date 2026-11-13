@@ -1,0 +1,228 @@
+# M2 MacBook Air (J413): what this platform adds to the one desktop graph (desktop/tools/desktop_graph.py).
+# Only devices and their services; the desktop itself is the graph's. Feature groups are aarch64/apple/desktop.py's
+# options; {NAME} is filled from them.
+arch = "aarch64"
+
+# The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
+# machine (user/apple-agxd/RESTART.md); every client connects through its factory.
+[gpu]
+channels = ["channel agx"]
+driver-slot = "late"
+driver = ["service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve"]
+client = "@+agx=gpu"
+vulkan-driver = "vulkan-honeykrisp"
+session = "%windowd=native"
+
+[base]
+channels = [
+    "channel sessiondone 2", "channel watchdogend",
+    "channel smcpower",
+    "channel smcsystem",
+    "channel smcevents",
+    "channel powersystem",
+    "channel powermenu",
+    "channel powerready",
+    "channel poweradmin",
+    "channel watchdogend",
+    "channel disk",
+    "channel seat 3",
+    "channel typec0",
+    "channel typec1",
+    "channel smc",
+    "channel smcready",
+    "channel ethernet",
+]
+# powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down, and from a
+# shell's reboot and poweroff, then restarts or powers off through the SMC.
+drivers = [
+    "service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds",
+    # One apple-usbd watches both USB-C port controllers and tells each port's owner about its cable, which sets the
+    # Type-C PHY up for it: SuperSpeed lanes by plug orientation, again at every replug. Port 1 serves the disk and wired
+    # network. Port 0, the loader's link to the development host, is left alone until something to host is plugged
+    # into it, and then serves keyboards and mice. All three are services, so a new build replaces them on a running
+    # system (DRIVER-RESTART.md).
+    "service apple-usbd @hardware/apple-typec=pd @typec0=port0 @typec1=port1",
+    "service apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @hardware/apple-usb-1-phy=phy @typec1=typec @disk=block @ethernet=ethernet @seat=seat %port=1 %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
+    "service apple-usbd @resource/apple-usb-0-mmio=resource/mmio @resource/apple-usb-0-irq=resource/irq @resource/apple-usb-0-dma=resource/dma @hardware/apple-usb-0-phy=phy @typec0=typec @seat=seat %port=0 %idle=wait %base=$apple-usb-0-base %irq=$apple-usb-0-irq %device=$apple-usb-0-dma %granule=$apple-usb-0-granule %width=$display-width %height=$display-height",
+    "service apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart @smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board @resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size",
+    "require smcready 5000 7265616479",
+    "service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin @unix-power=power-menu/unix",
+    "require powerready 5000 7265616479",
+    "native apple-mtp @resource/apple-mtp-asc=asc %asc-base=$apple-mtp-asc-base %asc-size=$apple-mtp-asc-size @resource/apple-mtp-mailbox=mailbox %mailbox-base=$apple-mtp-mailbox-base %mailbox-size=$apple-mtp-mailbox-size @resource/apple-mtp-dockirq=dockirq %dockirq-base=$apple-mtp-dockirq-base %dockirq-size=$apple-mtp-dockirq-size @resource/apple-mtp-fifo=fifo %fifo-base=$apple-mtp-fifo-base %fifo-size=$apple-mtp-fifo-size @resource/apple-mtp-dma=dma @resource/apple-mtp-irq=irq %device=$apple-mtp-dma %irq=$apple-mtp-irq %sram-base=$apple-mtp-sram-base %sram-size=$apple-mtp-sram-size @resource/apple-mtp-mailbox-irq=mailbox-irq %mailbox-irq=$apple-mtp-mailbox-irq @smc=gpio @module/tpmtfw-j413.bin=firmware @seat=seat %width=$display-width %height=$display-height",
+]
+# powerd registers the read-only `power` service: the tray's battery, never control.
+rules = "power:power"
+tray-rules = "power:power"
+broker = "@poweradmin=admin/power"
+# The USB disk keeps the user's files, the programs folder and the Wi-Fi store under /dross-m2, where the images it
+# can still boot (the installed one, previous.bin) read them: fsd links the shared names to them. Nothing moves.
+fsd = "%partition=2{uuid} %link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi"
+netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
+late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
+session = "%offset=$display-offset %scale=2"
+# Linux GL programs render on the CPU: no Linux driver for this GPU.
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
+
+# PMGR owns power and reset for the Wi-Fi group and the speakers.
+[features.pmgr]
+channels = ["channel pmgrobserve", "channel pmgrready"]
+drivers = ["service apple-pmgr @hardware/apple-pmgr=hardware @pmgrobserve=observe @pmgrready=ready", "require pmgrready 5000 7265616479"]
+
+# Wi-Fi: pinctrl and the SMC's radio rail; apple-pcie-link brings up the BCM4387 and joins a network saved in fsd's
+# private `wifi` directory. netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
+[features.wifi]
+requires = ["pmgr"]
+channels = ["channel pinctrlreset", "channel pinctrlready", "channel pmgrwifi", "channel smcradio", "channel wifiethernet",
+            "channel wifistore", "channel wifiadmin", "channel wifiui", "channel wifisuspend"]
+drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready",
+           "require pinctrlready 5000 7265616479",
+           "native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0"]
+services = ["service apple-pcie-link %mode=wifi %cpu=7 @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
+# power:power: the Wi-Fi owner reads the adapter state, power save off on AC and on on battery.
+broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
+fsd = "%wifi-root=/wifi"
+tray = "@wifiui=wifi"
+add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
+
+[features.wifi-shared]
+netd = "@wifiethernet=ethernet2 %dhcp2=1"
+
+# Soak A/B only: Wi-Fi in a netd of its own.
+[features.wifi-separate]
+channels = ["channel wifinetservice", "channel wifinetready"]
+services = ["native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1{soak_separate}"]
+
+[features.wifi-check]
+channels = ["channel wificheck"]
+broker = "@wificheck=view/wificheck %rules/wificheck=wifi/control:wifi"
+services = ["native wifi-control-check @wificheck=view %mode={wifi_check}{soak_minutes}"]
+
+# Back-to-back 100 MiB HTTPS downloads over Wi-Fi, one summary a minute.
+[features.soak]
+channels = ["channel soaknet", "channel soakresolver"]
+services = ["native tls-download-check @soaknet=network @soakresolver=resolver @module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net %path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60"]
+
+[features.soak-shared]
+netd = "@soaknet=native/network @soakresolver=native/resolver"
+
+# Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
+# its own process. Applications get streams from the launcher's factory; the tray gets the volume control.
+[features.audio]
+requires = ["pmgr"]
+channels = ["channel pmgraudio", "channel speakermodel", "channel audiofactory", "channel audiocontrol"]
+drivers = ["service dross-speaker-model @speakermodel=feedback",
+           "service apple-audio @hardware/apple-audio=hardware @pmgraudio=power @hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback @hardware/apple-audio-jack=jack @speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0"]
+launcher = "@audiofactory=audio"
+tray = "@audiocontrol=volume"
+add = { apple-pmgr = "@pmgraudio=audio" }
+
+# The microphones: apple-aop, the sole AOP owner, registers `microphone` (capture) and `microphone/state`.
+[features.mic]
+channels = ["channel micadmin"]
+rules = "microphone:microphone,microphone/state:microphone"
+tray-rules = "microphone/state:microphone"
+broker = "@micadmin=admin/microphone"
+services = ["service apple-aop @hardware/apple-aop=hardware @micadmin=services{mic_mode}"]
+
+[features.mic-check]
+requires = ["mic"]
+channels = ["channel miccheck", "channel micdenied"]
+broker = "@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone @micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network"
+services = ["native mic-service-check @miccheck=view @micdenied=denied %ms={mic_ms}"]
+
+# Then a restart as ship.py --restart does it: the same build shipped, init stops the running owner and starts the
+# shipped one, and a second client measures again.
+[features.mic-restart]
+requires = ["mic-check"]
+channels = ["channel miccheck2"]
+broker = "@miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone"
+services = ["check /bin/busybox 0 sleep 16", "check /bin/busybox 0 mkdir -p /tmp/services",
+            "check /bin/busybox 0 cp /{root_prefix}apple-aop /tmp/services/apple-aop", "check /bin/busybox 0 sleep 8",
+            "native mic-service-check @miccheck2=view %ms={mic_ms}"]
+
+# The internal display service.
+[features.dcp]
+# The display goes black with its backlight off, after Wi-Fi; it comes back first.
+channels = ["channel dcpsuspend"]
+add = { powerd = "@dcpsuspend=participant/display" }
+late = ["service apple-dcpd @resource/apple-dcp-asc=asc %asc-base=$apple-dcp-asc-base %asc-size=$apple-dcp-asc-size @resource/apple-dcp-mailbox=mailbox %mailbox-base=$apple-dcp-mailbox-base %mailbox-size=$apple-dcp-mailbox-size @resource/apple-dcp-dma=dma %device=$apple-dcp-dma %iova=$apple-dcp-iova @resource/apple-dcp-display-dma=display-dma %display-device=$apple-dcp-display-dma @resource/apple-dcp-piodma-dma=piodma-dma %piodma-device=$apple-dcp-piodma-dma %boot-surface=$apple-dcp-boot-surface %display-width=$display-width %display-height=$display-height %display-stride=$display-stride %display-format=$display-format %disp-0-base=$apple-dcp-disp-0-base %disp-0-size=$apple-dcp-disp-0-size %disp-0-iova=$apple-dcp-disp-0-iova %disp-1-base=$apple-dcp-disp-1-base %disp-1-size=$apple-dcp-disp-1-size %disp-1-iova=$apple-dcp-disp-1-iova %disp-2-base=$apple-dcp-disp-2-base %disp-2-size=$apple-dcp-disp-2-size %disp-2-iova=$apple-dcp-disp-2-iova %disp-3-base=$apple-dcp-disp-3-base %disp-3-size=$apple-dcp-disp-3-size %disp-3-iova=$apple-dcp-disp-3-iova %disp-4-base=$apple-dcp-disp-4-base %disp-4-size=$apple-dcp-disp-4-size %disp-4-iova=$apple-dcp-disp-4-iova {dcp} @dcpsuspend=power-participant"]
+
+# The GPU compositor draws into DCP's surface; the session waits until DCP serves it.
+[features.dcp-scanout]
+channels = ["channel scanout", "channel dcpready"]
+late = ["require dcpready 30000 7265616479"]
+session = "@scanout=scanout"
+add = { apple-dcpd = "@scanout=scanout @dcpready=ready" }
+
+# The built-in camera's ISP owner registers `camera` and `camera/status`; the launcher hands `camera` only to programs
+# listed with camera reach. Serving, it is a `service` (ship.py --restart apple-isp).
+[features.camera]
+channels = ["channel camadmin"]
+rules = "camera:camera,camera/status:camera"
+broker = "@camadmin=admin/camera"
+late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration @camadmin=services {camera_settings}"]
+
+# Without serving, the ISP runs a capture test and exits.
+[features.camera-test]
+late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration {camera_test}"]
+
+# The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
+# an image ship.py --boot staged, keeping the current one as previous.bin. Nothing staged: it only reads and reports.
+[features.boot-update]
+channels = ["channel bootslots", "channel bootview", "channel trialok"]
+broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
+late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
+# After the desktop: a trial image is confirmed once boot-update has run 30 s.
+after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog"]
+# On a trial start, apple-watchdog feeds the timer stage 1 armed until boot-update confirms, giving up after 180 s.
+add = { apple-watchdog = "%slot=$dross-boot-slot @trialok=trial" }
+
+# One client with camera authority and one view without: streams, then checks the camera went off. It checks only
+# when shipped (%run-from-start=2): ship.py --restart camera-check runs it on the running machine.
+[features.camera-check]
+channels = ["channel camcheck", "channel camdenied"]
+broker = "@camcheck=view/camcheck %rules/camcheck=camera:camera,camera/status:camera{camera_files} @camdenied=view/camdenied %rules/camdenied=camera/status:camera"
+late = ["service camera-check @camcheck=view @camdenied=denied %run-from-start=2 {camera_check}"]
+
+# The sole AGX owner; native GPU programs get renderer connections, and the platform's Vulkan driver, through the launcher.
+# The renderer's correctness checks on this GPU, before any compositor uses it.
+[features.vkcheck]
+late = ["native-check oscar-vkcheck 0 @+agx=gpu"]
+
+[features.vkcheck-driver]
+add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
+
+[features.quake-demo]
+launcher = "%demo={quake_demo}"
+
+[features.browser]
+channels = ["channel resolver"]
+netd = "@resolver=native/resolver"
+launcher = "@resolver=grant/oscar-browser-window/resolver"
+
+[features.browser-url]
+launcher = "%browser-url={browser_url}"
+
+# netd is ready before the USB Ethernet link comes up (about 4 s later): a page opened at boot would fail.
+[features.browser-start]
+late = ["check /bin/busybox 0 sleep 10"]
+
+# A test's pictures of the screen, and its clicks: `nc ADDRESS PORT < /dev/null > screen.ppm`.
+[features.screenshot]
+channels = ["channel shot", "channel shotnet"]
+netd = "@shotnet=native/listen"
+session = "@shot=screenshot"
+after-session = ["native oscar-screenshot @shot=windowd @shotnet=network %port={screenshot_port}"]
+
+[features.no-lid-suspend]
+add = { powerd = "%lid-suspend=0" }
+
+# Keep the network and the log up after the session ends, before the restart.
+[features.observe]
+end = ["sleep {observe_ms}"]
+
+# With --tailscale, Rag reaches its server by the server's MagicDNS name through tailscaled's SOCKS proxy (rd.tdf.sh
+# is known only to the tailnet's split DNS); TLS still verifies rd.tdf.sh.
+[features.tailscale]
+launcher = "%rag-at=rd.camel-vibes.ts.net:443"

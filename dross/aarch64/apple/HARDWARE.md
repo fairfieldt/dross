@@ -236,7 +236,7 @@ Remaining baseline acceptance:
   without that, pages loaded before link-up failed as unreachable.
 - [x] Browser in the full desktop with the AGX owner keeps its profile on the
   USB disk: a page's localStorage written in one boot is read back in the next.
-  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. The first
+  Its profile is `.apps/oscar-browser-window` in the user's files (`/home` on the disk). The first
   AGX desktops did not unmount cleanly (init refused the graphics drain with the
   AGX owner), leaving the journal dirty; a non-AGX writable boot replayed it.
   Built with `cargo xtask image hallow --browser ... -- --agx`, the desktop ends

@@ -28,7 +28,9 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            also measure them at startup); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
            composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
            at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake).
-           With the AGX owner, Quake is the native vkQuake on the GPU (desktop/gpu/build-m2.py --quake)
+           With the AGX owner, Quake is the native vkQuake on the GPU (desktop/gpu/build-m2.py --quake);
+           --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
+           the service, or --camera-test SETTINGS for a capture by the driver alone
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
 
