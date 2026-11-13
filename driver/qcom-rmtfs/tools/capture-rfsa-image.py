@@ -42,7 +42,7 @@ for base in [r/'dross',r/'driver']:
   ds[:]=[d for d in ds if d not in ['target','.git','vendor','node_modules']]
   for name in names:
    f=Path(directory)/name
-   if f.suffix in ['.rs','.S','.s','.ld','.toml','.lock','.py','.c','.h','.json','.txt']:possible.add(f.resolve())
+   if f.suffix in ['.rs','.S','.s','.ld','.toml','.lock','.py','.c','.h','.json','.txt','.conf']:possible.add(f.resolve())
 possible.update(f for f in deps(r/'target/phone-wifi/rfsa-native/cargo')if source(f))
 metadata=set()
 for f in possible:

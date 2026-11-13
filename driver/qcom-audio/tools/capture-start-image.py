@@ -71,7 +71,7 @@ for base in [root / 'dross', root / 'driver']:
         ds[:] = [d for d in ds if d not in ['target', '.git', 'vendor', 'node_modules']]
         for name in names:
             f = Path(directory) / name
-            if f.suffix in ['.rs', '.S', '.s', '.ld', '.toml', '.lock', '.py', '.c', '.h', '.json', '.txt']:
+            if f.suffix in ['.rs', '.S', '.s', '.ld', '.toml', '.lock', '.py', '.c', '.h', '.json', '.txt', '.conf']:
                 possible.add(f.resolve())
 metadata = set()
 for f in possible:
