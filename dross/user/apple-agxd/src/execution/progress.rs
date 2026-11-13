@@ -25,20 +25,39 @@ fn pump(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
     }
     Ok(output)
 }
-fn events(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
-    let mut output = [None; 32];
-    let mut count = 0;
-    while count < output.len() {
-        let Some(event) = engine.pending_events.pop_front() else {
-            break;
-        };
-        output[count] = Some(event);
-        count += 1;
+/// Pump once and route every event: flags count per slot, TVB growth waits
+/// for its job, anything else fails. Growth needs a running job.
+fn drain(engine: &mut Engine<'_>) -> Result<(), Error> {
+    for event in pump(engine)?.into_iter().flatten() {
+        if let Some(error) = event_error(event) {
+            return Err(error);
+        }
+        match event {
+            Event::Flag { firing, .. } => {
+                for (word, bits) in firing.words().into_iter().enumerate() {
+                    for bit in 0..32 {
+                        if bits & (1 << bit) != 0 {
+                            let count = &mut engine.fired[word * 32 + bit];
+                            *count = count.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            Event::GrowTvb {
+                context,
+                buffer_slot,
+                counter,
+            } => {
+                if engine.jobs.is_empty() || engine.grows.len() >= MAX_GROWS {
+                    return Err(Error::NotSupported);
+                }
+                engine.grows.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                engine.grows.push_back((context, buffer_slot, counter));
+            }
+            _ => return Err(Error::NotSupported),
+        }
     }
-    if count == 0 {
-        return pump(engine);
-    }
-    Ok(output)
+    Ok(())
 }
 pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failure> {
     if let Some(error) = engine.failed {
@@ -48,47 +67,19 @@ pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failur
         .active
         .as_ref()
         .is_some_and(|active| now >= active.deadline)
+        || engine.jobs.iter().any(|job| now >= job.deadline)
     {
         return Err(engine.unknown(Error::TimedOut));
     }
-    let result = (|| {
-        let batch = pump(engine)?;
-        for event in batch.into_iter().flatten() {
-            if let Some(error) = event_error(event) {
-                return Err(error);
-            }
-            if engine.active.is_none() {
-                if !matches!(event, Event::Flag { .. }) {
-                    return Err(Error::NotSupported);
-                }
-                continue;
-            }
-            if engine.pending_events.len() >= 128 {
-                return Err(Error::NoResources);
-            }
-            engine
-                .pending_events
-                .try_reserve(1)
-                .map_err(|_| Error::NoMemory)?;
-            engine.pending_events.push_back(event);
-        }
-        Ok(())
-    })();
-    result.map_err(|error| engine.unknown(error))
+    drain(engine).map_err(|error| engine.unknown(error))
 }
 fn control_events(engine: &mut Engine<'_>) -> Result<(), Error> {
-    for event in events(engine)?.into_iter().flatten() {
-        if let Some(error) = event_error(event) {
-            return Err(error);
-        }
-        match event {
-            Event::Flag { .. } => (),
-            Event::Timeout { .. } => return Err(Error::TimedOut),
-            Event::Fault { .. } | Event::ChannelError { .. } => return Err(Error::InvalidArgs),
-            _ => return Err(Error::NotSupported),
-        }
+    drain(engine)?;
+    if engine.grows.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::NotSupported)
     }
-    Ok(())
 }
 fn grow_event(
     engine: &mut Engine<'_>,
@@ -144,36 +135,33 @@ fn grow_event(
     Ok(())
 }
 fn job_events(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), Error> {
-    for event in events(engine)?.into_iter().flatten() {
-        if let Some(error) = event_error(event) {
-            return Err(error);
-        }
-        match event {
-            Event::Flag { firing, .. } => {
-                // Auxiliary bit1 can accompany the qualified 0xb shader soft
-                // fault mode. It is not a Fault event and proves no failure or
-                // completion by itself. Always inspect the exact shared stamp.
-                if let Some(run) = job.running.as_mut() {
-                    if let Some(image) = run.images.get_mut(run.next) {
-                        let q = job.queue.borrow();
-                        let data = q.memory.as_ref().ok_or(Error::Busy)?;
-                        for target in &mut image.targets {
-                            if firing.contains(data.pipes[target.pipe].slot) {
-                                target.seen = true;
-                            }
-                        }
-                    }
+    drain(engine)?;
+    // Shader soft-fault auxiliary bits never complete a target by themselves:
+    // a target is seen by a later event on its slot, then proven by its stamp.
+    if let Some(run) = job.running.as_mut() {
+        if let Some(image) = run.images.get_mut(run.next) {
+            let q = job.queue.borrow();
+            let data = q.memory.as_ref().ok_or(Error::Busy)?;
+            for target in &mut image.targets {
+                let slot = data.pipes[target.pipe].slot.number() as usize;
+                if engine.fired[slot] != target.mark {
+                    target.seen = true;
                 }
             }
-            Event::GrowTvb {
-                context,
-                buffer_slot,
-                counter,
-            } => grow_event(engine, job, context, buffer_slot, counter)?,
-            Event::Timeout { .. } => return Err(Error::TimedOut),
-            Event::Fault { .. } | Event::ChannelError { .. } => return Err(Error::InvalidArgs),
-            Event::Unknown { .. } => return Err(Error::NotSupported),
         }
+    }
+    let (vm, tvb) = {
+        let q = job.queue.borrow();
+        let data = q.memory.as_ref().ok_or(Error::Busy)?;
+        (q.vm.slot(), data.tvb.slot.number())
+    };
+    while let Some(index) = engine
+        .grows
+        .iter()
+        .position(|&(context, slot, _)| context.number() == vm && slot == tvb)
+    {
+        let (context, slot, counter) = engine.grows.remove(index).unwrap();
+        grow_event(engine, job, context, slot, counter)?;
     }
     Ok(())
 }
@@ -198,6 +186,7 @@ fn image_completed(engine: &mut Engine<'_>, job: &Job) -> Result<bool, Error> {
             target.seen,
             stamp,
             target.target.raw(),
+            p.stamp.raw(),
             read,
             done,
             write,
@@ -209,8 +198,8 @@ fn image_completed(engine: &mut Engine<'_>, job: &Job) -> Result<bool, Error> {
     Ok(true)
 }
 fn detach_image(engine: &mut Engine<'_>, job: &Job) -> Result<(), Error> {
-    let q = job.queue.borrow();
-    let data = q.memory.as_ref().ok_or(Error::Busy)?;
+    let mut q = job.queue.borrow_mut();
+    let data = q.memory.as_mut().ok_or(Error::Busy)?;
     let run = job.running.as_ref().ok_or(Error::Busy)?;
     let image = run.images.get(run.next).ok_or(Error::OutOfRange)?;
     let layout = protocol(queue::RingLayout::new(RING_ENTRIES))?;
@@ -224,6 +213,13 @@ fn detach_image(engine: &mut Engine<'_>, job: &Job) -> Result<(), Error> {
             memory.publish_owner(p.ring, offset, 8)?;
             cursor = protocol(layout.next(cursor))?;
         }
+    }
+    for entries in &image.rings {
+        let p = &mut data.pipes[entries.pipe];
+        p.pending = p
+            .pending
+            .checked_sub(entries.pointers.len() as u32)
+            .ok_or(Error::InvalidArgs)?;
     }
     for target in &image.targets {
         let p = &data.pipes[target.pipe];
@@ -324,19 +320,36 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     if !matches!(job.phase, JobPhase::Running | JobPhase::Retiring) {
         return Err(Failure::Rejected(Error::Busy));
     }
-    if engine.active.as_ref().map(|op| op.key) != Some(OperationKey::Job(job.ticket)) {
+    if !engine
+        .jobs
+        .iter()
+        .any(|running| running.ticket == job.ticket)
+    {
         return Err(Failure::Rejected(Error::AccessDenied));
     }
     let result = (|| {
-        engine.deadline().map_err(|failure| match failure {
-            Failure::Rejected(e) | Failure::Unknown(e) => e,
-        })?;
+        engine
+            .job_deadline(job.ticket)
+            .map_err(|failure| match failure {
+                Failure::Rejected(e) | Failure::Unknown(e) => e,
+            })?;
         job_events(engine, job)?;
         if job.phase == JobPhase::Running {
             if !image_completed(engine, job)? {
                 return Ok(None);
             }
-            if job.running.as_ref().unwrap().next < job.running.as_ref().unwrap().images.len() {
+            if job.running.as_ref().unwrap().batched {
+                // The last image's exact stamp and read pointer cover every
+                // earlier one on the same pipe: detach them all, in order.
+                let last = job.running.as_ref().unwrap().next;
+                for index in 0..=last {
+                    job.running.as_mut().unwrap().next = index;
+                    detach_image(engine, job)?;
+                }
+                job.running.as_mut().unwrap().next = last + 1;
+            } else if job.running.as_ref().unwrap().next
+                < job.running.as_ref().unwrap().images.len()
+            {
                 detach_image(engine, job)?;
                 job.running.as_mut().unwrap().next += 1;
             }
@@ -358,9 +371,18 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 }
             }
             job.phase = JobPhase::Retiring;
+            // Completion is proven and every use has ended: idle metadata
+            // returns to the queue's pool without a firmware TLB flush.
+            let mut q = job.queue.borrow_mut();
+            let data = q.memory.as_mut().ok_or(Error::Busy)?;
+            job.running
+                .as_mut()
+                .unwrap()
+                .metadata
+                .recycle(&mut data.spare);
         }
         let run = job.running.as_mut().unwrap();
-        match retire_buffers(engine, &mut run.retirement, &run.metadata)? {
+        match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
             Progress::Pending => Ok(None),
             Progress::Complete => Ok(Some(())),
         }
@@ -368,7 +390,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     match result {
         Ok(None) => Ok(JobProgress::Pending),
         Ok(Some(())) => {
-            engine.finish()?;
+            engine.finish_job(job.ticket)?;
             job.phase = JobPhase::Completed;
             Ok(JobProgress::Complete(CompletionProof {
                 queue: job.queue.clone(),
@@ -399,6 +421,9 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
         if active.key != key {
             return Ok(Progress::Pending);
         }
+    }
+    if engine.active.is_none() && !engine.jobs.is_empty() {
+        return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
         {
@@ -457,6 +482,11 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
                 memory.owner_complete_metadata_use(lease)?;
             }
         }
+        // The pool joins the queue's buffers for the same ordered unmap.
+        data.buffers
+            .try_reserve(data.spare.len())
+            .map_err(|_| Error::NoMemory)?;
+        data.buffers.extend(data.spare.drain(..).map(|s| s.buffer));
         retire_buffers(engine, &mut state.retirement, &data.buffers)
     })();
     match result {
@@ -485,6 +515,9 @@ pub(super) fn retire_unmap(engine: &mut Engine<'_>, id: UnmapId) -> Result<Progr
         if active.key != key {
             return Ok(Progress::Pending);
         }
+    }
+    if engine.active.is_none() && !engine.jobs.is_empty() {
+        return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
         engine.begin(key)?;

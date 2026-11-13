@@ -1,0 +1,215 @@
+--- a/src/asahi/lib/agx_bo.h
++++ b/src/asahi/lib/agx_bo.h
+@@ -37,6 +37,11 @@
+    /* BO is read-only from the GPU side
+     */
+    AGX_BO_READONLY = 1 << 5,
++
++   /* BO wraps memory the caller mapped (VK_EXT_external_memory_host): its CPU
++    * map is the caller's pointer, never unmapped or cached here.
++    */
++   AGX_BO_HOST = 1 << 6,
+ };
+ 
+ enum agx_va_flags {
+@@ -131,6 +136,8 @@
+ void agx_bo_reference(struct agx_bo *bo);
+ void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
+ struct agx_bo *agx_bo_import(struct agx_device *dev, int fd);
++struct agx_bo *agx_bo_import_host(struct agx_device *dev, void *ptr,
++                                  size_t size);
+ int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
+ void agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
+ 
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -86,7 +86,7 @@
+ {
+    const uint64_t handle = bo->handle;
+ 
+-   if (bo->_map)
++   if (bo->_map && !(bo->flags & AGX_BO_HOST))
+       munmap(bo->_map, bo->size);
+ 
+    /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
+@@ -251,7 +251,75 @@
+               "mmap failed: result=%p size=0x%llx fd=%i offset=0x%llx %m\n",
+               bo->_map, (long long)bo->size, dev->fd,
+               (long long)gem_mmap_offset.offset);
++   }
++}
++
++#if DETECT_OS_DROSS
++/* Dross-private ioctl, matching toolchain/native-agx/include/native_agx.h. */
++struct dross_asahi_gem_import_host {
++   uint64_t addr;
++   uint64_t size;
++   uint32_t flags;
++   uint32_t vm_id;
++   uint32_t handle;
++   uint32_t pad;
++};
++#define DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST                                      \
++   (0xc0000000u |                                                              \
++    ((uint32_t)sizeof(struct dross_asahi_gem_import_host) << 16) |            \
++    ('d' << 8) | 0x7f)
++#endif
++
++/* A BO over memory the caller mapped. The owner pins the Memory behind it;
++ * whole 16 KiB granules only. Returns NULL where unsupported.
++ */
++struct agx_bo *
++agx_bo_import_host(struct agx_device *dev, void *ptr, size_t size)
++{
++#if DETECT_OS_DROSS
++   if (!size || ((uintptr_t)ptr | size) & (AIL_PAGESIZE - 1))
++      return NULL;
++
++   struct dross_asahi_gem_import_host import = {
++      .addr = (uintptr_t)ptr,
++      .size = size,
++      .flags = DRM_ASAHI_GEM_VM_PRIVATE,
++      .vm_id = dev->vm_id,
++   };
++   if (drmIoctl(dev->fd, DROSS_IOCTL_ASAHI_GEM_IMPORT_HOST, &import))
++      return NULL;
++
++   pthread_mutex_lock(&dev->bo_map_lock);
++   struct agx_bo *bo = agx_lookup_bo(dev, import.handle);
++   dev->max_handle = MAX2(dev->max_handle, import.handle);
++   pthread_mutex_unlock(&dev->bo_map_lock);
++   assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
++
++   bo->dev = dev;
++   bo->size = size;
++   bo->align = AIL_PAGESIZE;
++   /* Shared: never returned to the BO cache. */
++   bo->flags = AGX_BO_HOST | AGX_BO_SHARED;
++   bo->handle = bo->uapi_handle = import.handle;
++   bo->prime_fd = -1;
++   bo->label = "Host memory";
++   bo->_map = ptr;
++   p_atomic_set(&bo->refcnt, 1);
++
++   bo->va = agx_va_alloc(dev, size, bo->align, 0, 0);
++   if (!bo->va ||
++       agx_bo_bind(dev, bo, bo->va->addr, size, 0,
++                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
++      agx_bo_free(dev, bo);
++      return NULL;
+    }
++   return bo;
++#else
++   (void)dev;
++   (void)ptr;
++   (void)size;
++   return NULL;
++#endif
+ }
+ 
+ struct agx_bo *
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -159,6 +159,7 @@
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = !DETECT_OS_DROSS,
++      .EXT_external_memory_host = DETECT_OS_DROSS,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -831,6 +832,9 @@
+       .maxMultiviewInstanceIndex = UINT32_MAX,
+       .maxPerSetDescriptors = UINT32_MAX,
+       .maxMemoryAllocationSize = (1ull << 37),
++
++      /* VK_EXT_external_memory_host: whole GPU pages */
++      .minImportedHostPointerAlignment = 16384,
+ 
+       /* Vulkan 1.2 properties */
+       .supportedDepthResolveModes =
+--- a/src/asahi/vulkan/hk_buffer.c
++++ b/src/asahi/vulkan/hk_buffer.c
+@@ -234,7 +234,17 @@
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       pExternalBufferProperties->externalMemoryProperties =
+          hk_dma_buf_mem_props;
++      return;
++#if DETECT_OS_DROSS
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++      pExternalBufferProperties->externalMemoryProperties =
++         (VkExternalMemoryProperties){
++            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++            .compatibleHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         };
+       return;
++#endif
+    default:
+       goto unsupported;
+    }
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -154,6 +154,31 @@
+ 
+    agx_bo_unreference(&dev->dev, bo);
+ 
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++hk_GetMemoryHostPointerPropertiesEXT(
++   VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   struct hk_physical_device *pdev = hk_device_physical(dev);
++
++   if (!DETECT_OS_DROSS ||
++       handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       (uintptr_t)pHostPointer & (16384 - 1))
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   uint32_t type_bits = 0;
++   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
++      const VkMemoryPropertyFlags flags = pdev->mem_types[t].propertyFlags;
++      if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++          (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++         type_bits |= 1 << t;
++   }
++   pMemoryHostPointerProperties->memoryTypeBits = type_bits;
+    return VK_SUCCESS;
+ }
+ 
+@@ -170,6 +195,8 @@
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+    const VkExportMemoryAllocateInfo *export_info =
+       vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
++   const VkImportMemoryHostPointerInfoEXT *host_info = vk_find_struct_const(
++      pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+    const VkMemoryType *type = &pdev->mem_types[pAllocateInfo->memoryTypeIndex];
+ 
+    VkExternalMemoryHandleTypeFlagBits handle_types = 0;
+@@ -195,7 +222,20 @@
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    mem->map = NULL;
+-   if (fd_info && fd_info->handleType) {
++   if (host_info && host_info->handleType) {
++      if (host_info->handleType !=
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++          pAllocateInfo->allocationSize != aligned_size) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
++      mem->bo = agx_bo_import_host(&dev->dev, host_info->pHostPointer,
++                                   aligned_size);
++      if (mem->bo == NULL) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
++   } else if (fd_info && fd_info->handleType) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);

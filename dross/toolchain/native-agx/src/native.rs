@@ -56,6 +56,24 @@ impl Transport for NativeTransport {
     }
 
     fn exchange(&self, packet: &Encoded, deadline_ns: u64) -> Result<Received<NativeMemory>> {
+        self.send(packet, None, deadline_ns)
+    }
+    fn exchange_import(
+        &self,
+        packet: &Encoded,
+        import: u32,
+        deadline_ns: u64,
+    ) -> Result<Received<NativeMemory>> {
+        self.send(packet, Some(import), deadline_ns)
+    }
+}
+impl NativeTransport {
+    fn send(
+        &self,
+        packet: &Encoded,
+        import: Option<u32>,
+        deadline_ns: u64,
+    ) -> Result<Received<NativeMemory>> {
         let deadline = Deadline::at_monotonic_ns(deadline_ns);
         let (reader, reply) = Channel::pair().map_err(error)?;
         let bytes = packet.channel_bytes().map_err(|_| Error::INVALID)?;
@@ -86,6 +104,19 @@ impl Transport for NativeTransport {
             message
                 .try_push_handle(readonly.into_untyped())
                 .map_err(|e| error(e.error))?;
+        }
+        if let Some(import) = import {
+            if !packet.header.import_memory {
+                return Err(Error::INVALID);
+            }
+            let alias = sys::dup(
+                Handle(import),
+                rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
+            )
+            .map_err(error)?;
+            // SAFETY: a fresh duplicate this call owns until it is transferred.
+            let alias = unsafe { OwnedHandle::<dross_rt::owned::Untyped>::from_raw(alias) };
+            message.try_push_handle(alias).map_err(|e| error(e.error))?;
         }
         if message.handle_count() != packet.header.attachment_count() {
             return Err(Error::PROTOCOL);

@@ -110,6 +110,7 @@ def sources(root, out):
             patches += [SDK / 'gl/patches/native-platform.patch',
                         HERE / 'patches/mesa-26.1.6-asahi-host-tools.patch',
                         HERE / 'patches/mesa-26.1.6-asahi-native.patch',
+                        HERE / 'patches/mesa-26.1.6-asahi-host-memory.patch',
                         HERE / 'patches/mesa-26.1.6-asahi-batch.patch']
         identity = {'name': name, 'url': url, 'sha256': expected,
                     'patches': {str(p.relative_to(SDK)): sha(p) for p in patches}}

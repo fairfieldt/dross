@@ -58,6 +58,8 @@ pub enum Op {
     SyncTransfer,
     SyncWait,
     SyncQuery,
+    /// A BO backed by the client's own Memory, attached to the request.
+    BoImport,
 }
 impl Op {
     fn parse(value: u16) -> Result<Self> {
@@ -84,6 +86,7 @@ impl Op {
             20 => Self::SyncTransfer,
             21 => Self::SyncWait,
             22 => Self::SyncQuery,
+            23 => Self::BoImport,
             _ => return Err(Error::Unsupported),
         })
     }
@@ -99,6 +102,8 @@ pub struct Header {
     pub reply: bool,
     pub body_memory: bool,
     pub bo_memory: bool,
+    /// Request only: the Memory a BoImport maps, after any body Memory.
+    pub import_memory: bool,
 }
 impl Header {
     pub fn encode(self) -> Result<[u8; HEADER_BYTES]> {
@@ -112,7 +117,8 @@ impl Header {
         b[20..24].copy_from_slice(&self.status.to_le_bytes());
         let flags = u32::from(self.reply)
             | (u32::from(self.body_memory) << 1)
-            | (u32::from(self.bo_memory) << 2);
+            | (u32::from(self.bo_memory) << 2)
+            | (u32::from(self.import_memory) << 3);
         b[24..28].copy_from_slice(&flags.to_le_bytes());
         Ok(b)
     }
@@ -125,7 +131,7 @@ impl Header {
             return Err(Error::Malformed);
         }
         let flags = u32::from_le_bytes(b[24..28].try_into().unwrap());
-        if flags & !7 != 0 {
+        if flags & !15 != 0 {
             return Err(Error::Malformed);
         }
         let h = Self {
@@ -136,6 +142,7 @@ impl Header {
             reply: flags & 1 != 0,
             body_memory: flags & 2 != 0,
             bo_memory: flags & 4 != 0,
+            import_memory: flags & 8 != 0,
         };
         h.validate()?;
         Ok(h)
@@ -145,6 +152,9 @@ impl Header {
             return Err(Error::TooLarge);
         }
         if !self.reply && (self.status != 0 || self.bo_memory) {
+            return Err(Error::Malformed);
+        }
+        if self.import_memory != (!self.reply && self.op == Op::BoImport) {
             return Err(Error::Malformed);
         }
         if self.reply
@@ -161,13 +171,14 @@ impl Header {
         }
         Ok(())
     }
-    /// Request attachments: fresh reply Channel, then optional request-data Memory.
-    /// Reply attachments: BO Memory only for a successful BoMap.
+    /// Request attachments: fresh reply Channel, then optional request-data
+    /// Memory, then a BoImport's Memory. Reply attachments: BO Memory only for
+    /// a successful BoMap.
     pub fn attachment_count(self) -> usize {
         if self.reply {
             usize::from(self.bo_memory)
         } else {
-            1 + usize::from(self.body_memory)
+            1 + usize::from(self.body_memory) + usize::from(self.import_memory)
         }
     }
 }
@@ -213,6 +224,14 @@ pub enum Request {
         binds: Vec<Bind>,
     },
     BoCreate {
+        size: u64,
+        flags: u32,
+        vm: u32,
+    },
+    /// Map `size` bytes of the attached Memory from `offset`. Both are whole
+    /// granules; flags and `vm` mean what they do for BoCreate.
+    BoImport {
+        offset: u64,
         size: u64,
         flags: u32,
         vm: u32,
@@ -284,6 +303,7 @@ impl Request {
             Self::VmDestroy { .. } => Op::VmDestroy,
             Self::VmBind { .. } => Op::VmBind,
             Self::BoCreate { .. } => Op::BoCreate,
+            Self::BoImport { .. } => Op::BoImport,
             Self::BoMap { .. } => Op::BoMap,
             Self::BoClose { .. } => Op::BoClose,
             Self::ObjectBind { .. } => Op::ObjectBind,
@@ -527,6 +547,7 @@ fn finish(request_id: u64, op: Op, reply: bool, status: i32, body: Vec<u8>) -> R
         reply,
         body_memory: !reply && body.len() + HEADER_BYTES > NATIVE_MESSAGE_BYTES,
         bo_memory: reply && status == 0 && op == Op::BoMap,
+        import_memory: !reply && op == Op::BoImport,
     };
     header.validate()?;
     Ok(Encoded { header, body })
@@ -557,6 +578,17 @@ pub fn encode_request(p: &RequestPacket) -> Result<Encoded> {
             }
         }
         Request::BoCreate { size, flags, vm } => {
+            w.u64(*size)?;
+            w.u32(*flags)?;
+            w.u32(*vm)?;
+        }
+        Request::BoImport {
+            offset,
+            size,
+            flags,
+            vm,
+        } => {
+            w.u64(*offset)?;
             w.u64(*size)?;
             w.u32(*flags)?;
             w.u32(*vm)?;
@@ -710,6 +742,27 @@ pub fn decode_request(channel: &[u8], copied_memory: Option<&[u8]>) -> Result<Re
                 return Err(Error::Unsupported);
             }
             Request::BoCreate { size, flags, vm }
+        }
+        Op::BoImport => {
+            let offset = r.u64()?;
+            let size = r.u64()?;
+            let flags = r.u32()?;
+            let vm = r.u32()?;
+            if size == 0 || size % GRANULE != 0 || offset % GRANULE != 0 {
+                return Err(Error::Malformed);
+            }
+            if offset.checked_add(size).is_none() {
+                return Err(Error::TooLarge);
+            }
+            if flags & !3 != 0 {
+                return Err(Error::Unsupported);
+            }
+            Request::BoImport {
+                offset,
+                size,
+                flags,
+                vm,
+            }
         }
         Op::BoMap => Request::BoMap { bo: r.u32()? },
         Op::BoClose => Request::BoClose { bo: r.u32()? },
@@ -927,7 +980,7 @@ pub fn encode_reply(p: &ReplyPacket) -> Result<Encoded> {
                 | (Op::ObjectBind, Reply::ObjectBound(x))
                 | (Op::QueueCreate, Reply::QueueCreated(x))
                 | (Op::SyncCreate, Reply::SyncCreated(x)) => w.u32(*x)?,
-                (Op::BoCreate, Reply::BoCreated { bo, size }) => {
+                (Op::BoCreate | Op::BoImport, Reply::BoCreated { bo, size }) => {
                     w.u32(*bo)?;
                     w.u64(*size)?;
                 }
@@ -1003,7 +1056,7 @@ pub fn decode_reply(channel: &[u8]) -> Result<ReplyPacket> {
         Op::ObjectBind => Reply::ObjectBound(r.u32()?),
         Op::QueueCreate => Reply::QueueCreated(r.u32()?),
         Op::SyncCreate => Reply::SyncCreated(r.u32()?),
-        Op::BoCreate => Reply::BoCreated {
+        Op::BoCreate | Op::BoImport => Reply::BoCreated {
             bo: r.u32()?,
             size: r.u64()?,
         },
