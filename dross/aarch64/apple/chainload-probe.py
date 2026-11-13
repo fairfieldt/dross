@@ -27,8 +27,11 @@ def main():
     manifest = json.loads((a.tools / 'host-tools.json').read_text())
     # Offsets from the load base, not ELF addresses (m1n1_symbols).
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from m1n1_symbols import base_offsets
-    entry, _ = base_offsets(a.tools / 'vendor/m1n1/build', ['rust_load_image'])['rust_load_image']
+    from m1n1_symbols import base_offsets, symbols, file_bytes
+    build = a.tools / 'vendor/m1n1/build'
+    entry, _ = base_offsets(build, ['rust_load_image'])['rust_load_image']
+    elf = (build / 'm1n1.elf').read_bytes()
+    code = file_bytes(elf, symbols(build / 'm1n1.elf')['rust_load_image'][0], 64)
     sys.path.insert(0, str(a.tools / 'vendor/m1n1/proxyclient'))
     os.environ['M1N1DEVICE'] = a.port
     from m1n1.proxy import UartInterface, M1N1Proxy
@@ -36,9 +39,8 @@ def main():
     proxy = M1N1Proxy(iface, debug=False)
     iface.nop()
     base = proxy.get_base()
-    # Call only into the m1n1 these offsets came from: its text must be what is running.
-    binary = (a.tools / 'vendor/m1n1/build/m1n1.bin').read_bytes()
-    if iface.readmem(base + 0x4000, 0x10000) != binary[0x4000:0x14000]:
+    # Call only into the m1n1 these offsets came from: the function's first bytes must be what is running there.
+    if iface.readmem(base + entry, 64) != code:
         raise SystemExit('the running proxy is not the m1n1 in --tools; nothing called')
     spec = a.spec.encode() + b'\0'
     text = proxy.malloc(len(spec))
@@ -67,7 +69,14 @@ def main():
     report['fastread'] = manifest.get('dross_chainload_fastread')
     print(json.dumps(report), flush=True)
     if a.reboot:
+        # The request has no reply; keep the port open until it is sent and the device drops the link.
         proxy.reboot()
+        iface.dev.flush()
+        try:
+            iface.dev.read(1)
+        except Exception:
+            pass
+        time.sleep(3)
 
 
 if __name__ == '__main__':

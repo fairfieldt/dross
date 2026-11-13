@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE))
 from m1n1_installed import MARKER, VERSION
 from m1n1_chainload import VERSION as ROLLBACK
 from m1n1_fastread import VERSION as FASTREAD
+from m1n1_chainload import ADT_VERSION
 
 BOOT_PART = 'disk0s6'
 DATA_PART = 'disk0s8'
@@ -129,8 +130,9 @@ def main():
         p.error('--out must be new')
     chain = json.loads((a.chain_tools / 'host-tools.json').read_text())
     if (not chain.get('chainloading') or chain.get('dross_installed_boot') != VERSION
-            or chain.get('dross_chainload_rollback') != ROLLBACK or chain.get('dross_chainload_fastread') != FASTREAD):
-        p.error('--chain-tools must be a chainloading build with the current USB gate, rollback and fast reads')
+            or chain.get('dross_chainload_rollback') != ROLLBACK or chain.get('dross_chainload_fastread') != FASTREAD
+            or chain.get('dross_chainload_adt') != ADT_VERSION):
+        p.error('--chain-tools must be a chainloading build with the current USB gate, rollback, fast reads and ADT move')
     m1n1 = a.chain_tools / 'vendor/m1n1/build/m1n1.bin'
     if sha(m1n1) != chain['m1n1_sha256']:
         p.error('chainloading m1n1 differs from its build receipt')
@@ -172,7 +174,7 @@ def main():
         'approved': '2026-11-12 ask_user 01a1d1d3: stage 1 with the dross-boot partition',
         'boot_partition': {'device': BOOT_PART, 'uuid': BOOT_UUID}, 'data_partition': {'device': DATA_PART, 'uuid': DATA_UUID},
         'stub': {'group': STUB_GROUP, 'store': STUB_STORE, 'asahi_stage1_sha256': ASAHI_STAGE1},
-        'gate': VERSION, 'rollback': ROLLBACK, 'fastread': FASTREAD, 'reused_dross': str(a.reuse_dross) if a.reuse_dross else None, 'chainload': spec.strip(), 'desktop_source': desktop['source'],
+        'gate': VERSION, 'rollback': ROLLBACK, 'fastread': FASTREAD, 'adt': ADT_VERSION, 'reused_dross': str(a.reuse_dross) if a.reuse_dross else None, 'chainload': spec.strip(), 'desktop_source': desktop['source'],
         'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
         'files': {f: {'bytes': (out / f).stat().st_size, 'sha256': sha(out / f)} for f in files}}, indent=2) + '\n')
     print(out)
