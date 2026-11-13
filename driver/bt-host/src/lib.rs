@@ -26,6 +26,7 @@ pub mod hci;
 pub mod host;
 pub mod l2cap;
 mod scan;
+pub mod smp;
 mod siphash;
 
 pub use addr::{Address, AddressKind, Peer};
