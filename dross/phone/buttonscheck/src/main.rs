@@ -154,8 +154,8 @@ fn run(handle: Handle) -> i32 {
     let (first, _) = hw.raw();
     let mut run = Run { keys: Keys::new(first, 0), stray: 0, resin: [false; 3], first_continue_ms: None };
     let (s126, s52, s24) = hw.slider();
-    out!("buttons: {} start slider {}", if attended { "attended" } else { "unattended" },
-        decode_slider(s126, s52, s24).map(Position::name).unwrap_or("fault"));
+    out!("buttons: {} start slider 126={} 52={} 24={}: {}", if attended { "attended" } else { "unattended" },
+        s126 as u8, s52 as u8, s24 as u8, decode_slider(s126, s52, s24).map(Position::name).unwrap_or("fault"));
     let mut slider_ok = 0u32;
     let mut waits_ok = 0u32;
     if attended {
