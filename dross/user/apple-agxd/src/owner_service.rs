@@ -177,6 +177,7 @@ fn run(
                 broker.backend_mut().diagnostics()
             );
             println!("agx service: broker timing {:?}", broker.timings());
+            println!("agx service: publish phases {:?}", crate::broker::diagnostics::phases());
         }
         // Endpoints wake this wait when a call arrives, and the mailbox
         // interrupt when the firmware reports progress. Without the interrupt
