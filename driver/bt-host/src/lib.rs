@@ -20,6 +20,7 @@ extern crate alloc;
 
 pub mod addr;
 pub mod att;
+pub mod crypto;
 pub mod discovery;
 pub mod hci;
 pub mod host;
