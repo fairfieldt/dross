@@ -743,6 +743,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 if !matches!(entry.object, Object::Memory(_)) {
                     return Err(Error::WrongType);
                 }
+                // a[3], if set: where the file's exact length goes (the memory is whole pages); u64::MAX when the
+                // Unix server does not say.
+                if a[3] != 0 {
+                    let length = reply.bytes.get(8..16).map_or(u64::MAX, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                    copy_out(&p, a[3], &length.to_le_bytes())?;
+                }
                 incoming.one(entry)
             } else {
                 Ok(0)

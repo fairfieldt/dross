@@ -524,6 +524,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "powerd",
+ "sha2",
 ]
 
 [[package]]
