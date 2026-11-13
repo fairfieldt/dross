@@ -631,6 +631,10 @@ pub enum ThreadState {
     /// Only the post, from what the list already had, with "Loading comments…" (1.6).
     #[default]
     Part,
+    /// The post and its comments are both on their way: the thread was opened from an
+    /// address the person pasted, not from a list that had the post (1.9). What the
+    /// answer brings is the post too, which is what `got` already takes from it.
+    Seeking,
     Ready,
     /// The comments are being asked for again, with nothing in the way.
     Loading,
@@ -677,6 +681,15 @@ impl Thread {
             asked: Vec::new(),
             votes: Vec::new(),
         }
+    }
+
+    /// A thread opened from an address (1.9), where nothing of the post is known yet.
+    /// The request it makes is the one an answer brings the whole post with, so this is
+    /// enough to ask with and to say "on its way" with.
+    pub fn seeking(group: &str, link: &str, sort: CommentSort, generation: u64) -> Self {
+        let mut thread = Self::new(unknown(group, link), sort, generation);
+        thread.state = ThreadState::Seeking;
+        thread
     }
 
     /// What to ask for this thread's comments.
@@ -1022,6 +1035,36 @@ fn deeper(node: &Node, at: &mut Vec<usize>, found: &mut Vec<Path>) {
     }
 }
 
+/// A post known only by where it is: a thread opened from an address has nothing else
+/// to say about it until the answer comes (1.9).
+fn unknown(group: &str, link: &str) -> Post {
+    Post {
+        id: format!("t3_{link}"),
+        link_id: link.to_string(),
+        title: String::new(),
+        author: String::new(),
+        sub: group.to_string(),
+        score: 0,
+        likes: None,
+        comments: 0,
+        created: 0,
+        permalink: String::new(),
+        url: None,
+        domain: String::new(),
+        over18: false,
+        stickied: false,
+        distinguished: api::Distinguished::None,
+        kind: api::Kind::Text,
+        media: api::Media {
+            kind: api::Kind::Text,
+            src: None,
+            preview: None,
+            items: Vec::new(),
+        },
+        selftext: String::new(),
+    }
+}
+
 /// Every comment that has something under it, at any depth. Those are the ones collapsing
 /// hides: a leaf comment's own line is all there is of it.
 fn with_replies(things: &[Thing]) -> Vec<String> {
@@ -1270,6 +1313,17 @@ impl Model {
         self.read.opened(&post.id, at, post.comments);
         self.thread = Some(asking);
         request
+    }
+
+    /// That a thread was opened from an address the person pasted (1.9). Nothing is
+    /// marked read by it yet: what the post is, and how many comments it has, comes with
+    /// the answer, and that is what marks it (2.6).
+    pub fn open_link(&mut self, group: &str, link: &str, sort: CommentSort) -> request::Request {
+        self.generation += 1;
+        let thread = Thread::seeking(group, link, sort, self.generation);
+        let asking = thread.request();
+        self.thread = Some(thread);
+        asking
     }
 
     /// That the reading pane has nothing in it.

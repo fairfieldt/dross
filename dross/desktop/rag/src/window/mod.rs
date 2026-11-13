@@ -32,9 +32,11 @@ use oscar_ui::{
     },
 };
 
+pub mod go_to;
 pub mod keys;
 pub mod menus;
 pub mod picture;
+pub mod server;
 
 use keys::Menu;
 
@@ -136,6 +138,18 @@ pub struct App {
     /// The search row above the list, while it's open (1.10). Escape closes it first of
     /// all, before zoom and before anything else (1.9).
     searching: bool,
+    /// The Go to Group dialog, while it's open (1.9).
+    go_to: Option<go_to::GoTo>,
+    /// The Server dialog, while it's open (1.11).
+    server: Option<server::Server>,
+    /// Where the window asks. The launcher says it, these files do, or the person does
+    /// through the Server dialog (1.11).
+    address: Option<String>,
+    /// The address Connect is waiting about, and the one to go back to if it doesn't
+    /// answer (1.11).
+    waiting_about: Option<(String, Option<String>)>,
+    /// An address the program is to use for what it asks next. Taken, so it's said once.
+    next_address: Option<Option<String>>,
     /// The reading pane has the whole window (1.9). `Z` puts it there and Escape takes
     /// it back; nothing else about the window changes.
     zoom: bool,
@@ -253,6 +267,11 @@ impl App {
             want_picture: None,
             link: None,
             searching: false,
+            go_to: None,
+            server: None,
+            address: None,
+            waiting_about: None,
+            next_address: None,
             zoom: false,
             history: History::default(),
             revisiting: false,
@@ -288,6 +307,16 @@ impl App {
         self.link.as_ref()
     }
 
+    /// The Go to Group dialog, while it's open (1.9).
+    pub fn go_to(&self) -> Option<&go_to::GoTo> {
+        self.go_to.as_ref()
+    }
+
+    /// The Server dialog, while it's open (1.11).
+    pub fn server(&self) -> Option<&server::Server> {
+        self.server.as_ref()
+    }
+
     /// What to ask at start: who is signed in, and what they read (1.4).
     pub fn start(&mut self) {
         self.ask(Request::Me);
@@ -312,6 +341,43 @@ impl App {
                 return;
             }
             self.link = None;
+        }
+        if let Some(at) = &self.go_to {
+            // Go to Group (1.9). A name that isn't one is said in the dialog, which
+            // stays open; a place is opened and the dialog is done.
+            match at.handle(ui, &event) {
+                go_to::Done::Held => return,
+                go_to::Done::Closed => {
+                    self.go_to = None;
+                    return;
+                }
+                go_to::Done::Went(place) => {
+                    self.go_to = None;
+                    match place {
+                        Place::List(view) => self.show_view(ui, view),
+                        Place::Thread { group, link } => self.open_at(ui, &group, &link),
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(at) = &self.server {
+            // Connect (1.11): the address is used from now on, and given back if nothing
+            // answers there.
+            match at.handle(ui, &event) {
+                server::Done::Held => return,
+                server::Done::Closed => {
+                    self.server = None;
+                    return;
+                }
+                server::Done::Connect(at) => {
+                    self.waiting_about = Some((at.clone(), self.address.clone()));
+                    self.address = Some(at.clone());
+                    self.next_address = Some(Some(at));
+                    self.ask(Request::Health);
+                    return;
+                }
+            }
         }
         match event {
             Event::CloseRequested => self.closed = true,
@@ -427,6 +493,36 @@ impl App {
                 _ => {}
             }
             self.show_reading(ui);
+            return;
+        }
+        // What Connect asked (1.11): an address that answered is kept and the dialog
+        // closes; one that didn't is given back, and the dialog says why.
+        if let Request::Health = asked {
+            match &reply.answer {
+                Answer::Health => {
+                    self.waiting_about = None;
+                    if let Some(at) = self.server.take() {
+                        at.close(ui);
+                    }
+                    self.error = None;
+                    // Everything the old address was answering for has to be asked again.
+                    self.opened = false;
+                    self.start();
+                }
+                Answer::Failed(why) => {
+                    if let Some((_, was)) = self.waiting_about.take() {
+                        self.address = was.clone();
+                        self.next_address = Some(was);
+                        if let Some(dialog) = &self.server {
+                            dialog.refused(ui, why);
+                        }
+                    }
+                    self.error = Some(why.clone());
+                    self.failed_at = self.now;
+                }
+                _ => {}
+            }
+            self.refresh(ui);
             return;
         }
         let groups_lane = matches!(
@@ -568,7 +664,7 @@ impl App {
             Place::List(view) => self.show_view(ui, view),
             // A thread that isn't in the list anymore can't be opened again: the list is
             // where a post comes from. The pointer stays where it moved to.
-            Place::Thread(id) => self.open_post(ui, &id),
+            Place::Thread { group, link } => self.open_at(ui, &group, &link),
         }
         self.revisiting = false;
     }
@@ -675,10 +771,12 @@ impl App {
             Subscribe => self.subscribe(ui),
             // The window is the program's to close; this is what says to close it.
             Close => self.closed = true,
-            // What these open is in its own file, and comes with the milestone that
-            // asks for it: the composer (8), and Go to Group, Server, Search, Find and
-            // the Keys window (7, next).
-            NewPost | Reply | GoTo | Server | Search | Find | Keys => {}
+            // Go to Group and Server, each in its own file (1.9, 1.11).
+            GoTo => self.open_go_to(ui),
+            Server => self.open_server(ui),
+            // What these open comes next: the composer is milestone 8's, and Search,
+            // Find in Thread and the Keys window are the rest of this one.
+            NewPost | Reply | Search | Find | Keys => {}
         }
     }
 
@@ -830,6 +928,44 @@ impl App {
     /// What the window has been asked to show: the search row is closed (1.10).
     fn close_search<B: Backend>(&mut self, _ui: &mut Ui<B>) {
         self.searching = false;
+    }
+
+    /// Go to Group (1.9). One at a time; asking again brings the same one forward.
+    fn open_go_to<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.go_to.is_some() {
+            return;
+        }
+        self.go_to = go_to::open(ui);
+    }
+
+    /// Server (1.11).
+    fn open_server<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.server.is_some() {
+            return;
+        }
+        self.server = server::open(ui, self.address.as_deref());
+    }
+
+    /// Where to ask, as the program said it at start — from its own files, or from the
+    /// launcher (1.11). With nothing from either, the Server dialog is what the person
+    /// is asked with, before anything else is asked.
+    pub fn set_address<B: Backend>(&mut self, ui: &mut Ui<B>, at: Option<String>) {
+        self.address = at;
+        if self.address.is_none() {
+            self.open_server(ui);
+        }
+    }
+
+    /// The address the window is asking at.
+    pub fn address(&self) -> Option<&str> {
+        self.address.as_deref()
+    }
+
+    /// The address to ask at now, if it changed (1.11). Taken, so it's said once; the
+    /// `None` inside is "there isn't one", which is where the window was before a
+    /// Connect that didn't answer.
+    pub fn take_address(&mut self) -> Option<Option<String>> {
+        self.next_address.take()
     }
 
     /// The picture window a person asked for, opened on the picture at `at` of the post
@@ -1157,33 +1293,63 @@ impl App {
     /// this session comes back from memory, at the place it was left; nothing else is
     /// asked for by itself (1.6).
     fn open_post<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
-        if self.open_id() == Some(id) || self.model.list.as_ref().is_none_or(|list| !list.has(id)) {
+        // Where the post is, which is what a thread is addressed by (1.9). A row of the
+        // list always says.
+        let where_it_is = self
+            .model
+            .list
+            .as_ref()
+            .and_then(|list| list.posts.iter().find(|post| post.id == id))
+            .map(|post| (post.sub.clone(), post.link_id.clone()));
+        // A row of the list always says where its post is; nothing else calls this
+        // without knowing.
+        if let Some((group, link)) = where_it_is {
+            self.open_at(ui, &group, &link);
+        }
+    }
+
+    /// Opening a thread by where it is (1.9): out of the list if it's in the list, out
+    /// of memory if it was read this session, and out of the server if neither — which
+    /// is what a pasted address or a place from the history has to fall back to.
+    fn open_at<B: Backend>(&mut self, ui: &mut Ui<B>, group: &str, link: &str) {
+        let id = full(link);
+        if self.open_id() == Some(id.as_str()) {
             return;
         }
+        // The list comes to it as a click would have: what's open is what's selected (1.5).
+        if self.model.list.as_ref().is_some_and(|list| list.has(&id)) {
+            self.select_id(ui, &id);
+        }
+        self.leave_reading(ui);
         // A thread is a place too (1.9).
         if !self.revisiting {
-            self.history.visit(Place::Thread(id.to_string()));
+            self.history.visit(Place::Thread {
+                group: group.to_string(),
+                link: link.to_string(),
+            });
         }
-        // The list comes to it as a click would have: what's open is what's selected (1.5).
-        self.select_id(ui, id);
-        self.leave_reading(ui);
-        if let Some(known) = self.memory.get(id).cloned() {
+        if let Some(known) = self.memory.get(&id).cloned() {
             self.model.thread = Some(known);
-            self.to_restore = Some(id.to_string());
+            self.to_restore = Some(id);
             self.refresh(ui);
             return;
         }
-        let post = self
+        let here = self
             .model
             .list
             .as_ref()
             .and_then(|list| list.posts.iter().find(|post| post.id == id).cloned());
-        let Some(post) = post else { return };
-        // Without a clock there's no time to mark it read at; nothing is then new, which
-        // is what a window that says no ages does (2.5).
-        let at = self.now.unwrap_or(i64::MAX);
-        let asking = self.model.open_post(&post, at, CommentSort::Best);
-        self.to_restore = Some(id.to_string());
+        self.to_restore = Some(id);
+        let asking = match here {
+            // Without a clock there's no time to mark it read at; nothing is then new,
+            // which is what a window that says no ages does (2.5).
+            Some(post) => {
+                let at = self.now.unwrap_or(i64::MAX);
+                self.model.open_post(&post, at, CommentSort::Best)
+            }
+            // Nothing here has the post: it comes with the answer (1.9).
+            None => self.model.open_link(group, link, CommentSort::Best),
+        };
         self.asking_for(Some(asking));
         self.refresh(ui);
     }
@@ -1937,12 +2103,18 @@ fn ranges(intl: &Intl) -> Vec<(Top, String)> {
     .collect()
 }
 
-/// Where the window has been (1.9). A place is one of the two things a person can be at
-/// here: a list — a group, a person, what a search found — or a thread in one.
+/// Where the window can be (1.9). A place is one of the two things a person can be at
+/// here: a list — a group, a person, what a search found — or a thread in one. Go to
+/// Group says one of these from what a person typed, and the history is a list of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Place {
+pub enum Place {
     List(View),
-    Thread(String),
+    /// A thread, by where it is: the group it's in and its own id. That's what its
+    /// address says, and what the list says, and so the one thing that can be asked for.
+    Thread {
+        group: String,
+        link: String,
+    },
 }
 
 /// The places the window has been, with a pointer at the one it's at (1.9). Alt-Left and

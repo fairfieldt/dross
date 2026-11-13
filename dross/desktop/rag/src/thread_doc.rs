@@ -96,6 +96,14 @@ pub struct Media<'a> {
 
 /// Every section of the reading pane, top to bottom (1.6).
 pub fn sections(thread: &Thread, ctx: &Ctx) -> Vec<Section> {
+    // A thread opened from an address has no post to say anything about yet (1.9): the
+    // answer brings the post with the comments, and until then there is nothing to show.
+    if thread.state == model::ThreadState::Seeking {
+        return vec![Section {
+            key: none_key().to_string(),
+            blocks: vec![Block::plain(ctx.intl.format(&m::read_opening()))],
+        }];
+    }
     let mut out = vec![post(thread, ctx), head(thread, ctx)];
     for (at, thing) in thread.comments.iter().enumerate() {
         match thing {

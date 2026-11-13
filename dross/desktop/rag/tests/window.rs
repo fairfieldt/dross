@@ -14,8 +14,15 @@ use oscar_rag::{
     window,
     window::keys::Command,
 };
+use oscar_rag::{
+    model::View,
+    request::{Sort, Top, UserSort},
+};
 use oscar_text::TextSystem;
-use oscar_ui::{Action, AnyId, Event, Headless, Info, Input, Item, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{
+    Action, AnyId, Event, Headless, Id, Info, Input, Item, Key, Mods, Role, Ui, UiOptions,
+    widgets::TextArea,
+};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
@@ -1644,4 +1651,246 @@ fn collapse_all_hides_every_reply_and_shows_it_again() {
     // The same key again, since a hidden comment's line is the only way to it.
     hold(&mut ui, &mut app, Key::Character('c'), Mods(Mods::SHIFT));
     assert_eq!(reading(&mut ui), before, "back as they were");
+}
+
+// --- Go to Group, and Server (1.9, 1.11) ---
+
+/// Typing into the dialog that's open, as a person would.
+fn type_words(ui: &mut Ui<Headless>, app: &mut App, words: &str) {
+    ui.dialog_window()
+        .expect("a dialog is open")
+        .type_text(words);
+    settle(ui, app);
+}
+
+/// What's in a dialog's field.
+fn typed(ui: &mut Ui<Headless>, field: Id<TextArea>) -> String {
+    ui.get(field).map(|field| field.text()).unwrap_or_default()
+}
+
+/// The Go to Group dialog, open.
+fn going_to() -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = with_posts();
+    command(&mut ui, &mut app, Command::GoTo);
+    assert!(app.go_to().is_some(), "the dialog is open");
+    (ui, app)
+}
+
+/// Pressing a dialog's main button, which is what Enter is (1.9).
+fn confirm(ui: &mut Ui<Headless>, app: &mut App) {
+    ui.dialog_window()
+        .expect("a dialog is open")
+        .input(Input::press(Key::Enter, Mods::default()));
+    settle(ui, app);
+}
+
+#[test]
+fn the_field_takes_what_a_person_might_have() {
+    use oscar_rag::window::{Place, go_to};
+    let group = |name: &str| {
+        Some(Place::List(View::Group {
+            name: name.into(),
+            sort: Sort::Hot,
+            t: Top::All,
+        }))
+    };
+    let person = |name: &str| {
+        Some(Place::List(View::User {
+            name: name.into(),
+            sort: UserSort::Hot,
+        }))
+    };
+    // The name on its own, and with its `r/` on the front, are the same place.
+    assert_eq!(go_to::meant("rust"), group("rust"));
+    assert_eq!(go_to::meant("r/rust"), group("rust"));
+    assert_eq!(go_to::meant("  r/rust  "), group("rust"));
+    // A group of groups is one name with the `+` in it (1.4).
+    assert_eq!(go_to::meant("rust+golang"), group("rust+golang"));
+    // Someone's posts.
+    assert_eq!(go_to::meant("u/seaofbroccoli"), person("seaofbroccoli"));
+    assert_eq!(go_to::meant("user/seaofbroccoli"), person("seaofbroccoli"));
+    // An address of a group, of a person, or of a post — which is the only one of
+    // these that says where a thread is (1.9).
+    assert_eq!(
+        go_to::meant("https://www.reddit.com/r/rust/"),
+        group("rust")
+    );
+    assert_eq!(
+        go_to::meant("https://old.reddit.com/user/seaofbroccoli"),
+        person("seaofbroccoli")
+    );
+    assert_eq!(
+        go_to::meant("https://reddit.com/r/rust/comments/z1/a_post/"),
+        Some(Place::Thread {
+            group: "rust".into(),
+            link: "z1".into(),
+        })
+    );
+    // A pasted address that lost its scheme is still Reddit's.
+    assert_eq!(go_to::meant("reddit.com/r/rust"), group("rust"));
+    // And what isn't a place is nothing: a name Reddit can't have, an address that
+    // only looks like one, and nothing at all.
+    assert_eq!(go_to::meant(""), None);
+    assert_eq!(go_to::meant("r/not a group"), None);
+    assert_eq!(go_to::meant("https://example.com/r/rust"), None);
+    assert_eq!(go_to::meant("https://reddit.com.evil.test/r/rust"), None);
+}
+
+#[test]
+fn going_to_a_group_opens_it_and_closes_the_dialog() {
+    let (mut ui, mut app) = going_to();
+    let field = app.go_to().expect("open").field();
+    type_words(&mut ui, &mut app, "r/golang");
+    assert_eq!(typed(&mut ui, field), "r/golang");
+    confirm(&mut ui, &mut app);
+    assert!(app.go_to().is_none(), "Go closed it");
+    let asked = server(&mut ui, &mut app);
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Listing { group, .. }] if group == "golang"
+        ),
+        "{asked:?}"
+    );
+    assert!(status(&mut ui).contains("golang"), "{}", status(&mut ui));
+}
+
+#[test]
+fn a_name_that_isn_t_one_is_said_in_the_dialog_and_it_stays_open() {
+    let (mut ui, mut app) = going_to();
+    type_words(&mut ui, &mut app, "not a group");
+    confirm(&mut ui, &mut app);
+    // The words are in the dialog, and the window didn't move (1.9).
+    let said = ui
+        .dialog_window()
+        .expect("the dialog stays open")
+        .describe()
+        .into_iter()
+        .filter(|info| info.role == Role::Label)
+        .map(|info| plain(&info.name))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    assert!(said.contains("No such group."), "{said}");
+    assert!(status(&mut ui).contains("front"), "{}", status(&mut ui));
+    assert!(pending(&mut app).is_empty(), "nothing was asked");
+    // Cancel leaves it, as Escape does.
+    ui.dialog_window()
+        .expect("still open")
+        .input(Input::press(Key::Escape, Mods::default()));
+    settle(&mut ui, &mut app);
+    assert!(app.go_to().is_none(), "Escape left it open");
+}
+
+#[test]
+fn a_pasted_post_address_opens_that_thread() {
+    let (mut ui, mut app) = with_posts();
+    command(&mut ui, &mut app, Command::GoTo);
+    type_words(
+        &mut ui,
+        &mut app,
+        "https://www.reddit.com/r/golang/comments/q9/another/",
+    );
+    confirm(&mut ui, &mut app);
+    assert!(app.go_to().is_none());
+    // The thread is asked for by where it is.
+    let jobs = app.take_jobs();
+    let asked: Vec<Request> = jobs.iter().map(|job| job.request.clone()).collect();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [Request::Comments { group, link, .. }] if group == "golang" && link == "q9"
+        ),
+        "{asked:?}"
+    );
+    // And until the answer brings the post, the reading pane has nothing to say
+    // about it but that it's on its way (1.9).
+    assert!(says(&mut ui, "Loading…"), "{:?}", reading(&mut ui));
+    for job in &jobs {
+        let (status, body) = said(&job.request);
+        app.news(
+            &mut ui,
+            Reply {
+                id: job.id,
+                generation: job.generation,
+                answer: interpret(&job.request, status, &body),
+            },
+        );
+    }
+    settle(&mut ui, &mut app);
+    assert!(says(&mut ui, "How to borrow without copying"));
+}
+
+#[test]
+fn the_server_dialog_opens_when_there_is_no_address() {
+    let (mut ui, mut app) = opened();
+    assert!(app.server().is_none(), "nothing asked yet");
+    app.set_address(&mut ui, None);
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_some(), "it asks where qoi is (1.11)");
+    // The window asks nothing until there is an address.
+    assert!(pending(&mut app).is_empty());
+}
+
+#[test]
+fn connect_keeps_an_address_only_when_something_answers() {
+    let (mut ui, mut app) = opened();
+    app.set_address(&mut ui, Some("rd.tdf.sh".into()));
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_none(), "there was an address");
+    command(&mut ui, &mut app, Command::Server);
+    let dialog = app.server().expect("the dialog is open");
+    // It says what it has now, which is what a person would want to correct.
+    let field = dialog.field();
+    assert_eq!(
+        ui.get(field).map(|field| field.text()).unwrap_or_default(),
+        "rd.tdf.sh"
+    );
+    // Connect asks that address whether it answers (1.11).
+    confirm(&mut ui, &mut app);
+    let jobs = app.take_jobs();
+    let asked: Vec<Request> = jobs.iter().map(|job| job.request.clone()).collect();
+    assert_eq!(asked, [Request::Health]);
+    assert_eq!(app.address(), Some("rd.tdf.sh"));
+    // The dialog is still open: it only closes when something answered.
+    assert!(app.server().is_some());
+    // It says no. The window is back where it was, and the dialog says why.
+    app.news(
+        &mut ui,
+        Reply {
+            id: jobs[0].id,
+            generation: jobs[0].generation,
+            answer: Answer::Failed(Failure::Unreachable),
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_some(), "it stays open to be changed");
+    let said = ui
+        .dialog_window()
+        .expect("the dialog is open")
+        .describe()
+        .into_iter()
+        .filter(|info| info.role == Role::Label)
+        .map(|info| plain(&info.name))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    assert!(said.contains("Can't reach the server"), "{said}");
+    // It says yes. The dialog closes and everything is asked again there.
+    confirm(&mut ui, &mut app);
+    let jobs = app.take_jobs();
+    assert_eq!(jobs.len(), 1, "one Health ask");
+    app.news(
+        &mut ui,
+        Reply {
+            id: jobs[0].id,
+            generation: jobs[0].generation,
+            answer: Answer::Health,
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(app.server().is_none(), "it closed");
+    let asked = pending(&mut app);
+    assert!(
+        asked.contains(&Request::Me) && asked.contains(&Request::Subs),
+        "{asked:?}"
+    );
 }

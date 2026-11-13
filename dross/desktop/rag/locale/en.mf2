@@ -130,6 +130,9 @@ try_again = {{Try again}}
 # The reading pane (1.6).
 read_none = {{Select a post to read it.}}
 read_loading = {{Loading comments…}}
+# A thread opened from an address: the post itself is on its way too (1.9), so the
+# reading pane can't say anything about it yet.
+read_opening = {{Loading…}}
 no_comments = {{No comments yet.}}
 
 # The header block. Each line is one label and what it names.
@@ -254,6 +257,8 @@ server_title = {{Server}}
 server_address = {{Address}}
 server_prompt = {{For example rd.tdf.sh}}
 server_connect = {{Connect}}
+# What Connect says about words that aren't a host at all, before it asks anything.
+server_no_host = {{That isn't an address.}}
 
 # Search (1.10). The row above the list, what its two choices are, and what the status
 # line says while a search is what's showing.
