@@ -199,7 +199,9 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                     result.append(f'native mic-service-check @miccheck=view @micdenied=denied %ms={mic_check}')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
-                       f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
+                       # With Wi-Fi, also on its address: wired SSH is slow and lossy once Wi-Fi is up
+                       # while Wi-Fi moved 3 MB in 0.3 s (results/net-two-links-2045).
+                       f'start /usr/sbin/dropbear -F -s -p {"" if wifi else f"{address.ip}:"}22 -r /tmp/m2-hostkey',
                        'check /usr/bin/kmsg 0 /tmp/boot.log']
             if dcp is not None:
                 if windowd_gpu:
