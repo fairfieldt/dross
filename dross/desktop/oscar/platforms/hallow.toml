@@ -59,7 +59,8 @@ drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=
            "require pinctrlready 5000 7265616479",
            "native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0"]
 services = ["service apple-pcie-link %mode=wifi %cpu=7 @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
-broker = "@wifistore=view/wifi %rules/wifi=wifi:files @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
+# power:power: the Wi-Fi owner reads the adapter state, power save off on AC and on on battery.
+broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
 fsd = "%wifi-root=/wifi"
 tray = "@wifiui=wifi"
 add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
@@ -149,11 +150,13 @@ late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-
 # The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
 # an image ship.py --boot staged, keeping the current one as previous.bin. Nothing staged: it only reads and reports.
 [features.boot-update]
-channels = ["channel bootslots", "channel bootview"]
+channels = ["channel bootslots", "channel bootview", "channel trialok"]
 broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
 late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
 # After the desktop: a trial image is confirmed once boot-update has run 30 s.
-after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot"]
+after-session = ["service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog"]
+# On a trial start, apple-watchdog feeds the timer stage 1 armed until boot-update confirms, giving up after 180 s.
+add = { apple-watchdog = "%slot=$dross-boot-slot @trialok=trial" }
 
 # One client with camera authority and one view without: streams, then checks the camera went off. It checks only
 # when shipped (%run-from-start=2): ship.py --restart camera-check runs it on the running machine.
