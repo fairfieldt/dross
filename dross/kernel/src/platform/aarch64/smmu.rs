@@ -258,9 +258,11 @@ fn power_ready(group: &Group) -> Result<(), Error> {
 /// The USB controller can't address memory: its power domain is up, the
 /// branches the kernel profile holds are on (so DSTS is readable) and the core
 /// reports halted (DSTS.DEVCTRLHLT, Linux core.h). Only the lease holder asks.
+/// Its TBU (anoc_2, HLOS1_VOTE_AGGRE_NOC_MMU_TBU2_GDSC) must report power too.
 fn usb_quiescent(group: &Group) -> Result<(), Error> {
     let gcc = group.scope.gcc;
     if mapped_read(gcc + 0xf008) & (1 << 16) == 0
+        || mapped_read(gcc + 0x7d038) & (1 << 31) == 0
         || !branch_on(gcc + 0xf00c)
         || !branch_on(gcc + 0x502c)
         || !branch_on(gcc + 0x8201c)

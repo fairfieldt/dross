@@ -878,6 +878,7 @@ fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
 /// the core reports halted, and the caller holds the lease.
 fn usb_powered_and_halted() {
     write(0x10f008, 1 << 16);
+    write(0x17d038, 1 << 31);
     for branch in [0x10f00c, 0x10502c, 0x18201c] {
         write(branch, 1);
     }
@@ -925,9 +926,10 @@ fn usb_bank_refuses_without_writing_unless_powered_halted_and_leased() {
     smmu::register_ufs(scope()).unwrap();
     smmu::register_usb().unwrap();
     let ufs = open().unwrap();
-    let cases: [(&str, fn()); 4] = [
+    let cases: [(&str, fn()); 5] = [
         ("no USB lease", || hooks().lock().unwrap().deny_usb_owner = true),
         ("power domain off", || write(0x10f008, 0)),
+        ("TBU off", || write(0x17d038, 0)),
         ("master clock off", || write(0x10f00c, 1 << 31 | 1)),
         ("controller running", || write(0x0a60c70c, 0)),
     ];

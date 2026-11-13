@@ -11,6 +11,10 @@
 //! the values the UFS plan holds them. The master clock is 200 MHz (GPLL0 / 3), what Linux's table gives for the tree's 150 MHz
 //! request and the stock tree's `qcom,core-clk-rate`.
 //! Bus: SN11 is the one BCM of Linux's two USB paths (`interconnect/qcom/sdm845.c`) the UFS plan does not already hold.
+//! SMMU: stream 0x740 is in the stock tree's anoc_2_tbu range (0x400-0x7ff), whose `vdd-supply` is
+//! hlos1_vote_aggre_noc_mmu_tbu2_gdsc (GCC 0x7d038, VOTABLE; mainline v6.12 sdm845.dtsi gives the TBU the same power domain).
+//! The stock SMMU driver votes it while a master behind that TBU is attached; this profile votes it too, as gdsc_enable does a
+//! VOTABLE GDSC (clear SW_COLLAPSE, poll PWR_ON in GDSCR, the stock `qcom,gds-timeout` of 500 us).
 //! Active-only votes; no off-vote or power-down is ever sent.
 use crate::{
     Block, Error, Registers, Result,
@@ -31,6 +35,8 @@ const MODE: u32 = 8;
 pub const COMMANDS: usize = RAILS.len() * 3;
 
 pub const GPLL0_VOTE: u32 = 0x52000;
+/// HLOS1_VOTE_AGGRE_NOC_MMU_TBU2_GDSC: APSS's vote for the TBU in front of the controller's SMMU stream.
+pub const TBU2_GDSC: u32 = 0x7d038;
 pub const GDSCR: u32 = 0xf004;
 pub const CONTROLLER_BCR: u32 = 0xf000;
 pub const PHY_BCR: u32 = 0x12000;
@@ -40,10 +46,24 @@ pub const MOCK_UTMI_RCG: u32 = 0xf030;
 pub const BRANCHES: [u32; 5] = [0x502c, 0xf00c, 0x8201c, 0xf010, 0xf014];
 /// gcc_usb_phy_cfg_ahb2phy_clk: hardware clock gating (hwcg bit 1), so its halt bit means nothing once on.
 pub const PHY_AHB: u32 = 0x6a004;
-/// Every GCC register this reads or writes, for the before/after report. Pages 0x5000, 0xf000, 0x12000, 0x52000, 0x6a000 and
-/// 0x82000; none is a page Linux's commit says resets the phone when probed (0x47000, 0x4b000).
-pub const REPORT: [u32; 13] =
-    [GDSCR, GDSCR + 4, CONTROLLER_BCR, MASTER_RCG, MASTER_RCG + 4, MOCK_UTMI_RCG, MOCK_UTMI_RCG + 4, 0x502c, 0xf00c, 0x8201c, 0xf010, 0xf014, PHY_AHB];
+/// Every GCC register this reads or writes, for the before/after report. Pages 0x5000, 0xf000, 0x12000, 0x52000, 0x6a000,
+/// 0x7d000 and 0x82000; none is a page Linux's commit says resets the phone when probed (0x47000, 0x4b000).
+pub const REPORT: [u32; 14] = [
+    GDSCR,
+    GDSCR + 4,
+    CONTROLLER_BCR,
+    MASTER_RCG,
+    MASTER_RCG + 4,
+    MOCK_UTMI_RCG,
+    MOCK_UTMI_RCG + 4,
+    0x502c,
+    0xf00c,
+    0x8201c,
+    0xf010,
+    0xf014,
+    PHY_AHB,
+    TBU2_GDSC,
+];
 
 const GDSC_WAIT_MASK: u32 = 0xfff << 12;
 /// EN_REST_WAIT 2, EN_FEW_WAIT 8, CLK_DIS_WAIT 2.
@@ -52,6 +72,8 @@ const GDSC_SW_COLLAPSE: u32 = 1 << 0;
 const GDSC_HW_CONTROL: u32 = 1 << 1;
 const GDSC_SW_OVERRIDE: u32 = 1 << 2;
 const GDSC_POWER_UP_COMPLETE: u32 = 1 << 16;
+/// A VOTABLE GDSC reports in GDSCR itself (gdsc.c PWR_ON_MASK).
+const GDSC_PWR_ON: u32 = 1 << 31;
 const RCG_UPDATE: u32 = 1 << 0;
 const RCG_ROOT_EN: u32 = 1 << 1;
 const RCG_ROOT_OFF: u32 = 1 << 31;
@@ -181,6 +203,9 @@ pub fn hold_gcc<R: Registers>(io: &mut R) -> Result<()> {
     // GPLL0 source vote, as the UFS plan: the master RCG's parent. Never reconfigure the shared PLL.
     update(io, Block::Gcc, GPLL0_VOTE, 1, 1)?;
     wait(io, Block::Gcc, GPLL0_VOTE, 1, 1, 1000)?;
+    // The TBU in front of stream 0x740: APSS's vote on. Others may vote it too; this never takes a vote away.
+    update(io, Block::Gcc, TBU2_GDSC, GDSC_SW_COLLAPSE, 0)?;
+    wait(io, Block::Gcc, TBU2_GDSC, GDSC_PWR_ON, GDSC_PWR_ON, 500)?;
     // gdsc_init, then gdsc_enable: software collapse control, hardware sequencing with Linux's wait values.
     update(io, Block::Gcc, GDSCR, GDSC_HW_CONTROL | GDSC_SW_OVERRIDE | GDSC_WAIT_MASK, GDSC_WAIT)?;
     update(io, Block::Gcc, GDSCR, GDSC_SW_COLLAPSE, 0)?;
@@ -221,6 +246,7 @@ mod tests {
         let mut bus = Bus::new();
         bus.registers.insert((0, GDSCR + 4), GDSC_POWER_UP_COMPLETE);
         bus.registers.insert((0, PHY_AHB), BRANCH_HW_GATED);
+        bus.registers.insert((0, TBU2_GDSC), GDSC_PWR_ON | GDSC_SW_COLLAPSE);
         bus
     }
 
@@ -293,6 +319,7 @@ mod tests {
             gcc,
             [
                 (GPLL0_VOTE, 1),
+                (TBU2_GDSC, GDSC_PWR_ON),
                 (GDSCR, 0x0028_2000),
                 (GDSCR, 0x0028_2000),
                 (CONTROLLER_BCR, 1),
@@ -326,8 +353,13 @@ mod tests {
     #[test]
     fn a_power_domain_that_never_comes_up_stops_before_any_reset_or_clock() {
         let mut bus = Bus::new();
+        bus.registers.insert((0, TBU2_GDSC), GDSC_PWR_ON);
         assert_eq!(hold_gcc(&mut bus), Err(Error::Timeout(Block::Gcc, GDSCR + 4)));
-        assert!(bus.writes.iter().all(|w| w.1 == GPLL0_VOTE || w.1 == GDSCR));
+        assert!(bus.writes.iter().all(|w| [GPLL0_VOTE, TBU2_GDSC, GDSCR].contains(&w.1)));
+        // A TBU that never powers stops before the controller's domain is touched.
+        let mut bus = Bus::new();
+        assert_eq!(hold_gcc(&mut bus), Err(Error::Timeout(Block::Gcc, TBU2_GDSC)));
+        assert!(!bus.writes.iter().any(|w| w.1 == GDSCR));
     }
 
     #[test]

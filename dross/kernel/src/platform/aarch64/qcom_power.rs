@@ -196,10 +196,10 @@ impl KernelRegisters {
             Block::Gcc => {
                 let page = offset & !4095;
                 // 0x17000: GENI SE4 (speaker amplifier) branches and RCG, read only.
-                // 0x5000, 0xf000, 0x12000, 0x6a000: USB (qcom_platform::usb).
+                // 0x5000, 0xf000, 0x12000, 0x6a000, 0x7d000: USB (qcom_platform::usb).
                 if ![
                     0, 0x5000, 0xf000, 0x12000, 0x17000, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x6a000,
-                    0x71000, 0x77000, 0x82000, 0x8a000, 0x8c000,
+                    0x71000, 0x77000, 0x7d000, 0x82000, 0x8a000, 0x8c000,
                 ]
                 .contains(&page)
                     || write && (page == 0 || page == 0x17000 || page == 0x18000)
@@ -892,6 +892,7 @@ pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
         (0x10f000, 4096),
         (0x112000, 4096),
         (0x16a000, 4096),
+        (0x17d000, 4096),
         (0x18a000, 4096),
         (0x18c000, 4096),
         (0x179e0000, 0x4000),

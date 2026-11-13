@@ -46,6 +46,7 @@ pub mod io{
   // USB GCC: the power domain reports up, an RCG update takes.
   if a==0x10f004&&v&1==0{m.words.insert(0x10f008,1<<16);}
   if a==0x10f018||a==0x10f030{m.words.insert(a,v&!1);}
+  if a==0x17d038&&v&1==0{m.words.insert(a,v|1<<31);}
   if a==0x1799000c{m.words.insert(0xc300028,0xffff);m.words.insert(0xc300014,0xffff);if m.words.get(&0xc30002c)==Some(&0xffff){m.words.insert(0xc300030,0xffff);}if m.words.get(&0xc300100)==Some(&96){m.words.insert(0xc300100,0);}}
  }
 }
@@ -190,7 +191,7 @@ fn adsp_database()->Vec<u8> {
   let case=std::env::var("MSS_CASE").unwrap();
   assert_eq!(format!("{tuning:?}"),if case=="usb-overlay"{"Overlay"}else{"Base"});
   assert!(matches!(p::register_optional_usb(&tree),Err(Error::Busy)));
-  for page in [0x105000,0x10f000,0x112000,0x16a000]{assert!(p::kernel_mmio_owned(page,4096),"{page:#x}");}
+  for page in [0x105000,0x10f000,0x112000,0x16a000,0x17d000]{assert!(p::kernel_mmio_owned(page,4096),"{page:#x}");}
   assert!(model().lock().unwrap().writes.is_empty(),"admission wrote MMIO");
   // Mapping any window, even read-only, needs the lease.
   for (base,size) in [(0x0a600000,0x1000),(0x0a6f8000,0x1000),(0x088e2000,0x1000)] {assert!(p::authorize_mmio(&process,base,size,false).is_err());}
@@ -204,6 +205,7 @@ fn adsp_database()->Vec<u8> {
   let writes=model().lock().unwrap().writes.clone();
   let gcc:Vec<(u64,u32)>=writes.iter().copied().filter(|(a,_)|(0x100000..0x200000).contains(a)).collect();
   let at=|w:(u64,u32)|gcc.iter().position(|x|*x==w).unwrap_or_else(||panic!("no write {w:x?}"));
+  assert!(at((0x17d038,0))<at((0x10f000,1)),"the TBU vote before the controller");
   assert!(at((0x10f000,1))<at((0x10f000,0)),"controller reset pulse");
   assert!(at((0x10f000,0))<at((0x10f01c,0x105)),"reset before the master rate");
   assert!(at((0x10f00c,1))<at((0x112000,1)),"branches before the PHY reset");

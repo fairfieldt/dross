@@ -146,15 +146,15 @@ impl UsbHeld {
 }
 
 fn report(label: &str, words: &[u32; usb::REPORT.len()]) {
-    // REPORT order: GDSCR CFG, BCR, master CMD CFG, mock CMD CFG, cfg_noc master aggre sleep mock, ahb2phy.
+    // REPORT order: GDSCR CFG, BCR, master CMD CFG, mock CMD CFG, cfg_noc master aggre sleep mock, ahb2phy, TBU2 GDSC.
     let w = words;
     crate::println!(
         "qcom-usb: {label} gdsc {:08x} {:08x} bcr {:x} rcg {:08x} {:08x} {:08x} {:08x}",
         w[0], w[1], w[2], w[3], w[4], w[5], w[6]
     );
     crate::println!(
-        "qcom-usb: {label} branches {:08x} {:08x} {:08x} {:08x} {:08x} phy-ahb {:08x}",
-        w[7], w[8], w[9], w[10], w[11], w[12]
+        "qcom-usb: {label} branches {:08x} {:08x} {:08x} {:08x} {:08x} phy-ahb {:08x} tbu2 {:08x}",
+        w[7], w[8], w[9], w[10], w[11], w[12], w[13]
     );
 }
 
