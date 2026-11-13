@@ -19,7 +19,7 @@ No hardware power authority is published and no physical operation occurs.
 """
 import argparse,pathlib,json,re,subprocess
 p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--power-source',type=pathlib.Path,required=True);p.add_argument('--dtb',type=pathlib.Path,required=True)
-p.add_argument('--overlay-dtb',type=pathlib.Path,help='the same tree with the OnePlus DTBO entry applied, for the usb-overlay and Bluetooth scenarios');a=p.parse_args()
+p.add_argument('--overlay-dtb',type=pathlib.Path,help='the same tree with the OnePlus DTBO entry applied, for the usb-overlay scenario');a=p.parse_args()
 root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);platform=root/'dross/kernel/src/platform/aarch64'
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
@@ -455,9 +455,10 @@ for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power',
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
- for case in ['usb-overlay','bt','bt-clock-off','bt-stopped']:
+ # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
+ for case in ['bt','bt-clock-off','bt-stopped']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
-else:
- print('Scenario: usb-overlay and bt skipped (no --overlay-dtb)',flush=True)
-print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','qcom_usb_power','qcom_bt_uart','QMP','RSC','ledger','publication']),indent=2))
+ print('Scenario: usb-overlay',flush=True)
+ subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE='usb-overlay'))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))
