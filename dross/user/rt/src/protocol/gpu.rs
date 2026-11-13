@@ -57,6 +57,18 @@ pub fn connections(parent: &Bootstrap, mut child: Builder) -> Result<Builder, Er
     Ok(child)
 }
 
+/// For a parent that mints its child's renderer itself with [`connect`]: a copy of its `vulkan-driver` module for
+/// the child, without write access, or none if it has none. The caller owns it until the child's bootstrap is sent.
+pub fn driver(parent: &Bootstrap) -> Result<Option<Handle>, Error> {
+    let close = |handle| { let _ = sys::close(handle); };
+    let mut drivers = driver_handles(parent, |h| sys::dup(h, DRIVER_RIGHTS), close)?;
+    if drivers.len() > 1 {
+        for handle in drivers { close(handle); }
+        return Err(Error::InvalidArgs);
+    }
+    Ok(drivers.pop())
+}
+
 fn driver_handles(
     parent: &Bootstrap,
     mut dup: impl FnMut(Handle) -> Result<Handle, Error>,
