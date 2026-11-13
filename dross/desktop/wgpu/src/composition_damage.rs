@@ -193,17 +193,13 @@ impl DamageRenderer {
         recv.recv_timeout(Duration::from_millis(500))??;
         Ok(())
     }
-    fn finish(&mut self, encoder: wgpu::CommandEncoder, commands: &mut Vec<wgpu::CommandBuffer>) {
-        let t = Instant::now();
-        commands.push(encoder.finish());
-        self.stages.finish_ns += t.elapsed().as_nanos();
-    }
-    /// One queue submission and one wait for a frame's command buffers. Each
-    /// buffer keeps its bounded amount of work.
-    fn submit(&mut self, commands: Vec<wgpu::CommandBuffer>) {
+    fn submit(&mut self, encoder: wgpu::CommandEncoder) {
         let whole = Instant::now();
         let t = Instant::now();
-        let index = self.base.gpu.queue.submit(commands);
+        let command = encoder.finish();
+        self.stages.finish_ns += t.elapsed().as_nanos();
+        let t = Instant::now();
+        let index = self.base.gpu.queue.submit([command]);
         self.stages.submit_ns += t.elapsed().as_nanos();
         let t = Instant::now();
         self.base.gpu.wait(index);
@@ -215,14 +211,6 @@ impl DamageRenderer {
             .max(whole.elapsed().as_nanos());
     }
     fn read_mapped(&mut self, plan: &Plan) -> Result<()> {
-        let mut commands = Vec::new();
-        self.encode_reads(plan, &mut commands)?;
-        #[cfg(feature = "private-submit-trace")]
-        let _submission_trace = dross_submit_trace::submission(4);
-        self.submit(commands);
-        self.map_reads(plan)
-    }
-    fn encode_reads(&mut self, plan: &Plan, commands: &mut Vec<wgpu::CommandBuffer>) -> Result<()> {
         let copies = plan.copies();
         let mut first = 0;
         while first < copies.len() {
@@ -249,12 +237,11 @@ impl DamageRenderer {
                 );
             }
             self.stages.encode_ns += t.elapsed().as_nanos();
-            self.finish(encoder, commands);
+            #[cfg(feature = "private-submit-trace")]
+            let _submission_trace = dross_submit_trace::submission(4);
+            self.submit(encoder);
             first = end;
         }
-        Ok(())
-    }
-    fn map_reads(&mut self, plan: &Plan) -> Result<()> {
         let bytes = plan.words * 4;
         self.stages.readback_bytes += bytes as u64;
         if bytes == 0 {
@@ -400,9 +387,7 @@ impl DamageRenderer {
         params.staging.unmap();
         self.stages.unmap_ns += t.elapsed().as_nanos();
         self.stages.upload_bytes = source_bytes + params_bytes;
-        // Bound upload copy command buffers too, including large first-frame
-        // snapshots. The whole frame is one submission.
-        let mut commands = Vec::new();
+        // Bound upload copy submissions too, including large first-frame snapshots.
         for (which, bytes) in [(0, source_bytes), (1, params_bytes)] {
             let mut offset = 0;
             while offset < bytes {
@@ -420,7 +405,10 @@ impl DamageRenderer {
                     .create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(&pool.staging, offset, &pool.gpu, offset, size);
                 self.stages.encode_ns += t.elapsed().as_nanos();
-                self.finish(encoder, &mut commands);
+                #[cfg(feature = "private-submit-trace")]
+                let _submission_trace =
+                    dross_submit_trace::submission(if which == 0 { 1 } else { 2 });
+                self.submit(encoder);
                 offset += size;
             }
         }
@@ -443,16 +431,12 @@ impl DamageRenderer {
             }
             self.stages.encode_ns += t.elapsed().as_nanos();
             self.stages.dispatches += (end - first) as u64;
-            self.finish(encoder, &mut commands);
-            first = end;
-        }
-        self.encode_reads(&plan, &mut commands)?;
-        {
             #[cfg(feature = "private-submit-trace")]
             let _submission_trace = dross_submit_trace::submission(3);
-            self.submit(commands);
+            self.submit(encoder);
+            first = end;
         }
-        self.map_reads(&plan)?;
+        self.read_mapped(&plan)?;
         let t = Instant::now();
         let view = self
             .base
