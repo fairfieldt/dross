@@ -110,6 +110,8 @@ struct Pipe {
     dma: Vec<u8>,
     /// Every frame we wrote, in order: the run's whole transcript.
     log: Vec<Vec<u8>>,
+    /// The step being run, as the edge's clock.
+    step: u64,
 }
 
 impl Edge for Pipe {
@@ -146,6 +148,9 @@ impl Edge for Pipe {
     fn kick(&mut self) -> Result<()> {
         self.kicks += 1;
         Ok(())
+    }
+    fn now(&self) -> u64 {
+        self.step
     }
 }
 
@@ -634,6 +639,7 @@ fn drive(seed: u64, eager: bool) -> Outcome {
     let mut found_at = None;
     let mut error = None;
     for step in 0..200_000 {
+        pipe.step = step as u64;
         match run.poll(&mut pipe) {
             Ok(Some(_)) => {
                 found_at = Some(step);
@@ -729,6 +735,15 @@ fn a_run_with_the_phones_pattern_finds_wlfw_and_starts_the_handshake() {
         assert_eq!((f.requests, f.rejected, f.finished, f.written), (10, 6, 3, 1), "seed {seed:#x}: {line}");
         assert_eq!((f.rmtfs_requests, f.rmtfs_sent, f.rfsa_requests, f.rfsa_sent), (12, 12, 1, 1), "{line}");
         assert_eq!((f.locator_requests, f.locator_sent), (4, 4), "seed {seed:#x}: {line}");
+        // Timed in steps: every firmware block counted, at most a window of
+        // blocks per ACK, the large intent asked for, and the ACK waits seen.
+        let t = f.tftp;
+        eprintln!("seed {seed:#x}: {t:?}");
+        let blocks = wlan_asset::LOGICAL_BYTES.div_ceil(BLKSIZE as u64) as u32;
+        assert!(t.blocks >= blocks && t.acks >= blocks / WSIZE as u32, "seed {seed:#x}: {t:?}");
+        assert!(t.intent_requests > 0 && t.intent_ns > 0, "seed {seed:#x}: {t:?}");
+        assert!(t.ack_wait_ns > 0 && t.ack_wait_max_ns <= t.ack_wait_ns, "seed {seed:#x}: {t:?}");
+        assert!(t.answer_max_ns <= t.answer_ns, "seed {seed:#x}: {t:?}");
         assert_eq!(o.run.server().map(|s| s.address.port), Some(WLFW_PORT), "seed {seed:#x}: found, so it is the server");
         let started = start_handshake(&mut o);
         let f = o.run.firmware_observed();

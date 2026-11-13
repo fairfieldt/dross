@@ -4,7 +4,7 @@
 mod text_input;
 #[path = "server_desktop.rs"]
 mod desktop;
-pub use desktop::AppIcon;
+pub use desktop::{AppIcon, CLOCK_PRESS};
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     composer::{Composed, TestComposer},
@@ -1006,6 +1006,12 @@ impl Server {
                 )
             });
             let (screen_w, screen_h) = (self.screen.width() as i32, self.desktop_bottom() as i32);
+            // A tray panel opens just above the tray.
+            let centered = if self.tray_client(client) {
+                Some((self.tray_panel_x(frame_w), (screen_h - frame_h as i32 - 4).max(0)))
+            } else {
+                centered
+            };
             let over = self.over.iter().find(|(c, _)| *c == client).and_then(|(_, parent)| self.window_rect(*parent));
             let over = over.map(|(x, y, w, h)| {
                 (
@@ -1458,6 +1464,7 @@ impl Server {
         let mut input_out = Vec::new();
         self.text_disconnect(client, &mut input_out);
         self.desktop.icons.retain(|(c, _)| *c != client);
+        self.desktop.tray_clients.retain(|c| *c != client);
         self.over.retain(|(c, _)| *c != client);
         self.children.retain(|c| c.client != client);
         let mut out = input_out;

@@ -26,7 +26,8 @@ struct Joined {
 }
 
 pub(super) struct AppleBackend<B: Bus> {
-    pub device: pcie::Device<B>,
+    /// None while the chip is powered off.
+    pub device: Option<pcie::Device<B>>,
     radio: bool,
     joined: Option<Joined>,
     /// Set by an explicit Disconnect: no automatic joining until the next Join.
@@ -39,10 +40,19 @@ impl<B: Bus> AppleBackend<B> {
     pub fn new(device: pcie::Device<B>, seen: Vec<pcie::Seen>) -> Self {
         let mut snapshot = Snapshot::default();
         snapshot.replace(seen.iter().filter_map(|s| s.bss()).collect());
-        Self { device, radio: true, joined: None, held: false, seen, snapshot }
+        Self { device: Some(device), radio: true, joined: None, held: false, seen, snapshot }
+    }
+    fn dev(&mut self) -> WResult<&mut pcie::Device<B>> {
+        self.device.as_mut().ok_or(WError::BadState)
+    }
+    fn disassociate(&mut self) {
+        if let Some(d) = self.device.as_mut() {
+            let _ = d.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
+        }
+        self.joined = None;
     }
     fn rescan(&mut self) -> WResult<()> {
-        let seen = pcie::escan(&mut self.device, 15_000_000_000).map_err(|_| WError::Unavailable)?;
+        let seen = pcie::escan(self.dev()?, 15_000_000_000).map_err(|_| WError::Unavailable)?;
         self.snapshot.replace(seen.iter().filter_map(|s| s.bss()).collect());
         self.seen = seen;
         Ok(())
@@ -61,7 +71,7 @@ impl<B: Bus> AppleBackend<B> {
             Some(Secret::Pmk(_)) => return Err(WError::Unsupported),
         };
         println!("apple-pcie-link: Wi-Fi joining saved network {} (SSID {} bytes)", id.get(), ssid.len());
-        match pcie::join(&mut self.device, ssid.as_bytes(), security, ap.as_ref(), 20_000_000_000) {
+        match pcie::join(self.dev()?, ssid.as_bytes(), security, ap.as_ref(), 20_000_000_000) {
             Ok(pcie::Joined::Authorized) => {
                 println!("apple-pcie-link: Wi-Fi join authorized");
                 self.joined = Some(Joined { id, bssid, ssid, frequency, signal });
@@ -69,14 +79,15 @@ impl<B: Bus> AppleBackend<B> {
             }
             other => {
                 println!("apple-pcie-link: Wi-Fi join result {other:?}");
-                let _ = self.device.ioctl(0, 52, &[], 0); // BRCMF_C_DISASSOC
+                self.disassociate();
                 Err(WError::Unavailable)
             }
         }
     }
     /// Notice a lost association from firmware events.
     fn follow_events(&mut self) {
-        for e in core::mem::take(&mut self.device.events) {
+        let Some(device) = self.device.as_mut() else { return };
+        for e in core::mem::take(&mut device.events) {
             let lost = matches!(e.kind, 5 | 6 | 11 | 12) || (e.kind == 16 && e.flags & 1 == 0);
             if lost && self.joined.is_some() {
                 println!("apple-pcie-link: Wi-Fi link lost (event {} reason {})", e.kind, e.reason);
@@ -124,8 +135,7 @@ impl<B: Bus> Backend for AppleBackend<B> {
         }
         self.held = false;
         if self.joined.is_some() {
-            let _ = self.device.ioctl(0, 52, &[], 0);
-            self.joined = None;
+            self.disassociate();
         }
         if !self.seen.iter().any(|s| s.ssid == profile.ssid().as_bytes()) {
             self.rescan()?;
@@ -134,22 +144,21 @@ impl<B: Bus> Backend for AppleBackend<B> {
         self.status(now_ns)
     }
     fn disconnect(&mut self, now_ns: u64) -> WResult<Status> {
-        let _ = self.device.ioctl(0, 52, &[], 0);
-        self.joined = None;
+        self.disassociate();
         self.held = true;
         self.status(now_ns)
     }
     fn set_radio(&mut self, enabled: bool, now_ns: u64) -> WResult<Status> {
         if enabled != self.radio {
             if !enabled {
-                let _ = self.device.ioctl(0, 52, &[], 0);
-                self.joined = None;
+                self.disassociate();
             }
-            self.device
-                .set_int(if enabled { pcie::C_UP } else { pcie::C_DOWN }, 1)
-                .map_err(|_| WError::Unavailable)?;
-            if enabled {
-                let _ = self.device.set_power_save(true);
+            // With the chip powered off, the service loop powers it on (or off) next.
+            if let Some(d) = self.device.as_mut() {
+                d.set_int(if enabled { pcie::C_UP } else { pcie::C_DOWN }, 1).map_err(|_| WError::Unavailable)?;
+                if enabled {
+                    let _ = d.set_power_save(true);
+                }
             }
             self.radio = enabled;
             println!("apple-pcie-link: Wi-Fi radio {}", if enabled { "on" } else { "off" });
@@ -288,11 +297,53 @@ impl Wake {
     }
 }
 
-/// powerd's suspend participant: on quiesce, PM_MAX with the link, rings and
-/// MSI kept up (as brcmfmac's WOWL path) and no automatic joins or scans; on
-/// resume, PM_FAST again. A failed quiesce restores PM_FAST and refuses.
+/// The chip's power, owned by apple-pcie-link: off stops the function's DMA
+/// and drops the rail; on retrains the link, restores the functions and
+/// starts the firmware again.
+pub(super) trait Chip<B: Bus> {
+    /// Another function (Bluetooth) needs the chip powered.
+    fn shared(&self) -> bool;
+    fn power_off(&mut self, device: pcie::Device<B>) -> Result<(), alloc::string::String>;
+    fn power_on(&mut self) -> Result<pcie::Device<B>, alloc::string::String>;
+}
+
+/// Power the chip off for a suspend; if that fails, power it back on and fall
+/// back to PM_MAX with the link up. Ok means quiesced.
+fn quiesce<B: Bus>(backend: &mut AppleBackend<B>, chip: &mut impl Chip<B>) -> Result<(), ()> {
+    let Some(device) = backend.device.take() else { return Ok(()) };
+    backend.joined = None;
+    let started = sys::clock();
+    match chip.power_off(device) {
+        Ok(()) => {
+            println!("apple-pcie-link: Wi-Fi quiesce: chip off in {} ms", (sys::clock() - started) / 1_000_000);
+            return Ok(());
+        }
+        Err(e) => println!("apple-pcie-link: Wi-Fi quiesce: power off failed: {e}"),
+    }
+    match chip.power_on() {
+        Ok(device) => backend.device = Some(device),
+        Err(e) => {
+            println!("apple-pcie-link: Wi-Fi quiesce: restore failed: {e}");
+            return Err(());
+        }
+    }
+    let d = backend.device.as_mut().unwrap();
+    d.set_int(pcie::C_SET_PM, pcie::PM_MAX).map_err(|e| {
+        println!("apple-pcie-link: Wi-Fi quiesce: PM_MAX {e:?}");
+        let _ = d.set_power_save(true);
+    })
+}
+
+/// powerd's suspend participant: on quiesce the chip is powered off (or, if
+/// that fails, kept up in PM_MAX) and automatic joins stop; on resume the
+/// reply goes at once and the service loop powers the chip on and rejoins.
 /// False once powerd's end has closed.
-fn participate<B: Bus>(controller: &mut Controller<AppleBackend<B>>, channel: Handle, suspended: &mut bool) -> bool {
+fn participate<B: Bus>(
+    controller: &mut Controller<AppleBackend<B>>,
+    chip: &mut impl Chip<B>,
+    channel: Handle,
+    suspended: &mut bool,
+) -> bool {
     use powerd::participant::{Kind, Reply, Request, Status};
     let mut bytes = [0u8; 64];
     let mut handles = [Handle(0); 4];
@@ -311,25 +362,17 @@ fn participate<B: Bus>(controller: &mut Controller<AppleBackend<B>>, channel: Ha
         };
         let backend = controller.backend_mut();
         let status = match request.kind {
-            Kind::Quiesce => {
-                let result = if backend.radio { backend.device.set_int(pcie::C_SET_PM, pcie::PM_MAX) } else { Ok(()) };
-                match result {
-                    Ok(()) => {
-                        *suspended = true;
-                        Status::Done
-                    }
-                    Err(e) => {
-                        println!("apple-pcie-link: Wi-Fi quiesce failed {e:?}; refusing");
-                        let _ = backend.device.set_power_save(true);
-                        Status::Refused
-                    }
+            Kind::Quiesce => match quiesce(backend, chip) {
+                Ok(()) => {
+                    *suspended = true;
+                    Status::Done
                 }
-            }
+                Err(()) => Status::Refused,
+            },
             Kind::Resume => {
-                if backend.radio {
-                    if let Err(e) = backend.device.set_power_save(true) {
-                        println!("apple-pcie-link: Wi-Fi resume power save {e:?}");
-                    }
+                // A PM_MAX fallback returns to PM_FAST; a powered-off chip comes back in the loop.
+                if let Some(d) = backend.device.as_mut() {
+                    let _ = d.set_power_save(true);
                 }
                 *suspended = false;
                 Status::Done
@@ -348,8 +391,11 @@ pub(super) fn run<B: Bus>(
     oeth: Option<OwnedHandle>,
     mut wake: Wake,
     mut power: Option<OwnedHandle>,
+    mut chip: impl Chip<B>,
 ) -> ! {
     let mut suspended = false;
+    // Set when powering on failed; cleared by the next radio off.
+    let mut power_failed = false;
     use oscar_ethernet::{Link as OLink, Packet, decode, encode};
     let raw = oeth.as_ref().map(|c| c.as_handle().as_raw());
     let mut link_reported = false;
@@ -371,21 +417,53 @@ pub(super) fn run<B: Bus>(
             }
         }
         if let Some(channel) = &power {
-            if !participate(&mut controller, channel.as_handle().as_raw(), &mut suspended) {
+            if !participate(&mut controller, &mut chip, channel.as_handle().as_raw(), &mut suspended) {
                 println!("apple-pcie-link: Wi-Fi power participant closed");
                 power = None;
                 suspended = false;
             }
         }
+        // The chip is powered while the radio is wanted and the machine is awake.
         let backend = controller.backend_mut();
-        if wake.bound() {
-            backend.device.acknowledge_interrupt();
+        let wanted = backend.radio && !suspended;
+        if !wanted && backend.device.is_some() && !suspended && !chip.shared() {
+            let device = backend.device.take().unwrap();
+            backend.joined = None;
+            let started = sys::clock();
+            match chip.power_off(device) {
+                Ok(()) => println!("apple-pcie-link: Wi-Fi chip off in {} ms", (sys::clock() - started) / 1_000_000),
+                Err(e) => println!("apple-pcie-link: Wi-Fi chip off failed: {e}"),
+            }
+            power_failed = false;
+        } else if !backend.radio {
+            power_failed = false;
+        } else if wanted && backend.device.is_none() && !power_failed {
+            let started = sys::clock();
+            match chip.power_on() {
+                Ok(device) => {
+                    println!("apple-pcie-link: Wi-Fi chip on, firmware up in {} ms", (sys::clock() - started) / 1_000_000);
+                    backend.device = Some(device);
+                    last_attempt = 0;
+                }
+                Err(e) => {
+                    println!("apple-pcie-link: Wi-Fi chip on failed: {e}");
+                    power_failed = true;
+                }
+            }
         }
-        let _ = backend.device.poll();
+        let backend = controller.backend_mut();
+        if let Some(device) = backend.device.as_mut() {
+            if wake.bound() {
+                device.acknowledge_interrupt();
+            }
+            let _ = device.poll();
+        }
         backend.follow_events();
         // Automatic joining and reconnection to the strongest saved network.
         let now = sys::clock();
-        if backend.joined.is_none() && backend.radio && !backend.held && !suspended && now - last_attempt > RETRY_NS {
+        if backend.joined.is_none() && backend.device.is_some() && backend.radio && !backend.held && !suspended
+            && now - last_attempt > RETRY_NS
+        {
             last_attempt = now;
             if !store_seen {
                 // Networks saved before the store was reachable.
@@ -432,7 +510,8 @@ pub(super) fn run<B: Bus>(
                     println!("apple-pcie-link: Wi-Fi OETH link {}", if up { "up" } else { "down" });
                 }
             }
-            for frame in core::mem::take(&mut backend.device.rx_frames) {
+            let frames = backend.device.as_mut().map(|d| core::mem::take(&mut d.rx_frames)).unwrap_or_default();
+            for frame in frames {
                 if up && sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]).is_ok() {
                     rx += 1;
                 }
@@ -445,7 +524,7 @@ pub(super) fn run<B: Bus>(
                         }
                         if let Ok(Packet::Frame(frame)) = decode(&bytes[..n]) {
                             busy = true;
-                            if up && backend.device.send(frame).is_ok() {
+                            if up && backend.device.as_mut().is_some_and(|d| d.send(frame).is_ok()) {
                                 tx += 1;
                             }
                         }
@@ -454,14 +533,18 @@ pub(super) fn run<B: Bus>(
                 }
             }
         } else {
-            backend.device.rx_frames.clear();
+            if let Some(d) = backend.device.as_mut() {
+                d.rx_frames.clear();
+            }
         }
         if sys::clock() - report > 30_000_000_000 {
             report = sys::clock();
-            backend.device.console();
-            println!("apple-pcie-link: Wi-Fi {} rx={rx} tx={tx} tx_errors={} interrupts={}",
-                if backend.joined.is_some() { "connected" } else { "disconnected" }, backend.device.tx_status_errors,
-                wake.interrupts);
+            let state = if backend.device.is_none() { "off" } else if backend.joined.is_some() { "connected" } else { "disconnected" };
+            let errors = backend.device.as_mut().map(|d| {
+                d.console();
+                d.tx_status_errors
+            });
+            println!("apple-pcie-link: Wi-Fi {state} rx={rx} tx={tx} tx_errors={errors:?} interrupts={}", wake.interrupts);
         }
         if !busy {
             wake.wait(ROUND_NS);

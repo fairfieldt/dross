@@ -13,34 +13,15 @@ fn retain_until_reset() -> ! {
 fn main(handle: Handle) -> i32 {
     use dross_rt::bootstrap::Bootstrap;
     use ufsd::{
-        hci::Hci,
-        native::{Buffer, Registers, sdm845_dma},
-        probe::{CONTROL_BYTES, NvInventory, NvSnapshot, NvStaging, PAYLOAD_BLOCKS},
+        native::{Registers, sdm845_dma},
+        probe::NvStaging,
+        rfsa::{self, Inputs},
     };
     let boot = match Bootstrap::read(handle) {
         Ok(v) => v,
         Err(_) => return 1,
     };
-    if boot.value_u64("qcom-rmtfs-publisher-schema") != Some(1)
-        || boot.value_u64("qcom-rmtfs-snapshot-bytes") != Some(6422528)
-    {
-        return 1;
-    }
-    let (Some(grant), Some(power)) = (
-        boot.handle("resource/qcom-rmtfs-publisher"),
-        boot.handle("resource/qcom-ufs-power"),
-    ) else {
-        return 1;
-    };
-    let (Some(mss_power), Some(start_mss), Some(discover), Some(mba), Some(bundle), Some(wlan), Some(board)) = (
-        boot.handle("resource/qcom-mss-power"),
-        boot.handle("resource/qcom-mss-start"),
-        boot.handle("resource/qcom-wlfw-discovery"),
-        boot.handle("firmware/mba"),
-        boot.handle("firmware/modem-bundle"),
-        boot.handle("firmware/wlanmdsp"),
-        boot.handle("firmware/bdwlan"),
-    ) else {
+    let (Some(inputs), Some(power)) = (Inputs::from_boot(&boot), boot.handle("resource/qcom-ufs-power")) else {
         return 1;
     };
     let staging = match NvStaging::allocate_native() {
@@ -59,85 +40,22 @@ fn main(handle: Handle) -> i32 {
         Ok(v) => v,
         Err(_) => return 1,
     };
-    let control = match Buffer::new(&mut space, CONTROL_BYTES) {
-        Ok(v) => v,
-        Err(_) => return 1,
+    let Some(started) = rfsa::start(&inputs, staging, lease, registers, &mut space, retain_until_reset) else {
+        return 1;
     };
-    let start = sys::clock();
-    let issuer = match sys::rmtfs_publisher_bind(grant, lease, space.domain()) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("RMTFS bind refused {e:?}");
-            retain_until_reset()
-        }
-    };
-    let inventory = match NvInventory::attach(Hci::new(registers), control) {
-        Ok(v) => v,
-        Err(_) => retain_until_reset(),
-    };
-    let mut snapshot = NvSnapshot::new(inventory, staging);
-    if snapshot.capture().is_err() {
-        let stop = snapshot.stop_and_zero();
-        println!("RMTFS source blocks={} stop={stop:?}", snapshot.blocks());
-        retain_until_reset()
-    }
-    let blocks = snapshot.blocks();
-    let backing = match snapshot.seal_backing(issuer) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("RMTFS seal refused {e:?}; blocks={blocks}");
-            retain_until_reset()
-        }
-    };
-    drop(snapshot);
-    let sealed_ns = sys::clock().saturating_sub(start);
-    println!("RMTFS sealed blocks={blocks} elapsed_ns={sealed_ns}");
-    if blocks != PAYLOAD_BLOCKS || sealed_ns > 4_000_000_000 {
-        retain_until_reset()
-    }
-    let _mss_lease = match sys::platform_power_acquire(mss_power) {
-        Ok(h) => h,
-        Err(e) => {
-            println!("RMTFS MSS power {e:?}");
-            retain_until_reset()
-        }
-    };
-    if let Err(e) = sys::mss_start(start_mss, mba, bundle) {
-        println!("RMTFS MSS startup {e:?}");
-        retain_until_reset()
-    }
-    // Discovery, then WLFW start-up to FW_READY, inside the same finite window.
-    let result = sys::wlfw_discover(discover, wlan, backing, board);
-    println!(
-        "RMTFS genuine files/WLFW {result:?} elapsed_ns={}",
-        sys::clock().saturating_sub(start)
-    );
-    let Ok(session) = result else { retain_until_reset() };
     // A GPS image (capture-rfsa-image.py --gps-seconds) talks to the location
     // service on the same session instead of starting WLAN.
     if let Some(ms) = boot.value_u64("gps-serve-ms") {
         // %gps-epoch-s=$boot-epoch and %gps-time-unc-ms: inject UTC once the
         // session runs, as the image's pack time plus uptime.
         let time = boot.value_u64("gps-epoch-s").zip(boot.value_u64("gps-time-unc-ms"));
-        let code = gps::run(session, ms, time);
-        println!("RMTFS GPS {code} elapsed_ns={}", sys::clock().saturating_sub(start));
+        let code = gps::run(started.session, ms, time);
+        println!("RMTFS GPS {code} elapsed_ns={}", sys::clock().saturating_sub(started.start));
         return code;
     }
-    // Copy engines, HTC and WMI in their own watchdog window after mission mode.
     // An image made by tools/wifi-key-image.py carries the network key module.
-    let started = match boot.handle("firmware/wifikey") {
-        Some(key) => sys::wlan_start_with_key(session, key),
-        None => sys::wlan_start(session),
-    };
-    println!("RMTFS WLAN start {started:?} elapsed_ns={}", sys::clock().saturating_sub(start));
-    match started {
-        Ok(_) => {
-            let _ = sys::close(session);
-            0
-        }
-        // The copy engines may own retained buffers: keep everything until reset.
-        Err(_) => retain_until_reset(),
-    }
+    rfsa::wlan(started, boot.handle("firmware/wifikey"), retain_until_reset);
+    0
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn main(_: Handle) -> i32 {

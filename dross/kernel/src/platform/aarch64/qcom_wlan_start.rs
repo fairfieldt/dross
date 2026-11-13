@@ -400,6 +400,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                 process,
                 rfsa: &inner.rfsa,
                 file_deadline: None,
+                timing: Default::default(),
+                checked: Default::default(),
             };
             at = "modem-serve";
             inner.protocol.poll(&mut edge).map_err(convert)?;

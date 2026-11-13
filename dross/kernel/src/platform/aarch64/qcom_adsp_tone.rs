@@ -83,8 +83,51 @@ impl RunningSession {
             }
         }
     }
+    /// Once per Running, after core_state, on a board whose speaker amplifier
+    /// is the 6T's TFA9894: the speaker bus set up under the ADSP lease, the
+    /// reset pulse, one read of REVISIONNUMBER, then the amplifier held in
+    /// reset. Nothing is written to it and no audio path is opened. Returns
+    /// REVISIONNUMBER; a failure leaves the session usable.
+    pub(crate) fn speaker_probe(&self, process: &Arc<Process>) -> Result<u64, Error> {
+        if !Arc::ptr_eq(process, &self.process) {
+            return Err(Error::AccessDenied);
+        }
+        let inner = self.transaction()?;
+        if inner.phase != Phase::Queried {
+            return Err(Error::Busy);
+        }
+        self.check(&inner)?;
+        if speaker::amp() != Some(speaker::Amp::Tfa9894) {
+            crate::println!("qcom-amp: FAIL no TFA9894 admitted ({:?})", speaker::amp());
+            return Err(Error::NotSupported);
+        }
+        let custody = &*inner.custody;
+        let check = || custody.verify_mapping_window();
+        let started = crate::time::now_ns();
+        let prepared = speaker::prepare(process, &check);
+        let off = speaker::shutdown(process, &check);
+        let after = ms(crate::time::now_ns().saturating_sub(started));
+        match prepared {
+            Ok(p) if off.safe() => {
+                crate::println!("qcom-amp: PASS TFA9894 REVISIONNUMBER={:#06x} in {after} ms; amp off: {off}", p.revision);
+                Ok(u64::from(p.revision))
+            }
+            Ok(p) => {
+                crate::println!("qcom-amp: FAIL TFA9894 REVISIONNUMBER={:#06x} but amp off: {off}", p.revision);
+                Err(Error::Busy)
+            }
+            Err(refusal) => {
+                crate::println!("qcom-amp: FAIL {refusal} after {after} ms; amp off: {off}");
+                Err(refusal.error)
+            }
+        }
+    }
     fn tone(&self, inner: &mut Inner, process: &Arc<Process>, started: u64) -> Result<(), Error> {
         self.check(inner)?;
+        if speaker::amp() != Some(speaker::Amp::Max98927) {
+            crate::println!("qcom-tone: FAIL no MAX98927 admitted ({:?}); nothing played", speaker::amp());
+            return Err(Error::NotSupported);
+        }
         let deadline = inner.custody.deadline()?;
         let end = started.saturating_add(TONE_BUDGET_NS).min(deadline.saturating_sub(TONE_END_MARGIN_NS));
         if end < started.saturating_add(TONE_MIN_NS) {
