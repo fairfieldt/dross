@@ -1209,16 +1209,41 @@ mod tests {
         assert_stopped_and_reopens(&r);
     }
     #[test]
-    fn a_lun4_gpt_whose_copies_disagree_is_refused_and_the_probe_stopped() {
+    fn a_lun4_backup_entry_array_with_a_bad_crc_is_refused_and_the_probe_stopped() {
         let r = firmware_rig(ACTIVE, 0);
-        // Change one byte of the backup entry array (it sits just before the last block).
+        // Change one byte of the backup entry array (it sits just before the last block); its CRC no longer holds.
         {
             let mut f = r.fake.borrow_mut();
             let lu = f.luns.get_mut(&FIRMWARE_LUN).unwrap();
             let at = (128 - 1 - 4) * 4096 + 56;
             lu.data[at] ^= 1;
         }
-        assert!(matches!(ModemFirmware::open(r.hci(), r.control.clone()), Err(Error::Refused(Refusal::BadGpt(_)))));
+        assert_eq!(
+            ModemFirmware::open(r.hci(), r.control.clone()).err(),
+            Some(Error::Refused(Refusal::BadGpt(gpt::GptError::EntriesCrc)))
+        );
+        assert_stopped_and_reopens(&r);
+    }
+    #[test]
+    fn two_valid_lun4_gpt_copies_that_disagree_are_refused_and_the_probe_stopped() {
+        let r = firmware_rig(ACTIVE, 0);
+        // A backup that is sound on its own - entry array and header CRCs recomputed - but names modem_a's first
+        // block differently from the primary: only the comparison of the two copies can refuse it.
+        {
+            let mut f = r.fake.borrow_mut();
+            let lu = f.luns.get_mut(&FIRMWARE_LUN).unwrap();
+            let entries = (128 - 1 - 4) * 4096;
+            let modem_a = entries + 4 * 128; // the fifth entry
+            lu.data[modem_a + 32] ^= 1;
+            let crc = gpt::crc32(&lu.data[entries..entries + 128 * 128]);
+            let header = 127 * 4096;
+            lu.data[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+            gpt::image::reseal(&mut lu.data[header..header + 92]);
+        }
+        assert_eq!(
+            ModemFirmware::open(r.hci(), r.control.clone()).err(),
+            Some(Error::Refused(Refusal::BadGpt(gpt::GptError::BackupMismatch)))
+        );
         assert_stopped_and_reopens(&r);
     }
     #[test]

@@ -48,4 +48,8 @@ pub mod platform {
 r = subprocess.run(['cargo', 'test', '--offline', '--manifest-path', str(out / 'Cargo.toml'),
                     '--target-dir', str(out / 'target')], text=True, capture_output=True)
 print(r.stdout[-4000:], r.stderr[-6000:])
-sys.exit(r.returncode)
+# The kernel's other phone host check: every syscall that hands out a handle has its output slot.
+slots = subprocess.run([sys.executable, str(repo / 'dross/kernel/tools/check-handle-outputs.py'), '--self-test',
+                        str(repo / 'dross/kernel/src')], text=True, capture_output=True)
+print(slots.stdout, slots.stderr)
+sys.exit(r.returncode or slots.returncode)
