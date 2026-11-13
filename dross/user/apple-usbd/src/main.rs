@@ -208,7 +208,7 @@ fn main(boot: Handle) -> i32 {
     }
     let granule = b.value_u64("granule").expect("USB DMA granule");
     let space = match adopted {
-        Some((domain, next)) => DmaSpace::adopted(domain, granule, next).expect("handed-over USB DMA domain"),
+        Some((domain, next)) => DmaSpace::adopt(domain, granule, next).expect("handed-over USB DMA domain"),
         None => DmaSpace::platform(b.handle("resource/dma").expect("USB stream-group authority"),
             b.value_u64("device").expect("USB stream group"), granule).expect("isolated USB DMA domain"),
     };

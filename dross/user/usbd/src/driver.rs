@@ -1376,7 +1376,7 @@ pub trait Cable {
     /// lines). The owner signals `CABLE_EVENT` when it may be.
     fn stop_requested(&mut self) -> bool { false }
     /// No device is left and the controller is reset. Leave the domain and its next free address for the next
-    /// run (`DmaSpace::adopted`) and put the port's hardware where the next run starts from; the run then ends.
+    /// run (`DmaSpace::adopt`) and put the port's hardware where the next run starts from; the run then ends.
     fn stopped(&mut self, _domain: Handle, _next: u64) {}
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
@@ -1447,8 +1447,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
             println!("USB: stopping for a restart");
             if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
-            let (domain, next) = x.space.handover();
-            cable.stopped(domain, next);
+            cable.stopped(x.space.domain(), x.space.next());
             return 0;
         }
         if let Some(cable) = cable.as_deref_mut() && cable.changed() {
