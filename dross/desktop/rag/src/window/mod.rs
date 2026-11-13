@@ -38,6 +38,7 @@ pub mod find;
 pub mod go_to;
 pub mod keys;
 pub mod menus;
+pub mod page;
 pub mod picture;
 pub mod reply;
 pub mod server;
