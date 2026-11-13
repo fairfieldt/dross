@@ -4,27 +4,31 @@
 Every command's output is filtered in memory: anything shaped like a Bluetooth
 or MAC address is replaced, device-name and bonded/paired sections are dropped,
 and only lines about state, controller version, firmware and transport are kept.
-Raw output is never written to disk. Usage: bt-stage0.py LEASE_ID OUT.json
+Raw output is never written to disk.
+Usage: android-reference.py MACHINE SERIAL LEASE_ID OUT.json DEVICE_LABEL
 """
 import json, re, subprocess, sys, time
 
-SERIAL = '3563e30d'
 ADDR = re.compile(r'(?i)\b[0-9a-f]{2}(?:[:\-_][0-9a-f]{2}){5}\b|\b[0-9a-f]{12}\b')
 KEEP = re.compile(r'(?i)(state|enabled|status|soc|rom|patch|firmware|fw|version|lmp|hci|manufacturer|controller|baud|tlv|nvm|crbtfw|crnv|cherokee|wcn|uart|ibs|transport|vendor\.qcom\.bluetooth|bt\.soc|ble|le\s|max.*connect)')
 DROP = re.compile(r'(?i)(name|alias|bonded|paired|device.*:|scan.*result|adv|rssi|cod|class of device)')
 
 
-def adb(lease, *args, timeout=60):
-    cmd = ['gpuq', '--on', 'oneplus6', 'run', str(lease), '--', 'adb', '-s', SERIAL, *args]
+def adb(machine, serial, lease, *args, timeout=60):
+    cmd = ['gpuq', '--on', machine, 'run', str(lease), '--', 'adb', '-s', serial, *args]
     p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout)
     return p.returncode, p.stdout + p.stderr
+
+
+BLOB = re.compile(r'^[A-Za-z0-9+/=]{40,}$')
 
 
 def scrub(text, limit=200):
     kept = []
     for line in text.splitlines():
         line = line.strip()
-        if not line or DROP.search(line) or not KEEP.search(line):
+        # Encoded dumps (e.g. dumpsys metrics protobuf in base64) may hide addresses.
+        if not line or BLOB.match(line) or DROP.search(line) or not KEEP.search(line):
             continue
         line = ADDR.sub('<addr>', line)
         kept.append(line[:200])
@@ -34,9 +38,9 @@ def scrub(text, limit=200):
 
 
 def main():
-    lease, out = sys.argv[1], sys.argv[2]
-    result = {'device': 'OnePlus 6 (enchilada), stock Android, the Dross test phone', 'taken': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
-              'method': 'read-only adb under gpuq oneplus6 lease; outputs filtered in memory, addresses replaced, names and paired sections dropped; no settings changed, Bluetooth not toggled',
+    machine, serial, lease, out, label = sys.argv[1:6]
+    result = {'device': label, 'taken': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+              'method': f'read-only adb under gpuq {machine} lease {lease}; outputs filtered in memory, addresses replaced, names and paired sections dropped; no settings changed, Bluetooth not toggled',
               'reads': {}}
     reads = {
         'getprop': ['shell', 'getprop'],
@@ -48,7 +52,7 @@ def main():
         'kernel_version': ['shell', 'uname', '-a'],
     }
     for key, args in reads.items():
-        code, text = adb(lease, *args, timeout=120)
+        code, text = adb(machine, serial, lease, *args, timeout=180)
         if key == 'getprop':
             lines = [l for l in scrub(text) if re.search(r'(?i)bluetooth|\bbt\b|\.bt\.|bt_|wcn|cherokee', l)]
         elif key == 'platform_devices':
