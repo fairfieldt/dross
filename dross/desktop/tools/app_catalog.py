@@ -32,6 +32,7 @@ CAPABILITIES = ('gpu', 'vulkan', 'gl', 'network', 'audio', 'files', 'camera', 'm
 NATIVE_TARGET = {'x86_64': 'x86_64-unknown-none', 'aarch64': 'aarch64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf'}
 LINUX_TARGET = {'x86_64': 'x86_64-unknown-linux-musl', 'aarch64': 'aarch64-unknown-linux-musl', 'riscv64': 'riscv64gc-unknown-linux-musl'}
 PLATFORM_KEYS = {'arch', 'builder', 'provides', 'when', 'image', 'exceptions', 'ship-exception'}
+TOOL_KEYS = {'builder', 'out', 'files', 'links'}
 APP_KEYS = {'name', 'program', 'runs', 'size', 'reach', 'helpers', 'needs', 'uses', 'data', 'grants', 'values', 'listed', 'on'}
 HEADER = ('# What the launcher can start: COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...\n'
           '# Generated from desktop/oscar/catalog.toml for this platform by desktop/tools/app_catalog.py; edit the catalog.\n')
@@ -171,6 +172,12 @@ def validate(catalog):
     for name, spec in substitutes.items():
         if name in programs or spec.get('runs') not in ('native', 'linux') or not isinstance(spec.get('size'), str):
             problems.append(f'substitute {name}: needs runs and size, and must not be a catalog program')
+    for name, tool in catalog.get('tools', {}).items():
+        if set(tool) - TOOL_KEYS or not (DROSS / tool.get('builder', '')).is_file() or not tool.get('files'):
+            problems.append(f'tool {name}: needs a builder that is a file and files; keys are {", ".join(sorted(TOOL_KEYS))}')
+        for place in [*tool.get('files', {}).values(), *tool.get('links', {})]:
+            if not place.startswith('/') or '..' in place.split('/'):
+                problems.append(f'tool {name}: {place} is not an absolute place in the root')
     for name, platform in platforms.items():
         if platform.get('arch') not in ARCHES:
             problems.append(f'{name}: arch is one of {", ".join(ARCHES)}')
@@ -523,6 +530,48 @@ def image_entries(directory):
     raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
 
 
+def tools(name, catalog=None):
+    """The command-line tools a platform's root carries: every [tools] entry where it provides `linux`."""
+    catalog = catalog or load()
+    return catalog.get('tools', {}) if 'linux' in catalog['platforms'][name].get('provides', []) else {}
+
+
+def tool_places(name, catalog=None):
+    """{place in the root, without its leading /: None for a file, or a link's target} for the platform's tools."""
+    places = {}
+    for tool in tools(name, catalog).values():
+        places.update({place.lstrip('/'): None for place in tool['files'].values()})
+        places.update({place.lstrip('/'): target for place, target in tool.get('links', {}).items()})
+    return places
+
+
+def tool_root(name, run=subprocess.run, catalog=None):
+    """Builds the platform's tools for its architecture: ({place: (bytes, mode)}, {place: link target})."""
+    catalog = catalog or load()
+    arch = catalog['platforms'][name]['arch']
+    files, links = {}, {}
+    for tool in tools(name, catalog).values():
+        run([sys.executable, str(DROSS / tool['builder']), '--arch', arch], check=True, stdout=subprocess.DEVNULL)
+        for built, place in tool['files'].items():
+            data = (DROSS / tool['out'] / built.format(arch=arch)).read_bytes()
+            files[place.lstrip('/')] = (data, 0o755 if data[:4] == b'\x7fELF' else 0o644)
+        links.update({place.lstrip('/'): target for place, target in tool.get('links', {}).items()})
+    return files, links
+
+
+def add_tools(archive, name, built=None):
+    """Adds the platform's tools to a root archive being written (`built`: tool_root's result, if already made)."""
+    files, links = built or tool_root(name)
+    for place, (data, mode) in sorted(files.items()):
+        entry = tarfile.TarInfo(place)
+        entry.size, entry.mode = len(data), mode
+        archive.addfile(entry, io.BytesIO(data))
+    for place, target in sorted(links.items()):
+        entry = tarfile.TarInfo(place)
+        entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, target, 0o777
+        archive.addfile(entry)
+
+
 def image_inputs(modules):
     """The optional build inputs an image was given, from what it carries: the browser, and the AGX owner (hallow's
     --agx), with which Quake is the native one on the GPU."""
@@ -603,6 +652,14 @@ def check(name, modules):
             problems.append(f'missing {grant.program}\'s grant {grant.name} ({grant.module})')
     if not load()['platforms'][name].get('ship-exception'):
         problems += ship_problems(modules)
+    places = tool_places(name)
+    if places and modules.get('rootfs.tar'):
+        with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar'])) as archive:
+            members = {m.name.removeprefix('./'): m for m in archive}
+        for place, target in sorted(places.items()):
+            member = members.get(place)
+            if member is None or (target is None and not member.isfile()) or (target and member.linkname != target):
+                problems.append(f'the root lacks the tool /{place}' + (f' (a link to {target})' if target else ''))
     if 'launcher-grants' in modules and modules['launcher-grants'].rstrip(b'\0') != shipped.launcher_conf():
         problems.append('launcher-grants differs from the catalog\'s')
     # Programs of apps the catalog leaves out here mustn't ride along.

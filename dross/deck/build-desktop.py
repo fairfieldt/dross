@@ -966,7 +966,12 @@ def runtime_root(args, mesa):
         data('root/.ssh/authorized_keys', args.authorized_key.read_bytes(), 0o600)
         data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
         data('etc/group', b'root:x:0:\n')
+        # The catalog's command-line tools (curl, iperf3, ping...) in a desktop's root, in place of BusyBox's applets.
+        tools = app_catalog.tool_root(args.profile) if not args.check or args.full_check else ({}, {})
+        app_catalog.add_tools(tar, args.profile, tools)
         for name in (busybox / 'busybox.links').read_text().splitlines():
+            if name.lstrip('/') in tools[0] or name.lstrip('/') in tools[1]:
+                continue
             info = tarfile.TarInfo(name.lstrip('/'))
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)

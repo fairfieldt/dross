@@ -215,6 +215,15 @@ runs = "linux"
 size = "640x400"
 reach = ["audio"]
 
+# Command-line programs in the Linux root of every image whose platform provides `linux`, which tools/ship.py
+# --net-tools also sends. `builder` runs with --arch ARCH and writes under `out`; `files` maps what it writes ({arch}:
+# the architecture) to a place in the root, and `links` are symbolic links there.
+[tools.nettools]
+builder = "linux/nettools/build.py"
+out = "target/nettools"
+files = { "{arch}/bin/curl" = "/usr/bin/curl", "{arch}/bin/iperf3" = "/usr/bin/iperf3", "{arch}/bin/netbox" = "/usr/bin/netbox", "{arch}/bin/sftp-server" = "/usr/libexec/sftp-server", "ca-certificates.crt" = "/etc/ssl/certs/ca-certificates.crt" }
+links = { "/usr/bin/nslookup" = "netbox", "/usr/bin/ping" = "netbox", "/usr/bin/ping6" = "netbox", "/usr/bin/traceroute" = "netbox" }
+
 [platforms.deck]
 ship-exception = "Its graph is deck/build-desktop.py's own, without the programs folder or the launcher as a service; it moves to the one desktop graph (desktop/tools/desktop_graph.py)."
 arch = "x86_64"
