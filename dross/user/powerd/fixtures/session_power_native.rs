@@ -184,7 +184,7 @@ fn main(boot: Handle) -> i32 {
          native apple-smc @report=report @smcpower=power @smcsystem=restart @smcevents=events @smcready=ready %chip=33042 %board=apple,j413\n\
          require smcready 5000 7265616479\n\
          {part_conf}\
-         native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
+         service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session{menu}{part_route} @powerready=ready\n\
          require powerready 5000 7265616479\n\
          {launcher}\
          require sessiondone 20000 646f6e65\n\

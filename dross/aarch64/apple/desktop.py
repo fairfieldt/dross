@@ -60,7 +60,7 @@ PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'deskto
 WIFI_CHANNELS = ['channel pmgrobserve', 'channel pmgrready', 'channel pinctrlreset', 'channel pinctrlready',
                  'channel pmgrwifi', 'channel smcradio', 'channel wifiethernet', 'channel wifistore',
                  'channel wifiadmin', 'channel wifiui', 'channel wifisuspend']
-WIFI_OWNERS = ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
+WIFI_OWNERS = ['service apple-pmgr @hardware/apple-pmgr=hardware @pmgrwifi=wifi @pmgrobserve=observe @pmgrready=ready',
                'require pmgrready 5000 7265616479',
                'service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
                'require pinctrlready 5000 7265616479',
@@ -73,9 +73,12 @@ WIFI_SERVICE = ('service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=ha
 # Speakers: apple-audio owns the amplifiers, MCA/ADMAC and the AP88 lease; the pinned Asahi thermal model runs as
 # its own process. Applications get streams from the launcher's factory; the tray gets the volume control.
 AUDIO_CHANNELS = ['channel pmgraudio', 'channel speakermodel', 'channel audiofactory', 'channel audiocontrol']
-AUDIO_OWNERS = ['native dross-speaker-model @speakermodel=feedback',
-                'native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback '
+# apple-audio is a `service` (DRIVER-RESTART.md): init replays its capsules to each run and restarts it, and
+# `ship.py --restart apple-audio` replaces it; the model outlives it and serves each run's epoch in turn. The model is
+# a service too, so a new build ships the same way (the speakers cut until apple-audio's next run, which follows).
+AUDIO_OWNERS = ['service dross-speaker-model @speakermodel=feedback',
+                'service apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                '@hardware/apple-audio-muted-init=cutoff @hardware/apple-audio-playback=playback '
                 '@speakermodel=model @audiofactory=factory @audiocontrol=control %cpu=0']
 # unix-netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 WIFI_NETD_LINK = ' @wifiethernet=ethernet2 %dhcp2=1'
@@ -105,7 +108,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         + (AUDIO_CHANNELS if audio else []) + (['channel pmgrobserve', 'channel pmgrready'] if audio and not wifi else []) \
         + (['channel micadmin'] if mic else []) + (['channel miccheck', 'channel micdenied'] if mic_check is not None else []) \
         + (['channel miccheck2'] if mic_restart else [])
-    power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
+    power = ('service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
              '@sessiondone=session @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin '
              # `reboot` and `poweroff` from a shell (SSH included) end the session the same way (init's unix-power).
              '@unix-power=power-menu/unix')
@@ -136,14 +139,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if ('tailscale' in line and not tailscale) or 'DROSS_SOURCE_SHA=' in line:
             continue
         if line.startswith('native virtiod '):
-            result += ['native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
+            result += ['service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
                        '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
                        usb, smc + (' @smcradio=radio %radio-profile=$apple-smc-radio-profile' if wifi else ''),
                        'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',
                        ' '.join(mtp)] + (WIFI_OWNERS if wifi else [])
             if audio:
                 if not wifi:
-                    result += ['native apple-pmgr @hardware/apple-pmgr=hardware @pmgrobserve=observe @pmgrready=ready',
+                    result += ['service apple-pmgr @hardware/apple-pmgr=hardware @pmgrobserve=observe @pmgrready=ready',
                                'require pmgrready 5000 7265616479']
                 result[-len(WIFI_OWNERS) if wifi else -2] += ' @pmgraudio=audio'
                 result += AUDIO_OWNERS
@@ -311,7 +314,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         after.clear()
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
-            or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
+            or text.count('service powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
             or text.count('@powermenu=power-menu') != 2
             or ((windowd_gpu or vkcheck or quake) and not agx)
             or (quake and text.count('@module/oscar-quake=module/oscar-quake') != 1)

@@ -117,6 +117,7 @@ DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': de
 SERVICES = {
     'virtiod': (dross / 'Cargo.toml', ('--features', 'native')),
     'apple-pinctrl': (dross / 'user/apple-pinctrl/Cargo.toml', ('--features', 'native')),
+    'apple-audio': (dross / 'Cargo.toml', ('--features', 'native,feedback-native')),
     'oscar-tray': (desktop / 'Cargo.toml', ('--features', 'native')),
 }
 # What `uname -m` says, to the target a native service builds for.
@@ -171,6 +172,11 @@ def built(name, build, directory, *, env=None):
 def put(host, path, content, keep=False, mode=None):
     """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
     digest = hashlib.sha256(content).hexdigest()
+    # A link (hallow's /oscar/apps.conf, into the programs folder on its disk) is written through, not replaced:
+    # the launcher reads the file it names.
+    # BusyBox readlink -f fails when the link's file doesn't exist yet, as on a first shipping: the links here are
+    # absolute and one level deep, so plain readlink names the file.
+    path = remote(host, f'if [ -L {path} ]; then readlink {path}; else echo {path}; fi', capture_output=True, text=True).stdout.strip() or path
     folder, name = path.rsplit('/', 1)
     new, previous = f'{folder}/.{name}.new', f'{path}.prev'
     there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
@@ -188,27 +194,32 @@ def put(host, path, content, keep=False, mode=None):
 
 
 def user_files(host):
-    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`."""
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
+    Per machine until the builders put them at /disk/home everywhere (task #2057)."""
     for path in ['/disk/dross-m2/home', '/disk/home']:
         if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
             return path
     sys.exit(f'{host}: no user files at /disk/dross-m2/home or /disk/home')
 
 
-def ship_data(host, folder, directory):
-    """Every file below `directory` into the user's `folder`, as the launcher grants it to the program (folder:NAME).
-    Files already there and the same are left alone; nothing there is removed."""
-    if not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', folder) or folder in ('.', '..'):
-        sys.exit(f'{folder}: one folder name of letters, digits, ".", "_" and "-"')
+def ship_data(host, app, directory):
+    """An app's data into its folder of the user's files, as the catalog says (`data = {folder, from, into}`) and as
+    app_catalog.install_data() puts it when an image builds the user's files: `--data quake DIR` copies DIR to
+    Quake/id1. Files already there and the same are left alone; nothing there is removed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import app_catalog
+    data = app_catalog.load()['apps'].get(app, {}).get('data')
+    if not data:
+        sys.exit(f'{app}: the catalog gives it no data')
     source = Path(directory).expanduser().resolve()
     files = sorted(p for p in source.rglob('*') if p.is_file() and not any(part.startswith('.') for part in p.relative_to(source).parts))
     if not files:
         sys.exit(f'{source}: no files')
-    root = f'{user_files(host)}/{folder}'
+    root = f'{user_files(host)}/{data["folder"]}/{data["into"]}'
     changed = 0
     for path in files:
         changed += put(host, f'{root}/{path.relative_to(source).as_posix()}', path.read_bytes())
-    print(f'{folder}: {changed} of {len(files)} files shipped to {root}.')
+    print(f'{app}: {changed} of {len(files)} files shipped to {root}.')
 
 
 def built_service(name, machine):
@@ -424,9 +435,9 @@ def main():
     what.add_argument('--restart', metavar='SERVICE', help='build a native service (a driver) for the machine, ship it '
                       'and wait for init to restart it with its device grants (DRIVER-RESTART.md)')
     parser.add_argument('--file', type=Path, help='with --restart: ship this native ELF instead of building one')
-    what.add_argument('--data', nargs=2, metavar=('FOLDER', 'DIRECTORY'),
-                      help="a program's data into its folder of the user's files: --data Quake ~/quake puts that "
-                           "directory's id1/pak0.pak at Quake/id1/pak0.pak, beside what's already there")
+    what.add_argument('--data', nargs=2, metavar=('APP', 'DIRECTORY'),
+                      help="an app's data into its folder of the user's files, as the catalog places it: --data quake "
+                           "DIR puts DIR's pak0.pak at Quake/id1/pak0.pak, beside what's already there")
     args = parser.parse_args()
     if args.platform:
         app_catalog.platform(args.platform)
