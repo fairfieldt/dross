@@ -5,7 +5,7 @@ mod dart;
 mod smmu;
 use crate::memory::Memory;
 use alloc::sync::Arc;
-pub use dart::{find_adopted, register, register_admac, register_adopted_asc, register_asc};
+pub use dart::{find_adopted, register, register_admac, register_adopted_asc, register_asc, register_isp};
 pub(crate) use dart::{
     pcie_available, pcie_msi_scope, pcie_process_dying, pcie_reserved_exclusive, pcie_resources, reserve_pcie,
     reserve_sio, sio_available,

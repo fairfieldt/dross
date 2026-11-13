@@ -13,6 +13,8 @@ const ENTRIES: usize = 2048;
 const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
+#[path = "dart_fault.rs"]
+mod fault;
 use groups::{Master, Group, GROUPS};
 pub use groups::{register, register_admac, register_asc, register_adopted_asc, register_isp};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
@@ -195,9 +197,7 @@ impl LegacyDomain {
         if matches!(domain.group.master, Master::Isp { .. }) {
             // Freshly powered: clear whatever error state the DARTs came up with before their interrupt is enabled.
             for stream in &domain.streams {
-                io::write32(stream.base + 0x100, io::read32(stream.base + 0x100));
-                io::write32(stream.base + 0x1c0, u32::MAX);
-                io::write32(stream.base + 0x104, 0);
+                fault::fresh(|at| io::read32(stream.base + at), |at, value| io::write32(stream.base + at, value));
             }
         }
         for &(physical, len, iova) in &domain.group.firmware {
@@ -393,21 +393,15 @@ pub fn handle_fault(source: u32) -> bool {
     if sharing.is_empty() { return false; }
     // Groups may share one fault line (the DCP and display DARTs do). Block the
     // groups whose DART reports the error; if none does, block them all.
-    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| io::read32(mem::map_mmio(base, 0x4000) + 0x100) & (1 << 31) != 0);
+    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| fault::flagged(io::read32(mem::map_mmio(base, 0x4000) + fault::ERROR)));
     let any = sharing.iter().any(|g| flagged(g));
     for group in sharing.into_iter().filter(|g| !any || flagged(g)) {
         let first = !group.failed.swap(true, Ordering::AcqRel);
         for &(base, sid) in &group.streams {
             let base = mem::map_mmio(base, 0x4000);
-            let error = io::read32(base + 0x100);
-            let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
-            Stream { base, sid }.disable();
-            // Acknowledge as Linux's apple_dart_t8110_irq does: the error word written back, then the
-            // per-stream error bits. A master that keeps running would fault on every access from here on
-            // (results/apple-m2/m2-camera/run-1: the machine starved), so this DART's errors are then masked.
-            io::write32(base + 0x100, error);
-            io::write32(base + 0x1c0, u32::MAX);
-            io::write32(base + 0x104, u32::MAX);
+            // Blocked, acknowledged and masked: see dart_fault.rs. Before the full acknowledgement a faulting
+            // ISP starved the machine (results/apple-m2/m2-camera/run-1).
+            let (error, address) = fault::block(sid, |at| io::read32(base + at), |at, value| io::write32(base + at, value));
             if first {
                 crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
             }
