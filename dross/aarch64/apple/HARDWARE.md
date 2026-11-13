@@ -768,9 +768,17 @@ and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results
 - [x] OETH/Netstack3 data path: a second `unix-netd` on the Wi-Fi link gets a
   DHCP lease, resolves example.com and fetches it over HTTP (200, page title
   checked) through its own broker view (`wifi-http-check`).
-- [ ] Interrupts instead of polling, fault containment, and the common Wi-Fi
-  control API (scan/join/disconnect/radio through `wifi-control`); WPA3-SAE
-  join on an SAE-only network; TLS and measured transfers.
+- [x] Interrupts: the kernel grants the function's MSI (AIC 793) under the
+  PCIe fault scope; the owner routes it before host-ready and sleeps on it
+  and on OETH. TLS and measured transfers: `--check tls` downloads 3 x 10 MB
+  from speed.cloudflare.com with certificate checks. Same session, one boot
+  each: polling 56-66 Mbit/s, MSI 72-76 Mbit/s (2709 interrupts).
+  Evidence `results/apple-m2/wifi-pcie/runs-14-19.md`.
+- [x] Common Wi-Fi control API (`wifi/control`): scan, join, disconnect and
+  radio off/on with automatic rejoin (5.5 s, run 13), saved networks on the
+  device.
+- [ ] WPA3-SAE join on an SAE-only network; reconnect after an AP drop on
+  hardware (the firmware events are handled, untested).
 - [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
 
 The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.
