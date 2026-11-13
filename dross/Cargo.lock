@@ -1084,6 +1084,7 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
+ "noto-sans-mono-bitmap",
  "qcom-loc",
  "qcom-rmtfs",
  "sha2",

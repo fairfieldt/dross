@@ -14,8 +14,16 @@ p.add_argument('--gps-seconds',type=int)
 # With --gps-seconds: inject UTC as pack time plus uptime, with this uncertainty.
 # The image must then be booted within that long of the build.
 p.add_argument('--gps-time-unc-seconds',type=int)
+# With --gps-seconds: the untethered image. After the seal it shows "Tap to start
+# GPS" (touch, by boot clock 55 s), then shows the status while the session runs
+# and the summary for up to --gps-hold-seconds (1-30) or until a tap, serving the
+# modem. Pets: N+H+3 s (at most 60) from the first serve step.
+p.add_argument('--gps-untethered',action='store_true')
+p.add_argument('--gps-hold-seconds',type=int,default=20)
 a=p.parse_args()
-if a.gps_seconds is not None and not 1<=a.gps_seconds<=25:p.error('--gps-seconds must be 1-25')
+if a.gps_untethered:
+ if a.gps_seconds is None or not 1<=a.gps_hold_seconds<=30 or a.gps_seconds+a.gps_hold_seconds+3>60:p.error('--gps-untethered needs --gps-seconds, --gps-hold-seconds 1-30, and seconds+hold+3 <= 60')
+elif a.gps_seconds is not None and not 1<=a.gps_seconds<=25:p.error('--gps-seconds must be 1-25')
 if a.gps_time_unc_seconds is not None and(a.gps_seconds is None or not 1<=a.gps_time_unc_seconds<=86400):p.error('--gps-time-unc-seconds needs --gps-seconds and 1-86400')
 r=Path(__file__).resolve().parents[3];out=a.out.resolve();record=a.record.resolve()
 if out.exists()or record.exists():raise SystemExit('Fresh output/record required; never replace accepted artifacts')
@@ -60,14 +68,16 @@ for key,name in [('mba','mba.mbn'),('bundle','modem.bundle'),('wlan','wlanmdsp.m
 args=['@resource/qcom-rmtfs-publisher=resource/qcom-rmtfs-publisher','%qcom-rmtfs-publisher-schema=$qcom-rmtfs-publisher-schema','%qcom-rmtfs-snapshot-bytes=$qcom-rmtfs-snapshot-bytes','@resource/qcom-ufs-power=resource/qcom-ufs-power','@resource/qcom-ufs-regs=resource/qcom-ufs-regs','@resource/qcom-ufs-dma=resource/qcom-ufs-dma','%qcom-ufs-dma-group=$qcom-ufs-dma-group','%qcom-ufs-dma-granule=$qcom-ufs-dma-granule','@resource/qcom-mss-power=resource/qcom-mss-power','@resource/qcom-mss-start=resource/qcom-mss-start','@resource/qcom-wlfw-discovery=resource/qcom-wlfw-discovery','@module/mba=firmware/mba','@module/modem=firmware/modem-bundle','@module/wlan=firmware/wlanmdsp','@module/bdwlan=firmware/bdwlan']
 gps=[] if a.gps_seconds is None else ['%gps-serve-ms='+str(a.gps_seconds*1000)]
 if a.gps_time_unc_seconds is not None:gps+=['%gps-epoch-s=$boot-epoch','%gps-time-unc-ms='+str(a.gps_time_unc_seconds*1000)]
-(out/'input.conf').write_text(('check-timeout 25000' if a.gps_seconds is None else 'check-timeout 45000')+'\nnative-check rfsa 0 '+' '.join(args+gps)+'\nsleep 5000\nreboot\n')
+if a.gps_untethered:gps+=['%gps-untethered=1','%gps-hold-ms='+str(a.gps_hold_seconds*1000),'@resource/qcom-touch-cold-power=resource/qcom-touch-cold-power','@display=display','%width=$display-width','%height=$display-height','%stride=$display-stride','%offset=$display-offset','%format=$display-format']
+timeout='check-timeout 25000' if a.gps_seconds is None else 'check-timeout 150000' if a.gps_untethered else 'check-timeout 45000'
+(out/'input.conf').write_text(timeout+'\nnative-check rfsa 0 '+' '.join(args+gps)+('\nsleep 3000' if a.gps_untethered else '\nsleep 5000')+'\nreboot\n')
 env=dict(os.environ,CARGO_NET_OFFLINE='true',CARGO_TARGET_DIR=str(out/'cargo'));commands=[];began=time.time_ns()
 with(out/'build.log').open('w')as log:
  def run(cmd):commands.append(cmd);subprocess.run(cmd,cwd=r/'dross',env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
  run(['cargo','build','--locked','--release','--target','aarch64-unknown-none','-p','ufsd','--features','native','--bin','ufsd-sdm845-rmtfs-wlfw-check'])
  run(['python3',str(r/'driver/wcn3990/tools/pack-board-data.py'),'--source',str(a.board_dir.resolve()),'--out',str(out/'bdwlan.bundle')])
  run(['python3','rv64/module.py',str(out/'cargo/aarch64-unknown-none/release/ufsd-sdm845-rmtfs-wlfw-check'),str(out/'rfsa-check.elf')])
- run(['python3','phone/build_enchilada.py','--stock-dtb',str(out/'stock-input.dtb'),'--mainline-dtb',str(out/'mainline-input.dtb'),'--out',str(out),'--config',str(out/'input.conf'),'--module','rfsa='+str(out/'rfsa-check.elf'),'--module','mba='+str(out/'mba.mbn'),'--module','modem='+str(out/'modem.bundle'),'--module','wlan='+str(out/'wlanmdsp.mbn'),'--module','bdwlan='+str(out/'bdwlan.bundle'),'--probe-watchdog']+([] if a.gps_seconds is None else ['--modem-session-seconds',str(a.gps_seconds+2)]))
+ run(['python3','phone/build_enchilada.py','--stock-dtb',str(out/'stock-input.dtb'),'--mainline-dtb',str(out/'mainline-input.dtb'),'--out',str(out),'--config',str(out/'input.conf'),'--module','rfsa='+str(out/'rfsa-check.elf'),'--module','mba='+str(out/'mba.mbn'),'--module','modem='+str(out/'modem.bundle'),'--module','wlan='+str(out/'wlanmdsp.mbn'),'--module','bdwlan='+str(out/'bdwlan.bundle'),'--probe-watchdog']+([] if a.gps_seconds is None else ['--modem-session-seconds',str(a.gps_seconds+a.gps_hold_seconds+3 if a.gps_untethered else a.gps_seconds+2)]))
 shutil.copyfile(out/'cargo/aarch64-unknown-none-softfloat/release/dross',out/'kernel.elf')
 import sys;sys.path.insert(0,str(r/'dross/phone'));import enchilada_dtb,fdt
 board=enchilada_dtb.board(fdt.parse((out/'mainline-input.dtb').read_bytes()))

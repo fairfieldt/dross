@@ -4,6 +4,9 @@
 extern crate alloc;
 use dross_rt::{Handle, println, sys};
 dross_rt::main!(main);
+#[cfg(target_arch = "aarch64")]
+#[path = "gps/screen.rs"]
+mod screen;
 fn retain_until_reset() -> ! {
     loop {
         sys::yield_now()
@@ -40,7 +43,35 @@ fn main(handle: Handle) -> i32 {
         Ok(v) => v,
         Err(_) => return 1,
     };
-    let Some(started) = rfsa::start(&inputs, staging, lease, registers, &mut space, retain_until_reset) else {
+    // The untethered GPS image (capture-rfsa-image.py --gps-untethered) waits for a
+    // touch after the seal, before the modem is powered: the phone is carried to a
+    // window first.
+    let untethered = boot.value_u64("gps-untethered") == Some(1);
+    let mut screen: Option<screen::Screen> = None;
+    let mut ready = || {
+        if !untethered {
+            return true;
+        }
+        match screen::Screen::open(&boot) {
+            Ok(s) => screen = Some(s),
+            Err(e) => {
+                println!("gps: screen or touch refused {e:?}");
+                return false;
+            }
+        }
+        let s = screen.as_mut().unwrap();
+        let go = prompt(s);
+        let text = if go { "Starting GPS" } else { "Time is up" };
+        s.show(&[screen::Line { text, color: screen::WHITE, big: true }]);
+        go
+    };
+    let Some(started) = rfsa::start_after(&inputs, staging, lease, registers, &mut space, retain_until_reset, &mut ready)
+    else {
+        if let Some(s) = screen.take() {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(3_000_000_000));
+            s.close();
+        }
+        println!("gps: not started before the deadline, or no screen");
         return 1;
     };
     // A GPS image (capture-rfsa-image.py --gps-seconds) talks to the location
@@ -49,7 +80,11 @@ fn main(handle: Handle) -> i32 {
         // %gps-epoch-s=$boot-epoch and %gps-time-unc-ms: inject UTC once the
         // session runs, as the image's pack time plus uptime.
         let time = boot.value_u64("gps-epoch-s").zip(boot.value_u64("gps-time-unc-ms"));
-        let code = gps::run(started.session, ms, time);
+        let hold = boot.value_u64("gps-hold-ms").unwrap_or(0);
+        let code = gps::run(started.session, ms, time, screen.as_mut(), hold);
+        if let Some(s) = screen.take() {
+            s.close();
+        }
         println!("RMTFS GPS {code} elapsed_ns={}", sys::clock().saturating_sub(started.start));
         return code;
     }
@@ -62,12 +97,64 @@ fn main(_: Handle) -> i32 {
     1
 }
 
+/// Boot clock by which the tap must come. Touch polls pet the probe watchdog only
+/// for 60 s from arming, and after the tap the modem start and WLFW discovery
+/// (about 9 s, at most 13.5 s) must finish inside the last pet's 15 s before the
+/// first modem serve step pets again. Arming is after boot clock zero, so this
+/// leaves at least 5 s spare.
+#[cfg(target_arch = "aarch64")]
+const PROMPT_END_NS: u64 = 55_000_000_000;
+
+/// A touch must last this long to start GPS, so carrying the phone to the
+/// window does not start it by accident.
+#[cfg(target_arch = "aarch64")]
+const HOLD_TO_START_NS: u64 = 1_000_000_000;
+
+/// "Hold to start GPS" until a finger stays on the screen for a second, or
+/// `PROMPT_END_NS`. Every completed touch poll is progress the watchdog may
+/// count, touched or not.
+#[cfg(target_arch = "aarch64")]
+fn prompt(s: &mut screen::Screen) -> bool {
+    let mut shown = u64::MAX;
+    let mut since: Option<u64> = None;
+    loop {
+        let now = sys::clock();
+        if now >= PROMPT_END_NS {
+            return false;
+        }
+        let left = (PROMPT_END_NS - now).div_ceil(1_000_000_000);
+        if left != shown {
+            shown = left;
+            let left = alloc::format!("{left} s left");
+            s.show(&[
+                screen::Line { text: "Hold to start GPS", color: screen::WHITE, big: true },
+                screen::Line { text: &left, color: screen::GREY, big: false },
+            ]);
+        }
+        match s.touched() {
+            Ok(true) => {
+                let first = *since.get_or_insert(now);
+                if now - first >= HOLD_TO_START_NS {
+                    println!("gps: started by touch at {} ms", now / 1_000_000);
+                    return true;
+                }
+            }
+            Ok(false) => since = None,
+            Err(e) => {
+                println!("gps: touch {e:?}");
+                return false;
+            }
+        }
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(50_000_000));
+    }
+}
+
 /// Stage C of the GPS plan: the location service's first exchange, on the WLFW
 /// session's router, with the modem served in short steps throughout. Prints no
 /// position: only states, counts, signal strengths and the NMEA sentence types.
 #[cfg(target_arch = "aarch64")]
 mod gps {
-    use alloc::{string::String, vec::Vec};
+    use alloc::{format, string::String, vec::Vec};
     use dross_rt::{Error, Handle, deadline::Duration, println, sys, thread};
     use qcom_loc::{
         ids,
@@ -78,7 +165,9 @@ mod gps {
     use wcn3990::qrtr::{Address, Packet, Server};
 
     /// The longest exchange an image may ask for; the boot has 60 s from modem start.
-    const SERVE_MAX_MS: u64 = 25_000;
+    const SERVE_MAX_MS: u64 = 45_000;
+    /// The untethered image holds its summary for at most this long.
+    const HOLD_MAX_MS: u64 = 30_000;
     const STEP_NS: u64 = 20_000_000;
     const STATUS_EVERY_NS: u64 = 3_000_000_000;
     const PAGE: u64 = 4096;
@@ -119,6 +208,8 @@ mod gps {
         used_max: u8,
         modem_time: bool,
         injected: Option<bool>,
+        /// When the first position report with a fix arrived, ms after start.
+        fix_at: Option<u64>,
     }
 
     fn talker(t: Talker) -> Option<u8> {
@@ -251,6 +342,10 @@ mod gps {
                             seen.first_status = Some(p.status);
                         }
                         seen.positions += 1;
+                        if p.status == 0 && p.latitude.is_some() && seen.fix_at.is_none() {
+                            seen.fix_at = Some(t);
+                            println!("gps: fix t={t}ms");
+                        }
                     }
                     Event::Satellites(s) => {
                         seen.sv_reports += 1;
@@ -386,8 +481,14 @@ mod gps {
         sys::modem_serve(session, STEP_NS).inspect_err(|e| println!("gps: serve {e:?}"))
     }
 
-    pub fn run(session: Handle, ms: u64, time: Option<(u64, u64)>) -> i32 {
-        match exchange(session, ms, time) {
+    pub fn run(
+        session: Handle,
+        ms: u64,
+        time: Option<(u64, u64)>,
+        screen: Option<&mut super::screen::Screen>,
+        hold_ms: u64,
+    ) -> i32 {
+        match exchange(session, ms, time, screen, hold_ms) {
             Ok(code) => code,
             Err(e) => {
                 println!("gps: FAIL {e:?}");
@@ -396,7 +497,74 @@ mod gps {
         }
     }
 
-    fn exchange(session: Handle, ms: u64, time: Option<(u64, u64)>) -> Result<i32, Error> {
+    /// The running status, every second, for the person holding the phone.
+    fn status(screen: &super::screen::Screen, seen: &Seen, left_s: u64) {
+        use super::screen::{GREEN, GREY, Line, WHITE};
+        let fix = if seen.fix_at.is_some() { "Fix: yes" } else { "Fix: no" };
+        let view = format!("In view: {}", seen.in_view.iter().map(|v| u32::from(*v)).sum::<u32>());
+        let heard = format!("Heard: {}", seen.heard.len());
+        let best = format!("Best signal: {} dB-Hz", seen.snr_nmea_max);
+        let left = format!("{left_s} s left");
+        screen.show(&[
+            Line { text: fix, color: if seen.fix_at.is_some() { GREEN } else { WHITE }, big: true },
+            Line { text: &view, color: WHITE, big: false },
+            Line { text: &heard, color: WHITE, big: false },
+            Line { text: &best, color: WHITE, big: false },
+            Line { text: &left, color: GREY, big: false },
+        ]);
+    }
+
+    /// The final summary, until a tap or `hold_ms`, serving the modem meanwhile.
+    fn hold(session: Handle, screen: &mut super::screen::Screen, seen: &Seen, hold_ms: u64) {
+        use super::screen::{GREEN, GREY, Line, WHITE};
+        let fix = match seen.fix_at {
+            Some(ms) => format!("Fix: yes, {} s", ms.div_ceil(1000)),
+            None => String::from("Fix: no"),
+        };
+        let view = format!("Most in view: {}", seen.in_view_max);
+        let heard = format!("Most heard: {}", seen.heard_max);
+        let best = format!("Best signal: {} dB-Hz", seen.snr_nmea_max);
+        let end = sys::clock() + hold_ms.min(HOLD_MAX_MS) * 1_000_000;
+        let mut shown = u64::MAX;
+        let mut steps = 0u32;
+        while sys::clock() < end {
+            let left = (end - sys::clock()).div_ceil(1_000_000_000);
+            if left != shown {
+                shown = left;
+                let left = format!("Tap to finish ({left} s)");
+                screen.show(&[
+                    Line { text: &fix, color: if seen.fix_at.is_some() { GREEN } else { WHITE }, big: true },
+                    Line { text: &view, color: WHITE, big: false },
+                    Line { text: &heard, color: WHITE, big: false },
+                    Line { text: &best, color: WHITE, big: false },
+                    Line { text: &left, color: GREY, big: false },
+                ]);
+            }
+            if serve(session).is_err() {
+                break;
+            }
+            steps += 1;
+            if steps % 4 == 0 {
+                match screen.touched() {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        println!("gps: touch {e:?}");
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_nanos(5_000_000));
+        }
+    }
+
+    fn exchange(
+        session: Handle,
+        ms: u64,
+        time: Option<(u64, u64)>,
+        mut screen: Option<&mut super::screen::Screen>,
+        hold_ms: u64,
+    ) -> Result<i32, Error> {
         if ms == 0 || ms > SERVE_MAX_MS {
             return Err(Error::InvalidArgs);
         }
@@ -425,6 +593,7 @@ mod gps {
         let out = client.begin(clock_ms()).map_err(|_| Error::InvalidArgs)?;
         handle(&port, out, &mut seen, started)?;
         let mut status_at = started + STATUS_EVERY_NS;
+        let mut shown_at = 0u64;
         let mut steps = 0u32;
         while sys::clock() < end && !matches!(client.step(), Step::Failed | Step::Restarted | Step::Closed) {
             serve(session)?;
@@ -446,6 +615,16 @@ mod gps {
                     Ok(out) => handle(&port, out, &mut seen, started)?,
                     Err(e) => println!("gps: time not injected {e:?}"),
                 }
+            }
+            if let Some(screen) = screen.as_deref()
+                && sys::clock() >= shown_at + 1_000_000_000
+            {
+                shown_at = sys::clock();
+                status(screen, &seen, end.saturating_sub(shown_at).div_ceil(1_000_000_000));
+            }
+            // A fix ends the run ten seconds later: what is wanted then is the summary.
+            if seen.fix_at.is_some_and(|at| sys::clock() > started + (at + 10_000) * 1_000_000) {
+                break;
             }
             if sys::clock() >= status_at {
                 status_at += STATUS_EVERY_NS;
@@ -477,7 +656,14 @@ mod gps {
                 thread::sleep(Duration::from_nanos(5_000_000));
             }
         }
+        if let Some(screen) = screen.as_deref_mut() {
+            hold(session, screen, &seen, hold_ms);
+        }
         let c = client.counters();
+        println!(
+            "gps: fix={:?}ms",
+            seen.fix_at
+        );
         println!(
             "gps: done {:?} steps={steps} sent={} skipped={} ind={} rev={:?} lock={:?} engine={:?} fix={:?}",
             client.step(),

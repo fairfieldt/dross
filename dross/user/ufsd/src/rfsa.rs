@@ -64,6 +64,21 @@ pub fn start(
     space: &mut DmaSpace,
     retain: fn() -> !,
 ) -> Option<Started> {
+    start_after(inputs, staging, lease, registers, space, retain, &mut || true)
+}
+
+/// `start`, with `ready` asked after the seal and before the modem is powered. When it answers false the modem is
+/// never started and this returns None; the sealed backing is dropped unused. The untethered GPS image waits for a
+/// tap here.
+pub fn start_after(
+    inputs: &Inputs,
+    staging: NvStaging,
+    lease: Handle,
+    registers: Registers,
+    space: &mut DmaSpace,
+    retain: fn() -> !,
+    ready: &mut dyn FnMut() -> bool,
+) -> Option<Started> {
     let control = Buffer::new(space, CONTROL_BYTES).ok()?;
     let start = sys::clock();
     let issuer = match sys::rmtfs_publisher_bind(inputs.grant, lease, space.domain()) {
@@ -96,6 +111,9 @@ pub fn start(
     println!("RMTFS sealed blocks={blocks} elapsed_ns={sealed_ns}");
     if blocks != PAYLOAD_BLOCKS || sealed_ns > 4_000_000_000 {
         retain()
+    }
+    if !ready() {
+        return None;
     }
     let mss_lease = match sys::platform_power_acquire(inputs.mss_power) {
         Ok(h) => h,

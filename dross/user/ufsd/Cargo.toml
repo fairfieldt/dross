@@ -12,6 +12,7 @@ dma-memory = { path = "../dma-memory" }
 qcom-rmtfs = { path = "../../../driver/qcom-rmtfs" }
 qcom-loc = { path = "../../../driver/qcom-loc" }
 wcn3990 = { path = "../../../driver/wcn3990" }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_32", "unicode-basic-latin"] }
 sha2 = { version = "0.10", default-features = false }
 dross-abi = { path = "../../abi", optional = true }
 dross-rt = { path = "../rt", default-features = false, optional = true }
