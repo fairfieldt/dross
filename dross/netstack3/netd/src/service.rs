@@ -21,6 +21,9 @@ pub enum Phase {
     /// UDP, which has no port until it is bound or sends.
     DatagramNew,
     Datagram,
+    /// ICMP echo, which has no identifier until it is bound or sends.
+    EchoNew,
+    Echo,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {

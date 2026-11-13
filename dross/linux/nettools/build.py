@@ -62,7 +62,16 @@ def main():
         archive = cache / url.rsplit('/', 1)[1]
         if not archive.exists():
             partial = archive.with_suffix('.part')
-            urllib.request.urlretrieve(url, partial)
+            # Some mirrors refuse a bare client now and then: name this one and try again.
+            for attempt in range(3):
+                try:
+                    request = urllib.request.Request(url, headers={'User-Agent': 'dross-nettools'})
+                    with urllib.request.urlopen(request, timeout=300) as response:
+                        partial.write_bytes(response.read())
+                    break
+                except OSError as error:
+                    if attempt == 2:
+                        sys.exit(f'{url}: {error}')
             partial.replace(archive)
         if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
             sys.exit(f'checksum mismatch: {archive}')
