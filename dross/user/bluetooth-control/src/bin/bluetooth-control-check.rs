@@ -2,6 +2,11 @@
 //! `view`, a broker view with a `bluetooth/control:bluetooth` rule.
 //! `%mode=read` (for real hardware) describes, reads status, runs one
 //! discovery and lists paired devices: it pairs with and connects to nothing.
+//! `%mode=counts` (for hardware whose radio may only receive) runs
+//! `counts::run`: power on, one discovery, power off, and the refusals of a
+//! backend that cannot pair or connect. It prints counts and signal strength
+//! only, never an address or a name, in lines without this program's name
+//! (the console's prefix names it), then `PASS` or `FAIL at STEP`.
 //! The default mode also pairs, connects and forgets, against `bluetooth-fake`.
 //! Exit 0 if every step behaves.
 #![no_std]
@@ -9,7 +14,11 @@
 extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::{directory, schema}, sys};
 use oscar_bluetooth_control::{
-    Device, DiscoverRequest, DiscoveryState, PairingState, Power, Transport, client::{Client, SERVICE}, flag,
+    Device, DiscoverRequest, DiscoveryState, PairingState, Power, Result as BtResult, Transport,
+    client::{Client, SERVICE},
+    counts::{self, Session},
+    flag,
+    wire::{Reply, Request},
 };
 dross_rt::main!(main);
 
@@ -42,11 +51,26 @@ fn discover(c: &mut Client) -> Result<alloc::vec::Vec<Device>, &'static str> {
     }
 }
 
-fn run(b: &Bootstrap) -> Result<(), &'static str> {
+/// `counts::Session` over a broker connection.
+struct Live(Client);
+impl Session for Live {
+    fn call(&mut self, request: Request) -> BtResult<Reply> {
+        self.0.request(request, Deadline::from_now(Duration::from_secs(5)))
+    }
+    fn now_ms(&mut self) -> u64 {
+        sys::clock() / 1_000_000
+    }
+    fn pause(&mut self, ms: u64) {
+        dross_rt::thread::sleep(Duration::from_millis(ms))
+    }
+}
+
+/// A connection to the service, trying `tries` times 200 ms apart while it is not registered.
+fn connect(b: &Bootstrap, tries: u32) -> Result<Client, &'static str> {
     let view = b.handle("view").ok_or("no view")?;
     // SAFETY: the bootstrap's handle, used only here.
     let mut broker = directory::Client::new(unsafe { OwnedHandle::from_raw(view) });
-    let connection = (0..600)
+    let connection = (0..tries)
         .find_map(|_| match broker.connect(SERVICE, schema::PROTOCOL_BLUETOOTH_CONTROL, directory::ENDPOINT_RIGHTS, d()) {
             Ok(c) => Some(c),
             Err(_) => {
@@ -55,7 +79,22 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
             }
         })
         .ok_or("connect")?;
-    let mut c = Client::new(connection.endpoint);
+    Ok(Client::new(connection.endpoint))
+}
+
+/// `%mode=counts`: counts and signal strength only.
+fn run_counts(b: &Bootstrap) -> Result<(), &'static str> {
+    // A phone's owner registers once its controller has started: up to 10 s.
+    let mut session = Live(connect(b, 50)?);
+    let counts = counts::run(&mut session)?;
+    for line in counts.lines() {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn run(b: &Bootstrap) -> Result<(), &'static str> {
+    let mut c = connect(b, 600)?;
     let description = c.describe(d()).map_err(|_| "describe")?;
     println!(
         "bluetooth-control-check: backend {:?} {:?} operations {:#x} transports {:#x}",
@@ -133,6 +172,18 @@ fn run(b: &Bootstrap) -> Result<(), &'static str> {
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bluetooth-control-check bootstrap");
     let _ = sys::close(boot);
+    if b.value("mode") == Some("counts") {
+        return match run_counts(&b) {
+            Ok(()) => {
+                println!("PASS");
+                0
+            }
+            Err(step) => {
+                println!("FAIL at {step}");
+                1
+            }
+        };
+    }
     match run(&b) {
         Ok(()) => {
             println!("bluetooth-control-check: PASS");
