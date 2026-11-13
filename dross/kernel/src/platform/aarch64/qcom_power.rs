@@ -38,7 +38,7 @@ pub const ADSP: u64 = 6;
 /// (qcom_platform::usb); the controller, wrapper and PHY pages are the holder's.
 pub const USB: u64 = 7;
 /// Fixed Bluetooth power (qcom_platform::bt::BtPower): wrapper 0 bus clocks
-/// and the SE6 clock, then L7A/L17A/L25A with Wi-Fi's words. The pins, the SE6
+/// and the SE6 clock, then L7A/L17A/L25A and rfclka2 with Wi-Fi's words. The pins, the SE6
 /// rate and engine 6 are written only by qcom_bt_uart.rs under this lease.
 /// 8, lease slot 6 and coordinator Profile::Bluetooth = 6, after USB's 7,
 /// slot 5 and Profile::Usb = 5.
@@ -187,8 +187,8 @@ pub(super) fn register_optional_usb(tree:&fdt::Fdt<'_>)->Result<super::qcom_usb_
     registration.usb=true;Ok(tuning)
 }
 
-/// Optional fixed Bluetooth power (controller votes and the three shared
-/// WCN3990 rails), merged last as its own transactional profile: a refusal
+/// Optional fixed Bluetooth power (controller votes, the three shared
+/// WCN3990 rails and rfclka2), merged last as its own transactional profile: a refusal
 /// drops only it. Reads no MMIO.
 pub(super) fn register_optional_bt(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     let mut registry=REGISTRY.lock();
@@ -427,7 +427,7 @@ impl Owner {
                     .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(&db, candidate)))
                     .is_ok();
             // The Bluetooth profile joins last, as its own transactional profile;
-            // its words equal touch's/speaker's (clocks) and Wi-Fi's (rails).
+            // its words equal touch's/speaker's (clocks) and Wi-Fi's (rails, rfclka2).
             let bt = r.bt && bt_policy(&db, &mut ledger).is_ok();
             (ufs, gpu, mss, touch, adsp, wlan, speaker, usb, bt, ledger)
         };
@@ -639,7 +639,7 @@ impl Owner {
                 if !self.bt{return Err(Error::NotSupported);}
                 let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
                 // SAFETY: fixed adapter (the touch/speaker clock words, Wi-Fi's
-                // rail words) under the sole RSC/ledger and the caller's finite guard.
+                // rail and rfclka2 words) under the sole RSC/ledger and the caller's finite guard.
                 let held=unsafe{self.coordinator.acquire(Profile::Bluetooth,|io,rsc|{
                     super::qcom_bt_uart::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};

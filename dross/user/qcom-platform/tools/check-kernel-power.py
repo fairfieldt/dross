@@ -6,7 +6,9 @@ actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_usb_power, qcom_aop,
 qcom_mss_io, qcom_bt_uart, RSC, ledger and QMP state execute. The Bluetooth
 cases (run on --overlay-dtb, the tree with stock DTBO entry 5 applied) check
 that profile 8 writes only GPLL0 and the three QUP0/SE6 branch votes besides RPMh and sends
-Wi-Fi's exact L7A/L17A/L25A words; that UART_ATTACH, on the hand-off stage 2
+Wi-Fi's exact L7A/L17A/L25A and rfclka2 words, rfclka2 last; with MSS (and so
+Wi-Fi's rail and rfclka2 plan) in the frozen policy, that Bluetooth's identical
+words are admitted and voted again (bt-wifi); that UART_ATTACH, on the hand-off stage 2
 measured, writes only GPIO45-48 CTL and listed engine 6 words and reads no
 engine word while the SE6 branch is stopped; that UART_LINE writes only the
 SE6 RCG (the two gcc-sdm845.c rows, clk-rcg2 shared-ops order) and the
@@ -179,10 +181,15 @@ fn adsp_database()->Vec<u8> {
    if case=="adsp-coexist-link-fail"{model().lock().unwrap().words.insert(0xc300014,0xffff0000);assert!(p::acquire(&process,&authority).is_err());assert!(modem.verify_mss_owner(&process).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);}
   }
  }
- fn bt_database()->Vec<u8>{
+ /// Bluetooth's resources; with `wifi`, also mss.lvl and L5A, so MSS and the
+ /// Wi-Fi rail/rfclka2 plan join the policy. rfclka2 is VRM 0x40040.
+ fn bt_database(wifi:bool)->Vec<u8>{
   let arc:&[u8]=&[0,0,48,0,128,0,0,1];let bcm=|vcd:u8|->[u8;8]{[1,0,0,0,1,0,vcd,0]};
   let (cn,qup,sn)=(bcm(2),bcm(4),bcm(2));
-  let groups:[(u16,&[(&str,&[u8])]);3]=[(3,&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)]),(4,&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[])]),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
+  let (arcs,vrms):(&[(&str,&[u8])],&[(&str,&[u8])])=if wifi{
+   (&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc),("mss.lvl",arc)],&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[]),("rfclka2",&[]),("ldoa5",&[])])
+  }else{(&[("mx.lvl",arc),("cx.lvl",arc),("xo.lvl",arc)],&[("ldoa7",&[]),("ldoa17",&[]),("ldoa25",&[]),("rfclka2",&[])])};
+  let groups:[(u16,&[(&str,&[u8])]);3]=[(3,arcs),(4,vrms),(5,&[("CN0",&cn),("QUP0",&qup),("SN3",&sn),("SN11",&sn),("SN12",&sn)])];
   let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
   for (group,(kind,entries)) in groups.into_iter().enumerate(){
    let h=8+group*16;let auxiliary=at+entries.len()*24;
@@ -229,12 +236,38 @@ fn adsp_database()->Vec<u8> {
   }
  }
  fn engine_word(a:u64)->Option<u32>{model().lock().unwrap().writes.iter().rev().find(|w|w.0==0x898000+a).map(|w|w.1)}
+ const BT_RAILS_CLOCK:[(u32,u32);10]=[(0x40010,1800),(0x40018,7),(0x40014,1),(0x40020,1304),(0x40028,7),(0x40024,1),(0x40030,3104),(0x40038,7),(0x40034,1),(0x40044,1)];
+ /// rfclka2 shared with Wi-Fi: with MSS admitted, Wi-Fi's L5A/L7A/L17A/L25A
+ /// and rfclka2 words are in the frozen policy before Bluetooth's; the
+ /// identical Bluetooth words are admitted and voted, nothing for L5A.
+ fn bt_wifi_case(){
+  use qcom_platform::{cmd_db::Database,wlan::WlanPower,bt::BtPower};
+  let process=Arc::new(process::Process);
+  let bytes=bt_database(true);
+  {let db=Database::parse(&bytes).unwrap();let wifi=WlanPower::prepare(&db).unwrap();let plan=BtPower::prepare(&db).unwrap();
+   assert_eq!(plan.clock(),wifi.commands()[12]);assert_eq!((plan.clock().address,plan.clock().data),(0x40044,1));}
+  p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();
+  p::register_optional_mss(&tree).unwrap();p::register_optional_bt(&tree).unwrap();
+  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  let mss=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let modem=mss.lease();mss.complete_after_install().unwrap();
+  // Wi-Fi's plan is in the frozen policy: refused for the modem's state, not
+  // as missing ("rail plan not in the frozen RPMh policy"), with no write.
+  let writes=model().lock().unwrap().writes.len();
+  let wlan=p::mss_wlan_rails(&process,&modem);assert!(wlan.is_err()&&wlan!=Err(Error::NotSupported),"{wlan:?}");
+  assert_eq!(model().lock().unwrap().writes.len(),writes);
+  let before=rsc_commands().len();
+  let pending=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::BT,size:1}).unwrap();pending.complete_after_install().unwrap();
+  let sent=rsc_commands();assert!(sent.len()>=before+10);assert_eq!(sent[sent.len()-10..],BT_RAILS_CLOCK);
+  assert!(sent[before..].iter().all(|&(a,_)|!(0x40050..0x40060).contains(&a)),"no L5A word from Bluetooth");
+  assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
+ }
  fn bt_case(){
   use platform::qcom_bt_uart as bt;
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);
   let authority=Resource{kind:Kind::PlatformPower,base:p::BT,size:1};
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));
-  let bytes=bt_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let bytes=bt_database(false);p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
   assert!(!p::kernel_mmio_owned(0x898000,4));
   let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_bt(&tree).unwrap();
   assert!(matches!(p::register_optional_bt(&tree),Err(Error::Busy)));
@@ -252,9 +285,9 @@ fn adsp_database()->Vec<u8> {
   }
   let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();
   assert_eq!(bt_gcc_writes(),[(0x152000,1),(0x15200c,1<<6|1<<7|1<<16)]);
-  // Wi-Fi's words for L7A, L17A, L25A: voltage, HPM, enable; one request each, last.
-  let rails=[(0x40010,1800),(0x40018,7),(0x40014,1),(0x40020,1304),(0x40028,7),(0x40024,1),(0x40030,3104),(0x40038,7),(0x40034,1)];
-  let sent=rsc_commands();assert!(sent.len()>=9);assert_eq!(sent[sent.len()-9..],rails);
+  // Wi-Fi's words for L7A, L17A, L25A (voltage, HPM, enable) and rfclka2
+  // (enable): one request each, last.
+  let sent=rsc_commands();assert!(sent.len()>=10);assert_eq!(sent[sent.len()-10..],BT_RAILS_CLOCK);
   assert!(sent.iter().all(|&(a,v)|a>>16!=4||a&15!=4||v==1),"never an off-vote");
   let writes=model().lock().unwrap().writes.len();
   let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
@@ -413,6 +446,7 @@ fn adsp_database()->Vec<u8> {
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("usb"){usb_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
+  if std::env::var("MSS_CASE").as_deref()==Ok("bt-wifi"){bt_wifi_case();return;}
   if std::env::var("MSS_CASE").unwrap_or_default().starts_with("bt"){bt_case();return;}
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
@@ -456,7 +490,7 @@ for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power',
 if a.overlay_dtb:
  (out/'current.dtb').write_bytes(a.overlay_dtb.read_bytes())
  # The Bluetooth cases need the overlaid tree; without --overlay-dtb they do not run.
- for case in ['bt','bt-clock-off','bt-stopped']:
+ for case in ['bt','bt-clock-off','bt-stopped','bt-wifi']:
   print('Scenario:',case,flush=True)
   subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
  print('Scenario: usb-overlay',flush=True)

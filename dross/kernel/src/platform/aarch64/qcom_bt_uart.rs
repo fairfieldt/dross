@@ -5,8 +5,8 @@
 //!
 //! Power profile 8 (qcom_platform::bt::BtPower): the engine's controller votes
 //! (MX/CX/XO, the QUP buses, GPLL0, GCC 0x5200c bits 6, 7 and 16; the touch and
-//! speaker words), then L7A 1800 mV, L17A 1304 mV and L25A 3104 mV in HPM, the
-//! words wlan.rs votes for Wi-Fi. No off-vote; rfclka2 is not voted.
+//! speaker words), then L7A 1800 mV, L17A 1304 mV and L25A 3104 mV in HPM and
+//! rfclka2 on, the words wlan.rs votes for Wi-Fi. No off-vote.
 //!
 //! Admission reads only the handed FDT: the stock UART node with ABL's DTBO
 //! entry 5 applied (status "ok"), its wrapper, GCC and TLMM, the stock pin
@@ -222,16 +222,20 @@ pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>)
         return Err(Error::NotSupported);
     }
     let mut power = BtPower::prepare(db).map_err(common_error)?;
-    let clock = power.hold(io, rsc).map_err(|e| {
-        crate::println!("qcom-bt-uart: votes refused {e:?}");
+    let held = power.hold(io, rsc);
+    let acks = power.acks();
+    let clock = held.map_err(|e| {
+        crate::println!("qcom-bt-uart: votes refused {e:?}; RPMh acks rails {}/9, rfclka2 {}/1", acks.rails, acks.clock);
         common_error(e)
     })?;
     crate::println!(
-        "qcom-bt-uart: votes {:08x} halts {:08x} {:08x} {:08x}; L7A 1800, L17A 1304, L25A 3104 mV HPM; rfclka2 not voted",
+        "qcom-bt-uart: votes {:08x} halts {:08x} {:08x} {:08x}; L7A 1800, L17A 1304, L25A 3104 mV HPM; rfclka2 voted; RPMh acks rails {}/9, rfclka2 {}/1",
         clock.votes,
         clock.branches[0],
         clock.branches[1],
-        clock.branches[2]
+        clock.branches[2],
+        acks.rails,
+        acks.clock
     );
     Ok(BtHeld { power, clock })
 }

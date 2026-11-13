@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! OnePlus 6 Bluetooth power (phone/plans/bluetooth.md): the GENI engine 6
-//! controller votes, the three WCN3990 rails Bluetooth shares with Wi-Fi, and
-//! the two rates of the engine's clock generator.
+//! controller votes, the three WCN3990 rails and the reference clock Bluetooth
+//! shares with Wi-Fi, and the two rates of the engine's clock generator.
 //!
 //! Rails: L7A, L17A and L25A with the exact words wlan.rs votes for Wi-Fi
 //! (voltage, HPM mode, enable; one acknowledged request each), so the ledger
 //! holds one value whichever radio starts first. Stock asks the same three
 //! LDOs for the bt_wcn3990 node (R11 sdm845-mtp.dtsi:25-41; L25A 3.312 V,
 //! where Wi-Fi's 3.104 V is used, plan section 6 "Rails and L25A"). No
-//! off-vote is ever sent. Neither tree gives Bluetooth a reference clock;
-//! rfclka2 is not voted.
+//! off-vote is ever sent.
+//!
+//! Reference clock: rfclka2 with Wi-Fi's exact word (wlan.rs: enable offset
+//! 4, 1), one acknowledged request after the rails. Neither tree names it for
+//! the Bluetooth node: v6.12 hci_qca.c only enables an optional 32 kHz sleep
+//! clock (devm_clk_get_optional :2408, after regulator_bulk_enable :2235-2241),
+//! and sdm845-oneplus-common.dtsi:721-735 gives none. But the WCN3990's one XO
+//! input is the "cxo_ref_clk_pin" the v6.12 Wi-Fi node takes from
+//! RPMH_RF_CLK2 (sdm845.dtsi:5464-5465; clk-rpmh.c:361 "rfclka2", enable
+//! offset 4 :19, value 1 :117-119), and bt-stage3-3 found the chip silent
+//! after the power-on byte without it (plan section 10, first response).
 //!
 //! Rate: stage 2 found DFS off on the SE6 RCG (plan section 4), so the kernel
 //! programs it with one of two rows of Linux v6.12 gcc-sdm845.c
@@ -32,6 +41,13 @@ use crate::{
 pub const RAILS: [(&str, u32); 3] = [wlan::RAILS[1], wlan::RAILS[2], wlan::RAILS[3]];
 const RAIL_COMMANDS: usize = RAILS.len() * 3;
 
+/// Acknowledged RPMh requests so far: rail words (of 9) and the clock (of 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Acks {
+    pub rails: u32,
+    pub clock: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Prepared,
@@ -39,10 +55,12 @@ pub enum State {
     Held,
 }
 
-/// The Bluetooth profile: engine 6 controller votes, then the rails.
+/// The Bluetooth profile: engine 6 controller votes, the rails, then rfclka2.
 pub struct BtPower {
     controller: ControllerPower,
     rails: [Command; RAIL_COMMANDS],
+    clock: Command,
+    acks: Acks,
     state: State,
 }
 impl BtPower {
@@ -60,28 +78,43 @@ impl BtPower {
             rails[i * 3 + 1] = Command { address: r.address + 8, data: wlan::LDO_HPM };
             rails[i * 3 + 2] = Command { address: r.address + 4, data: 1 };
         }
-        Ok(Self { controller, rails, state: State::Prepared })
+        // wlan::WlanPower::prepare's clock word: rfclka2 enable offset, 1.
+        let clock = db.find(wlan::CLOCK)?.require(VRM)?;
+        if clock.address & 3 != 0 {
+            return Err(Error::MalformedDb);
+        }
+        let clock = Command { address: clock.address + wlan::CLOCK_ENABLE, data: 1 };
+        Ok(Self { controller, rails, clock, acks: Acks::default(), state: State::Prepared })
     }
-    /// Controller words (equal to touch's and speaker's) and the rail words
-    /// (equal to Wi-Fi's); an identical earlier vote is accepted, a different
-    /// one refuses the whole profile.
+    /// Controller words (equal to touch's and speaker's), the rail words and
+    /// the clock word (equal to Wi-Fi's); an identical earlier vote is
+    /// accepted, a different one refuses the whole profile.
     pub fn register_boot_policy(&self, db: &Database<'_>, ledger: &mut Ledger) -> Result<()> {
         self.controller.register_boot_policy(db, ledger)?;
         for c in self.rails {
             ledger.register_fixed(c)?;
         }
-        Ok(())
+        ledger.register_fixed(self.clock)
     }
     pub fn rails(&self) -> &[Command; RAIL_COMMANDS] {
         &self.rails
+    }
+    pub fn clock(&self) -> Command {
+        self.clock
+    }
+    /// Rail and clock requests acknowledged so far, also after a refusal.
+    pub fn acks(&self) -> Acks {
+        self.acks
     }
     pub fn state(&self) -> State {
         self.state
     }
     /// Sole shared coordinator/RSC only, once: the controller votes and their
     /// running observation (ControllerPower::hold), then one acknowledged
-    /// request per rail word. Any error leaves the plan Uncertain with every
-    /// vote sent so far retained; nothing is retried or rolled back.
+    /// request per rail word, then the clock, as qca_regulator_enable enables
+    /// the regulators before its clock (hci_qca.c:2235-2241) and
+    /// ath10k_hw_power_on likewise. Any error leaves the plan Uncertain with
+    /// every vote sent so far retained; nothing is retried or rolled back.
     pub fn hold(&mut self, io: &mut impl Registers, rsc: &mut Rsc) -> Result<ClockObservation> {
         if self.state != State::Prepared {
             return Err(Error::Poisoned);
@@ -93,7 +126,10 @@ impl BtPower {
         }
         for command in self.rails {
             rsc.send(io, &[command])?;
+            self.acks.rails += 1;
         }
+        rsc.send(io, &[self.clock])?;
+        self.acks.clock = 1;
         self.state = State::Held;
         Ok(clock)
     }
@@ -299,12 +335,14 @@ mod tests {
         assert_eq!(stuck.writes.last(), Some(&(Block::Gcc, 0x17754, 3)));
     }
     #[test]
-    fn bt_profile_is_the_controller_then_wifis_exact_rail_words() {
+    fn bt_profile_is_the_controller_then_wifis_exact_rail_and_clock_words() {
         let bytes = crate::tests::database();
         let db = Database::parse(&bytes).unwrap();
         let wifi = wlan::WlanPower::prepare(&db).unwrap();
         let mut p = BtPower::prepare(&db).unwrap();
         assert_eq!(&p.rails()[..], &wifi.commands()[3..12]);
+        assert_eq!(p.clock(), wifi.commands()[12]);
+        assert_eq!(p.clock(), Command { address: db.find("rfclka2").unwrap().address + 4, data: 1 });
         assert_eq!(RAILS.map(|r| r.0), ["ldoa7", "ldoa17", "ldoa25"]);
         assert_eq!(RAILS.map(|r| r.1), [1800, 1304, 3104]);
         // Wi-Fi's words first, then Bluetooth's: the identical votes are accepted.
@@ -312,7 +350,8 @@ mod tests {
         ledger.register_profile(|l| wifi.register_boot_policy(l)).unwrap();
         let before = ledger.entries().len();
         ledger.register_profile(|l| p.register_boot_policy(&db, l)).unwrap();
-        // Only the controller words are new (MX, CX, XO and five buses).
+        // Only the controller words are new (MX, CX, XO and five buses); the
+        // rail and rfclka2 words are Wi-Fi's.
         assert_eq!(ledger.entries().len(), before + 8);
         let mut b = Bus::new();
         b.registers.insert((0, 0x5200c), 0);
@@ -322,13 +361,69 @@ mod tests {
         let clock = p.hold(&mut b, &mut rsc).unwrap();
         assert!(clock.controller_running());
         assert_eq!(p.state(), State::Held);
-        // 4 controller requests (MX, CX, XO, one bus batch) and 9 rail words.
-        assert_eq!(rsc.completed() - first, 13);
+        // 4 controller requests (MX, CX, XO, one bus batch), 9 rail words, rfclka2.
+        assert_eq!(rsc.completed() - first, 14);
+        assert_eq!(p.acks(), Acks { rails: 9, clock: 1 });
         let gcc: std::vec::Vec<_> = b.writes.iter().filter(|(k, _, _)| *k == Block::Gcc).map(|&(_, o, v)| (o, v)).collect();
         assert_eq!(gcc, [(0x52000, 1), (0x5200c, 1 << 6 | 1 << 7 | 1 << 16)]);
         let writes = b.writes.len();
         assert_eq!(p.hold(&mut b, &mut rsc), Err(Error::Poisoned));
         assert_eq!(b.writes.len(), writes);
+    }
+    #[test]
+    fn rfclka2_is_one_ledger_word_whichever_radio_registers_or_votes_first() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let mut wifi = wlan::WlanPower::prepare(&db).unwrap();
+        let mut p = BtPower::prepare(&db).unwrap();
+        // Bluetooth's profile first, then Wi-Fi's: the identical words are accepted.
+        let mut ledger = Ledger::new();
+        ledger.register_profile(|l| p.register_boot_policy(&db, l)).unwrap();
+        let before = ledger.entries().len();
+        ledger.register_profile(|l| wifi.register_boot_policy(l)).unwrap();
+        // Only L5A's three words are new.
+        assert_eq!(ledger.entries().len(), before + 3);
+        let mut b = Bus::new();
+        b.registers.insert((0, 0x5200c), 0);
+        let mut rsc = Rsc::claim(&b, crate::tests::layout()).unwrap();
+        rsc.install_ledger(ledger).unwrap();
+        // Bluetooth votes rfclka2, then Wi-Fi sends the same word again: accepted.
+        p.hold(&mut b, &mut rsc).unwrap();
+        let first = rsc.completed();
+        wifi.hold(&mut b, &mut rsc).unwrap();
+        assert_eq!(rsc.completed() - first, wlan::COMMANDS as u64);
+        assert_eq!(p.clock(), wifi.commands()[12]);
+    }
+    #[test]
+    fn a_different_rfclka2_word_refuses_the_whole_profile() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let p = BtPower::prepare(&db).unwrap();
+        let mut ledger = Ledger::new();
+        ledger.register_fixed(Command { address: db.find("rfclka2").unwrap().address + 4, data: 2 }).unwrap();
+        assert_eq!(ledger.register_profile(|l| p.register_boot_policy(&db, l)), Err(Error::BadCommand));
+        assert_eq!(ledger.entries().len(), 1);
+    }
+    #[test]
+    fn a_refused_clock_vote_leaves_the_rails_counted() {
+        let bytes = crate::tests::database();
+        let db = Database::parse(&bytes).unwrap();
+        let mut p = BtPower::prepare(&db).unwrap();
+        let mut ledger = Ledger::new();
+        // A ledger without the clock word: the rails go, the clock is refused.
+        ledger
+            .register_profile(|l| {
+                p.controller.register_boot_policy(&db, l)?;
+                p.rails.iter().try_for_each(|c| l.register_fixed(*c))
+            })
+            .unwrap();
+        let mut b = Bus::new();
+        b.registers.insert((0, 0x5200c), 0);
+        let mut rsc = Rsc::claim(&b, crate::tests::layout()).unwrap();
+        rsc.install_ledger(ledger).unwrap();
+        assert!(p.hold(&mut b, &mut rsc).is_err());
+        assert_eq!(p.acks(), Acks { rails: 9, clock: 0 });
+        assert_eq!(p.state(), State::Uncertain);
     }
     #[test]
     fn a_different_l25a_word_refuses_the_whole_profile() {
