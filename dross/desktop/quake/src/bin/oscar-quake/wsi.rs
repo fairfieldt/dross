@@ -24,6 +24,8 @@ const SURFACE: u64 = 0x05ca_0001;
 const SWAPCHAIN: u64 = 0x05ca_0002;
 
 unsafe extern "system" {
+    /// Natively there's no loader: Honeykrisp's own, behind the GPU owner's admission (dross-native-vulkan).
+    #[cfg_attr(target_os = "dross", link_name = "dross_native_vkGetInstanceProcAddr")]
     fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
 }
 unsafe extern "C" {
@@ -65,6 +67,8 @@ struct Chain {
     nothing: vk::CommandBuffer,
     buffer: vk::Buffer,
     buffer_memory: vk::DeviceMemory,
+    /// Where `buffer` is: the window's own Memory, imported, or memory of the GPU's that each frame is copied from.
+    target: Target,
     fence: vk::Fence,
     /// A copy was submitted and the window server hasn't got it.
     copying: bool,
@@ -88,6 +92,7 @@ impl Chain {
             nothing: vk::CommandBuffer::null(),
             buffer: vk::Buffer::null(),
             buffer_memory: vk::DeviceMemory::null(),
+            target: Target::Window(None),
             fence: vk::Fence::null(),
             copying: false,
             next: 0,
@@ -115,6 +120,86 @@ impl Chain {
         (0..properties.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && properties.memory_types[i as usize].property_flags.contains(wanted))
             .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+    }
+
+    /// Makes `buffer` the window's Memory itself, imported. Honeykrisp takes only whole 16 KiB granules at a 16 KiB
+    /// address (the window server sizes surfaces so); where this process's mapping isn't so placed, an alias that is
+    /// is made, and returned so that it lives as long as the import.
+    fn import(
+        &mut self,
+        host_properties: vk::PFN_vkGetMemoryHostPointerPropertiesEXT,
+        pointer: *mut u8,
+        bytes: u64,
+    ) -> Result<Option<Alias>, vk::Result> {
+        let device = self.device;
+        let alias = if pointer as u64 % GRANULE == 0 { None } else { Some(Alias::new(pointer, bytes)?) };
+        let at = alias.as_ref().map_or(pointer, |alias| alias.at as *mut u8);
+        // SAFETY: valid structures, on this chain's device.
+        unsafe {
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+            let create = vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push_next(&mut external);
+            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
+            let mut needs = vk::MemoryRequirements::default();
+            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
+            let mut host = vk::MemoryHostPointerPropertiesEXT::default();
+            host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, at.cast(), &mut host).result()?;
+            let kind = self.memory_type(
+                host.memory_type_bits & needs.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                .host_pointer(at.cast());
+            let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
+            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
+            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
+        }
+        Ok(alias)
+    }
+
+    /// Makes `buffer` ordinary host-visible memory of the GPU's, mapped; returns the mapping.
+    fn host_buffer(&mut self, bytes: u64) -> Result<*mut u8, vk::Result> {
+        let device = self.device;
+        // SAFETY: valid structures, on this chain's device.
+        unsafe {
+            let create = vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
+            let mut needs = vk::MemoryRequirements::default();
+            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
+            let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let kind = self
+                .memory_type(needs.memory_type_bits, visible | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|_| self.memory_type(needs.memory_type_bits, visible))?;
+            let allocate = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind);
+            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
+            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
+            let mut mapped = std::ptr::null_mut();
+            (self.f.map_memory)(device, self.buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty(), &mut mapped)
+                .result()?;
+            Ok(mapped.cast())
+        }
+    }
+
+    fn release_buffer(&mut self) {
+        // SAFETY: not yet used by the GPU.
+        unsafe {
+            if self.buffer != vk::Buffer::null() {
+                (self.f.destroy_buffer)(self.device, self.buffer, std::ptr::null());
+                self.buffer = vk::Buffer::null();
+            }
+            if self.buffer_memory != vk::DeviceMemory::null() {
+                (self.f.free_memory)(self.device, self.buffer_memory, std::ptr::null());
+                self.buffer_memory = vk::DeviceMemory::null();
+            }
+        }
     }
 
     fn build(&mut self, info: &vk::SwapchainCreateInfoKHR) -> Result<(), vk::Result> {
@@ -160,28 +245,18 @@ impl Chain {
             }
 
             let (pointer, bytes) = platform::surface();
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-            let create = vk::BufferCreateInfo::default()
-                .size(bytes)
-                .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .push_next(&mut external);
-            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
-            let mut needs = vk::MemoryRequirements::default();
-            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
-            let mut host = vk::MemoryHostPointerPropertiesEXT::default();
-            host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, pointer.cast(), &mut host).result()?;
-            let kind = self.memory_type(
-                host.memory_type_bits & needs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                .host_pointer(pointer.cast());
-            let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
-            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
-            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
+            match self.import(host_properties, pointer, bytes) {
+                Ok(alias) => {
+                    self.target = Target::Window(alias);
+                    println!("oscar-quake: frames are copied on the GPU into the window's Memory");
+                }
+                Err(error) => {
+                    // The agreed fallback: the GPU copies into memory of its own, and the CPU into the window.
+                    println!("oscar-quake: window Memory import failed ({error:?}); copying each frame on the CPU");
+                    self.release_buffer();
+                    self.target = Target::Copy(self.host_buffer(bytes)?);
+                }
+            }
 
             let create = vk::FenceCreateInfo::default();
             (self.f.create_fence)(device, &create, std::ptr::null(), &mut self.fence).result()?;
@@ -309,12 +384,9 @@ impl Chain {
             if self.fence != vk::Fence::null() {
                 (self.f.destroy_fence)(device, self.fence, std::ptr::null());
             }
-            if self.buffer != vk::Buffer::null() {
-                (self.f.destroy_buffer)(device, self.buffer, std::ptr::null());
-            }
-            if self.buffer_memory != vk::DeviceMemory::null() {
-                (self.f.free_memory)(device, self.buffer_memory, std::ptr::null());
-            }
+            self.release_buffer();
+            // After the import that used it.
+            self.target = Target::Window(None);
             for (image, memory) in self.images.drain(..) {
                 (self.f.destroy_image)(device, image, std::ptr::null());
                 if memory != vk::DeviceMemory::null() {
@@ -322,6 +394,69 @@ impl Chain {
                 }
             }
         }
+    }
+}
+
+/// Honeykrisp's import granule, VkPhysicalDeviceExternalMemoryHostPropertiesEXT's minImportedHostPointerAlignment.
+const GRANULE: u64 = 16384;
+
+enum Target {
+    /// The window's Memory, with the aligned alias made for it if any, held for as long as the import.
+    Window(#[allow(dead_code)] Option<Alias>),
+    /// A mapping of the GPU's memory, copied into the window's after each frame.
+    Copy(*mut u8),
+}
+
+/// A second mapping of the window's Memory at a 16 KiB-aligned address.
+struct Alias {
+    at: u64,
+    bytes: u64,
+}
+
+impl Alias {
+    #[cfg(target_os = "dross")]
+    fn new(pointer: *mut u8, bytes: u64) -> Result<Self, vk::Result> {
+        use dross_rt::sys;
+        unsafe extern "C" {
+            fn dross_vm_reserve(hint: *mut c_void, length: usize) -> *mut c_void;
+            fn dross_vm_release(at: *mut c_void, length: usize) -> c_int;
+        }
+        let failed = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
+        let (memory, offset, remaining) = sys::vm_memory(pointer as u64).map_err(|_| failed)?;
+        let mapped = (|| {
+            if remaining < bytes {
+                return Err(failed);
+            }
+            // A free range with room for an aligned start, given back, then the alias put at that start.
+            let span = (bytes + GRANULE) as usize;
+            // SAFETY: a reservation of this process's own address space, released at once.
+            let free = unsafe { dross_vm_reserve(std::ptr::null_mut(), span) };
+            if free.is_null() {
+                return Err(failed);
+            }
+            // SAFETY: as above.
+            unsafe { dross_vm_release(free, span) };
+            let wanted = (free as u64).next_multiple_of(GRANULE);
+            let at = sys::vm_map(memory, offset, bytes, wanted, dross_abi::vm::READ | dross_abi::vm::WRITE).map_err(|_| failed)?;
+            if at % GRANULE != 0 {
+                let _ = sys::vm_unmap(at, bytes);
+                return Err(failed);
+            }
+            Ok(Self { at, bytes })
+        })();
+        let _ = sys::close(memory);
+        mapped
+    }
+
+    #[cfg(not(target_os = "dross"))]
+    fn new(_: *mut u8, _: u64) -> Result<Self, vk::Result> {
+        Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE)
+    }
+}
+
+impl Drop for Alias {
+    fn drop(&mut self) {
+        let _ = dross_rt::sys::vm_unmap(self.at, self.bytes);
     }
 }
 
@@ -538,6 +673,14 @@ unsafe extern "system" fn acquire(
                     let _ = (chain.f.reset_fences)(chain.device, 1, &chain.fence);
                 }
                 chain.copying = false;
+                if let Target::Copy(from) = chain.target {
+                    let (to, bytes) = platform::surface();
+                    let (width, height) = platform::window_size();
+                    let frame = (width as usize * height as usize * 4).min(bytes as usize);
+                    // SAFETY: the copy's fence has signalled, the mapping is coherent and holds a whole frame, and the
+                    // window server is done with the surface (`copying` was only set when it was).
+                    unsafe { std::ptr::copy_nonoverlapping(from, to, frame) };
+                }
                 platform::present_ready();
             }
         }

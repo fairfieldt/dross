@@ -26,7 +26,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            --gateway IP, its storage options, --agx for the GPU owner the browser needs, --dcp [SETTINGS] for the
            internal display service); --gpu-compositor builds oscar-windowd-gpu (desktop/gpu/build-m2.py) and
            composes on the GPU, through DCP's scanout with --dcp (adds --agx); --gpu-check runs oscar-vkcheck
-           at boot
+           at boot. With the AGX owner, Quake is the native vkQuake on the GPU (desktop/gpu/build-m2.py --quake)
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
 
@@ -347,9 +347,10 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
                         "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
-    if b.o.gpu_compositor || b.o.gpu_check {
-        // Honeykrisp, the compositor and its check, built in this checkout; both need the AGX owner.
-        b.run("python3", &["desktop/gpu/build-m2.py"], &[])?;
+    if b.o.gpu_compositor || b.o.gpu_check || b.o.rest.iter().any(|a| a == "--agx") {
+        // Honeykrisp, the compositor, its check and the native Quake, built in this checkout; all need the AGX owner.
+        // With it, the launcher's Quake is the native vkQuake on the GPU rather than QuakeGL on softpipe.
+        b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
         let built = b.root.join("toolchain/target/build/aarch64-unknown-dross/release");
         if b.o.gpu_compositor {
             args.extend(["--windowd-gpu".into(), built.join("oscar-windowd-gpu").display().to_string()]);
@@ -357,6 +358,7 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
         if b.o.gpu_check {
             args.extend(["--vkcheck".into(), built.join("oscar-vkcheck").display().to_string()]);
         }
+        args.extend(["--quake".into(), built.join("oscar-quake").display().to_string()]);
         if !b.o.rest.iter().any(|a| a == "--agx") {
             args.push("--agx".into());
         }

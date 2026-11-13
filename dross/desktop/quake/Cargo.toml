@@ -7,7 +7,8 @@ description = "vkQuake in an Oscar window"
 
 [features]
 # The program: the engine, its shaders and the platform layer. Needs what build-musl.sh sets up.
-engine = ["dep:ash", "dep:dross-rt", "dep:dross-abi", "dep:audiod", "dep:oscar-desktop", "dep:oscar-desktop-native"]
+engine = ["dep:ash", "dep:dross-rt", "dep:dross-abi", "dep:audiod", "dep:oscar-desktop", "dep:oscar-desktop-native",
+          "dep:dross-native-vulkan", "dep:dross-c-runtime"]
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["debug"], optional = true }
@@ -16,6 +17,14 @@ dross-abi = { path = "../../abi", optional = true }
 audiod = { path = "../../user/audiod", default-features = false, optional = true }
 oscar-desktop = { path = "../core", optional = true }
 oscar-desktop-native = { path = "../native", optional = true }
+
+# The M2 build is native, on static Honeykrisp: desktop/gpu/build-m2.py --quake.
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+dross-native-vulkan = { path = "../../toolchain/native-vulkan", optional = true }
+dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
 
 [build-dependencies]
 cc = "1"

@@ -147,13 +147,15 @@ const ENTRIES: &[Entry] = &[
         helper: None,
         audio: false,
     },
+    // vkQuake. On AArch64 (the M2) it is native, on the AGX owner's static Honeykrisp, with its data granted as
+    // `grant/oscar-quake/quake/PATH`; elsewhere a Linux program on gpud's Mesa: desktop/quake/README.md.
     Entry {
         command: "quake",
         module: "module/oscar-quake",
         name: m::quake,
         size: (960, 600),
-        environment: Environment::Linux,
-        gpu: false,
+        environment: if cfg!(target_arch = "aarch64") { Environment::Native } else { Environment::Linux },
+        gpu: cfg!(target_arch = "aarch64"),
         services: &[],
         helper: None,
         audio: true,
