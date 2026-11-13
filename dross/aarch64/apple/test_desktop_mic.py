@@ -67,7 +67,7 @@ class Mic(unittest.TestCase):
         self.assertEqual(rules, ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files'])
         for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
             self.assertEqual(broker.split().count(word), 1, word)
-        for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'service apple-pcie-link ']:
+        for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'native apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
         launcher = next(l for l in text.splitlines() if l.startswith('native oscar-launcher '))
         self.assertIn(' @audiofactory=audio', launcher)
