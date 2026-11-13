@@ -135,7 +135,10 @@ def main():
     out, record = a.out.resolve(), a.record.resolve()
     if out.exists() or record.exists():
         p.error('fresh --out and --record required; never replace an artifact that was booted')
-    inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve(), 'board-dir': a.board_dir.resolve()}
+    inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
+    # The board data files phone-modemd gets, one record each, as driver/wcn3990/BOARD-DATA.json names them.
+    for row in json.loads((REPO / 'driver/wcn3990/BOARD-DATA.json').read_text())['files']:
+        inputs['board/' + row['file']] = (a.board_dir / row['file']).resolve()
     board = enchilada_dtb.board(fdt.parse(inputs['mainline'].read_bytes()))
     if board not in PANEL:
         p.error(f"no touch shell for {board}: the kernel's touch session knows the 6's and 6T's sensors only")
