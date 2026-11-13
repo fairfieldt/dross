@@ -10,9 +10,6 @@ use super::*;
 use super::chip_power::Function;
 use apple_bluetooth::owner::{self, DMA_BYTES, DMA_IOVA, REQUESTER, ROOT_MEMORY};
 
-/// How long the Bluetooth process has to send its DMA region before Wi-Fi goes on without it.
-const MAP_WAIT: Duration = Duration::from_secs(3);
-
 fn send(channel: Handle, operation: u32, argument: u32) -> bool {
     sys::channel_write(channel, &owner::message(operation, argument), &[]).is_ok()
 }
@@ -40,40 +37,29 @@ fn root_setup(port: u64, root: u64) -> Result<(), Error> {
 }
 
 impl<P: PinCtrl> Native<P> {
-    /// Maps the Bluetooth process's DMA region. The kernel's map check needs
-    /// both functions' inherited configuration, so this precedes every BAR,
-    /// route and bus-master change. True if Bluetooth may go on.
-    pub(super) fn bluetooth_map(&mut self) -> bool {
-        let Some(channel) = self.bluetooth.as_ref().map(|c| c.as_handle().as_raw()) else { return false };
-        let result = (|| -> Result<(), Error> {
-            let mut bytes = [0u8; 16];
-            let mut handles = [Handle(0); 2];
-            let (n, count) = sys::channel_read(channel, &mut bytes, &mut handles, Deadline::from_now(MAP_WAIT).as_monotonic_ns())?;
-            let request = owner::parse(&bytes[..n]);
-            if count != 1 || !matches!(request, Some((owner::MAP, _))) {
-                for h in &handles[..count] {
-                    let _ = sys::close(*h);
-                }
-                return Err(Error::InvalidArgs);
-            }
-            // SAFETY: the handle just received is ours; it is kept for the life of the process,
-            // so the region outlives the Bluetooth process while the device may still use it.
-            let memory = unsafe { Memory::from_raw(handles[0]) };
-            let mapped = self.dma.as_mut().ok_or(Error::NotFound).and_then(|d| d.map_extra(&memory, DMA_BYTES, DMA_IOVA));
-            core::mem::forget(memory);
-            mapped
+    /// Allocates and maps Bluetooth's DMA region. The kernel admits maps only
+    /// while both functions keep their inherited configuration, so this precedes
+    /// every BAR, route and bus-master change. The owner keeps the region for
+    /// the life of the process and lends it to each Bluetooth process in turn,
+    /// so a restarted Bluetooth process finds the same mapping, and memory the
+    /// device may still write never goes back to the system.
+    pub(super) fn bluetooth_map(&mut self) -> Option<Memory> {
+        self.bluetooth.as_ref()?;
+        let result = (|| -> Result<Memory, Error> {
+            let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
+            self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
+            Ok(memory)
         })();
-        match result {
-            Ok(()) => println!("apple-pcie-link: Bluetooth DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}"),
+        match &result {
+            Ok(_) => println!("apple-pcie-link: Bluetooth DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}"),
             Err(error) => println!("apple-pcie-link: Bluetooth DMA map failed {error:?}; Bluetooth stays off"),
         }
-        send(channel, owner::MAPPED, result.is_err() as u32);
-        result.is_ok()
+        result.ok()
     }
 
     /// Opens the root port for the function and starts the thread that speaks
     /// for Bluetooth in power cycles. Wi-Fi's firmware is up when this runs.
-    pub(super) fn bluetooth_start(&mut self) {
+    pub(super) fn bluetooth_start(&mut self, region: Memory) {
         let Some(channel) = self.bluetooth.take() else { return };
         let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
         if let Err(error) = root_setup(port, root) {
@@ -92,7 +78,8 @@ impl<P: PinCtrl> Native<P> {
             0,
         );
         let channel = channel.into_raw();
-        if dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || bridge(channel)).is_err() {
+        let region = region.into_raw();
+        if dross_rt::thread::spawn(dross_rt::thread::ANY_CPU, move || bridge(channel, region)).is_err() {
             println!("apple-pcie-link: Bluetooth bridge thread not started");
         }
     }
@@ -100,14 +87,11 @@ impl<P: PinCtrl> Native<P> {
 
 /// Speaks for the Bluetooth process in `ChipPower`: forwards its wishes, tells
 /// it to stop before power goes and to start again when power is back.
-fn bridge(channel: Handle) {
+fn bridge(channel: Handle, region: Handle) {
     let chip = &super::wifi::CHIP;
     let mut generation = chip.generation();
-    // Waiting for power to return for this generation before telling Bluetooth to go.
+    // Bluetooth may go once it holds the region and the chip is powered for this generation.
     let mut returning = false;
-    if !send(channel, owner::GO, generation) {
-        return;
-    }
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); 2];
@@ -117,6 +101,15 @@ fn bridge(channel: Handle) {
                     let _ = sys::close(*h);
                 }
                 match owner::parse(&bytes[..n]) {
+                    // A Bluetooth process starting: lend it the region, then let it go when the chip is up.
+                    Some((owner::MAP, _)) => {
+                        let lent = sys::dup(region, rights::ALL);
+                        let sent = match lent {
+                            Ok(handle) => sys::channel_write(channel, &owner::message(owner::MAPPED, 0), &[handle]).is_ok(),
+                            Err(_) => send(channel, owner::MAPPED, 1),
+                        };
+                        returning = sent && lent.is_ok();
+                    }
                     Some((owner::WANTED, on)) => chip.set_wanted(Function::Bluetooth, on != 0),
                     // Its BAR and DMA traffic has stopped: only now may the rail be cut.
                     Some((owner::QUIESCED, g)) => chip.quiesced(Function::Bluetooth, g),

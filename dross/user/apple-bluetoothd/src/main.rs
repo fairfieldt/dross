@@ -413,21 +413,40 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
         code.len(), ptb.len(), loader.calibration.len(), loader.bf_calibration.len(), loader.address.is_some()
     );
     let bus = BluetoothBus { config: windows[0].address, bar2: windows[1], bar0: windows[2] };
-    // The DMA region: ours to use, the owner's to map for the device and to keep.
-    let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
-    let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
-    let va = view.address() as usize;
-    let shared = sys::dup(memory.as_handle().as_raw(), dross_abi::rights::ALL)?;
-    core::mem::forget((view, memory));
-    sys::channel_write(owner, &owner::message(owner::MAP, 0), &[shared])?;
-    // The owner maps at its own start and answers; then it brings Wi-Fi up before telling us to go.
-    let mut started = false;
-    while !started {
-        match receive(owner, Deadline::from_now(Duration::from_secs(120)).as_monotonic_ns())? {
-            (owner::MAPPED, 0) => println!("apple-bluetoothd: DMA region mapped at IOVA {DMA_IOVA:#x}"),
-            (owner::MAPPED, _) => return Err(Error::AccessDenied),
-            (owner::GO, _) => started = true,
-            _ => {}
+    // The DMA region belongs to the owner, which mapped it for the device before any bus
+    // mastering; it lends it to us (and to any later instance of this process).
+    send(owner, owner::MAP, 0);
+    let mut va = None;
+    while va.is_none() {
+        let mut bytes = [0u8; 16];
+        let mut handles = [Handle(0); 2];
+        let deadline = Deadline::from_now(Duration::from_secs(120)).as_monotonic_ns();
+        let (n, count) = sys::channel_read(owner, &mut bytes, &mut handles, deadline)?;
+        match (owner::parse(&bytes[..n]), count) {
+            (Some((owner::MAPPED, 0)), 1) => {
+                // SAFETY: the handle just received is ours.
+                let memory = unsafe { Memory::from_raw(handles[0]) };
+                if sys::mem_size(memory.as_handle().as_raw())? < DMA_BYTES {
+                    return Err(Error::InvalidArgs);
+                }
+                let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+                va = Some(view.address() as usize);
+                core::mem::forget((view, memory));
+                println!("apple-bluetoothd: DMA region at IOVA {DMA_IOVA:#x}");
+            }
+            (Some((owner::MAPPED, _)), _) => return Err(Error::AccessDenied),
+            _ => {
+                for h in &handles[..count] {
+                    let _ = sys::close(*h);
+                }
+            }
+        }
+    }
+    let va = va.unwrap_or(0);
+    // Then the owner brings Wi-Fi up and opens the root port before telling us to go.
+    loop {
+        if let (owner::GO, _) = receive(owner, Deadline::from_now(Duration::from_secs(120)).as_monotonic_ns())? {
+            break;
         }
     }
     send(owner, owner::WANTED, 1);

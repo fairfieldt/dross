@@ -294,8 +294,8 @@ impl<P: PinCtrl> Native<P> {
             }
         };
         // Bluetooth comes up on its own thread while Wi-Fi goes on here.
-        if bluetooth {
-            self.bluetooth_start();
+        if let Some(region) = bluetooth {
+            self.bluetooth_start(region);
         }
         let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
             firmware_up(&mut device, &fw)?;

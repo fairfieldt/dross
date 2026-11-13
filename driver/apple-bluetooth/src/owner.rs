@@ -15,15 +15,17 @@ pub const ROOT_MEMORY: u32 = 0xc300_c000;
 /// Requester ID of 01:00.1.
 pub const REQUESTER: u32 = 0x101;
 
-/// Bluetooth to owner. `MAP` carries the DMA Memory handle and must arrive
-/// before the owner lets any function master the bus.
+/// Bluetooth to owner, first: asks for the DMA region. The owner allocated and
+/// mapped it before any bus mastering and keeps it; each Bluetooth process,
+/// including one started again on a running system, gets it lent with `MAPPED`.
 pub const MAP: u32 = 1;
 /// Argument 1: Bluetooth wants the chip powered; 0: it does not.
 pub const WANTED: u32 = 2;
 /// Bluetooth has stopped all BAR and DMA traffic for this power generation.
 pub const QUIESCED: u32 = 3;
 
-/// Owner to Bluetooth. Argument 0: the region is mapped; otherwise it is not and Bluetooth stays off.
+/// Owner to Bluetooth. Argument 0: the region's Memory handle is attached;
+/// otherwise there is none and Bluetooth stays off.
 pub const MAPPED: u32 = 0x81;
 /// The chip is powered, the root window and requester route are in place and
 /// Wi-Fi's firmware is up: set up the function and start. Argument: generation.
