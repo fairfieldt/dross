@@ -5,7 +5,9 @@
 //! rate. Retries until the network is up (DHCP) or two minutes pass.
 //! `%rounds=0` downloads until stopped and logs one summary a minute: the soak.
 //! `%host` and `%path` fetch `%bytes` from another server instead (the soak
-//! uses one that does not rate-limit long runs).
+//! uses one that does not rate-limit long runs). `%start` waits until that
+//! uptime (s) first: before Wi-Fi is up, the client falls back to IPv6 by
+//! wired and the run measures the wrong link (run 27).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -143,6 +145,9 @@ fn main(bootstrap: Handle) -> i32 {
         address: format!("{}:443", b.value("host").unwrap_or(HOST)),
         path: b.value("path").map(String::from),
     };
+    if let Some(start) = b.value_u64("start") {
+        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(start * 1_000_000_000));
+    }
     let result = (|| -> Result<(), String> {
         let config = oscar_tls::config(&roots(b.handle("ca").ok_or("no ca")?).ok_or("ca memory")?, now)?;
         let network = match b.handle("network") {

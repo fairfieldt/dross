@@ -159,7 +159,7 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                 # speed test: it answers 429 after ~300 MB (run 26).
                 result.append('native tls-download-check @soaknet=network @soakresolver=resolver '
                               '@module/tls-roots.pem=ca %epoch=$boot-epoch %host=proof.ovh.net '
-                              '%path=/files/100Mb.dat %bytes=104857600 %rounds=0')
+                              '%path=/files/100Mb.dat %bytes=104857600 %rounds=0 %start=60')
             result += ['require netready 30000 7265616479',
                        'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
