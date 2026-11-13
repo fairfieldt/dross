@@ -104,7 +104,7 @@ impl RunningSession {
         let custody = &*inner.custody;
         let check = || custody.verify_mapping_window();
         let started = crate::time::now_ns();
-        let prepared = speaker::prepare(process, &check);
+        let prepared = speaker::prepare(process, &check, false);
         let off = speaker::shutdown(process, &check);
         let after = ms(crate::time::now_ns().saturating_sub(started));
         match prepared {
@@ -124,10 +124,10 @@ impl RunningSession {
     }
     fn tone(&self, inner: &mut Inner, process: &Arc<Process>, started: u64) -> Result<(), Error> {
         self.check(inner)?;
-        if speaker::amp() != Some(speaker::Amp::Max98927) {
-            crate::println!("qcom-tone: FAIL no MAX98927 admitted ({:?}); nothing played", speaker::amp());
+        let Some(amp) = speaker::amp() else {
+            crate::println!("qcom-tone: FAIL no speaker amplifier admitted; nothing played");
             return Err(Error::NotSupported);
-        }
+        };
         let deadline = inner.custody.deadline()?;
         let end = started.saturating_add(TONE_BUDGET_NS).min(deadline.saturating_sub(TONE_END_MARGIN_NS));
         if end < started.saturating_add(TONE_MIN_NS) {
@@ -189,7 +189,7 @@ impl RunningSession {
         health()?;
 
         // 2. Amplifier muted at the lowest gains, then the I2S pads.
-        let prepared = speaker::prepare(process, &check);
+        let prepared = speaker::prepare(process, &check, true);
         let prepared = match prepared {
             Ok(p) => p,
             Err(refusal) => {
@@ -198,10 +198,17 @@ impl RunningSession {
                 return Err(refusal.error);
             }
         };
-        crate::println!(
-            "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -2 dB, no feedback",
-            prepared.revision
-        );
+        match amp {
+            speaker::Amp::Max98927 => crate::println!(
+                "qcom-tone: amp rev {:#04x} set up muted, speaker +3 dB, digital -2 dB, no feedback",
+                prepared.revision
+            ),
+            speaker::Amp::Tfa9894 => crate::println!(
+                "qcom-tone: TFA9894 rev {:#06x} set up for DSP bypass, powered down and disabled, boost off, speaker gain code {}",
+                prepared.revision,
+                qcom_audio::tfa9894::SPEAKER_GAIN
+            ),
+        }
         if let Err(e) = speaker::i2s_pads(true, &check) {
             let off = speaker::shutdown(process, &check);
             let _ = speaker::i2s_pads(false, &check);
@@ -298,10 +305,7 @@ impl RunningSession {
                         );
                         match speaker::enable(process, &check) {
                             Ok(on) => {
-                                crate::println!(
-                                    "qcom-tone: amp on, enables and gains read back after {} recoveries; raw status before {:02x?} after {:02x?}",
-                                    on.retries, on.before, on.after
-                                );
+                                crate::println!("qcom-tone: amp on, {on}");
                                 t.amplifier(Ok(()));
                             }
                             Err(fault) => {

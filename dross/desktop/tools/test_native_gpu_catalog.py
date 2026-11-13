@@ -7,9 +7,9 @@ import app_catalog
 class NativeGpuCatalog(unittest.TestCase):
     def test_default_catalog_bytes_are_unchanged(self):
         expected={
-            'x86_64':'7b4a872085ffa0321c4ad188ad413d6e0c67a8c8677a2bf0ff790d44b666d1e9',
-            'aarch64':'a25549b606771d407ce96c7262fb57bd5eda0c780cd97c862c155effafd2bb02',
-            'riscv64':'bec5dc6597cb55d896ae1e9b16061897ac90e60cde2977b224b67d93e7706da9',
+            'x86_64':'64f9e56093703ce18b61c8ebcf5d6f13df69a0de8a41be514d1aa21ae4cf253e',
+            'aarch64':'6dc44f1efd474a37ac9aba3ba0a26da7688070b4b07a30d1fc7557b701876482',
+            'riscv64':'797d9302fbb5a3be8bbc86c286624165d5ef55b49409c8de9abf128e36147c49',
         }
         for arch,digest in expected.items():
             self.assertEqual(hashlib.sha256(app_catalog.catalog(arch)).hexdigest(),digest)
@@ -25,7 +25,7 @@ class NativeGpuCatalog(unittest.TestCase):
         programs.update({name:b'fixture helper' for name in ['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver']})
         manifest=app_catalog.manifest(programs,'a'*40,3,'aarch64',native_gpu=True)
         self.assertEqual(manifest['hardware_only_apps'],['oscar-quake-session','oscar-wgpudraw'])
-        self.assertEqual(len(manifest['software_apps']),11)
+        self.assertEqual(len(manifest['software_apps']),12)
         self.assertNotIn('oscar-wgpu-service',manifest['programs'])
         for required in ['oscar-wgpudraw','oscar-quake-wgpu','oscar-quakeserver']:
             missing=dict(programs);del missing[required]

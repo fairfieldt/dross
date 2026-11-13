@@ -26,9 +26,10 @@ pub mod platform {
     }
     pub mod qcom_power {
         use dross_abi::Error;
-        pub(crate) const UFS: u64 = 0; pub(crate) const GPU: u64 = 1; pub(crate) const MSS: u64 = 2;
-        pub(crate) const TOUCH: u64 = 3; pub(crate) const TOUCH_COLD: u64 = 4; pub(crate) const ADSP: u64 = 5;
-        pub(crate) const USB: u64 = 7;
+        // The kernel's profile numbers, as qcom_power.rs defines them.
+        pub(crate) const UFS: u64 = 1; pub(crate) const GPU: u64 = 2; pub(crate) const MSS: u64 = 3;
+        pub(crate) const TOUCH: u64 = 4; pub(crate) const TOUCH_COLD: u64 = 5; pub(crate) const ADSP: u64 = 6;
+        pub(crate) const USB: u64 = 7; pub(crate) const BT: u64 = 8;
         pub(crate) unsafe trait OperationGuard { fn deadline(&self) -> u64; fn verify_deadline(&self, n: u64, d: u64) -> Result<(), Error>; fn complete_after_healthy_publication(&mut self) -> Result<(), Error>; }
         pub(crate) unsafe fn install_operation_guard_provider(_: fn(u64) -> Result<alloc::boxed::Box<dyn OperationGuard>, Error>) -> Result<(), Error> { Ok(()) }
     }
@@ -47,4 +48,8 @@ pub mod platform {
 r = subprocess.run(['cargo', 'test', '--offline', '--manifest-path', str(out / 'Cargo.toml'),
                     '--target-dir', str(out / 'target')], text=True, capture_output=True)
 print(r.stdout[-4000:], r.stderr[-6000:])
-sys.exit(r.returncode)
+# The kernel's other phone host check: every syscall that hands out a handle has its output slot.
+slots = subprocess.run([sys.executable, str(repo / 'dross/kernel/tools/check-handle-outputs.py'), '--self-test',
+                        str(repo / 'dross/kernel/src')], text=True, capture_output=True)
+print(slots.stdout, slots.stderr)
+sys.exit(r.returncode or slots.returncode)

@@ -46,3 +46,4 @@ pub mod qmp;
 mod qmp_tests;
 
 pub mod immutable;
+pub mod seal;

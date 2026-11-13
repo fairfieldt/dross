@@ -278,6 +278,10 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
                     | "pinctrl-names"
                     | "oem,support_hw_poweroff"
                     | "oem,support_1080x2160_tp"
+                    // The OnePlus 6T's node (DTBO entry 21) adds these two
+                    // markers; its wiring is the 6's, checked above.
+                    | "oem,support_1080x2340_tp"
+                    | "oem,fajta"
                     | "synaptics,1v8-gpio"
                     | "synaptics,irq-gpio"
                     | "synaptics,reset-gpio"

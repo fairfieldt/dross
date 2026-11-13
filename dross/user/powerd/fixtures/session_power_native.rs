@@ -5,7 +5,8 @@
 //! for the launcher's power menu, and a suspend participant. Cases: `menu-restart`,
 //! `menu-off`, `button`, `lid` (close, open, then the button powers off) and
 //! `lid-button` (close, a press resumes and its release is ignored, then the
-//! menu restarts).
+//! menu restarts), `unix-poweroff` and `unix-reboot` (BusyBox's poweroff/reboot
+//! in the real unixd, through powerd's `power-menu/unix`).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -162,8 +163,15 @@ fn main(boot: Handle) -> i32 {
     let (report, theirs) = sys::channel_create().unwrap();
     sys::channel_write(report, case.as_bytes(), &[]).unwrap();
     let (preport, theirs_p) = sys::channel_create().unwrap();
-    let menu = if matches!(case, "button" | "lid") { "" } else { " @powermenu=power-menu" };
-    let launcher = if menu.is_empty() { String::new() } else { alloc::format!("native launcher{menu} %case={case}\n") };
+    let unix = case.starts_with("unix-");
+    let menu = if unix { " @unix-power=power-menu/unix" } else if matches!(case, "button" | "lid") { "" } else { " @powermenu=power-menu" };
+    let launcher = if unix {
+        alloc::format!("start /bin/busybox {}\n", if case == "unix-poweroff" { "poweroff" } else { "reboot" })
+    } else if menu.is_empty() {
+        String::new()
+    } else {
+        alloc::format!("native launcher{menu} %case={case}\n")
+    };
     let lid = case.starts_with("lid");
     let (part_conf, part_route) = if lid {
         ("channel suspendwifi\nnative participant @suspendwifi=power-participant @preport=report\n", " @suspendwifi=participant/wifi")
@@ -196,6 +204,12 @@ fn main(boot: Handle) -> i32 {
         .handle("preport", theirs_p)
         .handle("module/powerd", dup(b.handle("module/powerd").unwrap()))
         .handle("report", theirs);
+    let seed = if unix {
+        seed.handle("module/unixd", dup(b.handle("module/unixd").unwrap()))
+            .handle("module/rootfs.tar", dup(b.handle("module/rootfs.tar").unwrap()))
+    } else {
+        seed
+    };
     bootstrap::spawn(b.handle("module/production-init").unwrap(), "production-init", seed, u64::MAX).unwrap();
     // The model's commands, in order, until it reports the sequence finished.
     let mut sequence = String::new();
@@ -206,7 +220,7 @@ fn main(boot: Handle) -> i32 {
         sequence.push_str(core::str::from_utf8(&bytes).unwrap());
     }
     // Metadata, warning, PMU cells (F sets the shutdown flag), final command.
-    let expected = if matches!(case, "menu-restart" | "lid-button") { "MWPR" } else { "MwFO" };
+    let expected = if matches!(case, "menu-restart" | "lid-button" | "unix-reboot") { "MWPR" } else { "MwFO" };
     let mut quiesce = String::new();
     while let Some(bytes) = receive(preport, 0) {
         quiesce.push_str(core::str::from_utf8(&bytes).unwrap());

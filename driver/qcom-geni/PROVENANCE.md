@@ -22,6 +22,21 @@ Downloaded reference hashes are in
   and [SDM845 topology](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/boot/dts/qcom/sdm845.dtsi):
   I2C12, client address, rails, pins and attention interrupt.
 
+`src/uart.rs` follows these files at the same commit, fetched from
+`https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/<path>`:
+
+| Path | Bytes | SHA-256 |
+| --- | --- | --- |
+| `drivers/tty/serial/qcom_geni_serial.c` | 50786 | `276ca42cea3e8f6b4c5964de2e7e22b580c328a95572391aa11b5a8d250615b8` |
+| `drivers/soc/qcom/qcom-geni-se.c` | 29326 | `cef40d1bafcd815fe13d1d2eb12c4c1b7ce8df7c07fc7edddb942dcb0ab10271` |
+| `include/linux/soc/qcom/geni-se.h` | 15995 | `bc333bc0de0d77043bf6e5b276fb96a08b42004585d86a3bcc3cc612391c4092` |
+
+From them: UART register offsets and fields, port setup, termios (8N1,
+CTS mask, divider from `get_clk_div_rate`), manual RFR, FIFO TX/RX service,
+stale count, watermarks, cancel/abort, error counting (the loopback
+register is written 0, as `set_termios` without `TIOCM_LOOP`); and
+`geni_se_init`, `geni_se_config_packing` and the common register layout.
+
 The platform owner, rather than this library, must reconcile stock firmware's
 live handoff with these descriptions before issuing powered capabilities.
 Android sysfs inventory confirms touch at `a90000.i2c/3-0020` and speaker at

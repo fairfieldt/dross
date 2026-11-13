@@ -101,10 +101,10 @@ before = {f: describe(f) for f in possible}
 inputs = {'stock': a.stock.resolve(), 'mainline': a.mainline.resolve()}
 input_before = {k: describe(f) for k, f in inputs.items()}
 grants = SPEC['grants'][a.mode]
-args = [f'%mode={a.mode}'] + [f'@{g}={g}' for g in grants]
+args = [f'%mode={a.mode}'] + [f'%{k}={v}' for k, v in SPEC.get('values', {}).get(a.mode, {}).items()] + [f'@{g}={g}' for g in grants]
 # The checker always exits 0 after its verdict line. init holds the console, then reboots to Android; the
 # probe watchdog (bark 15 s, bite 18 s) resets the phone if anything stalls before that.
-CONFIG = (f'check-timeout {55000 if a.mode in ("keys", "slider", "irq-keys", "irq-slider") else 12000}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
+CONFIG = (f'check-timeout {SPEC["timeout_ms"].get(a.mode, 12000)}\nnative-check phone-{PROGRAM} 0 ' + ' '.join(args) + f'\nsleep {a.hold_ms}\nreboot\n')
 if a.config_only:
     print(CONFIG, end='')
     raise SystemExit(0)

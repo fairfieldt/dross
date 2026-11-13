@@ -637,3 +637,220 @@ fn cursor_reentry_and_physical_shortcut_release_preserve_input_ownership() {
         .unwrap();
     assert!(released.page_events.is_empty());
 }
+
+/// The touch shell's window for an app on both phones: 354 units wide at their scale of 3.
+const PHONE: (u32, u32) = (354, 673);
+fn phone(tabs: u64) -> Chrome {
+    let mut c = chrome();
+    c.resize(PHONE.0, PHONE.1).unwrap();
+    let tabs: Vec<Tab> = (1..=tabs).map(|id| tab(id, &format!("https://site{id}.example/"))).collect();
+    c.set_tabs(&tabs, TabId(1)).unwrap();
+    c
+}
+fn rect(c: &mut Chrome, id: impl Into<AnyId>) -> Rect {
+    let id = id.into();
+    let info = c.ui.describe().into_iter().find(|i| i.id == id).unwrap();
+    assert!(info.shown, "{} has no room", info.name);
+    info.rect
+}
+fn shown(c: &mut Chrome, id: impl Into<AnyId>) -> bool {
+    let id = id.into();
+    c.ui.describe().into_iter().find(|i| i.id == id).unwrap().shown
+}
+fn tap(c: &mut Chrome, r: Rect) -> Effects {
+    let (x, y) = (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+    let mut effects = c.event(Event::Input(Input::Pointer { x, y, down: true }), 0).unwrap();
+    let up = c.event(Event::Input(Input::Pointer { x, y, down: false }), 0).unwrap();
+    effects.actions.extend(up.actions);
+    effects.page_events.extend(up.page_events);
+    effects.commands.extend(up.commands);
+    effects
+}
+fn apart(rects: &[Rect]) -> bool {
+    rects.iter().enumerate().all(|(i, a)| {
+        rects[i + 1..].iter().all(|b| {
+            let both = a.intersect(*b);
+            both.w == 0 || both.h == 0
+        })
+    })
+}
+
+#[test]
+fn a_narrow_window_gets_finger_sized_controls_above_the_page() {
+    let mut c = phone(1);
+    assert!(c.is_phone() && !c.sheet_open());
+    assert_eq!(c.viewport(), Rect::new(0, PHONE_CHROME_HEIGHT as i32, PHONE.0, PHONE.1 - PHONE_CHROME_HEIGHT));
+    let (back, forward, reload, address) = (c.back, c.forward, c.reload, c.address);
+    let tabs = c.phone.as_ref().unwrap().tabs;
+    let buttons = [rect(&mut c, back), rect(&mut c, forward), rect(&mut c, reload), rect(&mut c, tabs)];
+    let address = rect(&mut c, address);
+    // 44 units are 132 of the phones' panel pixels, as the shell's own targets are.
+    for r in buttons {
+        assert!(r.w >= TOUCH && r.h >= TOUCH, "{r:?}");
+        assert!(r.y >= address.y + address.h as i32 && r.y + r.h as i32 <= PHONE_CHROME_HEIGHT as i32);
+    }
+    assert!(address.h >= TOUCH && address.w >= PHONE.0 - 8);
+    assert!(apart(&[address, buttons[0], buttons[1], buttons[2], buttons[3]]));
+    // The strip of tabs is a desk's; here they're on the sheet.
+    let strip = c.tabs_widget;
+    assert!(!shown(&mut c, strip));
+    // A desk's window is as it was, and so is one that grows back.
+    assert!(!chrome().is_phone());
+    c.resize(800, 600).unwrap();
+    assert!(!c.is_phone());
+    assert_eq!(c.viewport(), Rect::new(0, 88, 800, 512));
+    assert!(c.resize(PHONE.0, PHONE_CHROME_HEIGHT).is_err());
+}
+
+#[test]
+fn the_buttons_and_the_address_do_what_a_desks_do() {
+    let mut c = phone(1);
+    let (back, reload, address) = (c.back, c.reload, c.address);
+    let r = rect(&mut c, back);
+    assert_eq!(tap(&mut c, r).actions, [Action::Back(TabId(1))]);
+    let r = rect(&mut c, reload);
+    assert_eq!(tap(&mut c, r).actions, [Action::Reload(TabId(1))]);
+    // Forward has nowhere to go on this tab, so it takes no tap.
+    let forward = c.forward;
+    let r = rect(&mut c, forward);
+    assert_eq!(tap(&mut c, r).actions, []);
+    // A tap on the address asks for the keyboard a URL wants, with Go where Enter is.
+    let r = rect(&mut c, address);
+    let effects = tap(&mut c, r);
+    let state = effects.commands.iter().rev().find_map(|command| match command {
+        Command::TextInput(Some(state)) => Some(state.clone()),
+        _ => None,
+    });
+    let state = state.expect("the address publishes itself to the keyboard");
+    assert_eq!((state.options.purpose, state.options.action), (input::Purpose::Url, input::EnterAction::Go));
+    assert!(!c.page_focused());
+    ctrl(&mut c, 'a');
+    type_text(&mut c, "https://dross.example/");
+    let effects = key(&mut c, Key::Enter, Mods::default());
+    assert_eq!(effects.actions, [Action::Navigate { tab: TabId(1), url: "https://dross.example/".into() }]);
+    assert!(c.page_focused());
+    // A press on the page goes to the page, from where the page begins.
+    let effects = c.event(Event::Input(Input::Pointer { x: 10, y: PHONE_CHROME_HEIGHT as i32 + 5, down: true }), 0).unwrap();
+    assert_eq!(effects.page_events, [PageEvent::Input(Input::Pointer { x: 10, y: 5, down: true })]);
+}
+
+#[test]
+fn an_address_that_wont_load_says_so_where_the_buttons_were() {
+    let mut c = phone(1);
+    let (error, back) = (c.error, c.back);
+    assert!(!shown(&mut c, error));
+    c.navigate_error(TabId(1), "bad").unwrap();
+    let message = rect(&mut c, error);
+    assert!(message.y + message.h as i32 <= PHONE_CHROME_HEIGHT as i32);
+    assert!(!shown(&mut c, back));
+    assert!(!c.page_focused());
+    type_text(&mut c, "x");
+    assert!(!shown(&mut c, error));
+    let r = rect(&mut c, back);
+    assert!(r.h >= TOUCH && r.y + r.h as i32 <= PHONE_CHROME_HEIGHT as i32);
+}
+
+#[test]
+fn the_sheet_of_tabs_covers_the_page_and_shows_closes_and_adds_tabs() {
+    let mut c = phone(3);
+    let viewport = c.viewport();
+    let tabs = c.phone.as_ref().unwrap().tabs;
+    let r = rect(&mut c, tabs);
+    let effects = tap(&mut c, r);
+    assert!(c.sheet_open() && effects.actions.is_empty() && effects.redraw);
+    assert!(effects.commands.contains(&Command::PageFocus(false)));
+    // The page keeps its size under the sheet, and hears nothing through it.
+    assert_eq!(c.viewport(), viewport);
+    let through = c.event(Event::Input(Input::Pointer { x: 10, y: 400, down: true }), 0).unwrap();
+    assert!(through.page_events.is_empty());
+    c.event(Event::Input(Input::Pointer { x: 10, y: 400, down: false }), 0).unwrap();
+    let rows = c.phone.as_ref().unwrap().rows.iter().map(|row| (row.0, row.2, row.3)).collect::<Vec<_>>();
+    assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [TabId(1), TabId(2), TabId(3)]);
+    let mut targets = Vec::new();
+    for (_, show, close) in &rows {
+        let (show, close) = (rect(&mut c, *show), rect(&mut c, *close));
+        assert!(show.h >= TOUCH && close.w >= TOUCH && close.h >= TOUCH);
+        assert!(show.y + show.h as i32 <= PHONE.1 as i32);
+        targets.extend([show, close]);
+    }
+    let (new_tab, done) = (c.phone.as_ref().unwrap().new_tab, c.phone.as_ref().unwrap().done);
+    let (new_tab, done) = (rect(&mut c, new_tab), rect(&mut c, done));
+    assert!(new_tab.h >= TOUCH && done.h >= TOUCH && done.y + done.h as i32 <= PHONE.1 as i32);
+    targets.extend([new_tab, done]);
+    assert!(apart(&targets));
+    let names: Vec<String> = c.ui.describe().into_iter().filter(|i| rows.iter().any(|row| i.id == row.1)).map(|i| i.name).collect();
+    assert_eq!(names, ["Page 1", "Page 2", "Page 3"]);
+    // Closing one leaves the sheet up for the next; the engine's answer redraws the rows.
+    let close = rect(&mut c, rows[2].2);
+    assert_eq!(tap(&mut c, close).actions, [Action::Close(TabId(3))]);
+    assert!(c.sheet_open());
+    c.set_tabs(&[tab(1, "https://site1.example/"), tab(2, "https://site2.example/")], TabId(1)).unwrap();
+    assert_eq!(c.phone.as_ref().unwrap().rows.len(), 2);
+    // Choosing one shows it and puts the sheet away.
+    let show = c.phone.as_ref().unwrap().rows[1].2;
+    let show = rect(&mut c, show);
+    let effects = tap(&mut c, show);
+    assert_eq!(effects.actions, [Action::Activate(TabId(2))]);
+    assert!(!c.sheet_open() && c.page_focused());
+    let reload = c.reload;
+    assert!(shown(&mut c, reload));
+    // Done puts it away and changes nothing.
+    let r = rect(&mut c, tabs);
+    tap(&mut c, r);
+    assert_eq!(tap(&mut c, done).actions, []);
+    assert!(!c.sheet_open());
+    // A new tab opens with its address ready to type in.
+    let r = rect(&mut c, tabs);
+    tap(&mut c, r);
+    assert_eq!(tap(&mut c, new_tab).actions, [Action::NewTab]);
+    assert!(!c.sheet_open());
+    let mut tabs = vec![tab(1, "https://site1.example/"), tab(2, "https://site2.example/"), tab(9, "about:blank")];
+    tabs[2].title.clear();
+    c.set_tabs(&tabs, TabId(9)).unwrap();
+    assert!(!c.page_focused());
+    type_text(&mut c, "dross");
+    assert_eq!(c.address_text(), "dross");
+}
+
+#[test]
+fn both_layouts_compose_the_page_where_the_viewport_says_and_the_sheet_over_it() {
+    let mut c = phone(2);
+    let viewport = c.viewport();
+    let rgba = [0x10, 0x20, 0x30, 0xff].repeat(viewport.w as usize * viewport.h as usize);
+    let page = || PageFrame { width: viewport.w, height: viewport.h, rgba: &rgba };
+    let mut out = Vec::new();
+    c.compose(Some(page()), &mut out).unwrap();
+    assert_eq!(out.len(), (PHONE.0 * PHONE.1) as usize);
+    let at = |x: u32, y: u32| (y * PHONE.0 + x) as usize;
+    assert_eq!(out[at(0, PHONE_CHROME_HEIGHT)] & 0xffffff, 0x102030);
+    assert_eq!(out[at(PHONE.0 - 1, PHONE.1 - 1)] & 0xffffff, 0x102030);
+    assert_ne!(out[at(0, PHONE_CHROME_HEIGHT - 1)] & 0xffffff, 0x102030);
+    let wrong = PageFrame { width: viewport.w, height: viewport.h + 12, rgba: &rgba };
+    assert_eq!(c.compose(Some(wrong), &mut out), Err(ChromeError::Geometry));
+    let tabs = c.phone.as_ref().unwrap().tabs;
+    let r = rect(&mut c, tabs);
+    tap(&mut c, r);
+    c.compose(Some(page()), &mut out).unwrap();
+    assert_eq!(out.len(), (PHONE.0 * PHONE.1) as usize);
+    assert!(out.iter().all(|pixel| pixel & 0xffffff != 0x102030));
+}
+
+#[test]
+fn changing_layout_keeps_the_tabs_and_what_is_typed() {
+    let mut c = chrome();
+    c.set_tabs(&[tab(1, "https://first.example/"), tab(2, "https://second.example/")], TabId(2)).unwrap();
+    ctrl(&mut c, 'l');
+    type_text(&mut c, "half an addr");
+    assert_eq!(c.address_text(), "half an addr");
+    c.resize(PHONE.0, PHONE.1).unwrap();
+    assert!(c.is_phone());
+    assert_eq!(c.address_text(), "half an addr");
+    assert!(!c.page_focused());
+    type_text(&mut c, "ess");
+    assert_eq!(c.address_text(), "half an address");
+    assert_eq!(c.phone.as_ref().unwrap().rows.len(), 2);
+    c.resize(800, 600).unwrap();
+    assert_eq!(c.address_text(), "half an address");
+    let effects = key(&mut c, Key::Enter, Mods::default());
+    assert_eq!(effects.actions, [Action::Navigate { tab: TabId(2), url: "half an address".into() }]);
+}

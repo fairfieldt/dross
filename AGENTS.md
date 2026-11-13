@@ -12,6 +12,22 @@ microbenchmark win is insufficient.
 
 Code comments cite measurements as `results/...`; those archives are kept outside this branch.
 
+# Develop on top of Dross
+
+Bringing up a new system is different, but once a target boots Dross well enough to run its desktop or phone
+shell (as the phones do now), build tests, examples and hardware features as ordinary apps and services on
+that running OS, not as one-off boot images with their own screens, tethers or keep-alives. It should be quick
+to write a test or example app and run it: ship it to an already running Dross when possible (preferred), or
+add it to the image. Interactive sessions run like a normal OS; strict boot-time guards such as the phones'
+progress-gated probe watchdog belong only in automated test images.
+
+Dross is one cross-platform OS with one set of applications. Don't give a machine, port or image its own app
+list or its own way to deploy: apps come from the shared program table and launcher registry, built for each
+architecture, and reach running machines through the shared tools (`dross/desktop/tools/ship.py`). Extend those
+for a new target rather than adding a parallel one; per-device code belongs in drivers and services, not apps.
+An app may adapt its functionality and UI to the platform (screen size, touch, available services), but inside
+the same app and code base: no forks, no phone-only or desktop-only copies that drift apart.
+
 # GPU job length
 
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so

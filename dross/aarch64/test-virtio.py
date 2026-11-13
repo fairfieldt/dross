@@ -492,6 +492,7 @@ def tray(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
             'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nchannel root\n'
+            'channel audiocontrol\n'
             'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
             '%rules/desktop=wifi/control:wifi,power:power,net/connect:network,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
@@ -499,16 +500,17 @@ def tray(work, accel):
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
             'native wifi-fake @wifiadmin=services\n'
             'native tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
+            'native tray-volume-fake @audiocontrol=control\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
-            f'native oscar-launcher @launch=windowd @services=services @module/oscar-tray=module/oscar-tray {fonts}\n'
+            f'native oscar-launcher @launch=windowd @services=services @audiocontrol=volume @module/oscar-tray=module/oscar-tray {fonts}\n'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
                # Where netstack3/build-netd.py --arch aarch64 leaves it.
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
-                                                     'tray-power-fake', 'oscar-screenshot']],
+                                                     'tray-power-fake', 'tray-volume-fake', 'oscar-screenshot']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     def boot():
         return Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
@@ -545,26 +547,30 @@ def tray(work, accel):
         for name in text:
             monitor_command(socket_path, f'sendkey {name}')
             time.sleep(.08)
-    WIRED, WIFI, BATTERY = [(14 + 22 * index, 784) for index in range(3)]
+    WIRED, WIFI, VOLUME, BATTERY = [(14 + 22 * index, 784) for index in range(4)]
     try:
-        for marker in [b'launcher: started oscar-tray', b'tray: wifi Some(Idle)',
+        for marker in [b'launcher: started oscar-tray', b'tray: wifi Some(Idle)', b'tray: volume Some(Volume { level: 50, muted: false })',
                        b'tray: battery Some(Battery { percent: 82, power: Charging })', b'tray: wired Some(Wired { up: true']:
             guest.wait_for(marker, 90)
         idle = settle('the icons')
         shot('desktop-with-tray')
         face = bytes([0xaa]) * 3
-        for index, name in enumerate(['wired', 'Wi-Fi', 'battery']):
+        for index, name in enumerate(['wired', 'Wi-Fi', 'volume', 'battery']):
             if len(icon(idle, index).replace(face, b'')) < 3 * 16 or icon(idle, index)[:3] != face:
                 raise RuntimeError(f'no {name} icon on the taskbar; see {shots[-1]}')
-        print('ok three icons: wired, Wi-Fi and battery, each from its service', flush=True)
+        print('ok four icons: wired, Wi-Fi, volume and battery, each from its service', flush=True)
         # Wi-Fi: the list, then Home with its password, all from the keyboard.
         click(qmp_path, *WIFI)
         looking = settle('the Wi-Fi panel', idle)
         # The panel opens saying it's looking; the networks follow at its next refresh.
         listed = settle('the networks', looking)
         shot('wifi-networks')
-        keys(['down', 'ret'])
-        asked = settle('the password form', listed)
+        # The pointer chooses a row, which shows its button; Enter then joins it, as the button would.
+        click(qmp_path, 60, 493)
+        chosen = settle('the chosen network', listed)
+        shot('wifi-network-chosen')
+        keys(['ret'])
+        asked = settle('the password form', chosen)
         shot('wifi-password')
         keys(list('password1') + ['ret'])
         guest.wait_for(b'tray: wifi Some(Bars(4))', 30)
@@ -575,6 +581,22 @@ def tray(work, accel):
         print('ok Wi-Fi: listed, joined Home with a typed password, four bars on the taskbar', flush=True)
         click(qmp_path, *WIFI)
         closed = settle('the Wi-Fi panel closing', joined)
+        # Volume: the slider from the keyboard, then mute, each reaching the service and the icon.
+        click(qmp_path, *VOLUME)
+        panel = settle('the volume panel', closed)
+        shot('volume')
+        keys(['right', 'right'])
+        guest.wait_for(b'tray-volume-fake: level 60', 20)
+        louder = settle('the volume up', panel)
+        keys(['tab', 'spc'])
+        guest.wait_for(b'tray-volume-fake: level 60, muted', 20)
+        muted = settle('mute', louder)
+        shot('volume-muted')
+        if icon(muted, 2) == icon(idle, 2):
+            raise RuntimeError('the volume icon does not show mute')
+        click(qmp_path, *VOLUME)
+        closed = settle('the volume panel closing', muted)
+        print('ok volume: the slider and mute reach the service and the icon', flush=True)
         # Battery.
         click(qmp_path, *BATTERY)
         battery = settle('the battery panel', closed)
@@ -591,6 +613,15 @@ def tray(work, accel):
         (work / 'screenshot-from-guest.ppm').write_bytes(b'P6\n%s %s\n255\n' % (width, height) + own)
         if (magic, int(width), int(height), maximum) != (b'P6', 1280, 800, b'255') or own != screen(socket_path, work, 'settle')[2]:
             raise RuntimeError('oscar-screenshot does not match the display')
+        with socket.create_connection(('127.0.0.1', port), timeout=20) as client:
+            client.sendall(b'crop 940 360 340 440\n')
+            client.shutdown(socket.SHUT_WR)
+            part = b''
+            while chunk := client.recv(1 << 20):
+                part += chunk
+        whole = screen(socket_path, work, 'settle')[2]
+        if part != b'P6\n340 440\n255\n' + b''.join(whole[((360 + y) * 1280 + 940) * 3:][:340 * 3] for y in range(440)):
+            raise RuntimeError('oscar-screenshot: a cropped picture is not that part of the display')
         # Its click is a click: it closes the battery panel reopened here, as the pointer's would.
         click(qmp_path, *BATTERY)
         reopened = settle('the battery panel again', closed)

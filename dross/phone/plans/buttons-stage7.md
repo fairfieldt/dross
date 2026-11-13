@@ -58,3 +58,16 @@ talks to it over one private channel.
   there first; moving it into the real session is the desktop owner's change.
 - **Key held at start**: the debouncer reports no event for a key already down; the first release is then an unpaired
   release, which the receiver refuses. The worker must start by sending nothing for held keys and swallow their first release.
+
+## Status (stage 7 round, branch phone/buttons-stage7)
+
+Built and host-tested: `qcom_buttons::worker` (the worker's logic, 12 tests, including held-at-start keys, a settled
+slider, transient pin readings and sequence numbers through the wire format), `ipc` with a slider state record, and
+`phone/buttonsbridge` (records to `Input::SeatKey`, release on terminal, vanish, read or seat failure, 10 tests). The window
+server's keyboard now names the phone's keys: usages `0x80`, `0x81` and `0x66` are `Key::VolumeUp`, `Key::VolumeDown` and
+`Key::Power` on every layout (`desktop/core`, wire codes `0x11001c` to `0x11001e`); they type nothing. The slider is a state kept in
+the bridge (`Bridge::slider()`), not keys. `phone/buttonsd` is the worker binary (polled keys, slider pin interrupts armed
+through the kernel's named controls, guard steps every 100 ms) and its own supervisor in `selftest` mode.
+
+Not done: wiring into `phone/windowcheck` (or the phone shell's supervisor). That needs the private Turnip SDK to build and
+test, which this task does not have; `buttonsbridge`'s crate docs give the exact calls, and `pump` is tested against a fake channel.
