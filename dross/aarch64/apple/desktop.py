@@ -460,6 +460,10 @@ def main():
         modules['dross-speaker-model'] = target
     if args.quake:
         modules.pop('oscar-quakegl', None)
+        # The catalog's list for an image with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
+        listing = out / 'apps.conf'
+        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if 'oscar-browser-window' in modules else set())))
+        modules['apps.conf'] = listing
     for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
             continue

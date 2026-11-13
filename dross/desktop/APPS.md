@@ -97,7 +97,7 @@ What isn't the catalog's own app, and why:
 | --- | --- | --- |
 | Quake | five | No Vulkan yet: Cedar has no Vulkan driver, and the pinned RISC-V Mesa has no LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL in its place. |
 | Quake | aarch64 | No Vulkan yet: the pinned AArch64 Mesa has no LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe. |
-| Quake | hallow | oscar-quake on Honeykrisp, as a native program, is being ported (task #2056). QuakeSpasm on softpipe until then. |
+| Quake | hallow | Native Quake on Honeykrisp ships in every image with the AGX owner (`--agx`; `cargo xtask image hallow` adds it with its GPU options). Only an image without it runs QuakeSpasm on softpipe, until task #2056 reports native Quake running on hallow. |
 | Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
 | Browser | deck, indite, five | Servo is built only for AArch64 so far. |
 | Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |

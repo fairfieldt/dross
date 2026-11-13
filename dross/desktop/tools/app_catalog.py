@@ -406,6 +406,10 @@ def recipe(program, arch):
                       DROSS / 'target/micropython/cargo' / NATIVE_TARGET[arch] / 'release/oscar-python')
     if program == 'oscar-quake' and arch == 'x86_64':
         return Recipe(['sh', 'desktop/quake/build-musl.sh'], {}, DESKTOP / 'target/quake-musl/bin/oscar-quake')
+    if program == 'oscar-quake' and arch == 'aarch64':
+        # Native, on the platform's Vulkan driver module, built with Honeykrisp's (desktop/gpu/build-m2.py).
+        return Recipe([sys.executable, 'desktop/gpu/build-m2.py', '--quake'], {},
+                      DROSS / 'toolchain/target/build/aarch64-unknown-dross/release/oscar-quake')
     if program == 'oscar-quakegl' and arch != 'x86_64':
         # Needs MESA and MUSL from the platform builder.
         directory = 'quakegl-musl' if arch == 'riscv64' else 'quakegl-musl-aarch64'
@@ -512,6 +516,12 @@ def image_entries(directory):
     raise ValueError(f'{directory}: no desktop.bundle or DROSS.EFI')
 
 
+def image_inputs(modules):
+    """The optional build inputs an image was given, from what it carries: the browser, and the AGX owner (hallow's
+    --agx), with which Quake is the native one on the GPU."""
+    return {name for name, module in [('browser', 'oscar-browser-window'), ('agx', 'apple-agxd')] if module in modules}
+
+
 def root_files(archive):
     """{path: bytes} of the files in a root archive, or {} without one."""
     if not archive:
@@ -530,7 +540,7 @@ def check(name, modules):
     if 'oscar-launcher' not in modules and not any(n.startswith('oscar-launcher') for n in modules):
         if not any(line for line in launcher_lines(modules)):
             return [f'{name}: the image has no launcher']
-    inputs = {'browser'} if 'oscar-browser-window' in modules else set()
+    inputs = image_inputs(modules)
     shipped = platform(name, inputs)
     expected = apps_conf(name, inputs)
     problems = []

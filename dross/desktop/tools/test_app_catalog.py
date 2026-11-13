@@ -69,7 +69,7 @@ class Catalog(unittest.TestCase):
 
     def test_every_shipped_program_has_one_recipe_per_architecture(self):
         for name in app_catalog.load()['platforms']:
-            shipped = app_catalog.platform(name, {'browser'})
+            shipped = app_catalog.platform(name, {'browser', 'agx'})
             for program in shipped.programs:
                 step = app_catalog.recipe(program, shipped.arch)
                 if step is None:
@@ -110,6 +110,19 @@ class Catalog(unittest.TestCase):
 
     def test_apps_md_shows_the_catalog(self):
         self.assertIn(app_catalog.table(), (DROSS / 'desktop/APPS.md').read_text())
+
+    def test_hallow_quake_is_native_with_the_agx_owner(self):
+        line = [r for r in app_catalog.entries(app_catalog.apps_conf('hallow', {'agx'})) if r[0] == 'quake']
+        self.assertEqual(line, [['quake', 'oscar-quake', 'native', '960x600', 'gpu,audio,folder:Quake', 'Quake']])
+        shipped = app_catalog.platform('hallow', {'agx'})
+        self.assertIn('oscar-quake', shipped.programs)
+        self.assertNotIn('oscar-quakegl', shipped.programs)
+        modules = image('hallow', {'agx'})
+        modules['apple-agxd'] = b'\x7fELF'
+        self.assertEqual(app_catalog.check('hallow', modules), [])
+        # With the AGX owner, QuakeGL is no longer allowed in its place.
+        modules['apps.conf'] = app_catalog.apps_conf('hallow')
+        self.assertTrue(app_catalog.check('hallow', modules))
 
     def test_browser_ships_with_its_input(self):
         self.assertNotIn('browser', [e.id for e in app_catalog.platform('hallow').entries])
