@@ -66,7 +66,7 @@ fn main(boot: Handle) -> i32 {
     let conf = b.handle("module/init.conf").map(read_module).unwrap_or_default();
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
-    let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
+    let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check" | "service")).collect();
     terminal_observed::initialize(&b, &conf);
     if terminal_observed::refused() {
         sys::log("observed-held: exact graph refused before owner launch; custody retained");
@@ -226,9 +226,9 @@ fn main(boot: Handle) -> i32 {
             ok &= start(&mut b, &mut channels, words, ends[li].take());
         }
         if words[0] == "service" {
-            ok &= start_service(&mut b, &mut channels, words);
+            ok &= start_service(&mut b, &mut channels, words, ends[li].take());
         }
-        li += matches!(words[0], "start" | "native" | "check" | "native-check") as usize;
+        li += matches!(words[0], "start" | "native" | "check" | "native-check" | "service") as usize;
     }
 
     if let Some(img) = b.handle("module/selftest") {
@@ -363,7 +363,10 @@ fn main(boot: Handle) -> i32 {
                 ok &= start(&mut b, &mut channels, words, ends[li].take());
                 li += 1;
             }
-            "service" if i > early => ok &= start_service(&mut b, &mut channels, words),
+            "service" if i > early => {
+                ok &= start_service(&mut b, &mut channels, words, ends[li].take());
+                li += 1;
+            }
             "sleep" => sleep(words),
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" | "poweroff" if words.len() <= 2 => {
@@ -388,8 +391,7 @@ fn main(boot: Handle) -> i32 {
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&mut b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
-            "start" | "native" => li += 1,
-            "service" => {}
+            "start" | "native" | "service" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take();
                 li += 1;
@@ -588,7 +590,8 @@ fn start(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option
 }
 
 /// A `service` line: a native program init starts again whenever it exits (service.rs).
-fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
+/// `pci`: its pcid connection, which init keeps so the runs share it, and releases between them (service.rs).
+fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let mut args = take_ends(b, channels, &words[1..]);
     if !args.moves.get_mut().is_empty() {
         println!("init.conf: service {}: a move-only grant cannot be given to a program that restarts", words.get(1).unwrap_or(&""));
@@ -624,7 +627,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> 
             }
         }
     }
-    service::start(service::Service { name, built_in, shipped, system, handles, capsules,
+    service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci,
         values: core::mem::take(&mut args.values), cpu })
 }
 
@@ -693,7 +696,7 @@ fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
                 channels.push((words[1], alloc::vec![b, a]));
             }
             Some("start" | "native") => ok &= start(b, channels, &words, None),
-            Some("service") => ok &= start_service(b, channels, &words),
+            Some("service") => ok &= start_service(b, channels, &words, None),
             Some("wait") => ok &= wait(channels, &words),
             Some("sleep") => sleep(&words),
             _ => {

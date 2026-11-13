@@ -73,9 +73,11 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
   - *M2 PCIe DMA view.* Its single handle carries TRANSFER. Its owner's death detaches the lease instead of closing it; the first live process
     that then uses the view's handle (map or authorize) becomes the owner. If no run took the handle over, its
     last handle closing seals the view, poisons its MSI scope and blocks SID0, as before (owner.rs).
-  - *x86 PCI.* pcid owns domains and MSI. A `service` with a pcid connection keeps it in init; after the run
-    exits, init asks pcid to release that process's functions (bus mastering and MSI off with read-back, domain
-    closed), as gpud-dev and sdhcid's owner do today, then starts the next run.
+  - *x86 PCI.* pcid owns domains and MSI. A `service` line gets a pcid connection like a `native` line, but
+    init keeps it and gives each run a duplicate as `pci`. After a run exits without a handoff, init sends pcid
+    `RELEASE_ALL` with the exited process: pcid turns off bus mastering and MSI, reads them back, and closes the
+    domains of every function that connection owns, then init starts the next run. A function that won't read
+    back off stays quarantined, and init logs it. After a handoff, ownership stays as the run left it.
   - *No IOMMU* (Unmatched, rv64; aarch64 QEMU virt): DMA is trusted physical memory. The driver's own stop must
     quiesce the device. A crash cannot be proven safe; such a device is reset by the next run before it enables
     DMA, and the dead run's pins stay out of use until reboot (they count against the 64 MiB pin limit).

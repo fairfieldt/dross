@@ -109,6 +109,8 @@ pub struct Service {
     pub system: Option<Handle>,
     pub handles: Vec<(String, Handle)>,
     pub capsules: Vec<Capsule>,
+    /// pcid's connection, given to every run as `pci`.
+    pub pci: Option<Handle>,
     pub values: Vec<(String, String)>,
     pub cpu: u64,
 }
@@ -158,6 +160,15 @@ impl Service {
                     boot = boot.handle(name, copy);
                 }
                 Err(error) => println!("service {}: handle {name} cannot be given again: {error:?}", self.name),
+            }
+        }
+        if let Some(pci) = self.pci {
+            match sys::dup(pci, rights::ALL) {
+                Ok(copy) => {
+                    given.push(copy);
+                    boot = boot.handle("pci", copy);
+                }
+                Err(error) => println!("service {}: no pcid connection for this start: {error:?}", self.name),
             }
         }
         for capsule in &mut self.capsules {
@@ -233,10 +244,55 @@ impl Service {
                 }
             };
             let _ = sys::close(stop);
-            let _ = sys::close(process);
             println!("service {}: exited with {code}", self.name);
+            // Without a handoff the next run starts its devices afresh: pcid turns off their bus mastering and
+            // interrupts and frees their domains first. With one, they stay as the run left them.
+            if handoff.is_none() { self.release_pci(process); }
+            let _ = sys::close(process);
             if sys::clock() - started < SETTLE_MS * 1_000_000 {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
+            }
+        }
+    }
+}
+
+impl Service {
+    /// Asks pcid to release every PCI function the exited run `process` owned (pcid op RELEASE_ALL).
+    fn release_pci(&self, process: Handle) {
+        use dross_rt::pci::{Request, op};
+        let Some(pci) = self.pci else { return };
+        let mut reply = [0u8; 64];
+        let mut handles = [Handle(0); 4];
+        // Replies carry no request ID: drop any the run left unread.
+        while let Ok((_, n)) = sys::channel_read(pci, &mut reply, &mut handles, 0) {
+            for &handle in &handles[..n] { let _ = sys::close(handle); }
+        }
+        let Ok(proof) = sys::dup(process, rights::WAIT | rights::TRANSFER) else { return };
+        let request = Request { op: op::RELEASE_ALL, ..Default::default() }.encode();
+        if sys::channel_write(pci, &request, &[proof]).is_err() {
+            let _ = sys::close(proof);
+            println!("service {}: pcid did not take the release", self.name);
+            return;
+        }
+        let deadline = sys::after_ms(2_000);
+        loop {
+            match sys::channel_read(pci, &mut reply, &mut handles, deadline) {
+                Ok((n, nh)) => {
+                    for &handle in &handles[..nh] { let _ = sys::close(handle); }
+                    if n < 16 { continue; }
+                    let status = i64::from_le_bytes(reply[..8].try_into().unwrap());
+                    let value = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+                    if status == 0 && value >> 32 != op::RELEASED >> 32 { continue; }
+                    match status {
+                        0 => println!("service {}: pcid released {} functions", self.name, value & 0xffff_ffff),
+                        _ => println!("service {}: pcid keeps a function quarantined ({status})", self.name),
+                    }
+                    return;
+                }
+                Err(error) => {
+                    println!("service {}: no answer from pcid to the release: {error:?}", self.name);
+                    return;
+                }
             }
         }
     }
