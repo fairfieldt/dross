@@ -29,15 +29,18 @@ if a.arch == 'x86_64':
     if name == 'native-net-test':
         for binary in ['native-net-test', 'unix-netd']:
             shutil.copy(r / f'dross/netstack3/target/x86_64-unknown-none/release/{binary}', esp / f'modules/{binary}')
-    firmware = next((p for p in [Path('/opt/homebrew/share/qemu'), Path('/usr/share/qemu'), Path('/usr/local/share/qemu')]
-                     if (p / 'edk2-x86_64-code.fd').exists()), None)
-    if firmware is None:
+    found = [(Path(d) / c, Path(d) / v)
+             for d in ['/opt/homebrew/share/qemu', '/usr/share/qemu', '/usr/local/share/qemu', '/usr/share/OVMF']
+             for c, v in [('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'), ('OVMF_CODE.fd', 'OVMF_VARS.fd'),
+                          ('OVMF_CODE_4M.fd', 'OVMF_VARS_4M.fd')] if (Path(d) / c).exists()]
+    if not found:
         raise SystemExit('EDK2 QEMU firmware required')
-    shutil.copy(str(firmware / 'edk2-i386-vars.fd'), out / 'vars.fd')
+    code, variables = found[0]
+    shutil.copy(str(variables), out / 'vars.fd')
     accel = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
     args = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', accel, '-cpu', 'IvyBridge,+x2apic', '-smp', smp,
             '-m', '2G', '-device', 'intel-iommu,intremap=off',
-            '-drive', f'if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
             '-drive', f'if=pflash,format=raw,file={out}/vars.fd', '-drive', f'format=raw,file=fat:rw:{esp}',
             '-serial', f'file:{out}/qemu.log', '-display', 'none', '-no-reboot', '-net', 'none']
 else:

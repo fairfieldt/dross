@@ -101,7 +101,9 @@ class Machine:
     def step(self, marker, timeout=150):
         deadline = time.monotonic() + timeout
         while marker not in self.text():
-            if 'two-link-check: FAILED' in self.text() or 'panicked at' in self.text():
+            # wifi-only's wired driver is meant to find no e1000 and stop.
+            panics = [l for l in self.text().splitlines() if 'panicked at' in l and 'QEMU e1000: NotFound' not in l]
+            if 'two-link-check: FAILED' in self.text() or panics:
                 raise SystemExit(f'failed before {marker!r}; see {self.log}')
             if self.qemu.poll() is not None:
                 raise SystemExit(f'QEMU ended before {marker!r}; see {self.log}')
@@ -191,6 +193,7 @@ def main():
     a = p.parse_args()
     if not set(a.cases) <= {'two-links', 'wifi-only'}:
         p.error('cases are two-links and wifi-only')
+    a.out = a.out.resolve()
     if not a.no_build:
         build()
     server = echo_server()
