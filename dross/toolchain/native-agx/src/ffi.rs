@@ -403,7 +403,10 @@ unsafe fn rpc_body(
         let request = wire::decode_request(&channel, memory.then_some(body))
             .map_err(crate::input_error)?
             .request;
-        let reply = call.request(request)?;
+        let started = dross_rt::sys::clock();
+        let reply = call.request(request);
+        crate::timing::record(op, dross_rt::sys::clock().saturating_sub(started));
+        let reply = reply?;
         let packet = wire::encode_reply(&wire::ReplyPacket {
             request_id: 1,
             op,

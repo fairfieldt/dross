@@ -1,6 +1,9 @@
-//! oscar-tray: the taskbar's status icons. The launcher starts it. Bootstrap: `tray`, its private channel to the
-//! window server (`ICON`, `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
-//! `wifi/control`, `power`, `net/connect` and `files`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
+//! oscar-tray: the taskbar's status icons. Init runs it as a service (`service oscar-tray ...` in init.conf,
+//! user/init/src/service.rs), so a new build shipped to a running machine replaces it: it leaves when asked on
+//! `service/stop`, keeping nothing that isn't already on the disk, and init starts the new one on the same channels.
+//! Bootstrap: `tray`, its channel to the window server, which stays open across its runs (`CLER`, `ICON`, `ZONE`,
+//! `CONN` and `PRES` in `windowd.rs`); `services`, a view of the service broker holding any of
+//! `wifi/control`, `power`, `net/connect`, `files` and `microphone/state`; optionally `wifi`, a view holding `wifi/control` alone, asked first, and `volume`, the audio service's control
 //! endpoint;
 //! fonts as `file/NAME`; value `locale`.
 //!
@@ -24,7 +27,7 @@ use dross_rt::{
         directory::{self, ENDPOINT_RIGHTS},
         filesystem::{Directory, FileError, open_flags},
         network::Network,
-        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
+        schema::{PROTOCOL_FILES, PROTOCOL_MICROPHONE, PROTOCOL_NETWORK, PROTOCOL_WIFI_CONTROL},
     },
     sys,
 };
@@ -33,7 +36,8 @@ use oscar_text::TextSystem;
 use oscar_text_native::map_font;
 use oscar_tray::{
     icons, m,
-    model::{self, BATTERY_ICON, Battery, VOLUME_ICON, WIFI_ICON, WIRED_ICON, Wired},
+    microphone,
+    model::{self, BATTERY_ICON, Battery, MICROPHONE_ICON, VOLUME_ICON, WIFI_ICON, WIRED_ICON, Wired},
     panel::{
         BATTERY_SIZE, BatteryPanel, NETWORK_SIZE, NetworkPanel, Outcome, VOLUME_SIZE, VolumePanel, WIFI_SIZE, Wifi, WifiPanel, ZONE_SIZE,
         ZonePanel,
@@ -50,6 +54,10 @@ use oscar_wifi_control::{Status, client, wire::{Reply, Request}};
 const TRAY_BIT: u64 = 63;
 /// And the audio service's answers through this one.
 const VOLUME_BIT: u64 = 62;
+/// And the microphone monitor's through this one.
+const MICROPHONE_BIT: u64 = 61;
+/// And init's stop request through this one.
+const STOP_BIT: u64 = 60;
 /// How often the services are asked, with no panel open and with one.
 const IDLE_POLL_MS: u64 = 3000;
 const OPEN_POLL_MS: u64 = 1000;
@@ -98,6 +106,10 @@ struct Services {
     wifi: Option<WifiService>,
     power: Option<powerd::client::Client>,
     network: Option<Network>,
+    /// The capture service's monitor endpoint: whether a microphone is in use.
+    microphone: Option<OwnedHandle>,
+    microphone_monitor: microphone::Monitor,
+    notify: Handle,
     /// The audio service's control endpoint, until it closes: it does when the speakers can't be used.
     volume: Option<Handle>,
     volume_client: volume::Client,
@@ -109,6 +121,32 @@ struct Services {
     next_volume: u64,
 }
 impl Services {
+    /// Takes the microphone monitor's answers and keeps one request with it. Whether a microphone is in use.
+    fn microphone(&mut self) -> bool {
+        let Some(channel) = self.microphone.as_ref().map(|channel| channel.as_handle().as_raw()) else { return false };
+        let mut bytes = [0u8; 64];
+        loop {
+            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                Ok((n, 0)) => {
+                    self.microphone_monitor.answer(&bytes[..n]);
+                }
+                Ok(_) => {}
+                Err(Error::ShouldWait | Error::TimedOut) => break,
+                Err(_) => {
+                    // Looked for again with the other services; no indicator meanwhile.
+                    self.microphone = None;
+                    self.microphone_monitor = microphone::Monitor::default();
+                    return false;
+                }
+            }
+        }
+        let now = sys::clock();
+        if self.microphone_monitor.idle(now) {
+            let request = self.microphone_monitor.request(now);
+            let _ = sys::channel_write(channel, &request, &[]);
+        }
+        self.microphone_monitor.in_use()
+    }
     /// Takes the audio service's answers, and asks again if nothing is awaited: for the volume, or to set it.
     fn volume(&mut self, set: Option<Volume>) -> Option<Volume> {
         let channel = self.volume?;
@@ -189,6 +227,13 @@ impl Services {
         {
             self.files = Some(files);
             self.files_new = true;
+        }
+        if self.microphone.is_none()
+            && let Ok(connection) = directory.connect("microphone/state", PROTOCOL_MICROPHONE, ENDPOINT_RIGHTS, soon(4000))
+            && sys::channel_bind(connection.endpoint.as_handle().as_raw(), self.notify, 1 << MICROPHONE_BIT).is_ok()
+        {
+            println!("tray: microphone");
+            self.microphone = Some(connection.endpoint);
         }
         if self.power.is_none()
             && !directory.is_retired()
@@ -294,8 +339,10 @@ struct Tray {
     battery: Option<Battery>,
     wired: Option<Wired>,
     volume: Option<Volume>,
+    microphone: bool,
     said: (Option<model::WifiGlyph>, Option<Battery>, Option<Wired>),
     settings: Settings,
+    service: dross_rt::service::Service,
 }
 impl Tray {
     /// Tells the window server the clock's zone.
@@ -448,6 +495,16 @@ impl Tray {
         }
     }
 
+    /// Takes the microphone monitor's answers and shows or hides the indicator.
+    fn show_microphone(&mut self) {
+        let in_use = self.services.microphone();
+        if in_use != self.microphone {
+            println!("tray: microphone {}", if in_use { "in use" } else { "not in use" });
+            self.microphone = in_use;
+        }
+        self.shown.set(self.tray, MICROPHONE_ICON, in_use.then(icons::microphone));
+    }
+
     /// Takes the audio service's answers, sets the volume if asked, and brings its icon and panel up to date.
     fn show_volume(&mut self, set: Option<Volume>) {
         let volume = self.services.volume(set);
@@ -477,6 +534,10 @@ impl Tray {
     fn run(&mut self) {
         let mut next_poll = 0;
         loop {
+            if self.service.stop_requested() {
+                println!("tray: stopping, as asked");
+                return;
+            }
             if sys::clock() >= next_poll {
                 self.poll();
                 next_poll = sys::after_ms(if self.open.is_some() { OPEN_POLL_MS } else { IDLE_POLL_MS });
@@ -539,6 +600,9 @@ impl Tray {
             if self.services.volume.is_some() {
                 self.show_volume(wanted);
             }
+            if self.services.microphone.is_some() {
+                self.show_microphone();
+            }
             if !self.presses() {
                 return;
             }
@@ -564,12 +628,16 @@ fn main(bootstrap: Handle) -> i32 {
         tags: preferences(&b),
         services: Services {
             // SAFETY: the bootstrap's handle, which only this uses.
-            directory: b.handle("services").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
+            // An earlier run may have asked on this same connection: the broker answers only later requests.
+            directory: b.handle("services").map(|h| directory::Client::resumed(unsafe { OwnedHandle::from_raw(h) })),
             // SAFETY: as above.
-            wifi_directory: b.handle("wifi").map(|h| directory::Client::new(unsafe { OwnedHandle::from_raw(h) })),
+            wifi_directory: b.handle("wifi").map(|h| directory::Client::resumed(unsafe { OwnedHandle::from_raw(h) })),
             wifi: None,
             power: None,
             network: None,
+            microphone: None,
+            microphone_monitor: microphone::Monitor::default(),
+            notify,
             volume: b.handle("volume").filter(|volume| sys::channel_bind(*volume, notify, 1 << VOLUME_BIT).is_ok()),
             volume_client: volume::Client::default(),
             files: None,
@@ -583,10 +651,17 @@ fn main(bootstrap: Handle) -> i32 {
         battery: None,
         wired: None,
         volume: None,
+        microphone: false,
         said: (None, None, None),
         settings: Settings::default(),
+        service: dross_rt::service::Service::from(&b),
     };
-    println!("tray: started");
+    // Whatever an earlier run drew is no longer kept up to date.
+    let _ = sys::channel_write(tray.tray, b"CLER", &[]);
+    if let Some(stop) = tray.service.stop_channel() {
+        let _ = sys::channel_bind(stop, notify, 1 << STOP_BIT);
+    }
+    println!("tray: started{}", if tray.service.start() > 1 { alloc::format!(", run {}", tray.service.start()) } else { String::new() });
     tray.run();
     0
 }

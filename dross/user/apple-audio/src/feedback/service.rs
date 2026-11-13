@@ -77,18 +77,41 @@ impl<M: Model> Service<M> {
         self.failed = false;
         Ok(reply)
     }
+    /// When the next request must have been answered.
+    pub fn deadline(&self) -> Result<u64, Error> {
+        Ok(self.session.request(self.next, [0; 32])?.deadline)
+    }
     #[cfg(feature = "feedback-native")]
     pub fn serve_one(&mut self, channel: &dross_rt::owned::Channel) -> Result<(), Error> {
+        if self.failed {
+            self.disconnect();
+            return Err(Error::Closed);
+        }
+        let message = self.deadline().and_then(|deadline| {
+            channel
+                .receive(dross_rt::deadline::Deadline::at_monotonic_ns(deadline))
+                .map_err(|_| Error::Ipc)
+        });
+        match message {
+            Ok(message) => self.serve_message(channel, message),
+            Err(e) => {
+                self.disconnect();
+                Err(e)
+            }
+        }
+    }
+    /// Answer one request already received on `channel`.
+    #[cfg(feature = "feedback-native")]
+    pub fn serve_message(
+        &mut self,
+        channel: &dross_rt::owned::Channel,
+        mut message: dross_rt::owned::Message,
+    ) -> Result<(), Error> {
         let result = (|| {
             if self.failed {
                 return Err(Error::Closed);
             }
             let expected = self.session.request(self.next, [0; 32])?;
-            let mut message = channel
-                .receive(dross_rt::deadline::Deadline::at_monotonic_ns(
-                    expected.deadline,
-                ))
-                .map_err(|_| Error::Ipc)?;
             if message.handle_count() != 1 {
                 return Err(Error::Capability);
             }

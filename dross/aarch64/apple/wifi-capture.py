@@ -25,9 +25,12 @@ while [ $i -lt 400 ]; do
   echo "=== SNAPSHOT $i"
   $b cat /proc/uptime
   $b cat /tmp/wifi-stream.log
+  for s in /proc/[0-9]*/status; do
+    case "$($b head -1 $s)" in *apple-pcie-li*|*unix-netd*) echo "=== MEM $($b cat /proc/uptime) $($b grep -E '^(Name|VmRSS)' $s | $b tr '\n\t' '  ')";; esac
+  done
   echo "=== END $i"
   i=$((i+1))
-  $b sleep 1
+  $b sleep INTERVAL
 done
 '''
 
@@ -50,6 +53,7 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--start', type=float, default=6.0, help='seconds after watchdog arming to start SSH')
     ap.add_argument('--runtime', type=int, default=100, help='seconds the guest feeds the watchdog before shutdown')
+    ap.add_argument('--interval', type=int, default=1, help='seconds between log snapshots (memory is sampled with each)')
     a = ap.parse_args()
     inputs, out = a.inputs.resolve(), a.out.resolve()
     if out.exists() or 'results' not in out.parts:
@@ -90,7 +94,7 @@ def main():
                    '-o', 'IdentityAgent=none', '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=3',
                    '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=hallow-m2-native',
                    '-o', 'UserKnownHostsFile=' + str(credentials / 'known_hosts'),
-                   '-i', str(credentials / 'test-client'), 'root@192.168.0.206', REMOTE]
+                   '-i', str(credentials / 'test-client'), 'root@192.168.0.206', REMOTE.replace('INTERVAL', str(a.interval))]
             started = time.monotonic()
             with stream.open('ab') as f:
                 f.write(f'\n### attempt {attempt} at +{started - armed:.1f}s\n'.encode())

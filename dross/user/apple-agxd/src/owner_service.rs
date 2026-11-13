@@ -19,6 +19,12 @@ use dross_rt::{
 const IDLE_POLL_NS: u64 = 1_000_000;
 /// Wait between passes while calls are deferred or GPU jobs are in flight.
 const BUSY_POLL_NS: u64 = 100_000;
+/// With the mailbox interrupt, firmware messages (completions included) and
+/// calls end every wait; these only bound deadlines and retirement.
+const IRQ_IDLE_NS: u64 = 50_000_000;
+const IRQ_BUSY_NS: u64 = 1_000_000;
+/// Endpoints signal bit 1 of the owner event; the mailbox interrupt bit 2.
+const MAILBOX_BIT: u64 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
@@ -59,7 +65,23 @@ fn park<T>(event: Handle, custody: &T) -> ! {
     }
 }
 
-fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: Option<crate::terminal_owner::Endpoint>) -> Result<(), Error> {
+fn run(
+    hardware: Hardware<'_>,
+    endpoint: Channel,
+    event: Handle,
+    mut terminal: Option<crate::terminal_owner::Endpoint>,
+    mailbox: Option<(Handle, u32)>,
+) -> Result<(), Error> {
+    // The kernel masks the level interrupt when it fires until it is acked;
+    // ack only after a pass has drained the inbox, so a message that arrives
+    // meanwhile fires it again.
+    let irq = mailbox
+        .and_then(|(resource, source)| sys::irq_bind(resource, source, event, MAILBOX_BIT, 0).ok());
+    println!(
+        "agx service: completion wakeups {}",
+        if irq.is_some() { "by mailbox interrupt" } else { "by polling" }
+    );
+    let mut fired = false;
     let mut broker = Broker::new(hardware, Native { event }).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -89,6 +111,12 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             park(event, &broker);
         }
         broker.step(now);
+        if fired {
+            fired = false;
+            if let Some(irq) = irq {
+                let _ = sys::irq_ack(irq);
+            }
+        }
         let mut current = [None; crate::service::MAX_CONNECTIONS];
         for (entry, peer) in current.iter_mut().zip(broker.peers()) {
             let status = Status {
@@ -150,11 +178,20 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle, mut terminal: O
             );
             println!("agx service: broker timing {:?}", broker.timings());
         }
-        // Endpoints wake this wait when a call arrives. GPU completion is still
-        // polled, so poll sooner while work is outstanding. Every pass remains
-        // bounded; no client endpoint or firmware wait can block another one.
-        let wait = if broker.has_pending_work() { BUSY_POLL_NS } else { IDLE_POLL_NS };
-        let _ = sys::notify_wait(event, sys::clock().saturating_add(wait));
+        // Endpoints wake this wait when a call arrives, and the mailbox
+        // interrupt when the firmware reports progress. Without the interrupt
+        // GPU completion is polled, sooner while work is outstanding. Every
+        // pass remains bounded; no client endpoint or firmware wait can block
+        // another one.
+        let busy = broker.has_pending_work();
+        let wait = match (irq.is_some(), busy) {
+            (true, true) => IRQ_BUSY_NS,
+            (true, false) => IRQ_IDLE_NS,
+            (false, true) => BUSY_POLL_NS,
+            (false, false) => IDLE_POLL_NS,
+        };
+        let bits = sys::notify_wait(event, sys::clock().saturating_add(wait)).unwrap_or(0);
+        fired |= bits & MAILBOX_BIT != 0;
     }
 }
 
@@ -162,6 +199,9 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
     let terminal = crate::terminal_owner::Endpoint::from_boot(boot)?;
     let endpoint = factory(boot)?;
+    let mailbox = boot
+        .handle("mailbox-irq")
+        .zip(boot.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()));
     let report = owner::preflight(boot);
     let mut epoch = report
         .error
@@ -171,7 +211,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
         epoch.identity().and_then(|identity| {
             epoch.with_ready(|space, graph, kit| {
                 let hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
-                run(hardware, endpoint, event, terminal)
+                run(hardware, endpoint, event, terminal, mailbox)
             })
         })
     } else {

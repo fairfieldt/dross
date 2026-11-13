@@ -44,6 +44,8 @@ fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
 }
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
+    // Under an init `service` line, a stop request ends this run and init starts the next with the same grants.
+    let supervision = dross_rt::service::Service::from(&b);
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
     // With nothing pending, the loop waits here for a message or its next battery query.
@@ -111,9 +113,11 @@ fn main(boot: Handle) -> i32 {
         b.handles.iter().filter(|(name, _)| name.starts_with("participant/")).map(|(_, h)| *h).collect(),
     );
     let mut suspend = powerd::suspend::Coordinator::new();
+    // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
+    let lid_suspend = b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
-    for channel in events.into_iter().chain(menus.iter().copied()) {
+    for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
         sys::channel_bind(channel, wake, 1).expect("event wake");
     }
     if restart.is_some() && retained.is_some() {
@@ -135,7 +139,7 @@ fn main(boot: Handle) -> i32 {
             .expect("private power control channel");
     }
     let mut provider = take(&mut b, "services/broker-admin").map(|admin| {
-        Provider::register(admin, Deadline::from_now(Duration::from_secs(2)))
+        Provider::register(admin, Deadline::from_now(Duration::from_secs(2)), supervision.start() > 1)
             .expect("power registration")
     });
     assert!(
@@ -155,6 +159,14 @@ fn main(boot: Handle) -> i32 {
         sys::channel_write(ready, b"ready", &[]).expect("power ready");
     }
     loop {
+        // A terminal restart or power-off already handed to the SMC keeps this run (and its custody) to the end.
+        if supervision.stop_requested() && !system.as_ref().is_some_and(|s| s.taken()) {
+            if suspend.state() == powerd::suspend::State::Suspended {
+                suspend.resume(&mut participants, 4_000_000_000);
+            }
+            println!("powerd: stopping for a restart");
+            return 0;
+        }
         if let Some(retained) = &mut retained {
             retained.step();
             if retained.consumed() {
@@ -190,7 +202,12 @@ fn main(boot: Handle) -> i32 {
                 println!("powerd: {event:?}");
                 use powerd::suspend::Decision;
                 const BUDGET_NS: u64 = 4_000_000_000;
-                match powerd::suspend::decide(suspend.state(), event) {
+                let decision = if !lid_suspend && matches!(event, powerd::platform::Event::Lid { .. }) {
+                    Decision::Ignore
+                } else {
+                    powerd::suspend::decide(suspend.state(), event)
+                };
+                match decision {
                     Decision::Suspend => {
                         match suspend.suspend(&mut participants, BUDGET_NS) {
                             Ok(()) => println!("powerd: suspended {} participants", participants.0.len()),

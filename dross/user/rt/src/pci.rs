@@ -22,6 +22,11 @@ pub mod op {
     pub const DISABLE_IRQS: u32 = 9;
     /// Same-owner release after a transferred Process handle proves successful exit.
     pub const RELEASE: u32 = 10;
+    /// Every function this connection owns, after a transferred Process handle proves that run has exited, with
+    /// any status: init sends it between the runs of a `service` (DRIVER-RESTART.md). The reply's value is
+    /// `RELEASED` plus the number released; Busy if any stays quarantined.
+    pub const RELEASE_ALL: u32 = 11;
+    pub const RELEASED: u64 = 0x5245_4c41 << 32;
 }
 
 pub const REQUEST_LEN: usize = 32;

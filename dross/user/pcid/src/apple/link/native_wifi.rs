@@ -247,70 +247,120 @@ impl<P: PinCtrl> Native<P> {
         }
         let tcm = Window::map(windows.pop().unwrap(), 0x6c0000000, 0x1000000)?;
         let regs = Window::map(windows.pop().unwrap(), 0x6c1000000, 0x10000)?;
-        // All DART mappings precede bus mastering; MAP compares the whole
-        // config inventory with its creation baseline.
-        let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
-        let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
-        self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
-        println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
-        // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
-        // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
         let port = self.pages[0].view.address();
-        let slot = (0..apple::RID2SID_ENTRIES as u64)
-            .find(|i| io::read32(port + apple::RID2SID as u64 + 4 * i) & (1 << 31) == 0)
-            .ok_or(Error::NoResources)?;
-        io::write32(port + apple::RID2SID as u64 + 4 * slot, (1 << 31) | 0x100);
-        io::device_fence();
-        let route = io::read32(port + apple::RID2SID as u64 + 4 * slot);
-        println!("apple-pcie-link: Wi-Fi RID2SID[{slot}] = {route:#x}");
-        if route != (1 << 31) | 0x100 {
-            return Err(Error::Busy);
-        }
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();
-        // SAFETY: owned root and Wi-Fi ECAM pages; keep MSE, add BME.
-        unsafe {
-            command_store(root + 4, 6);
-            command_store(wifi + 4, 6);
-        }
-        println!(
-            "apple-pcie-link: Wi-Fi BME on; root command={:#x} wifi command={:#x}",
-            io::read32(root + 4) & 0xffff,
-            io::read32(wifi + 4) & 0xffff
-        );
-        let msi_port = self.wifi_irq.is_some().then_some(port);
-        let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
-        // SAFETY: `view` and `memory` stay alive below, and the device sees
-        // the region at DMA_IOVA through the retained DART domain.
-        let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
-        let mut device = match pcie::start(bus, dma, &fw) {
-            Ok(device) => device,
-            Err(error) => {
-                println!("apple-pcie-link: Wi-Fi start failed {error:?}");
-                core::mem::forget((view, memory, regs, tcm, module));
-                return Ok(());
+        let adopted = self.adopted.take();
+        let (memory, domain, slot, root_saved) = match adopted {
+            // A later run: the cold path, the DMA mapping and the route are the first run's.
+            Some(a) => {
+                // SAFETY: the previous run's DMA region; the retained domain maps it at DMA_IOVA.
+                let memory = unsafe { Memory::from_raw(a.memory.into_raw()) };
+                (memory, Some(a.domain), a.saved.state.slot as u64, Some(a.saved.state.root))
+            }
+            None => {
+                // All DART mappings precede bus mastering; MAP compares the whole
+                // config inventory with its creation baseline.
+                let memory = Memory::create(DMA_BYTES, vm::CONTIGUOUS)?;
+                self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
+                println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
+                // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
+                // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
+                let slot = (0..apple::RID2SID_ENTRIES as u64)
+                    .find(|i| io::read32(port + apple::RID2SID as u64 + 4 * i) & (1 << 31) == 0)
+                    .ok_or(Error::NoResources)?;
+                io::write32(port + apple::RID2SID as u64 + 4 * slot, (1 << 31) | 0x100);
+                io::device_fence();
+                let route = io::read32(port + apple::RID2SID as u64 + 4 * slot);
+                println!("apple-pcie-link: Wi-Fi RID2SID[{slot}] = {route:#x}");
+                if route != (1 << 31) | 0x100 {
+                    return Err(Error::Busy);
+                }
+                // SAFETY: owned root and Wi-Fi ECAM pages; keep MSE, add BME.
+                unsafe {
+                    command_store(root + 4, 6);
+                    command_store(wifi + 4, 6);
+                }
+                println!(
+                    "apple-pcie-link: Wi-Fi BME on; root command={:#x} wifi command={:#x}",
+                    io::read32(root + 4) & 0xffff,
+                    io::read32(wifi + 4) & 0xffff
+                );
+                (memory, None, slot, None)
             }
         };
-        let result = (|| -> apple_wifi::Result<Vec<pcie::Seen>> {
-            firmware_up(&mut device, &fw)?;
-            let seen = pcie::escan(&mut device, 15_000_000_000)?;
-            let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
-            let _ = &wanted;
-            for s in &seen {
-                let configured = wanted.is_some_and(|w| w == &s.ssid[..]);
-                println!("apple-pcie-link: Wi-Fi scan {} configured={configured}", pcie::describe(s));
+        let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
+        let msi_port = self.wifi_irq.is_some().then_some(port);
+        // Everything the service loop owns, before the chip borrows this owner.
+        let store_view = self.store.take();
+        let services = self.services.take();
+        let ethernet = self.ethernet.take();
+        let power = self.power.take();
+        let irq = self.wifi_irq.take();
+        let stop = self.service_stop.take();
+        let resumed = self.resumed;
+        let domain = domain.or_else(|| self.dma.as_mut().and_then(|d| d.take_domain()));
+        let mut chip = WifiChip {
+            port,
+            root,
+            config: wifi,
+            msi: msi_port.is_some(),
+            slot,
+            regs: &regs,
+            tcm: &tcm,
+            dma: view.address() as usize,
+            fw: &fw,
+            root_saved: root_saved.unwrap_or([0; 4]),
+            generation: 1,
+            memory: &memory,
+            domain,
+            irq: None,
+            native: self,
+        };
+        let device = if root_saved.is_some() {
+            // The chip is off: power it on as after radio off.
+            match service::Chip::power_on(&mut chip) {
+                Ok(device) => device,
+                Err(e) => {
+                    println!("apple-pcie-link: Wi-Fi power on after restart failed: {e}");
+                    return Ok(());
+                }
             }
-            Ok(seen)
-        })();
-        device.console();
-        let seen = match result {
-            Ok(seen) => seen,
-            Err(e) => {
+        } else {
+            let bus = WifiBus { config: wifi, msi_port, pause: true, regs: &regs, tcm: &tcm };
+            // SAFETY: `view` and `memory` stay alive below, and the device sees
+            // the region at DMA_IOVA through the retained DART domain.
+            let dma = unsafe { pcie::Dma::new(view.address() as usize, DMA_IOVA, DMA_BYTES as usize) };
+            let mut device = match pcie::start(bus, dma, &fw) {
+                Ok(device) => device,
+                Err(error) => {
+                    println!("apple-pcie-link: Wi-Fi start failed {error:?}");
+                    core::mem::forget((view, memory, regs, tcm, module));
+                    return Ok(());
+                }
+            };
+            if let Err(e) = firmware_up(&mut device, &fw) {
                 println!("apple-pcie-link: Wi-Fi preinit failed {e:?}");
+            }
+            device
+        };
+        let mut device = device;
+        let seen = match pcie::escan(&mut device, 15_000_000_000) {
+            Ok(seen) => {
+                let wanted = module.part(7).and_then(|c| c.split(|&b| b == b'\n').next());
+                for s in &seen {
+                    let configured = wanted.is_some_and(|w| w == &s.ssid[..]);
+                    println!("apple-pcie-link: Wi-Fi scan {} configured={configured}", pcie::describe(s));
+                }
+                seen
+            }
+            Err(e) => {
+                println!("apple-pcie-link: Wi-Fi scan failed {e:?}");
                 Vec::new()
             }
         };
-        let mut store = service::Store::new(self.store.take());
+        device.console();
+        let mut store = service::Store::new(store_view, resumed);
         let mut controller = oscar_wifi_control::service::Controller::new(service::AppleBackend::new(device, seen));
         // A test packet's bundled network, else the networks saved on the device.
         match module.part(7) {
@@ -323,7 +373,7 @@ impl<P: PinCtrl> Native<P> {
                 Err(e) => println!("apple-pcie-link: Wi-Fi saved networks unavailable: {e}"),
             },
         }
-        let server = match self.services.take().map(oscar_wifi_control::server::Server::register) {
+        let server = match services.map(|s| oscar_wifi_control::server::Server::register_with(s, resumed)) {
             Some(Ok(server)) => {
                 println!("apple-pcie-link: Wi-Fi serving wifi/control");
                 Some(server)
@@ -334,26 +384,12 @@ impl<P: PinCtrl> Native<P> {
             }
             None => None,
         };
-        let ethernet = self.ethernet.take();
-        let power = self.power.take();
-        let wake = service::Wake::new(self.wifi_irq.take(), ethernet.as_ref(), power.as_ref());
+        let wake = service::Wake::new(irq.as_ref(), ethernet.as_ref(), power.as_ref());
+        // The MSI resource goes to the next run with the rest of the SoC side.
+        chip.irq = irq;
         // Never returns, so the device, its DMA region and windows stay mapped.
-        let _keep = (&view, &memory, &module);
-        let chip = WifiChip {
-            port,
-            root,
-            config: wifi,
-            msi: msi_port.is_some(),
-            slot,
-            regs: &regs,
-            tcm: &tcm,
-            dma: view.address() as usize,
-            fw: &fw,
-            root_saved: [0; 4],
-            generation: 1,
-            native: self,
-        };
-        service::run(controller, store, server, ethernet, wake, power, chip)
+        let _keep = (&view, &module);
+        service::run(controller, store, server, ethernet, wake, power, chip, stop)
     }
 }
 
@@ -392,11 +428,50 @@ struct WifiChip<'a, P: PinCtrl> {
     fw: &'a pcie::Firmware<'a>,
     root_saved: [u32; 4],
     generation: u32,
+    /// What a restart hands to the next run with the link pages and windows.
+    memory: &'a Memory,
+    domain: Option<OwnedHandle>,
+    irq: Option<OwnedHandle>,
 }
 /// The chip's power state shared with the Bluetooth function's thread.
 pub(super) static CHIP: super::chip_power::ChipPower = super::chip_power::ChipPower::new();
 
 impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
+    fn retire(&mut self, device: Option<pcie::Device<WifiBus<'a>>>, stop: Handle) -> ! {
+        // Quiesce: the chip off (no DMA, no MSI). A chip already off (radio off, suspended) stays so.
+        let off = match device {
+            Some(device) => match self.power_off(device) {
+                Ok(()) => true,
+                Err(e) => {
+                    println!("apple-pcie-link: Wi-Fi stop: power off failed: {e}");
+                    false
+                }
+            },
+            None => true,
+        };
+        let saved = link::wifi_handoff::Saved {
+            state: link::wifi_handoff::State { slot: self.slot as u8, msi: self.msi, off, root: self.root_saved },
+            mac: Some(self.fw.mac),
+            cal: (!self.fw.calibration.is_empty()).then(|| self.fw.calibration.to_vec()),
+        };
+        let mut handles: Vec<Handle> = self.native.pages.iter().map(|p| p._resource.as_handle().as_raw()).collect();
+        handles.push(self.regs._resource.as_handle().as_raw());
+        handles.push(self.tcm._resource.as_handle().as_raw());
+        let rest = [self.irq.as_ref(), self.domain.as_ref()];
+        if rest.iter().any(|h| h.is_none()) {
+            println!("apple-pcie-link: Wi-Fi stop: no MSI resource or DMA domain to hand over; exiting without a handoff");
+            sys::exit(0);
+        }
+        handles.extend(rest.iter().map(|h| h.unwrap().as_handle().as_raw()));
+        handles.push(self.memory.as_handle().as_raw());
+        let mut message = Vec::from(&dross_rt::service::STOPPED[..]);
+        message.extend_from_slice(&saved.encode());
+        match sys::channel_write(stop, &message, &handles) {
+            Ok(()) => println!("apple-pcie-link: Wi-Fi stopped (chip off {off}); handed over {} handles", handles.len()),
+            Err(e) => println!("apple-pcie-link: Wi-Fi stop: handoff refused {e:?}; exiting without one"),
+        }
+        sys::exit(0)
+    }
     fn shared(&self) -> bool {
         CHIP.wanted(super::chip_power::Function::Bluetooth)
     }
