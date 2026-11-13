@@ -202,12 +202,6 @@ pub(super) fn metadata_diagnostic(tree: &fdt::Fdt<'_>) {
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let mask = admission_mask(tree);
     if mask != 0 {
-        // ABL writes the root board-id over the image's 0/0: 8/0 on the OnePlus 6 (11.1.2.2), 8/0/18801/41 on the 6T
-        // (10.3.12; results/oneplus-6t/port-20261112/console-1.log). Its own modem firmware and EFS were never read here.
-        if mask == 16 && tree.find_node("/").is_some_and(|n| cells(&n, "qcom,board-id", &[8, 0, 18801, 41])) {
-            crate::println!("qcom-rmtfs: admission refused: OnePlus 6T board-id 8/0/18801/41; qualified on the OnePlus 6 (8/0) only");
-            return Err(Error::NotSupported);
-        }
         crate::println!("qcom-rmtfs: admission refused mask={mask:02x}");
         return Err(Error::NotSupported);
     }

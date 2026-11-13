@@ -20,10 +20,19 @@
 //! The bus only carries the reads and the fixed writes of
 //! qcom_audio::max98927's tone fence. Everything is kept until reset; any
 //! failure leaves the amplifier disabled as far as the bus still allows.
+//!
+//! The OnePlus 6T has a TFA9894 at 0x34 on the same bus and reset pad
+//! (stock DTBO entry 21, tfa98xx@34, beside a disabled max98927@3a). For it
+//! only the identity read exists: reset pulse as stock tfa98xx_ext_reset
+//! (GPIO69 high 1 ms, then low 1 ms; RST is active high), the same GENI
+//! set-up, one read of REVISIONNUMBER through qcom_audio::speaker_bus's TFA
+//! fence, then GPIO69 high again: the amplifier is never written and is held
+//! in reset until the reboot.
 use alloc::sync::Arc;
 use core::cell::Cell;
 use dross_abi::{Error, io};
-use qcom_audio::{max98927, speaker_bus::{self, Fence}};
+pub(super) use qcom_audio::speaker_bus::Amp;
+use qcom_audio::{max98927, speaker_bus::{self, Fence}, tfa9894};
 use qcom_geni::{I2c, i2c};
 use qcom_platform::{
     self as common, Registers,
@@ -53,7 +62,7 @@ const CTL_RESET: u32 = 1 << 9 | 7 << 6 | 3;
 const CTL_I2S_CLOCK: u32 = 1 << 9 | 3 << 6 | 1 << 2;
 const CTL_I2S_DATA: u32 = 3 << 6 | 1 << 2;
 
-struct Admitted(());
+struct Admitted(Amp);
 static ADMITTED: Mutex<Option<Admitted>> = Mutex::new(None);
 
 fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, v: &[u32]) -> bool {
@@ -77,16 +86,36 @@ fn phandle(tree: &fdt::Fdt<'_>, n: &fdt::node::FdtNode<'_, '_>) -> Result<u32, E
     }
     Ok(id)
 }
-/// The handed FDT's stock nodes: SDM845 v2 TLMM, GENI4 I2C with exactly one
-/// enabled maxim,max98927L@3a in mono mode with reset GPIO69 and no supply, and
-/// no RAM over any page this owns.
+/// The stock maxim,max98927L@3a node: mono mode, reset GPIO69, no supply.
+fn max98927_node(amp: &fdt::node::FdtNode<'_, '_>, tid: u32) -> bool {
+    amp.name == "max98927@3a"
+        && compatible(amp, "maxim,max98927L")
+        && cells(amp, "reg", &[0x3a])
+        && cells(amp, "mono_stereo_mode", &[0])
+        && cells(amp, "maxim,98927-reset-gpio", &[tid, 69, 0])
+        && !amp.properties().any(|p| {
+            !matches!(p.name, "status" | "maxim,98927-reset-gpio" | "mono_stereo_mode" | "reg" | "compatible" | "phandle" | "linux,phandle")
+        })
+}
+/// The stock nxp,tfa9894 tfa98xx@34 node: reset GPIO69, default (high) reset
+/// polarity, no IRQ GPIO or supply.
+fn tfa9894_node(amp: &fdt::node::FdtNode<'_, '_>, tid: u32) -> bool {
+    amp.name == "tfa98xx@34"
+        && compatible(amp, "nxp,tfa9894")
+        && cells(amp, "reg", &[u32::from(tfa9894::ADDRESS)])
+        && cells(amp, "reset-gpio", &[tid, tfa9894::RESET_GPIO, 0])
+        && !amp.properties().any(|p| !matches!(p.name, "status" | "reset-gpio" | "reg" | "compatible" | "phandle" | "linux,phandle"))
+}
+/// The handed FDT's stock nodes: SDM845 v2 TLMM and GENI4 I2C with either
+/// (OnePlus 6) exactly one enabled max98927@3a, or (6T, DTBO entry 21) an
+/// enabled tfa98xx@34 beside a disabled max98927@3a; and no RAM over any page
+/// this owns.
 fn admit(tree: &fdt::Fdt<'_>) -> Result<Admitted, Error> {
     let get = |p| tree.find_node(p).ok_or(Error::NotSupported);
     let root = get("/")?;
     let se = get("/soc/i2c@890000")?;
     let tlmm = get("/soc/pinctrl@03400000")?;
     let tid = phandle(tree, &tlmm)?;
-    let amp = se.children().next().ok_or(Error::NotSupported)?;
     if !compatible(&root, "qcom,sdm845")
         || !compatible(&se, "qcom,i2c-geni")
         || !enabled(&se)
@@ -94,25 +123,31 @@ fn admit(tree: &fdt::Fdt<'_>) -> Result<Admitted, Error> {
         || !cells(&se, "interrupts", &[0, 605, 0])
         || !compatible(&tlmm, "qcom,sdm845-pinctrl-v2")
         || !cells(&tlmm, "reg", &[0x3400000, 0xc00000, 0x179900f0, 0x60])
-        || se.children().count() != 1
-        || amp.name != "max98927@3a"
-        || !compatible(&amp, "maxim,max98927L")
-        || !enabled(&amp)
-        || !cells(&amp, "reg", &[0x3a])
-        || !cells(&amp, "mono_stereo_mode", &[0])
-        || !cells(&amp, "maxim,98927-reset-gpio", &[tid, 69, 0])
-        || amp.properties().any(|p| {
-            !matches!(p.name, "status" | "maxim,98927-reset-gpio" | "mono_stereo_mode" | "reg" | "compatible" | "phandle" | "linux,phandle")
-        })
     {
         return Err(Error::NotSupported);
     }
+    let children: alloc::vec::Vec<_> = se.children().collect();
+    let amp = match children.as_slice() {
+        [max] if max98927_node(max, tid) && enabled(max) => Amp::Max98927,
+        [a, b] => {
+            let (tfa, max) = if a.name == "tfa98xx@34" { (a, b) } else { (b, a) };
+            if !(tfa9894_node(tfa, tid) && enabled(tfa) && max98927_node(max, tid) && !enabled(max)) {
+                return Err(Error::NotSupported);
+            }
+            Amp::Tfa9894
+        }
+        _ => return Err(Error::NotSupported),
+    };
     for (p, n) in PADS.iter().map(|&p| (p, 4096)).chain([(SE, 0x4000), (WRAPPER, 0x6000)]) {
         if crate::mem::overlaps_ram(p, n) || crate::mem::allocator_overlaps_releasable(p, n)? {
             return Err(Error::AccessDenied);
         }
     }
-    Ok(Admitted(()))
+    Ok(Admitted(amp))
+}
+/// The admitted amplifier, if any.
+pub(super) fn amp() -> Option<Amp> {
+    ADMITTED.lock().as_ref().map(|a| a.0)
 }
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let a = admit(tree)?;
@@ -145,7 +180,9 @@ struct Pio<'a> {
 }
 impl<'a> Pio<'a> {
     fn new(check: &'a dyn Fn() -> Result<(), Error>, irq: &'a crate::irq::MaskedInterrupt, refused: &'a Cell<Option<(u32, u32)>>) -> Self {
-        Self { se: crate::mem::map_mmio(SE, 0x4000), check, irq, fence: Cell::new(Fence::default()), refused }
+        // Unadmitted, prepare refuses before any bus access; the MAX98927 fence is the narrower default.
+        let amp = amp().unwrap_or_default();
+        Self { se: crate::mem::map_mmio(SE, 0x4000), check, irq, fence: Cell::new(Fence::new(amp)), refused }
     }
     fn guard(&self) -> qcom_geni::Result<()> {
         (self.check)().and_then(|()| self.irq.verify_disabled()).map_err(|_| qcom_geni::Error::Timeout)
@@ -200,7 +237,8 @@ static HELD: Mutex<Option<Arc<Mutex<Held>>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Prepared {
-    pub revision: u8,
+    /// MAX98927 REV_ID, or the TFA9894's whole REVISIONNUMBER.
+    pub revision: u16,
 }
 /// The step that refused, named on the console.
 #[derive(Clone, Copy, Debug)]
@@ -364,13 +402,13 @@ impl I2c for Dyn<'_> {
     }
 }
 
-/// Speaker power, pads, reset pulse, GENI controller and the muted R11 setup.
-/// Once per boot, under the process's ADSP lease and the caller's guard. The
-/// refusal names the step.
+/// Speaker power, pads, reset pulse, GENI controller, then the muted R11
+/// setup (MAX98927) or the identity read only (TFA9894). Once per boot, under
+/// the process's ADSP lease and the caller's guard. The refusal names the step.
 pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<Prepared, Refusal> {
-    if ADMITTED.lock().is_none() {
+    let Some(amp) = amp() else {
         return Err(Error::NotSupported).at("FDT admission");
-    }
+    };
     if HELD.lock().is_some() {
         return Err(Error::Busy).at("second set-up");
     }
@@ -409,18 +447,36 @@ pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -
     io::write32(pad(GPIO89, 0), (pads[0][0] & !0x1ff) | CTL_QUP4_89);
     io::write32(pad(GPIO90, 0), (pads[1][0] & !0x1ff) | CTL_QUP4_90);
     io::device_fence();
-    // R11 max98927_reset: output low 10 ms, then high 5 ms.
-    io::write32(pad(GPIO69, 4), 0);
-    io::write32(pad(GPIO69, 0), CTL_RESET);
-    io::device_fence();
-    delay(10, check).at("guard (reset low)")?;
-    io::write32(pad(GPIO69, 4), 2);
-    io::device_fence();
-    delay(5, check).at("guard (reset high)")?;
+    let running = match amp {
+        Amp::Max98927 => {
+            // R11 max98927_reset: output low 10 ms, then high 5 ms.
+            io::write32(pad(GPIO69, 4), 0);
+            io::write32(pad(GPIO69, 0), CTL_RESET);
+            io::device_fence();
+            delay(10, check).at("guard (reset low)")?;
+            io::write32(pad(GPIO69, 4), 2);
+            io::device_fence();
+            delay(5, check).at("guard (reset high)")?;
+            2
+        }
+        Amp::Tfa9894 => {
+            // Stock tfa98xx: requested output-low, then tfa98xx_ext_reset high 1 ms, low 1 ms.
+            io::write32(pad(GPIO69, 4), 0);
+            io::write32(pad(GPIO69, 0), CTL_RESET);
+            io::device_fence();
+            io::write32(pad(GPIO69, 4), 2);
+            io::device_fence();
+            delay(1, check).at("guard (reset high)")?;
+            io::write32(pad(GPIO69, 4), 0);
+            io::device_fence();
+            delay(1, check).at("guard (reset low)")?;
+            0
+        }
+    };
     if io::read32(pad(GPIO89, 0)) & 0x3ff != CTL_QUP4_89
         || io::read32(pad(GPIO90, 0)) & 0x3ff != CTL_QUP4_90
         || io::read32(pad(GPIO69, 0)) & 0x3ff != CTL_RESET
-        || io::read32(pad(GPIO69, 4)) & 2 == 0
+        || io::read32(pad(GPIO69, 4)) & 2 != running
     {
         return Err(Error::Busy).at("pad read-back");
     }
@@ -448,8 +504,22 @@ pub(super) fn prepare(process: &Arc<crate::process::Process>, check: &dyn Fn() -
     };
     let (_, state) = controller.into_parts();
     h.protocol = Some(state);
-    let revision =
-        with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus))).map_err(|f| f.kernel()).at("MAX98927 set-up")?;
+    let revision = match amp {
+        Amp::Max98927 => with_bus(&mut h, check, |bus| max98927::prepare_tone(&mut Dyn(bus)))
+            .map(u16::from)
+            .map_err(|f| f.kernel())
+            .at("MAX98927 set-up")?,
+        Amp::Tfa9894 => {
+            let revision = with_bus(&mut h, check, |bus| tfa9894::revision(&mut Dyn(bus)))
+                .map_err(|f| f.kernel())
+                .at("TFA9894 REVISIONNUMBER read")?;
+            crate::println!("speaker-amp: TFA9894 REVISIONNUMBER={revision:#06x}");
+            if !tfa9894::is_tfa9894(revision) {
+                return Err(Error::NotSupported).at("TFA9894 identity (low byte 0x94)");
+            }
+            revision
+        }
+    };
     source_ok(&gcc).at("SE4 clock source after set-up")?;
     Ok(Prepared { revision })
 }
@@ -496,6 +566,9 @@ pub(super) struct On {
 /// and the gains read back, recovering the engine after a NACKed check.
 pub(super) fn enable(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Result<On, Fault> {
     let none = |error| Fault { error, access: None, transfer: 0 };
+    if amp() != Some(Amp::Max98927) {
+        return Err(none(qcom_audio::Error::Unsupported));
+    }
     let held = held().map_err(|_| none(qcom_audio::Error::Busy))?;
     super::qcom_power::verify_adsp_speaker(process).map_err(|_| none(qcom_audio::Error::Poisoned))?;
     let mut h = held.lock();
@@ -526,6 +599,8 @@ pub(super) enum Bus {
     /// The controller never attached, so no amplifier register was ever
     /// written: the amplifier is as its reset left it (both enables 0).
     NeverWritten,
+    /// TFA9894: only its identity was read; no register was ever written.
+    ReadOnly,
     /// The disable failed, the engine was recovered and the one retry worked.
     DisabledOnRetry(Fault),
     Failed(Fault),
@@ -533,15 +608,25 @@ pub(super) enum Bus {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Off {
     pub bus: Bus,
-    /// GPIO69 CTL/IO after driving it low; None if the pads were never claimed.
+    /// GPIO69 CTL/IO after driving it to its reset level; None if the pads were never claimed.
     pub reset: Option<(u32, u32)>,
+    pub amp: Amp,
+}
+/// The GPIO69 output level (IO bit 1) that holds each amplifier in reset.
+fn reset_level(amp: Amp) -> u32 {
+    match amp {
+        Amp::Max98927 => 0,
+        Amp::Tfa9894 => 2,
+    }
 }
 impl Off {
+    fn in_reset(&self) -> bool {
+        self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == reset_level(self.amp))
+    }
     /// Safe: the enables are 0 (read back, or never written) and the reset
-    /// pad reads back as an output driving low.
+    /// pad reads back as an output at the amplifier's reset level.
     pub fn safe(&self) -> bool {
-        matches!(self.bus, Bus::Disabled | Bus::DisabledOnRetry(_) | Bus::NeverWritten)
-            && self.reset.is_some_and(|(ctl, io)| ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0)
+        matches!(self.bus, Bus::Disabled | Bus::DisabledOnRetry(_) | Bus::NeverWritten | Bus::ReadOnly) && self.in_reset()
     }
 }
 impl core::fmt::Display for Off {
@@ -549,20 +634,24 @@ impl core::fmt::Display for Off {
         match self.bus {
             Bus::Disabled => f.write_str("enables 0 read back")?,
             Bus::NeverWritten => f.write_str("bus never attached, amp never written")?,
+            Bus::ReadOnly => f.write_str("identity read only, amp never written")?,
             Bus::DisabledOnRetry(first) => write!(f, "enables 0 read back on the retry after recovery (first: {first})")?,
             Bus::Failed(e) => write!(f, "I2C disable failed after recovery and one retry: {e}")?,
         }
+        let level = if reset_level(self.amp) == 0 { "low" } else { "high" };
         match self.reset {
-            Some((ctl, io)) if ctl & (0x3c | 0x200) == 0x200 && io & 2 == 0 => write!(f, ", reset GPIO69 low (ctl {ctl:x} io {io:x})"),
-            Some((ctl, io)) => write!(f, ", reset GPIO69 NOT LOW (ctl {ctl:x} io {io:x})"),
+            Some((ctl, io)) if self.in_reset() => write!(f, ", reset GPIO69 {level} (ctl {ctl:x} io {io:x})"),
+            Some((ctl, io)) => write!(f, ", reset GPIO69 NOT {level} (ctl {ctl:x} io {io:x})"),
             None => f.write_str(", pads never claimed"),
         }
     }
 }
-/// GLOBAL_EN then SPK_EN cleared and read back (if the bus ever attached),
-/// then GPIO69 driven low as an output and read back, whatever the bus did.
+/// MAX98927: GLOBAL_EN then SPK_EN cleared and read back (if the bus ever
+/// attached), then GPIO69 driven low. TFA9894: nothing on the bus, GPIO69
+/// driven high. The pad is read back whatever the bus did.
 pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() -> Result<(), Error>) -> Off {
-    let Ok(held) = held() else { return Off { bus: Bus::NeverWritten, reset: None } };
+    let amp = amp().unwrap_or_default();
+    let Ok(held) = held() else { return Off { bus: Bus::NeverWritten, reset: None, amp } };
     // Turning the amplifier off is attempted even if the lease check fails:
     // it is the safe direction and the SE4 votes stay held until reset.
     if let Err(e) = super::qcom_power::verify_adsp_speaker(process) {
@@ -572,6 +661,8 @@ pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() 
         let mut h = held.lock();
         if h.protocol.is_none() {
             Bus::NeverWritten
+        } else if amp == Amp::Tfa9894 {
+            Bus::ReadOnly
         } else {
             match with_bus(&mut h, check, |bus| max98927::disable(&mut Dyn(bus))) {
                 Ok(()) => Bus::Disabled,
@@ -590,9 +681,9 @@ pub(super) fn shutdown(process: &Arc<crate::process::Process>, check: &dyn Fn() 
     };
     // R11 never asserts reset after probe; the tone image does, so the
     // amplifier is in hardware shutdown until the reboot resets the pad.
-    io::write32(pad(GPIO69, 4), 0);
+    io::write32(pad(GPIO69, 4), reset_level(amp));
     io::write32(pad(GPIO69, 0), CTL_RESET);
     io::device_fence();
     let reset = Some((io::read32(pad(GPIO69, 0)), io::read32(pad(GPIO69, 4))));
-    Off { bus, reset }
+    Off { bus, reset, amp }
 }

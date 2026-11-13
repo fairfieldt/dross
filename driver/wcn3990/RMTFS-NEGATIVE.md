@@ -32,10 +32,9 @@ A failed OPEN itself never makes a ready endpoint.
 `check-rmtfs-open.py` executes the pinned real C handler/full QMI codec for21
 path/transaction combinations and compares the registered Rust response. Its
 CPU fixtures test strict parsing, identity/generation/collision, capacity,
-duplicate and unknown-effect custody. `check-tftp-boot.py` exercises the actual
-registered executor with the real OEM WLAN bytes: advertisement/reply Busy
-retention, failure quarantine, wrong peer/destination, no shortcut through an
-early45 announcement and unchanged locator/TFTP behavior. Boundaries, production
+duplicate and unknown-effect custody. `tests/firmware_run.rs` runs the actual
+registered executor through a whole firmware run against a scripted modem,
+under back-pressure, with every firmware block checked. Boundaries, production
 backend and complete native kernel are qualified separately.
 
 Source implementation was approved after the exact policy query was identified

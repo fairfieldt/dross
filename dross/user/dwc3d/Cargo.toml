@@ -5,12 +5,13 @@ edition = "2024"
 license = "MIT"
 
 [features]
-native = ["dep:dross-rt", "dross-rt/runtime"]
+native = ["dep:dross-rt", "dross-rt/runtime", "dep:ufsd", "ufsd/native"]
 
 [dependencies]
 dma-memory = { path = "../dma-memory" }
 dross-rt = { path = "../rt", default-features = false, optional = true }
 oscar-ethernet = { path = "../../unix/ethernet" }
+ufsd = { path = "../ufsd", optional = true }
 
 [[bin]]
 name = "dwc3d"
