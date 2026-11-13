@@ -105,6 +105,11 @@ pub struct Knobs {
     /// Bytes sent at the chip's rate ahead of each vendor event from the baud reply on: junk the
     /// host must skip.
     pub junk_before_replies: Vec<u8>,
+    /// A scripted controller for the commands the fake has no answer of its own for (all but the
+    /// version query, segments, baud command and `HCI_Reset`): the events, as (code,
+    /// parameters), sent in order in place of the bare Command Complete. `None`, or no events:
+    /// the bare Command Complete.
+    pub hci: Option<fn(u16, &[u8]) -> Vec<(u8, Vec<u8>)>>,
 }
 
 impl Default for Knobs {
@@ -131,6 +136,7 @@ impl Default for Knobs {
             version_cc_cut: None,
             line_change_junk: Vec::new(),
             junk_before_replies: Vec::new(),
+            hci: None,
         }
     }
 }
@@ -474,12 +480,24 @@ impl FakeChip {
                 None => replied = false,
             },
             HCI_OP_RESET => {
-                self.ibs = true;
-                self.rx_awake = false;
-                self.tx = ChipTx::Asleep;
+                // A later reset (the host stack's own, after start-up) leaves in-band sleep as
+                // it is: on the phone bt-host's start-up was answered after its HCI_Reset
+                // (bt-stage3-boot-10).
+                if !self.ibs {
+                    self.ibs = true;
+                    self.rx_awake = false;
+                    self.tx = ChipTx::Asleep;
+                }
                 self.command_complete(now, opcode);
             }
-            _ => self.command_complete(now, opcode),
+            _ => match self.knobs.hci.map(|script| script(opcode, params)).filter(|events| !events.is_empty()) {
+                Some(events) => {
+                    for (code, params) in events {
+                        self.send_event(now, code, &params);
+                    }
+                }
+                None => self.command_complete(now, opcode),
+            },
         }
         self.log.push(Record::Command { opcode, params: params.to_vec(), replied });
     }
