@@ -104,7 +104,7 @@ requested intervals through bounded Memory.read/write and preallocated bounce
 RAM. Do not sweep the entire shared region. Complete WRITE snapshots and RAM
 commits before making success response bytes accessible. For READ, commit only
 the requested NC intervals and read them back before publishing its reply.
-Each operation has a250ms cap clipped to the same whole guard and checks between
+Each operation has a 1 s cap (was 250 ms; a 2 MiB read used 152 ms of it) clipped to the same whole guard and checks between
 64KiB chunks. Retained request/reply and caller-generation receipts protect the
 APPS side; no assertion of atomicity against an arbitrary misbehaving Q6 writer
 is made. All replayed READ data remains tied to the actual retained generation.

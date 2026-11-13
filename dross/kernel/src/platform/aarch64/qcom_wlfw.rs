@@ -395,6 +395,21 @@ struct Scoped<'a> {
     process: &'a Arc<Process>,
     rfsa: &'a rfsa::Buffer,
     file_deadline: Option<u64>,
+    timing: FileTiming,
+}
+/// Where one file request's time goes, measured on the phone (fajita-wifi-2 and the 6's in-dwc3d gate used 152 ms of
+/// a 250 ms window on the first 2 MiB read with nothing to say where).
+#[derive(Default)]
+struct FileTiming {
+    begun: u64,
+    /// One ownership check: the begin's. Each shared access makes two more.
+    check: u64,
+    /// The service's steps, in order: (name, time since the previous mark or the begin).
+    steps: [(&'static str, u64); 4],
+    count: usize,
+    last: u64,
+    writes: (u32, u64),
+    reads: (u32, u64),
 }
 impl Scoped<'_> {
     fn check(&self) -> wlan::Result<()> {
@@ -619,6 +634,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             process: &session.process,
             rfsa: &inner.rfsa,
             file_deadline: None,
+            timing: Default::default(),
         };
         let found = inner.protocol.poll(&mut edge).map_err(convert)?;
         drop(edge);
@@ -965,13 +981,15 @@ pub(crate) mod rfsa;
 
 /// One file request's window: begin, the payload copy (a read's data is written into the shared memory and read back,
 /// in 64 KiB pieces with an ownership check before and after each), end. Linux rmtfs has no such window; the modem's own
-/// timeout is the only one there.
-const FILE_REQUEST_NS: u64 = 250_000_000;
+/// timeout is the only one there. Here the WLFW guard bounds the whole run, and this bounds one request inside it. The
+/// first 2 MiB read used 152 ms of the old 250 ms on the OnePlus 6 (and overran it once on the 6T): 1 s keeps over six
+/// times that, and the per-step line below says where the time goes.
+const FILE_REQUEST_NS: u64 = 1_000_000_000;
 /// Requests that use at least this much of their window say how much, so the margin is measured, not guessed.
 const FILE_REQUEST_REPORT_NS: u64 = 10_000_000;
 
 /// The file service sees only Uncertain; say which shared-memory access failed, why, and how much of the request's
-/// 250 ms was left.
+/// window was left.
 fn shared_failure(op: &str, offset: usize, bytes: usize, deadline: u64, error: Error) -> wlan::Error {
     let left = deadline.saturating_sub(crate::time::now_ns()) / 1000;
     crate::println!("qcom-wlfw: shared {op} offset={offset:#x} bytes={bytes:#x} {error:?}; {left} us of the request left");
@@ -983,22 +1001,40 @@ impl wlan::file_service::Memory for Scoped<'_> {
         let deadline = crate::time::now_ns()
             .saturating_add(FILE_REQUEST_NS)
             .min(self.deadline);
+        let begun = crate::time::now_ns();
         self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
             .map_err(|e| shared_failure("begin", 0, 0, deadline, e))?;
+        let checked = crate::time::now_ns();
+        self.timing = FileTiming { begun, check: checked - begun, last: checked, ..Default::default() };
         self.file_deadline = Some(deadline);
         Ok(())
+    }
+    fn mark(&mut self, step: &'static str) {
+        let now = crate::time::now_ns();
+        let t = &mut self.timing;
+        if t.count < t.steps.len() {
+            t.steps[t.count] = (step, now.saturating_sub(t.last));
+            t.count += 1;
+        }
+        t.last = now;
     }
     fn read(&mut self, offset: usize, out: &mut [u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
         let n = out.len();
-        self.rfsa
+        let at = crate::time::now_ns();
+        let result = self.rfsa
             .read_owned(self.owned, self.process, self.guard, deadline, offset, out)
-            .map_err(|e| shared_failure("read", offset, n, deadline, e))
+            .map_err(|e| shared_failure("read", offset, n, deadline, e));
+        let now = crate::time::now_ns();
+        self.timing.reads = (self.timing.reads.0 + 1, self.timing.reads.1 + (now - at));
+        self.timing.last = now;
+        result
     }
     fn write(&mut self, offset: usize, bytes: &[u8]) -> wlan::Result<()> {
         let deadline = self.file_deadline.ok_or(wlan::Error::Uncertain)?;
-        self.rfsa
+        let at = crate::time::now_ns();
+        let result = self.rfsa
             .write_owned(
                 self.owned,
                 self.process,
@@ -1007,17 +1043,28 @@ impl wlan::file_service::Memory for Scoped<'_> {
                 offset,
                 bytes,
             )
-            .map_err(|e| shared_failure("write", offset, bytes.len(), deadline, e))
+            .map_err(|e| shared_failure("write", offset, bytes.len(), deadline, e));
+        let now = crate::time::now_ns();
+        self.timing.writes = (self.timing.writes.0 + 1, self.timing.writes.1 + (now - at));
+        self.timing.last = now;
+        result
     }
     fn end(&mut self) -> wlan::Result<()> {
         let deadline = self.file_deadline.take().ok_or(wlan::Error::Uncertain)?;
         let result = self.rfsa
             .verify_owned(self.owned, self.process, self.guard, deadline)
             .map_err(|e| shared_failure("end", 0, 0, deadline, e));
-        // Used = window - what is left; an upper bound only when the discovery deadline clipped the window.
-        let used = FILE_REQUEST_NS.saturating_sub(deadline.saturating_sub(crate::time::now_ns()));
+        let t = &self.timing;
+        let used = crate::time::now_ns().saturating_sub(t.begun);
         if used >= FILE_REQUEST_REPORT_NS {
-            crate::println!("qcom-wlfw: file request used {} us of {} us", used / 1000, FILE_REQUEST_NS / 1000);
+            let mut steps = alloc::string::String::new();
+            for (name, ns) in &t.steps[..t.count] {
+                steps.push_str(&alloc::format!(" {name} {}", ns / 1000));
+            }
+            crate::println!(
+                "qcom-wlfw: file request used {} us of {} us:{steps}; shared writes {} in {} us, readbacks {} in {} us; one check {} us",
+                used / 1000, FILE_REQUEST_NS / 1000, t.writes.0, t.writes.1 / 1000, t.reads.0, t.reads.1 / 1000, t.check / 1000
+            );
         }
         result
     }

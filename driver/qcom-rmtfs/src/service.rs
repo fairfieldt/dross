@@ -202,6 +202,7 @@ impl Service {
                     .map(|e| ((e.sector, e.address, e.sectors), entries.len(), direction == Direction::Write));
             }
             let io = model.io_plan(p.peer, &p.bytes).map_err(mapped)?;
+            memory.mark("plan");
             if let Some((plan, Direction::Write)) = &io {
                 self.diagnostic.stage = "poll/shared-read-write-payload";
                 for r in plan.ranges() {
@@ -213,8 +214,10 @@ impl Service {
             }
             self.diagnostic.stage = "poll/model-prepare";
             let prepared = model.prepare(p.peer, &p.bytes, &self.bounce).map_err(mapped)?;
+            memory.mark("prepare");
             self.diagnostic.stage = "poll/model-commit";
             let committed = model.commit(prepared, &mut self.bounce).map_err(mapped)?;
+            memory.mark("commit");
             if let Some((plan, Direction::Read)) = &io {
                 // A read's data goes out through the shared memory and is read back; each step names itself, since
                 // the adapter reports every failure as Uncertain.
