@@ -11,8 +11,9 @@
 //! Asahi Linux Contributors) and m1n1 cf37927d proxyclient/m1n1/fw/isp.
 //!
 //! With a `services` handle (a broker admin connection) it serves `camera` and `camera/status`
-//! (user/camera/PROTOCOL.md). Without one it runs `%sessions=N` sessions (default 1) of `%frames=N` frames
-//! (default 4) in `%preset=N`, logging each frame's statistics, never its content, and exits.
+//! (user/camera/PROTOCOL.md) until init, running it as a `service`, asks it to stop. Without one it runs
+//! `%sessions=N` sessions (default 1) of `%frames=N` frames (default 4) in `%preset=N`, logging each frame's
+//! statistics, never its content, and exits.
 //! A `calibration` handle is the sensor's calibration file (aarch64/apple/camera_calibration.py); without it the
 //! firmware runs uncalibrated. `%firmware-log=1` copies the firmware's own log lines to the system log.
 //! `%delay-ms=N` waits that long before touching the hardware.
@@ -258,7 +259,14 @@ mod driver {
             Err(error) => return (1, format!("isp: could not register the camera service: {error:?}")),
         };
         println!("isp: camera service ready; the camera is off until a client starts it");
+        let stop = boot.handle("service/stop");
         loop {
+            if oscar_camera::stop_requested(stop) {
+                // init is replacing this program: leave the camera off. The kernel powers the ISP down and
+                // releases its DART group when this process has gone.
+                if camera.0.streaming.is_some() { camera.stop(); }
+                return (0, String::from("isp: stopping as asked"));
+            }
             server.poll(&mut camera);
             if camera.0.streaming.is_some() {
                 if let Err(line) = camera.0.pump() {

@@ -39,7 +39,9 @@ def line(text, prefix):
 class Camera(unittest.TestCase):
     def test_service_registers_with_the_broker_and_the_launcher_gets_the_program(self):
         text = configure(camera=True)
-        driver = line(text, 'native apple-isp ')
+        # A service: init restarts it, and a shipped driver replaces it on the running machine.
+        driver = line(text, 'service apple-isp ')
+        self.assertIn(' %shipped=/oscar/system/apple-isp ', driver)
         self.assertIn(' @camadmin=services', driver)
         self.assertIn(' @resource/apple-isp-dma=dma %device=$apple-isp-dma ', driver)
         self.assertIn(' @/usr/lib/dross/firmware/isp-imx558.dat=calibration', driver)
@@ -57,7 +59,7 @@ class Camera(unittest.TestCase):
         self.assertIn(' @camcheck=view/camcheck %rules/camcheck=camera:camera,camera/status:camera', broker)
         self.assertIn(' @camdenied=view/camdenied %rules/camdenied=camera/status:camera', broker)
         self.assertEqual(line(text, 'native camera-check '), 'native camera-check @camcheck=view @camdenied=denied %frames=60')
-        self.assertLess(text.index('native apple-isp '), text.index('native camera-check '))
+        self.assertLess(text.index('service apple-isp '), text.index('native camera-check '))
 
     def test_check_reaches_files_only_with_writable_storage(self):
         text = configure(camera=True, camera_check='%save=still.nv12', writable_root='/dross-m2/home',

@@ -50,7 +50,8 @@ fn register(admin: &mut directory::Client, name: &str) -> Result<OwnedHandle> {
 impl Server {
     /// Registers both names on the broker admin connection `services`.
     pub fn register(services: OwnedHandle) -> Result<Self> {
-        let mut admin = directory::Client::new(services);
+        // The owner may be a service on its second start, on the connection its first used.
+        let mut admin = directory::Client::resumed(services);
         let providers = [register(&mut admin, SERVICE)?, register(&mut admin, STATUS_SERVICE)?];
         // The admin connection stays open for as long as the service exists.
         core::mem::forget(admin);

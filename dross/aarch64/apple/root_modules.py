@@ -73,7 +73,7 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
     lines = []
     for line in configuration.splitlines():
         words = line.split()
-        if len(words) >= 2 and words[0] in ('native', 'native-check') and words[1] in names:
+        if len(words) >= 2 and words[0] in ('native', 'native-check', 'service') and words[1] in names:
             name = words[1]
             words[1] = '/' + PREFIX + name
             # Preserve the executable identity passed to the service.

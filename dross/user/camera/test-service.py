@@ -3,7 +3,9 @@
 
 camera-check streams frames through a view with camera authority, checks that a second client is refused
 while one streams, that a view without `camera` cannot reach it, that the status name answers only STATUS,
-and that the camera goes off when its client leaves without stopping. Build first, from dross/:
+and that the camera goes off when its client leaves without stopping. The fake camera runs as an init
+`service` and exits once before the check starts, so the check also proves init restarts it and its second
+registration replaces the first. Build first, from dross/:
   sh aarch64/build.sh virtio
   cargo build --release --target aarch64-unknown-none -p dross-serviced -p oscar-camera --features oscar-camera/native --bins
 """
@@ -19,7 +21,8 @@ CONF = '''channel camadmin
 channel camview
 channel camdenied
 broker @camadmin=admin/camera @camview=view/check %rules/check=camera:camera,camera/status:camera @camdenied=view/other %rules/other=camera/status:camera
-native camera-fake @camadmin=services
+service camera-fake @camadmin=services %quit-after-ms=1500
+sleep 3000
 native-check camera-check 0 @camview=view @camdenied=denied %frames=45
 reboot
 '''
@@ -34,12 +37,13 @@ def main():
     modules = [(name, guest.NATIVE / name) for name in ['serviced', 'camera-fake', 'camera-check']]
     machine = guest.Guest(work, CONF, modules=modules, rootfs=False)
     try:
-        machine.wait_for(b'camera-check: pass', 60)
+        machine.wait_for(b'camera-check: pass', 90)
         machine.finish(30)
     finally:
         machine.close()
     log = machine.output.decode(errors='replace')
-    for needed in ['without authority: camera refused, status allowed', 'camera-fake: streaming', 'camera-fake: stopped',
+    for needed in ['camera-fake: quitting for the test', 'service camera-fake: exited with 3', 'service camera-fake: start 2',
+                   'without authority: camera refused, status allowed', 'camera-fake: streaming', 'camera-fake: stopped',
                    'camera off after its client left']:
         if needed not in log:
             raise SystemExit(f'missing from the guest log: {needed}')

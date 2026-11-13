@@ -45,6 +45,8 @@ def dcp_service(settings):
 
 
 CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
+# Where ship.py puts a newer camera driver on a running machine.
+CAMERA_SHIPPED = '/oscar/system/apple-isp'
 
 
 # The camera owner registers `camera` and `camera/status`; desktop programs reach them through the
@@ -57,7 +59,9 @@ def camera_service(settings):
     With `@camadmin=services` among them it serves the camera; without, it runs a capture test and exits."""
     registers = ' '.join(f'@resource/apple-isp-{n}={n} %{n}-base=$apple-isp-{n}-base %{n}-size=$apple-isp-{n}-size'
                          for n in ('coproc', 'words', 'power'))
-    return (f'native apple-isp {registers} @resource/apple-isp-dma=dma %device=$apple-isp-dma '
+    # Serving, it is an init `service`: a driver shipped to CAMERA_SHIPPED replaces the running one without a reboot.
+    how = f'service apple-isp %shipped={CAMERA_SHIPPED}' if '@camadmin=services' in settings.split() else 'native apple-isp'
+    return (f'{how} {registers} @resource/apple-isp-dma=dma %device=$apple-isp-dma '
             '%heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio '
             f'%mbox2=$apple-isp-mbox2 @{CAMERA_CALIBRATION}=calibration {settings}').rstrip()
 
