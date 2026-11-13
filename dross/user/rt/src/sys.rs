@@ -431,6 +431,26 @@ pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
     syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
 }
 
+/// Bluetooth UART, stage 2: one fixed read-only inventory of GENI engine 6
+/// under this process's held profile 7 lease (from `resource/qcom-bt-power`),
+/// printed by the kernel. Returns the verdict word: bits 7:0 the clock path
+/// letter, bit 8 pins differ from stock, bit 9 attach-ready, bit 10 PASS.
+pub fn uart_attach(lease: Handle) -> Result<u64> {
+    syscall(n::UART_ATTACH, [lease.0 as u64, 0, 0, 0, 0, 0])
+}
+/// Reserved for stage 3 (one line state from a fixed list); NotSupported now.
+pub fn uart_line(link: Handle, state: u64) -> Result<()> {
+    syscall(n::UART_LINE, [link.0 as u64, state, 0, 0, 0, 0]).map(|_| ())
+}
+/// Reserved for stage 3 (bounded transmit); NotSupported now.
+pub fn uart_send(link: Handle, bytes: &[u8]) -> Result<usize> {
+    syscall(n::UART_SEND, [link.0 as u64, bytes.as_ptr() as u64, bytes.len() as u64, 0, 0, 0]).map(|n| n as usize)
+}
+/// Reserved for stage 3 (drain received bytes); NotSupported now.
+pub fn uart_recv(link: Handle, out: &mut [u8]) -> Result<usize> {
+    syscall(n::UART_RECV, [link.0 as u64, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0]).map(|n| n as usize)
+}
+
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
     syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
