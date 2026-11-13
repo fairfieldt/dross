@@ -38,6 +38,23 @@ const SETTLE_MS: u64 = 5_000;
 /// Where `ship.py --restart NAME` puts a new build when the line names no `%shipped` path.
 pub const SHIPPED_DIR: &str = "/tmp/services";
 
+/// Each service's current run, by name: its process and init's end of its stop channel (duplicates), for the
+/// session's end (main.rs drain_graphics), which stops a service launcher as it stops a `native` one.
+static RUNS: dross_rt::Lock<Vec<(String, Handle, Handle)>> = dross_rt::Lock::new(Vec::new());
+/// Services that are not started again: the session is ending.
+static HALTED: dross_rt::Lock<Vec<String>> = dross_rt::Lock::new(Vec::new());
+
+/// Ends a service's restarts and hands back its current run (process, stop channel), if it has one: the caller asks it
+/// to stop. Its supervisor starts it no more.
+pub fn halt(name: &str) -> Option<(Handle, Handle)> {
+    HALTED.with(|halted| halted.push(String::from(name)));
+    RUNS.with(|runs| runs.iter().position(|(run, ..)| run == name).map(|at| { let (_, process, stop) = runs.remove(at); (process, stop) }))
+}
+
+fn halted(name: &str) -> bool {
+    HALTED.with(|halted| halted.iter().any(|halted| halted == name))
+}
+
 /// What a stopping run left for the next: the bytes after `stopped`, and its handles.
 struct Handoff {
     bytes: Vec<u8>,
@@ -312,12 +329,26 @@ impl Service {
         let mut starts = 0u64;
         let mut handoff = None;
         loop {
+            if halted(&self.name) {
+                let _ = sys::notify_wait(pause, dross_rt::FOREVER);
+                continue;
+            }
             let started = sys::clock();
             let Some((process, stop, running)) = self.launch(starts + 1, handoff.take()) else {
                 let _ = sys::notify_wait(pause, sys::after_ms(SETTLE_MS));
                 continue;
             };
             starts += 1;
+            if let (Ok(p), Ok(s)) = (sys::dup(process, rights::ALL), sys::dup(stop, rights::ALL)) {
+                RUNS.with(|runs| {
+                    if let Some(at) = runs.iter().position(|(run, ..)| *run == self.name) {
+                        let (_, old_process, old_stop) = runs.remove(at);
+                        let _ = sys::close(old_process);
+                        let _ = sys::close(old_stop);
+                    }
+                    runs.push((self.name.clone(), p, s));
+                });
+            }
             if starts > 1 || running.is_some() {
                 println!("service {}: start {starts}{}", self.name, if running.is_some() { ", shipped" } else { "" });
             }
@@ -361,6 +392,13 @@ impl Service {
                 }
             };
             let _ = sys::close(stop);
+            RUNS.with(|runs| {
+                if let Some(at) = runs.iter().position(|(run, ..)| *run == self.name) {
+                    let (_, old_process, old_stop) = runs.remove(at);
+                    let _ = sys::close(old_process);
+                    let _ = sys::close(old_stop);
+                }
+            });
             println!("service {}: exited with {code}", self.name);
             // A shipped build that fails as soon as it starts is not used again until another is shipped.
             if running.is_some() && code != 0 && handoff.is_none() && sys::clock() - started < SETTLE_MS * 1_000_000 {

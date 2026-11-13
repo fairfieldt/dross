@@ -479,6 +479,21 @@ fn drain_graphics() -> bool {
             println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
             return false;
         }
+        // A launcher run as a `service` (the one desktop graph) is stopped the same way, through its service stop:
+        // it ends its programs, waits for them, and exits 0. It is not started again.
+        if !owners.iter().any(|(name, process, _)| *name == "oscar-launcher" && process.0 != 0)
+            && let Some((process, stop)) = service::halt("oscar-launcher")
+        {
+            let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
+            let status = sys::process_wait(process, sys::after_ms(40_000));
+            let _ = sys::close(stop);
+            let _ = sys::close(process);
+            if status != Ok(0) {
+                println!("graphics shutdown: the oscar-launcher service did not exit normally after stop ({status:?}); custody retained");
+                return false;
+            }
+            println!("graphics shutdown: the oscar-launcher service stopped its programs and exited");
+        }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
