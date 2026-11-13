@@ -232,6 +232,30 @@ struct Runtime {
     guard: ManuallyDrop<FiniteGuard>,
     deadline: u64,
     discovered: Option<Server>,
+    polling: Polling,
+}
+/// Where the discovery loop's time goes until the WLFW service appears.
+#[derive(Clone, Copy, Default)]
+struct Polling {
+    polls: u32,
+    poll_ns: u64,
+    wait_ns: u64,
+}
+/// One line for the TFTP part of discovery: printed when the WLFW service
+/// appears, or when discovery fails.
+fn tftp_summary(runtime: &Runtime) {
+    let f = runtime.protocol.firmware_observed();
+    let q = runtime.protocol.observed();
+    let (t, p) = (f.tftp, runtime.polling);
+    let asked = f.last_request.unwrap_or_default();
+    crate::println!(
+        "qcom-wlfw: tftp requests={} refused={} finished={} sent={} bytes; last asked blksize={:?} wsize={:?} timeoutms={:?}; \
+         blocks={} acks={} ack-wait={}us (max {}) answer={}us (max {}) intents={} in {}us; glink rx={} tx={}; \
+         {} polls, {}us polling, {}us waiting",
+        f.requests, f.rejected, f.finished, f.sent_bytes, asked.blksize, asked.wsize, asked.timeoutms,
+        t.blocks, t.acks, t.ack_wait_ns / 1000, t.ack_wait_max_ns / 1000, t.answer_ns / 1000, t.answer_max_ns / 1000,
+        t.intent_requests, t.intent_ns / 1000, q.rx, q.tx, p.polls, p.poll_ns / 1000, p.wait_ns / 1000
+    );
 }
 /// Opaque current-process capability. Its epoch/address are never ABI operands.
 pub(crate) struct Session {
@@ -566,6 +590,7 @@ pub(crate) fn acquire(
                 guard: ManuallyDrop::new(guard),
                 deadline,
                 discovered: None,
+                polling: Polling::default(),
             })),
         }))
     })();
@@ -594,6 +619,7 @@ pub(crate) fn acquire(
         let observed = runtime.protocol.observed();
         let firmware=runtime.protocol.firmware_observed();
         census(&observed);
+        tftp_summary(&runtime);
         crate::println!("qcom-wlfw: firmware {:?}",firmware);
         crate::println!(
             "qcom-wlfw: discovery failed {error:?} rx={} tx={} cmd={:?} hello={} last={:?}; custody retained",
@@ -659,12 +685,6 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     runtime.protocol.begin().map_err(convert)?;
     let mut phase = runtime.protocol.state();
     let mut stage = Stage::Register;
-    // TFTP requests and finished transfers seen so far: the modem's fetches (wlanmdsp.mbn among them) fill most of
-    // the time between the first file request and the WLFW service.
-    let mut tftp_seen = (0u32, 0u32);
-    // Where the loop's time goes until the WLFW service appears: iterations,
-    // nanoseconds inside `poll`, and nanoseconds in the wait between polls.
-    let mut spent = (0u32, 0u64, 0u64);
     for _ in 0..1_000_000 {
         session.check_process(&session.process)?;
         at(
@@ -697,29 +717,11 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
         let moved = inner.protocol.observed();
         let found = inner.protocol.poll(&mut edge).map_err(convert)?;
         drop(edge);
-        let f = inner.protocol.firmware_observed();
         if inner.discovered.is_none() {
-            spent.0 += 1;
-            spent.1 += crate::time::now_ns().saturating_sub(polled);
-        }
-        if (f.requests, f.finished) != tftp_seen {
-            tftp_seen = (f.requests, f.finished);
-            crate::println!(
-                "qcom-wlfw: tftp requests={} refused={} finished={} sent={} bytes",
-                f.requests, f.rejected, f.finished, f.sent_bytes
-            );
-            let t = f.tftp;
-            let q = inner.protocol.observed();
-            crate::println!(
-                "qcom-wlfw: tftp asked {:?} blocks={} acks={} ack-wait={}us (max {}) answer={}us (max {}) intents={} in {}us; glink rx={} tx={}; loop {} polls, {}us polling, {}us waiting",
-                f.last_request.map(|r| (r.blksize, r.wsize, r.timeoutms)),
-                t.blocks, t.acks, t.ack_wait_ns / 1000, t.ack_wait_max_ns / 1000,
-                t.answer_ns / 1000, t.answer_max_ns / 1000, t.intent_requests, t.intent_ns / 1000,
-                q.rx, q.tx, spent.0, spent.1 / 1000, spent.2 / 1000
-            );
-        }
-        if inner.discovered.is_none() {
+            inner.polling.polls += 1;
+            inner.polling.poll_ns += crate::time::now_ns().saturating_sub(polled);
             if let Some(server) = found {
+                tftp_summary(inner);
                 crate::println!(
                     "qcom-wlfw: service={:x} instance={:x} node={} port={}",
                     server.service,
@@ -841,7 +843,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             at("poll wait", inner.doorbell.wait(inner.deadline))?;
         }
         if inner.discovered.is_none() {
-            spent.2 += crate::time::now_ns().saturating_sub(waited);
+            inner.polling.wait_ns += crate::time::now_ns().saturating_sub(waited);
         }
     }
     Err(Error::TimedOut)

@@ -389,12 +389,11 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 self.observed.locator_query = self.locator.as_ref().and_then(|l| l.last_query());
                 self.observed.locator_sent = self.observed.locator_sent.saturating_add(1);
             }
-            Sent::Oack(i) => self
-                .transfers
-                .get_mut(i)
-                .and_then(|t| t.reader.as_mut())
-                .ok_or(Error::Missing)?
-                .sent(0)?,
+            Sent::Oack(i) => {
+                let t = self.transfers.get_mut(i).ok_or(Error::Missing)?;
+                t.reader.as_mut().ok_or(Error::Missing)?.sent(0)?;
+                t.sent_at = now;
+            }
             Sent::Data(i, n, bytes) => {
                 let t = self.transfers.get_mut(i).ok_or(Error::Missing)?;
                 t.reader.as_mut().ok_or(Error::Missing)?.sent(n)?;
