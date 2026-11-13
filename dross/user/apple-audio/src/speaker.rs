@@ -12,6 +12,13 @@ pub const SLOTS: u32 = 8;
 pub const SLOT_BITS: u32 = 32;
 pub const BCLK_RATIO: u32 = SLOTS * SLOT_BITS;
 pub const BCLK_HZ: u32 = RATE_HZ * BCLK_RATIO;
+/// The rate programmed into the NCO: about 4.4 ppm below nominal. Hallow's sample clock ran
+/// about 1.4 ppm fast against the system clock (continuous-native-2), and a fast clock makes
+/// each nominal capture stamp later than the real capture, so the owner had to stop renewing
+/// after about 6 hours. Running slow instead makes every stamp earlier than the real capture,
+/// which only shortens the protection window; renewal then lasts until the lag nears the 160 ms
+/// margin, about 15 hours at the expected 3 ppm.
+pub const NCO_HZ: u32 = BCLK_HZ - 54;
 pub const CHANNEL: u32 = 4;
 /// Four speaker channels in slots 0..3 of the 8-slot frame (macaudio crop).
 pub const PLAYBACK_CHANNELS: u32 = 4;
@@ -292,5 +299,14 @@ mod tests {
         let [div, inc1, inc2, _] = image.words();
         let rate = crate::nco::readback_j413(div, inc1, inc2).unwrap();
         assert_eq!(rate.floor_hz(), BCLK_HZ as u64);
+    }
+    #[test]
+    fn nco_trim_runs_a_few_ppm_slow() {
+        let image = crate::nco::Image::for_j413_rate(NCO_HZ).unwrap();
+        let [div, inc1, inc2, _] = image.words();
+        let rate = crate::nco::readback_j413(div, inc1, inc2).unwrap();
+        assert_eq!(rate.exact_hz(), Some(NCO_HZ as u64));
+        let ppm = (BCLK_HZ - NCO_HZ) as f64 * 1e6 / BCLK_HZ as f64;
+        assert!((4.0..5.0).contains(&ppm));
     }
 }
