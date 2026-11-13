@@ -57,6 +57,13 @@ impl<S: ImmutableSource> Verified<S> {
         }
         Ok(Self { source })
     }
+    /// A `Verified` for host tests of the protocol above it, which cannot carry
+    /// the real firmware image. Compiled only into test builds that include this
+    /// file by `#[path]`; anything that ships still has to pass `verify`.
+    #[cfg(test)]
+    pub(crate) fn assume_verified(source: S) -> Self {
+        Self { source }
+    }
     pub fn len(&self) -> u64 {
         LOGICAL_BYTES
     }

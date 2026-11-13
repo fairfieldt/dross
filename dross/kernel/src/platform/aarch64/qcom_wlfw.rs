@@ -239,7 +239,7 @@ impl Acquisition {
     pub(crate) fn complete_after_install(mut self) -> Result<(), Error> {
         let session = self.session();
         let mut runtime = session.runtime.lock();
-        session.check_process(&session.process)?;
+        at("loop: process still alive", session.check_process(&session.process))?;
         if rfsa::transaction_busy(){return Err(Error::Busy)}
         let mut retained = RETAINED.lock();
         if rfsa::transaction_busy(){return Err(Error::Busy)}
@@ -548,12 +548,19 @@ pub(crate) fn acquire(
             observed.higher_services,
             observed.wlfw
         );
-        // Last, compact and failure-only, so the causal metadata stays on camera.
-        crate::println!("qcom-wlfw: fail-stage={} glink={:?}",firmware.failure_stage,firmware.last_glink);
         if let Some(packet)=firmware.last_parsed_packet{crate::println!("qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",packet.kind,packet.source.node,packet.source.port,packet.destination.node,packet.destination.port,packet.bytes,packet.qmi);}
         let files=firmware.files_diagnostic;
         crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?} refused-alloc={:?} iovec={:x?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa,files.refused_alloc,files.iovec);
         if let Some(request)=files.request{crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}",request.local,request.peer.node,request.peer.port,request.bytes,request.header);}
+        // Last, so it is still on screen when the photo is taken (from #2035's
+        // d38b2ee2). `stage` and `raw` describe the protocol's last step; a
+        // refusal from the kernel loop itself is named by its own "refused" line.
+        crate::println!(
+            "qcom-wlfw: FAIL {error:?} stage={:?} raw={:?} glink={:?}",
+            firmware.failure_stage,
+            firmware.raw,
+            firmware.last_glink
+        );
         return Err(error);
     }
     Ok(Acquisition { attempt })
@@ -598,12 +605,10 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             .verify_deadline(crate::time::now_ns(), runtime.deadline)?;
         {
             let inner = &mut *backend.owned;
-            inner
-                .glink
-                .as_mut()
-                .ok_or(Error::Busy)?
-                .refresh_rx(&inner.smem)
-                .map_err(convert)?;
+            // An edge that is gone is not a busy edge; say which of the two
+            // happened rather than returning the same word for both.
+            let glink = at("loop: edge still held", inner.glink.as_mut().ok_or(Error::Busy))?;
+            at("loop: refresh rx", glink.refresh_rx(&inner.smem).map_err(convert))?;
         }
         runtime.doorbell.rearm();
         let inner = &mut **runtime;
@@ -634,7 +639,9 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 let now = crate::time::now_ns();
                 let grant = MsaRange::new(WLAN_MSA_BASE, WLAN_MSA_BYTES as u32).map_err(convert)?;
                 let end = inner.deadline.saturating_sub(HANDSHAKE_MARGIN_NS);
-                inner.protocol.begin_handshake(grant, now, end).map_err(convert)?;
+                // Named: on phone/gps this refusal (Correlation, a run that
+                // published without becoming Found) cost gates 3 to 8.
+                at("begin handshake", inner.protocol.begin_handshake(grant, now, end).map_err(convert))?;
                 crate::println!("wlfw-qmi: start window={}ms", (end.saturating_sub(now)) / 1_000_000);
                 stage = Stage::Register;
             }
@@ -645,7 +652,19 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             }
             let now = crate::time::now_ns();
             // A failure is recorded in the handshake and reported by acquire's error path.
-            let action = inner.protocol.handshake_next(now).map_err(|_| Error::Busy)?;
+            // Named, and with its raw value. This line was `.map_err(|_|
+            // Error::Busy)`: every reason the start-up could refuse - a
+            // transport fault, a bad TLV, an expired window, a QMI message the
+            // modem did not like - arrived at the caller as the same bare
+            // `Busy`, printed nothing, set no `raw` on either side, and left
+            // `failure_stage` at whatever the last discovery step had set.
+            // That is the exact shape gates 6 and 7 reported: a clean pair of
+            // GLINK tables, a firmware transfer complete, and a `Busy` with
+            // nothing to explain it.
+            let action = at(
+                "handshake/next",
+                inner.protocol.handshake_next(now).map_err(convert),
+            )?;
             let observed = inner.protocol.handshake().map(|h| h.observed()).unwrap_or_default();
             if observed.stage != stage {
                 for done in Stage::ALL.into_iter().filter(|s| (stage..observed.stage).contains(s)) {
@@ -888,10 +907,11 @@ fn census(o: &wlan::discovery::Observed) {
 /// frame was is a thing to look at on the next boot.
 pub(super) fn stray_counts(at: &str, f: &wlan::discovery::firmware::FirmwareObserved) {
     crate::println!(
-        "{at}: qrtr left alone stray={} refused={} mismatch={}",
+        "{at}: qrtr left alone stray={} refused={} mismatch={} client-gone={}",
         f.stray,
         f.refused,
-        f.mismatched
+        f.mismatched,
+        f.del_client
     );
     if let Some(s) = f.last_stray {
         crate::println!(

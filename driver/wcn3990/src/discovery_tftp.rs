@@ -82,6 +82,9 @@ pub struct FirmwareObserved {
     pub stray: u64,
     pub refused: u64,
     pub mismatched: u64,
+    /// Client-withdrawal broadcasts: expected, not ours to route, and not a
+    /// stray. Printed with them so a run reads as two different things.
+    pub del_client: u64,
     /// The last frame the router left alone. Read with `stray`, never instead of it.
     pub last_stray: Option<router::Stray>,
 }
@@ -169,6 +172,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         observed.stray = qrtr.stray;
         observed.refused = qrtr.refused;
         observed.mismatched = qrtr.mismatched;
+        observed.del_client = qrtr.del_client;
         observed.last_stray = qrtr.last_stray;
         observed
     }
