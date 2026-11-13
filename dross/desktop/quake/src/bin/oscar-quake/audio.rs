@@ -1,6 +1,6 @@
 //! SDL audio for the engine, on the shared audio service. The launcher may give the program an `audio` stream
 //! endpoint; without one, `SDL_OpenAudio` fails and the engine runs silent, as before. A thread calls the engine's
-//! callback for 48 kHz S16 stereo, under the same lock as `SDL_LockAudio`, and writes each chunk to the stream,
+//! callback for 48 kHz S16 stereo (sdl.c fixes the format), under the same lock as `SDL_LockAudio`, and writes each chunk to the stream,
 //! keeping about a tenth of a second queued.
 use audiod::stream::{self as st, Request};
 use dross_abi::vm;
@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub const RATE: c_int = 48_000;
 /// About 0.1 s; the service holds up to 0.5 s per stream.
 const QUEUE_TARGET: u32 = 4_800;
 
