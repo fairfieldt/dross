@@ -30,7 +30,7 @@ python3 dross/stability/run.py --suite qemu
 python3 dross/stability/run.py --suite full
 ```
 
-`host` runs ACPI/PMM, Ethernet, desktop/chat and all three C/Rust codec suites.
+`host` runs ACPI/PMM, Ethernet, desktop/chat, the app catalog (`desktop/APPS.md`) and all three C/Rust codec suites.
 `qemu` adds a fresh Linux compatibility/driver build and normal plus `audit-test`
 boots, each with one and four CPUs. Both QEMU suites also run the bounded churn
 workload on one and four CPUs. `full` adds a fresh Unix userland/network build and

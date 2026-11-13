@@ -39,6 +39,10 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(power) = b.handle("power") {
         wb = wb.handle("power", power);
     }
+    // The status tray's channel, whose other end init gives each run of the tray (windowd.rs, TRAY_CLEAR).
+    if let Some(tray) = b.handle("tray") {
+        wb = wb.handle("tray", tray);
+    }
     // A test's channel for pictures of the screen (`oscar-screenshot`).
     if let Some(screenshot) = b.handle("screenshot") {
         wb = wb.handle("screenshot", screenshot);
@@ -58,7 +62,18 @@ fn main(bootstrap: Handle) -> i32 {
     // platform adapter and the same window capabilities.
     let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
         let native = cfg!(target_arch = "x86_64") || b.value("windowd") == Some("native");
-        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
+        // The native compositor also gets the GPU owner's factory: this session's `gpu` is init's retained end of
+        // it, which outlives the owner. Through it the compositor reaches a restarted owner and keeps the desktop
+        // (user/apple-agxd/RESTART.md). Other programs get no factory.
+        let wb = match b.handle("gpu").filter(|_| native).and_then(|gpu| sys::dup(gpu, rights::ALL).ok()) {
+            Some(factory) => wb.handle(dross_rt::protocol::gpu::FACTORY, factory),
+            None => wb,
+        };
+        let mut child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpu connection");
+        // The CPU window server, which a native GPU one starts in its place if it can't use the GPU.
+        if native && let Some(cpu) = b.handle("module/oscar-windowd") {
+            child = child.handle("fallback/oscar-windowd", cpu);
+        }
         let process = if native {
             bootstrap::spawn(image, "oscar-windowd-gpu", child, u64::MAX)
         } else {

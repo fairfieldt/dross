@@ -207,6 +207,14 @@ fn the_list_of_programs_says_how_to_start_each() {
     let recorder = oscar_launcher::app_line("recorder oscar-recorder native 400x300 files,microphone Recorder").unwrap();
     assert_eq!(recorder.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Microphone]);
     assert!(!line.reach.contains(&oscar_launcher::Reach::Microphone));
+    let quake = oscar_launcher::app_line("quake oscar-quake native 960x600 gpu,audio,folder:Quake Quake (classic)").unwrap();
+    assert_eq!(quake.reach, [oscar_launcher::Reach::Gpu, oscar_launcher::Reach::Audio]);
+    assert_eq!(quake.folder.as_deref(), Some("Quake"));
+    assert_eq!(quake.name, "Quake (classic)");
+    assert_eq!(oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap().folder, None);
+    for bad in ["folder:", "folder:..", "folder:.", "folder:a/b", "folder:Quake,folder:Doom", "files,folder:Quake"] {
+        assert!(oscar_launcher::app_line(&format!("quake oscar-quake native 960x600 {bad} Quake")).is_none(), "{bad}");
+    }
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 source,source Six").is_none());
     assert!(oscar_launcher::app_line("six oscar-six native 900x640 linus Six").is_none());
     for bad in [
@@ -248,4 +256,69 @@ fn a_touch_session_gets_a_field_and_rows_a_finger_can_hit() {
     settle(&mut ui, &mut l);
     assert_eq!(menu(&mut ui).h, TOUCH_ROW);
     assert_eq!(shown(&mut ui), "Doom");
+}
+
+#[test]
+fn a_shell_program_gets_the_microphone_only_by_a_button() {
+    use oscar_launcher::{Decision, Permission, Reach, reach_word};
+    use oscar_ui::{Action, BackendEvent, Role};
+    let fonts = || {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            let mut text = TextSystem::new(1 << 20);
+            text.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
+            text
+        };
+    assert_eq!(reach_word("microphone"), Some(Reach::Microphone));
+    assert_eq!(reach_word("files,microphone"), None);
+    assert_eq!(reach_word("-"), None);
+    let open = || {
+        let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        let prompt = Permission::build(&mut ui, &Reach::Microphone, "mic-level").unwrap();
+        ui.frame().unwrap();
+        (ui, prompt)
+    };
+    let decide = |ui: &mut Ui<Headless>, prompt: &Permission| {
+        let now = ui.backend().clock;
+        loop {
+            match ui.wait(now).unwrap() {
+                Event::Timeout => return None,
+                event => {
+                    if let Some(decision) = prompt.handle(&event) {
+                        return Some(decision);
+                    }
+                }
+            }
+        }
+    };
+    let (mut ui, prompt) = open();
+    assert!(ui.find(Role::Label, "A program started from a shell (mic-level) wants to use the microphone.").is_some());
+    // Enter in the window that just appeared grants nothing.
+    press(&mut ui, Key::Enter);
+    assert_eq!(decide(&mut ui, &prompt), None);
+    for (button, decision) in [("Allow Once", Decision::Once), ("Always Allow", Decision::Always), ("Don't Allow", Decision::Deny)] {
+        let (mut ui, prompt) = open();
+        let id = ui.find(Role::Button, button).unwrap().id;
+        ui.invoke(id, Action::Activate);
+        assert_eq!(decide(&mut ui, &prompt), Some(decision));
+    }
+    // From the keyboard: Tab to a button, Space to press it. Escape refuses.
+    for (tabs, decision) in [(1, Decision::Deny), (2, Decision::Once), (3, Decision::Always)] {
+        let (mut ui, prompt) = open();
+        for _ in 0..tabs {
+            press(&mut ui, Key::Tab);
+        }
+        typed(&mut ui, " ");
+        assert_eq!(decide(&mut ui, &prompt), Some(decision), "{tabs} tabs");
+    }
+    let (mut ui, prompt) = open();
+    press(&mut ui, Key::Escape);
+    assert_eq!(decide(&mut ui, &prompt), Some(Decision::Deny));
+    let (mut ui, prompt) = open();
+    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    assert_eq!(decide(&mut ui, &prompt), Some(Decision::Deny));
+    // There is no question to put for a reach a shell can't ask for.
+    let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+    let mut ui = Ui::open(Headless::default(), options).unwrap();
+    assert!(Permission::build(&mut ui, &Reach::Files, "x").is_none());
 }

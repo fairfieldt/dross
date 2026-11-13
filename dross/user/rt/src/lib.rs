@@ -18,6 +18,8 @@ pub use dross_abi::io;
 pub mod owned;
 pub mod pci;
 pub mod protocol;
+pub mod service;
+pub mod shell_grant;
 pub mod sync;
 pub mod sys;
 pub mod thread;

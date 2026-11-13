@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""OS updates on a running dross machine: `ship.py --boot IMAGE` calls ship_boot(). Generic over platforms; the
+platform's boot-update service and its slot backend do the platform part (hallow: DROSSBOOT through apple-ans).
+
+1. Copies IMAGE to the user's files, .dross-boot/update/boot.bin, and checks its SHA-256 there.
+2. Writes .dross-boot/update/pending (the SHA-256, and `trial` for a trial).
+3. Restarts dross. boot-update installs the image early in that start, keeping the current one as previous.bin,
+   and writes .dross-boot/update/result.
+4. Reads the result and, if it installed, restarts once more into the new image.
+The machine's files are at /disk{files-root} on its Unix side; files-root comes from the platform's graph data.
+Usage: ship_boot.py --host root@hallow-dross --platform hallow IMAGE [--trial] [--no-restart]
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+import tomllib
+
+DESKTOP = Path(__file__).resolve().parents[1]
+KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
+
+
+def ssh_argv(host, key, timeout=8):
+    return ['/usr/bin/ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={timeout}',
+            '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', host]
+
+
+def run(host, key, command, timeout=60, check=True):
+    result = subprocess.run(ssh_argv(host, key) + [command], capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode != 0:
+        raise RuntimeError(f'{command!r} on {host}: {result.returncode} {result.stderr.strip()}')
+    return result.stdout
+
+
+def files_root(platform):
+    data = tomllib.loads((DESKTOP / 'oscar/platforms' / f'{platform}.toml').read_text())
+    return '/disk' + data['files-root']
+
+
+def uptime(host, key):
+    try:
+        return float(run(host, key, 'cut -d" " -f1 /proc/uptime', timeout=15).strip())
+    except Exception:
+        return None
+
+
+def restart_and_wait(host, key, log, timeout=300):
+    before = uptime(host, key)
+    subprocess.run(ssh_argv(host, key) + ['reboot'], capture_output=True, timeout=30)
+    log(f'restarting {host}')
+    deadline = time.monotonic() + timeout
+    time.sleep(10)
+    while time.monotonic() < deadline:
+        now = uptime(host, key)
+        if now is not None and (before is None or now < before):
+            log(f'{host} is back, up {now:.0f} s')
+            return now
+        time.sleep(3)
+    raise RuntimeError(f'{host} did not come back within {timeout} s')
+
+
+def ship_boot(host, platform, image, trial=False, restart=True, key=KEY, log=print):
+    image = Path(image)
+    data = image.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    update = files_root(platform) + '/.dross-boot/update'
+    run(host, key, f'mkdir -p {shlex.quote(update)} && rm -f {shlex.quote(update)}/pending {shlex.quote(update)}/result')
+    log(f'copying {image.name} ({len(data) >> 20} MiB, sha256 {sha[:12]}) to {host}:{update}')
+    copy = subprocess.run(['/usr/bin/scp', '-q', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+                           '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
+                           str(image), f'{host}:{update}/boot.bin.part'], capture_output=True, text=True)
+    if copy.returncode != 0:
+        raise RuntimeError('copy failed: ' + copy.stderr.strip())
+    there = run(host, key, f'sha256sum {shlex.quote(update)}/boot.bin.part', timeout=300).split()[0]
+    if there != sha:
+        raise RuntimeError(f'the copy reads back as {there}, not {sha}')
+    run(host, key, f'mv {shlex.quote(update)}/boot.bin.part {shlex.quote(update)}/boot.bin && '
+                   f'echo {sha}{" trial" if trial else ""} > {shlex.quote(update)}/pending && sync')
+    if not restart:
+        log('staged; boot-update installs it at the next start')
+        return None
+    restart_and_wait(host, key, log)
+    result = ''
+    for _ in range(40):
+        result = run(host, key, f'cat {shlex.quote(update)}/result 2>/dev/null', check=False).strip()
+        if result:
+            break
+        time.sleep(3)
+    log('boot-update: ' + (result or 'no result'))
+    if not result.startswith('installed '):
+        raise RuntimeError('the image was not installed; the machine still boots its previous image')
+    restart_and_wait(host, key, log)
+    return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('image', type=Path)
+    p.add_argument('--host', default='root@hallow-dross')
+    p.add_argument('--platform', default='hallow')
+    p.add_argument('--trial', action='store_true')
+    p.add_argument('--no-restart', action='store_true', help='only stage the image')
+    a = p.parse_args()
+    try:
+        ship_boot(a.host, a.platform, a.image, a.trial, not a.no_restart)
+    except Exception as error:
+        sys.exit(f'ship --boot: {error}')
+
+
+if __name__ == '__main__':
+    main()

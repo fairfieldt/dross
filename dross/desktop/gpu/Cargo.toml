@@ -5,8 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [features]
-default = ["honeykrisp"]
-honeykrisp = ["dross-native-vulkan/honeykrisp"]
+# The phone's Turnip linked into the program, until it is a driver module like the others.
 turnip = ["dross-native-vulkan/turnip", "dep:dross-native-turnip", "dep:dross-c-runtime", "dep:qcom-platform"]
 
 [dependencies]
@@ -21,14 +20,13 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 
 [target.'cfg(not(target_os = "dross"))'.dependencies]
 ash = { version = "0.38", features = ["loaded"] }
-[target.'cfg(all(target_os = "dross", not(target_arch = "aarch64")))'.dependencies]
-dross-native-mesa = { path = "../../toolchain/native-mesa" }
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-native-vulkan = { path = "../../toolchain/native-vulkan" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
 
 [target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
-dross-native-vulkan = { path = "../../toolchain/native-vulkan", default-features = false }
 dross-native-turnip = { path = "../../toolchain/native-turnip", optional = true }
 dross-c-runtime = { path = "../../toolchain/c-runtime", optional = true }
 

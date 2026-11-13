@@ -51,10 +51,14 @@ pub enum Reach {
     Audio,
     /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
     Location,
+    /// It may turn the camera on and see its frames, through a connection passed as `camera`.
+    Camera,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `location`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `audio`, `microphone`, `location`, `camera`, `folder:NAME`, any
+/// together, or `-` for nothing. `folder:NAME` is one folder at the root of the user's files, made if missing, passed alone as
+/// `files`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -62,16 +66,36 @@ pub struct AppLine {
     pub native: bool,
     pub size: (u32, u32),
     pub reach: Vec<Reach>,
+    /// `folder:NAME`'s NAME.
+    pub folder: Option<String>,
     pub name: String,
 }
 
-/// What a line says a program reaches. A word that isn't known, or one said twice, makes it not a line.
-fn reach(word: &str) -> Option<Vec<Reach>> {
+/// A folder name `folder:` takes: one path component, of letters, digits, `.`, `_` and `-`.
+pub fn folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What a line says a program reaches, and its folder. A word that isn't known, or one said twice, makes it not a line;
+/// so does a folder with `files`, which already holds it.
+fn reach(word: &str) -> Option<(Vec<Reach>, Option<String>)> {
     if word == "-" {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let mut reach = Vec::new();
+    let mut folder = None;
     for name in word.split(',') {
+        if let Some(named) = name.strip_prefix("folder:") {
+            if folder.is_some() || !folder_name(named) {
+                return None;
+            }
+            folder = Some(String::from(named));
+            continue;
+        }
         let one = match name {
             "files" => Reach::Files,
             "source" => Reach::Source,
@@ -90,7 +114,61 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
         }
         reach.push(one);
     }
-    Some(reach)
+    if folder.is_some() && reach.contains(&Reach::Files) {
+        return None;
+    }
+    Some((reach, folder))
+}
+
+/// One reach word, as a program started from a shell names what it asks for.
+pub fn reach_word(word: &str) -> Option<Reach> {
+    reach(word).filter(|(reach, folder)| reach.len() == 1 && folder.is_none()).map(|(mut reach, _)| reach.remove(0))
+}
+
+/// What the user says to a program asking for a reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Deny,
+    Once,
+    Always,
+}
+
+pub const PERMISSION_WIDTH: u32 = 420;
+pub const PERMISSION_HEIGHT: u32 = 120;
+
+/// The question a program started from a shell puts to the user. No button is the default: Enter in a
+/// window that just appeared must not grant anything. Escape and the close box refuse.
+pub struct Permission {
+    deny: oscar_ui::Id<oscar_ui::widgets::Button>,
+    once: oscar_ui::Id<oscar_ui::widgets::Button>,
+    always: oscar_ui::Id<oscar_ui::widgets::Button>,
+}
+impl Permission {
+    /// `command` is what the program calls itself. None for a reach the user can't be asked about.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, reach: &Reach, command: &str) -> Option<Self> {
+        use oscar_ui::widgets::{Button, Column, Label, Row};
+        let message = match reach {
+            Reach::Microphone => m::permission_microphone(command),
+            _ => return None,
+        };
+        let root = ui.root();
+        let page = ui.add(root, Column::new().padding(12).gap(12));
+        ui.add(page, Label::new(message));
+        let row = ui.add(page, Row::new().gap(8).at_end());
+        let deny = ui.add(row, Button::new(m::dont_allow()).cancel());
+        let once = ui.add(row, Button::new(m::allow_once()));
+        let always = ui.add(row, Button::new(m::allow_always()));
+        Some(Self { deny, once, always })
+    }
+    pub fn handle(&self, event: &Event) -> Option<Decision> {
+        match *event {
+            Event::Activated(id) if id == self.once => Some(Decision::Once),
+            Event::Activated(id) if id == self.always => Some(Decision::Always),
+            Event::Activated(id) if id == self.deny => Some(Decision::Deny),
+            Event::CloseRequested => Some(Decision::Deny),
+            _ => None,
+        }
+    }
 }
 
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
@@ -105,7 +183,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
     };
     let (width, height) = words.next()?.split_once('x')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    let reach = reach(words.next()?)?;
+    let (reach, folder) = reach(words.next()?)?;
     let name: Vec<&str> = words.collect();
     (!name.is_empty()).then(|| AppLine {
         command: String::from(command),
@@ -113,6 +191,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
         native,
         size,
         reach,
+        folder,
         name: name.join(" "),
     })
 }

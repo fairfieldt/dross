@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""The one app catalog: it is consistent, every platform builder takes its apps from it, and the image check catches an
+image that differs from it. Source-only; builds nothing."""
+import ast
+import copy
+import io
+import re
+import struct
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import app_catalog
+
+DROSS = app_catalog.DROSS
+# Every builder that makes a desktop image, and the shared tools they use.
+BUILDERS = ['deck/build-desktop.py', 'desktop/tools/build-mac-desktop.py', 'rv64/build-desktop.py', 'aarch64/build-desktop.py',
+            'aarch64/apple/desktop.py', 'desktop/tools/package_apps.py', 'desktop/tools/ship.py']
+
+
+def bundle(modules):
+    """A DROSSBND bundle inside a fake EFI, as deck/build.py packages one."""
+    data = io.BytesIO()
+    data.write(b'MZ fixture loader' + b'\0' * 15 + b'DROSSBND')
+    for name, content in modules.items():
+        data.write(struct.pack('<H', len(name)) + name.encode() + struct.pack('<Q', len(content)) + content)
+    data.write(struct.pack('<H', 0) + b'trailing loader bytes')
+    return data.getvalue()
+
+
+def image(name, inputs=(), launcher='native oscar-launcher @launch=windowd @module/apps.conf=apps'):
+    shipped = app_catalog.platform(name, inputs)
+    modules = {program: b'\x7fELF fixture' for program in shipped.programs}
+    modules.update({module: path.read_bytes() for module, path in shipped.grant_files.items()})
+    modules.update({'oscar-launcher': b'\x7fELF launcher', 'apps.conf': app_catalog.apps_conf(name, inputs),
+                    'init.conf': f'{launcher} %start=terminal\n'.encode()})
+    return modules
+
+
+class Catalog(unittest.TestCase):
+    def test_it_loads_and_validates(self):
+        catalog = app_catalog.load()
+        self.assertGreaterEqual(len(catalog['apps']), 13)
+        self.assertEqual(set(catalog['platforms']), {'deck', 'indite', 'five', 'aarch64', 'hallow', 'phone'})
+
+    def test_every_xtask_desktop_is_a_catalog_platform(self):
+        source = (DROSS / 'xtask/src/main.rs').read_text()
+        body = source[source.index('fn desktop_image'):]
+        body = body[:body.index('\n}\n')]
+        named = set(re.findall(r'"([a-z0-9-]+)"', body.split('match o.platform')[1])) - {'--check', '--full-check', '--bench', '--s3-cycles'}
+        platforms = app_catalog.load()['platforms']
+        self.assertEqual(named, {name for name, spec in platforms.items() if not spec.get('image')})
+        for name, spec in platforms.items():
+            if spec.get('image'):
+                self.assertTrue((DROSS / spec['builder']).is_file())
+
+    def test_every_platform_ships_every_app_or_says_why(self):
+        catalog = app_catalog.load()
+        for name in catalog['platforms']:
+            shipped = app_catalog.platform(name)
+            ids = {entry.id for entry in shipped.entries}
+            self.assertEqual(ids | set(shipped.excluded), set(catalog['apps']), name)
+            self.assertFalse(ids & set(shipped.excluded))
+            for app, reason in shipped.excluded.items():
+                self.assertGreater(len(reason), 20, (name, app))
+
+    def test_every_shipped_program_has_one_recipe_per_architecture(self):
+        for name in app_catalog.load()['platforms']:
+            shipped = app_catalog.platform(name, {'browser', 'agx'})
+            for program in shipped.programs:
+                step = app_catalog.recipe(program, shipped.arch)
+                if step is None:
+                    self.assertEqual(program, 'oscar-browser-window')
+                    continue
+                self.assertTrue(step.output.is_relative_to(DROSS), program)
+                if step.command[0] == 'sh' or step.command[0] == sys.executable:
+                    self.assertTrue((DROSS / step.command[1]).is_file(), step.command)
+
+    def test_one_source_and_feature_set_per_program(self):
+        # Architectures differ only in target and toolchain, never in what is built.
+        for program in app_catalog.NATIVE_CARGO | app_catalog.LINUX_CARGO:
+            built = set()
+            for arch in app_catalog.ARCHES:
+                command = app_catalog.recipe(program, arch).command
+                target = command.index('--target')
+                built.add(tuple(word for i, word in enumerate(command[target + 2:])))
+            self.assertEqual(len(built), 1, program)
+
+    def test_launcher_lists_parse(self):
+        for name in app_catalog.load()['platforms']:
+            for row in app_catalog.entries(app_catalog.apps_conf(name, {'browser'})):
+                self.assertGreaterEqual(len(row), 6, row)
+                self.assertIn(row[2], ('native', 'linux'))
+                self.assertRegex(row[3], r'^\d+x\d+$')
+                self.assertTrue(row[4] == '-' or {w.split(':')[0] for w in row[4].split(',')} <= set(app_catalog.REACH), row)
+            self.assertNotIn(' oscar-tray ', app_catalog.apps_conf(name).decode())
+
+    def test_quake_is_one_engine_with_recorded_stand_ins(self):
+        for name in app_catalog.load()['platforms']:
+            shipped = app_catalog.platform(name)
+            quake = next((entry for entry in shipped.entries if entry.id == 'quake'), None)
+            if quake is None:
+                self.assertIn('quake', shipped.excluded)
+            elif quake.program != 'oscar-quake':
+                self.assertEqual(quake.substitute_for, 'oscar-quake')
+                self.assertIn('quake', shipped.substitutes)
+
+    def test_apps_md_shows_the_catalog(self):
+        self.assertIn(app_catalog.table(), (DROSS / 'desktop/APPS.md').read_text())
+
+    def test_hallow_quake_is_native_with_the_agx_owner(self):
+        line = [r for r in app_catalog.entries(app_catalog.apps_conf('hallow', {'agx'})) if r[0] == 'quake']
+        self.assertEqual(line, [['quake', 'oscar-quake', 'native', '960x600', 'gpu,audio,folder:Quake', 'Quake']])
+        shipped = app_catalog.platform('hallow', {'agx'})
+        self.assertIn('oscar-quake', shipped.programs)
+        self.assertNotIn('oscar-quakegl', shipped.programs)
+        modules = image('hallow', {'agx'})
+        modules['apple-agxd'] = b'\x7fELF'
+        self.assertEqual(app_catalog.check('hallow', modules), [])
+        # With the AGX owner, QuakeGL is no longer allowed in its place.
+        modules['apps.conf'] = app_catalog.apps_conf('hallow')
+        self.assertTrue(app_catalog.check('hallow', modules))
+
+    def test_browser_ships_with_its_input(self):
+        self.assertNotIn('browser', [e.id for e in app_catalog.platform('hallow').entries])
+        self.assertIn('browser', [e.id for e in app_catalog.platform('hallow', {'browser'}).entries])
+        self.assertNotIn('browser', [e.id for e in app_catalog.platform('deck', {'browser'}).entries])
+
+
+class Validation(unittest.TestCase):
+    def mutate(self, change):
+        catalog = copy.deepcopy(app_catalog.load())
+        change(catalog)
+        return app_catalog.validate(catalog)
+
+    def test_valid(self):
+        self.assertEqual(self.mutate(lambda c: None), [])
+
+    def test_exception_needs_a_reason(self):
+        def change(c):
+            c['platforms']['five']['exceptions']['tray']['reason'] = ''
+        self.assertTrue(any('needs a reason' in p for p in self.mutate(change)))
+
+    def test_missing_capability_needs_an_exception(self):
+        def change(c):
+            del c['platforms']['aarch64']['exceptions']['quake']
+        self.assertTrue(any('quake needs vulkan' in p for p in self.mutate(change)))
+
+    def test_unknown_names(self):
+        for change in [lambda c: c['apps']['doom'].update(needs=['smell']),
+                       lambda c: c['apps']['doom'].update(reach=['teleport']),
+                       lambda c: c['platforms']['deck']['exceptions'].update(nothing={'reason': 'x' * 30}),
+                       lambda c: c['platforms']['five']['exceptions']['quake'].update(substitute='oscar-nothing'),
+                       lambda c: c['apps']['doom']['on'] if False else c['apps']['doom'].update(on={'x86_64': {'size': '1x1'}})]:
+            self.assertTrue(self.mutate(change))
+
+
+class NoBuilderKeepsItsOwnList(unittest.TestCase):
+    def test_builders_use_the_catalog(self):
+        programs = {spec['program'] for spec in app_catalog.load()['apps'].values()} | {'six-run', 'oscar-terminal'}
+        for builder in BUILDERS:
+            text = (DROSS / builder).read_text()
+            # Reading a list kept in the repository, rather than generating one.
+            self.assertIsNone(re.search(r"desktop/oscar/apps\.conf|/ 'oscar/apps\.conf'", text), builder)
+            if builder != 'desktop/tools/build-mac-desktop.py':
+                self.assertIn('app_catalog', text, builder)
+            # A list, tuple, set or dict naming several apps is an app list of its own.
+            for node in ast.walk(ast.parse(text)):
+                if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                    items = node.keys if isinstance(node, ast.Dict) else node.elts
+                    named = {item.value for item in items if isinstance(item, ast.Constant) and item.value in programs}
+                    self.assertLess(len(named), 3, f'{builder}:{node.lineno} lists apps: {sorted(named)}')
+
+    def test_no_hand_kept_launcher_list(self):
+        self.assertFalse((DROSS / 'desktop/oscar/apps.conf').exists())
+
+    def test_ship_tables_by_architecture(self):
+        table, unbuilt = app_catalog.ship_programs('aarch64')
+        self.assertIn('oscar-gps', table)
+        self.assertIn('--bin', table['oscar-webb3'][0])
+        self.assertIn('aarch64-unknown-none', table['oscar-webb3'][0])
+        self.assertIn('oscar-python', unbuilt)
+        self.assertNotIn('oscar-quake', table)
+        x86, _ = app_catalog.ship_programs('x86_64')
+        self.assertIn('oscar-quake', x86)
+        self.assertNotIn('oscar-quakegl', x86)
+
+    def test_phone_images_carry_native_apps_and_the_list(self):
+        import ship
+        listed, recipes, grants, environment = ship.image_apps('aarch64')
+        self.assertEqual(listed, [e.program for e in app_catalog.platform('phone').entries if e.listed])
+        self.assertIn('oscar-gps', listed)
+        self.assertNotIn('six-run', recipes)  # Six's Linux helper: the phone has no Linux root
+        self.assertEqual(grants['apps.conf'][1], 'apps')
+        self.assertEqual(grants['apps.conf'][0].read_bytes(), app_catalog.apps_conf('phone'))
+        self.assertIn('CC_aarch64_unknown_none', environment)
+
+    def test_linux_apps_need_linux(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        del catalog['platforms']['phone']['exceptions']['doom']
+        self.assertTrue(any('doom needs linux' in p for p in app_catalog.validate(catalog)))
+
+    def test_ship_table_builds_before_it_takes(self):
+        import ship
+        names = list(ship.PROGRAMS)
+        self.assertLess(names.index('oscar-quake-wgpu'), names.index('oscar-quake-session'))
+        built = [n for n, (recipe, _) in ship.PROGRAMS.items() if recipe is not None]
+        self.assertEqual(names[:len(built)], built)
+
+    def test_ship_table_is_the_catalog(self):
+        import ship
+        # Besides the apps, the machine's Vulkan driver module (toolchain/driver-module).
+        apps = {name for name in ship.PROGRAMS if not name.startswith('vulkan-')}
+        self.assertEqual(apps, app_catalog.platform('indite').programs - {'oscar-browser-window'})
+
+
+# What may still read data outside the file service. Remove a name when its app moves; never add one.
+# Rag came in with its CA roots granted as webb3's are, and goes with them.
+TRANSITIONAL = {'scrawl', 'webb3', 'lichess', 'rag', 'browser', 'doom', 'quake', 'quake-wgpu', 'fonts'}
+
+
+class Data(unittest.TestCase):
+    def test_transitional_only_shrinks(self):
+        self.assertLessEqual(set(app_catalog.load().get('transitional', {})), TRANSITIONAL)
+
+    def test_memory_grants_must_be_transitional(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['notepad']['grants'] = {'x': {'module': 'webb3-ca', 'file': 'desktop/webb3/ca/roots.pem'}}
+        self.assertTrue(any('transitional' in p for p in app_catalog.validate(catalog)))
+
+    def test_data_goes_to_the_apps_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            quake = Path(directory) / 'player/id1'
+            quake.mkdir(parents=True)
+            (quake / 'pak0.pak').write_bytes(b'PACK')
+            files = Path(directory) / 'home'
+            catalog = copy.deepcopy(app_catalog.load())
+            catalog['apps']['doom']['data']['from'] = 'desktop/tools/app_catalog.py'
+            written = app_catalog.install_data('aarch64', files, {'quake-data': quake}, catalog)
+            self.assertEqual((files / 'Quake/id1/pak0.pak').read_bytes(), b'PACK')
+            self.assertIn('Quake/id1/pak0.pak', written)
+            self.assertTrue((files / 'Doom/freedoom1.wad').is_file())
+            # Without the player's data, Quake's folder is left for them to fill.
+            other = Path(directory) / 'other'
+            app_catalog.install_data('aarch64', other, {}, catalog)
+            self.assertFalse((other / 'Quake').exists())
+
+    def test_folder_reach_names_the_data_folder(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['quake']['reach'] = ['audio', 'folder']
+        self.assertEqual(app_catalog.validate(catalog), [])
+        line = app_catalog.apps_conf('deck', catalog=catalog).decode()
+        self.assertIn('quake oscar-quake linux 960x600 audio,folder:Quake Quake\n', line)
+        catalog['apps']['quake']['reach'] = ['files', 'folder']
+        self.assertTrue(app_catalog.validate(catalog))
+
+    def test_bad_data(self):
+        catalog = copy.deepcopy(app_catalog.load())
+        catalog['apps']['quake']['data'] = {'folder': 'quake', 'from': 'quake-data', 'into': '../x'}
+        self.assertTrue(any('data is' in p for p in app_catalog.validate(catalog)))
+
+
+class Grants(unittest.TestCase):
+    def test_grants_follow_the_apps(self):
+        aarch64 = app_catalog.platform('aarch64')
+        self.assertIn('@module/webb3-ca=grant/oscar-webb3/ca', aarch64.launcher_grants())
+        self.assertIn('@module/en-words.txt=grant/oscar-scrawl/file/en-words.txt', aarch64.launcher_grants())
+        self.assertIn('@/usr/share/dross/apps/lichess-ca=grant/oscar-lichess/ca',
+                      app_catalog.platform('deck').launcher_grants('@/usr/share/dross/apps/'))
+        self.assertIn(b'grant webb3-ca grant/oscar-webb3/ca\n', app_catalog.platform('five').launcher_conf())
+
+    def test_missing_grant_file(self):
+        modules = image('aarch64')
+        del modules['webb3-ca']
+        self.assertIn("missing oscar-webb3's grant ca (webb3-ca)", app_catalog.check('aarch64', modules))
+
+    def test_grant_from_the_root(self):
+        modules = image('deck')
+        data = modules.pop('lichess-ca')
+        root = io.BytesIO()
+        with tarfile.open(fileobj=root, mode='w') as tar:
+            info = tarfile.TarInfo('usr/share/dross/apps/lichess-ca')
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        modules['rootfs.tar'] = root.getvalue()
+        self.assertEqual(app_catalog.check('deck', modules), [])
+
+
+class LogCheck(unittest.TestCase):
+    def test_listed_apps(self):
+        want = ' '.join(row[0] for row in app_catalog.entries(app_catalog.apps_conf('aarch64')))
+        self.assertEqual(app_catalog.check_log('aarch64', f'x\r\nlauncher: lists {want}\r\n'), [])
+        self.assertTrue(app_catalog.check_log('aarch64', 'launcher: lists terminal notepad\n'))
+        self.assertTrue(app_catalog.check_log('aarch64', 'no launcher here\n'))
+
+    def test_gpu_apps_hidden_without_a_gpu(self):
+        rows = [row[0] for row in app_catalog.entries(app_catalog.apps_conf('deck'))]
+        shown = ' '.join(r for r in rows if r != 'quake-wgpu')
+        self.assertEqual(app_catalog.check_log('deck', f'launcher: lists {shown}\nlauncher: hides quake-wgpu (no GPU)\n'), [])
+        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {shown}\n'))
+        no_doom = ' '.join(r for r in rows if r != 'doom')
+        self.assertTrue(app_catalog.check_log('deck', f'launcher: lists {no_doom}\nlauncher: hides doom (no GPU)\n'))
+
+
+class ImageCheck(unittest.TestCase):
+    def test_every_platform_passes_with_exactly_its_apps(self):
+        for name in app_catalog.load()['platforms']:
+            self.assertEqual(app_catalog.check(name, image(name)), [], name)
+        self.assertEqual(app_catalog.check('hallow', image('hallow', {'browser'})), [])
+
+    def test_missing_app(self):
+        modules = image('deck')
+        del modules['oscar-lichess']
+        self.assertIn('missing program oscar-lichess', app_catalog.check('deck', modules))
+
+    def test_list_without_an_app(self):
+        modules = image('aarch64')
+        modules['apps.conf'] = b''.join(line + b'\n' for line in modules['apps.conf'].splitlines() if not line.startswith(b'doom '))
+        problems = app_catalog.check('aarch64', modules)
+        self.assertTrue(any(p.startswith('apps.conf lacks: doom') for p in problems), problems)
+
+    def test_app_not_in_the_catalog(self):
+        modules = image('five')
+        modules['apps.conf'] += b'wgpudraw oscar-wgpudraw native 480x320 gpu 3D\n'
+        problems = app_catalog.check('five', modules)
+        self.assertTrue(any('does not ship here: wgpudraw' in p for p in problems), problems)
+
+    def test_app_the_platform_leaves_out(self):
+        modules = image('aarch64')
+        modules['oscar-quake-session'] = b'\x7fELF'
+        self.assertIn('carries oscar-quake-session, which the catalog leaves out of aarch64', app_catalog.check('aarch64', modules))
+
+    def test_launcher_must_use_the_list(self):
+        modules = image('hallow', launcher='native oscar-launcher @launch=windowd')
+        self.assertIn('the launcher is not given apps.conf as `apps`', app_catalog.check('hallow', modules))
+        modules = image('hallow')
+        del modules['apps.conf']
+        self.assertTrue(app_catalog.check('hallow', modules))
+
+    def test_reads_x86_and_rv_bundles(self):
+        modules = image('deck')
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'DROSS.EFI').write_bytes(bundle(modules))
+            self.assertEqual(app_catalog.image_entries(directory), modules)
+            self.assertEqual(app_catalog.check('deck', app_catalog.image_entries(directory)), [])
+        sys.path.insert(0, str(DROSS / 'rv64'))
+        from pack import pack
+        modules = image('five')
+        with tempfile.TemporaryDirectory() as directory:
+            files = []
+            for name, content in modules.items():
+                (Path(directory) / name).write_bytes(content)
+                files.append((name, Path(directory) / name))
+            pack(Path(directory) / 'desktop.bundle', files, include_entropy=False)
+            self.assertEqual(app_catalog.check('five', app_catalog.image_entries(directory)), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

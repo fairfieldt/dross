@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod icons;
 pub mod model;
 pub mod panel;
+pub mod microphone;
 pub mod settings;
 pub mod volume;
 

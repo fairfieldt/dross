@@ -30,13 +30,70 @@ pub fn connect(channel: Handle) -> Result<Handle, Error> {
     }
 }
 
-/// `child` with a connection of its own, as `gpu`, to each gpud that `parent` names `gpu`, in the same order.
-pub fn connections(parent: &Bootstrap, mut child: Builder) -> Result<Builder, Error> {
-    let fresh = connection_handles(parent, connect, |handle| { let _ = sys::close(handle); })?;
-    for handle in fresh {
+/// The bootstrap name of a channel to the GPU service's factory, which a parent may give a child (a compositor)
+/// so its driver can connect again if the service restarts. Not passed on by [`connections`].
+pub const FACTORY: &str = "gpu-factory";
+/// The bootstrap name of the Vulkan driver module a program is granted (toolchain/driver-module).
+pub const VULKAN_DRIVER: &str = "vulkan-driver";
+/// What a child gets of its parent's driver module: it can map and run it, and pass it on, never write it.
+pub const DRIVER_RIGHTS: u32 = crate::abi::rights::READ | crate::abi::rights::EXECUTE | crate::abi::rights::MAP
+    | crate::abi::rights::DUPLICATE | crate::abi::rights::TRANSFER;
+
+/// `child` with a connection of its own, as `gpu`, to each gpud that `parent` names `gpu`, in the same order,
+/// and the parent's `vulkan-driver` module, without write access.
+pub fn connections(parent: &Bootstrap, child: Builder) -> Result<Builder, Error> {
+    let close = |handle| { let _ = sys::close(handle); };
+    let drivers = driver_handles(parent, |h| sys::dup(h, DRIVER_RIGHTS), close)?;
+    let mut child = match renderers(parent, child) {
+        Ok(child) => child,
+        Err(error) => {
+            for handle in drivers { close(handle); }
+            return Err(error);
+        }
+    };
+    for handle in drivers {
+        child = child.handle(VULKAN_DRIVER, handle);
+    }
+    Ok(child)
+}
+
+/// [`connections`] without the driver module, for a parent that chooses the child's driver itself.
+pub fn renderers(parent: &Bootstrap, mut child: Builder) -> Result<Builder, Error> {
+    let close = |handle| { let _ = sys::close(handle); };
+    for handle in connection_handles(parent, connect, close)? {
         child = child.handle("gpu", handle);
     }
     Ok(child)
+}
+
+/// For a parent that mints its child's renderer itself with [`connect`]: a copy of its `vulkan-driver` module for
+/// the child, without write access, or none if it has none. The caller owns it until the child's bootstrap is sent.
+pub fn driver(parent: &Bootstrap) -> Result<Option<Handle>, Error> {
+    let close = |handle| { let _ = sys::close(handle); };
+    let mut drivers = driver_handles(parent, |h| sys::dup(h, DRIVER_RIGHTS), close)?;
+    if drivers.len() > 1 {
+        for handle in drivers { close(handle); }
+        return Err(Error::InvalidArgs);
+    }
+    Ok(drivers.pop())
+}
+
+fn driver_handles(
+    parent: &Bootstrap,
+    mut dup: impl FnMut(Handle) -> Result<Handle, Error>,
+    mut close: impl FnMut(Handle),
+) -> Result<Vec<Handle>, Error> {
+    let mut fresh = Vec::new();
+    for (_, handle) in parent.handles.iter().filter(|(name, _)| name == VULKAN_DRIVER) {
+        match dup(*handle) {
+            Ok(handle) => fresh.push(handle),
+            Err(error) => {
+                for handle in fresh { close(handle); }
+                return Err(error);
+            }
+        }
+    }
+    Ok(fresh)
 }
 
 fn connection_handles(
@@ -81,6 +138,21 @@ mod tests {
         }, |handle| closed.borrow_mut().push(handle));
         assert_eq!(result, Err(Error::PeerClosed));
         assert_eq!(*closed.borrow(), vec![Handle(100)]);
+    }
+
+    #[test]
+    fn driver_modules_pass_on_and_close_on_failure() {
+        let mut parent = parent();
+        parent.handles.push((String::from(VULKAN_DRIVER), Handle(20)));
+        assert_eq!(driver_handles(&parent, |h| Ok(Handle(h.0 + 100)), |_| panic!()), Ok(vec![Handle(120)]));
+        assert_eq!(driver_handles(&Bootstrap { handles: Vec::new(), values: Vec::new() },
+                                  |_| panic!(), |_| panic!()), Ok(vec![]));
+        parent.handles.push((String::from(VULKAN_DRIVER), Handle(21)));
+        let closed = RefCell::new(Vec::new());
+        let result = driver_handles(&parent, |h| if h == Handle(20) { Ok(Handle(120)) } else { Err(Error::AccessDenied) },
+                                    |h| closed.borrow_mut().push(h));
+        assert_eq!(result, Err(Error::AccessDenied));
+        assert_eq!(*closed.borrow(), vec![Handle(120)]);
     }
 
     #[test]

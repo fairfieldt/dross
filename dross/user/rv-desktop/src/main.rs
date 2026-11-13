@@ -1245,12 +1245,19 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         seed = seed.value(key, value);
     }
     seed=seed.value("gpu-backend","gles").value("gpu-hardware",if gpu{"1"}else{"0"});
-    // Settings also needs trusted TLS and time when no device key was bundled.
-    if let Some(ca) = b.handle("module/webb3-ca") {
-        seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
-    }
-    if let Some(ca) = b.handle("module/lichess-ca") {
-        seed = seed.handle("grant/oscar-lichess/ca", sys::dup(ca, delegated).unwrap());
+    // What each app is granted, and the launcher values apps need, from the app catalog
+    // (desktop/oscar/catalog.toml): `grant MODULE NAME` and `value KEY VALUE` lines.
+    if let Some(grants) = b.handle("module/launcher-grants") {
+        for line in module_text(grants).lines() {
+            match line.split_whitespace().collect::<vec::Vec<_>>().as_slice() {
+                ["grant", module, name] => match b.handle(&format!("module/{module}")) {
+                    Some(handle) => seed = seed.handle(name, sys::dup(handle, delegated).unwrap()),
+                    None => println!("rv-desktop: no module {module} for {name}"),
+                },
+                ["value", key, value] => seed = seed.value(key, value),
+                _ => {}
+            }
+        }
     }
     // An optional bundled device key chooses the initial server.
     if let Some(key) = b.handle("module/webb3-key") {
@@ -1263,8 +1270,6 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
-        } else if name == "module/en-words.txt" {
-            seed = seed.handle("grant/oscar-scrawl/file/en-words.txt", sys::dup(*handle, delegated).unwrap());
         } else if (name.starts_with("module/oscar-") && name != "module/oscar-launcher") || name == "module/six-run" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
         }

@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import time
 from elf import check
@@ -98,9 +99,11 @@ if not guest_session: session_image = native/'oscar-quake-session'
 modules = [(name,native/name) for name in ['oscar-session','oscar-windowd','fsd']]
 modules += [('oscar-quake-wgpu',a.game),('oscar-wgpu-service',a.service)]
 if a.launcher:
+    sys.path.insert(0,str(DROSS/'desktop/tools'));import app_catalog
+    apps=vm/'apps.conf';apps.write_bytes(app_catalog.apps_conf('deck'))
     modules += [(name,native/name) for name in ['oscar-launcher','dross-quake-launcher-fixture']]
     modules += [('oscar-quake-session',session_image)]
-    modules += [('oscar-quakeserver',a.server),('unix-netd',a.netd),('apps.conf',DROSS/'desktop/oscar/apps.conf')]
+    modules += [('oscar-quakeserver',a.server),('unix-netd',a.netd),('apps.conf',apps)]
     modules += [(name,DROSS/'desktop/fonts'/name) for name in ['NotoSans-Regular.ttf','NotoSansMono-Regular.ttf']]
 run(['python3',DROSS/'stage-image.py','--out',vm,'--init-conf',conf,'--rootfs',vm/'empty.tar','--features','unix','--omit-module','selftest',*[f'--module={name}={file}' for name,file in modules]],'stage')
 spec = importlib.util.spec_from_file_location('quake_ui_qemu',DROSS/'desktop/ui-native/test-qemu.py')

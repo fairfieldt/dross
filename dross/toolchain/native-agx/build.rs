@@ -27,15 +27,17 @@ fn main() {
     let mapping = here.join("../native-gpu/symbols.map");
     let objcopy = "/opt/homebrew/opt/llvm@20/bin/llvm-objcopy";
     let mut objects = Vec::new();
-    for name in ["compat.c", "uapi.c"] {
-        let source = here.join(name);
-        let object = out.join(name).with_extension("o");
+    for source in [here.join("compat.c"), here.join("uapi.c"), here.join("../native-gpu/files.c")] {
+        let name = source.file_name().unwrap().to_str().unwrap().to_owned();
+        let object = out.join(&name).with_extension("o");
         let status = Command::new(&compiler)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .args([
                 "--dross-arch=aarch64",
                 "-O2",
                 "-fno-lto",
+                // Also linked into the Honeykrisp driver module.
+                "-fPIC",
                 "-D_GNU_SOURCE",
                 "-Wall",
                 "-Wextra",

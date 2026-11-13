@@ -82,7 +82,7 @@ impl Connection {
     pub fn create_hardware_adapter(&self) -> Result<Adapter, Error> {
         #[cfg(target_arch = "aarch64")]
         {
-            dross_native_honeykrisp::device().ok_or(Error::NoAdapterFound)?;
+            dross_native_gl::device().ok_or(Error::NoAdapterFound)?;
             Ok(Adapter {
                 api: self.api,
                 kind: AdapterKind::ZinkHoneykrisp,
@@ -337,7 +337,7 @@ impl Device {
             AdapterKind::Software => NativeContext::software(api, 1, 1),
             #[cfg(target_arch = "aarch64")]
             AdapterKind::ZinkHoneykrisp => {
-                let device = dross_native_honeykrisp::device().ok_or(Error::NoAdapterFound)?;
+                let device = dross_native_gl::device().ok_or(Error::NoAdapterFound)?;
                 NativeContext::hardware(device, dross_native_gl::Driver::ZinkHoneykrisp, api, 1, 1)
             }
         }

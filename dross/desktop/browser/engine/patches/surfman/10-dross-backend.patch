@@ -3,13 +3,10 @@
 @@ -69 +69 @@
 -[dependencies.libc]
 +[target.'cfg(not(target_os = "dross"))'.dependencies.libc]
-@@ -231,0 +232,6 @@
+@@ -231,0 +232,3 @@
 +
 +[target.'cfg(target_os = "dross")'.dependencies.dross-native-gl]
 +path = "../../../../../toolchain/native-gl"
-+
-+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies.dross-native-honeykrisp]
-+path = "../../../../../toolchain/native-honeykrisp"
 --- a/build.rs
 +++ b/build.rs
 @@ -12,0 +13 @@

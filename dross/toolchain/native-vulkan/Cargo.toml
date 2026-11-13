@@ -7,19 +7,20 @@ license = "GPL-2.0-or-later"
 [workspace]
 
 [features]
-default = ["honeykrisp"]
-honeykrisp = ["dep:dross-native-honeykrisp"]
+# The phone's Turnip, linked into the program, until it is a module like the others.
 turnip = ["dep:dross-native-turnip", "dep:dross-c-runtime"]
 
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
 dross-rt = { path = "../../user/rt", default-features = false }
 
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-driver-module = { path = "../driver-module" }
+dross-host = { path = "../host" }
+
 [target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
-dross-native-honeykrisp = { path = "../native-honeykrisp", optional = true }
 dross-native-turnip = { path = "../native-turnip", optional = true }
 dross-c-runtime = { path = "../c-runtime", optional = true }
-dross-host = { path = "../host" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

@@ -24,7 +24,7 @@ DROSS = Path(__file__).resolve().parents[3]
 IMPLICIT_HANDLES = 3
 # A `%name=$value` takes a platform value at boot; assume this many bytes for the message-size estimate.
 PLATFORM_VALUE_BYTES = 128
-LAUNCH = ('start', 'native', 'check', 'native-check')
+LAUNCH = ('start', 'native', 'check', 'native-check', 'service')
 
 
 def limits():
@@ -185,6 +185,52 @@ def check(text, name='init.conf', move_only=None):
                     errors.append(f'{name}:{n}: broker {key} names {len(rules)} services; a view holds {lim["MAX_VIEW_NAMES"]}')
                 if encoded > lim['MAX_VALUE_BYTES']:
                     errors.append(f'{name}:{n}: broker {key} encodes to {encoded} bytes; a seed value holds {lim["MAX_VALUE_BYTES"]}')
+    errors += shipped_order(lines, ends, name)
+    return errors
+
+
+def shipped_order(lines, ends, name):
+    """A `service` line whose `%shipped` build is on a disk must come after that disk is ready, so a build shipped
+    there runs from the first start (service.rs). /tmp (the default, /tmp/services) is never on a disk."""
+    errors = []
+    mounts = {w[1]: w[2].rstrip('/') or '/' for _, w in lines if w[0] == 'mount' and len(w) == 3}
+    roots = [n for n, w in lines if w[0] == 'root' and len(w) >= 3]
+
+    def ready(source):
+        """The line of the first `require`/`wait` on a channel the server holding `@SOURCE=` was given, after it."""
+        for n, w in lines:
+            if w[0] in LAUNCH and any(k == source for k, _ in _pairs(w, '@')):
+                signals = {k.lstrip('+') for k, _ in _pairs(w, '@')} & ends.keys()
+                return n, next((m for m, v in lines if m > n and v[0] in ('require', 'wait') and len(v) > 1
+                                and v[1] in signals), None)
+        return None, None
+
+    for n, w in lines:
+        if w[0] != 'service':
+            continue
+        path = dict(_pairs(w[2:], '%')).get('shipped')
+        if not path or path == '/tmp' or path.startswith('/tmp/'):
+            continue
+        under = [m for m, at in mounts.items() if at == '/' or path == at or path.startswith(at + '/')]
+        # A path on no mount is on the root, or behind a link onto a mounted disk, which this can't tell apart:
+        # then every disk must be ready first.
+        needed = [max(under, key=lambda m: len(mounts[m]))] if under else list(mounts)
+        for mount in needed:
+            server, signal = ready(mount)
+            where = f'the disk mounted at {mounts[mount]} (`mount {mount}`)'
+            if server is None:
+                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, which no line serves')
+            elif signal is None:
+                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, but nothing waits for '
+                              f'its server (line {server}) to be ready')
+            elif n < signal:
+                errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} may be on {where}, ready at line '
+                              f'{signal}: move the service line after it, or init starts the built-in and swaps')
+        if not under:
+            for root in roots:
+                if n < root:
+                    errors.append(f'{name}:{n}: service {w[1]}: %shipped={path} is on the root, which moves to disk at '
+                                  f'line {root}: move the service line after it')
     return errors
 
 
