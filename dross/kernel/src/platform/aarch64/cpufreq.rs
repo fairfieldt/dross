@@ -5,9 +5,11 @@
 //! transition. The device tree's cpu nodes name each cluster's register block
 //! (`performance-domains`) and states (`operating-points-v2`, `opp-level`).
 //!
-//! m1n1 leaves both clusters at a fixed state. Here a cluster drops to its
-//! lowest state when all of its CPUs halt, and otherwise follows the busiest
-//! of its CPUs over the last few milliseconds, with headroom.
+//! m1n1 leaves both clusters at a fixed state. Here a cluster follows the
+//! busiest of its CPUs over the last few milliseconds, with headroom: it rises
+//! at once and comes down only after the lower target has held for DOWN_NS.
+//! Dropping to the lowest state whenever every CPU halted made blocking IPC
+//! (each side waits on the other) run at the lowest clock.
 use crate::cpu::MAX_CPUS;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use dross_abi::io;
@@ -19,6 +21,12 @@ const STATE: u64 = 0x1f;
 /// Re-evaluate a busy cluster at most this often (counter ticks are set at init).
 const WINDOW_NS: u64 = 4_000_000;
 const NONE: u8 = u8::MAX;
+/// A lower target must hold this long before the state comes down.
+const DOWN_NS: u64 = 50_000_000;
+/// Per-cluster mean state and writes, logged this often.
+const REPORT_NS: u64 = 5_000_000_000;
+/// Experiment builds only: `drop` restores the old drop-on-halt policy, `max` holds the top state.
+const POLICY: &str = match option_env!("DROSS_CPUFREQ_POLICY") { Some(p) => p, None => "follow" };
 
 struct Cluster {
     /// Mapped register block; zero for an unused slot.
@@ -33,6 +41,12 @@ struct Cluster {
     target: AtomicU32,
     evaluated: AtomicU64,
     writing: AtomicBool,
+    /// Since when every target has been below the current state; zero while not.
+    lower_since: AtomicU64,
+    /// Time-weighted state (state x ticks), the last change and the writes since the last report.
+    weighted: AtomicU64,
+    changed: AtomicU64,
+    writes: AtomicU64,
 }
 impl Cluster {
     const fn new() -> Self {
@@ -45,6 +59,10 @@ impl Cluster {
             target: AtomicU32::new(0),
             evaluated: AtomicU64::new(0),
             writing: AtomicBool::new(false),
+            lower_since: AtomicU64::new(0),
+            weighted: AtomicU64::new(0),
+            changed: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
         }
     }
     fn request(&self, state: u32) {
@@ -57,7 +75,11 @@ impl Cluster {
         let command = io::read64(base + CMD);
         if command & BUSY == 0 {
             io::write64(base + CMD, (command & !STATE) | state as u64 | SET);
-            self.current.store(state, Ordering::Relaxed);
+            let now = crate::platform::ticks();
+            let old = self.current.swap(state, Ordering::Relaxed) as u64;
+            let since = self.changed.swap(now, Ordering::Relaxed);
+            self.weighted.fetch_add(old * now.saturating_sub(since), Ordering::Relaxed);
+            self.writes.fetch_add(1, Ordering::Relaxed);
         }
         self.writing.store(false, Ordering::Release);
     }
@@ -70,6 +92,9 @@ static IDLE_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 static IDLE_SINCE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_IDLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static WINDOW: AtomicU64 = AtomicU64::new(0);
+static DOWN: AtomicU64 = AtomicU64::new(0);
+static REPORT: AtomicU64 = AtomicU64::new(0);
+static REPORTED: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// Finds the clusters, maps their registers and starts both at their top state.
@@ -114,11 +139,14 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
         return;
     }
     WINDOW.store(crate::time::ns_to_ticks(WINDOW_NS), Ordering::Relaxed);
+    DOWN.store(crate::time::ns_to_ticks(DOWN_NS), Ordering::Relaxed);
+    REPORT.store(crate::time::ns_to_ticks(REPORT_NS), Ordering::Relaxed);
+    REPORTED.store(crate::platform::ticks(), Ordering::Relaxed);
     for (slot, cluster) in CLUSTERS.iter().enumerate() {
         let max = cluster.max.load(Ordering::Relaxed);
         if max != 0 {
             cluster.request(max);
-            crate::log::print(format_args!("cpufreq: cluster {slot} states 1-{max}"));
+            crate::log::print(format_args!("cpufreq: cluster {slot} states 1-{max}, policy {POLICY}"));
         }
     }
     READY.store(true, Ordering::Release);
@@ -151,15 +179,44 @@ pub fn idle(enter: bool) {
     if enter {
         IDLE_SINCE[cpu].store(now, Ordering::Relaxed);
         let halted = cluster.halted.fetch_or(bit, Ordering::AcqRel) | bit;
-        if halted == cluster.members.load(Ordering::Acquire) {
+        if POLICY == "drop" && halted == cluster.members.load(Ordering::Acquire) {
             cluster.request(1);
         }
     } else {
         let since = IDLE_SINCE[cpu].swap(0, Ordering::Relaxed);
         IDLE_TICKS[cpu].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
         cluster.halted.fetch_and(!bit, Ordering::AcqRel);
-        cluster.request(cluster.target.load(Ordering::Relaxed));
+        if POLICY == "drop" {
+            cluster.request(cluster.target.load(Ordering::Relaxed));
+        } else {
+            // A CPU that has been idle may be the only one to see a long-idle cluster.
+            evaluate(cluster, now);
+        }
+        // Never from the timer interrupt: it may have interrupted a log writer on this CPU.
+        report(now);
     }
+}
+
+/// Logs each cluster's time-weighted mean state and writes every REPORT_NS, from whichever CPU gets there.
+fn report(now: u64) {
+    let last = REPORTED.load(Ordering::Relaxed);
+    let span = now.wrapping_sub(last);
+    if span < REPORT.load(Ordering::Relaxed)
+        || REPORTED.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let mut text = [(0u64, 0u64); 2];
+    for (slot, cluster) in CLUSTERS.iter().enumerate().filter(|(_, c)| c.max.load(Ordering::Relaxed) != 0) {
+        let current = cluster.current.load(Ordering::Relaxed) as u64;
+        let since = cluster.changed.swap(now, Ordering::Relaxed).max(last);
+        let weighted = cluster.weighted.swap(0, Ordering::Relaxed) + current * now.saturating_sub(since);
+        text[slot] = (weighted * 10 / span.max(1), cluster.writes.swap(0, Ordering::Relaxed));
+    }
+    crate::log::print(format_args!(
+        "cpufreq: mean state E {}.{} ({} writes), P {}.{} ({} writes)",
+        text[0].0 / 10, text[0].0 % 10, text[0].1, text[1].0 / 10, text[1].0 % 10, text[1].1
+    ));
 }
 
 /// From the timer interrupt: follow the busiest CPU of this cluster.
@@ -170,6 +227,10 @@ pub fn tick() {
     let cpu = crate::cpu::this().index as usize;
     let Some(cluster) = cluster(cpu) else { return };
     let now = crate::platform::ticks();
+    evaluate(cluster, now);
+}
+
+fn evaluate(cluster: &Cluster, now: u64) {
     let last = cluster.evaluated.load(Ordering::Relaxed);
     let window = now.wrapping_sub(last);
     if window < WINDOW.load(Ordering::Relaxed)
@@ -185,9 +246,22 @@ pub fn tick() {
         let delta = idle.saturating_sub(LAST_IDLE[other].swap(idle, Ordering::Relaxed)).min(window);
         busiest = busiest.max(window - delta);
     }
-    let target = state_for(busiest, window, cluster.max.load(Ordering::Relaxed));
+    let max = cluster.max.load(Ordering::Relaxed);
+    let target = if POLICY == "max" { max } else { state_for(busiest, window, max) };
     cluster.target.store(target, Ordering::Relaxed);
-    cluster.request(target);
+    if POLICY == "drop" || target >= cluster.current.load(Ordering::Relaxed) {
+        cluster.lower_since.store(0, Ordering::Relaxed);
+        cluster.request(target);
+        return;
+    }
+    // Lower: only once every target since `lower_since` has been below the current state for DOWN_NS.
+    let since = cluster.lower_since.load(Ordering::Relaxed);
+    if since == 0 {
+        cluster.lower_since.store(now, Ordering::Relaxed);
+    } else if now.wrapping_sub(since) >= DOWN.load(Ordering::Relaxed) {
+        cluster.lower_since.store(0, Ordering::Relaxed);
+        cluster.request(target);
+    }
 }
 
 /// The lowest state with 25% headroom over the busy fraction: a fully busy CPU
