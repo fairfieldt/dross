@@ -47,10 +47,13 @@ pub enum Reach {
     Linux,
     /// The location service's control, as `location`: start, stop and state of the receiver, never a position.
     Location,
+    /// The Bluetooth service's control, as `bluetooth`: power, and a search whose devices it shows only on screen.
+    Bluetooth,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `location`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, `location`, `bluetooth`, any together, or `-` for
+/// nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -77,6 +80,7 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
             "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
             "location" => Reach::Location,
+            "bluetooth" => Reach::Bluetooth,
             _ => return None,
         };
         if reach.contains(&one) {

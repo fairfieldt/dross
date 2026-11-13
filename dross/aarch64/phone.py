@@ -50,6 +50,9 @@ def build():
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'ramdiskd', '--features', 'native'],
                    cwd=ROOT, check=True)
+    # Bluetooth with fixed nearby devices: this machine has no radio.
+    subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'oscar-bluetooth-control',
+                    '--features', 'native', '--bin', 'bluetooth-fake'], cwd=ROOT, check=True)
     # The Unix server and the filesystem server, as aarch64/build.sh builds them for the desktop.
     subprocess.run(['cargo', 'build', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-unixd', '-p', 'fsd',
                     '--bin', 'unixd', '--bin', 'fsd'], cwd=ROOT, check=True)
@@ -83,9 +86,11 @@ channel services
 channel disk
 channel fsadmin
 channel fsready
+channel btadmin
 mount root /disk
-broker @locadmin=admin/location @fsadmin=admin/files @services=view/desktop %rules/desktop=location/control:location,files:files,programs:files
+broker @locadmin=admin/location @fsadmin=admin/files @btadmin=admin/bluetooth @services=view/desktop %rules/desktop=location/control:location,files:files,programs:files,bluetooth/control:bluetooth
 native phone-modemd @locadmin=services %backend=fake
+native bluetooth-fake @btadmin=services
 native ramdiskd @disk=disk %megabytes=96
 native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %format=1 %uuid={DISK_UUID} %files-root=/home %programs-root=/oscar %epoch=$boot-epoch
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
@@ -359,7 +364,25 @@ def check(qmp, out, dimensions, child, scale, cutout, panel):
     time.sleep(8.5)
     qmp.screen(out,'gps',dimensions,panel)
     log=(out/'qemu.log').read_text(errors='replace')
-    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=3:
+    # Settings, against Bluetooth's fake: on, a search that lists its devices in the window, then off. Its buttons are
+    # under the Bluetooth row, each a finger high.
+    open_from_home('oscar-settings')
+    wait_for(child,out/'qemu.log','settings: window open, bluetooth ready',15)
+    time.sleep(.5)
+    qmp.screen(out,'settings',dimensions,panel)
+    power_y,search_y=[(home['status']+24+12+44+4+22+48*i)*scale for i in (0,1)]
+    qmp.tap(width//2,search_y,width,height)
+    wait_for(child,out/'qemu.log','settings: bluetooth search ended',10)
+    time.sleep(.5)
+    qmp.screen(out,'settings-found',dimensions,panel)
+    qmp.tap(width//2,power_y,width,height)
+    wait_for(child,out/'qemu.log','settings: bluetooth off',10)
+    time.sleep(1)
+    qmp.screen(out,'settings-off',dimensions,panel)
+    log=(out/'qemu.log').read_text(errors='replace')
+    if 'Fake Keyboard' in log:
+        raise RuntimeError('a device found by the search reached the log')
+    if log.count('launcher: started oscar-controls')!=1 or log.count('launcher: started ')!=4:
         raise RuntimeError('Home started the wrong program, or one twice')
 
 
@@ -485,7 +508,7 @@ def main():
             parser.error('the Unix side is not built in this checkout: run python3 dross/unix/build.py --arch aarch64')
         pack(bundle, [('init', NATIVE / 'init'), ('virtiod', NATIVE / 'virtiod'), ('serviced', NATIVE / 'serviced'),
                       ('phone-modemd', NATIVE / 'phone-modemd'), ('unixd', NATIVE / 'unixd'), ('fsd', NATIVE / 'fsd'),
-                      ('ramdiskd', NATIVE / 'ramdiskd'), ('rootfs.tar', root_archive(work, args.check)),
+                      ('ramdiskd', NATIVE / 'ramdiskd'), ('bluetooth-fake', NATIVE / 'bluetooth-fake'), ('rootfs.tar', root_archive(work, args.check)),
                       *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-keyboard',
                                                             *[a for a in APPS if not (args.check and a == SHIPPED)]]],
                       *([('oscar-inputcheck',DESKTOP/'oscar-inputcheck')] if args.check else []),
@@ -535,7 +558,7 @@ def main():
                     qmp.close(); qmp = None
                     child.terminate(); child.wait(timeout=10)
                     restart_keeps_the_disk(out, args.accel)
-                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, a restart that leaves the disk clean and keeps it\n')
+                    (out / 'PASS').write_text('native scanout, virtual UTF-8 typing, multi-touch Shift, focus revocation, secret input, hide/reopen, Home icons/running/search, app activation, a program shipped to the disk, Settings over Bluetooth, a restart that leaves the disk clean and keeps it\n')
                     print(f'PASS {args.orientation}: {width}x{height}, scale {scale}; {out}', flush=True)
                 else:
                     time.sleep(1)

@@ -319,8 +319,8 @@ def main():
                     'kernel renews. Nothing ends the boot but a restart (usb_console.py --restart, or hold power about '
                     '12 s). ' if a.probe is None else
                     'A USB session feeds the probe watchdog while a host drives the bus; reboot at the end. ')
-                 + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until asked; nothing in '
-                    'this image asks yet. ' if a.bluetooth else '')
+                 + ('btd with power profile 8, serving bluetooth/control with Bluetooth off until Settings asks. '
+                    if a.bluetooth else '')
                  + 'A 128 MiB disk in memory, formatted at boot, for people\'s files and shipped programs. '
                  + 'No GPU, no Wi-Fi association; the phone\'s storage is read only: the modem partition and the NV snapshot.',
         'without': a.without,

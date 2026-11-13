@@ -29,7 +29,7 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
@@ -65,6 +65,7 @@ struct Entry {
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
+const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -86,6 +87,11 @@ const ENTRIES: &[Entry] = &[
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
         services: &[LOCATION], helper: None,
+    },
+    Entry {
+        command: "settings", module: "module/oscar-settings", name: m::settings,
+        size: (340, 420), environment: Environment::Native, gpu: false,
+        services: &[BLUETOOTH], helper: None,
     },
     Entry {
         command: "terminal",
@@ -269,6 +275,7 @@ impl App {
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
                     Reach::Location => Some(LOCATION),
+                    Reach::Bluetooth => Some(BLUETOOTH),
                     Reach::Linux | Reach::Gpu => None,
                 })
                 .collect(),
@@ -436,7 +443,8 @@ impl Desktop<'_> {
                 Err(error)
                     if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
                         || *service == NETWORK.1
-                        || *service == LOCATION.1 =>
+                        || *service == LOCATION.1
+                        || *service == BLUETOOTH.1 =>
                 {
                     println!("launcher: {service}: {error:?}");
                     continue;
