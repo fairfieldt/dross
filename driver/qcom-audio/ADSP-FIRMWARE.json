@@ -1,0 +1,83 @@
+{
+  "board": "OnePlus6 A6003 enchilada OxygenOS11.1.2.2",
+  "source": "official OTA modem FAT; primary wifi/modem-extract.json and wifi/modem-fat-assets.json",
+  "modem_partition_sha256": "ae9de0b5fedfb0ce721a4d2a7881fcf7ac02b3c445d8599c9977d290b5748398",
+  "authentication": "integrity pins only; no signature authentication or DSP boot claimed",
+  "assets": [
+    {
+      "path": "adsp.b00",
+      "bytes": 532,
+      "sha256": "dab9ff685caa992becf1602ec410ad4e671d86ec986b580ec4f86fb980b0ef06"
+    },
+    {
+      "path": "adsp.b01",
+      "bytes": 6920,
+      "sha256": "c6e11a1b77bf8af7886ab48d6920081bbd1b81d100e2321b9402bcf2f4313c9f"
+    },
+    {
+      "path": "adsp.b02",
+      "bytes": 8408,
+      "sha256": "04704d1911f62292591a755b716514d15e256ce3561863929dcc22bf2ee60f4c"
+    },
+    {
+      "path": "adsp.b03",
+      "bytes": 120932,
+      "sha256": "35981d70e3fcfa1aaf9ca7d91f347d512bb347b46c462d36dae976caf302f38d"
+    },
+    {
+      "path": "adsp.b04",
+      "bytes": 1849248,
+      "sha256": "e8e88d9c72f0f599b3ac36115ea1fde5224852cc532b1ae3d6703021c1a2a3ef"
+    },
+    {
+      "path": "adsp.b05",
+      "bytes": 1144444,
+      "sha256": "6755b453a10b371776f02f4107a0a5db8d8180b346c27dcc50885745eda95df2"
+    },
+    {
+      "path": "adsp.b06",
+      "bytes": 2880,
+      "sha256": "b14b31dd993fd9d90301e1e26eea0f26ea581fa1bfd770d65505942e72c78545"
+    },
+    {
+      "path": "adsp.b07",
+      "bytes": 34096,
+      "sha256": "a07982563220ad923845fa82a5649a02d35785ca72796ac61c5a7e80d4d78d8b"
+    },
+    {
+      "path": "adsp.b08",
+      "bytes": 313984,
+      "sha256": "8fea42a40ef4ccaee0db3ce60de38b2ff9f91c44c45db7ff58ce8b4f0624ee6c"
+    },
+    {
+      "path": "adsp.b09",
+      "bytes": 84,
+      "sha256": "652cef2c3ff7c5eefc858b4c4fa9e5fb8fc8c8997f4e53ceb07fa979dfbc9b12"
+    },
+    {
+      "path": "adsp.b10",
+      "bytes": 7131580,
+      "sha256": "f706dac6ded2007e753a0f073f2b97ad2e03aabc5a98c5d091665251ea72385f"
+    },
+    {
+      "path": "adsp.b11",
+      "bytes": 314312,
+      "sha256": "a0c251b3c5a1d83dff3bafa7cebcadfba67d8c91a330935aefe48d381bdd28a7"
+    },
+    {
+      "path": "adsp.b12",
+      "bytes": 2896,
+      "sha256": "d0047ff8473536ccba6f6e4d817d5f972eec3ddd4f1fac8a21c57a46ecca4b2d"
+    },
+    {
+      "path": "adsp.b13",
+      "bytes": 167848,
+      "sha256": "aa3568dd10c7c04d1dc8e4dbd5d2039ac1c862aa643a785e4ba8170efb9c12b4"
+    },
+    {
+      "path": "adsp.mdt",
+      "bytes": 7452,
+      "sha256": "cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b"
+    }
+  ]
+}

@@ -520,6 +520,28 @@ impl DmaSpace {
         Ok(DmaBuffer { mem, domain: self.domain, ptr, iova, len: size as usize })
     }
 
+    /// Private kernel-guaranteed Normal-NC RAM for CPU/device shared control structures.
+    /// The platform domain capability authorizes this allocation; there is no WB fallback.
+    pub fn alloc_noncached(&mut self, size: usize) -> sys::Result<DmaBuffer> {
+        let size = (size as u64).checked_next_multiple_of(self.granule).ok_or(Error::InvalidArgs)?;
+        if size == 0 { return Err(Error::InvalidArgs); }
+        let align = if size >= 2 << 20 { 2 << 20 } else { self.granule };
+        let mut iova = self.next.checked_next_multiple_of(align).ok_or(Error::OutOfRange)?;
+        if iova < dma::MSI_WINDOW.end && iova.checked_add(size).ok_or(Error::OutOfRange)? > dma::MSI_WINDOW.start {
+            iova = dma::MSI_WINDOW.end.checked_next_multiple_of(align).ok_or(Error::OutOfRange)?;
+        }
+        let next = iova.checked_add(size).and_then(|v|v.checked_add(self.granule)).ok_or(Error::OutOfRange)?;
+        let mem = sys::dma_memory_nc_create(self.domain,size)?;
+        let ptr = match sys::vm_map(mem,0,size,0,vm::READ | vm::WRITE) {
+            Ok(ptr) => ptr, Err(e) => { let _=sys::close(mem); return Err(e); }
+        };
+        if let Err(e) = sys::dma_map(self.domain,mem,0,size,iova,dma::READ | dma::WRITE) {
+            let _=sys::vm_unmap(ptr,size); let _=sys::close(mem); return Err(e);
+        }
+        self.next=next; self.track(mem,ptr,iova,size);
+        Ok(DmaBuffer{mem,domain:self.domain,ptr,iova,len:size as usize})
+    }
+
     fn track(&mut self, mem: Handle, ptr: u64, iova: u64, size: u64) {
         self.live = (self.live.0 + 1, self.live.1 + size);
         if self.group != 0 { self.grouped.push((self.group, mem, ptr, iova, size)); }

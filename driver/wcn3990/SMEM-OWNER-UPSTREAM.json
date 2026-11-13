@@ -1,0 +1,20 @@
+[
+  {
+    "path": "drivers/soc/qcom/msm_smem.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/msm_smem.c",
+    "bytes": 47487,
+    "sha256": "5f8186f4b6c07b0e997edc6b810043908a34b153f888fea41bdb802b1c33c1a2"
+  },
+  {
+    "path": "include/soc/qcom/smem.h",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/smem.h",
+    "bytes": 7440,
+    "sha256": "a51ae5f6388e7ed604a06473c6dddd3baab5394c01334ba258bc1e25eefd4597"
+  },
+  {
+    "path": "drivers/soc/qcom/glink_smem_native_xprt.c",
+    "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/glink_smem_native_xprt.c",
+    "bytes": 90939,
+    "sha256": "b0717ecb5fdd75228e2309d750744fd98f06f27e7313c02e23e462607073267a"
+  }
+]

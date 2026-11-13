@@ -1,0 +1,44 @@
+[
+  {
+    "path": "README.md",
+    "url": "https://raw.githubusercontent.com/linux-msm/tqftpserv/eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b/README.md",
+    "bytes": 2977,
+    "sha256": "12254f235875819129897dcf5c42b5c99160a49c3fdf80d6ceb6b020529cdcd9"
+  },
+  {
+    "path": "tqftpserv.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/tqftpserv/eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b/tqftpserv.c",
+    "bytes": 26127,
+    "sha256": "b980c9d7ba3e67ac353b279d85e8bad9de6836d3887454a87d674001184b96ca"
+  },
+  {
+    "path": "translate.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/tqftpserv/eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b/translate.c",
+    "bytes": 8760,
+    "sha256": "aefa6e5e8afc0179ebbd1203910126995e2d4e257080fbaf223f882c067fc7ab"
+  },
+  {
+    "path": "translate.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/tqftpserv/eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b/translate.h",
+    "bytes": 143,
+    "sha256": "4821e49634a6189edcb0a92c61369a364bfc587d63f122c181d2eb5b4858f581"
+  },
+  {
+    "path": "LICENSE",
+    "url": "https://raw.githubusercontent.com/linux-msm/tqftpserv/eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b/LICENSE",
+    "bytes": 1568,
+    "sha256": "a6d7cc7891d16f9c74c9a9c2514805e59bb8758db7690bb7ae065c79cec9515a"
+  },
+  {
+    "path": "qrtr/lib/qrtr.c",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/lib/qrtr.c",
+    "bytes": 5491,
+    "sha256": "e2aaa6829bb109c22f2b97c6eca8a1cbf6ff4d1c65d5283c83aa58bc89d91391"
+  },
+  {
+    "path": "qrtr/include/libqrtr.h",
+    "url": "https://raw.githubusercontent.com/linux-msm/qrtr/29e36ae164389580a0f8ea7a7fdb728140ae978d/include/libqrtr.h",
+    "bytes": 5324,
+    "sha256": "32c6fd7e26eaa70086d4af6fa3011ec227e130659125f813ffc51ac833deca1f"
+  }
+]

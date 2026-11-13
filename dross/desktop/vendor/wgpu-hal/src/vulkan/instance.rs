@@ -597,17 +597,17 @@ impl super::Instance {
         #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
         let entry = unsafe {
             unsafe extern "C" {
-                fn dross_honeykrisp_initialized() -> i32;
+                fn dross_native_vulkan_initialized() -> i32;
             }
             unsafe extern "system" {
-                fn hk_GetInstanceProcAddr(instance: vk::Instance, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
+                fn dross_native_vkGetInstanceProcAddr(instance: vk::Instance, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
             }
-            if dross_honeykrisp_initialized() != 1 {
+            if dross_native_vulkan_initialized() != 1 {
                 return Err(crate::InstanceError::new(String::from(
-                    "native Apple GPU connection is not initialized",
+                    "native GPU owner is not initialized",
                 )));
             }
-            ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: hk_GetInstanceProcAddr })
+            ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: dross_native_vkGetInstanceProcAddr })
         };
         let version = {
             profiling::scope!("vkEnumerateInstanceVersion");

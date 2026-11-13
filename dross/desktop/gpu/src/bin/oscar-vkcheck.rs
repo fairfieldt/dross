@@ -24,14 +24,18 @@ fn main() -> Result<()> {
     // own, as oscar-session does for windowd, and use that.
     #[cfg(target_os = "dross")]
     {
-        let mut b = oscar_desktop_gpu::provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
+        #[cfg(not(target_arch = "aarch64"))]
+        use dross_native_mesa as provider;
+        #[cfg(target_arch = "aarch64")]
+        use dross_native_vulkan as provider;
+        let mut b = provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
         for (name, handle) in b.handles.iter_mut() {
             if name == "gpu" {
                 *handle = dross_rt::protocol::gpu::connect(*handle)
                     .map_err(|e| anyhow::anyhow!("gpu connection: {e:?}"))?;
             }
         }
-        oscar_desktop_gpu::provider::initialize(&b).map_err(anyhow::Error::msg)?;
+        provider::initialize(&b).map_err(anyhow::Error::msg)?;
     }
     let args: Vec<_> = std::env::args().collect();
     let value = |name: &str| {

@@ -130,6 +130,12 @@ impl Board {
         }
         Board { ram, ram_count, holes, hole_count, uart, psci, can_power_off, framebuffer: framebuffer(fdt), spin_tables, spin_count }
     }
+    /// Exclude boot-owned Normal-NC frames before constructing the WB direct map.
+    pub fn exclude_normal_map(&mut self, start: u64, end: u64) {
+        assert!(start < end && self.hole_count < self.holes.len());
+        self.holes[self.hole_count] = (start,end);
+        self.hole_count += 1;
+    }
     pub fn ram(&self) -> &[Range] {
         &self.ram[..self.ram_count]
     }

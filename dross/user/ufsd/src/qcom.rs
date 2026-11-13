@@ -14,6 +14,16 @@ use crate::hci::{Hardware, Hci, PowerMode, State, attr};
 use crate::ufs::Platform;
 use crate::{Error, Result};
 
+/// Mainline SDM845 standard host window; ICE is a separate region and is never
+/// delegated to this driver. Source: Linux v6.12 arch/arm64/boot/dts/qcom/sdm845.dtsi.
+pub const HOST_BASE: u64 = 0x01d84000;
+pub const HOST_BYTES: u64 = 0x2500;
+pub const HOST_MAP_BYTES: u64 = 0x3000;
+pub const PHY_BASE: u64 = 0x01d87000;
+pub const PHY_BYTES: u64 = 0x1000;
+pub const SMMU_STREAM: u32 = 0x100;
+pub const SMMU_STREAM_MASK: u32 = 0xf;
+
 /// Vendor registers in the controller's register space.
 pub mod vendor {
     pub const CFG1: usize = 0xdc;
