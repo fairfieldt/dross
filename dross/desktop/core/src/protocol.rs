@@ -37,6 +37,15 @@ pub enum Fault {
     Unknown = 6,
 }
 
+/// What the server changed in a client's request to fit the screen (`Message::Adjusted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    /// The window's size, from `Create` or `CreateShared`: it's the one in the reply.
+    Size = 1,
+    /// The smallest size the user may make the window, from `SetResizable`.
+    Minimum = 2,
+}
+
 /// What a client can ask the pointer to look like over its window. The server draws it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cursor {
@@ -355,6 +364,14 @@ pub enum Message {
         index: u32,
         damage: Vec<Rect>,
     },
+    /// The server changed what the client asked for, rather than refusing it: a window larger than the screen allows
+    /// (or smaller than a window may be) is made to fit, and a minimum larger than the window becomes the window's
+    /// size. After `Created`/`CreatedShared`, or in answer to `SetResizable`.
+    Adjusted {
+        what: Adjustment,
+        width: u32,
+        height: u32,
+    },
     /// The server reads that surface no longer: the client may draw into it. Only a surface presented with
     /// `PresentSurface` is released this way, and the window's current content never is.
     SurfaceReleased {
@@ -654,6 +671,12 @@ impl Packet {
             Message::SurfaceReleased { index } => {
                 put(&mut p, *index);
                 47
+            }
+            Message::Adjusted { what, width, height } => {
+                put(&mut p, *what as u32);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                48
             }
             Message::Input(Input::Wheel { x, y, delta }) => {
                 put(&mut p, *x as u32);
@@ -1011,6 +1034,15 @@ impl Packet {
                 Message::PresentSurface { index, damage }
             }
             (47, 4) => Message::SurfaceReleased { index: get(p, 0)? },
+            (48, 12) => Message::Adjusted {
+                what: match get(p, 0)? {
+                    1 => Adjustment::Size,
+                    2 => Adjustment::Minimum,
+                    _ => return Err(Fault::Malformed),
+                },
+                width: get(p, 4)?,
+                height: get(p, 8)?,
+            },
             (21, 12) => Message::Input(Input::Wheel {
                 x: get(p, 0)? as i32,
                 y: get(p, 4)? as i32,

@@ -12,6 +12,7 @@ pub(crate) struct Device {
     cold_boundary:Option<(usize,u8)>, cold_fault:bool, cold_busy:bool, cold_expire_store:Option<usize>, cold_callback:Option<(usize,Arc<dyn Fn()+Send+Sync>)>,
     fail_store: Option<usize>, fail_table: Option<usize>, table_calls: usize,
     death_store: Option<(usize, Arc<Lease>)>,
+    link_stuck: bool,
 }
 impl Device {
     fn new() -> Self {
@@ -28,7 +29,7 @@ impl Device {
         dart[0x80/4]=0x30b;dart[0x100/4]=0xf00000;dart[0x170/4]=0x1dfff677;
         let mut port=vec![0;1024];for(o,v)in[(0x800,1),(0x804,1),(0x814,1),(0x208,1)]{port[o/4]=v}
         port[(0x828+17*4)/4]=1;port[(0x828+18*4)/4]=2;
-        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],cold_boundary:None,cold_fault:false,cold_busy:false,cold_expire_store:None,cold_callback:None,fail_store:None,fail_table:None,table_calls:0,death_store:None}
+        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],cold_boundary:None,cold_fault:false,cold_busy:false,cold_expire_store:None,cold_callback:None,fail_store:None,fail_table:None,table_calls:0,death_store:None,link_stuck:false}
     }
 }
 pub(crate) struct Memory { pa:u64,size:u64,contiguous:bool,_charge:account::Charge }
@@ -63,6 +64,21 @@ impl Backend for Cpu {
     }
 
     fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if o==0x80 && d.cold_busy { d.dart[0x80/4]|=1<<31; } if d.cold_expire_store==Some(n){d.expired=true;}if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.mutate_store==Some(n){d.dart[0x1000/4+15]=2;}if let Some((at,callback))=&d.cold_callback{if *at==n{callback()}}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
+    fn released_store(&mut self,r:Register,value:u32)->Result<(),Error>{
+        let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));
+        if d.fail_store==Some(n){return Err(Error::TimedOut)}
+        match r{
+            Register::Config(0,4)=>{let w=&mut d.config.get_mut(&0).unwrap()[1];*w=*w&0xffff_0000|value&0xffff}
+            // PORT_INTSTAT is write-one-to-clear; stopping a trained link raises its link-down event.
+            Register::Port(0x100)=>d.port[0x100/4]&=!value,
+            Register::Port(0x80)=>{if d.port[0x80/4]&1!=0&&value&1==0&&!d.link_stuck{d.port[0x100/4]|=1<<14}d.port[0x80/4]=value}
+            Register::Port(o)=>d.port[o as usize/4]=value,
+            Register::Dart(0x80)=>{}
+            Register::Dart(o)=>d.dart[o as usize/4]=value,
+            _=>panic!("release store {r:?}"),
+        }
+        Ok(())
+    }
     fn metadata(&mut self,bytes:u64)->Result<Self::Charge,Error>{self.account.reserve(bytes)}
     fn cold_prepare(&mut self,_:&ColdContext,not_before:u64)->Result<u64,Error>{Ok(not_before)}
     fn cold_store(&mut self,_:&ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{self.store(r,v)?;Ok(not_before)}
@@ -92,6 +108,16 @@ fn initial_store_count()->usize{let(mut e,d,_,l)=make();e.claim(&l).unwrap();let
 
 pub(crate) fn io_counts(d:&Arc<Mutex<Device>>)->(usize,usize){let d=d.lock().unwrap();(d.reads,d.writes.len())}
 pub(crate) fn disable_power(d:&Arc<Mutex<Device>>){d.lock().unwrap().power=false}
+/// What a running Wi-Fi owner leaves behind: bus mastering on at the root port, the port's MSI set up and its
+/// function's RID2SID route valid.
+pub(crate) fn owner_ran(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();d.port[0x80/4]=1;d.config.get_mut(&0).unwrap()[1]|=4;d.port[0x124/4]=1;d.port[0x128/4]=0xfffff000;d.port[0x168/4]=0xfffff000;d.port[(0x828+3*4)/4]=0x8000_0100;}
+/// The root port, the port registers and the owned SID as at the first claim (`Device::new`).
+/// The link never reports going down when training stops.
+pub(crate) fn link_stuck(d:&Arc<Mutex<Device>>){d.lock().unwrap().link_stuck=true}
+pub(crate) fn released_to_baseline(d:&Arc<Mutex<Device>>)->bool{let d=d.lock().unwrap();if d.port[0x80/4]&1!=0||d.port[0x100/4]&(1<<14)!=0{return false}let mut routes=vec![0;64];routes[17]=1;routes[18]=2;
+ d.config[&0][1]&0xffff==2&&[0x124,0x128,0x168].iter().all(|o|d.port[o/4]==0)&&(0..64).all(|i|d.port[(0x828+i*4)/4]==routes[i])
+ &&d.dart[0xc00/4]&1==0&&d.dart[0x1000/4]==1&&d.dart[0x1400/4]==0}
+pub(crate) fn fail_store_after(d:&Arc<Mutex<Device>>,more:usize){let mut d=d.lock().unwrap();d.fail_store=Some(d.writes.len()+more)}
 
 fn translated(d:&Device,iova:u64)->Option<(u64,bool,bool)>{
  let root=((d.dart[0x1400/4]&!1)as u64)<<12;

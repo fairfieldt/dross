@@ -4,7 +4,7 @@ use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
 use oscar_desktop::popup::{PopupClient, PopupNews};
-use oscar_desktop::protocol::{
+use oscar_desktop::protocol::{Adjustment, 
     Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, MAX_PRESENT_DAMAGE, MAX_SURFACES, Message, Packet, Preedit,
     TextState,
 };
@@ -35,6 +35,8 @@ pub enum Event {
     PopupRefused,
     /// The popup closed by itself, as for a press outside it.
     PopupDismissed,
+    /// The server made the window's size (already in `dimensions`) or its minimum this, to fit the screen.
+    Adjusted { what: Adjustment, width: u32, height: u32 },
 }
 /// The surface of a popup, unmapped when it goes.
 struct PopupSurface {
@@ -664,6 +666,7 @@ impl Window {
             Message::Preedit(preedit) => Some(Event::Preedit(preedit)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),
+            Message::Adjusted { what, width, height } => Some(Event::Adjusted { what, width, height }),
             _ => return Err(Error::InvalidArgs),
         })
     }
