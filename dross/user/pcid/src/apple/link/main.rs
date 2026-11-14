@@ -239,6 +239,11 @@ mod target {
                 Ok(()) => println!("apple-pcie-link: restart without handoff: chip powered off before the cold path"),
                 Err(failure) => println!("apple-pcie-link: restart without handoff: power-off failed {failure:?}; trying the cold path"),
             }
+            if let Some((before, after)) = hardware.clear_stale_link() {
+                if before != after {
+                    println!("apple-pcie-link: restart without handoff: link status {before:#x} after power-off; secondary bus reset -> {after:#x}");
+                }
+            }
             dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
         }
         let mut engine = Engine::new(hardware);

@@ -852,6 +852,29 @@ impl<P: PinCtrl> Native<P> {
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
     /// A later run of the service this boot (`service-start` above 1).
     pub fn restarted(&self) -> bool { self.resumed }
+    /// A restart's power-off leaves LINKSTS reading up (run 280's run 4), and the cold path then refuses a live
+    /// link. A secondary bus reset from the root port clears it, as the kernel's release showed (run 280's run 3):
+    /// Bridge Control bit 6 held 2 ms, only with the controller clocked and out of reset. Returns LINKSTS before and
+    /// after, or None if the port was not ready.
+    pub fn clear_stale_link(&self) -> Option<(u32, u32)> {
+        let (port, root) = (self.pages[0].view.address(), self.pages[2].view.address());
+        let ready = |o: u64| { let v = io::read32(port + o); v != u32::MAX && v & 1 != 0 };
+        if !(ready(0x800) && ready(0x804) && ready(0x814)) {
+            return None;
+        }
+        let before = io::read32(port + 0x208);
+        if before & 5 == 0 {
+            return Some((before, before));
+        }
+        let bridge = io::read32(root + 0x3c);
+        io::write32(root + 0x3c, bridge | 1 << 22);
+        io::device_fence();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(2));
+        io::write32(root + 0x3c, bridge & !(1 << 22));
+        io::device_fence();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+        Some((before, io::read32(port + 0x208)))
+    }
     /// Where the kernel's DMA group stands (abi pcie_dependent GROUP_STATE), or None on a kernel without the query.
     pub fn dma_group_state(&self) -> Option<u64> {
         let authority = self.dma.as_ref()?.authority()?.as_handle().as_raw();
