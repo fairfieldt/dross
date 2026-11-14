@@ -51,8 +51,10 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
             window.name,
             inventory::PAGE,
         ));
+        // DUPLICATE on every grant: init keeps the capsule's handles and gives each start of the
+        // Wi-Fi owner its own copy, so a failed start does not use them up (DRIVER-RESTART.md).
         let access = if window.writable {
-            rights::READ | rights::WRITE | rights::TRANSFER
+            rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER
         } else {
             rights::READ | rights::DUPLICATE | rights::TRANSFER
         };
@@ -73,7 +75,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
         grants.push(Entry::with_rights(
             Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size })),
-            rights::READ | rights::WRITE | rights::TRANSFER,
+            rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
         ));
     }
     // The Wi-Fi function's MSI: the first vector of msi-ranges <&aic 0 793 1 32>. It binds under the PCIe
@@ -81,7 +83,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     description.push_str("@wifi-irq\nwifi-irq 793\n");
     grants.push(Entry::with_rights(
         Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: 793, size: 1 })),
-        rights::READ | rights::WRITE | rights::TRANSFER,
+        rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
     ));
     // The loader's per-device Wi-Fi data (m1n1 dt_set_wifi): MAC and
     // calibration for the firmware, hex-encoded.

@@ -1023,17 +1023,22 @@ pub(super) fn initctl(p: &Process, flags: u32) -> Result<Arc<File>, Errno> {
     }
 }
 
-/// `/dev/open/NAME`: the shell's `open NAME`. The user's session starts the app as a click would; the open file is
-/// an empty one. ENOENT for no such app, EACCES with no session to start it in.
-pub(super) fn opened(p: &Process, app: &str, flags: u32) -> Result<Arc<File>, Errno> {
+/// `/dev/open/NAME` and `/dev/close/NAME`: the shell's `open NAME` and `close NAME`. The user's session starts the
+/// app as a click would, or closes it as its windows' close button does; the open file is an empty one.
+pub(super) fn opened(p: &Process, app: &str, flags: u32, close: bool) -> Result<Arc<File>, Errno> {
     if app.is_empty() || app.contains('/') {
         return Err(ENOENT);
     }
     let command = super::unix::procfs::comm(p);
-    match crate::qemu::request_open(app, &command, p.pid()) {
+    // Each outcome its own error, which open.sh tells apart: not in the list, no session, no answer in time, or the
+    // app didn't start.
+    let kind = if close { dross_rt::shell_grant::Kind::Close } else { dross_rt::shell_grant::Kind::Open };
+    match crate::qemu::request_open(kind, app, &command, p.pid()) {
         Some(0) => open_path("/dev/null", flags),
         Some(status) if status == dross_rt::Error::NotFound as i32 => Err(ENOENT),
-        _ => Err(EACCES),
+        Some(status) if status == dross_rt::Error::TimedOut as i32 => Err(ETIMEDOUT),
+        None => Err(ENXIO),
+        Some(_) => Err(EIO),
     }
 }
 

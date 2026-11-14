@@ -95,7 +95,15 @@ fn read_handoff(channel: &OwnedHandle) -> Option<(link::wifi_handoff::Saved, Vec
     let (n, nh) = sys::channel_read(channel.as_handle().as_raw(), &mut bytes, &mut handles, 0).ok()?;
     // SAFETY: handles just received on this channel, owned here from now on.
     let owned: Vec<OwnedHandle> = handles[..nh].iter().map(|h| unsafe { OwnedHandle::from_raw(*h) }).collect();
-    let saved = link::wifi_handoff::Saved::decode(&bytes[..n], nh);
+    // Typed (dross_rt::service::Reader checks the count and each handle's kind and rights); else a run built
+    // before typed handoffs, which wrote the state raw.
+    let handoff = dross_rt::service::Handoff { bytes: bytes[..n].to_vec(), handles: handles[..nh].to_vec() };
+    let mut r = dross_rt::service::Reader::new(&handoff);
+    let typed = r.bytes().map(<[u8]>::to_vec).filter(|_| (0..nh).all(|_| r.handle().is_some()) && r.done());
+    let saved = match typed {
+        Some(state) => link::wifi_handoff::Saved::decode(&state, nh),
+        None => link::wifi_handoff::Saved::decode(&bytes[..n], nh),
+    };
     if saved.is_none() {
         println!("apple-pcie-link: handoff of {n} bytes and {nh} handles not understood; cold start");
     }
@@ -116,15 +124,17 @@ fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<Owned
     seed.take_handle(at).ok_or(Error::BadHandle)
 }
 fn seed_values(meta: &Bootstrap) -> bool {
-    // init::launch_native appends these ordinary bootstrap values even when
-    // the fixed driver command has no arguments. Neither grants authority.
+    // Values carry no authority, so a word this program does not know (a new
+    // `%word` on init's line) is reported and ignored; it must not stop Wi-Fi
+    // (run 242: `%cpu=7` did). Words it uses must be well formed.
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
-        "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        // Init's `service` line (DRIVER-RESTART.md).
-        "service-start" => meta.value_u64("service-start").is_some(),
+        "boot-epoch" | "service-start" | "cpu" => meta.value_u64(name).is_some(),
         "mode" => value == "wifi" || link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
-        _ => false,
+        _ => {
+            println!("apple-pcie-link: ignoring unknown value {name}");
+            true
+        }
     })
 }
 fn seed_mode(meta: &Bootstrap) -> Option<link::cold_deny::Mode> {
@@ -837,6 +847,8 @@ impl<P: PinCtrl> Native<P> {
     pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
     /// A later run that took over a running link: skip the cold path.
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
+    /// A later run of the service this boot (`service-start` above 1).
+    pub fn restarted(&self) -> bool { self.resumed }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
@@ -1231,13 +1243,17 @@ mod tests {
         for values in [
             "program another-driver\n",
             "boot-epoch not-a-number\n",
-            "pin 166\n",
-            "profile forged\n",
-            "arg force\n",
-            "cpu 0\n",
+            "service-start x\n",
+            "cpu seven\n",
+            "mode force\n",
         ] {
             let input = format!("{handles}{values}");
             assert!(!seed_values(&metadata(input.as_bytes(), 4).unwrap()));
+        }
+        // Words it does not use carry no authority and do not stop the start.
+        for values in ["pin 166\n", "profile forged\n", "arg force\n", "cpu 7\n"] {
+            let input = format!("{handles}program apple-pcie-link\n{values}");
+            assert!(seed_values(&metadata(input.as_bytes(), 4).unwrap()));
         }
         assert!(
             metadata(

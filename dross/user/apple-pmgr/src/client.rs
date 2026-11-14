@@ -40,20 +40,20 @@ pub struct Client {
 impl Client {
     /// Takes custody of a privately routed endpoint, never a public Directory
     /// connection. The owner fixes this endpoint's domain authority.
+    /// The server answers only request IDs above the last it saw on the endpoint, and closes it on a lower one.
+    /// Init keeps a service's endpoint across restarts, so IDs start from the clock: a restarted client never
+    /// reuses one and never loses its session (apple-audio did, on hallow).
     pub fn new(channel: Handle) -> Result<Self, Error> {
         check_channel(channel)?;
         Ok(Self {
             channel,
-            sequence: 0,
+            sequence: dross_rt::sys::clock(),
             lost: false,
         })
     }
-    /// For a restarted service on the same init-held endpoint: the server
-    /// answers only request IDs above the last it saw, so start from the clock.
+    /// The same as `new`, which now starts from the clock too; kept for existing callers.
     pub fn resumed(channel: Handle) -> Result<Self, Error> {
-        let mut client = Self::new(channel)?;
-        client.sequence = dross_rt::sys::clock();
-        Ok(client)
+        Self::new(channel)
     }
     pub fn lost(&self) -> bool {
         self.lost

@@ -346,3 +346,36 @@ fn full2048_block_provision_readback_and_stable_media_never_touch_other_extents(
     d.stop().unwrap();
     r.assert_clean();
 }
+#[test]
+fn the_gpt_survey_reads_each_lun_table_with_read_only_commands_and_skips_boot_luns() {
+    let r = rig(false);
+    let mut s = GptSurvey::attach(r.hci(), r.control.clone()).unwrap();
+    let mut seen = Vec::new();
+    for lun in 0..SURVEY_LUNS {
+        s.select(lun).unwrap();
+        let names = match s.identify() {
+            Ok(_) => s.read_gpt().unwrap().table.partitions.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            Err(e) => vec![format!("{e:?}")],
+        };
+        seen.push(names);
+        if s.uncertain() {
+            break;
+        }
+    }
+    assert_eq!(seen[0], ["ssd", "persist", "misc", "userdata", "frp"]);
+    assert_eq!(seen[1], [format!("{:?}", Error::Refused(Refusal::BootLun(1)))]);
+    assert_eq!(seen[2], ["abl_a", "tz_a", "boot_a"]);
+    assert_eq!(seen[3], ["modemst1", "modemst2", "fsg"]);
+    assert_eq!(seen.len(), SURVEY_LUNS as usize, "{seen:?}");
+    assert!(s.select(SURVEY_LUNS).is_err());
+    s.finish().unwrap();
+    let f = r.fake.borrow();
+    // TEST UNIT READY, REQUEST SENSE, INQUIRY, READ CAPACITY(10) and READ(10); nothing at all to the boot LUN.
+    for event in &f.log {
+        if let Event::Scsi { lun, opcode, .. } = event {
+            assert!([0x00, 0x03, 0x12, 0x25, 0x28].contains(opcode), "{event:?}");
+            assert_ne!(*lun, 1, "{event:?}");
+        }
+    }
+    assert!(f.violations.is_empty(), "{:?}", f.violations);
+}

@@ -29,6 +29,9 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
             let surface = ManuallyDrop::new(Surface {
                 window: id,
                 generation: 0,
+                index: 0,
+                width,
+                height,
                 memory: Handle(0),
                 at: client.as_ptr() as u64,
                 size: client.len() as u64 * 4,

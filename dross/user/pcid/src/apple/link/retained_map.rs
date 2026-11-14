@@ -24,7 +24,7 @@ pub const VALUES: [(&str, &str); 13] = [
 ];
 pub fn authority(info: &[u64; 6]) -> bool {
     // Exact SocDma scope: no Physical, Iommu, IRQ or private-DMA substitute.
-    *info == [8, 0x13, 1, 7, 0, GROUP]
+    *info == [8, 0x33, 1, 7, 0, GROUP]
 }
 pub fn descriptor(meta: &Bootstrap) -> bool {
     meta.values.len() == VALUES.len()

@@ -25,9 +25,9 @@ import guest
 SBIN = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
 LOG = '/disk/log'
 
-def start(before=''):
+def start(before='', writable=True):
     return ('channel disk\nchannel fsready\nmount root /disk\n' + guest.VIRTIOD.format(extra='@disk=disk')
-            + 'native fsd @disk=block @root=service @fsready=ready %writable=1\n'
+            + 'native fsd @disk=block @root=service @fsready=ready' + (' %writable=1' if writable else '') + '\n'
             + 'require fsready 60000 7265616479\n' + before
             + f'service /usr/bin/logd %unix=1 %stop-ms=500 {LOG}\n')
 
@@ -60,6 +60,9 @@ BOOTS = [
     # More than the kernel's 1 MiB ring before logd starts: its first records are gone when it reads.
     start('check /bin/busybox 0 sh /flood-kmsg.sh\n') + 'sleep 1000\ncheck /bin/busybox 0 sh /long-line.sh\n'
     + mark('logd-marker-boot-2') + 'sleep 3000\nreboot\n',
+    # The same disk served read-only: logd must write nothing, not even its directory, and must not exit (init
+    # would start it again every few seconds).
+    start(writable=False) + 'sleep 12000\ncheck /usr/bin/initctl 0 list\nreboot\n',
 ]
 
 
@@ -88,7 +91,7 @@ def main():
     shutil.copyfile(guest.UNIX / 'esp/modules/rootfs.tar', rootfs)
     # init splits its lines on spaces, so the shell command lives in a script. The shipped file has the same
     # bytes as the built-in; init starts it all the same, as it is not what runs.
-    ship = b'mkdir -p /tmp/services && cp /usr/bin/logd /tmp/services/logd\n'
+    ship = b'mkdir -p /tmp/services && cp /usr/bin/logd /tmp/services/logd && /usr/bin/initctl restart logd\n'
     with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, data in [('usr/bin/logd', logd.read_bytes()), ('ship-logd.sh', ship), ('flood-kmsg.sh', FLOOD),
                            ('long-line.sh', LONG)]:
@@ -99,15 +102,25 @@ def main():
     (work / 'disk-root').mkdir()
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(disk), '64', str(work / 'disk-root')],
                    check=True, stdout=subprocess.DEVNULL)
+    import hashlib
     for number, conf in enumerate(BOOTS, 1):
+        if number == 3:
+            before_read_only = hashlib.sha256(disk.read_bytes()).hexdigest()
         machine = guest.Guest(work, conf, disk=disk, modules=[('rootfs.tar', rootfs)], rootfs=False)
         try:
             machine.finish(120)
         finally:
             machine.close()
         shutil.copy(machine.log, work / f'boot-{number}.log')
-    serial = [(work / f'boot-{n}.log').read_text(errors='replace') for n in (1, 2)]
-    needed = ['logd: /disk/log/kernel.log, a new boot after record -1', 'service logd: a new program was shipped',
+    serial = [(work / f'boot-{n}.log').read_text(errors='replace') for n in (1, 2, 3)]
+    if hashlib.sha256(disk.read_bytes()).hexdigest() != before_read_only:
+        raise SystemExit('boot 3 changed the disk through a read-only mount')
+    if 'logd: /disk/log is on a read-only filesystem' not in serial[2]:
+        raise SystemExit('boot 3: logd did not say the disk is read-only')
+    if 'service logd: exited' in serial[2] or 'service logd: start 2' in serial[2]:
+        raise SystemExit('boot 3: logd exited on the read-only disk, so init restarts it')
+    print('read-only disk: logd wrote nothing and stayed idle', flush=True)
+    needed = ['logd: /disk/log/kernel.log, a new boot after record -1', 'service logd: restarting for initctl',
               'service logd: start 2, shipped', 'service logd: start 3, shipped', 'logd-marker-boot-1-after-kill']
     missing = [line for line in needed if line not in serial[0]]
     missing += [] if re.search(r'logd: /disk/log/kernel.log, continuing after record \d+', serial[0]) else ['continuing']

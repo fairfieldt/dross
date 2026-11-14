@@ -250,6 +250,28 @@ pub fn run() {
     assert_eq!(lan.host.local_addr(client).unwrap().address, WIRED_IP);
     lan.transfer(true, client, accepted, 256 << 10);
     lan.clean("outbound");
+    // Wired is up but far worse (netd's probe): new connections leave from the Wi-Fi address, by Wi-Fi, and the
+    // connection already made keeps to wired. Then wired is good again, and new ones go by wired.
+    let wired = (client, accepted);
+    lan.host.avoid_link(Some(0));
+    assert_eq!((lan.host.active_link(), lan.host.preferred_link()), (Some(1), Some(1)));
+    for (expected, link) in [(WIFI_IP, 1), (WIRED_IP, 0)] {
+        let first = lan.sent.len();
+        let client = lan.host.create().unwrap();
+        assert_eq!(lan.host.connect(client, remote), Err(Error::WouldBlock));
+        let accepted = lan.accept(false, listener);
+        lan.until(|lab| lab.host.connect(client, remote) == Ok(()));
+        assert_eq!(lan.host.local_addr(client).unwrap().address, expected);
+        lan.transfer(true, client, accepted, 256 << 10);
+        let carried = lan.sent[first..].iter().filter(|&&(p, s)| p == link && s == expected).count();
+        assert!(carried > 100, "{carried} frames from {expected:?} by link {link}");
+        let first = lan.sent.len();
+        lan.transfer(true, wired.0, wired.1, 64 << 10);
+        assert!(lan.sent[first..].iter().all(|&(p, s)| p == 0 && s == WIRED_IP), "the older connection moved");
+        lan.clean("outbound with wired avoided, then not");
+        lan.host.avoid_link(None);
+        assert_eq!(lan.host.active_link(), Some(0));
+    }
     // Wired goes down: new connections leave from the Wi-Fi address, by Wi-Fi.
     lan.host.set_link_on(0, false);
     let client = lan.host.create().unwrap();

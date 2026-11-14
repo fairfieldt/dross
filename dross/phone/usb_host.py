@@ -60,9 +60,12 @@ def bsd_names(entry):
     return found
 
 
-def find(devices):
+def find(devices, serial=None):
+    """(kept properties, interface names) of the first Dross device, or None. With `serial`, only the phone whose USB
+    serial string is that: with two phones attached both answer at the same link-local address."""
     for device in devices:
-        if device.get('idVendor') == VENDOR and device.get('idProduct') == PRODUCT:
+        if device.get('idVendor') == VENDOR and device.get('idProduct') == PRODUCT \
+                and (serial is None or device.get('USB Serial Number') == serial):
             kept = {k: device[k] for k in KEPT if k in device and isinstance(device[k], (int, str))}
             return kept, bsd_names(device)
     return None
@@ -113,6 +116,8 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
     p.add_argument('--hold', type=float, default=60, help='seconds to keep the ssh session open')
     p.add_argument('--every', type=float, default=5, help='seconds between commands in the session')
     p.add_argument('--shell', action='store_true', help='open an interactive shell on the phone instead')
+    p.add_argument('--serial', help="only the phone with this USB serial string, as adb and fastboot show it. With two "
+                   "phones attached, name one")
     p.add_argument('--for', dest='duration', type=float, help='seconds to keep trying once it appears (default hold + 60)')
     a = p.parse_args(argv)
     if a.duration is None:
@@ -147,7 +152,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
 
     while now() - began < a.wait:
         devices = look()
-        found = find(devices) if devices is not None else None
+        found = find(devices, a.serial) if devices is not None else None
         if found:
             break
         sleep(0.1)
@@ -162,7 +167,7 @@ def main(argv=None, lister=ioreg, runner=run, now=time.monotonic, sleep=time.sle
         if devices is None:
             sleep(0.1)
             continue
-        found = find(devices)
+        found = find(devices, a.serial)
         if found is None:
             return finish(2, 'the device left before macOS made its interface')
         if found[1]:

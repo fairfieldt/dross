@@ -80,5 +80,13 @@ class Camera(unittest.TestCase):
             self.assertNotIn(word, text)
 
 
+class Packing(unittest.TestCase):
+    def test_calibration_is_packed_where_init_reads_it(self):
+        # It was lost once in a merge (ab8ab407 booted with "no file .../isp-imx558.dat"); keep it in the root archive.
+        source = (HERE / 'desktop.py').read_text()
+        self.assertIn('archive.addfile(entry, io.BytesIO(camera_calibration))', source)
+        self.assertIn("CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'", source)
+
+
 if __name__ == '__main__':
     unittest.main()

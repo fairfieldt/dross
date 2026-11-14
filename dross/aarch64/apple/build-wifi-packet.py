@@ -155,7 +155,7 @@ def main():
     # The Wi-Fi run needs no external disk: drop fsd so a changed or absent
     # USB disk cannot stop the boot at `require fsready`.
     base = '\n'.join(l for l in base.splitlines()
-                     if not l.startswith(('native fsd ', 'require fsready ', 'mount root '))) + '\n'
+                     if not l.startswith(('native fsd ', 'require fsready ', 'wait fsready ', 'mount root '))) + '\n'
     owner = WIFI + (' @wifiethernet=ethernet' if a.credentials else '')
     bluetooth = None
     if a.bluetooth:

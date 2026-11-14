@@ -113,6 +113,14 @@ fn main(boot: Handle) -> i32 {
             let _ = sys::channel_write(channel, b"ending", &[]);
         }
     };
+    // unixd's `here`: traffic from another machine (at most once a minute). The watchdog lets a test session nobody
+    // reaches, or nobody has reached for 10 minutes, reset to the gate.
+    let mut told_reached = false;
+    let reached = move || {
+        if let Some(channel) = watchdog {
+            let _ = sys::channel_write(channel, b"reached", &[]);
+        }
+    };
     // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
     // The launcher's menu is `power-menu`; other requesters (unixd's reboot and poweroff) are `power-menu/NAME`.
     let menus: alloc::vec::Vec<Handle> = b.handles.iter()
@@ -124,7 +132,7 @@ fn main(boot: Handle) -> i32 {
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = b.value("lid-suspend") != Some("0");
+    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {
@@ -255,6 +263,14 @@ fn main(boot: Handle) -> i32 {
                 let action = match &bytes[..4] {
                     b"rest" => powerd::system::Action::Restart,
                     b"poff" => powerd::system::Action::PowerOff,
+                    // No reply: the requester reads replies only to `rest` and `poff`.
+                    b"here" => {
+                        if !core::mem::replace(&mut told_reached, true) {
+                            println!("powerd: a remote login reached this session");
+                        }
+                        reached();
+                        continue;
+                    }
                     _ => continue,
                 };
                 let Some(system) = &mut system else { continue };

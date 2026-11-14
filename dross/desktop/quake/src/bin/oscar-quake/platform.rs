@@ -24,6 +24,9 @@ struct Platform {
     window: Window,
     translator: Translator,
     focused: bool,
+    /// The most surfaces the window server gives a window, if it gives each back itself (launcher value
+    /// `window-surfaces`).
+    surfaces: Option<u32>,
 }
 
 /// Any engine thread may be here. Nothing in the engine is called while this is held.
@@ -32,8 +35,8 @@ static PLATFORM: Mutex<Option<Platform>> = Mutex::new(None);
 /// How often the window server is heard from, whatever the engine is doing.
 const PUMP_EVERY: Duration = Duration::from_millis(4);
 
-pub fn install(window: Window) {
-    *PLATFORM.lock().unwrap() = Some(Platform { window, translator: Translator::default(), focused: true });
+pub fn install(window: Window, surfaces: Option<u32>) {
+    *PLATFORM.lock().unwrap() = Some(Platform { window, translator: Translator::default(), focused: true, surfaces });
     // The engine only asks for events between frames, and starting up or loading a map takes seconds. The window
     // server disconnects a client that doesn't read, and a gamepad's sticks report all the time.
     std::thread::spawn(|| {
@@ -95,9 +98,48 @@ pub fn window_size() -> (u32, u32) {
     with(|p| p.window.dimensions())
 }
 
-/// The window's Memory as this process maps it, for as long as the process lives.
-pub fn surface() -> (*mut u8, u64) {
-    with(|p| p.window.shared_memory())
+/// The most surfaces the window may have, if the server gives each back itself; otherwise frames go to the one surface,
+/// which is free again at FrameDone.
+pub fn window_surfaces() -> Option<u32> {
+    with(|p| p.surfaces)
+}
+
+/// Asks the server for `count` more surfaces; `surface_count` grows as they come.
+pub fn request_surfaces(count: u32) {
+    with(|p| {
+        if count > 0 && p.window.request_surfaces(count).is_err() {
+            p.translator.close();
+        }
+    })
+}
+
+pub fn surface_count() -> u32 {
+    with(|p| {
+        p.pump();
+        p.window.surface_count()
+    })
+}
+
+/// Surface `index`'s Memory as this process maps it, for as long as the process lives.
+pub fn surface_at(index: u32) -> Option<(*mut u8, u64)> {
+    with(|p| p.window.surface(index))
+}
+
+/// Whether the server has given surface `index` back.
+pub fn surface_free(index: u32) -> bool {
+    with(|p| {
+        p.pump();
+        p.window.is_free(index)
+    })
+}
+
+/// Surface `index` has a finished frame in it; the GPU's fence for it must have been seen.
+pub fn present_surface(index: u32) {
+    with(|p| {
+        if p.window.present_surface(index, &[]).is_err() {
+            p.translator.close();
+        }
+    })
 }
 
 pub fn can_present() -> bool {

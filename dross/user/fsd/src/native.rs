@@ -752,6 +752,7 @@ impl Objects {
         assets: Option<&str>,
         assets_only: bool,
         wifi: Option<&str>,
+        private_only: bool,
     ) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
@@ -795,11 +796,11 @@ impl Objects {
             ("files-read", root.as_str(), false),
         ]
         .into_iter()
-        .filter(|_| !assets_only)
-        .chain(programs.filter(|_| !assets_only))
-        .chain(source.filter(|_| !assets_only))
+        .filter(|_| !assets_only && !private_only)
+        .chain(programs.filter(|_| !assets_only && !private_only))
+        .chain(source.filter(|_| !assets_only && !private_only))
         .chain(wifi.filter(|_| !assets_only))
-        .chain(assets)
+        .chain(assets.filter(|_| !private_only))
         {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
             let ours = ours.into_untyped();
@@ -1166,10 +1167,26 @@ pub fn start(
     assets_only: bool,
     writable: bool,
     wifi: Option<&str>,
+    private_only: bool,
     notify: Handle,
 ) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
         return Ok(None);
+    }
+    // A disk that was just formatted has neither directory. On a writable one they are made, so the same line
+    // serves a new disk and one that has been in use; a read-only disk without them is still refused.
+    if writable {
+        for path in [Some(root), programs].into_iter().flatten().filter(|path| path.trim_matches('/') != "") {
+            if CString::new(path).is_ok_and(|name| stat_mode(&name).is_err()) {
+                let mut create = 3u32.to_le_bytes().to_vec();
+                create.extend_from_slice(&(S_IFDIR | 0o755).to_le_bytes());
+                create.extend_from_slice(&[0; 8]);
+                create.extend_from_slice(path.as_bytes());
+                if mount_op(&create, false, &mut []).is_ok() {
+                    dross_rt::println!("new directory {path}");
+                }
+            }
+        }
     }
     let name = CString::new(root).map_err(|_| String::from("bad files-root"))?;
     let mode = stat_mode(&name).map_err(|e| format!("files-root {root}: {e}"))?;
@@ -1182,7 +1199,7 @@ pub fn start(
         if assets_only && assets.is_none() {
             return Err(String::from("assets-only requires assets-root"));
         }
-        objects.register(admin, writable, programs, source, assets, assets_only, wifi)?;
+        objects.register(admin, writable, programs, source, assets, assets_only, wifi, private_only)?;
     }
     Ok(Some(objects))
 }

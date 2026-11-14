@@ -104,6 +104,7 @@ fn run(
     let mut next_retirement = 0;
     let mut next_diagnostics = 0;
     let mut stopping: Option<u64> = None;
+    let mut waiting_for: Option<&'static str> = None;
     loop {
         if terminal.as_mut().is_some_and(|control|control.step(&mut broker)) {
             sys::log("agx: terminal admission sealed; all custody retained; no stop proof");
@@ -144,7 +145,10 @@ fn run(
             *entry = Some(status);
         }
         previous = current;
-        if now >= next_retirement {
+        // Each retirement attempt advances one firmware round trip. During a stop every pass tries, so the realms of
+        // a busy desktop retire within its deadline (results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five
+        // realms, 1143 buffers, two not retired in 4 s at one attempt per 10 ms).
+        if stopping.is_some() || now >= next_retirement {
             next_retirement = now.saturating_add(10_000_000);
             let mut candidates = [None; crate::service::MAX_CONNECTIONS];
             for (entry, peer) in candidates.iter_mut().zip(broker.peers()) {
@@ -195,6 +199,23 @@ fn run(
         }
         if let Some(deadline) = stopping {
             if broker.peers_left() == 0 {
+                // Retiring the last realm can leave work a few passes behind it; wait for it, up to the deadline.
+                let not_ready = broker.backend_mut().not_ready_to_hand_over();
+                if not_ready != waiting_for {
+                    if let Some(why) = not_ready {
+                        println!("agx service: stop: handoff waits: {why}");
+                    }
+                    waiting_for = not_ready;
+                }
+                if let Some(why) = not_ready {
+                    if now >= deadline {
+                        println!("agx service: stop: no handoff in time: {why}");
+                        return Err(Error::TimedOut);
+                    }
+                    let bits = sys::notify_wait(event, sys::clock().saturating_add(IRQ_BUSY_NS)).unwrap_or(0);
+                    fired |= bits & MAILBOX_BIT != 0;
+                    continue;
+                }
                 let mut out = Writer::default();
                 match broker.backend_mut().hand_over(&mut out) {
                     Ok(()) => {
@@ -217,7 +238,10 @@ fn run(
         // GPU completion is polled, sooner while work is outstanding. Every
         // pass remains bounded; no client endpoint or firmware wait can block
         // another one.
-        let busy = stopping.is_some() || broker.has_pending_work();
+        // A realm waiting for retirement advances one firmware round trip per pass: it is work too.
+        let busy = stopping.is_some()
+            || broker.has_pending_work()
+            || broker.peers().any(|peer| peer.state == State::Quarantined);
         let wait = match (irq.is_some(), busy) {
             (true, true) => IRQ_BUSY_NS,
             (true, false) => IRQ_IDLE_NS,

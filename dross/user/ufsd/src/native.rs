@@ -49,9 +49,14 @@ impl Registers {
     /// the standard register window. No cold resource or bootstrap boolean substitutes for it.
     #[cfg(target_arch = "aarch64")]
     pub fn sdm845(boot: &dross_rt::bootstrap::Bootstrap) -> Result<Self, Error> {
-        use dross_abi::vm;
         let authority=boot.handle("resource/qcom-ufs-power").or_else(||boot.handle("resource/ufs-power")).ok_or(Error::NotFound)?;
         let grant=boot.handle("resource/qcom-ufs-regs").or_else(||boot.handle("resource/ufs-mmio")).ok_or(Error::NotFound)?;
+        Self::sdm845_from(authority, grant)
+    }
+    /// As `sdm845`, from the UFS power grant and register grant themselves, for a thread without the bootstrap.
+    #[cfg(target_arch = "aarch64")]
+    pub fn sdm845_from(authority: Handle, grant: Handle) -> Result<Self, Error> {
+        use dross_abi::vm;
         let lease=sys::platform_power_acquire(authority)?;
         let memory=match sys::mem_physical(grant,crate::qcom::HOST_BASE,crate::qcom::HOST_MAP_BYTES) {
             Ok(memory)=>memory,Err(error)=>{let _=sys::close(lease);return Err(error);}

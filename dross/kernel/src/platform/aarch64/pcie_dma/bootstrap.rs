@@ -79,7 +79,8 @@ pub(crate) fn resources(tree:&fdt::Fdt<'_>,text:&mut String,handles:&mut Vec<Ent
     if !admitted(tree)||!crate::iommu::reserve_pcie(){return}
     native::register();
     let (producer,consumer)=ChannelEnd::pair();
-    let grants=alloc::vec![Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:SCOPE,size:1})),rights::READ|rights::WRITE|rights::TRANSFER)];
+    let grants=alloc::vec![Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::SocDma,base:SCOPE,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER)];
+    // DUPLICATE: init gives each start its own copy. Only one domain is ever created from it (owner.rs).
     producer.write(Message::new(capsule::DESCRIPTION.as_bytes().to_vec(),grants)).unwrap_or_else(|_|panic!("PCIe initial DMA capsule"));
     text.push_str("@hardware/apple-pcie-dma\n");
     handles.push(Entry::new(Object::Channel(consumer)));

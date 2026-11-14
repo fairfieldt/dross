@@ -94,6 +94,9 @@ pub mod sys {
             Ok(io.surface.as_mut_ptr() as u64)
         })
     }
+    pub fn vm_control(_: u64, _: u64, _: u64, _: u64) -> Result<u64, Error> {
+        Err(Error::BadSyscall)
+    }
     pub fn vm_unmap(_: u64, _: u64) -> Result<(), Error> {
         Ok(())
     }

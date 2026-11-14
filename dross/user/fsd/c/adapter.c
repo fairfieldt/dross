@@ -373,12 +373,13 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     }
     return 0;
 }
+static int formatting;
 static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) {
     (void)b;if(discarding)return 0;
     if(ov_on){for(uint32_t i=0;i<n;i++){int e=ov_put(at+i,(const unsigned char*)buf+i*(size_t)ov_block);if(e)return e;}return 0;}
     if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
-    int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
+    int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:formatting?0:flush_device();
 }
 static int q_covers(uint64_t at,uint32_t n){
     if(!q_on || !q_count)return 0;
@@ -396,10 +397,12 @@ static int q_on_read(void *buf,uint64_t at,uint32_t n){
 static int check_superblock(const struct ext4_sblock *sb,int readonly,int replayed){
     if(to_le16(sb->magic)!=0xef53 || to_le32(sb->log_block_size)>2)return ENOTSUP;
     uint32_t compat=to_le32(sb->features_compatible),inc=to_le32(sb->features_incompatible),ro=to_le32(sb->features_read_only);
-    /* orphan_file can be ignored only for clean, read-only filesystems without
-     * ORPHAN_PRESENT. Writable mounts continue to use the classic orphan chain. */
+    /* A read-only mount reads what is there, as Linux does on a read-only device: an unclean state (a stop that never
+     * unmounted, with the journal already checkpointed) or orphans waiting for cleanup (files deleted while open, by a
+     * stop mid-session) don't stop it; the orphans stay for the next writable mount, which cleans them up. Refusing
+     * left every read-only desktop unbootable after one unclean stop (hallow, 2026-11-14). Writable mounts use the
+     * classic orphan chain. */
     if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|0x1000u))return ENOTSUP;
-    if(readonly && (compat&0x1000u) && ((replayed==0 && !(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS)) || to_le32(sb->last_orphan) || (ro&0x10000u)))return EROFS;
     if(inc&~(EXT4_SUPPORTED_FINCOM|EXT4_FINCOM_RECOVER))return ENOTSUP;
     if(ro&~EXT4_SUPPORTED_FRO_COM)return ENOTSUP;
     if(replayed==2 && inc&EXT4_FINCOM_RECOVER)return EIO;
@@ -409,11 +412,13 @@ static int check_superblock(const struct ext4_sblock *sb,int readonly,int replay
 #include <ext4_mkfs.h>
 /* Makes a new journaled ext4 filesystem on an empty dross partition, with lwext4's own mkfs, which writes every
  * metadata block itself, so what the partition held before can't be read as metadata. Refuses a device that holds
- * an ext4, APFS or HFS+ filesystem: formatting is only ever for a new, unused partition. */
-int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]) {
+ * an ext4, APFS or HFS+ filesystem: formatting is only for a new, unused partition, or (with `replace`) over the one
+ * ext4 filesystem the caller was named. */
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16],int replace) {
     if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1)) || blocks*(uint64_t)block_size<(64u<<20))return EINVAL;
     unsigned char head[4096];int e=fsd_blocks(0,0,sizeof(head)/block_size,head);if(e)return e;
-    if(head[1024+56]==0x53 && head[1024+57]==0xef)return EEXIST;          /* ext2/3/4 */
+    /* `replace`: the caller checked the ext4 filesystem here is the one it was told to replace (fsd's %replace). */
+    if(!replace && head[1024+56]==0x53 && head[1024+57]==0xef)return EEXIST;          /* ext2/3/4 */
     if(!memcmp(head+32,"NXSB",4) || !memcmp(head+32,"APSB",4))return EEXIST; /* APFS container or volume */
     if((head[1024]=='H' && (head[1025]=='+' || head[1025]=='X')))return EEXIST; /* HFS+ */
     io_error=0;device_readonly=0;
@@ -422,7 +427,8 @@ int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uin
     static struct ext4_fs fs;memset(&fs,0,sizeof fs);
     struct ext4_mkfs_info info;memset(&info,0,sizeof info);
     info.block_size=4096;info.journal=true;info.label=label;memcpy(info.uuid,uuid,16);
-    e=ext4_mkfs(&fs,&device,&info,F_SET_EXT4);
+    /* A new filesystem nobody uses yet: its writes needn't each be flushed, only all of them before it is mounted. */
+    formatting=1;e=ext4_mkfs(&fs,&device,&info,F_SET_EXT4);formatting=0;
     if(!e)e=flush_device();
     int u=ext4_device_unregister("disk");
     return e?e:u?u:io_error;

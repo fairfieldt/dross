@@ -290,7 +290,7 @@ impl<H: Hardware, C: DmaMemory, W: ScratchWindow> ScratchDisk<H, C, W> {
         }
     }
 }
-fn completion(r: &[u8; RESPONSE_BYTES]) -> Result<()> {
+pub(super) fn completion(r: &[u8; RESPONSE_BYTES]) -> Result<()> {
     if r[0] != upiu::RESPONSE
         || r[1] != 0
         || r[2] != 0
