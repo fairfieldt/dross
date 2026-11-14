@@ -413,16 +413,17 @@ impl Owner {
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
             return say(&alloc::format!("AudioDma {e:?}"));
         }
-        for d in [apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
+        for d in [apple_pmgr::Domain::Mca0, apple_pmgr::Domain::Mca1, apple_pmgr::Domain::Mca2, apple_pmgr::Domain::I2c1, apple_pmgr::Domain::I2c3] {
             if let Err(e) = self.power.ensure_on(d, sys::after_ms(500)) {
                 return say(&alloc::format!("{d:?} {e:?}"));
             }
         }
         // Read every domain back before a register access: a load from an unpowered
         // block stalls the CPU (and this owner is on CPU 0) instead of faulting.
-        let mut states = [0u32; 5];
+        let mut states = [0u32; 6];
         for (i, d) in [
             apple_pmgr::Domain::AudioDma,
+            apple_pmgr::Domain::Mca0,
             apple_pmgr::Domain::Mca1,
             apple_pmgr::Domain::Mca2,
             apple_pmgr::Domain::I2c1,
