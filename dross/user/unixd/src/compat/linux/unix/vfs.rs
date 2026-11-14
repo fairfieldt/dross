@@ -822,12 +822,19 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
         }
     };
     let [blocks, free, files, free_files, block_size] = stats;
-    Ok(super::super::abi::statfs(
+    let mut out = super::super::abi::statfs(
         kind,
         block_size,
         [blocks, free, files, free_files],
         node.device(),
-    ))
+    );
+    // f_flags: ST_RDONLY for a filesystem served read-only, so a program can tell before it writes.
+    if let Some(r) = &node.remote {
+        if !r.mount.writable()? {
+            out[80..88].copy_from_slice(&1u64.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 /// Puts the filesystem `mount` serves at `path` (an empty directory, made if missing).
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
