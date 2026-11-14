@@ -74,8 +74,10 @@ Logs describe frames by statistics (size, mean and range of luma, mean chroma, t
 ## Not done
 
 - Manual exposure and white-balance values: the firmware's commands for them are not known. The service offers
-  the known ones (auto-exposure on and off, scene white balance, the low-light frame-rate floor and the lights'
-  mains frequency); zoom and face detection are not offered.
+  the known ones (auto-exposure on and off, the low-light frame-rate floor and the lights' mains frequency); zoom
+  and face detection are not offered. Semantic AWB (0x0b18) is never sent: it also starts the firmware's
+  semantic video, which wants buffers this program does not give, and the stream stops after about 31 frames
+  (results/apple-m2/m2-camera/run-280-irq-bisect).
 - Reading the firmware's per-frame metadata (exposure time, gain).
 - `isp_sys` through `apple-pmgr` rather than the kernel.
 - Suspend and resume.

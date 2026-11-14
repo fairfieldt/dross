@@ -150,14 +150,13 @@ impl Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
     pub auto_exposure: bool,
-    pub scene_white_balance: bool,
     /// The frame rate may fall to half in the dark, for longer exposures.
     pub low_light: bool,
     pub flicker_hz: u32,
 }
 impl Default for Controls {
     fn default() -> Self {
-        Self { auto_exposure: true, scene_white_balance: true, low_light: true, flicker_hz: 60 }
+        Self { auto_exposure: true, low_light: true, flicker_hz: 60 }
     }
 }
 impl Controls {
@@ -212,7 +211,6 @@ pub mod command {
     pub fn ae_stop(c: u32) -> (Command, usize) { (channel(0x0201, 0xc, c), 0) }
     /// The lights' mains frequency in Hz, for auto-exposure to avoid their flicker.
     pub fn ae_flicker_frequency_set(c: u32, hz: u32) -> (Command, usize) { (channel(0x8212, 0x10, c).u32(0xc, hz), 0) }
-    pub fn semantic_awb_enable(c: u32, on: bool) -> (Command, usize) { (channel(0x0b18, 0x10, c).u32(0xc, on as u32), 0) }
     pub fn ae_frame_rate_min_set(c: u32, rate: u32) -> (Command, usize) { (channel(0x020a, 0x10, c).u32(0xc, rate), 0) }
     pub fn ae_stability_set(c: u32, value: u32) -> (Command, usize) { (channel(0x021a, 0x10, c).u32(0xc, value), 0) }
     pub fn ae_stability_to_stable_set(c: u32, value: u32) -> (Command, usize) { (channel(0x0229, 0x10, c).u32(0xc, value), 0) }

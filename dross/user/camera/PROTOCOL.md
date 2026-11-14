@@ -28,13 +28,12 @@ A mode is six u32 words: width, height, row stride, format, frame bytes, frames 
 format is `NV12`: `height` rows of luma, then `height / 2` rows of interleaved Cb and Cr, every row `stride`
 bytes. Every reply begins with a status word (i32); a failed one carries nothing else.
 
-The controls are four u32 words: auto-exposure (0 or 1), scene white balance (0 or 1), low light (0 or 1) and
-the lights' mains frequency (50 or 60). They belong to the camera, not to a connection: a change takes effect at
-once on a session that is on and holds for later sessions until the service restarts. Defaults: auto-exposure,
-scene white balance and low light on, 60 Hz. Low light lets auto-exposure halve the frame rate in a dark room for
-longer exposures. Auto-exposure off holds exposure and gain where they are. Scene white balance is the camera's
-correction by scene content, on top of its usual automatic white balance. A camera without controls answers
-`CONTROLS` with the defaults and `SET_CONTROLS` with `UNSUPPORTED`.
+The controls are three u32 words: auto-exposure (0 or 1), low light (0 or 1) and the lights' mains frequency (50
+or 60). They belong to the camera, not to a connection: a change takes effect at once on a session that is on and
+holds for later sessions until the service restarts. Defaults: auto-exposure and low light on, 60 Hz. Low light
+lets auto-exposure halve the frame rate in a dark room for longer exposures. Auto-exposure off holds exposure and
+gain where they are. White balance is always automatic. A camera without controls answers `CONTROLS` with the
+defaults and `SET_CONTROLS` with `UNSUPPORTED`.
 
 ## Streaming
 

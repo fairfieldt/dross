@@ -343,12 +343,10 @@ mod driver {
     }
 
     fn to_service(c: apple_isp::Controls) -> oscar_camera::Controls {
-        oscar_camera::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
-            flicker_hz: c.flicker_hz }
+        oscar_camera::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
     }
     fn from_service(c: oscar_camera::Controls) -> apple_isp::Controls {
-        apple_isp::Controls { auto_exposure: c.auto_exposure, scene_white_balance: c.scene_white_balance, low_light: c.low_light,
-            flicker_hz: c.flicker_hz }
+        apple_isp::Controls { auto_exposure: c.auto_exposure, low_light: c.low_light, flicker_hz: c.flicker_hz }
     }
     impl Backend for Lazy<'_> {
         fn modes(&self) -> Vec<Mode> {
@@ -393,8 +391,8 @@ mod driver {
                 }
             }
             self.controls = wanted;
-            println!("isp: controls: auto-exposure {}, scene white balance {}, low light {}, flicker {} Hz", wanted.auto_exposure,
-                wanted.scene_white_balance, wanted.low_light, wanted.flicker_hz);
+            println!("isp: controls: auto-exposure {}, low light {}, flicker {} Hz", wanted.auto_exposure, wanted.low_light,
+                wanted.flicker_hz);
             Ok(controls)
         }
     }
