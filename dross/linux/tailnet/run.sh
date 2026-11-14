@@ -63,6 +63,8 @@ linux_root() { # DIR ADDRESS SCRIPT
     rm -rf "$r"; mkdir -p "$r/run" "$r/tmp"
     tar -xf target/linux/rootfs.tar -C "$r"
     common_files "$r"
+    # The Linux guests have no /dev/net/tun: tailscaled runs on its own stack there, as it always has.
+    sed -i 's/^tun=tailscale0$/tun=userspace-networking/' "$r/etc/tailscale.sh"
     cp "$d/bin/ctrl" "$r/usr/local/bin/"
     cp "$d/bin/linuxinit" "$r/init"
     [ ! -x "$nettools/iperf3" ] || cp "$nettools/iperf3" "$r/usr/local/bin/"
