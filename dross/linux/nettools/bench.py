@@ -28,12 +28,13 @@ def ping(host, count, interval):
     return summary, done.stdout
 
 
-def iperf(host, local, reverse, seconds, out, name):
+def iperf(host, local, reverse, seconds, out, name, bind=None):
     server = subprocess.Popen(['iperf3', '-s', '-1', '-B', local, '-p', '5201'], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
     time.sleep(1)
     try:
-        run = ssh(host, f'iperf3 -c {local} -p 5201 -t {seconds} -J' + (' -R' if reverse else ''), timeout=seconds + 60)
+        run = ssh(host, f'iperf3 -c {local} -p 5201 -t {seconds} -J' + (' -R' if reverse else '') + (f' -B {bind}' if bind else ''),
+                  timeout=seconds + 60)
     finally:
         try:
             server.wait(timeout=10)
@@ -57,6 +58,7 @@ def main():
     p.add_argument('--seconds', type=int, default=10)
     p.add_argument('--pings', type=int, default=1000)
     p.add_argument('--far', default='https://example.com/')
+    p.add_argument('--bind', help="the machine's own address to send from, to measure one of its links")
     p.add_argument('--key', type=Path, help="root's private key there, with known_hosts beside it")
     p.add_argument('--host-key-alias', help='the name its host key is known by in that known_hosts')
     a = p.parse_args()
@@ -72,11 +74,11 @@ def main():
     (a.out / 'ping-idle.txt').write_text(text)
 
     for name, reverse in [('iperf-up', False), ('iperf-down', True)]:
-        summary[name] = iperf(a.host, a.local, reverse, a.seconds, a.out, name)
+        summary[name] = iperf(a.host, a.local, reverse, a.seconds, a.out, name, a.bind)
 
     # Latency under load: this host's pings while the machine downloads.
     result = {}
-    loader = threading.Thread(target=lambda: result.update(iperf(a.host, a.local, True, a.seconds, a.out, 'iperf-loaded')))
+    loader = threading.Thread(target=lambda: result.update(iperf(a.host, a.local, True, a.seconds, a.out, 'iperf-loaded', a.bind)))
     loader.start()
     time.sleep(2)
     summary['ping_loaded'], text = ping(a.host, (a.seconds - 4) * 10, 0.1)
@@ -91,7 +93,8 @@ def main():
     server = http.server.ThreadingHTTPServer((a.local, 0), lambda *x: Quiet(*x, directory=str(a.out)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    run = ssh(a.host, f'for i in $(seq 20); do curl -s -o /dev/null -w "%{{time_connect}} %{{time_total}}\\n" '
+    via = f'--interface {a.bind} ' if a.bind else ''
+    run = ssh(a.host, f'for i in $(seq 20); do curl -s {via}-o /dev/null -w "%{{time_connect}} %{{time_total}}\\n" '
                       f'http://{a.local}:{port}/summary.json; done')
     server.shutdown()
     (a.out / 'connect.txt').write_text(run.stdout + run.stderr)
@@ -101,7 +104,7 @@ def main():
                               'median_request_ms': round(statistics.median(r[1] for r in rows) * 1000, 2)}
 
     # A far server: DNS, connect, TLS and the whole request, five times.
-    run = ssh(a.host, f'for i in 1 2 3 4 5; do curl -s -o /dev/null -w "%{{time_namelookup}} %{{time_connect}} '
+    run = ssh(a.host, f'for i in 1 2 3 4 5; do curl -s {via}-o /dev/null -w "%{{time_namelookup}} %{{time_connect}} '
                       f'%{{time_appconnect}} %{{time_total}}\\n" {a.far}; done')
     (a.out / 'far.txt').write_text(run.stdout + run.stderr)
     rows = [tuple(map(float, line.split())) for line in run.stdout.splitlines() if line.strip()]
