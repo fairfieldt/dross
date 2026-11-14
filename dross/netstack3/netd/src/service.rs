@@ -9,6 +9,10 @@ use dross_rt::{
 use oscar_netstack3_engine::{Engine, Error as NetError, IpEndpoint, SocketId};
 
 pub const MAX_CONNECTIONS: usize = 1024;
+/// A provider whose clients get resolver factories rather than network ones.
+pub const RESOLVE: u32 = 5;
+/// Resolver factories at once: one per program with network reach, as the launcher starts them.
+pub const MAX_RESOLVERS: usize = 64;
 pub const CHANNEL_RIGHTS: u32 = dross_abi::rights::READ
     | dross_abi::rights::WRITE
     | dross_abi::rights::WAIT
@@ -328,7 +332,8 @@ pub struct Daemon {
     pub factories: Vec<Factory>,
     pub providers: Vec<Provider>,
     pub resolver: Option<oscar_resolver::Resolver>,
-    pub resolver_factory: Option<Factory>,
+    /// Resolver factories: the seed's `native/resolver`, and one for each client of the broker's `net/resolve`.
+    pub resolvers: Vec<Factory>,
     pub queries: Vec<crate::query::Query>,
     /// Links added at run time and their configuration channels (LINKS.md).
     pub links: crate::links::Links,
@@ -549,7 +554,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         _ => return Err(Error::InvalidArgs),
     };
     // Every connection subscribes, and factories, providers and queries (two each, up to MAX_JOBS) besides.
-    let queue = EventQueue::create(MAX_CONNECTIONS + 256)?;
+    let queue = EventQueue::create(MAX_CONNECTIONS + 256 + MAX_RESOLVERS)?;
     if matches!(&nic, Transport::Ethernet(_)) {
         startup(&mut engine, &mut nic, manager.as_mut(), &queue)?;
     }
@@ -586,18 +591,22 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let mut providers = Vec::new();
     if let Some(admin) = seed.take("services") {
         let mut admin = dross_rt::protocol::directory::Client::new(admin);
-        for (name, rights) in [
-            ("net/connect", 1),
-            ("net/listen", 2),
-            ("net/network", 3),
-            ("net/datagram", 4),
+        use dross_rt::protocol::schema::{PROTOCOL_NETWORK, PROTOCOL_RESOLVER};
+        // net/resolve: name lookups through netd's resolver, so every program with network reach finds the same names
+        // (tailnet names through MagicDNS among them) with no DNS or proxy settings of its own.
+        for (name, rights, protocol) in [
+            ("net/connect", 1, PROTOCOL_NETWORK),
+            ("net/listen", 2, PROTOCOL_NETWORK),
+            ("net/network", 3, PROTOCOL_NETWORK),
+            ("net/datagram", 4, PROTOCOL_NETWORK),
+            ("net/resolve", RESOLVE, PROTOCOL_RESOLVER),
         ] {
             let (ours, theirs) = dross_rt::owned::Channel::pair()?;
             let ours = ours.into_untyped();
             admin
                 .register(
                     name,
-                    dross_rt::protocol::schema::PROTOCOL_NETWORK,
+                    protocol,
                     dross_rt::protocol::directory::ENDPOINT_RIGHTS,
                     theirs.into_untyped(),
                     Deadline::from_now(dross_rt::deadline::Duration::from_secs(10)),
@@ -622,18 +631,22 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         current: None,
     };
     dns.current = dns.configured[0];
-    let resolver = if resolver_endpoint.is_some() {
+    let resolver = if resolver_endpoint.is_some() || !providers.is_empty() {
         Some(match dns.configured[0] {
             Some(server) => oscar_resolver::Resolver::new(server).map_err(|_| Error::InvalidArgs)?,
             // Lookups wait for a link with a server, from its configuration or its lease.
             None if dhcp || seed.value("dhcp2") == Some("1") || dns.configured[1].is_some() => {
                 oscar_resolver::Resolver::without_server().map_err(|_| Error::NoMemory)?
             }
-            None => return Err(Error::InvalidArgs),
+            None if resolver_endpoint.is_some() => return Err(Error::InvalidArgs),
+            // net/resolve alone: lookups wait for a server, as with a lease.
+            None => oscar_resolver::Resolver::without_server().map_err(|_| Error::NoMemory)?,
         })
     } else {
         None
     };
+    let mut resolvers = Vec::new();
+    resolvers.try_reserve_exact(MAX_RESOLVERS).map_err(|_| Error::NoMemory)?;
     let resolver_factory = resolver_endpoint
         .map(|endpoint| {
             let wait = crate::wait::Registration::new(
@@ -662,6 +675,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     {
         return Err(Error::BadHandle);
     }
+    if let Some(f) = resolver_factory {
+        resolvers.push(f);
+    }
     if seed.remaining() != 0 {
         return Err(Error::AccessDenied);
     }
@@ -674,7 +690,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         factories,
         providers,
         resolver,
-        resolver_factory,
+        resolvers,
         queries,
         links: Default::default(),
         next_observer: 1,
@@ -712,6 +728,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     drop(ready);
     sys::log("netd: Netstack3 ready");
     let mut reported_dad_failure = false;
+    let mut health = crate::health::Health::default();
     // Whether anything may have changed since the stack was last looked at. All that a wake for a request that changes
     // nothing has to do is answer it.
     let mut changed = true;
@@ -758,6 +775,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= second.service(&mut daemon.engine);
             }
             more |= crate::links::service(&mut daemon);
+            health.service(&mut daemon.engine, sys::clock());
             if let Some(resolver) = &mut daemon.resolver {
                 dns.update(
                     resolver,
@@ -869,6 +887,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= second.service(&mut daemon.engine);
             }
             more |= crate::links::service(&mut daemon);
+            health.service(&mut daemon.engine, sys::clock());
             daemon.look_at_changes(&mut sockets);
             // What changed, and what was just made; those that die here are dealt with on their next turn.
             core::mem::swap(&mut batch, &mut daemon.connections.active);
@@ -896,6 +915,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let Some(second) = &second {
                 deadline = deadline.min(second.deadline());
             }
+            deadline = deadline.min(health.deadline());
             if let Some(resolver) = &daemon.resolver {
                 if let Some(d) = resolver.next_deadline() {
                     deadline = deadline.min(d);
@@ -919,7 +939,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             && daemon.factories.is_empty()
             && daemon.providers.is_empty()
             && daemon.connections.is_empty()
-            && daemon.resolver_factory.is_none()
+            && daemon.resolvers.is_empty()
             && daemon.queries.is_empty()
         {
             return Ok(());

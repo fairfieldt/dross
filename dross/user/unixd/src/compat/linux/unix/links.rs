@@ -368,8 +368,10 @@ pub fn resolv_conf(text: &str) -> (Vec<[u8; 4]>, Vec<&str>) {
 }
 
 /// `/etc/resolv.conf` was replaced. When a program such as tailscaled points it at a name server routed through a link it
-/// added (MagicDNS at 100.100.100.100 through tailscale0), netd's resolver sends that link's search domains there too, so
-/// native programs find the same names (opcode 8). A link that no longer has one is cleared.
+/// added (MagicDNS at 100.100.100.100 through tailscale0), netd's resolver sends names there too, so native programs find
+/// the same names (opcode 8). The first name server, which the C library asks first, gets every name (the root, "."):
+/// tailscaled names it alone when it also serves split DNS routes, such as a company domain, that a search list can't
+/// say. A later one gets the search domains. A link that no longer has one is cleared, and names go back to the default.
 pub fn resolver_changed(p: &Arc<Process>) {
     let text = super::files::open(p, "/etc/resolv.conf", 0, 0)
         .and_then(|file| file.read(p, 16 * 1024, Some(0)))
@@ -377,8 +379,8 @@ pub fn resolver_changed(p: &Arc<Process>) {
     let text = core::str::from_utf8(&text).unwrap_or("");
     let (servers, domains) = resolv_conf(text);
     let routes = ROUTES.lock().clone();
-    let mut wanted: Vec<([u8; 16], [u8; 4])> = Vec::new();
-    for server in servers {
+    let mut wanted: Vec<([u8; 16], [u8; 4], bool)> = Vec::new();
+    for (n, server) in servers.into_iter().enumerate() {
         let mut bytes = [0; 16];
         bytes[..4].copy_from_slice(&server);
         let best = routes
@@ -386,23 +388,24 @@ pub fn resolver_changed(p: &Arc<Process>) {
             .filter(|r| r.destination.contains(&bytes, 4))
             .max_by_key(|r| r.destination.prefix);
         if let Some(route) = best {
-            if !wanted.iter().any(|(name, _)| *name == route.name) {
-                wanted.push((route.name, server));
+            if !wanted.iter().any(|(name, _, _)| *name == route.name) {
+                wanted.push((route.name, server, n == 0));
             }
         }
     }
     let before = core::mem::take(&mut *RESOLVING.lock());
-    for name in before.iter().filter(|name| !wanted.iter().any(|(w, _)| w == *name)) {
+    for name in before.iter().filter(|name| !wanted.iter().any(|(w, _, _)| w == *name)) {
         let mut payload = name.to_vec();
         payload.extend_from_slice(&Address::v4([0; 4], 32).wire());
         payload.extend_from_slice(&0u32.to_le_bytes());
         let _ = Netd.status(8, &payload);
     }
-    for (name, server) in wanted {
+    for (name, server, first) in wanted {
         let mut payload = name.to_vec();
         payload.extend_from_slice(&Address::v4(server, 32).wire());
-        payload.extend_from_slice(&(domains.len() as u32).to_le_bytes());
-        for domain in &domains {
+        let suffixes: Vec<&str> = if first { alloc::vec!["."] } else { domains.clone() };
+        payload.extend_from_slice(&(suffixes.len() as u32).to_le_bytes());
+        for domain in &suffixes {
             payload.extend_from_slice(domain.as_bytes());
             payload.push(0);
         }
