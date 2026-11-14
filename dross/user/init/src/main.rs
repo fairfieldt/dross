@@ -483,6 +483,9 @@ fn main(boot: Handle) -> i32 {
     checked_exit(system, if ok { 0 } else { 1 })
 }
 
+/// The longest the graphics drain may take when a platform restart or power-off follows: applications get time
+/// to save, and the disks time to finish before powerd stops waiting (60 s).
+const DRAIN_BEFORE_RESET_MS: u64 = 20_000;
 /// Stop applications and presentation before asking gpud to prove DMA drain.
 fn drain_graphics() -> bool {
     GRAPHICS.with(|owners| {
@@ -493,6 +496,10 @@ fn drain_graphics() -> bool {
         // A platform restart or power-off resets the GPU with the machine, so the
         // AGX owner and its memory stay as they are until then.
         let platform_reset = PLATFORM_POWER.with(|p| p.is_some());
+        // Before a platform reset the whole drain gets DRAIN_BEFORE_RESET_MS, so the disks still finish inside
+        // powerd's bound on the session end (powerd::system::SESSION_END_NS) even if no owner answers.
+        let budget = platform_reset.then(|| sys::after_ms(DRAIN_BEFORE_RESET_MS));
+        let within = |ms: u64| budget.map_or(sys::after_ms(ms), |end| sys::after_ms(ms).min(end));
         if platform_reset && owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
             println!("graphics shutdown: apple-agxd retained until the platform resets");
         } else if owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
@@ -508,7 +515,7 @@ fn drain_graphics() -> bool {
             && let Some((process, stop)) = service::halt("oscar-launcher")
         {
             let _ = sys::channel_write(stop, dross_rt::service::STOP, &[]);
-            let status = sys::process_wait(process, sys::after_ms(40_000));
+            let status = sys::process_wait(process, within(40_000));
             let _ = sys::close(stop);
             let _ = sys::close(process);
             if status != Ok(0) {
@@ -529,7 +536,7 @@ fn drain_graphics() -> bool {
                 // Driver channel-close cleanup is asynchronous. Busy may be
                 // retried within the same finite drain window; all other errors
                 // retain the epoch. CPU owners acknowledge only after close.
-                let until = sys::after_ms(if kind == "gpud" { 5000 } else { 40_000 });
+                let until = within(if kind == "gpud" { 5000 } else { 40_000 });
                 let acknowledged = loop {
                     // An owner may already have queued its clean-exit proof.
                     let _ = sys::channel_write(*control, command, &[]);
@@ -545,7 +552,7 @@ fn drain_graphics() -> bool {
                         _ => break false,
                     }
                 };
-                let status = sys::process_wait(*process, sys::after_ms(5000));
+                let status = sys::process_wait(*process, within(5000));
                 if !acknowledged || status != Ok(0) {
                     if platform_reset {
                         println!("graphics shutdown: {name} did not prove checked drain and normal exit; the platform reset stops it");
@@ -606,10 +613,14 @@ fn restart_for(system: Handle, reason: u64) {
 /// still running afterwards, the kernel's own exit path follows.
 fn platform_power(system: Handle, action: powerd::system::Action, channel: Handle) {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
+    // Logged before and after: the kernel log is the only record once the disks are finished.
+    println!("power: finishing the disks before the platform {action:?}");
+    let started = sys::clock();
     if let Err(e) = sys::system_prepare_exit(system) {
         println!("power: disks did not finish ({e:?}); no platform {action:?}");
         return;
     }
+    println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
     let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
     let route = action.route();
     let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {
