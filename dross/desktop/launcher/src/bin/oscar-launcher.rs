@@ -781,13 +781,15 @@ impl Desktop<'_> {
         let b = self.b;
         let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
         let present = self.present(&programs);
+        // The browser's supervisor, given alone or in the image's program pack.
+        let supervisor = self.has_module("oscar-native-supervisor");
         self.available = ENTRIES
             .iter()
             .zip(present)
             .filter(|(_, here)| *here)
             .map(|(e, _)| e)
             // The browser renders through a gpu grant, or on the CPU where that is configured.
-            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
+            .filter(|e| e.command != "browser" || supervisor
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| {
                 e.command != "quake-wgpu"
@@ -1077,12 +1079,12 @@ impl Desktop<'_> {
         }
         // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
+        let supervisor = self.module("oscar-native-supervisor").ok_or(Error::NotFound)?;
         // A shipped browser takes the place of the built-in one, as for the other programs.
         let shipped: Option<OwnedHandle> = self.shipped("oscar-browser-window").map(|memory| unsafe { OwnedHandle::from_raw(memory) });
         let image = match &shipped {
             Some(memory) => memory.as_handle().as_raw(),
-            None => b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?,
+            None => self.module("oscar-browser-window").ok_or(Error::NotFound)?,
         };
         let mut owners: Vec<OwnedHandle> = Vec::new();
         let mut boot = Builder::default().value("child-name", "oscar-browser-window")
