@@ -334,7 +334,13 @@ def main():
                    bluetooth_check=args.bluetooth_check)
     chosen = set()
     base_conf = (inputs / 'init.conf').read_text()
-    configuration(base_conf, chosen_out=chosen, **options)
+    rendered = configuration(base_conf, chosen_out=chosen, **options)
+    # The internal SSD's owner comes with any feature that serves it (system-disk, which wifi and boot-update both
+    # require), not only with --boot-update: an image without it never mounts /system (#279).
+    if any(line.split()[:2] == ['service', 'apple-ans'] for line in rendered.splitlines()) and 'apple-ans' not in services:
+        subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                        '--config', 'profile.release.debug=0', '-p', 'apple-ans'], cwd=ROOT, check=True)
+        services.append('apple-ans')
     tailscale_state = desktop_graph.tailscale_state('hallow', chosen)
     if args.tailscale and tailscale_state == desktop_graph.TAILSCALE_STATE and (args.writable_files_root is None or args.read_only_disk):
         parser.error('--tailscale keeps the node\'s identity on the data disk here: add --writable-files-root, or a system disk (--wifi or --boot-update).')
