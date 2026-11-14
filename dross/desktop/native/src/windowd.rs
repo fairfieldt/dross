@@ -36,11 +36,10 @@ struct Surface {
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
     fn new(window: u32, generation: u32, index: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
-        // Contiguous memory is aligned to whole 16 KiB granules, so an Apple GPU
-        // can import a surface whose size is a granule multiple instead of
-        // reading pixels back. The size stays page-rounded: existing clients
-        // require exactly that. Fragmented memory falls back to ordinary pages.
-        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
+        // Whole 16 KiB granules, which is all an Apple GPU imports (Honeykrisp's host-memory import), so a GPU app
+        // copies its frames into the surface on the GPU. Contiguous memory is granule-aligned; fragmented memory falls
+        // back to ordinary pages, which a GPU can't import. Clients take a surface from the pixels' size up to this.
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(16384);
         let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
         let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
             Ok(at) => at,

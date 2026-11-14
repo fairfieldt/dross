@@ -461,6 +461,9 @@ struct Timing {
     slow: u32,
     shown: u32,
     dropped: u32,
+    /// Shown frames by how they reached the window: copied on the GPU into its imported surface, or by the CPU.
+    gpu_copied: u32,
+    cpu_copied: u32,
     interval: (Duration, Duration),
     fence: (Duration, Duration, u32),
     server: (Duration, Duration, u32),
@@ -474,7 +477,7 @@ impl Timing {
     const SLOW: Duration = Duration::from_millis(40);
     const SLOW_LINES: u32 = 8;
     const fn new() -> Self {
-        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
+        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, gpu_copied: 0, cpu_copied: 0, interval: (Duration::ZERO, Duration::ZERO),
                fence: (Duration::ZERO, Duration::ZERO, 0), server: (Duration::ZERO, Duration::ZERO, 0) }
     }
     fn add(sum: &mut (Duration, Duration), value: Duration) {
@@ -502,11 +505,13 @@ impl Timing {
                 format!("{:.3}/{:.3}", sum.as_secs_f64() * 1e3 / n.max(1) as f64, max.as_secs_f64() * 1e3)
             };
             println!(
-                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} interval_ms={} fence_ms={} server_ms={}",
+                "oscar-quake: timing seconds={:.1} frames={} shown={} dropped={} gpu_copied={} cpu_copied={} interval_ms={} fence_ms={} server_ms={}",
                 (at - since).as_secs_f64(),
                 self.frames,
                 self.shown,
                 self.dropped,
+                self.gpu_copied,
+                self.cpu_copied,
                 ms(self.interval, self.intervals),
                 ms((self.fence.0, self.fence.1), self.fence.2),
                 ms((self.server.0, self.server.1), self.server.2)
@@ -520,8 +525,13 @@ impl Timing {
     fn server_seen(&mut self, value: Duration) {
         Self::wait(&mut self.server, value);
     }
-    fn presented(&mut self, shown: bool) {
-        if shown { self.shown += 1 } else { self.dropped += 1 }
+    /// A frame shown, copied on the GPU (true) or by the CPU (false), or None if it was dropped.
+    fn presented(&mut self, gpu: Option<bool>) {
+        match gpu {
+            Some(true) => (self.shown, self.gpu_copied) = (self.shown + 1, self.gpu_copied + 1),
+            Some(false) => (self.shown, self.cpu_copied) = (self.shown + 1, self.cpu_copied + 1),
+            None => self.dropped += 1,
+        }
     }
 }
 
@@ -911,7 +921,6 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
     let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
     let Some(presenter) = chain.presenter.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
     let slot = presenter.free(chain.released);
-    let free = slot.is_some();
     let buffers = [slot.map_or(chain.nothing, |slot| chain.copies[index][slot])];
     let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
     let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&buffers);
@@ -924,7 +933,8 @@ unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfo
             presenter.pending[slot].store(true, Ordering::Release);
             let _ = presenter.go.send(slot);
         }
-        TIMING.lock().unwrap().presented(free);
+        let gpu = slot.map(|slot| matches!(chain.slots[slot].target, Target::Window(_)));
+        TIMING.lock().unwrap().presented(gpu);
     }
     if !results.is_null() {
         // SAFETY: one result per swapchain.
