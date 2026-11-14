@@ -51,7 +51,7 @@ def configuration(base,fonts,apps):
         if line.startswith('require smcready '):
             lines+=['native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready',
                     'require powerready 5000 7265616479']
-        if line.startswith('require fsready '):lines.append('native-check apple-boot-state 0 @bootstate=services')
+        if line.startswith(('require fsready ', 'wait fsready ')):lines.append('native-check apple-boot-state 0 @bootstate=services')
     grants=' '.join('@module/'+name+'=module/'+name for name in apps)
     fonts=' '.join('@/usr/share/fonts/'+name+'=file/'+name for name in fonts)
     lines.extend([

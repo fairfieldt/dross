@@ -25,13 +25,16 @@ PLATFORMS = app_catalog.DESKTOP / 'oscar/platforms'
 FILES_ROOT, PROGRAMS_ROOT = '/home', '/oscar'
 # The kernel log of this boot and the three before it (unix/probe/logd.c), on the data disk.
 LOG_ROOT = '/log'
-READY = 'require fsready 60000 7265616479'
+# The data disk is waited for, not required: a failed disk leaves the machine up and reachable over SSH, with the
+# error in the log, rather than stopping the boot (and resetting) with nothing to read.
+READY = 'wait fsready 60000'
 # A launcher stop waits up to 20 s for a Quake session's supervisor; init gives it this long.
 LAUNCHER_STOP_MS = 25000
 # Words a platform or feature group may add to the graph's lines, and its own lines by where they go.
 WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 'tray')
-# drivers: before the disk and network; services: once the disk is ready, before the network is waited for;
-# late: after SSH, before the session; after-session; end: how the session ends.
+# drivers: before the disk and network; services: once the disk has been waited for, before the network is;
+# late: after the network wait, before the session; after-session; end: how the session ends. SSH starts before the
+# disk is waited for, and neither the disk nor the network stops the boot.
 LINES = ('channels', 'drivers', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
 KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
@@ -210,7 +213,7 @@ def record(name, inputs=(), features=(), data=None):
 
 
 def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, start='terminal', tailscale=True,
-              launcher_extra='', catalog=None, grant_prefix='@module/'):
+              launcher_extra='', catalog=None, grant_prefix='@module/', read_only=False):
     """The platform's init.conf. `fonts` are the launcher's and tray's font grants; `values` fill {NAME} in the
     platform's lines (an address, say); `launcher_extra` is what the image adds for build inputs (the browser's
     checked assets)."""
@@ -229,7 +232,10 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     apps = joined('@module/apps.conf=apps', ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
     rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
-    writable = ' %writable=1' if data.get('writable', True) else ''
+    # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
+    # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.
+    writable = ' %writable=1' if data.get('writable', True) and not read_only else ''
+    tailscale = tailscale and bool(writable)
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
@@ -239,20 +245,24 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             *lines(selected, 'drivers', values),
             overriding(joined('native fsd @disk=block @root=service @fsadmin=services @fsready=ready',
                               f'%files-root={files} %source-root={files} %programs-root={programs} %epoch=$boot-epoch',
-                              words(selected, 'fsd', values)) + writable),
+                              # A read-only disk gets no links made (fsd still serves a root an existing link leads to).
+                              ' '.join(w for w in words(selected, 'fsd', values).split()
+                                       if not (read_only and w.startswith('%link=')))) + writable),
             joined('native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready',
                    words(selected, 'netd', values)),
+            # SSH first, on every image: a root shell needs no data disk, so a disk that fails is one command to look
+            # at. The root's host key is an OpenSSH one (`ssh-hostkey = "openssh:PATH"`, the default) converted for
+            # Dropbear, or Dropbear's own; desktop/oscar/sshd-loop.sh starts it whenever the network can take it.
+            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
+            f'start /bin/busybox sh /etc/sshd-loop.sh {"/tmp/hostkey" if key_kind == "openssh" else key_path}',
             READY,
             # The folder ship.py writes programs and the app list to; the launcher's shipped build is read from it.
-            f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}',
+            *([f'check /bin/busybox 0 mkdir -p /disk{programs}/bin/{version} /disk{files}'] if writable else []),
             # The kernel log kept on the data disk across resets; init restarts it (a Unix program as a service).
             *([f'service /usr/bin/logd %unix=1 /disk{LOG_ROOT}'] if writable else []),
             *lines(selected, 'services', values),
-            'require netready 30000 7265616479',
-            # SSH on port 22 on every address, for tools/ship.py and a shell, with the root's host key: an OpenSSH one
-            # (`ssh-hostkey = "openssh:PATH"`, the default) converted for Dropbear, or Dropbear's own.
-            *([f'check /usr/sbin/dropbearconvert 0 openssh dropbear {key_path} /tmp/hostkey'] if key_kind == 'openssh' else []),
-            f'start /usr/sbin/dropbear -F -s -p 22 -r {"/tmp/hostkey" if key_kind == "openssh" else key_path}']
+            # What follows may want the network; without one it goes on, and says so.
+            'wait netready 30000']
     if tailscale:
         conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
                  'start /bin/busybox sh /etc/tailscale.sh']

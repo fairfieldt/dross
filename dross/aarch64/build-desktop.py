@@ -150,6 +150,9 @@ def main():
         archive.addfile(entry, io.BytesIO(identity))
         # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
         archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
+        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
+        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
+        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
         archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
         for name, path in desktop_graph.unix_tools('aarch64', out).items():
             archive.add(path, arcname=name)
