@@ -216,8 +216,11 @@ fn main() {
                 server.damage_everything();
                 return Ok(());
             };
-            // The old device is lost; dropping it keeps whatever it may still name until the process ends.
-            drop(core::mem::replace(&mut renderer, fresh));
+            // The old device is lost: it is left, not destroyed, and keeps whatever it may still name until the
+            // process ends.
+            let mut old = core::mem::replace(&mut renderer, fresh);
+            old.abandon();
+            drop(old);
             frame = Frame::new(logical_width, logical_height).map_err(|_| dross_rt::Error::NoResources)?;
             server.damage_everything();
             eprintln!("windowd graphics: {} again", renderer.device_name);
