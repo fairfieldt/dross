@@ -594,10 +594,14 @@ fn checked_exit(system: Handle, status: u64) -> ! {
 /// still running afterwards, the kernel's own exit path follows.
 fn platform_power(system: Handle, action: powerd::system::Action, channel: Handle) {
     use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
+    // Logged before and after: the kernel log is the only record once the disks are finished.
+    println!("power: finishing the disks before the platform {action:?}");
+    let started = sys::clock();
     if let Err(e) = sys::system_prepare_exit(system) {
         println!("power: disks did not finish ({e:?}); no platform {action:?}");
         return;
     }
+    println!("power: disks finished in {} ms", (sys::clock() - started) / 1_000_000);
     let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
     let route = action.route();
     let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {
