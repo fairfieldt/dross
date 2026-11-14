@@ -282,6 +282,14 @@ impl Service {
         }
         n
     }
+    /// The newest event revision, for the handoff.
+    pub fn revision(&self) -> u64 {
+        self.cache.revision()
+    }
+    /// Continues a previous run's event numbering, before its connections are resumed.
+    pub fn resume_revision(&mut self, revision: u64) {
+        self.cache.resume_from(revision);
+    }
     /// The connections a previous run handed over (`handoff`), served from now on. How many were taken.
     pub fn resume(&mut self, words: &[u64], handles: &[Handle]) -> usize {
         let mut taken = 0;
