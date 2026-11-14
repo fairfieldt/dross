@@ -24,7 +24,13 @@ pub struct Mount {
     changes: Arc<AtomicU64>,
     contents: Arc<Contents>,
     asked_native: core::sync::atomic::AtomicBool,
+    /// Whether the server has answered. init registers a `mount` line long before its server starts, and a request
+    /// before then would wait with every lookup held up behind it, as path calls hold the namespace (`files.rs`).
+    served: core::sync::atomic::AtomicBool,
 }
+/// How long a request waits for the first answer from a server, holding up other lookups meanwhile. A server that
+/// has started has long answered the question `Mount::new` left it; one that hasn't may not start for minutes.
+const FIRST_ANSWER_NS: u64 = 50_000_000;
 /// Goes up after anything that may have changed a file's bytes: its inode's count (some share one), or for a change
 /// that doesn't say which, all of them.
 struct Contents {
@@ -390,7 +396,7 @@ impl Drop for Guard<'_> {
 
 impl Mount {
     pub fn new(endpoint: Arc<ChannelEnd>) -> Arc<Mount> {
-        Arc::new(Mount {
+        let mount = Arc::new(Mount {
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
             endpoint,
             busy: WaitCell::new(false),
@@ -404,7 +410,41 @@ impl Mount {
             asked_native: core::sync::atomic::AtomicBool::new(false),
             views: Mutex::new(alloc::collections::BTreeMap::new()),
             mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
-        })
+            served: core::sync::atomic::AtomicBool::new(false),
+        });
+        // Asked now, whether it writes, so the answer is waiting by the time anything looks. Unasked, requests report
+        // the channel's error as they always have.
+        if mount.endpoint.write(Message::new(11u32.to_le_bytes().to_vec(), Vec::new())).is_err() {
+            mount.served.store(true, Ordering::Release);
+        }
+        mount
+    }
+    /// Whether the server has answered by `deadline` (EAGAIN if not: it may not have started).
+    pub fn ready(&self, deadline: u64) -> Result<(), Errno> {
+        if self.served.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.busy
+            .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
+            .map_err(|_| EAGAIN)?;
+        let _guard = Guard(&self.busy);
+        if self.served.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let reply = match self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline) {
+            Ok(reply) => reply,
+            Err(crate::ipc::ReadError::Wait(_)) => return Err(EAGAIN),
+            Err(_) => return Err(5),
+        };
+        if reply.bytes.get(..8).is_some_and(|b| i64::from_le_bytes(b.try_into().unwrap()) >= 0) {
+            self.mode
+                .store(if reply.bytes.get(8) == Some(&1) { 2 } else { 1 }, Ordering::Release);
+        }
+        self.served.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn ready_soon(&self) -> Result<(), Errno> {
+        self.ready(time::now_ns().saturating_add(FIRST_ANSWER_NS))
     }
 
     /// One request and its reply; one at a time per mount.
@@ -413,6 +453,7 @@ impl Mount {
         let change = !matches!(request.get(..4), Some([1 | 2 | 10 | 11 | 15 | 18, 0, 0, 0]));
         // A file's bytes, by its path.
         let contents = matches!(request.get(..4), Some([4 | 5, 0, 0, 0]));
+        self.ready_soon()?;
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
         if change {
             self.changes.fetch_add(1, Ordering::Release);
@@ -432,7 +473,8 @@ impl Mount {
     }
     /// Once, the first time anything is about to be kept: a server without the page has no native programs to count.
     fn ask_native(&self) {
-        if self.asked_native.swap(true, Ordering::AcqRel) {
+        // Not yet, without waiting: what is kept before the first answer is asked about again.
+        if !self.served.load(Ordering::Acquire) || self.asked_native.swap(true, Ordering::AcqRel) {
             return;
         }
         let Ok(reply) = self.rpc(20u32.to_le_bytes().to_vec()) else { return };
@@ -444,6 +486,7 @@ impl Mount {
         }
     }
     pub fn open_file(&self, path: &str, flags: u32) -> Result<Arc<OpenFile>, Errno> {
+        self.ready_soon()?;
         self.ask_native();
         let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| 12)?;
         let mut req = 14u32.to_le_bytes().to_vec();
@@ -660,6 +703,10 @@ impl Mount {
     }
     /// The answer comes on a channel of its own, so lookups on this mount go on while the disk flushes.
     pub fn sync(&self) -> Result<(), Errno> {
+        // Nothing has been written through a server that hasn't answered.
+        if !self.served.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
         match rpc(
             &self.endpoint,
@@ -685,6 +732,8 @@ impl Mount {
     }
     /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
     pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
+        // One that hasn't started needn't hold up the reset for the whole of `deadline`.
+        self.ready(deadline.min(time::now_ns().saturating_add(FIRST_ANSWER_NS)))?;
         self.busy
             .wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true))
             .map_err(|_| ETIMEDOUT)?;
@@ -779,6 +828,7 @@ impl Mount {
     /// The file at `path`, whole, read-only. Reading a large file takes as long as the disk does, so the reply comes
     /// on a channel of its own and the mount serves other requests meanwhile.
     pub fn open(&self, path: &str) -> Result<Arc<Memory>, Errno> {
+        self.ready_soon()?;
         let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
         let mut req = 17u32.to_le_bytes().to_vec();
         req.extend_from_slice(path.as_bytes());
