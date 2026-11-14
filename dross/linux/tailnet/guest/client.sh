@@ -21,6 +21,9 @@ sees() { $TS status 2>/dev/null | grep -q sbx-peer; }
 await sees && echo TAILNET-CLIENT-SEES-PEER
 $TS status
 LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
+# The peer's SSH test (inbound) first, alone: run alongside the bulk transfers below, its upload measured those instead.
+done_ssh() { [ -f /tmp/ssh-done ]; }
+TRIES=240 await done_ssh && echo TAILNET-INBOUND-SSH-DONE
 LIMIT=90 bounded sbx socks $SOCKS sbx-peer:5000 15s
 if [ -f /etc/tailnet-tun ]; then
     # Where tailscaled's goroutines wait after the bulk transfer, in case the path stalled.
@@ -33,8 +36,6 @@ if [ -f /etc/tailnet-tun ]; then
     LIMIT=30 bounded iperf3 -4 -c sbx-peer -t 10 -R | sed 's/^/TAILNET-IPERF-RECEIVE /'
 fi
 $TS status --json | grep -E '"(HostName|Relay|CurAddr|RxBytes|TxBytes|LastHandshake)"' | head -14
-done_ssh() { [ -f /tmp/ssh-done ]; }
-TRIES=240 await done_ssh && echo TAILNET-INBOUND-SSH-DONE
 $TS status
 # What staying connected costs with nothing happening: the services' CPU time over 20 s, and everyone's.
 sample() {

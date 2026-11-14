@@ -304,7 +304,7 @@ def init_conf(name, *, source_sha, fonts=FONTS_GRANT, features=(), inputs=(), va
     # The programs come in the launcher's pack (launcher_packs), unless a builder gives them one by one.
     apps = joined('@module/apps.conf=apps', PACK_WORDS if packs else
                   ' '.join(f'@module/{n}=module/{n}' for n in sorted(shipped.programs) if n not in unlisted))
-    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network').replace(' ', ',')
+    rules = joined(words(selected, 'rules', values), 'programs:files,files:files,source:files,net/connect:network,net/resolve:resolver').replace(' ', ',')
     tray_rules = joined(words(selected, 'tray-rules', values), 'files:files,net/connect:network').replace(' ', ',')
     # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
     # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.

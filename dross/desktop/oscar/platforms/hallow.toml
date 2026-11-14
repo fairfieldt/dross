@@ -193,11 +193,6 @@ add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
 [features.quake-demo]
 launcher = "%demo={quake_demo}"
 
-[features.browser]
-channels = ["channel resolver"]
-netd = "@resolver=native/resolver"
-launcher = "@resolver=grant/oscar-browser-window/resolver"
-
 [features.browser-url]
 launcher = "%browser-url={browser_url}"
 

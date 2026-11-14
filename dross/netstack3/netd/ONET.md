@@ -33,7 +33,34 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
 | 14, interface | Empty | 0, then 20 bytes: MAC (6), link up (1), prefix (1), MTU (u32), IPv4 address (4), gateway (4, zero if none) |
+| 15, set TCP option | u32 option, u32 value | 0 |
+| 16, get TCP option | u32 option | The value |
 | 17, ICMP echo receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, the local address the reply was sent to, bytes; the rest of a longer reply is lost |
+| 18, TCP info | Empty | 0, then the 56-byte record below; EOPNOTSUPP on a UDP or ICMP socket |
+
+TCP options 15 and 16 name: 0 keepalive enabled, 1 keepalive idle seconds,
+2 keepalive interval seconds, 3 keepalive probe count, 4 Nagle disabled, 5 IPv4
+type of service.
+
+TCP info (18) works in every state, including before connect and while
+listening. Its record uses the units of Linux's `struct tcp_info`; a value the
+connection doesn't have yet, such as an RTT before the first sample, is 0.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | State, Linux numbering: 1 ESTABLISHED, 2 SYN_SENT, 3 SYN_RECV, 4 FIN_WAIT1, 5 FIN_WAIT2, 6 TIME_WAIT, 7 CLOSE, 8 CLOSE_WAIT, 9 LAST_ACK, 10 LISTEN, 11 CLOSING |
+| 1 | 1 | Congestion state: 0 open, 1 disorder, 2 CWR, 3 recovery, 4 loss |
+| 2 | 2 | Zero |
+| 4 | 4 | Retransmission timeout, microseconds |
+| 8 | 4 | Smoothed RTT, microseconds |
+| 12 | 4 | RTT variation, microseconds |
+| 16 | 4 | Send MSS, bytes |
+| 20 | 4 | Receive MSS, bytes |
+| 24 | 4 | Congestion window, segments |
+| 28 | 4 | Slow start threshold, segments; 0x7fffffff until the first loss |
+| 32 | 8 | Segments retransmitted |
+| 40 | 8 | Segments sent |
+| 48 | 8 | Segments received |
 
 A UDP socket uses bind, local address and socket error as above. Connect is kept
 in unixd, which sends to that peer and drops what others send.

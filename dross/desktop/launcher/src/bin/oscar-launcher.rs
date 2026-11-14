@@ -92,6 +92,8 @@ struct Entry {
     folder: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+/// Name lookup, which network reach brings with it (netd's `net/resolve`).
+const RESOLVE: (&str, &str, u32) = ("resolver", "net/resolve", dross_rt::protocol::schema::PROTOCOL_RESOLVER);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
 const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -597,6 +599,14 @@ impl Desktop<'_> {
                 }
             };
             boot = boot.handle(name, connection.endpoint.into_raw());
+            // Network reach carries name lookup too: a resolver of its own from netd's `net/resolve`, beside
+            // `network`, so no app needs its own DNS or proxy settings. A netd without it leaves the app as before.
+            if *service == NETWORK.1 && !self.b.handles.iter().any(|(n, _)| n == &format!("grant/{}/resolver", entry.program)) {
+                match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
+                    Ok(resolver) => boot = boot.handle(RESOLVE.0, resolver.endpoint.into_raw()),
+                    Err(error) => println!("launcher: {}: {error:?}", RESOLVE.1),
+                }
+            }
         }
         Ok(boot)
     }
@@ -1154,12 +1164,21 @@ impl Desktop<'_> {
             boot = boot.handle("files", profile.as_handle().as_raw());
             owners.push(profile);
         }
-        // Name lookup: a resolver channel serves one client, so only the first start gets it.
+        // Name lookup: a resolver of its own from netd's `net/resolve`, as every app with network reach gets. A test
+        // packet that grants one instead (toolchain/servo-runtime) gives it to the first start only.
         if let Some(at) = self.grants.iter().position(|(name, _)| name == "grant/oscar-browser-window/resolver") {
             let (_, resolver) = self.grants.remove(at);
             println!("launcher: browser resolver granted");
             boot = boot.handle("resolver", resolver);
             owners.push(unsafe { OwnedHandle::from_raw(resolver) });
+        } else if let Some(broker) = self.services.as_mut() {
+            match broker.connect(RESOLVE.1, RESOLVE.2, ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(5))) {
+                Ok(resolver) => {
+                    boot = boot.handle(RESOLVE.0, resolver.endpoint.as_handle().as_raw());
+                    owners.push(resolver.endpoint);
+                }
+                Err(error) => println!("launcher: browser {}: {error:?}", RESOLVE.1),
+            }
         }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
