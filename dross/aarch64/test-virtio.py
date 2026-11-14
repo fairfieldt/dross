@@ -61,9 +61,29 @@ def disk(work):
     return image
 
 
+# A disk's fsd with its ready channel and init's wait for it: since unixd refuses a look into a mount nobody serves yet
+# (EAGAIN, 7fae890f2), a script on /disk may start only once fsd serves it.
+DISK_READY = 'channel fsready\n'
+def served(fsd_line):
+    return fsd_line.rstrip('\n') + ' @fsready=ready\nrequire fsready 60000 7265616479\n'
+
+
+def clean(image, phase):
+    """A boot ended by init.conf's `reboot` must leave its disk finished: marked clean, nothing in the journal to replay.
+    (A disk the session end skipped needs replay at the next mount: #272 on hallow.)"""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    state = next((l.split(':', 1)[1].strip() for l in header.splitlines() if l.startswith('Filesystem state:')), '?')
+    features = next((l for l in header.splitlines() if l.startswith('Filesystem features:')), '')
+    if state != 'clean' or 'needs_recovery' in features:
+        raise RuntimeError(f'{phase}: the reboot left the disk {state!r}'
+                           f'{" with a journal to replay" if "needs_recovery" in features else ""}')
+
+
 def block(work, accel):
     image = disk(work)
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk') + 'native fsd @disk=block @root=service %writable=1\n'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk') \
+        + served('native fsd @disk=block @root=service %writable=1')
     for phase in ['write', 'verify']:
         guest = Guest(work, start + f'check /bin/busybox 0 sh /disk/test/{phase}.sh\nreboot\n', disk=image, accel=accel)
         try:
@@ -71,6 +91,7 @@ def block(work, accel):
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'disk {phase}')
         print(f'ok disk {phase}', flush=True)
     # The filesystem as Linux's tools see it, after the guest's journal commits.
     e2fsck = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin')) / 'e2fsck'
@@ -86,8 +107,8 @@ def formatted(work, accel):
     image = work / 'blank.img'
     image.write_bytes(os.urandom(256 << 20))
     uuid = '5427c868-97ce-40d8-8ada-0cab94b35737'
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    fsd = f'native fsd @disk=block @root=service %uuid={uuid}'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = f'native fsd @disk=block @root=service @fsready=ready %uuid={uuid}'
     boots = [
         ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
         ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
@@ -95,12 +116,14 @@ def formatted(work, accel):
     ]
     for phase, options, commands in boots:
         checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
-        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        guest = Guest(work, start + fsd + options + '\nrequire fsready 60000 7265616479\n' + checks + 'reboot\n',
+                      disk=image, accel=accel)
         try:
             guest.finish(120)
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'format {phase}')
         made = b'format: new ext4 filesystem' in guest.output
         if made != (phase == 'format'):
             raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
@@ -121,8 +144,8 @@ def relabelled(work, accel):
     image = work / 'blank.img'
     image.write_bytes(os.urandom(256 << 20))
     old, new = '5427c868-97ce-40d8-8ada-0cab94b35737', '1fe568c6-a67c-41f2-b572-c20e9a12f582'
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    fsd = 'native fsd @disk=block @root=service'
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = 'native fsd @disk=block @root=service @fsready=ready'
     boots = [
         ('format', f' %writable=1 %format=1 %uuid={old}', ['mkdir /disk/old', 'cp /etc/os-release /disk/old/file'],
          b"format: new ext4 filesystem 'DROSSDATA'"),
@@ -138,12 +161,15 @@ def relabelled(work, accel):
     for phase, options, commands, expected in boots:
         before = hashlib.sha256(image.read_bytes()).hexdigest()
         checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
-        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        # A refused disk never reports ready (and init counts a wait that fails): only boots with checks wait for it.
+        ready = 'require fsready 60000 7265616479\n' if commands else ''
+        guest = Guest(work, start + fsd + options + '\n' + ready + checks + 'reboot\n', disk=image, accel=accel)
         try:
             guest.finish(120)
         finally:
             guest.close()
         shutil.copy(guest.log, work / f'{phase}.log')
+        clean(image, f'relabel {phase}')
         if expected not in guest.output:
             raise RuntimeError(f'{phase}: no {expected.decode()!r}; see {work / (phase + ".log")}')
         if phase in ('label-other', 'replace-wrong') and hashlib.sha256(image.read_bytes()).hexdigest() != before:
@@ -1171,8 +1197,8 @@ echo unclean: written
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
                    stdout=subprocess.DEVNULL)
-    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
-    guest = Guest(work, start + 'native fsd @disk=block @root=service %writable=1\nstart /bin/busybox sh /disk/test/churn.sh\n',
+    start = 'channel disk\n' + DISK_READY + 'mount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    guest = Guest(work, start + served('native fsd @disk=block @root=service %writable=1') + 'start /bin/busybox sh /disk/test/churn.sh\n',
                   disk=image, accel=accel)
     try:
         guest.wait_for(b'churn: writing', 120)
@@ -1186,7 +1212,7 @@ echo unclean: written
     print('killed mid-write: ' + '; '.join(unclean_state), flush=True)
     before = hashlib.sha256(image.read_bytes()).hexdigest()
     for phase, options, script in [('read-only', '', 'read'), ('writable', ' %writable=1', 'write')]:
-        guest = Guest(work, start + 'native fsd @disk=block @root=service' + options + '\n'
+        guest = Guest(work, start + served('native fsd @disk=block @root=service' + options)
                       + f'check /bin/busybox 0 sh /disk/test/{script}.sh\nreboot\n', disk=image, accel=accel)
         try:
             guest.finish(120)
@@ -1195,6 +1221,8 @@ echo unclean: written
         shutil.copy(guest.log, work / f'{phase}.log')
         if phase == 'read-only' and hashlib.sha256(image.read_bytes()).hexdigest() != before:
             raise RuntimeError('the read-only boot changed the disk')
+        if phase == 'writable':
+            clean(image, 'unclean: writable boot after the kill')
         print(f'ok unclean: {phase} boot after the kill', flush=True)
     result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
     if result.returncode != 0:
@@ -1264,6 +1292,8 @@ echo relay-test: copied after the restart
         finally:
             guest.close()
         shutil.copy(guest.log, run / 'restart.log')
+        # The session's own `reboot`, after the provider restarted under the mount: the disk must still finish.
+        clean(image, f'provider-restart {mode}')
         output = guest.output
         for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
             if needed not in output:
@@ -1290,6 +1320,63 @@ echo relay-test: copied after the restart
         if result.returncode != 0:
             raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
         print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
+
+
+def failed_mount(work, accel):
+    """A machine reset with one disk whose provider refuses everything (apple-ans after a restart, as #272 tested on
+    hallow) and one healthy disk: the healthy disk must still finish (clean, no journal to replay), and the failed one
+    must not hold the reset up. block-relay %mode=refuse serves the second disk; after `initctl restart block-relay`
+    every request on it is ESTALE until the reset."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    healthy, failing = work / 'healthy-root', work / 'failing-root'
+    (healthy / 'test').mkdir(parents=True)
+    failing.mkdir()
+    (healthy / 'test/failed.sh').write_text('''echo first > /disk/test/first
+echo first > /second/first
+sync
+/usr/bin/initctl restart block-relay && echo failed-test: provider restarted
+sleep 1
+echo after > /second/after 2>/dev/null; sync
+echo after > /disk/test/after
+sync
+echo failed-test: rebooting
+''')
+    images = []
+    for name, tree in (('healthy', healthy), ('failing', failing)):
+        image = work / f'{name}.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(tree)], check=True,
+                       stdout=subprocess.DEVNULL)
+        images.append(image)
+    conf = ('channel disk\nchannel disk2\nchannel relayed\nchannel fsready\nchannel fsready2\n'
+            'mount root /disk\nmount second /second\n'
+            + VIRTIOD.format(extra='@disk=disk @disk2=disk2')
+            + 'native fsd @disk=block @root=service @fsready=ready %writable=1\n'
+            'service block-relay @disk2=upstream @relayed=client %mode=refuse\n'
+            'native fsd @relayed=block @second=service @fsready=ready2 %writable=1\n'
+            'require fsready 60000 7265616479\nrequire fsready2 60000 7265616479\n'
+            'check /bin/busybox 0 sh /disk/test/failed.sh\nreboot\n')
+    conf = conf.replace('@fsready=ready2', '@fsready2=ready')
+    # QEMU's virt machine puts the device added last at the lowest transport, which virtiod finds first and gives
+    # @disk: so the healthy image goes second on the command line.
+    guest = Guest(work, conf, disk=images[1], disk2=images[0], accel=accel, modules=[('block-relay', NATIVE / 'block-relay')])
+    try:
+        guest.wait_for(b'failed-test: rebooting', 120)
+        rebooting = time.monotonic()
+        guest.finish(120)
+        took = time.monotonic() - rebooting
+    finally:
+        guest.close()
+    shutil.copy(guest.log, work / 'failed-mount.log')
+    for needed in (b'failed-test: provider restarted', b'refuses a new window (-116): staying failed'):
+        if needed not in guest.output:
+            raise RuntimeError(f'failed-mount: no {needed.decode()!r}; see {work}/failed-mount.log')
+    lines = [line for line in guest.output.decode(errors='replace').splitlines() if 'vfs:' in line]
+    print(f'failed-mount: reset {took:.1f} s after the script; ' + '; '.join(lines), flush=True)
+    clean(images[0], 'failed-mount: the healthy disk')
+    debugfs = subprocess.run([str(sbin / 'debugfs'), '-R', 'cat /test/after', str(images[0])], capture_output=True, text=True).stdout
+    if 'after' not in debugfs:
+        raise RuntimeError('failed-mount: what the healthy disk took after the other failed is not on it')
+    print('ok failed-mount: the healthy disk finished clean beside a refused one', flush=True)
 
 
 def layout(work, accel):
@@ -1473,7 +1560,7 @@ def main():
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
             {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
-             'unclean': unclean, 'provider-restart': provider_restart,
+             'unclean': unclean, 'provider-restart': provider_restart, 'failed-mount': failed_mount,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
