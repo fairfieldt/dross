@@ -51,6 +51,9 @@ fn main(boot: Handle) -> i32 {
     // With nothing pending, the loop waits here for a message or its next battery query.
     let wake = sys::notify_create().expect("power wake");
     service.set_wake(wake);
+    // The generation clients see on each battery reading: powerd's own, rising across restarts of the SMC owner
+    // (whose sampler counts from 0 again) and of powerd, since clients refuse a reading older than the last.
+    let mut served_generation = 0u64;
     // A previous run's clients: their connections and outstanding requests, so a restart doesn't drop them.
     let mut supervision = supervision;
     if let Some(handoff) = supervision.handoff() {
@@ -60,9 +63,18 @@ fn main(boot: Handle) -> i32 {
         if let Some(revision) = r.u64() {
             service.resume_revision(revision);
         }
+        if let Some(generation) = r.u64() {
+            served_generation = generation;
+        }
         let handles: alloc::vec::Vec<_> = core::iter::from_fn(|| r.handle()).collect();
         match words {
-            Some(words) => println!("powerd: took over {} client connections from the previous run", service.resume(&words, &handles)),
+            Some(words) => match service.resume(&words, &handles) {
+                (taken, None) => println!("powerd: took over {taken} client connections from the previous run"),
+                (taken, Some(error)) => println!(
+                    "powerd: took over {taken} of {} client connections from the previous run; one refused {error:?}",
+                    handles.len()
+                ),
+            },
             None => println!("powerd: the previous run's handoff didn't read; clients reconnect"),
         }
     }
@@ -183,7 +195,9 @@ fn main(boot: Handle) -> i32 {
     if let Some(provider) = &provider {
         provider.bind(wake).expect("provider wake");
     }
-    let mut snapshot = None;
+    let mut snapshot: Option<powerd::battery::Snapshot> = None;
+    // The SMC owner's generation of the last reading taken, to tell a new batch from a repeated one.
+    let mut source_generation = None;
     // Charger, charging state and percentage, logged when they change.
     let mut reported = None;
     let mut query_at = 0;
@@ -206,6 +220,7 @@ fn main(boot: Handle) -> i32 {
                 w.u64(word);
             }
             w.u64(service.revision());
+            w.u64(served_generation);
             for &handle in &handles[..n] {
                 w.handle(handle);
             }
@@ -334,6 +349,12 @@ fn main(boot: Handle) -> i32 {
                     // An SMC owner that just restarted answers before it has sampled: keep the last reading, which
                     // the cache shows as stale once it is older than battery::MAX_AGE_NS (15 s).
                     if value.valid != 0 {
+                        let mut value = value;
+                        if source_generation != Some(value.generation) {
+                            source_generation = Some(value.generation);
+                            served_generation += 1;
+                        }
+                        value.generation = served_generation;
                         snapshot = Some(value);
                     }
                     query_at = sys::after_ms(1000);
