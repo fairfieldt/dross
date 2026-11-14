@@ -92,8 +92,13 @@ pub enum Done {
 
 /// Opens it over this window. `None` when the window server has no room for it, which
 /// leaves the window where it was.
-pub fn open<B: Backend>(ui: &mut Ui<B>) -> Option<GoTo> {
+/// Go to Group (1.9). `thumb` is how tall its buttons are asked to be — a phone's are
+/// targets a thumb lands in, and a desktop's are however tall they come out (1.13).
+pub fn open<B: Backend>(ui: &mut Ui<B>, thumb: u32) -> Option<GoTo> {
     let mut form = Dialog::new(ui, m::go_to_title()).confirm(m::go_to_go());
+    if thumb > 0 {
+        form = form.button_least(thumb);
+    }
     let body = form.body();
     let window = form.window();
     let prompt = window.add(body, Label::new(m::go_to_prompt()));
@@ -119,6 +124,11 @@ pub fn open<B: Backend>(ui: &mut Ui<B>) -> Option<GoTo> {
 }
 
 impl GoTo {
+    /// Which dialog this is, for [`oscar_ui::Ui::describe_dialog`] (1.13).
+    pub fn id(&self) -> u32 {
+        self.dialog.id()
+    }
+
     /// The field, for a program or a test that needs to say what's in it (1.9).
     pub fn field(&self) -> Id<TextArea> {
         self.field

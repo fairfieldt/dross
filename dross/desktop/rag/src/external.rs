@@ -21,10 +21,15 @@ pub struct Link {
 
 /// Opens it over this window, showing `address`. `None` if the window server has no room for
 /// it, which leaves the link un-followed and nothing else changed.
-pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str) -> Option<Link> {
+/// The Link dialog (1.7). `thumb` is how tall its buttons are asked to be, as the other
+/// dialogs' are (1.13).
+pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str, thumb: u32) -> Option<Link> {
     let mut form = Dialog::new(ui, m::link())
         .other(m::copy())
         .dismiss(m::close());
+    if thumb > 0 {
+        form = form.button_least(thumb);
+    }
     let body = form.body();
     let field = form.window().add(
         body,
@@ -54,6 +59,11 @@ pub fn show<B: Backend>(ui: &mut Ui<B>, address: &str) -> Option<Link> {
 }
 
 impl Link {
+    /// Which dialog this is, for [`Ui::describe_dialog`] — what a window can see of it.
+    pub fn id(&self) -> u32 {
+        self.dialog.id()
+    }
+
     /// The field the address is in, while the dialog is open. What's in it is what Copy
     /// copies, which is why a program can check what it shows (1.7).
     pub fn field(&self) -> Id<TextArea> {

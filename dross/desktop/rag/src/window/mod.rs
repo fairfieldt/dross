@@ -991,6 +991,31 @@ impl App {
         self.server.as_ref()
     }
 
+    /// How tall a dialog's buttons are asked to be. On a small window every target a thumb
+    /// answers with is a thumb's size; on the desktop a dialog's buttons are as tall as they
+    /// have always been (1.13).
+    fn thumb(&self) -> u32 {
+        u32::from(self.small.is_some()) * page::TARGET
+    }
+
+    /// The dialogs open over this window, by id, for a program or a test that needs to see    /// what one of them looks like from outside — which is how a small window checks that a
+    /// dialog it opens stays inside it (1.13). The Reply window isn't here: it's a window of
+    /// its own, not a dialog over this one.
+    pub fn dialogs(&self) -> Vec<u32> {
+        let mut open = Vec::new();
+        for id in [
+            self.link.as_ref().map(external::Link::id),
+            self.go_to.as_ref().map(go_to::GoTo::id),
+            self.server.as_ref().map(server::Server::id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            open.push(id);
+        }
+        open
+    }
+
     /// What the Find field has matched, and which of those is being shown (1.9). For a
     /// program or a test that needs to say where the walking has got to.
     pub fn found(&self) -> (usize, Option<usize>) {
@@ -2351,7 +2376,8 @@ impl App {
         if self.go_to.is_some() {
             return;
         }
-        self.go_to = go_to::open(ui);
+        let thumb = self.thumb();
+        self.go_to = go_to::open(ui, thumb);
     }
 
     /// Server (1.11).
@@ -2359,7 +2385,8 @@ impl App {
         if self.server.is_some() {
             return;
         }
-        self.server = server::open(ui, self.address.as_deref());
+        let thumb = self.thumb();
+        self.server = server::open(ui, self.address.as_deref(), thumb);
     }
 
     /// What the last run left (2.6): where to ask, how the panes were set, what was
@@ -2637,7 +2664,7 @@ impl App {
             // Anywhere else Rag can't show: the whole address, so it can be copied. There is
             // no browser to send it to (1.7, 1.12).
             Link::Outside(address) => {
-                self.link = external::show(ui, &address);
+                self.link = external::show(ui, &address, self.thumb());
             }
         }
     }

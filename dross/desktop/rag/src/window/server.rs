@@ -37,8 +37,13 @@ pub enum Done {
 
 /// Opens it over this window, with the address it has now — which may be nothing, and
 /// then the field is empty and that's what it should say (1.11).
-pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>) -> Option<Server> {
+/// The Server dialog (1.11). `thumb` is how tall its buttons are asked to be, as Go to
+/// Group's are (1.13).
+pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>, thumb: u32) -> Option<Server> {
     let mut form = Dialog::new(ui, m::server_title()).confirm(m::server_connect());
+    if thumb > 0 {
+        form = form.button_least(thumb);
+    }
     let body = form.body();
     let window = form.window();
     let prompt = window.add(body, Label::new(m::server_address()));
@@ -72,6 +77,11 @@ pub fn open<B: Backend>(ui: &mut Ui<B>, at: Option<&str>) -> Option<Server> {
 }
 
 impl Server {
+    /// Which dialog this is, for [`oscar_ui::Ui::describe_dialog`] (1.13).
+    pub fn id(&self) -> u32 {
+        self.dialog.id()
+    }
+
     /// The field, for a program or a test that needs to say what's in it.
     pub fn field(&self) -> Id<TextArea> {
         self.field

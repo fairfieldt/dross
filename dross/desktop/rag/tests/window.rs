@@ -3146,3 +3146,55 @@ fn a_small_window_keeps_what_it_says_inside_itself() {
         );
     }
 }
+
+/// What of an open dialog reaches past `room`. A dialog's controls are in the dialog's own
+/// tree, which is why the toolkit will say them out (2.9).
+fn past_the_edge(ui: &mut Ui<Headless>, at: u32, room: u32) -> Vec<(Role, i32, u32)> {
+    ui.describe_dialog(at)
+        .into_iter()
+        .filter(|info| info.shown && info.rect.x.max(0) as u32 + info.rect.w > room)
+        .map(|info| (info.role, info.rect.x, info.rect.w))
+        .collect()
+}
+
+#[test]
+fn a_dialog_on_a_phone_is_a_window_the_phone_has_room_for() {
+    // 6T portrait: the app's window is 348x680 of a 360x780 screen. What the small layout
+    // opens is a window the screen has, with nothing of it past the edge — the same rule
+    // 1.13 holds the page to, for the things that aren't a page.
+    let (mut ui, mut app) = small();
+    ui.backend_mut().screen = Some((PHONE, 780));
+    for what in [Command::GoTo, Command::Server] {
+        command(&mut ui, &mut app, what);
+        let open = app.dialogs();
+        let one = *open.first().expect("the command opens a dialog");
+        let past = past_the_edge(&mut ui, one, PHONE);
+        assert!(
+            past.is_empty(),
+            "{what:?} opened something past the phone's edge: {past:?}"
+        );
+        // What a thumb answers with is a thumb's size, as every other target on a phone is.
+        let small = ui
+            .describe_dialog(one)
+            .into_iter()
+            .filter(|info| info.shown && info.role == Role::Button)
+            .map(|info| info.rect.h)
+            .collect::<Vec<_>>();
+        assert!(
+            !small.is_empty(),
+            "{what:?} has the buttons it answers with"
+        );
+        assert!(
+            small
+                .iter()
+                .all(|tall| *tall >= oscar_rag::window::page::TARGET),
+            "{what:?} opened buttons a thumb can't be trusted to hit: {small:?}"
+        );
+        // And it is the window's to leave: Escape is how a phone user gets out.
+        ui.dialog_window()
+            .expect("it is open over the window")
+            .input(Input::press(Key::Escape, Mods::default()));
+        settle(&mut ui, &mut app);
+        assert!(app.dialogs().is_empty(), "{what:?} left a dialog open");
+    }
+}
