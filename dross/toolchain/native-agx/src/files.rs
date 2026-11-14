@@ -495,7 +495,7 @@ impl<T: Transport> Files<T> {
             // lost device. A new open, as for a new device, gets a fresh connection, which the anchor keeps.
             let fresh = Arc::new(File::new(Arc::new(reconnect()?), true));
             #[cfg(target_os = "dross")]
-            dross_rt::println!("native-agx: reconnected to a restarted GPU owner");
+            dross_rt::sys::log("native-agx: reconnected to a restarted GPU owner");
             self.descriptors.replace(source, fresh.clone())?;
             file = fresh;
         }
