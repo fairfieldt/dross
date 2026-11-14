@@ -73,6 +73,29 @@ class Rag(unittest.TestCase):
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 
+class DataDisk(unittest.TestCase):
+    def fsd(self, **options):
+        lines = configure(writable_root='/home', **options).splitlines()
+        return next(line for line in lines if line.startswith('native fsd ')).split()
+
+    def test_the_data_disk_is_found_by_its_label(self):
+        words = self.fsd()
+        self.assertIn('%label=DROSSDATA', words)
+        self.assertFalse(any(word.startswith(('%uuid=', '%partition=')) for word in words))
+
+    def test_a_test_image_may_pin_the_uuid_too(self):
+        words = self.fsd(filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735')
+        self.assertIn('%label=DROSSDATA', words)
+        self.assertIn('%uuid=5427c868-97ce-40d8-8ada-0cab94b35735', words)
+
+    def test_the_format_boot_names_partition_2_as_the_old_filesystem_has_no_label(self):
+        words = self.fsd(filesystem_uuid='0656a811-e662-4419-bcfe-db98b04c0fed',
+                         format_replace='5427c868-97ce-40d8-8ada-0cab94b35735')
+        for word in ('%partition=2', '%format=1', '%replace=5427c868-97ce-40d8-8ada-0cab94b35735',
+                     '%uuid=0656a811-e662-4419-bcfe-db98b04c0fed', '%writable=1'):
+            self.assertIn(word, words)
+        self.assertNotIn('%label=DROSSDATA', words)
+
 class BootUpdate(unittest.TestCase):
     def test_boot_update_serves_only_its_two_internal_partitions_and_passes_init_checks(self):
         text = configure(boot_update=True)
@@ -113,9 +136,9 @@ class BootUpdate(unittest.TestCase):
     def test_without_it_the_internal_disk_is_unowned(self):
         self.assertNotIn('apple-ans', configure())
 
-    def test_fsd_links_the_old_usb_layout_before_serving(self):
+    def test_the_usb_disk_has_the_standard_layout(self):
         fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
-        self.assertIn('%link=/home:/dross-m2/home,/oscar:/dross-m2/oscar', fsd)
+        self.assertFalse(any(word.startswith('%link=') for word in fsd))
         self.assertIn('%files-root=/home', fsd)
         # Wi-Fi's saved networks are on dross-data, served by the system fsd alone, never the user's data disk.
         fsds = [line.split() for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')]
