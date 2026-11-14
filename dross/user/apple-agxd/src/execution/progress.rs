@@ -339,17 +339,22 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
     {
         return Err(Failure::Rejected(Error::AccessDenied));
     }
+    // Which step failed: an unknown error fails every realm, so its line must say where it came from.
+    let mut step = "deadline";
     let result = (|| {
         engine
             .job_deadline(job.ticket)
             .map_err(|failure| match failure {
                 Failure::Rejected(e) | Failure::Unknown(e) => e,
             })?;
+        step = "events";
         job_events(engine, job)?;
         if job.phase == JobPhase::Running {
+            step = "image-completed";
             if !image_completed(engine, job)? {
                 return Ok(None);
             }
+            step = "detach";
             if job.running.as_ref().unwrap().batched {
                 // The last image's exact stamp and read pointer cover every
                 // earlier one on the same pipe: detach them all, in order.
@@ -367,12 +372,14 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }
             let run = job.running.as_mut().unwrap();
             if run.next < run.images.len() {
+                step = "start-image";
                 encode::start_image(engine, job)?;
                 return Ok(None);
             }
             // Every command has an actual event/exact stamp and consumed ring
             // proof. Only now end GPU uses to permit metadata retirement. The
             // service Job, all unretired pins, operation and vote stay retained.
+            step = "end-uses";
             {
                 let mut memory = engine.space.borrow_mut();
                 if let Some(lease) = run.owner_use.take() {
@@ -385,6 +392,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             job.phase = JobPhase::Retiring;
             // Completion is proven and every use has ended: idle metadata
             // returns to the queue's pool without a firmware TLB flush.
+            step = "recycle";
             let mut q = job.queue.borrow_mut();
             let data = q.memory.as_mut().ok_or(Error::Busy)?;
             job.running
@@ -393,6 +401,7 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 .metadata
                 .recycle(&mut data.spare);
         }
+        step = "retire-buffers";
         let run = job.running.as_mut().unwrap();
         match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
             Progress::Pending => Ok(None),
@@ -410,6 +419,13 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             }))
         }
         Err(error) => {
+            if engine.failed.is_none() {
+                dross_rt::println!(
+                    "agx execution: job {} on VM {} failed at {step}: {error:?}",
+                    job.ticket,
+                    job.queue.borrow().vm.slot()
+                );
+            }
             job.phase = JobPhase::Unknown;
             Err(engine.unknown(error))
         }
