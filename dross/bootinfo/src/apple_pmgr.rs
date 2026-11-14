@@ -6,7 +6,7 @@
 
 pub const BASE: u64 = 0x23b700000;
 pub const PAGE_BYTES: u64 = 4096;
-pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-mca12-v4";
+pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-mca012-v5";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -17,7 +17,7 @@ pub struct Node {
     pub always_on: bool,
 }
 
-pub const NODES: [Node; 14] = [
+pub const NODES: [Node; 15] = [
     Node {
         label: "sio_busif",
         offset: 0x1b0,
@@ -104,6 +104,14 @@ pub const NODES: [Node; 14] = [
         parents: &[11, 10],
         always_on: false,
     },
+    // Speaker BE port 0 (the left amplifiers) lives in cluster 0. Firmware leaves it on at
+    // boot, but it clock-gates once idle, and a register access then stalls the CPU.
+    Node {
+        label: "mca0",
+        offset: 0x2c0,
+        parents: &[11, 10],
+        always_on: false,
+    },
 ];
 
 #[repr(u16)]
@@ -120,6 +128,8 @@ pub enum Domain {
     Mca1 = 5,
     /// Speaker-sense FE cluster 2, on top of the ADMAC closure.
     Mca2 = 6,
+    /// Speaker BE port 0's cluster 0, on top of the ADMAC closure.
+    Mca0 = 7,
 }
 impl Domain {
     pub const fn decode(value: u16) -> Option<Self> {
@@ -131,6 +141,7 @@ impl Domain {
             4 => Some(Self::AudioDma),
             5 => Some(Self::Mca1),
             6 => Some(Self::Mca2),
+            7 => Some(Self::Mca0),
             _ => None,
         }
     }
@@ -143,6 +154,7 @@ impl Domain {
             Self::AudioDma => 11,
             Self::Mca1 => 12,
             Self::Mca2 => 13,
+            Self::Mca0 => 14,
         }
     }
     pub const fn closure(self) -> u16 {
@@ -154,6 +166,7 @@ impl Domain {
             Self::AudioDma => 0b0_1110_0000_0011,
             Self::Mca1 => 0b01_1110_0000_0011,
             Self::Mca2 => 0b10_1110_0000_0011,
+            Self::Mca0 => 0b100_1110_0000_0011,
         }
     }
 }
@@ -163,7 +176,7 @@ mod tests {
     use super::*;
     #[test]
     fn closures_include_all_and_only_parents_in_dependency_order() {
-        for domain in [Domain::I2c1, Domain::I2c3, Domain::PcieGp, Domain::Gpio, Domain::AudioDma, Domain::Mca1, Domain::Mca2] {
+        for domain in [Domain::I2c1, Domain::I2c3, Domain::PcieGp, Domain::Gpio, Domain::AudioDma, Domain::Mca1, Domain::Mca2, Domain::Mca0] {
             let mut closure = 1u16 << domain.node();
             for i in (0..NODES.len()).rev() {
                 assert!((NODES[i].offset as u64) < PAGE_BYTES);
