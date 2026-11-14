@@ -1224,6 +1224,13 @@ impl Uat {
             memory.block(physical, 0, PAGE)?;
             pages.push(TablePage { physical, level: u8::try_from(level).map_err(|_| Error::InvalidArgs)? });
         }
+        // The preflight followed only the granted tables: each link it found out of them must be a page handed over.
+        for &child in &preflight.owned_links[..preflight.owned_link_count] {
+            if !pages.iter().any(|page| page.physical == child) {
+                println!("agx uat: adopted tables link {child:#x}, which no handed-over table page is");
+                return Err(Error::AccessDenied);
+            }
+        }
         let (lower, upper_l2) = (field(from.u64())?, field(from.u64())?);
         if !pages.iter().any(|page| page.physical == lower) || !pages.iter().any(|page| page.physical == upper_l2) {
             return Err(Error::InvalidArgs);
