@@ -11,7 +11,7 @@ use super::keys::{Command, MENUS};
 use super::menus::{self, Labels};
 use super::page::Page;
 use crate::icons;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use oscar_ui::{
     Msg,
     widgets::{Icon, MenuEntry, MenuItem},
