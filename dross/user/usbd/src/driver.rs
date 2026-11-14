@@ -1564,6 +1564,8 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
             network.poll(&x);
             x.network = Some(network);
         }
+        // EXPERIMENT (interrupt variants): clear USBSTS.EINT before each idle wait.
+        x.opw(USBSTS, 1 << 3);
         x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.
         let next = x.seat.as_mut().and_then(|s| s.repeat());
