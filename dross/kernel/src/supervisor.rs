@@ -17,35 +17,11 @@ pub fn syscall(frame: &mut Frame) -> u64 {
         return (-38i64) as u64;
     };
     let number = frame.original_syscall_number();
-    if let Some(result) = monotonic_clock(&p, frame, number) {
-        return result;
-    }
     match forward(&p, &endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
         Err(()) => (-5i64) as u64,
     }
-}
-/// EXPERIMENT: Linux's clock_gettime of a monotonic clock (MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME), answered
-/// here from the clock the server would read, without the trip to it. None sends the call on as before.
-fn monotonic_clock(p: &crate::process::Process, frame: &Frame, number: u64) -> Option<u64> {
-    #[cfg(target_arch = "x86_64")]
-    const CLOCK_GETTIME: u64 = 228;
-    #[cfg(not(target_arch = "x86_64"))]
-    const CLOCK_GETTIME: u64 = 113;
-    let [clock, at, ..] = frame.syscall_args();
-    if number != CLOCK_GETTIME || !matches!(clock, 1 | 4 | 6 | 7) {
-        return None;
-    }
-    let ns = crate::time::now_ns();
-    let mut timespec = [0u8; 16];
-    timespec[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    timespec[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-    // SAFETY: with_user checked the range is mapped writable while the lock is held.
-    p.aspace
-        .with_user(at, 16, true, |dst| unsafe { core::ptr::copy_nonoverlapping(timespec.as_ptr(), dst, 16) })
-        .ok()
-        .map(|()| 0)
 }
 fn forward(
     p: &Arc<crate::process::Process>,
