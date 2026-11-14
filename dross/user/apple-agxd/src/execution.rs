@@ -343,10 +343,15 @@ enum OperationKey {
     Unmap(UnmapId),
     Materialize(usize),
 }
+/// What an exclusive operation touches: one client VM, by its context slot, or (None) the owner's own mappings,
+/// which every job may read. Only jobs on the same VM wait for an operation on a client VM, so one realm's queue
+/// retirement or unmap does not stop another realm's work.
+pub(crate) type Scope = Option<u8>;
 struct Active {
     key: OperationKey,
     deadline: u64,
     external: Retirement,
+    scope: Scope,
 }
 /// A published job. Jobs on different queues overlap; on one queue only
 /// compute-only jobs do, since the compute ring runs them in order.
@@ -355,6 +360,17 @@ struct InFlight {
     queue: usize,
     compute: bool,
     deadline: u64,
+    /// The context slot of the job's VM.
+    slot: u8,
+}
+/// Whether an operation of `scope` must wait for `jobs`: those on its VM, or all of them for the owner's own.
+fn conflicts(jobs: &[InFlight], scope: Scope) -> bool {
+    jobs.iter()
+        .any(|job| scope.is_none_or(|slot| job.slot == slot))
+}
+/// Whether an operation of `scope` holds back a job on VM `slot`.
+fn holds_back(scope: Scope, slot: u8) -> bool {
+    scope.is_none_or(|held| held == slot)
 }
 /// Whether a job on `queue` may join `jobs`: below the limit, and on its own
 /// queue only alongside compute-only jobs when it is compute-only itself.
@@ -381,7 +397,8 @@ pub(crate) struct Engine<'a> {
     jobs: Vec<InFlight>,
     /// Until this time no job is admitted, so a waiting exclusive operation
     /// sees the jobs in flight finish.
-    drain_until: u64,
+    /// A waiting exclusive operation's scope, and until when it holds back new jobs it would wait for.
+    drain: Option<(Scope, u64)>,
     failed: Option<Error>,
     next: u64,
     event_slots: [bool; 128],
@@ -406,7 +423,7 @@ impl<'a> Engine<'a> {
             space,
             active: None,
             jobs: Vec::new(),
-            drain_until: 0,
+            drain: None,
             failed: None,
             next: 1,
             event_slots: [false; 128],
@@ -476,20 +493,31 @@ impl<'a> Engine<'a> {
     pub fn busy(&self) -> bool {
         self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()
     }
-    /// Whether a job may be published now; `publish` applies the per-queue rule.
-    pub fn can_publish(&self) -> bool {
+    /// Whether a job on VM `slot` may be published now; `publish` applies the per-queue rule.
+    pub fn can_publish(&self, slot: u8) -> bool {
         self.failed.is_none()
-            && self.active.is_none()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|op| !holds_back(op.scope, slot))
             && self.jobs.len() < MAX_IN_FLIGHT
-            && dross_rt::sys::clock() >= self.drain_until
+            && self.drain.is_none_or(|(scope, until)| {
+                !holds_back(scope, slot) || dross_rt::sys::clock() >= until
+            })
     }
-    /// As `busy`, for a caller that wants to start an exclusive operation:
-    /// while jobs run, hold back new ones for a bounded time.
-    pub fn exclusive_busy(&mut self) -> bool {
-        if self.failed.is_none() && self.active.is_none() && !self.jobs.is_empty() {
-            self.drain_until = dross_rt::sys::clock().saturating_add(DRAIN_NS);
+    /// For a caller that wants to start an exclusive operation of `scope`: whether it must wait, for another
+    /// operation or for jobs on its VM. While those jobs run, new ones on that VM are held back for a bounded time.
+    pub fn exclusive_busy(&mut self, scope: Scope) -> bool {
+        if self.failed.is_some() || self.active.is_some() {
+            return true;
         }
-        self.busy()
+        if conflicts(&self.jobs, scope) {
+            if self.drain.is_none_or(|(held, _)| held != scope) {
+                self.drain = Some((scope, dross_rt::sys::clock().saturating_add(DRAIN_NS)));
+            }
+            return true;
+        }
+        false
     }
     pub fn owner_step(&mut self, now: u64) -> Result<(), Failure> {
         progress::owner_step(self, now)
@@ -509,27 +537,33 @@ impl<'a> Engine<'a> {
     pub fn retire_unmap(&mut self, id: UnmapId) -> Result<Progress, Failure> {
         progress::retire_unmap(self, id)
     }
-    fn begin(&mut self, key: OperationKey) -> Result<(), Failure> {
+    /// Start an exclusive operation of `scope`. The power vote is shared: whichever of an operation or a job
+    /// starts first takes it, and the last of them to finish gives it back.
+    fn begin(&mut self, key: OperationKey, scope: Scope) -> Result<(), Failure> {
         if let Some(error) = self.failed {
             return Err(Failure::Unknown(error));
         }
-        if self.active.is_some() || !self.jobs.is_empty() {
+        if self.active.is_some() || conflicts(&self.jobs, scope) {
             return Err(Failure::Rejected(Error::Busy));
         }
         let deadline = dross_rt::sys::clock()
             .checked_add(OPERATION_NS)
             .ok_or(Failure::Rejected(Error::OutOfRange))?;
-        self.drain_until = 0;
+        self.drain = None;
+        let vote = self.jobs.is_empty();
         self.active = Some(Active {
             key,
             deadline,
             external: Retirement::new(),
+            scope,
         });
-        let result = self
-            .graph
-            .begin_device_operation(&mut self.space.borrow_mut());
-        if let Err(error) = result {
-            return Err(self.unknown(error));
+        if vote {
+            let result = self
+                .graph
+                .begin_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
         }
         let kick = apple_agx::mailbox::kick_firmware();
         self.kit.send(kick.endpoint(), kick.word());
@@ -537,11 +571,22 @@ impl<'a> Engine<'a> {
     }
     /// Admit a job. The power vote is taken by the first job in flight and
     /// held until the last one finishes.
-    fn begin_job(&mut self, ticket: u64, queue: usize, compute: bool) -> Result<(), Failure> {
+    fn begin_job(
+        &mut self,
+        ticket: u64,
+        queue: usize,
+        compute: bool,
+        slot: u8,
+    ) -> Result<(), Failure> {
         if let Some(error) = self.failed {
             return Err(Failure::Unknown(error));
         }
-        if self.active.is_some() || !admits(&self.jobs, queue, compute) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|op| holds_back(op.scope, slot))
+            || !admits(&self.jobs, queue, compute)
+        {
             return Err(Failure::Rejected(Error::Busy));
         }
         let deadline = dross_rt::sys::clock()
@@ -550,7 +595,7 @@ impl<'a> Engine<'a> {
         self.jobs
             .try_reserve(1)
             .map_err(|_| Failure::Rejected(Error::NoMemory))?;
-        if self.jobs.is_empty() {
+        if self.jobs.is_empty() && self.active.is_none() {
             let result = self
                 .graph
                 .begin_device_operation(&mut self.space.borrow_mut());
@@ -563,6 +608,7 @@ impl<'a> Engine<'a> {
             queue,
             compute,
             deadline,
+            slot,
         });
         let kick = apple_agx::mailbox::kick_firmware();
         self.kit.send(kick.endpoint(), kick.word());
@@ -574,7 +620,7 @@ impl<'a> Engine<'a> {
             .iter()
             .position(|job| job.ticket == ticket)
             .ok_or(Failure::Rejected(Error::AccessDenied))?;
-        if self.jobs.len() == 1 {
+        if self.jobs.len() == 1 && self.active.is_none() {
             let result = self
                 .graph
                 .owner_finish_device_operation(&mut self.space.borrow_mut());
@@ -595,11 +641,13 @@ impl<'a> Engine<'a> {
         }
     }
     fn finish(&mut self) -> Result<(), Failure> {
-        let result = self
-            .graph
-            .owner_finish_device_operation(&mut self.space.borrow_mut());
-        if let Err(error) = result {
-            return Err(self.unknown(error));
+        if self.jobs.is_empty() {
+            let result = self
+                .graph
+                .owner_finish_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
         }
         self.active = None;
         Ok(())

@@ -100,7 +100,7 @@ pub(super) fn prepare(
 ) -> Result<Mutation, PrepareFailure<Mutation>> {
     let result = (|| {
         h.live()?;
-        if h.serial.is_some() || h.engine.exclusive_busy() {
+        if h.serial.is_some() || h.engine.exclusive_busy(None) {
             return Err(Error::Busy);
         }
         if h.changes.len() >= service::MAX_CONNECTIONS * service::MAX_CALLS {
@@ -197,7 +197,7 @@ pub(super) fn commit(h: &mut Hardware<'_>, realm: RealmId, m: &mut Mutation) -> 
     if change.started || change.done || change.error.is_some() {
         return Decision::Unknown(-5);
     }
-    if h.serial.is_some() || h.engine.exclusive_busy() {
+    if h.serial.is_some() || h.engine.exclusive_busy(None) {
         return Decision::RejectedUnpublished(-16);
     }
     let validation = match &change.operation {
@@ -230,7 +230,7 @@ fn engine_result(
 fn bindings(h: &mut Hardware<'_>, work: &mut Bindings) -> Result<bool, Error> {
     for _ in 0..STEPS {
         if work.remove < work.plan.removals().len() {
-            if h.engine.exclusive_busy() && work.unmap.is_none() {
+            if work.unmap.is_none() && h.engine.exclusive_busy(Some(work.plan.vm().slot())) {
                 return Ok(false);
             }
             let range = work.plan.removals()[work.remove];
@@ -253,7 +253,7 @@ fn bindings(h: &mut Hardware<'_>, work: &mut Bindings) -> Result<bool, Error> {
             work.unmap = None;
             work.remove += 1;
         } else if work.add < work.plan.additions().len() {
-            if h.engine.exclusive_busy() {
+            if h.engine.exclusive_busy(Some(work.plan.vm().slot())) {
                 return Ok(false);
             }
             let addition = work.plan.additions()[work.add];
@@ -290,7 +290,8 @@ fn timestamp(
     let id = match *unmap {
         Some(id) => id,
         None => {
-            if h.engine.exclusive_busy() {
+            // The timestamp alias is one of the owner's own mappings, which every job may read.
+            if h.engine.exclusive_busy(None) {
                 return Ok(false);
             }
             let id = h.space.borrow_mut().begin_owner_unmap(alias.mapping)?;
@@ -414,6 +415,20 @@ pub(super) struct Close {
     bindings: Option<Bindings>,
     ready: bool,
 }
+/// Whether the serial holds back `realm`'s jobs: when its own mutation or close holds it. A serial whose owner
+/// can't be found holds back every realm.
+pub(super) fn serial_holds(h: &Hardware<'_>, realm: RealmId) -> bool {
+    let Some(owner) = h.serial else {
+        return false;
+    };
+    let holder = h
+        .changes
+        .iter()
+        .find(|change| change.borrow().owner == owner)
+        .map(|change| change.borrow().realm)
+        .or_else(|| h.closes.iter().find(|close| close.owner == owner).map(|close| close.realm));
+    holder.is_none_or(|holder| holder == realm)
+}
 pub(super) fn closed(h: &Hardware<'_>, realm: RealmId) -> bool {
     h.closes.iter().any(|close| close.realm == realm)
 }
@@ -525,9 +540,8 @@ fn advance_close(h: &mut Hardware<'_>, close: &mut Close) -> Result<bool, Error>
         if !submission::quiesce(h, close.realm)? {
             return Ok(false);
         }
-        if h.engine.exclusive_busy() {
-            return Ok(false);
-        }
+        // No wait here for the whole engine: each step below waits only for what it touches (this realm's VMs,
+        // or the owner's own mappings), so other realms' jobs go on while this one is retired.
         close.stage = 1;
     }
     for _ in 0..STEPS {
@@ -555,13 +569,13 @@ fn advance_close(h: &mut Hardware<'_>, close: &mut Close) -> Result<bool, Error>
                     continue;
                 }
                 if close.bindings.is_none() {
-                    if h.engine.exclusive_busy() {
-                        return Ok(false);
-                    }
                     let vm = match &*record.state.borrow() {
                         State::Vm(vm) if !vm.uncertain => vm.id,
                         _ => return Err(Error::Busy),
                     };
+                    if h.engine.exclusive_busy(Some(vm.slot())) {
+                        return Ok(false);
+                    }
                     let plan = h.space.borrow().prepare_bind_set(vm, &[])?;
                     h.space.borrow().validate_bind_set(&plan)?;
                     close.bindings = Some(Bindings::new(plan));
