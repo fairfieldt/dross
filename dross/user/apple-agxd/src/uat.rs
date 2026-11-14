@@ -1288,8 +1288,15 @@ impl Uat {
     }
     /// A firmware buffer this UAT recorded, by its GPU address: how the graph and RTKit find theirs again in
     /// an adopted UAT.
+    /// The graph and RTKit record `gpu_address()`, the canonical form, so an upper-half buffer is found by either
+    /// (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1243: by its raw address only, the graph's first buffer
+    /// was not found and the adoption stopped at TablesPrepared).
     pub(crate) fn recorded(&self, address: u64) -> Result<Buffer, Error> {
-        self.buffers.iter().find(|buffer| buffer.address.raw() == address).copied().ok_or(Error::InvalidArgs)
+        self.buffers
+            .iter()
+            .find(|buffer| buffer.address.canonical() == address || buffer.address.raw() == address)
+            .copied()
+            .ok_or(Error::InvalidArgs)
     }
     pub fn published(&self) -> bool {
         self.published

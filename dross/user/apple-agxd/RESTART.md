@@ -124,4 +124,8 @@ GPU lost and tried for 10 s, as designed:
   preflight now records such links without following them, and the adopted UAT refuses any that is not a
   handed-over table page; its publication layout takes the live context 0 and owner roots.
 
-The adopting start has run as far as its preflight's table admission.
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1243 (93e95f472): 3 realms retired, 8240 bytes with 96
+  handles handed over; the adopting preflight and the UAT adoption passed. The graph's adoption then found none
+  of its buffers: they are recorded by canonical GPU address and were looked up by raw address. Both match now.
+
+The adopting start has run as far as the graph's adoption (TablesPrepared).
