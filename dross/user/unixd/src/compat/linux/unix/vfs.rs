@@ -296,6 +296,11 @@ impl Node {
         }
         let path = r.path.lock().clone();
         let info = r.mount.info(&path)?;
+        // Renamed while the server was asked: the answer may be another file's. What is known stays, and is asked
+        // about again next time.
+        if *r.path.lock() != path {
+            return Ok(());
+        }
         self.apply_info(info);
         r.asked.store(changes, Ordering::Release);
         Ok(())
@@ -468,18 +473,50 @@ static TREE: Mutex<Tree> = Mutex::new(Tree {
     next: 1,
 });
 
-static NAMESPACE_BUSY: WaitCell<bool> = WaitCell::new(false);
-pub struct NamespaceGuard;
+/// The thread (`caller`) holding the namespace, or 0. A path call holds it from its lookup to what it changes in
+/// the tree, but never while a file server has its request: `outside_namespace` lets it go for that.
+static NAMESPACE: WaitCell<u64> = WaitCell::new(0);
+pub struct NamespaceGuard(u64);
 impl Drop for NamespaceGuard {
     fn drop(&mut self) {
-        NAMESPACE_BUSY.update(|busy| *busy = false);
+        NAMESPACE.update(|owner| {
+            if *owner == self.0 {
+                *owner = 0
+            }
+        });
     }
 }
+/// Who is calling: the Linux thread whose call this is, or else the native thread (asking the kernel costs more).
+fn caller() -> u64 {
+    crate::sched::try_current().map_or_else(dross_rt::sys::thread_self, |t| 1 << 63 | Arc::as_ptr(&t) as *const () as u64)
+}
 pub fn namespace_guard() -> Result<NamespaceGuard, Errno> {
-    NAMESPACE_BUSY
-        .wait_uninterruptible(u64::MAX, |busy| (!*busy).then(|| *busy = true))
+    let me = caller();
+    NAMESPACE
+        .wait_uninterruptible(u64::MAX, |owner| (*owner == 0).then(|| *owner = me))
         .map_err(|_| EINTR)?;
-    Ok(NamespaceGuard)
+    Ok(NamespaceGuard(me))
+}
+/// `call`, which waits for a file server, without the namespace if this thread holds it: a server that doesn't answer
+/// holds up only its own callers. The namespace is this thread's again afterwards, but may have changed meanwhile, so
+/// what was looked up before is checked again before the tree changes (`list`, `create`, `remove`, `rename`, `link`,
+/// `Node::refresh`).
+pub fn outside_namespace<R>(call: impl FnOnce() -> R) -> R {
+    let me = caller();
+    let held = NAMESPACE.update(|owner| {
+        let mine = *owner == me;
+        if mine {
+            *owner = 0;
+        }
+        mine
+    });
+    let result = call();
+    if held {
+        // Not even a kill may leave the caller without it: its guard would let it go again.
+        static NONE: Mutex<()> = Mutex::new(());
+        let _ = NAMESPACE.wait_message(u64::MAX, false, &NONE, |owner| (*owner == 0).then(|| *owner = me));
+    }
+    result
 }
 
 pub fn normalize(path: &str) -> String {
@@ -889,17 +926,27 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
 fn listed(r: &Remote) -> bool {
     r.listed.load(Ordering::Acquire) && r.listed_at.load(Ordering::Acquire) == r.mount.native_changes()
 }
-/// Brings a mounted directory's entries into the tree, and takes out what a native program removed.
-fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
+/// Brings a mounted directory's entries into the tree, and takes out what a native program removed. False if the
+/// namespace changed while the server listed, so nothing was kept.
+fn list(dir: &Arc<Node>, at: &str) -> Result<bool, Errno> {
     let Some(r) = dir.remote.as_ref().filter(|r| !listed(r) || r.needs_prune.load(Ordering::Acquire)) else {
-        return Ok(());
+        return Ok(true);
     };
     let again = r.listed.load(Ordering::Acquire);
     let native = r.mount.native_changes();
     let changes = r.mount.changes();
+    let removals = r.mount.removals();
     let path = r.path.lock().clone();
     let entries = r.mount.list(&path)?;
     let mut tree = TREE.lock();
+    // The namespace was free while the server listed. A name removed or renamed meanwhile may be in the listing, and
+    // the directory itself may have moved: then nothing is kept, and the lookup that asked lists it again.
+    if r.mount.removals() != removals
+        || *r.path.lock() != path
+        || !tree.nodes.get(at).is_some_and(|d| Arc::ptr_eq(d, dir))
+    {
+        return Ok(false);
+    }
     let prefix = if at == "/" { String::from("/") } else { alloc::format!("{at}/") };
     // Only if nothing here changed during the question, or a file created since would look removed; next time, if so.
     let current = r.mount.changes() == changes;
@@ -973,12 +1020,21 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
     r.needs_prune.store(!current, Ordering::Release);
     r.listed_at.store(native, Ordering::Release);
     r.listed.store(true, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 /// Lists a mounted directory before its entries are read.
 pub fn ensure_listed(p: &Process, path: &str) -> Result<(), Errno> {
-    let (at, node) = lookup_as(p, path, true)?;
-    list(&node, &at)
+    listed_dir(p, path).map(|_| ())
+}
+/// The directory at `path`, its entries in the tree: looked up again each time the namespace changed under a listing.
+fn listed_dir(p: &Process, path: &str) -> Result<(String, Arc<Node>), Errno> {
+    for _ in 0..256 {
+        let (at, node) = lookup_as(p, path, true)?;
+        if list(&node, &at)? {
+            return Ok((at, node));
+        }
+    }
+    Err(40)
 }
 pub fn init() {
     let mut tree = TREE.lock();
@@ -1126,7 +1182,9 @@ fn lookup_listing(
         match resolve(process, path, follow) {
             Ok(found) => return Ok(found),
             Err(Miss::Error(e)) => return Err(e),
-            Err(Miss::List(dir, at)) => list(&dir, &at)?,
+            Err(Miss::List(dir, at)) => {
+                list(&dir, &at)?;
+            }
         }
     }
     Err(40)
@@ -1252,10 +1310,9 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
         let credentials = state(p).credentials.lock();
         (credentials.uid[1], credentials.gid[1])
     };
-    let (at, parent_node) = lookup_as(p, parent(&path), true)?;
+    // ext4_dir_mk succeeds on a directory that exists, and the tree doesn't know of entries it hasn't listed.
+    let (at, parent_node) = listed_dir(p, parent(&path))?;
     if let Some(r) = &parent_node.remote {
-        // ext4_dir_mk succeeds on a directory that exists, and the tree doesn't know of entries it hasn't listed.
-        list(&parent_node, &at)?;
         if TREE.lock().nodes.contains_key(&path) {
             return Err(EEXIST);
         }
@@ -1289,7 +1346,14 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
             data,
             Some(remote),
         );
-        tree.nodes.insert(path, node.clone());
+        // The namespace was free while the server made the file. A listing since has named it already; with its
+        // directory gone or moved meanwhile it has no name in the tree, and a listing finds it where it is.
+        if let Some(listed) = tree.nodes.get(&path) {
+            return Ok(listed.clone());
+        }
+        if tree.nodes.get(&at).is_some_and(|d| Arc::ptr_eq(d, &parent_node)) {
+            tree.nodes.insert(path, node.clone());
+        }
         return Ok(node);
     }
     let mut tree = TREE.lock();
@@ -1478,12 +1542,26 @@ pub fn remove(p: &Process, path: &str, directory: bool) -> R {
     {
         return Err(1);
     }
+    let mut removed = None;
     if let Some(r) = &node.remote {
         let path = r.path.lock().clone();
         r.mount.remove(&path, directory)?;
         node.forget_content();
+        removed = Some((r.mount.clone(), path));
     }
-    TREE.lock().nodes.remove(&path);
+    // The namespace was free while the server removed it: the name goes only if it is still this file, or a listing's
+    // node for it since.
+    let mut tree = TREE.lock();
+    let same = tree.nodes.get(&path).is_some_and(|n| {
+        Arc::ptr_eq(n, &node)
+            || removed.as_ref().is_some_and(|(mount, removed)| {
+                n.remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.mount, mount) && *r.path.lock() == *removed)
+            })
+    });
+    if same {
+        tree.nodes.remove(&path);
+    }
+    drop(tree);
     if node.remote.is_none() {
         node.links.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1543,6 +1621,24 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
         _ => return Err(18),
     }
     let mut tree = TREE.lock();
+    // The namespace was free while the server renamed. If the old name is no longer this file, or the new name's
+    // directory has moved, the tree can't be brought along: both names go from it, and their directories are listed
+    // again.
+    if node.remote.is_some()
+        && !(tree.nodes.get(&old).is_some_and(|n| Arc::ptr_eq(n, &node))
+            && tree.nodes.get(parent(&new)).is_some_and(|d| Arc::ptr_eq(d, &new_parent)))
+    {
+        let names: Vec<String> =
+            tree.nodes.iter().filter(|(_, n)| Arc::ptr_eq(n, &node)).map(|(name, _)| name.clone()).collect();
+        let mount = &node.remote.as_ref().unwrap().mount;
+        for name in names.iter().chain([&new]) {
+            forget_name(&mut tree, name, mount);
+        }
+        if let Some(r) = &new_parent.remote {
+            r.listed.store(false, Ordering::Release);
+        }
+        return Ok(0);
+    }
     if let Some(replaced) = tree.nodes.remove(&new) {
         if replaced.remote.is_none() {
             replaced.links.fetch_sub(1, Ordering::AcqRel);
@@ -1569,6 +1665,26 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
             .insert(alloc::format!("{new}{}", &name[old.len()..]), n);
     }
     Ok(0)
+}
+/// Takes a name on `mount` and what is below it on the same mount out of the tree, for a listing of its directory to
+/// bring back: for when the tree may no longer say what the server holds there.
+fn forget_name(tree: &mut Tree, name: &str, mount: &Arc<super::mount::Mount>) {
+    let below = alloc::format!("{name}/");
+    let ours = |node: &Node| node.remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.mount, mount));
+    let gone: Vec<String> = tree
+        .nodes
+        .get_key_value(name)
+        .into_iter()
+        .chain(tree.nodes.range(below.clone()..).take_while(|(n, _)| n.starts_with(&below)))
+        .filter(|(_, node)| ours(node))
+        .map(|(n, _)| n.clone())
+        .collect();
+    for name in gone {
+        tree.nodes.remove(&name);
+    }
+    if let Some(r) = tree.nodes.get(parent(name)).and_then(|d| d.remote.as_ref()) {
+        r.listed.store(false, Ordering::Release);
+    }
 }
 pub fn link(p: &Process, old: &str, new: &str, follow: bool) -> R {
     let (_, source) = lookup_as(p, old, follow)?;
@@ -1605,7 +1721,12 @@ pub fn link(p: &Process, old: &str, new: &str, follow: bool) -> R {
             let attr = *source.attr.lock();
             let mut tree = TREE.lock();
             let node = new_node(&mut tree, attr, source.data.lock().to_vec(), Some(remote));
-            tree.nodes.insert(new, node);
+            // As `create`: a listing may have named it while the server linked, or its directory moved.
+            if !tree.nodes.contains_key(&new)
+                && tree.nodes.get(parent(&new)).is_some_and(|d| Arc::ptr_eq(d, &parent_node))
+            {
+                tree.nodes.insert(new, node);
+            }
             drop(tree);
             source.refresh()?;
         }
