@@ -236,7 +236,7 @@ Remaining baseline acceptance:
   without that, pages loaded before link-up failed as unreachable.
 - [x] Browser in the full desktop with the AGX owner keeps its profile on the
   USB disk: a page's localStorage written in one boot is read back in the next.
-  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. The first
+  Its profile is `.apps/oscar-browser-window` in the user's files (`/home` on the disk). The first
   AGX desktops did not unmount cleanly (init refused the graphics drain with the
   AGX owner), leaving the journal dirty; a non-AGX writable boot replayed it.
   Built with `cargo xtask image hallow --browser ... -- --agx`, the desktop ends
@@ -580,9 +580,24 @@ under the run's primary results.
   (level 100 → woofer I/V RMS ~169/195, 46 → ~18/20, about −20 dB; mute → noise
   floor). The user heard the tone on the speakers. Evidence:
   `audio/continuous-native-2/`, `audio/service-native-2/`.
+- [x] An application with sound under the model, for a desktop session of
+  hours. In a daily-driver run, QuakeGL streams through the launcher's audio
+  factory (1,679+ writes). Sense RMS rises from an idle 6–9 to 51–114 at DVC
+  −20 dB and system volume 50, and every period renews. The speaker owner
+  sleeps between polls. At its nominal rate the NCO runs 1.4–2.1 ppm fast
+  against the system clock; trimmed 4.4 ppm slow it runs 2.3 ppm slow. Either
+  way the lag of each capture behind its nominal stamp drifts without bound:
+  fast, the 30 ms lead bound stops renewal after about 6 hours; slow, the
+  model's 20 ms decision budget does after about 2. The owner therefore switches
+  between the two rates to keep the lag between 1 and 4 ms. A live switch while
+  playing at volume 100 kept every renewal and raised no amplifier fault.
+  Evidence: `audio/quake-daily-b869dfc6/acceptance.json` (run
+  `daily-driver/hallow-b869dfc6-test-1/`), `audio/ratematch-native-1/`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
-- [ ] Headphone output, jack detection/routing and volume.
+- [ ] Headphone output, jack detection/routing and volume. The CS42L84 at I2C3
+  0x4b does not answer: it is held in reset (nub GPIO 12, high to run), and no
+  capsule grants that pin yet. Evidence: `audio/jack-native-2/`.
 - [ ] Internal speaker feedback, protection and DSP, including a fail-closed
   amplifier path when protection stops responding.
 - [x] Internal microphone capture through the AOP. `apple-aop` holds the on-request `apple-aop` capsule (the AOP's
@@ -595,8 +610,8 @@ under the run's primary results.
   spectrum and keep no audio. Evidence: `results/apple-m2/mic/run-2/acceptance.md`. See
   [the owner's notes](../../user/apple-aop/README.md).
 - [ ] Microphone processing (beamforming, gain) and an application that records; the tray's indicator.
-- [ ] Continuous playback/capture, mixing, cancellation, latency and application
-  integration. Current native audio has a finite-clip bring-up protocol.
+- [ ] Capture, cancellation and latency. Playback, mixing and application
+  streams are done (above).
 
 Speaker protection is part of the hardware contract. Asahi's
 [audio documentation](https://asahilinux.org/docs/sw/audio-userspace/)

@@ -53,6 +53,12 @@ fn launcher_shutdown_requests_close_without_removing_windows_and_covers_late_cre
     assert!(out.iter().any(|d| d.client == 3 && d.packet.window == out[0].packet.window
         && d.packet.message == Message::CloseRequested));
     assert_eq!(s.stacking().len(), 3);
+    // A launcher started again (a shipped build replacing a stopped one) starts apps that stay open.
+    s.resume_apps();
+    s.name_app(4, "next-run-app");
+    let out = s.request(4, Packet::new(1, 0, Message::Create { width: 160, height: 100, title: "Next".into() }));
+    assert!(matches!(out[0].packet.message, Message::Created { .. }));
+    assert!(!out.iter().any(|d| d.client == 4 && d.packet.message == Message::CloseRequested));
 }
 #[test]
 fn meta_tab_previews_cycles_backwards_and_commits_on_release() {

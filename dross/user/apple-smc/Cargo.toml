@@ -7,6 +7,8 @@ license = "GPL-2.0-or-later"
 [features]
 default = ["native"]
 native = ["dross-rt/runtime"]
+# A build only for aarch64/apple/remote-restart.py: shipped as the running SMC owner, it restarts the machine.
+restart-now = []
 
 [[bin]]
 name = "apple-smc"

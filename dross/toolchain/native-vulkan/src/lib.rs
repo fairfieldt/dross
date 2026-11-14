@@ -116,6 +116,13 @@ pub unsafe extern "system" fn dross_native_vkGetDeviceProcAddr(
     }
 }
 
+/// The driver's timing of its calls to its GPU service: `(operation, count, total_ns, max_ns)` (Honeykrisp's to
+/// agxd); empty if it keeps none.
+#[cfg(all(target_os = "dross", not(feature = "turnip")))]
+pub fn driver_call_timings() -> Vec<(String, u64, u64, u64)> {
+    provider::call_timings()
+}
+
 /// For a program that ends its use of the GPU before exiting, after every Vulkan object is destroyed.
 #[cfg(target_os = "dross")]
 pub fn shutdown_finite() {

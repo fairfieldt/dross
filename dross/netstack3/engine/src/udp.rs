@@ -207,7 +207,7 @@ impl Engine {
         if body.len() > max {
             return Err(Error::MessageTooLarge);
         }
-        if self.bindings.frame_count() >= oscar_netstack3_native::MAX_FRAMES {
+        if self.bindings.external_frame_count() >= oscar_netstack3_native::MAX_FRAMES {
             return Err(Error::WouldBlock);
         }
         let mut bytes = Vec::new();
@@ -352,7 +352,7 @@ impl Engine {
             readable: readable || s.read_closed || error,
             writable: (!s.write_closed
                 && !self.loopback_pending
-                && self.bindings.frame_count() < oscar_netstack3_native::MAX_FRAMES)
+                && self.bindings.external_frame_count() < oscar_netstack3_native::MAX_FRAMES)
                 || error,
             connected: s.remote.is_some(),
             hangup: s.read_closed && s.write_closed,

@@ -19,8 +19,8 @@ class StockToolsTest(unittest.TestCase):
             raw.write_text('#!/bin/sh\nprintf "%s\\n" "${LD_PRELOAD-unset}" "${LD_LIBRARY_PATH-unset}" "$TMPDIR" "$CARGO_HOME" "$XDG_CACHE_HOME" "$RUSTC" "$@"\n')
             raw.chmod(0o755)
             script = Path(tmp) / 'wrapper'
-            # Execute generated shell semantics in a private host directory, without /data writes.
-            script.write_bytes(x86_tools.wrapper(command).replace(b'/data', str(data).encode()))
+            # Execute generated shell semantics in a private host directory, without /disk writes.
+            script.write_bytes(x86_tools.wrapper(command).replace(b'/disk', str(data).encode()))
             result = subprocess.run(['/bin/sh', str(script), 'argument with spaces', 'semi;literal'],
                                     env={**os.environ, 'LD_PRELOAD': '/missing-test-only.so',
                                          'LD_LIBRARY_PATH': '/wrong-mesa-path'},
@@ -47,8 +47,8 @@ class StockToolsTest(unittest.TestCase):
                  'usr/bin/gcc', 'usr/bin/ld', 'usr/bin/env', 'usr/lib/libz.so.1']
         links = x86_tools.root_links(names, {'usr/bin/env', 'usr/lib/libz.so.1'})
         self.assertNotIn('usr/local', links)
-        self.assertEqual(links['usr/local/lib'], '/data/tools/usr/local/lib')
-        self.assertEqual(links['usr/local/bin/cargo'], '/data/tools/wrappers/cargo')
+        self.assertEqual(links['usr/local/lib'], '/disk/tools/usr/local/lib')
+        self.assertEqual(links['usr/local/bin/cargo'], '/disk/tools/wrappers/cargo')
         self.assertNotIn('usr/bin/env', links)
         self.assertNotIn('usr/lib/libz.so.1', links)
         self.assertNotIn('lib/ld-musl-x86_64.so.1', links)
@@ -56,10 +56,10 @@ class StockToolsTest(unittest.TestCase):
             x86_tools.root_links(names, {'usr/local/bin/cargo'})
 
     def test_trust_only_the_profile_source_even_when_host_uid_is_preserved(self):
-        self.assertEqual(x86_tools.git_config(), b'[safe]\n\tdirectory = /data/src\n')
+        self.assertEqual(x86_tools.git_config(), b'[safe]\n\tdirectory = /disk/src\n')
         self.assertNotIn(b'*', x86_tools.git_config())
         with self.assertRaises(ValueError):
-            x86_tools.git_config('/data/src\n\tdirectory = *')
+            x86_tools.git_config('/disk/src\n\tdirectory = *')
 
     def test_root_archive_parents_and_existing_loader_bytes_are_preserved(self):
         stream = io.BytesIO()
@@ -67,10 +67,10 @@ class StockToolsTest(unittest.TestCase):
             loader = tarfile.TarInfo('lib/ld-musl-x86_64.so.1')
             loader.size = 7
             archive.addfile(loader, io.BytesIO(b'runtime'))
-            x86_tools.configure_root(archive, {'usr/local/bin/cargo': '/data/tools/wrappers/cargo'})
+            x86_tools.configure_root(archive, {'usr/local/bin/cargo': '/disk/tools/wrappers/cargo'})
         with tarfile.open(fileobj=io.BytesIO(stream.getvalue())) as archive:
             self.assertTrue(archive.getmember('usr/local/bin').isdir())
-            self.assertEqual(archive.getmember('usr/local/bin/cargo').linkname, '/data/tools/wrappers/cargo')
+            self.assertEqual(archive.getmember('usr/local/bin/cargo').linkname, '/disk/tools/wrappers/cargo')
             self.assertEqual(archive.extractfile('lib/ld-musl-x86_64.so.1').read(), b'runtime')
             self.assertEqual(archive.extractfile('etc/gitconfig').read(), x86_tools.git_config())
 

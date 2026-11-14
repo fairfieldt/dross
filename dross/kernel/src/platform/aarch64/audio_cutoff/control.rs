@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Actual capability/lifecycle wrappers. No IPC, usercopy or pre-existing lock
-//! is held at the Gate. Strong identities are retained for this one boot lease.
+//! is held at the Gate. Strong identities are retained for the current lease;
+//! a protected lease whose owner is gone and whose cut is proven low retires,
+//! so a restarted owner holding the same capsule can claim the next one.
 use super::{
     admission::{Admission, EpochControl, Key, Lease},
     core::{self, Actuator, Core, Epoch, Error},
@@ -36,6 +38,19 @@ impl<A: LowActuator> EpochControl<A> for Mode {
     }
 }
 impl Mode {
+    /// The protected lease is closed, no pin, clock or timer fault was ever
+    /// recorded (an owner's late or bad feedback is not one: its cut completed),
+    /// and AP88 reads low now. Low-check leases stay single-use.
+    fn retirable(&self, io: &mut impl LowActuator) -> bool {
+        match self {
+            Self::Low(_) => false,
+            Self::Protected(s) => {
+                matches!(s.phase(), core::Phase::Closed(_))
+                    && s.fault().is_none_or(core::protocol_only)
+                    && io.read_latch() == Ok(false)
+            }
+        }
+    }
     fn deadline(&self) -> Option<u64> {
         match self {
             Self::Low(s) => s.deadline(),
@@ -199,9 +214,9 @@ impl<A: LowActuator> Controller<A> {
                 .map_err(map_error)?;
             #[cfg(not(feature = "audio-cutoff-fixture"))]
             let claim = self.admission.begin_claim(key).map_err(map_error)?;
-            // Initial authority can move once to its owner; claim makes this
-            // exact slot nontransferable. No DUPLICATE/MAP/DMA/IRQ rights exist.
-            e.rights &= !rights::TRANSFER;
+            // Authority can move to its owner; claim makes this exact slot
+            // nontransferable and unduplicable. No MAP/DMA/IRQ rights exist.
+            e.rights &= !(rights::TRANSFER | rights::DUPLICATE);
             let mut bound = self.binding.lock();
             debug_assert!(bound.is_none());
             *bound = Some(Binding {
@@ -296,8 +311,26 @@ impl<A: LowActuator> Controller<A> {
         self.admission.mark_lost(key);
         #[cfg(feature = "audio-cutoff-fixture")]
         super::fixture::loss_marked(key);
-        self.locked(|state, io, _| self.admission.close_under_gate(key, state, io).map(|_| ()))
-            .map_err(map_error)
+        let retired = self
+            .locked(|state, io, _| {
+                self.admission
+                    .close_under_gate(key, state, io)
+                    .map(|_| state.retirable(io) && self.admission.retire(key))
+            })
+            .map_err(map_error)?;
+        if retired {
+            // Drop the old identities outside the Gate and binding lock.
+            let old = {
+                let mut bound = self.binding.lock();
+                if bound.as_ref().is_some_and(|b| b.key == key) {
+                    bound.take()
+                } else {
+                    None
+                }
+            };
+            drop(old);
+        }
+        Ok(())
     }
     pub fn handle_closed(&self, p: &Process, h: u32, e: &HandleEntry) -> Result<(), AbiError> {
         let Object::Resource(r) = &e.object else {

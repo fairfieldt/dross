@@ -115,6 +115,13 @@ ORDINAL WIFI_CONTROL SAVE_NETWORK 6
 ORDINAL WIFI_CONTROL LIST_NETWORKS 7
 # Management only: remove a saved network.
 ORDINAL WIFI_CONTROL FORGET_NETWORK 8
+# The camera. `camera` streams frames to one client at a time; `camera/status` answers only STATUS.
+PROTOCOL CAMERA 0x4d41434f 1
+ORDINAL CAMERA DESCRIBE 0
+ORDINAL CAMERA STATUS 1
+ORDINAL CAMERA START 2
+ORDINAL CAMERA FRAME 3
+ORDINAL CAMERA STOP 4
 # Microphone capture and its state-only monitor: audiod's version-2 capture messages (user/audiod/src/capture.rs).
 PROTOCOL MICROPHONE 0x43494d4f 1
 # Bluetooth: discovery, pairing, connections and radio power; one protocol for every controller.

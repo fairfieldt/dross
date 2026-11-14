@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 
 NAMESPACE = 'release-deck-main-42d75aea366f'
-PREFIX = '/data/' + NAMESPACE
+PREFIX = '/disk/' + NAMESPACE
 FACTORY_ROOTS = {'tools', 'quake'}
 
 
@@ -100,8 +100,8 @@ def factory_reference(factory):
         item = content(entry)
         if name.startswith('tools/wrappers/') and item['type'] == 'file':
             data = (factory / name).read_bytes()
-            data = data.replace(b'/data/tools', (PREFIX + '/tools').encode())
-            data = data.replace(b'/data/.six-tools', (PREFIX + '/.six-tools').encode())
+            data = data.replace(b'/disk/tools', (PREFIX + '/tools').encode())
+            data = data.replace(b'/disk/.six-tools', (PREFIX + '/.six-tools').encode())
             item.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         result[name] = item
     return result
@@ -110,16 +110,16 @@ def factory_reference(factory):
 def rebase_root(rootfs):
     """Only known immutable runtime links/configuration change; user files never do."""
     output = io.BytesIO()
-    replacements = [(b'/data/tools', (PREFIX + '/tools').encode()),
-                    (b'/data/src', (PREFIX + '/src').encode()),
-                    (b'/data/var/lib/tailscale', (PREFIX + '/var/lib/tailscale').encode())]
+    replacements = [(b'/disk/tools', (PREFIX + '/tools').encode()),
+                    (b'/disk/src', (PREFIX + '/src').encode()),
+                    (b'/disk/var/lib/tailscale', (PREFIX + '/var/lib/tailscale').encode())]
     configs = {'etc/ld-musl-x86_64.path', 'etc/gitconfig', 'etc/tailscale.sh'}
     changed = []
     with tarfile.open(fileobj=io.BytesIO(rootfs)) as source, tarfile.open(fileobj=output, mode='w', format=tarfile.PAX_FORMAT) as target:
         for member in source:
             data = source.extractfile(member).read() if member.isfile() else None
-            if member.issym() and member.linkname.startswith('/data/tools'):
-                member.linkname = PREFIX + '/tools' + member.linkname[len('/data/tools'):]
+            if member.issym() and member.linkname.startswith('/disk/tools'):
+                member.linkname = PREFIX + '/tools' + member.linkname[len('/disk/tools'):]
                 changed.append(member.name)
             if data is not None and member.name in configs:
                 previous = data

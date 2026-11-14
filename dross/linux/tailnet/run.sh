@@ -1,6 +1,8 @@
 #!/bin/bash
-# Stock tailscaled on dross against a private tailnet: linux/tailnet/run.sh [direct|derp] [dross|linux]
+# Stock tailscaled on dross against a private tailnet: linux/tailnet/run.sh [direct|derp] [dross|linux] [proxy|tun]
 #
+# `tun` runs the client's tailscaled with a TUN device (--tun=tailscale0, netd/LINKS.md) instead of its own network stack and
+# SOCKS5 proxy: programs reach the peer directly, by its MagicDNS name, and the native fetch through the proxy is left out.
 # Two guests under KVM, joined only by a QEMU socket link on this machine's loopback, with no other network. The Linux guest
 # runs Tailscale's testcontrol, a DERP relay, STUN and a peer. The other guest is dross, or Linux as the baseline. tailscale and
 # tailscaled run only in those guests, and nothing can reach a real control server, relay or tailnet. `derp` makes both ends
@@ -8,7 +10,7 @@
 # Needs a Linux machine with KVM, cpio, its own /boot kernel and e1000 module, and what build-linux.sh and unix/build.sh leave.
 # Logs: target/tailnet/MODE-CLIENT-{peer,client,reboot}.log. Exits 0 if all held.
 set -u
-mode=${1:-direct}; client=${2:-dross}
+mode=${1:-direct}; client=${2:-dross}; link=${3:-proxy}
 cd "$(dirname "$0")/../.."
 dross=$PWD
 d=$dross/target/tailnet
@@ -52,6 +54,8 @@ common_files() { # DIR
     printf '127.0.0.1 localhost\n' > "$1/etc/hosts"
 }
 kernel_release=$(uname -r)
+nettools=$dross/target/nettools/x86_64/bin
+if [ "$link" = tun ] && [ ! -x "$nettools/curl" ]; then python3 linux/nettools/build.py --arch x86_64 > "$d/nettools.log" 2>&1 || exit 1; fi
 linux_root() { # DIR ADDRESS SCRIPT
     local r=$1
     rm -rf "$r"; mkdir -p "$r/run" "$r/tmp"
@@ -59,6 +63,7 @@ linux_root() { # DIR ADDRESS SCRIPT
     common_files "$r"
     cp "$d/bin/ctrl" "$r/usr/local/bin/"
     cp "$d/bin/linuxinit" "$r/init"
+    [ ! -x "$nettools/iperf3" ] || cp "$nettools/iperf3" "$r/usr/local/bin/"
     xz -dc "/lib/modules/$kernel_release/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.xz" > "$r/e1000.ko"
     echo "$2" > "$r/etc/tailnet-ip"
     cp "$keys/client" "$r/etc/tailnet-client-key"; cp "$keys/host.pub" "$r/etc/tailnet-host-pub"
@@ -75,7 +80,7 @@ linux_guest() { # IMAGE SMP MEMORY NETDEV [MAC]
         -kernel "/boot/vmlinuz-$kernel_release" -initrd "$1" -append 'console=ttyS0 panic=-1 quiet' \
         -serial stdio -display none -no-reboot -netdev "socket,id=net0,$4" -device "e1000,netdev=net0$mac"
 }
-tag=$mode-$client
+tag=$mode-$client; [ "$link" = proxy ] || tag=$tag-$link
 started=$(date +%s)
 port=$((47200 + RANDOM % 500))
 linux_root "$d/root-peer" 10.0.2.2 peer.sh > "$d/root-peer.cpio.gz"
@@ -90,6 +95,18 @@ if [ "$client" = linux ]; then
 else
     source_root=$d/extra
     rm -rf "$source_root"; common_files "$source_root"
+    netcheck='native-check oscar-webb3-netcheck 0 @tailnetfetch=network @module/tailnet-ca=ca %epoch=$boot-epoch %proxy=127.0.0.1:1055 %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big'
+    resolver=
+    if [ "$link" = tun ]; then
+        sed -i -e 's/--tun=userspace-networking/--tun=tailscale0/' -e 's/ --socks5-server=127.0.0.1:1055//' "$source_root/etc/tailscale.sh"
+        touch "$source_root/etc/tailnet-tun"
+        # tailscaled keeps the resolver it finds as MagicDNS's upstream, and won't take over a missing resolv.conf.
+        printf 'nameserver 10.0.2.2\n' > "$source_root/etc/resolv.conf"
+        cp "$nettools/curl" "$nettools/iperf3" "$nettools/netbox" "$source_root/usr/local/bin/"
+        # A native program with no proxy: netd's resolver sends the MagicDNS name to 100.100.100.100 through tailscale0.
+        resolver=' @tailnetresolve=native/resolver %dns-server=10.0.2.2'
+        netcheck='native-check oscar-webb3-netcheck 0 @tailnetfetch=network @tailnetresolve=resolver @module/tailnet-ca=ca %epoch=$boot-epoch %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big'
+    fi
     python3 linux/mkroot.py "$d/root.img" 2048 target/linux/rootfs.tar "$source_root" > /dev/null
     (cd desktop && cargo build -p oscar-webb3 --no-default-features --features app --bin oscar-webb3-netcheck --release --target x86_64-unknown-none) > "$d/$tag-netcheck-build.log" 2>&1 || exit 1
     cp desktop/target/x86_64-unknown-none/release/oscar-webb3-netcheck target/linux/
@@ -102,9 +119,10 @@ channel rootup
 channel ethernet
 channel netready
 channel tailnetfetch
+channel tailnetresolve
 netservice net
 native unix-nic @ethernet=ethernet
-native unix-netd @ethernet=ethernet @net=service @netready=ready @tailnetfetch=native/connect
+native unix-netd @ethernet=ethernet @net=service @netready=ready @tailnetfetch=native/connect$resolver
 native usbd @disk=block
 native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=\$boot-epoch
 root rootfs rootup 60000
@@ -112,7 +130,7 @@ wait netready 60000
 start /bin/busybox sh /etc/rc
 $(grep -F 'etc/tailscale.sh' desktop/oscar/boot-indite.conf)
 check /bin/sh 0 /test/client.sh
-native-check oscar-webb3-netcheck 0 @tailnetfetch=network @module/tailnet-ca=ca %epoch=\$boot-epoch %proxy=127.0.0.1:1055 %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big
+$netcheck
 reboot
 CONF
     export KERNEL_FEATURES=unix PROFILE=release INIT_CONF=$d/init.conf
@@ -135,16 +153,26 @@ held map "$c" 'TAILNET-CLIENT-SEES-PEER'
 held DERP "$c" 'magicsock: derp-1 connected|via DERP\(sandbox\)'
 if [ "$mode" = derp ]; then held "relayed" "$c" 'pong from sbx-peer .* via DERP\(sandbox\)'; else held "WireGuard, direct" "$c" 'pong from sbx-peer .* via 10\.0\.2\.2:41641'; fi
 held "active path" "$c" 'sbx-peer .*active; (direct|relay)'
-held "SOCKS5 to a peer" "$c" 'SBX RESULT socks-echo'
+if [ "$link" = tun ]; then
+    held "no policy routing" "$c" 'running without policy routing'
+    held "TUN link" "$c" 'TAILNET-TUN "TUN": true'
+    held "TCP to a peer by name, through the TUN" "$c" 'SBX RESULT socks-echo'
+    held "ping a peer by name" "$c" 'TAILNET-PING .* 0% packet loss'
+    held "curl a peer by name" "$c" 'TAILNET-CURL 200 1048576'
+else
+    held "SOCKS5 to a peer" "$c" 'SBX RESULT socks-echo'
+fi
 held "inbound SSH" "$p" 'SBX ssh authenticated to indite-oscar:22'
 held "command over SSH" "$p" 'SBX ssh exec err=<nil>'
 held "restart" "$c" 'TAILNET-RESTART same node, running'
 if [ "$client" = dross ]; then
     held "reboot, no auth key" "$tag-reboot.log" 'TAILNET-REBOOT running with no auth key'
     held "reboot, same node" "$tag-reboot.log" 'TAILNET-REBOOT same node'
-    held "native fetch through the proxy" "$c" 'netcheck: fetched 200 1048576 bytes'
+    how="through the proxy"; [ "$link" = proxy ] || how="by MagicDNS name through netd"
+    held "native fetch $how" "$c" 'netcheck: fetched 200 1048576 bytes'
     held "native fetch after a reboot" "$tag-reboot.log" 'netcheck: fetched 200 1048576 bytes'
 fi
 grep -a -h -E 'SBX RESULT' "$c" "$p" | sed -E 's/^.*SBX RESULT/RESULT/' | cut -c1-140
+grep -a -h -E 'TAILNET-(PING round-trip|CURL|IPERF-[A-Z]+ .*(sender|receiver))' "$c" | sed -E 's/^.*TAILNET-/RESULT /' | cut -c1-140
 echo "$tag: $failed failed in ${took}s"
 exit "$failed"

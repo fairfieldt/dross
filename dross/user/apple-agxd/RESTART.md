@@ -1,0 +1,102 @@
+# Restarting apple-agxd on a running system
+
+How agxd meets dross/DRIVER-RESTART.md. The AGX firmware runs from the moment agxd boots its ASC until a
+full reset: there is no second boot of it (firmware.rs, "retaining epoch until full watchdog reset"). So a new
+agxd can only take over the epoch the old one started. A restart is a clean stop with a handoff.
+
+## What the epoch is
+
+Built once by `firmware::probe`, kept by the running owner:
+
+- the UAT (uat.rs): context 0's owned table pages, five VA arenas (`next`, `end`), the firmware buffers, the
+  12 I/O addresses and the publication flags;
+- the firmware object graph (bootstrap.rs `Graph`): initdata, runtime, status, globals, calibration and stats
+  buffers, 18 channels, the ring pointers (`tx_wptr`, `event_rptr`, `fwctl_wptr`) and the submission vote;
+- RTKit (apple-rtkit `Rtkit`): the AP and IOP versions, announced endpoints, the firmware's buffers (syslog,
+  crash log, ioreport) and the message queue;
+- the hardware owner's queue state (hardware.rs): firmware queues, stamp counters, notifier thresholds.
+
+Every firmware buffer is a `dma_private_buffer_create` allocation. The kernel pins each one in its
+private-DMA list until agxd reclaims it (kernel/src/physical_dma.rs), whether or not a handle is open, so the
+firmware never reads freed memory, even after a crash.
+
+## CPU addresses and handles
+
+Block CPU addresses are copied everywhere: Buffers, the graph, RTKit's `DmaBuffer`s, queue infos. So agxd maps
+every firmware block (`NativeMemory::allocate`) into a fixed window of its own address space, at the next free
+address there, instead of wherever `vm_map` puts it. The next run maps each handed-over block at the same
+address; `vm_map` with an address maps exactly there and never replaces a range. Every recorded CPU address
+stays valid, and nothing in the handoff needs rewriting. If any address is taken, the adoption fails.
+
+A Block's memory handle is used only to reclaim it and for RTKit's `DmaBuffer`. Handles get new numbers in
+the next run, so NativeMemory keeps them by physical address and the copies are looked up there.
+
+## Stop
+
+On `service/stop`:
+
+1. Stop admitting. New CONNECTs and submissions fail with EAGAIN.
+2. Disconnect every client. Each realm goes through the existing quarantine path: its jobs finish (each GPU
+   job is bounded well under 2 s), then `owner_release_after_quiescence` retires its VMs and contexts through
+   FWCtl. When this is done, the firmware holds no client objects.
+3. Wait for the firmware to be idle: no job in flight, FWCtl consumed up to `fwctl_wptr`.
+4. Close the mailbox interrupt binding. The kernel masks the source.
+4a. Check the client ledger (uat/client.rs `Clients`) is settled: every VM retired, no retirement in progress,
+   no bindings or owner uses, every backing released, the timestamp and kernel unmaps not pending or
+   quarantined, identity certain. Only a settled ledger is handed over, and then only what the next run
+   must not repeat: the id counter (VM generations, receipts) and the timestamp arena's cursor. Retired rows,
+   released backings and free VA ranges stay behind; their ranges are not reused, and their table pages and
+   orphans stay pinned (the table pages are among the blocks).
+5. Write the handoff: the epoch above as bytes, and its handles (memory objects of the tables and buffers).
+   `Service::stopped` carries up to 16384 handles (m2/driver-restart 29bf79db); the next run checks the
+   count with its Reader, since handles that did not arrive are left out.
+6. `stopped`, then exit, all within init's five seconds.
+
+If step 2 or 3 does not finish in time, agxd does not hand over a half-retired epoch. It keeps its custody and
+lets init end it, which is the crash case.
+
+## Start
+
+With `service/handoff`, `firmware::probe` adopts instead of booting:
+
+- preflight expects the ASC running, which today is the refusal (`asc_may_be_running`);
+- the epoch is rebuilt from the handoff, checked against the identity and firmware version it names;
+- RTKit resumes at the recorded versions, with no management handshake;
+- one FWCtl round trip (UpdateIdleTS) proves the firmware answers before any client is admitted.
+
+## Crash
+
+A crash leaves no handoff. The firmware's pages stay pinned, but no process knows the epoch, so the next run
+refuses the GPU until a full reset, as agxd does now. Desktop programs then have no GPU.
+
+## Clients
+
+The factory channel (`@agx=factory`) is init's, so it stays open. Connections made through it close at the
+stop. Clients see PeerClosed:
+
+- oscar-windowd-gpu must rebuild its renderer through the factory and repaint (to do; today it exits);
+- Vulkan programs (dross-native-vulkan) get VK_ERROR_DEVICE_LOST and exit. They are opened again by hand.
+
+## Dependencies
+
+- Init gives the `hardware/apple-agx` capsule to each run (bf415a1b). Every grant in it carries DUPLICATE
+  (kernel/src/platform/aarch64/gpu.rs), so no `capsule ... cannot be given again` line is expected.
+- Handoffs larger than one message (m2/driver-restart 29bf79db).
+- agxd as a `service` line in aarch64/apple/desktop.py.
+
+## Tests
+
+- CPU: the epoch written to a handoff and read back gives the same state (FakeIo, as uat/client_tests.rs).
+- Hallow: `ship.py --restart apple-agxd` on a running session, then oscar-vkcheck and the compositor run
+  again without a reboot.
+
+## Status
+
+Built, not yet run on hardware: the fixed CPU window, the handoff of blocks, UAT, graph, RTKit and the
+owner's state, the stop (owner_service.rs) and the adopting start (preflight_adopted, firmware::adopt).
+Host checks: check-uat-allocation.py (14 tests) and execution/check.py (101 tests), apple-rtkit's tests.
+
+agxd starts from a `service` line (aarch64/apple/desktop.py), and a stop closes the mailbox interrupt's
+binding before the handoff. Before the first `ship.py --restart apple-agxd` on hallow:
+
+- oscar-windowd-gpu reconnects when its GPU connection closes. Today it exits, and with it the desktop.

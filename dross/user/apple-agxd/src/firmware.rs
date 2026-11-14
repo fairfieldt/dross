@@ -93,13 +93,7 @@ impl Probe {
         {
             return Err(Error::NotSupported);
         }
-        let memory = sys::mem_physical(
-            b.handle("mailbox").ok_or(Error::NotFound)?,
-            0x206408000,
-            4096,
-        )?;
-        self.mailbox_memory = Some(memory);
-        self.mailbox_address = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE)?;
+        self.map_mailbox(b)?;
         let space = Rc::new(RefCell::new(Uat::prepare(b, report)?));
         self.space = Some(space.clone());
         self.stage = Stage::TablesPrepared;
@@ -164,6 +158,68 @@ impl Probe {
             "agx firmware: UpdateIdleTS consumed at {token}, {} channel events; no GPU jobs submitted",
             self.channel_events
         );
+        Ok(())
+    }
+    fn map_mailbox(&mut self, b: &Bootstrap) -> Result<(), Error> {
+        let memory = sys::mem_physical(
+            b.handle("mailbox").ok_or(Error::NotFound)?,
+            0x206408000,
+            4096,
+        )?;
+        self.mailbox_memory = Some(memory);
+        self.mailbox_address = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE)?;
+        Ok(())
+    }
+    /// The epoch for the next run (RESTART.md): the UAT with its settled client ledger, the graph and RTKit.
+    /// Only a ready epoch, between RTKit messages.
+    pub(crate) fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
+        if self.error.is_some() || !matches!(self.stage, Stage::IdleUpdateConsumed) {
+            return Err(Error::Busy);
+        }
+        self.space.as_ref().ok_or(Error::NotFound)?.borrow().export(out)?;
+        self.graph.as_ref().ok_or(Error::NotFound)?.export(out);
+        if !self.kit.as_ref().ok_or(Error::NotFound)?.hand_over(out) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    /// The epoch an earlier run handed over, on its still-running firmware (preflight_adopted). Nothing is
+    /// started or published again; one UpdateIdleTS proves the firmware answers before any client is admitted.
+    fn adopt(&mut self, b: &Bootstrap, report: &Preflight, from: &mut dross_rt::service::Reader) -> Result<(), Error> {
+        self.identity = Some(query_identity(b)?);
+        self.stage = Stage::Identity;
+        if b.value_u64("mailbox-base") != Some(0x206408000) || b.value_u64("mailbox-size") != Some(4096) {
+            return Err(Error::NotSupported);
+        }
+        self.map_mailbox(b)?;
+        let space = Rc::new(RefCell::new(Uat::adopt(b, report, from)?));
+        self.space = Some(space.clone());
+        self.stage = Stage::TablesPrepared;
+        self.graph = Some(Graph::adopt(&space.borrow(), from)?);
+        self.stage = Stage::RootsPublished;
+        let storage = |iova: u64, len: usize| {
+            let buffer = space.borrow().recorded(iova).ok()?;
+            Some(DmaBuffer {
+                mem: buffer.memory(),
+                domain: Handle(0),
+                ptr: buffer.cpu_address(),
+                iova: buffer.gpu_address(),
+                len: usize::try_from(buffer.owned_len()).ok().filter(|owned| *owned == len)?,
+            })
+        };
+        let allocator = Some(Box::new(Allocator(space.clone())) as Box<dyn apple_rtkit::DmaAllocator>);
+        self.kit = Some(apple_rtkit::Rtkit::resume_owned(self.mailbox_address, allocator, (0, 0), from, storage).ok_or(Error::InvalidArgs)?);
+        self.stage = Stage::InitializeConsumed;
+        let token = self
+            .graph
+            .as_mut()
+            .ok_or(Error::NotFound)?
+            .queue_idle_timestamp_update(&mut space.borrow_mut())?;
+        self.send(mailbox::device_control());
+        self.send(mailbox::kick_firmware());
+        self.wait_consumed(token)?;
+        self.stage = Stage::IdleUpdateConsumed;
+        println!("agx firmware: adopted epoch answers; UpdateIdleTS consumed at {token}");
         Ok(())
     }
     fn send(&self, message: mailbox::Message) {
@@ -248,6 +304,13 @@ fn query_identity(b: &Bootstrap) -> Result<Identity, Error> {
     .map_err(|_| Error::NotSupported)?;
     println!("agx identity: {identity:?}");
     Ok(identity)
+}
+/// A restarted owner's epoch: the one an earlier run handed over (RESTART.md).
+pub fn adopt(b: &Bootstrap, report: &Preflight, from: &mut dross_rt::service::Reader) -> Probe {
+    let mut probe = Probe::new();
+    probe.error = probe.adopt(b, report, from).err();
+    println!("agx firmware: adopted stage={:?} error={:?}", probe.stage, probe.error);
+    probe
 }
 pub fn probe(b: &Bootstrap, report: &Preflight) -> Probe {
     let mut probe = Probe::new();

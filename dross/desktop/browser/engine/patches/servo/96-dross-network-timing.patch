@@ -1,0 +1,55 @@
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -288,10 +288,23 @@
+     }
+ 
+     fn call(&mut self, dst: Destination) -> Self::Future {
++        #[cfg(target_os = "dross")]
++        let (started, host, https) = (
++            std::time::Instant::now(),
++            dst.host().unwrap_or("").to_owned(),
++            dst.scheme_str() == Some("https"),
++        );
+         let future = self.inner.call(dst);
+         Box::pin(async move {
+-            let stream = future.await.map_err(|error| -> BoxError { error })?;
+-            Ok(InstrumentedStream::from_maybe_https_stream(stream))
++            let stream = future.await.map_err(|error| -> BoxError { error });
++            // One line per new connection, after TLS: pooled reuse prints nothing.
++            #[cfg(target_os = "dross")]
++            println!(
++                "browser-net: connected host={host} https={https} ok={} ms={}",
++                stream.is_ok(),
++                started.elapsed().as_millis()
++            );
++            Ok(InstrumentedStream::from_maybe_https_stream(stream?))
+         })
+     }
+ }
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -675,9 +675,24 @@
+         .timing_info
+         .set_attribute(ResourceAttribute::RequestStart);
+ 
++    // Time to response headers for documents, from the request (including any new connection).
++    #[cfg(target_os = "dross")]
++    let (requested, document, logged) = (
++        std::time::Instant::now(),
++        fetch_params.request.destination == net_traits::request::Destination::Document,
++        format!("{}{}", url.host_str().unwrap_or(""), url.path()),
++    );
+     let client_future = client
+         .request(request)
+         .and_then(move |res| {
++            #[cfg(target_os = "dross")]
++            if document {
++                println!(
++                    "browser-net: headers url={logged} status={} ms={}",
++                    res.status().as_u16(),
++                    requested.elapsed().as_millis()
++                );
++            }
+             // TODO(#21271) response_start: immediately after receiving first byte of response
+             #[cfg(feature = "devtools")]
+             let msg = if let Some(request_id) = request_id {

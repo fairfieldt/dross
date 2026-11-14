@@ -36,7 +36,9 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     let description =
         format!("chip 33042\n@mmio\nbase {BASE}\nsize {PAGE_BYTES}\ntopology {TOPOLOGY}\n");
     let Some(resource)=super::pmgr_owner::LEDGER.issue() else {return;};
-    let grant=Entry::with_rights(Object::Resource(resource),rights::READ|rights::WRITE|rights::TRANSFER);
+    // DUPLICATE lets init keep the grant and give it to each run of the owner
+    // service; only the live claimant (pmgr_owner) can write through it.
+    let grant=Entry::with_rights(Object::Resource(resource),rights::READ|rights::WRITE|rights::TRANSFER|rights::DUPLICATE);
     let (producer, consumer) = ChannelEnd::pair();
     producer
         .write(Message::new(description.into_bytes(), alloc::vec![grant]))

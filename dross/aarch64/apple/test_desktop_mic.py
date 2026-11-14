@@ -37,23 +37,39 @@ class Mic(unittest.TestCase):
         text = configure()
         self.assertNotIn('apple-aop', text)
         self.assertNotIn('microphone', text)
+        # The shell's `open` uses the same channel, so every image has it.
+        self.assertEqual(text.count('@unix-grants=shell-grants'), 1)
 
     def test_service_starts_one_owner_with_the_broker_admin_and_both_rules(self):
         text = configure(mic=True)
         [owner] = [l for l in text.splitlines() if 'apple-aop' in l]
-        self.assertEqual(owner, 'native apple-aop @!hardware/apple-aop=hardware @micadmin=services')
+        self.assertEqual(owner, 'service apple-aop @hardware/apple-aop=hardware @micadmin=services')
         self.assertLess(text.index('native fsd '), text.index(owner))
         self.assertLess(text.index(owner), text.index('native oscar-session '))
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
-        self.assertIn('%rules/desktop=microphone:microphone,microphone/state:microphone,power:power,files:files', broker)
+        rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
+        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
+            self.assertEqual(rules.count(rule), 1, rule)
         self.assertIn(' @micadmin=admin/microphone', broker)
         self.assertIn('channel micadmin\n', text)
         self.assertNotIn('mic-service-check', text)
+        # Shell programs ask for the microphone through the launcher; nothing else holds that channel.
+        launcher = next(l for l in text.splitlines() if 'oscar-launcher ' in l)
+        self.assertIn(' @unix-grants=shell-grants', launcher)
+        self.assertEqual(text.count('@unix-grants='), 1)
 
     def test_check_measures_directly_and_through_a_view_and_proves_a_plain_view_is_refused(self):
         text = configure(mic=True, mic_check=1500)
-        self.assertIn('native apple-aop @!hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
+        self.assertIn('service apple-aop @hardware/apple-aop=hardware @micadmin=services %mode=check %ms=1500 %verbose=1\n', text)
         self.assertIn('native mic-service-check @miccheck=view @micdenied=denied %ms=1500\n', text)
+        self.assertNotIn('restart-check', text)
+        restart = configure(mic=True, mic_check=1500, mic_restart=True)
+        self.assertIn(' %verbose=1 %restart-check=1\n', restart)
+        # The same build shipped to where init looks, then a second client after the restart.
+        shipped = restart.index('cp /usr/lib/dross/modules/apple-aop /tmp/services/apple-aop')
+        self.assertLess(restart.index('native mic-service-check @miccheck=view'), shipped)
+        self.assertLess(shipped, restart.index('native mic-service-check @miccheck2=view %ms=1500'))
+        self.assertIn('@miccheck2=view/miccheck2 %rules/miccheck2=microphone:microphone,microphone/state:microphone', restart)
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         self.assertIn('@miccheck=view/miccheck %rules/miccheck=microphone:microphone,microphone/state:microphone', broker)
         self.assertIn('@micdenied=view/micdenied %rules/micdenied=files:files,net/connect:network', broker)
@@ -64,20 +80,21 @@ class Mic(unittest.TestCase):
         text = configure(audio=True, wifi=True, mic=True)
         [broker] = [l for l in text.splitlines() if l.startswith('broker ')]
         rules = next(w for w in broker.split() if w.startswith('%rules/desktop=')).split('=', 1)[1].split(',')
-        self.assertEqual(rules, ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files'])
+        for rule in ['microphone:microphone', 'microphone/state:microphone', 'power:power', 'files:files']:
+            self.assertEqual(rules.count(rule), 1, rule)
         for word in ['@poweradmin=admin/power', '@micadmin=admin/microphone', '@wifiadmin=admin/wifi']:
             self.assertEqual(broker.split().count(word), 1, word)
-        for owner in ['native apple-aop ', 'native apple-audio ', 'native dross-speaker-model ', 'service apple-pcie-link ']:
+        for owner in ['service apple-aop ', 'service apple-audio ', 'service dross-speaker-model ', 'service apple-pcie-link ']:
             self.assertEqual(text.count(owner), 1, owner)
-        launcher = next(l for l in text.splitlines() if l.startswith('native oscar-launcher '))
+        launcher = next(l for l in text.splitlines() if l.startswith('service oscar-launcher '))
         self.assertIn(' @audiofactory=audio', launcher)
         self.assertNotIn('@audiocontrol', launcher)
         tray = next(l for l in text.splitlines() if l.startswith('service oscar-tray '))
         self.assertIn(' @wifiui=wifi', tray)
         self.assertIn(' @audiocontrol=volume', tray)
-        # Two move-only capsules, each to its one owner.
-        self.assertEqual(text.count('@!hardware/apple-aop=hardware'), 1)
-        self.assertEqual(text.count('@!hardware/apple-audio-playback=playback'), 1)
+        # The AOP capsule goes to its one owner, a restartable service; the speaker capsules go to apple-audio's service line.
+        self.assertEqual(text.count('@hardware/apple-aop=hardware'), 1)
+        self.assertEqual(text.count(' @hardware/apple-audio-playback=playback '), 1)
         # init's capacities and move-only grants hold for the combined graph (the check every image build runs).
         sys.path.insert(0, str(HERE.parents[1] / 'user/init/tools'))
         import init_conf_check

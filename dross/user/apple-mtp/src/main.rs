@@ -232,7 +232,9 @@ impl Mtp {
             _ => println!("MTP comm report: {payload:02x?}"),
         }
     }
-    fn work(&mut self) {
+    /// One pass over the mailbox, the FIFO and the next queued command. The time of the next
+    /// key repeat or input retry, if one is due.
+    fn work(&mut self) -> Option<u64> {
         self.rt.work();
         while io::read32(self.fifo + 0x402c) >= 4 {
             self.receive
@@ -256,11 +258,11 @@ impl Mtp {
             let (iface, payload) = self.pending.remove(0);
             self.send(iface, &payload);
         }
-        if let Some(seat) = self.seat.as_mut() {
-            seat.repeat();
-        }
+        self.seat.as_mut().and_then(|seat| seat.repeat())
     }
 }
+/// The FIFO interrupt signals bit 1 of the owner's notification; the mailbox interrupt bit 2.
+const MAILBOX_BIT: u64 = 2;
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("MTP bootstrap");
     let asc = map(&b, "asc");
@@ -343,12 +345,33 @@ fn main(boot: Handle) -> i32 {
         pause();
     }
     println!("MTP RTKit running");
+    // With the mailbox interrupt, firmware messages and FIFO data both end the wait, so an idle
+    // owner sleeps; the wait only bounds key repeat, command acknowledgement checks and a 1 s
+    // backstop. Without it the mailbox is polled every millisecond, as before.
+    let mailbox_irq = b
+        .handle("mailbox-irq")
+        .zip(b.value_u64("mailbox-irq").and_then(|n| u32::try_from(n).ok()))
+        .and_then(|(resource, source)| sys::irq_bind(resource, source, notification, MAILBOX_BIT, 0).ok());
+    println!("MTP: management messages {}", if mailbox_irq.is_some() { "by mailbox interrupt" } else { "by polling" });
+    let mut fired = false;
     loop {
-        mtp.work();
+        let next = mtp.work();
         write32(mtp.fifo + 4, 8);
         write32(mtp.irq_regs + 4, 12);
         write32(mtp.irq_regs, 8);
-        // One millisecond bounds management/log work while the data FIFO can wake immediately.
-        let _ = mtp.irq.wait(sys::after_ms(1));
+        // The kernel masks the level interrupt when it fires; ack only after a pass drained the
+        // inbox, so a message that arrived meanwhile fires it again.
+        if core::mem::take(&mut fired) {
+            if let Some(irq) = mailbox_irq {
+                let _ = sys::irq_ack(irq);
+            }
+        }
+        let bound = match (mailbox_irq.is_some(), mtp.command.is_some() || !mtp.pending.is_empty()) {
+            (false, _) => 1,
+            (true, true) => 10,
+            (true, false) => 1000,
+        };
+        let deadline = next.map_or(sys::after_ms(bound), |at| at.min(sys::after_ms(bound)));
+        fired = mtp.irq.wait(deadline).unwrap_or(0) & MAILBOX_BIT != 0;
     }
 }

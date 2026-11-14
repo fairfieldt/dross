@@ -8,7 +8,9 @@ use oscar_netstack3_engine::{
     Endpoint, Endpoint6, Engine, Error as NetError, Family, IpEndpoint, SocketId,
 };
 
-pub const MAX_JOBS: usize = 8;
+/// Lookups the service holds at once, for all its clients: each takes a UDP socket and 16 KiB. A page of images asks
+/// for A and AAAA for each of its hosts together; eight failed 54 of a page's 98 lookups.
+pub const MAX_JOBS: usize = 64;
 pub const MAX_LIFETIME_NS: u64 = 10_000_000_000;
 const UDP_RETRY_NS: [u64; 3] = [2_000_000_000, 4_000_000_000, 4_000_000_000];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,8 @@ struct Job {
 pub struct Resolver {
     /// None until a link has one to give.
     server: Option<IpEndpoint>,
+    /// Servers for names in particular domains, by who set them: a name at or below one of the suffixes goes there.
+    domains: Vec<(u32, IpEndpoint, Vec<alloc::string::String>)>,
     jobs: Vec<Job>,
     next: u64,
 }
@@ -91,6 +95,7 @@ impl Resolver {
             .map_err(|_| Error::NoResources)?;
         Ok(Self {
             server: None,
+            domains: Vec::new(),
             jobs,
             next: 1,
         })
@@ -116,6 +121,42 @@ impl Resolver {
         self.server = Some(server);
         Ok(())
     }
+    /// Names at or below `suffixes` go to `server`, for `key`, in place of what `key` set before; no suffixes clears
+    /// it. The longest matching suffix wins.
+    pub fn set_domains(&mut self, key: u32, server: IpEndpoint, suffixes: &[&str]) -> Result<(), Error> {
+        self.domains.retain(|d| d.0 != key);
+        if suffixes.is_empty() {
+            return Ok(());
+        }
+        let mut list = Vec::new();
+        list.try_reserve_exact(suffixes.len()).map_err(|_| Error::NoResources)?;
+        for s in suffixes {
+            let s = s.trim_end_matches('.').to_ascii_lowercase();
+            if s.is_empty() || s.len() > 253 {
+                return Err(Error::Invalid);
+            }
+            list.push(s);
+        }
+        self.domains.try_reserve(1).map_err(|_| Error::NoResources)?;
+        self.domains.push((key, server, list));
+        Ok(())
+    }
+    /// The server for a name: its domain's, or the default.
+    pub fn server_for(&self, name: &str) -> Option<IpEndpoint> {
+        let name = name.trim_end_matches('.');
+        let mut best: Option<(usize, IpEndpoint)> = None;
+        for (_, server, suffixes) in &self.domains {
+            for s in suffixes {
+                let under = name.len() > s.len()
+                    && name.as_bytes()[name.len() - s.len() - 1] == b'.'
+                    && name[name.len() - s.len()..].eq_ignore_ascii_case(s);
+                if (name.eq_ignore_ascii_case(s) || under) && best.is_none_or(|b| s.len() > b.0) {
+                    best = Some((s.len(), *server));
+                }
+            }
+        }
+        best.map(|b| b.1).or(self.server)
+    }
     pub fn clear_server(&mut self) {
         self.server = None;
     }
@@ -136,7 +177,7 @@ impl Resolver {
         if self.jobs.len() == MAX_JOBS {
             return Err(Error::NoResources);
         }
-        let server = self.server.ok_or(Error::Unreachable)?;
+        let server = self.server_for(name).ok_or(Error::Unreachable)?;
         let name = Name::from_ascii(name).map_err(|_| Error::Invalid)?;
         let question = Question {
             id: engine.random_u16().map_err(net_error)?,

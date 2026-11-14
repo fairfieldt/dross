@@ -7,12 +7,14 @@
 //! References: m1n1 cf37927d src/nvme.c, rtkit.c, sart.c; Linux drivers/nvme/host/apple.c.
 //!
 //! `%check=1` reads the GPT header and entry blocks, logs their SHA-256, and exits without serving.
-//! `%partition=GUID` serves only that partition, which must be of the Linux filesystem type, as the whole device.
-//! `%writable=1` needs it: this driver never writes outside one named dross partition.
+//! `%partition=GUID` serves only that partition, as the whole device; it must be a dross type (Linux data or the
+//! FAT boot partition's basic data), never macOS's. `%writable=1` needs it: this driver never writes outside a named
+//! dross partition. More clients take numbered keys, each with its own channel and window: `@x=block2
+//! %partition2=GUID %writable2=1`, up to block4; those must name a partition.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{boxed::Box, format, string::String};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use apple_rtkit::{DmaAllocator, Rtkit};
 use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, pci::DmaBuffer, println, sys};
@@ -223,29 +225,17 @@ fn run(boot: &Bootstrap) -> (i32, String) {
                     Ok(line) => { code = 0; line }
                     Err(line) => line,
                 }
-            } else if let Some(block) = boot.handle("block") {
-                let writable = boot.value("writable") == Some("1");
-                let range = match boot.value("partition").map(|text| partition::guid(text).ok_or(text)) {
-                    None => Ok(None),
-                    Some(Err(text)) => Err(format!("ans: not a GUID: {text}")),
-                    Some(Ok(unique)) => partition::bind(&mut controller, &unique).map(Some)
-                        .map_err(|error| format!("ans: partition {}: {error:?}", boot.value("partition").unwrap_or(""))),
-                };
-                match range {
-                    Ok(None) if writable => String::from("ans: %writable=1 needs %partition"),
-                    Ok(range) => {
-                        if let Some(range) = range {
-                            println!("ans: serving partition at block {} ({} blocks){}", range.first, range.blocks,
-                                if writable { ", writable" } else { "" });
-                        }
-                        serve(&mut controller, block, window.mem, writable, range);
+            } else {
+                match bindings(boot, &mut controller, authority, &window) {
+                    Ok(mut clients) if !clients.is_empty() => {
+                        let data = window.ptr as *mut u8;
+                        serve(&mut controller, &mut clients, data);
                         code = 0;
-                        String::from("ans: client left")
+                        String::from("ans: clients left")
                     }
+                    Ok(_) => String::from("ans: no block channel"),
                     Err(line) => line,
                 }
-            } else {
-                String::from("ans: no block channel")
             }
         }
         Err(error) => format!("ans: controller start: {error:?}"),
@@ -268,48 +258,123 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     (code, line)
 }
 
-/// Answers block requests until the client goes, as nvmed does.
-fn serve(controller: &mut Controller<Ans>, block: Handle, window: Handle, writable: bool, range: Option<partition::Range>) {
-    let mut service = Service { writable: writable && range.is_some(), range, last_error: None };
-    let mut shared = false;
+/// One client: its channel, the partition it may reach, and the window it sees. The first client's window is the
+/// controller's own; the others get their own, copied to and from the controller's around each transfer, so no
+/// client can see or change another's data.
+struct Client {
+    channel: Handle,
+    service: Service,
+    window: Handle,
+    cpu: *mut u8,
+    own: bool,
+    shared: bool,
+    gone: bool,
+}
+
+/// The clients named in the bootstrap: `block` with `%partition` and `%writable`, then `block2`..`block4` with numbered
+/// keys, which must name a partition.
+fn bindings(boot: &Bootstrap, controller: &mut Controller<Ans>, authority: Handle, window: &DmaBuffer)
+    -> Result<Vec<Client>, String> {
+    let mut clients = Vec::new();
+    for n in 1..=4 {
+        let key = |name: &str| if n == 1 { String::from(name) } else { format!("{name}{n}") };
+        let Some(channel) = boot.handle(&key("block")) else { continue };
+        let writable = boot.value(&key("writable")) == Some("1");
+        let text = boot.value(&key("partition"));
+        let range = match text.map(|text| partition::guid(text).ok_or(text)) {
+            None if n > 1 => return Err(format!("ans: block{n} needs %partition{n}")),
+            None if writable => return Err(String::from("ans: %writable=1 needs %partition")),
+            None => None,
+            Some(Err(text)) => return Err(format!("ans: not a GUID: {text}")),
+            Some(Ok(unique)) => Some(partition::bind(controller, &unique)
+                .map_err(|error| format!("ans: partition {}: {error:?}", text.unwrap_or("")))?),
+        };
+        if let Some(range) = range {
+            println!("ans: {} serves partition at block {} ({} blocks){}", key("block"), range.first, range.blocks,
+                if writable { ", writable" } else { "" });
+        }
+        let (mem, cpu, own) = if n == 1 {
+            (window.mem, window.ptr as *mut u8, false)
+        } else {
+            let buffer = physical(authority, WINDOW).map_err(|error| format!("ans: client window: {error:?}"))?;
+            (buffer.mem, buffer.ptr as *mut u8, true)
+        };
+        let service = Service { writable: writable && range.is_some(), range, last_error: None };
+        clients.push(Client { channel, service, window: mem, cpu, own, shared: false, gone: false });
+    }
+    Ok(clients)
+}
+
+/// Answers one request from `client`, moving its data between its window and the controller's (`data`).
+fn answer(controller: &mut Controller<Ans>, client: &mut Client, request: &[u8], data: *mut u8) -> Result<(), Error> {
+    let op = request.first().copied().unwrap_or(0xff);
+    let bytes = if request.len() == 13 {
+        let count = u32::from_le_bytes(request[9..13].try_into().unwrap()) as usize;
+        count.saturating_mul(controller.identity.block_bytes as usize).min(WINDOW)
+    } else {
+        0
+    };
+    if client.own && op == 2 && bytes > 0 {
+        // SAFETY: both windows are WINDOW bytes, mapped for this program's life; requests are served one at a time.
+        unsafe { core::ptr::copy_nonoverlapping(client.cpu, data, bytes) };
+    }
+    let sent = match client.service.answer(controller, request) {
+        Reply::Info { block_bytes, blocks } => {
+            let mut reply = [0u8; 20];
+            reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
+            reply[12..20].copy_from_slice(&blocks.to_le_bytes());
+            // Every INFO carries the window: a client restarted on an init-retained channel asks again.
+            let window = client.window;
+            sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
+                .and_then(|copy| sys::channel_write(client.channel, &reply, &[copy]).inspect_err(|_| { let _ = sys::close(copy); }))
+                .inspect(|()| client.shared = true)
+        }
+        Reply::Status(status) => {
+            if client.own && op == 1 && status == 0 && bytes > 0 {
+                // SAFETY: as above; the controller has finished writing `data`.
+                unsafe { core::ptr::copy_nonoverlapping(data, client.cpu, bytes) };
+            }
+            sys::channel_write(client.channel, &status.to_le_bytes(), &[])
+        }
+    };
+    if let Some(error) = client.service.last_error.take() {
+        println!("ans: request {op} failed: {error:?}");
+    }
+    sent
+}
+
+/// Answers block requests until every client has gone, as nvmed does for one.
+fn serve(controller: &mut Controller<Ans>, clients: &mut [Client], data: *mut u8) {
     let mut request = [0u8; 16];
     let Ok(wake) = sys::notify_create() else { return };
-    if sys::channel_bind(block, wake, 1).is_err() {
-        return;
+    for (index, client) in clients.iter().enumerate() {
+        if sys::channel_bind(client.channel, wake, 1 + index as u64).is_err() {
+            return;
+        }
     }
     loop {
-        let length = match sys::channel_read(block, &mut request, &mut [], 0) {
-            Ok((length, _)) => length,
-            Err(Error::TimedOut | Error::ShouldWait) => {
-                controller.hw.rt.work();
-                if let Err(error) = controller.check() {
-                    println!("ans: controller failed: {error:?}");
+        let mut busy = false;
+        for client in clients.iter_mut().filter(|client| !client.gone) {
+            match sys::channel_read(client.channel, &mut request, &mut [], 0) {
+                Ok((length, _)) => {
+                    busy = true;
+                    if answer(controller, client, &request[..length], data).is_err() {
+                        client.gone = true;
+                    }
                 }
-                let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
-                continue;
+                Err(Error::TimedOut | Error::ShouldWait) => {}
+                Err(_) => client.gone = true,
             }
-            Err(_) => return,
-        };
-        let sent = match service.answer(controller, &request[..length]) {
-            Reply::Info { block_bytes, blocks } => {
-                let mut reply = [0u8; 20];
-                reply[8..12].copy_from_slice(&block_bytes.to_le_bytes());
-                reply[12..20].copy_from_slice(&blocks.to_le_bytes());
-                if shared {
-                    sys::channel_write(block, &reply, &[])
-                } else {
-                    sys::dup(window, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)
-                        .and_then(|copy| sys::channel_write(block, &reply, &[copy]).inspect_err(|_| { let _ = sys::close(copy); }))
-                        .inspect(|()| shared = true)
-                }
-            }
-            Reply::Status(status) => sys::channel_write(block, &status.to_le_bytes(), &[]),
-        };
-        if let Some(error) = service.last_error.take() {
-            println!("ans: request {} failed: {error:?}", request[0]);
         }
-        if sent.is_err() {
+        if clients.iter().all(|client| client.gone) {
             return;
+        }
+        if !busy {
+            controller.hw.rt.work();
+            if let Err(error) = controller.check() {
+                println!("ans: controller failed: {error:?}");
+            }
+            let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
         }
     }
 }

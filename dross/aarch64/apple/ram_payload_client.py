@@ -47,7 +47,7 @@ def relocate_adt_in_stream(utils,interface,bootmem,align):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--tools',type=Path,required=True);p.add_argument('--payload',type=Path,required=True);p.add_argument('--expected-sha',required=True);p.add_argument('--port',required=True);p.add_argument('--armed',type=Path,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--tools',type=Path,required=True);p.add_argument('--payload',type=Path,required=True);p.add_argument('--expected-sha',required=True);p.add_argument('--port',required=True);p.add_argument('--armed',type=Path,required=True);p.add_argument('--set-panic-count',type=int,choices=(1,),help='test only: after clearing, set the count to 1, as one failed start leaves it, for stage 1 trial tests');a=p.parse_args()
     source=a.tools/'vendor/m1n1';chain=source/'proxyclient/tools/chainload.py'
     if sha(chain.read_bytes())!=CHAINLOAD_SHA or a.armed.exists():raise ValueError('pin/new arm receipt required')
     frozen=a.payload.read_bytes()
@@ -70,6 +70,12 @@ def main():
     # resets from these RAM boots sent hallow to Recovery Assistant on 2026-11-12. Clear it here, before dispatch.
     from m1n1.hw.pmu import PMU
     counter=reset_panic_counter(PMU(utils))
+    if a.set_panic_count:
+        pmu=PMU(utils)
+        # One failed start's worth, for a stage 1 trial test, which must read and clear it before loading.
+        at=pmu.node.info_leg__scrpad[0]+2;pmu.spmi.write8(pmu.reg,at,a.set_panic_count)
+        counter['set']=pmu.spmi.read8(pmu.reg,at)
+        if counter['set']!=a.set_panic_count:raise ValueError('PMU panic counter could not be set for the test')
     # Stock setup is still not imported: this client supplies only what the pinned chainload.py uses.
     setup=types.ModuleType('m1n1.setup')
     setup.__dict__.update(iface=iface,p=proxy,u=utils,align=align,IODEV=IODEV,ProxyCommandError=ProxyCommandError)

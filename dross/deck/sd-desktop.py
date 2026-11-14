@@ -71,11 +71,11 @@ def sd_config(config, sd_image, source, finite, namespace=None):
     if not re.fullmatch('[0-9a-f]{40}', source) or source.encode() not in sd_image:
         raise ValueError('SD module must contain its exact archived source')
     lines = config.decode().splitlines()
-    for required in ['native oscar-launcher ', 'native oscar-session ', 'native oscar-keyboard ',
-                     'broker @netadmin=admin/net @fsadmin=admin/files ']:
+    for required in ['service oscar-launcher ', 'native oscar-session ', 'native oscar-keyboard ',
+                     'broker @fsadmin=admin/files @netadmin=admin/net ']:
         if not any(x.startswith(required) for x in lines):
             raise ValueError('input lacks the full production desktop namespace')
-    if lines.count('mount data /data') != 1 or any(x.startswith('native sdhcid ') for x in lines):
+    if lines.count('mount root /disk') != 1 or any(x.startswith('native sdhcid ') for x in lines):
         raise ValueError('expected the existing USB desktop data mount')
     usb = [i for i, x in enumerate(lines) if x.startswith('native usbd ') and '@disk=block' in x.split()]
     fsd = [i for i, x in enumerate(lines) if x.startswith('native fsd ') and '@disk=block' in x.split()]
@@ -94,8 +94,8 @@ def sd_config(config, sd_image, source, finite, namespace=None):
             raise ValueError('unexpected captured USB namespace')
         replacements = [('%files-root=/home', '%files-root=/' + namespace + '/home'),
                         ('%source-root=/src', '%source-root=/' + namespace + '/src'),
-                        ('%source-path=/data/src', '%source-path=/data/' + namespace + '/src'),
-                        ('%quake=/data/quake', '%quake=/data/' + namespace + '/quake')]
+                        ('%source-path=/disk/src', '%source-path=/disk/' + namespace + '/src'),
+                        ('%quake=/disk/quake', '%quake=/disk/' + namespace + '/quake')]
         assets = [token for line in lines for token in line.split() if token.startswith('%assets-root=')]
         if assets:
             if assets != ['%assets-root=/quake']:
