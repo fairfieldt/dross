@@ -26,7 +26,7 @@ CONF = '''channel hardware/check
 channel done
 native service-check %write-capsule=1 @hardware/check=capsule @done=done
 wait done 10000
-service service-check %exit-first=1 %handoff-pages=100 @hardware/check=capsule
+service service-check %exit-first=1 %handoff-pages=100 %handoff-bad=4 @hardware/check=capsule
 service boot-shipped %exit-first=1 %shipped=/service-check.shipped
 service pair %service=pair-a
 service pair %service=pair-b
@@ -36,6 +36,8 @@ sleep 9000
 check /bin/busybox 0 sh /ship-zero.sh
 check /bin/busybox 0 sh /ship-pair.sh
 sleep 9000
+check /usr/bin/initctl 0 restart service-check
+sleep 6000
 reboot
 '''
 
@@ -70,7 +72,7 @@ def main():
                ('boot-shipped', program), ('pair', program)]
     machine = guest.Guest(work, CONF, modules=modules, rootfs=False)
     try:
-        machine.wait_for(b'service-check: start 4', 90)
+        machine.wait_for(b'service-check: start 5', 150)
         machine.finish(30)
     finally:
         machine.close()
@@ -87,12 +89,17 @@ def main():
         'service service-check: restarting for initctl',
         'initctl: Restart service-check: done',
         'service-check: stopped, handing over',
-        # 100 pages are more than one message carries: they follow on a channel of their own.
-        'service service-check: stopped with a handoff of 28 bytes and 1 handles',
+        # 100 pages are more than one message carries: they follow on a channel of their own. A typed handoff: its
+        # header, the words, and each page's recorded kind and rights.
+        'service-check: stopped, handing over',
         'service service-check: start 3, shipped',
         'service-check: start 3, handoff "from start 2" with 100 handles, page intact',
         'service service-check: start 4, shipped',
         'service-check: start 4, handoff "from start 3" with 100 handles, page intact',
+        # Run 4 puts in a handle it cannot transfer: nothing is handed over, and run 5 starts cold.
+        'service: handoff refused: handle 100 of 101 cannot be transferred',
+        'service-check: could not hand over: AccessDenied',
+        'service-check: start 5, no handoff',
         'service pair-a: start 2, shipped',
         'service pair-b: start 2, shipped',
         'service boot-shipped: start 1, shipped',
