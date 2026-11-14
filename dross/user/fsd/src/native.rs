@@ -1171,6 +1171,21 @@ pub fn start(
     if channel.is_none() && services.is_none() {
         return Ok(None);
     }
+    // A disk that was just formatted has neither directory. On a writable one they are made, so the same line
+    // serves a new disk and one that has been in use; a read-only disk without them is still refused.
+    if writable {
+        for path in [Some(root), programs].into_iter().flatten().filter(|path| path.trim_matches('/') != "") {
+            if CString::new(path).is_ok_and(|name| stat_mode(&name).is_err()) {
+                let mut create = 3u32.to_le_bytes().to_vec();
+                create.extend_from_slice(&(S_IFDIR | 0o755).to_le_bytes());
+                create.extend_from_slice(&[0; 8]);
+                create.extend_from_slice(path.as_bytes());
+                if mount_op(&create, false, &mut []).is_ok() {
+                    dross_rt::println!("new directory {path}");
+                }
+            }
+        }
+    }
     let name = CString::new(root).map_err(|_| String::from("bad files-root"))?;
     let mode = stat_mode(&name).map_err(|e| format!("files-root {root}: {e}"))?;
     if mode & S_IFMT != S_IFDIR {

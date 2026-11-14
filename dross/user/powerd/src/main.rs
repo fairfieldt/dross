@@ -124,7 +124,7 @@ fn main(boot: Handle) -> i32 {
     );
     let mut suspend = powerd::suspend::Coordinator::new();
     // `%lid-suspend=0`: closing the lid changes nothing (an image whose suspend hasn't been qualified on hardware).
-    let lid_suspend = b.value("lid-suspend") != Some("0");
+    let lid_suspend = cfg!(feature = "lid-test") || b.value("lid-suspend") != Some("0");
     // A press that resumes is followed by its release, which must not end the session.
     let mut swallow_release = false;
     for channel in events.into_iter().chain(menus.iter().copied()).chain(supervision.stop_channel()) {

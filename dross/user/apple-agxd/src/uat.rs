@@ -1121,6 +1121,16 @@ impl Uat {
     /// The epoch's address translation for the next run (RESTART.md): the client ledger, every block, the
     /// table pages, the arenas' cursors, the firmware buffers and the owner's execution space. Only a
     /// published, healthy UAT with a settled ledger goes.
+    /// What keeps this UAT from going to the next run now, for the log; None when it can.
+    pub(crate) fn not_ready_to_hand_over(&self) -> Option<&'static str> {
+        if !self.published || !self.graph_ready {
+            Some("the UAT is not published")
+        } else if self.poisoned {
+            Some("the UAT is poisoned")
+        } else {
+            self.clients.unsettled()
+        }
+    }
     pub(crate) fn export(&self, out: &mut Writer) -> Result<(), Error> {
         if !self.published || self.poisoned || !self.graph_ready {
             return Err(Error::Busy);

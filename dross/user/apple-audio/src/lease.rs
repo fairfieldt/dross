@@ -523,6 +523,7 @@ impl Owner {
         // window's 246 ms has no room for it before the first renewal.
         let mut jack = false;
         let mut tip = None;
+        let mut plug_raw = None;
         for &(bus, address) in &AMPS {
             if !ready {
                 break;
@@ -820,6 +821,11 @@ impl Owner {
                 if jack && k % 12 == 0 && k > 12 {
                     match self.controllers[1].read_byte16(crate::jack::ADDRESS, crate::jack::TSRS_PLUG_STATUS) {
                         Ok(v) => {
+                            // The raw status on every change, until real plugging pins its encoding.
+                            if plug_raw != Some(v) {
+                                dross_rt::println!("audio-lease: headphone plug status {v:#04x} (tip {:?})", crate::jack::tip(v));
+                                plug_raw = Some(v);
+                            }
                             let now_tip = crate::jack::tip(v);
                             if now_tip.is_some() && now_tip != tip {
                                 dross_rt::println!(

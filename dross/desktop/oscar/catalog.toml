@@ -139,6 +139,13 @@ size = "340x300"
 reach = ["location"]
 uses = { location = "says there is no receiver" }
 
+[apps.settings]
+name = "Settings"
+program = "oscar-settings"
+runs = "native"
+size = "340x420"
+reach = ["bluetooth"]
+
 [apps.camera]
 name = "Camera"
 program = "oscar-camera-view"
@@ -323,3 +330,6 @@ reason = "The touch shell has its own status bar (oscar-phone-status) in the tra
 
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."
+
+[platforms.hallow.exceptions.settings]
+reason = "Hallow's launcher is at its 64-handle bootstrap limit (26 of them are fonts), and Settings shows only Bluetooth, which hallow's image doesn't carry yet. It ships here once the launcher no longer takes one handle per font."

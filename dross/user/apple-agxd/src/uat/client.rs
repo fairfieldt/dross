@@ -409,15 +409,24 @@ impl Clients {
     /// Whether this ledger can go to the next run (RESTART.md, stop step 4a): every VM retired and unused,
     /// nothing bound, in use, being retired or released, no unmap pending or quarantined, identity certain.
     pub(super) fn settled(&self) -> bool {
-        self.vms.iter().all(|vm| {
-            vm.phase == VmPhase::Retired && !vm.root_visible && vm.uses.is_empty() && vm.unmap.is_none()
-        }) && self.backings.iter().all(|backing| backing.released && !backing.uncertain)
-            && self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain)
-            && self.retirements.iter().all(Option::is_none)
-            && self.owner_uses.is_empty()
-            && self.timestamp_unmap.is_none() && !self.timestamp_quarantined
-            && self.kernel_unmap.is_none() && !self.kernel_quarantined
-            && !self.identity_uncertain
+        self.unsettled().is_none()
+    }
+    /// The first thing that keeps this ledger from being settled, for the log.
+    pub(super) fn unsettled(&self) -> Option<&'static str> {
+        let checks: [(bool, &'static str); 9] = [
+            (self.vms.iter().all(|vm| {
+                vm.phase == VmPhase::Retired && !vm.root_visible && vm.uses.is_empty() && vm.unmap.is_none()
+            }), "a VM is not retired"),
+            (self.backings.iter().all(|backing| backing.released && !backing.uncertain), "a backing is not released"),
+            (self.bindings.iter().all(|binding| binding.runs.is_empty() && !binding.uncertain), "a binding is mapped"),
+            (self.retirements.iter().all(Option::is_none), "a retirement is in progress"),
+            (self.owner_uses.is_empty(), "an owner use is open"),
+            (self.timestamp_unmap.is_none() && !self.timestamp_quarantined, "the timestamp unmap is pending"),
+            (self.kernel_unmap.is_none() && !self.kernel_quarantined, "the kernel unmap is pending"),
+            (!self.identity_uncertain, "the client identity is uncertain"),
+            (true, ""),
+        ];
+        checks.into_iter().find(|(ok, _)| !ok).map(|(_, why)| why)
     }
     /// A settled ledger for the next run: what it must not repeat. Ids come from `next`, so no retired VM's
     /// generation or receipt is issued again; firmware timestamp addresses come from the arena's cursor.

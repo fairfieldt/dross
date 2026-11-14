@@ -16,7 +16,7 @@ platform's image takes its apps from there:
   step of the stability suite (`stability/run.py`, `host-app-catalog`).
 
 A platform declares the capabilities it gives programs (`provides`): `gpu`, `vulkan`, `gl`, `network`, `audio`,
-`files`, `camera`, `microphone`, `location` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
+`files`, `camera`, `microphone`, `location`, `bluetooth` and `linux` (the Linux compatibility layer with a root). An app lists what it can't run without (`needs`), and what it uses when it's there and
 does without otherwise (`uses`): Quake plays silent without audio, Notepad edits without saving without files. An app
 whose needs a platform lacks, or that a platform doesn't ship for any other reason, has an exception under that platform
 with the reason. Without one, the catalog doesn't load. An exception may name a `substitute` that ships in the app's place
@@ -84,11 +84,12 @@ layout` runs it on a copy of hallow's folders, then boots the installed system's
 
 ## Shipped programs and newer images
 
-`tools/ship.py` writes what each shipped program and app list was built from beside it, as `NAME.source`: the commit
-and its time. The image gives the launcher and tray lines `%image-time`, its own source's commit time. A shipped file
-whose record is older than that, or that has none, is retired: init runs the image's launcher or tray, the launcher
-starts the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). Nothing is
-deleted, and shipping a newer build brings it back. `aarch64/test-virtio.py shipped-age` checks init's side.
+`tools/ship.py` writes beside each shipped program and app list, as `NAME.source`, the commit it was built from and
+when it was shipped. The image gives the launcher and tray lines `%image-time`, when it was built. A file shipped
+before the image was built, or with no record, is retired: init runs the image's launcher or tray, the launcher starts
+the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). A build shipped
+after the image was built runs, whatever commit it came from. Nothing is deleted, and shipping again brings it back.
+`aarch64/test-virtio.py shipped-age` checks init's side.
 
 ## What each platform ships
 
@@ -112,28 +113,13 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Python (`oscar-python`) | native | native | native | native | native | no |
 | Every Control (`oscar-controls`) | native | native | native | native | native | native |
 | GPS (`oscar-gps`) | native | native | native | native | native | native |
+| Settings (`oscar-settings`) | native | native | native | native | no | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
 | Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
 | Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
-What isn't the catalog's own app, and why:
-
-| App | Platform | Why |
-| --- | --- | --- |
-| Quake | five | No Vulkan yet: Cedar has no Vulkan driver, and the pinned RISC-V Mesa has no LLVM, so it has no lavapipe either. QuakeSpasm runs on r600 OpenGL in its place. |
-| Quake | aarch64 | No Vulkan yet: the pinned AArch64 Mesa has no LLVM, so it has no lavapipe. QuakeSpasm runs on softpipe. |
-| Quake | hallow | Native Quake renders on the AGX: every image with its owner (`--agx`) ships it, and hallow has no other Quake. |
-| Quake wgpu | aarch64, hallow | Needs a hardware GPU: virt and the 6T have none for programs; hallow's AGX path is only in the native-GPU regression image. |
-| Browser | deck, indite, five | Servo is built only for AArch64 so far. |
-| Browser | aarch64, hallow | Servo is built outside the image (hours): it ships with `--browser ELF --browser-roots PEM`. |
-| Tray | five | Not yet built or run for RISC-V. |
-| Terminal, Doom | phone | Linux programs: the phone image has no Linux root yet. Six ships without its Linux helper. |
-| Quake, Quake wgpu | phone | Need Vulkan or a GPU renderer for programs, which the phone image has none of yet. |
-| Python | phone | Its interpreter is built by a script the phone builders don't run yet. |
-| Browser | phone | Built outside the image; the phone builders take no `--browser` yet. |
-| Tray | phone | The touch shell's own status bar (oscar-phone-status) is in its place. |
 
 ## Before the catalog
 

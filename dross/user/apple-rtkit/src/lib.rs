@@ -479,6 +479,10 @@ impl Rtkit {
         self.syslog_layout = None;
         self.messages.clear();
     }
+    /// Whether firmware messages are queued and not yet handled: a handoff waits until they are.
+    pub fn has_queued(&self) -> bool {
+        !self.messages.is_empty()
+    }
     /// The allocator's domain and next free device address, for a restart handoff.
     pub fn space(&self) -> Option<(dross_rt::Handle, u64)> {
         self.allocator.as_ref()?.space()

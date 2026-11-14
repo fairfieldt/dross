@@ -347,6 +347,22 @@ fn overflow_test(test: &str) -> ! {
     unsafe { crate::arch::run_on_stack(&raw mut pc.stack, stack, entry, 0) }
 }
 
+/// Unpacks a deflated boot bundle into frames of its own, kept for the kernel's lifetime as the loader's range is,
+/// and returns where it lies. The deflated copy stays reserved. A damaged bundle stops the boot here, saying why.
+fn inflate_bundle(size: usize, stream: &[u8]) -> (usize, &'static [u8]) {
+    let began = crate::time::now_ns();
+    let phys = mem::alloc_phys(size / 4096, 4096, u64::MAX)
+        .unwrap_or_else(|| panic!("boot bundle: no {size} contiguous bytes to unpack it into"));
+    // SAFETY: frames just allocated, never freed, in the direct map.
+    let out = unsafe { core::slice::from_raw_parts_mut(mem::virt(phys) as *mut u8, size) };
+    if let Err(e) = boot_bundle::inflate(stream, out) {
+        panic!("boot bundle: {e}");
+    }
+    let us = crate::time::now_ns().saturating_sub(began) / 1000;
+    crate::println!("boot: bundle unpacked from {} to {size} bytes in {}.{:03} ms", stream.len(), us / 1000, us % 1000);
+    (phys as usize, out)
+}
+
 /// Starts init from the module bundle. Returns false when the firmware supplied none.
 fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let Some(chosen) = fdt.find_node("/chosen") else {
@@ -367,8 +383,13 @@ fn start(fdt: &fdt::Fdt<'_>) -> bool {
         "invalid boot bundle range"
     );
     // The firmware range was excluded from allocation before paging was enabled.
-    let bytes =
+    let handed =
         unsafe { core::slice::from_raw_parts(mem::virt(start as u64) as *const u8, end - start) };
+    let (start, bytes) = match boot_bundle::form(handed) {
+        Ok(boot_bundle::Form::Plain) => (start, handed),
+        Ok(boot_bundle::Form::Deflated { size, stream }) => inflate_bundle(size, stream),
+        Err(e) => panic!("boot bundle: {e}"),
+    };
     assert_eq!(&bytes[..8], b"DROSSRV1", "invalid boot bundle");
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     let count = usize::try_from(word(8)).expect("module count");

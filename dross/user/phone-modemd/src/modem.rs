@@ -7,6 +7,7 @@
 //! this process serves its file requests in short steps until the device
 //! restarts, whether or not a location session runs.
 use crate::loc::{Loc, Port};
+use crate::storage::Owner;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
@@ -40,21 +41,28 @@ fn retain() -> ! {
 /// WLFW discovery as the Wi-Fi gate runs them (ufsd::rfsa). Returns the WLFW
 /// session; what keeps it alive is never released.
 fn bring_up(grants: Grants) -> Option<Handle> {
+    let Grants { boot, lease, owner } = grants;
+    // The controller and domain, lent by the disk (flushed and stopped first) for as long as start-up uses UFS.
+    let mut ufs = owner.lock();
+    let Some(space) = ufs.lend() else {
+        println!("modemd: UFS can't be lent to the modem");
+        return None;
+    };
+    start(boot, lease, space)
+}
+
+fn start(boot: Bootstrap, lease: Handle, space: &mut dross_rt::pci::DmaSpace) -> Option<Handle> {
     use ufsd::{
         modem_load,
         native::Registers,
         probe::NvStaging,
         rfsa::{self, Firmware, Inputs},
     };
-    let Grants { boot, lease, space } = grants;
-    // Kept on every path, a refusal below included: the USB console's bank sits beside this domain, and a
-    // dropped Apps/UFS domain stays failed until restart.
-    let mut space = core::mem::ManuallyDrop::new(space);
     // Staging is private CPU memory and must exist before any UFS DMA.
     let staging = NvStaging::allocate_native().ok()?;
     let firmware = match Firmware::from_boot(&boot) {
         Some(firmware) => firmware,
-        None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, &mut space) {
+        None => match modem_load::load(boot.handle("resource/qcom-mss-start")?, Registers::sdm845(&boot).ok()?, space) {
             Ok(firmware) => firmware,
             Err(e) => {
                 println!("modemd: firmware from the modem partition: {e}");
@@ -64,21 +72,20 @@ fn bring_up(grants: Grants) -> Option<Handle> {
     };
     let inputs = Inputs::with_firmware(&boot, firmware)?;
     let registers = Registers::sdm845(&boot).ok()?;
-    let started = rfsa::start(&inputs, staging, lease, registers, &mut space, retain)?;
+    let started = rfsa::start(&inputs, staging, lease, registers, space, retain)?;
     let session = started.session;
-    // The MSS lease and the sealed backing live as long as the modem, as the domain does.
+    // The MSS lease and the sealed backing live as long as the modem, as the domain (crate::storage) does.
     core::mem::forget(started);
     Some(session)
 }
 
-/// The modem's grants, with the UFS lease and the Apps/UFS domain taken when
-/// the process starts, as dwc3d took them before this process held storage: the
-/// domain is installed before anything else asks for an SMMU bank. No UFS
-/// command is sent until a client starts a session.
+/// The modem's grants, with the UFS lease and the owner of the Apps/UFS domain
+/// and controller (crate::storage), both taken when the process starts. The
+/// modem sends no UFS command until a client starts a session.
 struct Grants {
     boot: Bootstrap,
     lease: Handle,
-    space: dross_rt::pci::DmaSpace,
+    owner: Owner,
 }
 
 enum Phase {
@@ -102,23 +109,21 @@ pub struct Modem {
 }
 
 impl Modem {
-    /// `boot` holds the grants `ufsd::rfsa::Inputs` and the UFS lease need.
-    pub fn new(boot: Bootstrap) -> Self {
-        Self { phase: Phase::Down(Self::storage(boot)), wanted: None, loc: None, closing: None, reads: 0 }
+    /// `boot` holds the grants `ufsd::rfsa::Inputs` needs; `ufs` is the UFS lease and storage's owner.
+    pub fn new(boot: Bootstrap, ufs: Option<(Handle, Owner)>) -> Self {
+        Self { phase: Phase::Down(Self::grants(boot, ufs)), wanted: None, loc: None, closing: None, reads: 0 }
     }
 
-    fn storage(boot: Bootstrap) -> Option<Grants> {
+    fn grants(boot: Bootstrap, ufs: Option<(Handle, Owner)>) -> Option<Grants> {
         if !Self::ready(&boot) {
             println!("modemd: modem grants or board data missing; location unavailable");
             return None;
         }
-        let lease = sys::platform_power_acquire(boot.handle("resource/qcom-ufs-power")?)
-            .inspect_err(|e| println!("modemd: UFS power {e:?}; location unavailable"))
-            .ok()?;
-        let space = ufsd::native::sdm845_dma(&boot)
-            .inspect_err(|e| println!("modemd: Apps/UFS domain {e:?}; location unavailable"))
-            .ok()?;
-        Some(Grants { boot, lease, space })
+        let Some((lease, owner)) = ufs else {
+            println!("modemd: no UFS; location unavailable");
+            return None;
+        };
+        Some(Grants { boot, lease, owner })
     }
 
     /// The grants are here; the firmware comes from the boot image or the modem partition.

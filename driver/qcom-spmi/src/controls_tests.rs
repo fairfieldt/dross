@@ -49,8 +49,12 @@ fn write_lists_are_exact() {
         assert!(!write_allowed(Vibra, 3, 0xc000 | low), "{low:02x}");
     }
     assert!(!write_allowed(Vibra, 0, 0xc046) && !write_allowed(Vibra, 3, 0xc146));
+    assert!(write_allowed(Reboot, 0, 0x088f));
+    for (slave, addr) in [(0u8, 0x088eu16), (0, 0x0890), (0, 0x0811), (0, 0x0840), (1, 0x088f), (2, 0x088f), (0, 0x08d0)] {
+        assert!(!write_allowed(Reboot, slave, addr), "{slave}:{addr:04x}");
+    }
     // No profile ever writes the unlock register of any peripheral.
-    for p in [Irq, Vibra] {
+    for p in [Irq, Vibra, Reboot] {
         for slave in 0..16u8 {
             for page in 0..=255u16 {
                 assert!(!write_allowed(p, slave, page << 8 | 0xd0));
@@ -62,10 +66,15 @@ fn write_lists_are_exact() {
 #[test]
 fn no_profile_reaches_pon_reset_charger_or_regulators() {
     // Every writable address of every profile, enumerated: none is in PON configuration, or any other page.
-    for p in [Profile::Irq, Profile::Vibra] {
+    for p in [Profile::Irq, Profile::Vibra, Profile::Reboot] {
         for slave in 0..16u8 {
             for addr in 0..=0xffffu16 {
                 if write_allowed(p, slave, addr) {
+                    // The one exception: the spare register the bootloader reads the restart reason from.
+                    if p == Profile::Reboot {
+                        assert_eq!((slave, addr), (0, PON_SOFT_RB_SPARE));
+                        continue;
+                    }
                     let page = (addr >> 8) as u8;
                     assert!(matches!((slave, page), (0, 0x08 | 0xc4 | 0xc5) | (3, 0xc0)), "{slave}:{addr:04x}");
                     if slave == 0 && page == 0x08 {
@@ -357,4 +366,30 @@ fn an_unarmed_source_is_not_serviced() {
     // The caller says power and volume up are not armed: their channels are then foreign, enabled or not.
     let r = irq_service(&mut a, [false, true, false], &mut counts);
     assert_eq!(r.edges, 1);
+}
+
+#[test]
+fn the_bootloader_reason_goes_in_bits_7_to_1_and_keeps_bit_0() {
+    for (before, after) in [(0x00u8, 0x04u8), (0x01, 0x05), (0xff, 0x05), (0x04, 0x04)] {
+        let mut f = phone();
+        f.set(0, 0x088f, before);
+        let mut a = open(f);
+        assert_eq!(reboot_reason(&mut a, REASON_BOOTLOADER), Ok((before, after)), "{before:02x}");
+        let f = a.into_regs();
+        assert_eq!(f.get(0, 0x088f), after);
+        // One write, to the spare register only.
+        assert!(f.pmic_writes.iter().all(|w| w.0 == 0x0088f), "{:x?}", f.pmic_writes);
+    }
+    let mut a = open(phone());
+    assert_eq!(reboot_reason(&mut a, 0x80), Err(CtlError::Invalid));
+    assert_eq!(a.into_regs().pmic_writes.len(), 0);
+}
+
+#[test]
+fn a_reason_that_does_not_read_back_is_reported() {
+    let mut f = phone();
+    f.set(0, 0x088f, 0);
+    f.ignore_writes.insert(0x0088f);
+    let mut a = open(f);
+    assert_eq!(reboot_reason(&mut a, REASON_BOOTLOADER), Err(CtlError::Readback(0, 0x088f, 0x04, 0x00)));
 }

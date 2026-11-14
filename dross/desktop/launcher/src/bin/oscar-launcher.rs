@@ -13,7 +13,8 @@
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
 //! read at each start. They take the place of what's built in. An optional `apps` memory object is a complete image's list
-//! (desktop/oscar/catalog.toml), used where nothing was shipped.
+//! (desktop/oscar/catalog.toml), used where nothing was shipped. Of either list, only the programs that are here to start
+//! are offered: an image that came with the boot, or one shipped to `bin/VERSION`.
 //! See `tools/ship.py`.
 #![no_std]
 #![no_main]
@@ -32,13 +33,14 @@ use dross_rt::{
     protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
-        schema::{PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
+        schema::{PROTOCOL_BLUETOOTH_CONTROL, PROTOCOL_CAMERA, PROTOCOL_FILES, PROTOCOL_LOCATION_CONTROL, PROTOCOL_NETWORK},
     },
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
@@ -48,6 +50,8 @@ use oscar_text_native::map_font;
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
+/// How often the list of programs is read again while nothing asks for it.
+const LOOK_MS: u64 = 3000;
 const WINDOW_SERVER_BIT: u64 = 40;
 const CONTROL_BIT: u64 = 41;
 
@@ -63,6 +67,7 @@ fn reach_service(reach: &Reach) -> Option<(&'static str, &'static str, u32)> {
         Reach::Camera => Some(CAMERA),
         Reach::Microphone => Some(MICROPHONE),
         Reach::Location => Some(LOCATION),
+        Reach::Bluetooth => Some(BLUETOOTH),
         Reach::Linux | Reach::Gpu | Reach::Audio => None,
     }
 }
@@ -88,6 +93,7 @@ struct Entry {
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const LOCATION: (&str, &str, u32) = ("location", "location/control", PROTOCOL_LOCATION_CONTROL);
+const BLUETOOTH: (&str, &str, u32) = ("bluetooth", "bluetooth/control", PROTOCOL_BLUETOOTH_CONTROL);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
@@ -113,6 +119,12 @@ const ENTRIES: &[Entry] = &[
         command: "gps", module: "module/oscar-gps", name: m::gps,
         size: (340, 300), environment: Environment::Native, gpu: false,
         services: &[LOCATION], helper: None, audio: false,
+        folder: None,
+    },
+    Entry {
+        command: "settings", module: "module/oscar-settings", name: m::settings,
+        size: (340, 420), environment: Environment::Native, gpu: false,
+        services: &[BLUETOOTH], helper: None, audio: false,
         folder: None,
     },
     Entry {
@@ -374,6 +386,13 @@ struct Desktop<'a> {
     pending_hot_key: bool,
     /// Commands tapped on Home, not yet started.
     pending_open: Vec<String>,
+    /// The list Home was last told, so that it hears only of a change.
+    published: Vec<u8>,
+    /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
+    /// `window-surfaces`. None from a server that doesn't say.
+    window_surfaces: Option<u32>,
+    /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
+    window_adjusts: bool,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -385,6 +404,8 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
+    named: Vec<(Handle, String)>,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
@@ -557,7 +578,8 @@ impl Desktop<'_> {
                 Err(error)
                     if (*protocol == PROTOCOL_FILES && *service != ASSETS.1)
                         || *service == NETWORK.1
-                        || *service == LOCATION.1 =>
+                        || *service == LOCATION.1
+                        || *service == BLUETOOTH.1 =>
                 {
                     println!("launcher: {service}: {error:?}");
                     continue;
@@ -619,7 +641,7 @@ impl Desktop<'_> {
     }
 
     /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
-    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// image's `%image-time` (when it was built) against when the file was shipped, in its `NAME.source` (tools/ship.py). A file with no
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
@@ -632,7 +654,7 @@ impl Desktop<'_> {
         });
         let why = match record {
             None => String::from("no record of what it was built from"),
-            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
+            Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
             Some(_) => return Some(bytes),
         };
         if !self.retired.iter().any(|retired| retired == path) {
@@ -662,7 +684,28 @@ impl Desktop<'_> {
             .ok()
     }
 
-    /// Finds out what can be started, and logs the list when it changes.
+    /// Which of these programs can be started here: its image came with the boot, or is on the disk where
+    /// tools/ship.py puts it. One look at the disk for all of them.
+    fn present(&mut self, programs: &[String]) -> Vec<bool> {
+        let until = || Deadline::from_now(Duration::from_secs(35));
+        let mut shipped = self
+            .services
+            .as_mut()
+            .and_then(|broker| broker.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok())
+            .and_then(|connection| Directory::new(connection.endpoint).ok());
+        programs
+            .iter()
+            .map(|program| {
+                self.b.handle(&format!("module/{program}")).is_some()
+                    || shipped.as_mut().is_some_and(|directory| {
+                        directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
+                    })
+            })
+            .collect()
+    }
+
+    /// Finds out what can be started: the list on the disk, or else what's built in, and of either only the
+    /// programs that are here to start.
     fn refresh(&mut self) {
         self.load();
         let listed = self.available.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
@@ -700,21 +743,28 @@ impl Desktop<'_> {
         if let Some(text) = shipped.or_else(bundled) {
             // Quake wgpu needs a GPU; without one it isn't listed, and the log says so.
             let gpu = self.b.value("gpu-hardware") == Some("1") || self.b.value("gpu-software") == Some("1");
-            let (available, hidden): (Vec<App>, Vec<App>) = text
+            let (listed, hidden): (Vec<App>, Vec<App>) = text
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
                 .partition(|e| e.command != "quake-wgpu" || gpu);
-            self.available = available;
+            // Of the list, only the programs that are here to start: an image from the boot, or one shipped to the disk.
+            let programs: Vec<String> = listed.iter().map(|app| app.program.clone()).collect();
+            let present = self.present(&programs);
+            self.available = listed.into_iter().zip(present).filter(|(_, here)| *here).map(|(app, _)| app).collect();
             self.hidden = hidden.iter().map(|app| app.command.as_str()).collect::<Vec<_>>().join(" ");
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let b = self.b;
+        let programs: Vec<String> = ENTRIES.iter().map(|e| String::from(e.module.trim_start_matches("module/"))).collect();
+        let present = self.present(&programs);
         self.available = ENTRIES
             .iter()
-            .filter(|e| b.handle(e.module).is_some())
+            .zip(present)
+            .filter(|(_, here)| *here)
+            .map(|(e, _)| e)
             // The browser renders through a gpu grant, or on the CPU where that is configured.
             .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
                 && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
@@ -728,7 +778,18 @@ impl Desktop<'_> {
             .collect();
     }
 
+    /// Starts an app, and notes which program its processes are.
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let before = self.running.len();
+        let result = self.start_app(entry);
+        for process in self.running[before.min(self.running.len())..].to_vec() {
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, entry.program.clone()));
+            }
+        }
+        result
+    }
+    fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
         // deliberately bypasses generic file/grant/argument inheritance.
         if entry.program == "oscar-browser-window" &&
@@ -786,6 +847,12 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if let Some(count) = self.window_surfaces {
+            boot = boot.value("window-surfaces", &format!("{count}"));
+        }
+        if self.window_adjusts {
+            boot = boot.value("window-adjusted", "1");
         }
         if entry.audio {
             if let Some(stream) = self.audio_stream() {
@@ -1250,6 +1317,53 @@ impl Desktop<'_> {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
             |handle| { let _ = sys::close(handle); });
+        self.named.retain(|(process, _)| {
+            let gone = sys::process_wait(*process, 0).is_ok();
+            if gone {
+                let _ = sys::close(*process);
+            }
+            !gone
+        });
+    }
+
+    /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
+    /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
+    fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        const CLOSE_MS: u64 = 10_000;
+        self.reap();
+        let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
+            .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
+        let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        let mut asked = LAUNCHER_CLOSE_APP.to_vec();
+        asked.extend_from_slice(program.as_bytes());
+        let mut windows = false;
+        if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
+            let until = sys::after_ms(2000);
+            let mut reply = [0; 256];
+            while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
+                if self.heard(&reply[..n]) {
+                    continue;
+                }
+                windows = n == 5 && reply[..4] == *LAUNCHER_CLOSE_APP && reply[4] != 0;
+                break;
+            }
+        }
+        if !windows && processes.is_empty() {
+            println!("launcher: close {} from a shell (pid {}): not running", request.reach, request.pid);
+            return Error::NotFound as i32;
+        }
+        println!("launcher: close {program} from a shell (pid {})", request.pid);
+        let until = sys::after_ms(CLOSE_MS);
+        for process in processes {
+            if sys::process_wait(process, until).is_err() {
+                println!("launcher: {program} did not close in {CLOSE_MS} ms; ending it");
+                let _ = sys::process_terminate(process, -9);
+                let _ = sys::process_wait(process, sys::after_ms(2000));
+            }
+        }
+        self.reap();
+        println!("launcher: closed {program}");
+        0
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -1277,8 +1391,8 @@ impl Desktop<'_> {
                 let _ = sys::close(*handle);
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
-            if request.kind == shell_grant::Kind::Open {
-                let status = self.open_from_shell(&request);
+            if request.kind == shell_grant::Kind::Open || request.kind == shell_grant::Kind::Close {
+                let status = if request.kind == shell_grant::Kind::Open { self.open_from_shell(&request) } else { self.close_from_shell(&request) };
                 if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
                     return;
                 }
@@ -1445,6 +1559,12 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
+            && let Ok(count) = <[u8; 4]>::try_from(count)
+        {
+            self.window_surfaces = Some(u32::from_le_bytes(count));
+        } else if message == LAUNCHER_ADJUSTS {
+            self.window_adjusts = true;
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -1467,12 +1587,14 @@ impl Desktop<'_> {
     }
 
     /// Tells the window server what Home can show: this list, which is also what the window searches.
-    fn publish(&self) {
+    fn publish(&mut self) {
         let mut message = LAUNCHER_APPS.to_vec();
         for app in &self.available {
             message.extend_from_slice(format!("{}\t{}\n", app.command, app.name).as_bytes());
         }
-        let _ = sys::channel_write(self.windowd, &message, &[]);
+        if message != self.published && sys::channel_write(self.windowd, &message, &[]).is_ok() {
+            self.published = message;
+        }
     }
 
     /// Starts, or brings forward, what was tapped on Home.
@@ -1539,6 +1661,9 @@ fn main(bootstrap: Handle) -> i32 {
     let mut desktop = Desktop {
         pending_hot_key: false,
         pending_open: Vec::new(),
+        published: Vec::new(),
+        window_surfaces: None,
+        window_adjusts: false,
         stopping: false,
         b: &b,
         grants,
@@ -1553,6 +1678,7 @@ fn main(bootstrap: Handle) -> i32 {
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        named: Vec::new(),
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),
@@ -1573,6 +1699,7 @@ fn main(bootstrap: Handle) -> i32 {
             println!("launcher: {} didn't start: {error:?}", entry.command);
         }
     }
+    let mut next_look = sys::after_ms(LOOK_MS);
     let exit = loop {
         if desktop.stop_requested() {
             break 0;
@@ -1583,6 +1710,13 @@ fn main(bootstrap: Handle) -> i32 {
         }
         desktop.reap();
         desktop.shell_grants(notify);
+        // The disk may have come up since, or a program been shipped to it: Home shows it within a few seconds,
+        // with no search opened first.
+        if sys::clock() >= next_look {
+            next_look = sys::after_ms(LOOK_MS);
+            desktop.refresh();
+            desktop.publish();
+        }
         let pressed = desktop.hot_key_pressed();
         desktop.open_tapped();
         if !pressed {

@@ -1,0 +1,12 @@
+title = {{Settings}}
+bluetooth = {{Bluetooth}}
+on = {{On}}
+off = {{Off}}
+unavailable = {{Unavailable}}
+turn_on = {{Turn On}}
+turn_off = {{Turn Off}}
+search = {{Search for Devices}}
+searching = {{Searching}}
+none_found = {{No devices found}}
+search_failed = {{Search failed}}
+unnamed = {{Unnamed device}}

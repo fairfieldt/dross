@@ -196,11 +196,17 @@ fn main(boot: Handle) -> i32 {
         }
     }
     // Allow normal application/FS drain and the kernel's 30-second result hold. A stuck shutdown still resets.
-    // After a restart in this phase the drain window starts again: the timer was fed throughout.
-    let drain = sys::after_ms(45_000);
+    // A restart in this phase keeps the drain's end, so restarts can't extend it.
+    let drain = if ended { deadline } else { sys::after_ms(45_000) };
     if let Fed::Stop = feed_until(at, hz, wake, drain, &service, None) {
         return hand_over(&service, drain, true);
     }
     println!("watchdog: the session did not end in 45 s; the recovery timer resets the machine");
-    0
+    // Stay, without feeding: under a `service` line an exit would be restarted, and the new run would feed again.
+    loop {
+        let _ = sys::notify_wait(wake, dross_rt::FOREVER);
+        if service.stop_requested() {
+            return hand_over(&service, drain, true);
+        }
+    }
 }

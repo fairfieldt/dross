@@ -4,8 +4,9 @@ use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
 use oscar_desktop::popup::{PopupClient, PopupNews};
-use oscar_desktop::protocol::{
-    Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, MAX_PRESENT_DAMAGE, Message, Packet, Preedit, TextState,
+use oscar_desktop::protocol::{Adjustment, 
+    Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, MAX_PRESENT_DAMAGE, MAX_SURFACES, Message, Packet, Preedit,
+    TextState,
 };
 
 const OPEN_TIMEOUT_MS: u64 = 30_000;
@@ -34,6 +35,8 @@ pub enum Event {
     PopupRefused,
     /// The popup closed by itself, as for a press outside it.
     PopupDismissed,
+    /// The server made the window's size (already in `dimensions`) or its minimum this, to fit the screen.
+    Adjusted { what: Adjustment, width: u32, height: u32 },
 }
 /// The surface of a popup, unmapped when it goes.
 struct PopupSurface {
@@ -64,6 +67,22 @@ pub struct Window {
     bytes: Vec<u8>,
     popups: PopupClient,
     popup: Option<PopupSurface>,
+    /// Surfaces past the first, from `request_surfaces`: index 1 and on.
+    extra: Vec<ExtraSurface>,
+    /// Surfaces presented with `present_surface` that the server hasn't released, by index.
+    busy: [bool; MAX_SURFACES as usize],
+}
+/// One of a window's added surfaces, mapped here.
+struct ExtraSurface {
+    memory: Handle,
+    at: u64,
+    size: u64,
+}
+impl Drop for ExtraSurface {
+    fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.at, self.size);
+        let _ = sys::close(self.memory);
+    }
 }
 /// The text in memory from the window server, which is closed after.
 fn take_text(memory: Handle, len: u32) -> Option<String> {
@@ -152,15 +171,24 @@ fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Er
 }
 impl Window {
     pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
-        let result = Self::open_inner(channel, width, height, title);
+        Self::open_reading(channel, width, height, title, 0)
+    }
+    /// Like `open`, first telling the server which newer replies this client reads (`UNDERSTANDS_*`): only for a
+    /// server that takes it (launcher value `window-adjusted`), as an older one ends the client.
+    pub fn open_reading(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
+        let result = Self::open_inner(channel, width, height, title, understands);
         if result.is_err() {
             let _ = sys::close(channel);
         }
         result
     }
-    fn open_inner(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
+    fn open_inner(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
         if width < 120 || height < 80 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(Error::InvalidArgs);
+        }
+        if understands != 0 {
+            let packet = Packet::new(1, 0, Message::Understands { features: understands });
+            sys::channel_write(channel, &packet.encode().map_err(|_| Error::InvalidArgs)?, &[])?;
         }
         let packet = Packet::new(
             1,
@@ -223,6 +251,8 @@ impl Window {
             bytes,
             popups: PopupClient::default(),
             popup: None,
+            extra: Vec::new(),
+            busy: [false; MAX_SURFACES as usize],
         })
     }
     pub fn send_message(&self, message: Message) -> Result<(), Error> {
@@ -474,6 +504,58 @@ impl Window {
         let _ = sys::close(self.memory);
         (self.memory, self.at, self.size) = (memory, at, size);
         (self.width, self.height) = (width, height);
+        // A new size ends the added surfaces; the client asks again after presenting the new one.
+        self.extra.clear();
+        self.busy = [false; MAX_SURFACES as usize];
+        Ok(())
+    }
+    /// Asks the server for `count` more surfaces like the window's, so a frame can be drawn into one while the server
+    /// holds another. They arrive as `poll` reads them: `surface_count` says how many there are. Up to `MAX_SURFACES`
+    /// in all. Ask only a server that has them: the launcher's value `window-surfaces` says so (2 or more); a server
+    /// before them ends a connection that asks.
+    pub fn request_surfaces(&mut self, count: u32) -> Result<(), Error> {
+        for _ in 0..count.min(MAX_SURFACES - 1) {
+            self.send_message(Message::AddSurface)?;
+        }
+        Ok(())
+    }
+    /// How many surfaces the window has: 1, and those `request_surfaces` brought.
+    pub fn surface_count(&self) -> u32 {
+        1 + self.extra.len() as u32
+    }
+    /// Surface `index`'s mapping here: 0 is `shared_memory`.
+    pub fn surface(&self, index: u32) -> Option<(*mut u8, u64)> {
+        match index {
+            0 => Some(self.shared_memory()),
+            n => self.extra.get(n as usize - 1).map(|s| (s.at as *mut u8, s.size)),
+        }
+    }
+    /// Whether surface `index` exists and the server isn't holding it.
+    pub fn is_free(&self, index: u32) -> bool {
+        index < self.surface_count() && !self.busy[index as usize]
+    }
+    /// A surface the server isn't holding, to draw the next frame into.
+    pub fn free_surface(&self) -> Option<u32> {
+        (0..self.surface_count()).find(|&i| !self.busy[i as usize])
+    }
+    /// Presents the finished frame in surface `index` (a completed GPU operation's, or the CPU's), which differs from
+    /// the last only in `damage`, or everywhere if that's empty. The surface is the server's until it releases it;
+    /// another may be drawn into and presented meanwhile. Not for a frame on a `Configure`'s new surface.
+    pub fn present_surface(&mut self, index: u32, damage: &[Rect]) -> Result<(), Error> {
+        if index >= self.surface_count() || self.busy[index as usize] || self.configured.is_some()
+            || damage.len() > MAX_PRESENT_DAMAGE
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let serial = self.serial.checked_add(1).ok_or(Error::NoResources)?;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let packet = Packet::new(serial, self.id, Message::PresentSurface { index, damage: damage.to_vec() })
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])?;
+        self.serial = serial;
+        self.in_flight = true;
+        self.busy[index as usize] = true;
         Ok(())
     }
     pub fn poll(&mut self, deadline: u64) -> Result<Option<Event>, Error> {
@@ -549,6 +631,15 @@ impl Window {
             self.configured = Some(generation);
             return Ok(Some(Event::Resized { width, height }));
         }
+        if let Message::SurfaceAdded { index } = p.message {
+            if nh != 1 || index != self.surface_count() || index >= MAX_SURFACES {
+                close_handles(&handles[..nh]);
+                return Err(Error::InvalidArgs);
+            }
+            let (at, size) = map_surface(handles[0], self.width, self.height)?;
+            self.extra.push(ExtraSurface { memory: handles[0], at, size });
+            return Ok(None);
+        }
         if let Message::ClipboardData { len } = p.message {
             return match (len, nh) {
                 (0, 0) => Ok(Some(Event::Clipboard(String::new()))),
@@ -568,6 +659,12 @@ impl Window {
                 self.in_flight = false;
                 None
             }
+            // A multi-surface client's earlier frame: pacing only.
+            Message::FrameDone => None,
+            Message::SurfaceReleased { index } if index < MAX_SURFACES => {
+                self.busy[index as usize] = false;
+                None
+            }
             Message::TextEdit(edit) => Some(Event::TextEdit(edit)),
             Message::InputContext { session, state } => {
                 Some(Event::InputContext { session, state })
@@ -578,6 +675,7 @@ impl Window {
             Message::Preedit(preedit) => Some(Event::Preedit(preedit)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),
+            Message::Adjusted { what, width, height } => Some(Event::Adjusted { what, width, height }),
             _ => return Err(Error::InvalidArgs),
         })
     }
