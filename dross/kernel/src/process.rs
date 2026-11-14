@@ -280,9 +280,10 @@ impl Process {
         if idle {
             self.release_references();
         }
-        // One that never had a thread has no thread to stop either: it has exited, so a wait on it ends.
+        // One that never had a thread has no thread to stop either: it has exited, so a wait on it ends. Its address
+        // space is left as it is: its creator may still be loading it (SPAWN), and AddressSpace's drop clears it once
+        // the last reference goes.
         if idle && self.pid() == 0 && self.stopping.load(Ordering::Acquire) == 0 {
-            self.aspace.clear();
             let code = self.code.lock().unwrap_or(0);
             self.exit.update(|c| {
                 if c.is_none() {

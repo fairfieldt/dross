@@ -166,8 +166,9 @@ fn top(image: Handle) -> i32 {
         &[("target", sys::dup(parent, dross_abi::rights::ALL).unwrap()), ("report", theirs)]).expect("relay");
     checks.check(reported(mine) == Some(denied), "a process can't get its parent's job");
     checks.check(sys::account_processes(parent_job).unwrap_or(0) >= 3, "and that job runs on");
-    checks.check(Builder::default().handle("job", sys::dup(parent_job, dross_abi::rights::ALL).unwrap_or(Handle(0))).send().is_err(),
-        "a job handle can't be handed on");
+    let copy = sys::dup(parent_job, dross_abi::rights::ALL);
+    checks.check(copy.is_ok(), "a job handle can be duplicated");
+    checks.check(copy.is_ok_and(|copy| Builder::default().handle("job", copy).send().is_err()), "but not handed on");
 
     // Ending a job ends its grandchildren too.
     let nest = child(image, "nest", None, &[]).expect("nest");
