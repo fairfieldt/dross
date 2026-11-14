@@ -2,6 +2,9 @@
 # Only devices and their services; the desktop itself is the graph's. Feature groups are aarch64/apple/desktop.py's
 # options; {NAME} is filled from them.
 arch = "aarch64"
+# Where ship.py --boot stages an OS image on the running machine (Unix path): the internal dross-data partition, so
+# updates need no data disk. Served by the boot-update feature's own fsd.
+boot-staging = "/system"
 
 # The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
 # machine (user/apple-agxd/RESTART.md); every client connects through its factory.
@@ -159,14 +162,21 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 [features.camera-test]
 late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration {camera_test}"]
 
-# The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
-# an image ship.py --boot staged, keeping the current one as previous.bin. Nothing staged: it only reads and reports.
+# OS updates, on the internal SSD only. apple-ans serves two partitions, each by GUID: the FAT boot partition (DROSSBOOT)
+# to boot-update, which holds the boot image slots, and dross-data to a second fsd, which makes its ext4 filesystem on
+# first use (%format=1, refused if anything else is there) and serves it at /system and to boot-update. ship.py --boot
+# stages an image in /system/.dross-boot/update; boot-update installs it, keeping the current one as previous.bin.
+# None of this needs the USB data disk. Nothing staged: boot-update only reads and reports.
 [features.boot-update]
-channels = ["channel bootslots", "channel bootview", "channel trialok", "channel trialbooted"]
-broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
-late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
+channels = ["channel bootslots", "channel sysdisk", "channel sysfiles", "channel sysready", "mount sysroot /system", "channel trialok", "channel trialbooted"]
+late = [
+    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1 @sysdisk=block2 %partition2=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable2=1",
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %epoch=$boot-epoch",
+    # Bounded and not required: a first start formats 64 GiB, and the desktop goes on without it.
+    "wait sysready 60000",
+]
 after-session = [
-    "service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
+    "service boot-update @+bootslots=block @+sysfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
     # Booted OK, only if every line before passed (the disk among them) and the launcher and SSH are up: boot-update
     # then confirms a trial image. A boot without its disk stays reachable, and the next start rolls back.
     "check /bin/busybox 0 sh /etc/booted-ok.sh",

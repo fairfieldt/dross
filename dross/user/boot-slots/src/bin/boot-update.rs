@@ -8,7 +8,7 @@
 //!   confirm | revert       a trial booted OK | failed: see boot-slots
 //!   rollback | clear       the manual rollback marker
 //!   check-write            writes, reads back and removes dross/write-check.txt; the slots stay as they were
-//!   apply                  the service's mode: if the user's files hold .dross-boot/update/pending (one line: the
+//!   apply                  the service's mode: if the staging files hold .dross-boot/update/pending (one line: the
 //!                          image's SHA-256, then `trial` for a trial), installs .dross-boot/update/boot.bin, writes
 //!                          .dross-boot/update/result and removes the staged image; with nothing pending it only
 //!                          logs the slots, so an ordinary boot writes nothing to the boot partition
@@ -17,7 +17,8 @@
 //!                          after the desktop); `previous` with the trial marker still set means the trial failed
 //!                          and stage 1 fell back, so the slots are put back (the failed image kept as failed.bin);
 //!                          a confirmation is also sent on `@watchdog`, so apple-watchdog stops the trial's timer
-//! Files come from `@files` (an fsd directory) or `@view` (a broker view with `files:files`).
+//! Files come from `@files` (an fsd directory: on hallow, the internal dross-data partition's, so updates need no USB
+//! data disk) or `@view` (a broker view with `files:files`).
 //! Run from a `service` line it stays up after its command, idle, until init asks it to stop: init restarts a
 //! service that exits, and a restart (ship.py --restart boot-update) is how a staged image applies without a reboot.
 //! It logs one `boot-update: ...` result line and exits 0 on success.
@@ -138,7 +139,7 @@ fn sha256_of(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The user's files: `@files`, or the `files` service through the broker view `@view`.
+/// The staging files: `@files`, or the `files` service through the broker view `@view`.
 fn files(boot: &Bootstrap) -> Outcome<Directory> {
     if let Some(files) = boot.handle("files") {
         // SAFETY: the bootstrap's handle, used only here.
@@ -248,14 +249,14 @@ fn settle(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -
 }
 
 /// Settles a trial, then installs a staged image if one is pending; otherwise only reports. Outcomes go to RESULT.
-/// The user's files are needed only for the staged image and RESULT: without them (no data disk, or one fsd won't
+/// The staging files are needed only for the staged image and RESULT: without them (no staging disk, or one fsd won't
 /// mount) the trial still settles and this reports the slots.
 fn apply(boot: &Bootstrap, fs: &fatfs::FileSystem<boot_slots::Disk<Channel>>) -> Outcome<Status> {
     let settled = settle(boot, fs)?;
     let mut root = match files(boot) {
         Ok(root) => root,
         Err(error) => {
-            println!("boot-update: no user files ({error}); nothing can be pending");
+            println!("boot-update: no staging files ({error}); nothing can be pending");
             return Ok(boot_slots::status(fs));
         }
     };
