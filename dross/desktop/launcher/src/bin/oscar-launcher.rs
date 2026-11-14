@@ -1457,6 +1457,17 @@ impl Desktop<'_> {
         });
     }
 
+    /// Ends an app's process and everything it started (its job: a supervised app with its supervisor), and
+    /// waits briefly for it to go.
+    fn end_job(&self, process: Handle) {
+        let pid = sys::process_info(process).map(|info| info.pid).ok();
+        match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
+            Some(job) => { let _ = sys::account_terminate(job.account, -9); }
+            None => { let _ = sys::process_terminate(process, -9); }
+        }
+        let _ = sys::process_wait(process, sys::after_ms(2000));
+    }
+
     /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
     /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
     fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
@@ -1467,6 +1478,26 @@ impl Desktop<'_> {
         let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
             .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
         let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        // `close -f APP`: end it at once, with no close request and no wait (an app that won't close, or a test
+        // that needs it gone mid-frame).
+        let force = match request.argument.as_str() {
+            "" => false,
+            "force" => true,
+            _ => return Error::InvalidArgs as i32,
+        };
+        if force {
+            if processes.is_empty() {
+                println!("launcher: close -f {} from a shell (pid {}): not running", request.reach, request.pid);
+                return Error::NotFound as i32;
+            }
+            println!("launcher: close -f {program} from a shell (pid {}): ending it now", request.pid);
+            for process in processes {
+                self.end_job(process);
+            }
+            self.reap();
+            println!("launcher: ended {program}");
+            return 0;
+        }
         let mut asked = LAUNCHER_CLOSE_APP.to_vec();
         asked.extend_from_slice(program.as_bytes());
         let mut windows = false;
@@ -1503,12 +1534,7 @@ impl Desktop<'_> {
             if sys::process_wait(process, until).is_err() {
                 // The whole job, so that an app its supervisor started doesn't outlive it.
                 println!("launcher: {program} did not close in time; ending it and all it started");
-                let pid = sys::process_info(process).map(|info| info.pid).ok();
-                match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
-                    Some(job) => { let _ = sys::account_terminate(job.account, -9); }
-                    None => { let _ = sys::process_terminate(process, -9); }
-                }
-                let _ = sys::process_wait(process, sys::after_ms(2000));
+                self.end_job(process);
             }
         }
         self.reap();

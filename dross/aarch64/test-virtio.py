@@ -1195,6 +1195,8 @@ def shell_open(work, accel):
                      b'shellopen: notepad url exit=1',
                      b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
                      b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1',
+                     # close -f ends the app at once: no close request to its windows, no wait.
+                     b'launcher: close -f oscar-notepad from a shell', b'launcher: ended oscar-notepad',
                      b'shellopen: close -f exit=0', b'shellopen: other refused']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
