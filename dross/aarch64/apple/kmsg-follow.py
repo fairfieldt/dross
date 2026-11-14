@@ -35,6 +35,8 @@ def main():
             for line in child.stdout:
                 m = RECORD.match(line)
                 if not m:
+                    if line.strip() and not written:
+                        sys.stderr.write('kmsg-follow: ' + line.decode(errors='replace'))
                     continue
                 seq = int(m.group(2))
                 # The ring restarts its numbering only at boot; a lower number then means a new boot.
