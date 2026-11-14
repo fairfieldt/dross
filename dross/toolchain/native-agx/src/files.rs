@@ -487,6 +487,16 @@ impl<T: Transport> Files<T> {
     }
     pub fn open(&mut self, source: i32) -> Result<i32> {
         let mut file = self.descriptors.get(source)?;
+        // Why a device open on a lost connection gets no fresh one: the GPU then only looks absent
+        // (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1402: windowd's reopen after an owner restart).
+        #[cfg(target_os = "dross")]
+        if file.available().is_err() && (self.reconnect.is_none() || self.anchor != Some(source)) {
+            dross_rt::sys::log(&format!(
+                "native-agx: open of fd {source} on a lost connection: anchor {:?}, reconnect {}",
+                self.anchor,
+                self.reconnect.is_some()
+            ));
+        }
         if let (Err(error), Some(reconnect)) = (file.available(), self.reconnect.as_mut()) {
             if self.anchor != Some(source) || file.connection.live().is_ok() {
                 return Err(error);
