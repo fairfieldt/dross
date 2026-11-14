@@ -12,6 +12,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/statvfs.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -141,12 +142,31 @@ static void idle(const char *dir, const char *what) {
     for (;;) pause();
 }
 
+/* True if DIR, or the nearest part of its path that exists, is on a read-only filesystem: logd then writes
+   nothing there, not even a directory (a disk under investigation is mounted read-only on purpose). */
+static int read_only(const char *dir) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s", dir);
+    for (;;) {
+        struct statvfs v;
+        if (statvfs(path, &v) == 0) return (v.f_flag & ST_RDONLY) != 0;
+        char *slash = strrchr(path, '/');
+        if (!slash || slash == path) return 0;
+        *slash = 0;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] != '/') {
         fprintf(stderr, "usage: logd DIRECTORY\n");
         return 2;
     }
     const char *dir = argv[1];
+    if (read_only(dir)) {
+        /* Exiting would only make init start it again: stay, idle, until init stops it. */
+        fprintf(stderr, "logd: %s is on a read-only filesystem; the kernel log is not kept this boot\n", dir);
+        for (;;) pause();
+    }
     if (mkdirs(dir) < 0) idle(dir, "directory");
     int fresh = access(MARKER, F_OK) < 0;
     if (fresh) {

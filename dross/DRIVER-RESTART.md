@@ -119,6 +119,15 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 ### 4. Clients reconnect
 
+- **A run is never mistaken for the last one.** Init numbers a service's runs from 1 (`service-start`) and never
+  reuses a number within a boot. Anything a provider hands its clients with a generation or epoch (a disk, a DMA
+  or shared-memory window, a session) carries one made with `Service::generation(local)`, the run number above
+  the provider's own count, so a restarted provider can never repeat a number its client already holds. A client
+  that sees the generation change remounts or maps again and drops what it cached; it never keeps using a window
+  from the old run. A provider that hands its window over to the next run (as apple-usbd's disk window now is)
+  still reports the new run's generation. This is the gap that wrote zeros to hallow's data disk in run 252: a
+  restarted apple-usbd counted its disk generation from 1 again, so fsd kept writing into the dead run's window.
+
 - **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
   peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
   (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
@@ -189,6 +198,20 @@ native program and resets the guest through powerd's route and the kernel while 
 - **Firmware one-shots with no stop.** The phones' modem and Wi-Fi (TZ-authenticated, cannot be stopped), the
   Adreno ZAP, acpid's `_INI`/`_REG`, and the Deck's PSP: these restart only by handing the running session over
   (section 2), never by starting the hardware twice.
+
+## Status on hardware
+
+hallow, integration ab8ab407 (2026-11-14, `initctl list` and the kernel log, run 251):
+- Started as `service` lines: apple-watchdog, apple-smc, powerd, apple-pmgr, apple-pinctrl, dross-speaker-model,
+  apple-audio, logd, apple-pcie-link (Wi-Fi), apple-aop, apple-agxd, apple-dcpd, apple-isp, apple-ans,
+  camera-check, oscar-launcher, oscar-tray, boot-update. Still `native`: apple-usbd (waits for `%service=`
+  lines), apple-mtp, fsd, unix-netd, oscar-session.
+- Every capsule was replayable: no "cannot duplicate" line at boot.
+- Proven on hardware: apple-dcpd handing its session to a shipped build three times (results/driver-restart/
+  hallow-dcpd-1); logd keeping the previous boots (kernel.1.log held the last boot from record 0 to its end);
+  the batched PCIe DMA checks (Wi-Fi's DMA CREATE 64 ms to 14 ms).
+- Not yet proven on hardware: a crash restart with no handoff of a DMA master (the PCIe view's release is
+  #2023's next test), `initctl reset` through the real SMC, pcid's release between runs (x86).
 
 ## The audit
 
