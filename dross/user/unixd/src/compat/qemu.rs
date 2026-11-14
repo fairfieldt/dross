@@ -67,21 +67,31 @@ pub fn initialize_grants(channel: dross_rt::Handle) {
 /// No session, a refusal and no answer in time are all a refusal here.
 /// The shell's `open NAME`: asks the user's session to start an app, on the same channel and turn as a grant.
 /// The launcher's status, or None with no session or no answer in time.
+/// How long `open` waits for the launcher to say whether the app started: longer than a large program's first load
+/// from a USB disk (Rag's 43 MB took 12 s).
+const OPEN_MS: u64 = 60_000;
+
+/// Asks the user's session to start an app (`open APP`, desktop/oscar/open.sh): the launcher's answer, 0 if it started.
+/// None: no session to ask. `Error::TimedOut`: no answer within OPEN_MS. One open at a time; a second waits its turn.
 pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
         return None;
     }
-    let _turn = GRANT_TURN.try_lock()?;
+    let _turn = GRANT_TURN.lock();
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
     let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
-    let until = sys::after_ms(10_000);
+    let until = sys::after_ms(OPEN_MS);
     loop {
         let mut bytes = [0u8; 16];
         let mut handles = [dross_rt::Handle(0); 2];
-        let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, until).ok()?;
+        let (length, count) = match sys::channel_read(channel, &mut bytes, &mut handles, until) {
+            Ok(read) => read,
+            Err(dross_rt::Error::TimedOut) => return Some(dross_rt::Error::TimedOut as i32),
+            Err(_) => return None,
+        };
         for handle in &handles[..count] {
             let _ = sys::close(*handle);
         }

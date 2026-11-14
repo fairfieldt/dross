@@ -1038,7 +1038,7 @@ def shell_open(work, accel):
     try:
         for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
-                     b'shellopen: nosuchapp exit=1']:
+                     b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
     finally:
