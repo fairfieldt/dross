@@ -103,7 +103,7 @@ impl LegacyDomain {
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
             match group.master {
-                Master::Usb { controller, power } => {
+                Master::Usb { controller, power, .. } => {
                     let power = mem::map_mmio(power, 4);
                     if io::read32(power) >> 4 & 15 != 15 { return Err(Error::NotSupported); }
                     let usb = mem::map_mmio(controller, 0x10000);
@@ -361,9 +361,12 @@ impl LegacyDomain {
             Master::Admac { power } => io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0,
             // A coprocessor whose CPU no longer runs. One still running stays reserved.
             Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
-            Master::Usb { controller, power } => {
+            Master::Usb { controller, power, reset } => {
                 // Unpowered, its registers must not be read, and it cannot master the bus.
                 if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0 { return true; }
+                // Held in reset by its PHY, as an owner leaves it before a restart: it cannot master the bus, and
+                // its registers don't answer. The next owner releases the reset before creating its domain.
+                if reset.is_some_and(|reset| io::read32(mem::map_mmio(reset, 4)) & 1 == 0) { return true; }
                 let usb = mem::map_mmio(controller, 0x10000);
                 let cap = io::read32(usb) & 0xff;
                 if !(0x20..=0x100).contains(&cap) { return false; }

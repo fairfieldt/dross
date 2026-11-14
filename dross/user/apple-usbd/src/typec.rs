@@ -67,6 +67,10 @@ pub fn serve(b: &Bootstrap, service: &Service, kept: (Vec<u8>, Vec<Handle>)) -> 
     println!("apple-usbd: watching {} USB-C port controllers", ports.len());
     loop {
         for port in &mut ports {
+            // A port's run that started without its predecessor's handoff asks for the cable again: reports go out
+            // only on a change, and it missed the last one.
+            let mut asked = [0u8; 8];
+            while sys::channel_read(port.out, &mut asked, &mut [], 0).is_ok() { port.told = None; }
             let read = bus.read32(port.address, REG_STATUS).zip(bus.read32(port.address, REG_DATA_STATUS));
             let Some((status, data)) = read else {
                 if !port.failed { println!("apple-usbd: port {} controller did not answer", port.index); }
