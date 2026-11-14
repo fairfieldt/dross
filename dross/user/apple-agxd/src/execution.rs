@@ -417,6 +417,18 @@ impl<'a> Engine<'a> {
     }
     /// What the next run must carry on from (RESTART.md): the id counter, which event and buffer slots are
     /// taken, and the events seen per slot. Only with no job, operation or growth request outstanding.
+    /// What keeps the epoch from going to the next run now, for the log; None when it can.
+    pub fn not_ready_to_hand_over(&self) -> Option<&'static str> {
+        if self.busy() {
+            Some("a GPU operation or job is in flight")
+        } else if !self.grows.is_empty() {
+            Some("a TVB growth request is open")
+        } else if self.kit.has_queued() {
+            Some("firmware messages are queued")
+        } else {
+            self.space.borrow().not_ready_to_hand_over()
+        }
+    }
     pub fn hand_over(&self, out: &mut dross_rt::service::Writer) -> Result<(), Error> {
         if self.busy() || !self.grows.is_empty() {
             return Err(Error::Busy);
