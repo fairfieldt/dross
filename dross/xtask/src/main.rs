@@ -21,15 +21,16 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
-  hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always with the GPU and the whole catalog: the
+  hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle, always the whole machine and the whole catalog: the
            AGX owner, the Honeykrisp driver module, the compositor on the GPU and the native vkQuake
-           (desktop/gpu/build-m2.py --quake), and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
+           (desktop/gpu/build-m2.py --quake), Wi-Fi and Bluetooth, speaker audio (--speaker-model FILE, default
+           ../target/apple-m2/audio/model-native/.../dross-speaker-model from toolchain/speaker-safety/qualify.py),
+           the microphones, the camera, the display service, and the Servo browser. --quake-data DIR (pak0.pak); --browser ELF
            (default desktop/browser/target/m2/oscar-browser-window, where desktop/browser/tools/build-m2.py --bin
            oscar-browser-window leaves it) and
            --browser-roots PEM (default /etc/ssl/cert.pem): the build fails without them. ARGS go to
-           aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp [SETTINGS] for
-           the internal display service, through whose scanout the compositor draws, --mic for the internal
-           microphones' capture service, --mic-check [MS] to also measure them at startup); --gpu-check runs
+           aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
+           for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
            --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
            the service, or --camera-test SETTINGS for a capture by the driver alone
@@ -60,6 +61,7 @@ struct Options {
     quake_data: Option<PathBuf>,
     browser: Option<PathBuf>,
     browser_roots: Option<PathBuf>,
+    speaker_model: Option<PathBuf>,
     gpu_check: bool,
     quake_timedemo: bool,
     test: bool,
@@ -69,7 +71,7 @@ struct Options {
 fn parse(args: &[String]) -> Result<Options> {
     let (Some("image"), Some(platform)) = (args.first().map(String::as_str), args.get(1)) else { return Err(USAGE.into()) };
     let mut o = Options { platform: platform.clone(), out: PathBuf::new(), source: String::new(), init_conf: None,
-                          quake_data: None, browser: None, browser_roots: None, gpu_check: false, quake_timedemo: false, test: false,
+                          quake_data: None, browser: None, browser_roots: None, speaker_model: None, gpu_check: false, quake_timedemo: false, test: false,
                           rest: Vec::new() };
     let mut out = None;
     let mut source = None;
@@ -83,6 +85,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--quake-data" => o.quake_data = Some(absolute(&value(i)?)?),
             "--browser" => o.browser = Some(absolute(&value(i)?)?),
             "--browser-roots" => o.browser_roots = Some(absolute(&value(i)?)?),
+            "--speaker-model" => o.speaker_model = Some(absolute(&value(i)?)?),
             "--test" => {
                 o.test = true;
                 i += 1;
@@ -337,6 +340,12 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
 fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let data = b.o.quake_data.clone().ok_or("hallow needs --quake-data DIR, holding the player's pak0.pak")?;
+    for gone in ["--agx", "--wifi", "--mic", "--camera", "--audio", "--no-bluetooth", "--dcp"] {
+        if b.o.rest.iter().any(|a| a == gone) {
+            return Err(format!("{gone} is gone: every hallow image is the whole machine (desktop.py's --dcp-settings, \
+                --speaker-model and the checks remain)"));
+        }
+    }
     // Every hallow image carries the whole catalog: the browser too, or no image.
     let browser = b.o.browser.clone().unwrap_or_else(|| b.root.join("desktop/browser/target/m2/oscar-browser-window"));
     let roots = b.o.browser_roots.clone().unwrap_or_else(|| PathBuf::from("/etc/ssl/cert.pem"));
@@ -347,6 +356,14 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     }
     if !roots.is_file() {
         return Err(format!("no certificate roots for the browser at {}: give --browser-roots PEM", roots.display()));
+    }
+    // And the whole machine: the speakers' safety model, built outside the image (toolchain/speaker-safety/qualify.py).
+    let top = b.root.parent().map(PathBuf::from).unwrap_or_else(|| b.root.clone());
+    let speaker_model = b.o.speaker_model.clone()
+        .unwrap_or_else(|| top.join("target/apple-m2/audio/model-native/aarch64-unknown-dross/release/dross-speaker-model"));
+    if !speaker_model.is_file() {
+        return Err(format!("hallow images have the whole machine, and there is no speaker model at {}: build it with \
+            toolchain/speaker-safety/qualify.py (its README), or give --speaker-model FILE", speaker_model.display()));
     }
     let mesa = b.root.join("target/mesa-aarch64");
     if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
@@ -382,7 +399,8 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let desktop_args: Vec<&str> = desktop_args.iter().map(String::as_str).collect();
     b.run("python3", &desktop_args, &env)?;
     let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
-                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
+                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into(),
+                        "--speaker-model".into(), speaker_model.display().to_string()];
     // Honeykrisp's driver module, the compositor, its check and the native Quake, built in this checkout: every
     // hallow image runs the GPU, with no option to leave it out, so a test runs on the real configuration.
     b.run("python3", &["desktop/gpu/build-m2.py", "--quake"], &[])?;
@@ -397,9 +415,6 @@ fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     if b.o.quake_timedemo {
         // The native Quake's data is the user's own folder, not the image's autoexec.cfg: the launcher tells it.
         args.extend(["--quake-demo".into(), "demo1".into()]);
-    }
-    if b.o.rest.iter().any(|a| a == "--agx") {
-        return Err("--agx is gone: every hallow image runs the GPU".into());
     }
     args.extend(b.o.rest.iter().cloned());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

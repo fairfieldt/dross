@@ -41,26 +41,29 @@ PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'deskto
 
 
 def features_and_values(address, gateway, dns, start, filesystem_uuid=None, browser_url=None,
-                        wifi=False, wifi_check=False, dcp=None, screenshot_port=None, audio=False,
-                        vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None,
-                        wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False, camera=False,
+                        wifi_check=False, dcp='', screenshot_port=None,
+                        vkcheck=False, observe=0, mic_check=None, quake_demo=None,
+                        wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False,
                         camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
-                        writable_root=None, format_replace=None, bluetooth=False, bluetooth_check=False):
+                        writable_root=None, format_replace=None, bluetooth_check=False):
     """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml). Every image
-    runs the GPU (the AGX owner, its Vulkan driver, the compositor on it) and the whole catalog: a test image is the
-    standard image plus its change."""
+    is the whole machine and the whole catalog: the GPU (the AGX owner, its Vulkan driver, the compositor on it), Wi-Fi
+    and Bluetooth, speaker audio, the microphones, the camera and the display service are always on, so a test image is
+    the standard image plus its change. What's left are checks and settings; `camera_test` puts the driver's own
+    capture test in the camera service's place for that run."""
+    camera = camera_test is None
     soak = wifi_check == 'soak'
-    separate = wifi and wifi_netd == 'separate'
+    separate = wifi_netd == 'separate'
     chosen = {name for name, on in [
-        ('wifi', wifi), ('wifi-shared', wifi and not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
-        ('soak', soak), ('soak-shared', soak and not separate), ('audio', audio), ('mic', mic), ('mic-check', mic_check is not None),
-        ('dcp', dcp is not None), ('dcp-scanout', dcp is not None), ('gpu', True), ('vulkan-driver', True),
+        ('wifi', True), ('wifi-shared', not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
+        ('soak', soak), ('soak-shared', soak and not separate), ('audio', True), ('mic', True), ('mic-check', mic_check is not None),
+        ('dcp', True), ('dcp-scanout', True), ('gpu', True), ('vulkan-driver', True),
         ('vkcheck', vkcheck), ('gpu-session', True), ('vkcheck-driver', vkcheck), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
         ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale),
-        ('bluetooth', bluetooth), ('bluetooth-check', bluetooth and bluetooth_check)] if on}
+        ('bluetooth', True), ('bluetooth-check', bluetooth_check)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
               # The data disk by its label, or, for --format-data-disk, partition 2: this one boot makes a new filesystem
               # there (fsd's %format, over the one named by %replace), and fsd's %label would refuse the old one, which
@@ -74,7 +77,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, brow
               # It first measures the microphones itself, then a client does through the service.
               'mic_mode': f' %mode=check %ms={mic_check} %verbose=1'
                           if mic_check is not None else '', 'mic_ms': mic_check,
-              'dcp': dcp or '', 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
+              'dcp': dcp, 'quake_demo': quake_demo, 'browser_url': browser_url, 'screenshot_port': screenshot_port,
               'observe_ms': observe * 1000, 'root_prefix': PREFIX, 'camera_settings': camera_settings or '',
               'camera_test': camera_test or '', 'camera_check': camera_check or '',
               # With writable storage the camera check can save a frame where programs keep their files.
@@ -89,11 +92,11 @@ def carries(modules, program):
 
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
-                  lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
+                  wifi_check=False, dcp='', screenshot_port=None, vkcheck=False, observe=0,
+                  mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
+                  lid_suspend=True, tailscale=False, camera_test=None, camera_check=None, camera_settings='',
                   boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
-                  bluetooth=False, bluetooth_check=False):
+                  bluetooth_check=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
     features it chose are added to `chosen_out`, if given."""
@@ -105,11 +108,11 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if 'oscar-browser-window' not in launcher:
         raise ValueError('the base desktop has no browser: build it with --browser ELF --browser-roots PEM')
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
-    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url, wifi,
-                                         wifi_check, dcp, screenshot_port, audio, vkcheck, observe, mic, mic_check,
-                                         quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
+    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url,
+                                         wifi_check, dcp, screenshot_port, vkcheck, observe, mic_check,
+                                         quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart,
                                          camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
-                                         format_replace, bluetooth, bluetooth_check)
+                                         format_replace, bluetooth_check)
     if chosen_out is not None:
         chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
@@ -130,12 +133,12 @@ def main():
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
     parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
-    parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
-                        help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
+    parser.add_argument('--dcp-settings', default='', metavar='SETTINGS',
+                        help='%%key=value options for the internal display service (apple-dcpd), which every image runs, '
                              'e.g. "%%scanout-ms=5000 %%brightness=300"')
     parser.add_argument('--windowd-gpu', type=Path, metavar='FILE', required=True,
-                        help='the compositor, on the GPU: this oscar-windowd-gpu (desktop/gpu/build-m2.py); with --dcp it '
-                             'draws into the DCP scanout surface')
+                        help='the compositor, on the GPU: this oscar-windowd-gpu (desktop/gpu/build-m2.py); it draws into '
+                             'the display service\'s scanout surface')
     parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
                         help='keep the network and log up this long after the session ends, before the restart')
     parser.add_argument('--vulkan-driver', type=Path, metavar='FILE', required=True,
@@ -147,40 +150,33 @@ def main():
                         help='the launcher\'s Quake: this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
                              'with its data in the folder Quake of the user\'s files')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
-    parser.add_argument('--no-bluetooth', action='store_true',
-                        help='leave out Bluetooth, which comes with --wifi (the same chip): results/apple-m2/bluetooth/run-12')
     parser.add_argument('--bluetooth-check', action='store_true',
-                        help='with --bluetooth: log one read of the Bluetooth control service, with a discovery')
+                        help='log one read of the Bluetooth control service, with a discovery')
     parser.add_argument('--bluetooth-firmware', type=Path, default=Path('/usr/share/firmware/bluetooth'),
                         help='directory with the BCM4387 Hokkaido Bluetooth firmware files (macOS keeps them here)')
-    parser.add_argument('--camera', action='store_true', help='serve the built-in camera to programs with camera reach')
     parser.add_argument('--camera-settings', default='', metavar='SETTINGS',
-                        help='with --camera: %%key=value options for the driver, e.g. "%%delay-ms=12000"')
+                        help='%%key=value options for the camera driver, e.g. "%%delay-ms=12000"')
     parser.add_argument('--camera-check', nargs='?', const='', metavar='SETTINGS',
-                        help='with --camera: run camera-check against the service; SETTINGS are its %%key=value options, '
+                        help='run camera-check against the camera service; SETTINGS are its %%key=value options, '
                              'e.g. "%%frames=60 %%mode=0"')
     parser.add_argument('--camera-test', metavar='SETTINGS',
-                        help='instead of --camera: the driver captures by itself, logs frame statistics and exits; '
-                             'SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2 %%firmware-log=1"')
+                        help='for this run, the driver captures by itself in the camera service\'s place, logs frame '
+                             'statistics and exits; SETTINGS are its %%key=value options, e.g. "%%frames=8 %%sessions=2"')
     parser.add_argument('--camera-daemon', type=Path, default=Path('/usr/sbin/appleh13camerad'),
                         help='macOS camera daemon holding the IMX558 calibration file (macOS keeps it here)')
-    parser.add_argument('--wifi', action='store_true', help='bring up Wi-Fi and join a network saved on the device')
     parser.add_argument('--wifi-netd', choices=['shared', 'separate'], default='shared',
                         help='soak A/B: Wi-Fi as netd link 2 (standard) or in its own netd')
     parser.add_argument('--soak-minutes', type=int, default=30)
     parser.add_argument('--wifi-check', choices=['read', 'cycle', 'power', 'soak'],
-                        help='with --wifi: log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
+                        help='log one read of the Wi-Fi control service, or cycle the radio and time the reconnect')
     parser.add_argument('--wifi-firmware', type=Path, default=Path('/usr/share/firmware/wifi/C-4387__s-C2'),
                         help='directory with the BCM4387 hokkaido firmware files (macOS keeps them here)')
-    parser.add_argument('--audio', type=Path, metavar='SPEAKER_MODEL',
-                        help='speaker audio: the dross-speaker-model ELF built per toolchain/speaker-safety')
-    parser.add_argument('--mic', action='store_true',
-                        help='start the internal microphones\' owner (apple-aop) and its capture service, for programs '
-                             'whose apps.conf line has microphone reach')
+    parser.add_argument('--speaker-model', type=Path, metavar='FILE', required=True,
+                        help='the speakers\' safety model: the dross-speaker-model ELF built per toolchain/speaker-safety')
     parser.add_argument('--mic-restart-check', action='store_true',
                         help='with --mic-check: also stop the always-on processor cleanly, start it again and measure once more')
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
-                        help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
+                        help='measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
     parser.add_argument('--format-data-disk', type=uuid.UUID, metavar='OLD_UUID',
                         help='this boot makes a new filesystem on the USB data disk with --filesystem-uuid, over the one '
@@ -206,18 +202,24 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
         parser.error('--browser-url takes an absolute http(s) URL without spaces')
-    # Bluetooth is the Wi-Fi chip's second function: part of the standard image whenever Wi-Fi is.
-    args.bluetooth = args.wifi and not args.no_bluetooth
-    if args.bluetooth_check and not args.bluetooth:
-        parser.error('--bluetooth-check needs Wi-Fi (Bluetooth comes with it) and no --no-bluetooth.')
+    # The whole machine, always: no option leaves a device out. What each needs must be here, or no image.
+    args.wifi = args.bluetooth = args.mic = True
+    args.camera = args.camera_test is None
+    args.audio = args.speaker_model
+    args.dcp = args.dcp_settings
+    for what, path in [('the speaker model (--speaker-model)', args.speaker_model), ('Wi-Fi firmware (--wifi-firmware)', args.wifi_firmware),
+                       ('Bluetooth firmware (--bluetooth-firmware)', args.bluetooth_firmware),
+                       ('the camera calibration\'s daemon (--camera-daemon)', args.camera_daemon)]:
+        if not path.exists():
+            parser.error(f'every hallow image has the whole machine, and {what} is not at {path}')
     if args.quake_demo and not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo):
         parser.error('--quake-demo takes a demo name')
     if args.mic_restart_check and args.mic_check is None:
         parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
         parser.error('--mic-check takes 100 to 5000 ms')
-    if args.camera and args.camera_test is not None or args.camera_check is not None and not args.camera:
-        parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
+    if args.camera_test is not None and args.camera_check is not None:
+        parser.error('--camera-check checks the camera service, which --camera-test replaces for its run.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -266,8 +268,7 @@ def main():
                      '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
     services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
-                + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
-                + (['apple-isp'] if args.camera or args.camera_test is not None else [])
+                + ['apple-pmgr', 'apple-dcpd', 'apple-isp']
                 + (['apple-ans'] if args.boot_update else []))
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                     '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
@@ -316,21 +317,21 @@ def main():
                         'profile.release.debug=0', '-p', 'boot-slots', '--features', 'native', '--bin', 'boot-update'],
                        cwd=ROOT, check=True)
         services.append('boot-update')
-    mic = args.mic or args.mic_check is not None
+    mic = True
     # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
     # writable data disk must.
     options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
                    writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid,
-                   browser_url=args.browser_url, wifi=args.wifi, wifi_check=args.wifi_check, dcp=args.dcp,
-                   screenshot_port=args.screenshot_port, audio=bool(args.audio),
-                   vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
+                   browser_url=args.browser_url, wifi_check=args.wifi_check, dcp=args.dcp,
+                   screenshot_port=args.screenshot_port,
+                   vkcheck=bool(args.vkcheck), observe=args.observe, mic_check=args.mic_check,
                    mic_restart=args.mic_restart_check, quake_demo=args.quake_demo,
                    wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, camera=args.camera,
+                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
                    camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
                    boot_update=args.boot_update, read_only=args.read_only_disk,
                    format_replace=str(args.format_data_disk) if args.format_data_disk else None,
-                   bluetooth=args.bluetooth, bluetooth_check=args.bluetooth_check)
+                   bluetooth_check=args.bluetooth_check)
     chosen = set()
     base_conf = (inputs / 'init.conf').read_text()
     configuration(base_conf, chosen_out=chosen, **options)

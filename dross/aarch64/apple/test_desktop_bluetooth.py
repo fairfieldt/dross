@@ -44,11 +44,9 @@ def owner(**options):
 
 class Bluetooth(unittest.TestCase):
     def test_owner_gets_only_the_channel_and_the_driver_its_own_service_line(self):
-        plain = configure(wifi=True)
-        self.assertNotIn('bluetooth', plain)
-        self.assertNotIn('channel bt', plain)
-        text = configure(wifi=True, bluetooth=True)
-        self.assertEqual(owner(wifi=True, bluetooth=True).split(), owner(wifi=True).split() + ['@btowner=bluetooth'])
+        # Bluetooth is in every image, with Wi-Fi (the same chip): no option leaves it out.
+        text = configure()
+        self.assertIn('@btowner=bluetooth', owner().split())
         daemon = line(text, 'service apple-bluetoothd ')
         self.assertEqual(daemon.split()[2:], ['@resource/apple-bluetooth-cfg=cfg', '@resource/apple-bluetooth-bar2=bar2',
                                               '@resource/apple-bluetooth-bar0=bar0', '@resource/apple-bluetooth-data=data',
@@ -57,7 +55,7 @@ class Bluetooth(unittest.TestCase):
         self.assertNotIn('bluetooth-control-check', text)
 
     def test_programs_reach_the_service_through_the_desktop_view_and_the_check_through_its_own(self):
-        text = configure(wifi=True, bluetooth=True, bluetooth_check=True)
+        text = configure(bluetooth_check=True)
         for channel in ('btowner', 'btadmin', 'btcheck'):
             self.assertIn(f'channel {channel}\n', text)
         brokers = ' '.join(l for l in text.splitlines() if l.startswith('broker ')).split()
@@ -66,7 +64,7 @@ class Bluetooth(unittest.TestCase):
         # Settings' `bluetooth` reach: the launcher connects through the desktop view.
         desktop = next(w for w in brokers if w.startswith('%rules/desktop='))
         self.assertIn('bluetooth/control:bluetooth', desktop.split('=', 1)[1].split(','))
-        self.assertNotIn('bluetooth/control', ' '.join(l for l in configure(wifi=True).splitlines() if l.startswith('broker ')))
+        self.assertNotIn('btcheck', configure())
         self.assertEqual(line(text, 'native bluetooth-control-check ').split()[2:], ['@btcheck=view', '%mode=read'])
 
     def test_module_holds_exactly_one_bin_and_one_ptb(self):

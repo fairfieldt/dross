@@ -42,8 +42,8 @@ class GpuCompositor(unittest.TestCase):
         self.assertIn(' @module/oscar-windowd-gpu=module/oscar-windowd-gpu', session)
         self.assertIn(' @+agx=gpu', session)
         self.assertIn(' %windowd=native', session)
-        # Without DCP it copies to the boot framebuffer: no scanout channel anywhere.
-        self.assertNotIn('scanout', text)
+        # The display service is in every image: the compositor draws into its scanout surface.
+        self.assertIn(' @scanout=scanout', session)
         self.assertLess(text.index('service apple-agxd '), text.index('native oscar-session '))
 
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
@@ -69,14 +69,14 @@ class GpuCompositor(unittest.TestCase):
 
     def test_every_image_runs_the_gpu_and_no_software_gl(self):
         # No option turns the GPU off: the AGX owner, its driver module and the compositor on it are in every image.
-        for options in [{}, {'dcp': ''}, {'wifi': True}, {'boot_update': True}]:
+        for options in [{}, {'dcp': '%iomfb=1'}, {'wifi_check': 'read'}, {'boot_update': True}]:
             text = configure(**options)
             self.assertEqual(text.count('service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve'), 1)
             self.assertIn(' @module/oscar-windowd-gpu=module/oscar-windowd-gpu', line(text, 'native oscar-session '))
             self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
             for word in ['LIBGL_ALWAYS_SOFTWARE', 'GALLIUM_DRIVER', 'softpipe', 'gpu-software']:
                 self.assertNotIn(word, text)
-        for option in ['agx', 'windowd_gpu', 'vulkan_driver', 'quake']:
+        for option in ['agx', 'windowd_gpu', 'vulkan_driver', 'quake', 'wifi', 'audio', 'mic', 'camera', 'bluetooth']:
             with self.assertRaises(TypeError):
                 configure(**{option: False})
 

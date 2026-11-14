@@ -104,13 +104,13 @@ class TailscaleState(unittest.TestCase):
         self.assertLess(lines.index('wait sysready 60000'), start)
         self.assertFalse(any('/disk/.tailscale' in line for line in lines))
 
-    def test_without_one_the_data_disk_keeps_it(self):
-        self.assertEqual(desktop.desktop_graph.tailscale_state('hallow'), '/disk/.tailscale')
+    def test_hallow_always_keeps_it_on_the_system_disk(self):
+        # Every hallow image has the system disk (Wi-Fi's saved networks are there), so Tailscale's state is too; a
+        # platform without one keeps the data disk's.
         self.assertEqual(desktop.desktop_graph.tailscale_state('aarch64'), '/disk/.tailscale')
         lines = configure(writable_root='/home', tailscale=True).splitlines()
-        self.assertLess(lines.index('check /bin/busybox 0 chmod 700 /disk/.tailscale'),
-                        lines.index('start /bin/busybox sh /etc/tailscale.sh'))
-        self.assertNotIn('start /bin/busybox sh /etc/tailscale.sh', configure(tailscale=True, read_only=True).splitlines())
+        self.assertIn('start /bin/busybox sh /etc/tailscale.sh', lines)
+        self.assertFalse(any('/disk/.tailscale' in line for line in lines))
 
 class BootUpdate(unittest.TestCase):
     def test_boot_update_serves_only_its_two_internal_partitions_and_passes_init_checks(self):
@@ -154,15 +154,17 @@ class BootUpdate(unittest.TestCase):
         self.assertNotIn('%writable=1', user)
         self.assertIn('%writable=1', system)
 
-    def test_without_it_the_internal_disk_is_unowned(self):
-        self.assertNotIn('apple-ans', configure())
+    def test_the_internal_disk_always_serves_the_system_partition(self):
+        # Wi-Fi's saved networks need it, so every image has it; boot-update adds the boot partition.
+        ans = next(line for line in configure().splitlines() if line.startswith('service apple-ans ')).split()
+        self.assertEqual([w for w in ans if w.startswith('%partition')], ['%partition=25F00017-230B-4A7B-8726-AF814DDFAA01'])
 
     def test_the_usb_disk_has_the_standard_layout(self):
         fsd = next(line for line in configure().splitlines() if line.startswith('native fsd ')).split()
         self.assertFalse(any(word.startswith('%link=') for word in fsd))
         self.assertIn('%files-root=/home', fsd)
         # Wi-Fi's saved networks are on dross-data, served by the system fsd alone, never the user's data disk.
-        fsds = [line.split() for line in configure(wifi=True).splitlines() if line.startswith('native fsd ')]
+        fsds = [line.split() for line in configure().splitlines() if line.startswith('native fsd ')]
         self.assertEqual(len(fsds), 2)
         user, system = fsds
         self.assertNotIn('%wifi-root=/wifi', user)
@@ -176,7 +178,8 @@ class BootUpdate(unittest.TestCase):
         fsd = next(line for line in text.splitlines() if line.startswith('native fsd ')).split()
         self.assertNotIn('%writable=1', fsd)
         self.assertFalse([w for w in fsd if w.startswith('%link=')])
-        for word in ['logd', 'mkdir', 'tailscale']:
+        # Tailscale may run: its state is on the system disk, not this one.
+        for word in ['logd', 'mkdir /disk', '/disk/.tailscale']:
             self.assertNotIn(word, text)
         # SSH comes first, and the disk is waited for, not required.
         lines = text.splitlines()
