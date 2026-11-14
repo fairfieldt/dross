@@ -163,6 +163,7 @@ if [ "$link" = tun ]; then
     held "TCP to a peer by name, through the TUN" "$c" 'SBX RESULT socks-echo'
     held "ping a peer by name" "$c" 'TAILNET-PING .* 0% packet loss'
     held "curl a peer by name" "$c" 'TAILNET-CURL 200 1048576'
+    held "MagicDNS once a second throughout, no misses" "$c" 'SBX RESULT dns-loop n=[1-9][0-9]+ miss=0 '
 else
     held "SOCKS5 to a peer" "$c" 'SBX RESULT socks-echo'
 fi

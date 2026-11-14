@@ -19,6 +19,11 @@ $TS ip -4
 [ -f /etc/tailnet-tun ] && echo TAILNET-TUN $($TS status --json | grep '"TUN"') && cat /etc/resolv.conf
 sees() { $TS status 2>/dev/null | grep -q sbx-peer; }
 await sees && echo TAILNET-CLIENT-SEES-PEER
+# With a TUN link, MagicDNS once a second through it, from now until the restart below, through all the transfers.
+if [ -f /etc/tailnet-tun ]; then
+    sbx dnsloop 100.100.100.100:53 sbx-peer.sandbox.ts.net /tmp/dns-stop \
+        /oscar/bin/tailscale --socket=/run/tailscale/tailscaled.sock debug daemon-goroutines &
+fi
 $TS status
 LIMIT=30 bounded $TS ping -c 5 --until-direct=false sbx-peer
 # The peer's SSH test (inbound) first, alone: run alongside the bulk transfers below, its upload measured those instead.
@@ -47,6 +52,7 @@ sample() {
 }
 sample A; sleep 20; sample B
 node > /var/lib/tailscale/test-node
+touch /tmp/dns-stop; sleep 3
 kill -9 $(cat /run/tailscale/tailscaled.pid)
 sleep 1
 TRIES=60 await running && [ "$(node)" = "$(cat /var/lib/tailscale/test-node)" ] && echo "TAILNET-RESTART same node, running" || echo "TAILNET FAIL after a restart"
