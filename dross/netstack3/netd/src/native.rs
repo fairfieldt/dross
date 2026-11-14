@@ -322,8 +322,13 @@ pub fn providers(d: &mut Daemon) {
             Ok(m) => {
                 let accepted = decode_offer(m).ok().and_then(|offer| {
                     let id = offer.id;
-                    d.factories.try_reserve(1).ok()?;
-                    d.factories.push(crate::service::Factory {
+                    let resolve = d.providers[i].rights == crate::service::RESOLVE;
+                    if resolve && (d.resolver.is_none() || d.resolvers.len() >= crate::service::MAX_RESOLVERS) {
+                        return None;
+                    }
+                    let list = if resolve { &mut d.resolvers } else { &mut d.factories };
+                    list.try_reserve(1).ok()?;
+                    list.push(crate::service::Factory {
                         endpoint: offer.endpoint,
                         rights: d.providers[i].rights,
                         reply: None,

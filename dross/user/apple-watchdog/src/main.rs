@@ -88,6 +88,9 @@ enum Fed {
 /// How long a RAM-booted open session waits for its first remote login (powerd's `reached`) before it stops
 /// feeding and the timer resets the machine to the m1n1 gate: a test boot nobody can reach doesn't strand hallow.
 const REACH_NS: u64 = 180_000_000_000;
+/// After that, the longest it goes without remote traffic (an SSH login or bytes from one; unixd reports it at most
+/// once a minute) before it does the same: a link that dies after the first login doesn't strand it either.
+const SILENCE_NS: u64 = 600_000_000_000;
 #[derive(PartialEq)]
 enum Note {
     None,
@@ -110,14 +113,20 @@ fn ending_now(ending: Option<Handle>) -> bool {
 /// Feeds until `deadline`, init's stop request or powerd's session end, or the reach deadline (`reach`, cleared
 /// when powerd says a remote login reached the session).
 fn feed_until(at: u64, hz: u64, wake: Handle, deadline: u64, service: &dross_rt::service::Service, ending: Option<Handle>,
-              reach: &mut Option<u64>) -> Fed {
+              reach: &mut Option<u64>, reached: &mut bool) -> Fed {
     while sys::clock() < deadline {
         if service.stop_requested() {
             return Fed::Stop;
         }
         match note(ending) {
             Note::Ending => return Fed::Ending,
-            Note::Reached if reach.take().is_some() => println!("watchdog: a remote login reached this session"),
+            Note::Reached if reach.is_some() => {
+                if !*reached {
+                    println!("watchdog: a remote login reached this session");
+                    *reached = true;
+                }
+                *reach = Some(sys::clock().saturating_add(SILENCE_NS));
+            }
             _ => {}
         }
         if reach.is_some_and(|at| sys::clock() >= at) {
@@ -215,12 +224,17 @@ fn main(boot: Handle) -> i32 {
     // A fresh open session is a RAM-booted test session: it must be reached remotely (an SSH login) in REACH_NS.
     // A restarted run was shipped over SSH, so it was reached.
     let mut reach = (open && previous.is_none() && ending.is_some()).then(|| sys::clock().saturating_add(REACH_NS));
+    let mut reached = false;
     if !ended {
-        match feed_until(at, hz, wake, deadline, &service, ending, &mut reach) {
+        match feed_until(at, hz, wake, deadline, &service, ending, &mut reach, &mut reached) {
             Fed::Stop => return hand_over(&service, deadline, false),
             Fed::Ending => println!("watchdog: powerd is ending the session; feeding 45 s more"),
             Fed::Unreached => {
-                println!("watchdog: no remote login reached this session in 180 s; the recovery timer resets it to the gate");
+                if reached {
+                    println!("watchdog: no remote traffic for 600 s; the recovery timer resets this session to the gate");
+                } else {
+                    println!("watchdog: no remote login reached this session in 180 s; the recovery timer resets it to the gate");
+                }
                 let now = sys::clock();
                 loop {
                     let _ = sys::notify_wait(wake, dross_rt::FOREVER);
@@ -238,7 +252,7 @@ fn main(boot: Handle) -> i32 {
     // Allow normal application/FS drain and the kernel's 30-second result hold. A stuck shutdown still resets.
     // A restart in this phase keeps the drain's end, so restarts can't extend it.
     let drain = if ended { deadline } else { sys::after_ms(45_000) };
-    if let Fed::Stop = feed_until(at, hz, wake, drain, &service, None, &mut None) {
+    if let Fed::Stop = feed_until(at, hz, wake, drain, &service, None, &mut None, &mut false) {
         return hand_over(&service, drain, true);
     }
     println!("watchdog: the session did not end in 45 s; the recovery timer resets the machine");

@@ -39,7 +39,9 @@ WORDS = ('broker', 'rules', 'tray-rules', 'fsd', 'netd', 'session', 'launcher', 
 # disk is waited for, and neither the disk nor the network stops the boot.
 LINES = ('channels', 'drivers', 'disks', 'services', 'late', 'after-session', 'end')
 # `requires` enables other groups with this one; `add.PROGRAM` appends words to the line that starts PROGRAM.
-KEYS = set(WORDS) | set(LINES) | {'requires', 'add'}
+# `tailscale-state`: where tailscaled keeps the node's keys, if not the data disk (TAILSCALE_STATE).
+KEYS = set(WORDS) | set(LINES) | {'requires', 'add', 'tailscale-state'}
+TAILSCALE_STATE = '/disk/.tailscale'
 # The graph's own features, which a platform describes rather than spells out:
 #   gpu: the platform's GPU driver, and a connection to it for the launcher;
 #   gpu-session: the session composes on the GPU (oscar-windowd-gpu), with a connection of its own;
@@ -194,6 +196,13 @@ def groups(data, features, values=None):
             + [group for name, group in available.items() if name in enabled])
 
 
+def tailscale_state(name, features=()):
+    """Where /var/lib/tailscale leads on the platform with these features: a system disk's folder if one of its groups
+    names one (`tailscale-state`), so the tailnet needs no data disk, else the data disk's .tailscale."""
+    return next((group['tailscale-state'] for group in reversed(groups(platform_data(name), features))
+                 if 'tailscale-state' in group), TAILSCALE_STATE)
+
+
 def program(line):
     """The program a line starts, by name: `native /usr/lib/dross/modules/apple-smc ...` is apple-smc."""
     words = line.split()
@@ -291,7 +300,9 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
     # `read_only`: the image mounts the data disk read-only and writes nothing to it: no logd, no folders made, no
     # Tailscale state, and fsd makes no links (desktop/APPS.md). For a disk that must not change until it's understood.
     writable = ' %writable=1' if data.get('writable', True) and not read_only else ''
-    tailscale = tailscale and bool(writable)
+    # Tailscale's state is on the data disk, which must then be writable, or on a system disk of the platform's own.
+    state = next((group['tailscale-state'] for group in reversed(selected) if 'tailscale-state' in group), TAILSCALE_STATE)
+    tailscale = tailscale and (bool(writable) or state != TAILSCALE_STATE)
     key_kind, key_path = data.get('ssh-hostkey', 'openssh:/etc/test-hostkey').split(':', 1)
     conf = ['channel launch', 'channel fsadmin', 'channel services', 'channel fsready', 'channel netready',
             'channel netadmin', 'channel tray', 'channel trayview', *lines(selected, 'channels', values),
@@ -321,8 +332,11 @@ def init_conf(name, *, source_sha, fonts, features=(), inputs=(), values=None, s
             # What follows may want the network; without one it goes on, and says so.
             'wait netready 30000']
     if tailscale:
-        conf += ['check /bin/busybox 0 mkdir -p /disk/.tailscale', 'check /bin/busybox 0 chmod 700 /disk/.tailscale',
-                 'start /bin/busybox sh /etc/tailscale.sh']
+        # After the services, a system disk's `wait sysready` among them. tailscale.sh makes a system disk's folder
+        # itself, waiting for the disk; the data disk's is made here.
+        if state == TAILSCALE_STATE:
+            conf += [f'check /bin/busybox 0 mkdir -p {state}', f'check /bin/busybox 0 chmod 700 {state}']
+        conf += ['start /bin/busybox sh /etc/tailscale.sh']
     conf += lines(selected, 'late', values)
     conf += [
         joined('native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher',

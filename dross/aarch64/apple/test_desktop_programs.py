@@ -96,6 +96,22 @@ class DataDisk(unittest.TestCase):
             self.assertIn(word, words)
         self.assertNotIn('%label=DROSSDATA', words)
 
+class TailscaleState(unittest.TestCase):
+    def test_with_a_system_disk_the_state_is_there_and_needs_no_data_disk(self):
+        self.assertEqual(desktop.desktop_graph.tailscale_state('hallow', {'boot-update'}), '/system/tailscale')
+        lines = configure(boot_update=True, tailscale=True, read_only=True).splitlines()
+        start = lines.index('start /bin/busybox sh /etc/tailscale.sh')
+        self.assertLess(lines.index('wait sysready 60000'), start)
+        self.assertFalse(any('/disk/.tailscale' in line for line in lines))
+
+    def test_without_one_the_data_disk_keeps_it(self):
+        self.assertEqual(desktop.desktop_graph.tailscale_state('hallow'), '/disk/.tailscale')
+        self.assertEqual(desktop.desktop_graph.tailscale_state('aarch64'), '/disk/.tailscale')
+        lines = configure(writable_root='/home', tailscale=True).splitlines()
+        self.assertLess(lines.index('check /bin/busybox 0 chmod 700 /disk/.tailscale'),
+                        lines.index('start /bin/busybox sh /etc/tailscale.sh'))
+        self.assertNotIn('start /bin/busybox sh /etc/tailscale.sh', configure(tailscale=True, read_only=True).splitlines())
+
 class BootUpdate(unittest.TestCase):
     def test_boot_update_serves_only_its_two_internal_partitions_and_passes_init_checks(self):
         text = configure(boot_update=True)
