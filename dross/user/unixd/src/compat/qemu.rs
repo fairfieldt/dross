@@ -5,6 +5,24 @@ static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
     assert_eq!(POWER_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
 }
+/// Traffic from another machine: a connection a Linux program accepted (an SSH login), or bytes it read from one.
+/// powerd passes it to the watchdog, so a test session nobody can reach, or nobody has reached for 10 minutes,
+/// resets itself to the gate. The first is said at once, later ones at most once a minute; powerd sends no reply.
+static LAST_HERE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn remote_traffic() {
+    let now = dross_rt::sys::clock().max(1);
+    let last = LAST_HERE.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < 60_000_000_000 {
+        return;
+    }
+    if LAST_HERE.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let channel = POWER_REQUEST.load(Ordering::Acquire);
+    if channel != 0 {
+        let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
+    }
+}
 /// Asks powerd to end the session with a restart or power-off, as the launcher's menu does. On `ok`, init stops
 /// the applications, unmounts through this service (on another worker) and the platform resets; this call never
 /// returns. Without an answer within 2 s, the caller falls back to ending the run here.

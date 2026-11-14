@@ -117,7 +117,43 @@ fn main() {
     let mut completed_presents = 0u64;
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     let mut ready = b.handle("compositor-ready");
+    // Once no GPU comes back, the scene is composed on the CPU into the same scanout, and the desktop stays.
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+    let mut cpu_composing = false;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
+        if cpu_composing {
+            if !server.is_dirty() {
+                return Ok(());
+            }
+            let (canvas, damage) = server.render_damage();
+            let Some(output) = &mut scanout else {
+                display.present_damage(canvas, &damage);
+                return Ok(());
+            };
+            // The scanout holds the renderer's B8G8R8A8, the canvas's own word; each logical pixel is scale x scale.
+            let (at, bytes, pitch) = output.shared_memory();
+            let (width, scale, pitch) = (canvas.width() as usize, scale as usize, pitch as usize);
+            let pixels = canvas.pixels();
+            for rect in damage.iter().map(|rect| rect.intersect(canvas.bounds())) {
+                for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                    for x in rect.x as usize..rect.x as usize + rect.w as usize {
+                        let pixel = pixels[y * width + x];
+                        for row in y * scale..(y + 1) * scale {
+                            for column in x * scale..(x + 1) * scale {
+                                let index = row * pitch + column;
+                                if (index + 1) * 4 <= bytes as usize {
+                                    // SAFETY: within the scanout mapping this owner holds; nothing else writes it now.
+                                    unsafe { (at as *mut u32).add(index).write_volatile(pixel) };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            output.present_ready()?;
+            return Ok(());
+        }
         let result = turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
@@ -140,7 +176,7 @@ fn main() {
         #[cfg(not(all(target_os = "dross", target_arch = "aarch64", feature = "turnip")))]
         if result.is_err() {
             // The GPU went away, as when its owner restarts (apple-agxd RESTART.md): start again on a new device
-            // and draw everything, keeping every window. Without a GPU in time, the window server ends.
+            // and draw everything, keeping every window. Without a GPU in time, it composes on the CPU instead.
             eprintln!("windowd graphics: the GPU was lost; starting again");
             let deadline = Instant::now() + Duration::from_secs(10);
             let fresh = loop {
@@ -171,7 +207,15 @@ fn main() {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             };
-            let Some(fresh) = fresh else { return result };
+            let Some(fresh) = fresh else {
+                if clockwise {
+                    return result;
+                }
+                eprintln!("windowd graphics: no GPU; composing on the CPU");
+                cpu_composing = true;
+                server.damage_everything();
+                return Ok(());
+            };
             // The old device is lost; dropping it keeps whatever it may still name until the process ends.
             drop(core::mem::replace(&mut renderer, fresh));
             frame = Frame::new(logical_width, logical_height).map_err(|_| dross_rt::Error::NoResources)?;

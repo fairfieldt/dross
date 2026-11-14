@@ -2,6 +2,9 @@
 # Only devices and their services; the desktop itself is the graph's. Feature groups are aarch64/apple/desktop.py's
 # options; {NAME} is filled from them.
 arch = "aarch64"
+# Where ship.py --boot stages an OS image on the running machine (Unix path): the internal dross-data partition, so
+# updates need no data disk. Served by the boot-update feature's own fsd.
+boot-staging = "/system"
 
 # The GPU (the graph's gpu feature): apple-agxd owns the AGX, a service, so a new build replaces it on the running
 # machine (user/apple-agxd/RESTART.md); every client connects through its factory.
@@ -55,9 +58,10 @@ drivers = [
 rules = "power:power"
 tray-rules = "power:power"
 broker = "@poweradmin=admin/power"
-# The USB disk keeps the user's files, the programs folder and the Wi-Fi store under /dross-m2, where the images it
-# can still boot (the installed one, previous.bin) read them: fsd links the shared names to them. Nothing moves.
-fsd = "%partition=2{uuid} %link=/home:/dross-m2/home,/oscar:/dross-m2/oscar,/wifi:/dross-m2/wifi"
+# The data disk is the USB disk's partition labelled DROSSDATA, whatever its UUID, with the standard layout at its root
+# (desktop/APPS.md): a new or reformatted disk needs no new image. A test image may also pin its UUID; the one boot
+# that formats the disk (desktop.py --format-data-disk) names partition 2, as its old filesystem has no such label.
+fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
@@ -70,10 +74,10 @@ end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 channels = ["channel pmgrobserve", "channel pmgrready"]
 drivers = ["service apple-pmgr @hardware/apple-pmgr=hardware @pmgrobserve=observe @pmgrready=ready", "require pmgrready 5000 7265616479"]
 
-# Wi-Fi: pinctrl and the SMC's radio rail; apple-pcie-link brings up the BCM4387 and joins a network saved in fsd's
-# private `wifi` directory. netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
+# Wi-Fi: pinctrl and the SMC's radio rail; apple-pcie-link brings up the BCM4387 and joins a network saved in the
+# private `wifi` store on dross-data (system-disk's fsd), so Wi-Fi needs no data disk. netd's second link: wired is preferred, Wi-Fi carries traffic while wired is down.
 [features.wifi]
-requires = ["pmgr"]
+requires = ["pmgr", "system-disk"]
 channels = ["channel pinctrlreset", "channel pinctrlready", "channel pmgrwifi", "channel smcradio", "channel wifiethernet",
             "channel wifistore", "channel wifiadmin", "channel wifiui", "channel wifisuspend"]
 drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready",
@@ -82,7 +86,6 @@ drivers = ["service apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=
 services = ["service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardware @hardware/apple-pcie-dma=dma @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @/usr/lib/dross/firmware/wifi-4387.bin=firmware @wifiethernet=ethernet @wifistore=store @wifiadmin=services @wifisuspend=power-participant"]
 # power:power: the Wi-Fi owner reads the adapter state, power save off on AC and on on battery.
 broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
-fsd = "%wifi-root=/wifi"
 tray = "@wifiui=wifi"
 add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
 
@@ -168,21 +171,41 @@ late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple
 [features.camera-test]
 late = ["native apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration {camera_test}"]
 
-# The internal SSD's FAT boot partition (DROSSBOOT): apple-ans serves only it, by GUID, to boot-update, which installs
-# an image ship.py --boot staged, keeping the current one as previous.bin. Nothing staged: it only reads and reports.
+# The machine's own state, on the internal SSD: apple-ans serves the dross-data partition (by GUID, writable, never
+# macOS's) to a second fsd, which makes its ext4 filesystem on first use (%format=1, refused if anything else is
+# there) and serves it at /system. What keeps the machine reachable and updatable lives here, not on the user's data
+# disk: OS update staging (boot-update) and Wi-Fi's saved networks (a private `wifi` store, registered on
+# admin/system; %private-only=1 registers nothing else). The wait is bounded and not required: a first start formats
+# 64 GiB, and the desktop goes on without it.
+[features.system-disk]
+# tailscaled's node keys too (/var/lib/tailscale leads here), so the tailnet needs no data disk.
+tailscale-state = "/system/tailscale"
+channels = ["channel sysdisk", "channel sysfiles", "channel sysready", "channel sysadmin", "mount sysroot /system"]
+broker = "@sysadmin=admin/system"
+drivers = [
+    "service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @sysdisk=block %partition=25F00017-230B-4A7B-8726-AF814DDFAA01 %writable=1",
+]
+# After the user's fsd and SSH, before the services that read it (the Wi-Fi owner's saved networks).
+services = [
+    "native fsd @+sysdisk=block @sysroot=service @sysfiles=files @sysready=ready @sysadmin=services %writable=1 %format=1 %uuid=70bccb5d-3c54-44cf-b96e-ce82d70d6244 %format-label=DROSSSYSTEM %private-only=1 %wifi-root=/wifi %epoch=$boot-epoch",
+    "wait sysready 60000",
+]
+
+# OS updates: apple-ans also serves the FAT boot partition (DROSSBOOT) to boot-update, which holds the boot image
+# slots. ship.py --boot stages an image in /system/.dross-boot/update; boot-update installs it, keeping the current one
+# as previous.bin. None of this needs the USB data disk. Nothing staged: boot-update only reads and reports.
 [features.boot-update]
-channels = ["channel bootslots", "channel bootview", "channel trialok", "channel trialbooted"]
-broker = "@bootview=view/bootupdate %rules/bootupdate=files:files"
-late = ["service apple-ans @resource/apple-ans-coprocessor=coprocessor %coprocessor-base=$apple-ans-coprocessor-base %coprocessor-size=$apple-ans-coprocessor-size @resource/apple-ans-nvme=nvme %nvme-base=$apple-ans-nvme-base %nvme-size=$apple-ans-nvme-size @resource/apple-ans-sart=sart %sart-base=$apple-ans-sart-base %sart-size=$apple-ans-sart-size @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset @bootslots=block %partition=8BA673CE-7483-40A4-B417-94081283AA78 %writable=1"]
+requires = ["system-disk"]
+channels = ["channel bootslots", "channel trialok", "channel trialbooted"]
 after-session = [
-    "service boot-update @+bootslots=block @bootview=view %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
+    "service boot-update @+bootslots=block @+sysfiles=files %command=apply %slot=$dross-boot-slot @trialok=watchdog @trialbooted=booted",
     # Booted OK, only if every line before passed (the disk among them) and the launcher and SSH are up: boot-update
     # then confirms a trial image. A boot without its disk stays reachable, and the next start rolls back.
     "check /bin/busybox 0 sh /etc/booted-ok.sh",
     "send trialbooted ok",
 ]
 # On a trial start, apple-watchdog feeds the timer stage 1 armed until boot-update confirms, giving up after 180 s.
-add = { apple-watchdog = "%slot=$dross-boot-slot @trialok=trial" }
+add = { apple-watchdog = "%slot=$dross-boot-slot @trialok=trial", apple-ans = "@bootslots=block2 %partition2=8BA673CE-7483-40A4-B417-94081283AA78 %writable2=1" }
 
 # One client with camera authority and one view without: streams, then checks the camera went off. It checks only
 # when shipped (%run-from-start=2): ship.py --restart camera-check runs it on the running machine.

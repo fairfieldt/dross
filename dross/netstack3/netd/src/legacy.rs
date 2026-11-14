@@ -6,7 +6,7 @@ use dross_rt::{
     owned::{Channel, Message},
     sys,
 };
-use oscar_netstack3_engine::{Endpoint, Error as NetError, Family, IpEndpoint, Shutdown};
+use oscar_netstack3_engine::{Endpoint, Error as NetError, Family, IpEndpoint, Shutdown, TcpInfo};
 const MAX_IO: usize = 60 * 1024;
 pub fn errno(error: NetError) -> i64 {
     match error {
@@ -40,6 +40,28 @@ fn sockaddr(e: Endpoint) -> [u8; 16] {
     b[0] = 2;
     b[2..4].copy_from_slice(&e.port.to_be_bytes());
     b[4..8].copy_from_slice(&e.address);
+    b
+}
+/// Opcode 18's reply body, little endian; ONET.md has the layout.
+const TCP_INFO_BYTES: usize = 56;
+fn tcp_info_record(info: &TcpInfo) -> [u8; TCP_INFO_BYTES] {
+    let mut b = [0; TCP_INFO_BYTES];
+    b[0] = info.state;
+    b[1] = info.ca_state;
+    for (at, value) in [
+        (4, info.rto_us),
+        (8, info.rtt_us),
+        (12, info.rttvar_us),
+        (16, info.snd_mss),
+        (20, info.rcv_mss),
+        (24, info.snd_cwnd),
+        (28, info.snd_ssthresh),
+    ] {
+        b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (at, value) in [(32, info.retransmits), (40, info.segs_out), (48, info.segs_in)] {
+        b[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
     b
 }
 fn output(value: u64, body: &[u8]) -> Result<Message, Error> {
@@ -467,6 +489,22 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     .engine
                     .tcp_option(c.socket, u32::from_le_bytes(arg.try_into().unwrap()))?;
                 scalar.bytes_mut()[..8].copy_from_slice(&u64::from(value).to_le_bytes());
+            }
+            // TCP info: the record ONET.md lays out.
+            18 => {
+                if !arg.is_empty() {
+                    return Err(NetError::Invalid);
+                }
+                if !matches!(
+                    c.role,
+                    Role::Legacy(Phase::New | Phase::Listen | Phase::Stream)
+                ) {
+                    return Err(NetError::Unsupported);
+                }
+                let record = tcp_info_record(&d.engine.tcp_info(c.socket)?);
+                return Ok(Some(
+                    output(0, &record).map_err(|_| NetError::NoResources)?,
+                ));
             }
             14 => {
                 if !arg.is_empty() {

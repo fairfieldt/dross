@@ -45,7 +45,7 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
                         vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None, vulkan_driver=False,
                         wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False, camera=False,
                         camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
-                        writable_root=None):
+                        writable_root=None, format_replace=None):
     """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml)."""
     soak = wifi_check == 'soak'
     separate = wifi and wifi_netd == 'separate'
@@ -59,7 +59,11 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
         ('camera-check', camera_check is not None), ('boot-update', boot_update), ('tailscale', tailscale)] if on}
     values = {'ip': address.ip, 'prefix': address.network.prefixlen, 'dns': dns,
-              'uuid': f' %uuid={filesystem_uuid}' if filesystem_uuid else '',
+              # The data disk by its label, or, for --format-data-disk, partition 2: this one boot makes a new filesystem
+              # there (fsd's %format, over the one named by %replace), and fsd's %label would refuse the old one, which
+              # has no DROSSDATA label. The same image's next boot finds its own filesystem there and formats nothing.
+              'data_disk': (f'%partition=2 %format=1 %replace={format_replace}' if format_replace else '%label=DROSSDATA')
+                           + (f' %uuid={filesystem_uuid}' if filesystem_uuid else ''),
               # The soak's HTTPS leaves by Wi-Fi: wired keeps its subnet (SSH, logs) but no default route.
               'via': '' if soak else f' %gateway={gateway}', 'wifi_check': wifi_check,
               'soak_minutes': f' %minutes={soak_minutes}' if soak else '',
@@ -85,9 +89,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
-                  boot_update=False, source_sha=None, read_only=False):
+                  boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
-    the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it."""
+    the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
+    features it chose are added to `chosen_out`, if given."""
     if (windowd_gpu or vkcheck or quake) and not agx:
         raise ValueError('--windowd-gpu, --vkcheck and --quake need the AGX owner')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
@@ -99,7 +104,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
                                          wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
                                          quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
-                                         camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root)
+                                         camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
+                                         format_replace)
+    if chosen_out is not None:
+        chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
     return desktop_graph.init_conf('hallow', source_sha=sha, fonts=desktop_graph.fonts()[1], features=chosen, packs=True,
                                    inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
@@ -115,8 +123,8 @@ def main():
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--dns', type=ipaddress.IPv4Address)
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
-    parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='required ext4 identity on USB partition 2')
-    parser.add_argument('--writable-files-root', help='existing app directory within the external filesystem; requires --filesystem-uuid')
+    parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
+    parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
     parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
@@ -165,6 +173,10 @@ def main():
     parser.add_argument('--mic-check', nargs='?', const=2000, type=int, metavar='MS',
                         help='with the microphone service: measure the internal microphones for MS ms (default 2000, at most '
                              '5000), directly and through the service; logs levels and a spectrum, keeps no audio')
+    parser.add_argument('--format-data-disk', type=uuid.UUID, metavar='OLD_UUID',
+                        help='this boot makes a new filesystem on the USB data disk with --filesystem-uuid, over the one '
+                             'ext4 filesystem whose UUID is OLD_UUID (fsd %%replace; it checks and logs what it overwrites); '
+                             'for a data disk its owner has given up. Needs --writable-files-root')
     parser.add_argument('--read-only-disk', action='store_true',
                         help='mount the USB data disk read-only and write nothing to it (no logd, no links, no Tailscale '
                              'state, no shipped programs): for a disk that must not change until it is understood')
@@ -199,13 +211,13 @@ def main():
         parser.error('--camera-test replaces --camera; --camera-check needs --camera.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
-    if args.tailscale and args.writable_files_root is None:
-        parser.error('--tailscale keeps the node\'s identity on the writable files root: add --writable-files-root.')
     if args.writable_files_root is not None:
         parts = args.writable_files_root.split('/')[1:]
-        if (not args.filesystem_uuid or not args.writable_files_root.startswith('/') or not parts
+        if (not args.writable_files_root.startswith('/') or not parts
                 or any(not re.fullmatch(r'[A-Za-z0-9._-]+', part) or part in {'.', '..'} for part in parts)):
-            parser.error('Writable storage needs --filesystem-uuid and an absolute directory below the filesystem root.')
+            parser.error('Writable storage needs an absolute directory below the filesystem root.')
+    if args.format_data_disk and (args.writable_files_root is None or args.read_only_disk or not args.filesystem_uuid):
+        parser.error('--format-data-disk writes the disk: it needs --writable-files-root, the new --filesystem-uuid and no --read-only-disk.')
     if hashlib.sha256(args.firmware.read_bytes()).hexdigest() != FIRMWARE_SHA256:
         parser.error('Firmware differs from the validated J413 13.5 cohort.')
     manifest = json.loads((inputs / 'manifest.json').read_text())
@@ -231,6 +243,11 @@ def main():
             # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
             if struct.unpack_from('<H', payload, 16)[0] == 2:
                 payload = compact(payload)
+        elif name == desktop_graph.PROGRAMS_PACK:
+            # The launcher's programs come packed from the AArch64 build: compact each executable in it as above.
+            payload = desktop_graph.pack({program: compact(body) if body[:6] == b'\x7fELF\x02\x01'
+                                          and struct.unpack_from('<HH', body, 16) == (2, 183) else body
+                                          for program, body in desktop_graph.unpack(payload).items()})
         target = directory / name
         target.write_bytes(payload)
         modules[name] = target
@@ -280,6 +297,25 @@ def main():
                        cwd=ROOT, check=True)
         services.append('boot-update')
     mic = args.mic or args.mic_check is not None
+    # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
+    # writable data disk must.
+    options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
+                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid, agx=args.agx,
+                   browser_url=args.browser_url, wifi=args.wifi, wifi_check=args.wifi_check, dcp=args.dcp,
+                   windowd_gpu=bool(args.windowd_gpu), screenshot_port=args.screenshot_port, audio=bool(args.audio),
+                   vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
+                   mic_restart=args.mic_restart_check, quake=bool(args.quake), quake_demo=args.quake_demo,
+                   vulkan_driver=bool(args.vulkan_driver), wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
+                   lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, camera=args.camera,
+                   camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
+                   boot_update=args.boot_update, read_only=args.read_only_disk,
+                   format_replace=str(args.format_data_disk) if args.format_data_disk else None)
+    chosen = set()
+    base_conf = (inputs / 'init.conf').read_text()
+    configuration(base_conf, chosen_out=chosen, **options)
+    tailscale_state = desktop_graph.tailscale_state('hallow', chosen)
+    if args.tailscale and tailscale_state == desktop_graph.TAILSCALE_STATE and (args.writable_files_root is None or args.read_only_disk):
+        parser.error('--tailscale keeps the node\'s identity on the data disk here: add --writable-files-root, or a system disk (--wifi or --boot-update).')
     if mic:
         subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
                         '--config', 'profile.release.debug=0', '-p', 'apple-aop', '--features', 'native', '--bins'],
@@ -351,11 +387,15 @@ def main():
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
         for member in old:
-            if member.name.removeprefix('./') != 'etc/dross-platform':
+            if member.name.removeprefix('./') not in ('etc/dross-platform', 'var/lib/tailscale'):
                 new.addfile(member, old.extractfile(member) if member.isfile() else None)
         entry = tarfile.TarInfo('etc/dross-platform')
         entry.mode, entry.size = 0o644, len(identity)
         new.addfile(entry, io.BytesIO(identity))
+        # Where tailscaled keeps the node's keys on this image (desktop_graph.tailscale_state).
+        entry = tarfile.TarInfo('var/lib/tailscale')
+        entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, tailscale_state, 0o777
+        new.addfile(entry)
     modules['rootfs.tar'].write_bytes(root.getvalue())
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         for name, path in tools.items():
@@ -376,16 +416,7 @@ def main():
             entry.mode, entry.size = 0o444, len(camera_calibration)
             archive.addfile(entry, io.BytesIO(camera_calibration))
     conf = out / 'init.conf'
-    conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
-                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url,
-                                  args.wifi, args.wifi_check, args.dcp, bool(args.windowd_gpu), args.screenshot_port,
-                                  audio=bool(args.audio), vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check, mic_restart=args.mic_restart_check,
-                                  quake=bool(args.quake), quake_demo=args.quake_demo, vulkan_driver=bool(args.vulkan_driver),
-                                  wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
-                                  lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale,
-                                  camera=args.camera, camera_test=args.camera_test, camera_check=args.camera_check,
-                                  camera_settings=args.camera_settings, boot_update=args.boot_update, source_sha=manifest['source_sha'],
-                                  read_only=args.read_only_disk))
+    conf.write_text(configuration(base_conf, source_sha=manifest['source_sha'], **options))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # The launcher's programs (this image's own among them) and fonts as two packs, in place of a module each.
     packed = desktop_graph.launcher_packs('hallow', modules, inputs_given)
@@ -408,9 +439,11 @@ def main():
     provenance = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
-        'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
+        'application_source': manifest['source_sha'], 'board': 'apple,j413',
+        'usb_label': None if args.format_data_disk else 'DROSSDATA', 'usb_partition': 2 if args.format_data_disk else None,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
+        'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
         'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
         'camera_calibration': camera_record,

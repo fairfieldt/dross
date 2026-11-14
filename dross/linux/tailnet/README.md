@@ -33,8 +33,10 @@ earlier column is the 5 passing runs before the fixes, the proxy column one prox
 | SSH download, Mbit/s | 45.1 (12.4-55.2) | 43.8 (32.9-53.4) | 54.8 |
 | curl of 1 MiB over HTTPS, ms | 223 (203-557) | 232 (216-382) | |
 
-SSH upload (into Dross) fell to about 7 Mbit/s in 8 of the 12, and did so already with the unixd fix alone
-(`readiness-lock-fix/`); why isn't known.
+SSH upload (into Dross) was about 7 Mbit/s in 8 of the 12 because the peer's SSH test ran alongside the client's own
+bulk transfers, not because of either fix: 5 runs with the unixd fix reverted gave 7.2 to 36.6 the same way. The client
+now waits for the SSH test before its own transfers; alone, SSH upload is 24.6 to 30.8 Mbit/s with the unixd fix
+reverted and 22.4 to 30.2 with it, 4 alternating runs each (`results/net-tun-unixd/ssh-upload-ab/`).
 
 Before the fixes, 2 of 7 runs (run 4 and the third repeat) stopped about 10 s into a bulk transfer and stayed down until
 tailscaled restarted. Instrumented runs (`results/net-tun-unixd/diag/`) found two causes, both fixed since:

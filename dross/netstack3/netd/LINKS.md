@@ -36,7 +36,7 @@ length, 2 reserved zero bytes, 16 address bytes (IPv4 in the first four).
 | 5, add route | name, destination address (prefix length significant), `u32` metric | 0; only ONET 4 links |
 | 6, delete route | name, destination address | 0; ESRCH if absent |
 | 7, set link | name, `u32` up (0 or 1), `u32` MTU or 0 | 0; only ONET 4 links; an MTU other than the link's is EINVAL |
-| 8, DNS for domains | name, server address, `u32` count, then count NUL-terminated domain suffixes | 0; replaces what that link set before; count 0 clears it |
+| 8, DNS for domains | name, server address, `u32` count, then count NUL-terminated domain suffixes (`.`, the root, is every name) | 0; replaces what that link set before; count 0 clears it |
 
 Index 1 is loopback and 2 the first external link, as unixd's dumps already say, 3 the second external link, and
 ONET 4 links 4 to 7.
@@ -47,6 +47,10 @@ offer, and tailscaled runs without it when rtnetlink's rule requests fail.
 
 The resolver sends a name to a link's DNS server when the name is one of that link's domain suffixes or below one,
 and otherwise to the default link's as before. tailscaled's MagicDNS server is 100.100.100.100, which its link routes.
+unixd gives the first name server in `/etc/resolv.conf` every name (`.`), as the C library asks it first: tailscaled
+names MagicDNS alone there when the tailnet also has split DNS routes (`tdf.sh` to a tailnet server), which a search
+list can't express, and MagicDNS forwards the rest upstream. A later server routed through a link gets the search
+domains.
 
 ## rtnetlink in unixd
 

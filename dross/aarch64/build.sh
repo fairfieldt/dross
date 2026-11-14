@@ -5,7 +5,7 @@ program=${1:-rv-smoke}
 # A kernel to boot from a module bundle, with the native programs its init.conf starts.
 if [ "$program" = virtio ]; then
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
-        -p init -p dross-unixd -p fsd --bin init --bin unixd --bin fsd
+        -p init -p dross-unixd -p fsd --bin init --bin unixd --bin fsd --bin block-relay
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p virtiod --features native --bin virtiod
     cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \

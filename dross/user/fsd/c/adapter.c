@@ -412,11 +412,13 @@ static int check_superblock(const struct ext4_sblock *sb,int readonly,int replay
 #include <ext4_mkfs.h>
 /* Makes a new journaled ext4 filesystem on an empty dross partition, with lwext4's own mkfs, which writes every
  * metadata block itself, so what the partition held before can't be read as metadata. Refuses a device that holds
- * an ext4, APFS or HFS+ filesystem: formatting is only ever for a new, unused partition. */
-int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]) {
+ * an ext4, APFS or HFS+ filesystem: formatting is only for a new, unused partition, or (with `replace`) over the one
+ * ext4 filesystem the caller was named. */
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16],int replace) {
     if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1)) || blocks*(uint64_t)block_size<(64u<<20))return EINVAL;
     unsigned char head[4096];int e=fsd_blocks(0,0,sizeof(head)/block_size,head);if(e)return e;
-    if(head[1024+56]==0x53 && head[1024+57]==0xef)return EEXIST;          /* ext2/3/4 */
+    /* `replace`: the caller checked the ext4 filesystem here is the one it was told to replace (fsd's %replace). */
+    if(!replace && head[1024+56]==0x53 && head[1024+57]==0xef)return EEXIST;          /* ext2/3/4 */
     if(!memcmp(head+32,"NXSB",4) || !memcmp(head+32,"APSB",4))return EEXIST; /* APFS container or volume */
     if((head[1024]=='H' && (head[1025]=='+' || head[1025]=='X')))return EEXIST; /* HFS+ */
     io_error=0;device_readonly=0;

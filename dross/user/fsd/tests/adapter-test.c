@@ -134,13 +134,13 @@ static void run_insert_fails(void){
     puts("extent insert failed after a run: every block back");
 }
 uint32_t oscar_replayed_blocks(void);
-int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]);
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16],int replace);
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
     /* A new dross partition: lwext4's mkfs over whatever was there, then an ordinary writable session. */
     if(!strcmp(argv[2],"format")){
         static const uint8_t uuid[16]={0x54,0x27,0xc8,0x68,0x97,0xce,0x40,0xd8,0x8a,0xda,0x0c,0xab,0x94,0xb3,0x57,0x36};
-        ok(oscar_format(512,st.st_size/512,"dross-data",uuid));
+        ok(oscar_format(512,st.st_size/512,"dross-data",uuid,0));
         printf("format requests: %ld writes (%ld KiB, largest %ld KiB), %ld reads (%ld KiB), %ld flushes\n",requests[1],sectors[1]/2,largest[1]/2,requests[0],sectors[0]/2,flushes);
         ok(oscar_mount(512,st.st_size/512,0));
         size_t n;ok(oscar_create("/home",0040755,0,0));ok(oscar_create("/home/note",0100644,0,0));
@@ -149,7 +149,15 @@ int main(int argc,char **argv){
     }
     if(!strcmp(argv[2],"format-refuse")){
         static const uint8_t uuid[16]={1};
-        assert(oscar_format(512,st.st_size/512,"dross-data",uuid)==EEXIST);puts("format: existing filesystem refused");return 0;
+        assert(oscar_format(512,st.st_size/512,"dross-data",uuid,0)==EEXIST);puts("format: existing filesystem refused");return 0;
+    }
+    /* fsd's %replace: the caller named this filesystem, so mkfs goes over it, and the new one mounts empty. */
+    if(!strcmp(argv[2],"format-replace")){
+        static const uint8_t uuid[16]={0x1f,0xe5,0x68,0xc6,0xa6,0x7c,0x41,0xf2,0xb5,0x72,0xc2,0x0e,0x9a,0x12,0xf5,0x82};
+        ok(oscar_format(512,st.st_size/512,"dross-data",uuid,1));
+        ok(oscar_mount(512,st.st_size/512,1));
+        struct oscar_stat gone;assert(oscar_stat("/home/note",&gone)==ENOENT);
+        ok(oscar_unmount());puts("format: replaced, and the new filesystem is empty");return 0;
     }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"readonly-orphans") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
