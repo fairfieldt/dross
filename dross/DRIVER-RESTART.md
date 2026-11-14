@@ -119,6 +119,15 @@ Grants pass to the next run as duplicates of the handles init kept. For that to 
 
 ### 4. Clients reconnect
 
+- **A run is never mistaken for the last one.** Init numbers a service's runs from 1 (`service-start`) and never
+  reuses a number within a boot. Anything a provider hands its clients with a generation or epoch (a disk, a DMA
+  or shared-memory window, a session) carries one made with `Service::generation(local)`, the run number above
+  the provider's own count, so a restarted provider can never repeat a number its client already holds. A client
+  that sees the generation change remounts or maps again and drops what it cached; it never keeps using a window
+  from the old run. A provider that hands its window over to the next run (as apple-usbd's disk window now is)
+  still reports the new run's generation. This is the gap that wrote zeros to hallow's data disk in run 252: a
+  restarted apple-usbd counted its disk generation from 1 again, so fsd kept writing into the dead run's window.
+
 - **Channels init wired** (`@x=channel`) stay open across a restart, because init holds the original end. The
   peer sees no disconnect. Protocols must therefore let a new run reset its peer: the provider sends a reset
   (its `service-start` or an equivalent) first on each start, and the client drops state tied to the old run
