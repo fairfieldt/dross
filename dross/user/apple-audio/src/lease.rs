@@ -519,12 +519,9 @@ impl Owner {
                 Err(()) => ready = false,
             }
         }
-        // The headphone codec shares I2C3 with two amplifiers: its reset released and
-        // tip sense on, first. If it doesn't answer, the controller starts afresh for them.
-        let mut jack = ready && self.jack_view.is_some() && self.jack_probe(1);
-        if ready && self.jack_view.is_some() && !jack {
-            ready = pins.validate(Bus::I2c3).map_err(|_| ()).and_then(|p| self.controllers[1].initialize(p).map_err(|_| ())).is_ok();
-        }
+        // The headphone codec comes up later, once the lease is protected: the
+        // window's 246 ms has no room for it before the first renewal.
+        let mut jack = false;
         let mut tip = None;
         for &(bus, address) in &AMPS {
             if !ready {
@@ -807,8 +804,20 @@ impl Owner {
                         continue;
                     }
                 }
+                // The headphone codec shares I2C3 with two amplifiers: after this period's
+                // renewal, its reset released, ID and tip sense. If it doesn't answer, the
+                // controller restarts for the amplifiers before the next period.
+                if k == 12 && self.jack_view.is_some() {
+                    jack = self.jack_probe(1);
+                    if !jack {
+                        let fresh = self.pin_snapshot().ok().and_then(|p| p.validate(Bus::I2c3).ok());
+                        if fresh.and_then(|p| self.controllers[1].initialize(p).ok()).is_none() {
+                            say("I2C3 could not restart after the headphone codec");
+                        }
+                    }
+                }
                 // Plug state about once a second, after this period's renewal.
-                if jack && k % 12 == 0 {
+                if jack && k % 12 == 0 && k > 12 {
                     match self.controllers[1].read_byte16(crate::jack::ADDRESS, crate::jack::TSRS_PLUG_STATUS) {
                         Ok(v) => {
                             let now_tip = crate::jack::tip(v);
