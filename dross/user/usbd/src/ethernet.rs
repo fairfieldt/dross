@@ -1,7 +1,5 @@
-//! USB CDC-ECM to the OETH capability protocol. Up to `DEPTH` RX and TX transfers in flight, each in its
-//! own slot of one buffer, as Linux's usbnet keeps several URBs queued: with one, every frame waited for a
-//! complete wake-and-requeue round trip, and the adapter dropped what arrived meanwhile.
-//! All DMA backing stays owned until the controller/driver's teardown.
+//! USB CDC-ECM to the OETH capability protocol. One bounded in-flight RX/TX transfer;
+//! all DMA backing stays owned until the controller/driver's teardown.
 use super::{
     DmaBuffer, Handle, Path, Ring, TRB_CONFIGURE_EP, TRB_NORMAL, Trb, Xhci, code, println, sys,
 };
@@ -11,20 +9,11 @@ use oscar_ethernet::{Info, Link, MAX_PACKET, Packet, decode, encode};
 use crate::ecm::{self, Config};
 use crate::ecm_pm::{self, Host, Target};
 
-/// Transfers kept in flight on the data endpoints.
-const DEPTH: usize = 16;
-/// One frame's slot in a pipe's buffer.
-const SLOT: usize = 2048;
-
 struct Pipe {
     ring: Ring,
     dci: u8,
-    /// `depth` slots of `SLOT` bytes (one for the notification pipe).
     buffer: DmaBuffer,
-    depth: usize,
-    /// Each queued transfer's completing TRB and buffer slot, oldest first: an endpoint completes in order.
-    active: VecDeque<(u64, usize)>,
-    next: usize,
+    active: Option<u64>,
 }
 
 pub(crate) struct Network {
@@ -47,7 +36,7 @@ pub(crate) struct Network {
 }
 
 /// Five-second traffic counters and the longest pause between services, logged while there
-/// is traffic or a stall.
+/// is traffic or a stall. One RX transfer is in flight at a time, so a pause is a receive stall.
 #[derive(Default)]
 struct Stats {
     since: u64,
@@ -115,22 +104,14 @@ impl Host for EndpointHost<'_> {
 }
 
 impl Pipe {
-    fn new(ring: Ring, dci: u8, buffer: DmaBuffer, depth: usize) -> Self {
-        Self { ring, dci, buffer, depth, active: VecDeque::new(), next: 0 }
-    }
-    fn full(&self) -> bool {
-        self.active.len() >= self.depth
-    }
-    /// The next free slot, which the caller fills and then submits with `submitted`.
-    fn take_slot(&mut self) -> (usize, u64) {
-        let index = self.next;
-        self.next = (self.next + 1) % self.depth;
-        (index, self.buffer.iova + (index * SLOT) as u64)
-    }
     fn queue(&mut self, x: &Xhci, slot: u8, len: u32) {
-        let (index, iova) = self.take_slot();
-        let addr = self.ring.push([iova as u32, (iova >> 32) as u32, len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2]);
-        self.active.push_back((addr, index));
+        let addr = self.ring.push([
+            self.buffer.iova as u32,
+            (self.buffer.iova >> 32) as u32,
+            len,
+            TRB_NORMAL << 10 | 1 << 5 | 1 << 2,
+        ]);
+        self.active = Some(addr);
         x.doorbell(slot, self.dci);
     }
 }
@@ -256,9 +237,24 @@ impl Xhci {
             slot,
             config: c,
             channel,
-            rx: Pipe::new(inp.0, inp.1, self.space.alloc(DEPTH * SLOT).unwrap(), DEPTH),
-            tx: Pipe::new(out.0, out.1, self.space.alloc(DEPTH * SLOT).unwrap(), DEPTH),
-            notify: Pipe::new(notify_ring, notify_dci, self.space.alloc(1024).unwrap(), 1),
+            rx: Pipe {
+                ring: inp.0,
+                dci: inp.1,
+                buffer: self.space.alloc(2048).unwrap(),
+                active: None,
+            },
+            tx: Pipe {
+                ring: out.0,
+                dci: out.1,
+                buffer: self.space.alloc(2048).unwrap(),
+                active: None,
+            },
+            notify: Pipe {
+                ring: notify_ring,
+                dci: notify_dci,
+                buffer: self.space.alloc(1024).unwrap(),
+                active: None,
+            },
             received: VecDeque::new(),
             sending: VecDeque::new(),
             link: Link { up: false, mbps: 0 },
@@ -288,7 +284,7 @@ impl Xhci {
         n.poll(self);
         self.network = Some(n);
         println!(
-            "CDC-ECM slot {slot}: MAC {:02x?}, configuration {}, route {:#x}, speed {speed}",
+            "CDC-ECM slot {slot}: MAC {:02x?}, configuration {}, route {:#x}",
             mac, c.value, path.route
         );
         true
@@ -379,10 +375,10 @@ impl Network {
         if !self.alive {
             return Err(Error::PeerClosed);
         }
-        let canceled_tx = self.tx.active.len();
-        self.rx.active.clear();
-        self.tx.active.clear();
-        self.notify.active.clear();
+        let canceled_tx = self.tx.active.is_some();
+        self.rx.active = None;
+        self.tx.active = None;
+        self.notify.active = None;
         self.quiesced = true;
         for target in targets {
             println!(
@@ -424,8 +420,8 @@ impl Network {
             return Err(Error::PeerClosed);
         }
         println!(
-            "CDC-ECM PM slot {}: fresh RX {} notify {} TX {}, original network channel retained",
-            self.slot, self.rx.active.len(), self.notify.active.len(), self.tx.active.len()
+            "CDC-ECM PM slot {}: fresh RX {:?} notify {:?} TX {:?}, original network channel retained",
+            self.slot, self.rx.active, self.notify.active, self.tx.active
         );
         Ok(())
     }
@@ -463,19 +459,20 @@ impl Network {
             );
             return true;
         }
-        if p.active.front().map(|&(addr, _)| addr) != Some(at) {
+        if p.active != Some(at) {
             if !matches!(code(ev), 1 | 13) {
                 println!(
                     "CDC-ECM slot {} ep{dci}: stale code{} state{state} event{at:#x} active{:?} dequeue{dequeue:#x} paused{}",
                     self.slot,
                     code(ev),
-                    p.active.front(),
+                    p.active,
                     self.paused
                 );
             }
             return true;
         }
-        let (active, index) = p.active.pop_front().map_or((None, 0), |(addr, index)| (Some(addr), index));
+        let active = p.active;
+        p.active = None;
         if !matches!(code(ev), 1 | 13) {
             println!(
                 "CDC-ECM slot {} ep{dci}: transfer failed code{} state{state} event{at:#x} active{active:?} dequeue{dequeue:#x} paused{}",
@@ -490,7 +487,7 @@ impl Network {
             return true;
         }
         if dci == self.rx.dci {
-            if let Some(len) = SLOT.checked_sub((ev[2] & 0xff_ffff) as usize) {
+            if let Some(len) = 2048usize.checked_sub((ev[2] & 0xff_ffff) as usize) {
                 if !(14..=1514).contains(&len) {
                     self.stats.dropped_length += 1;
                 } else if self.received.len() >= 32 {
@@ -506,7 +503,7 @@ impl Network {
                         self.resumed_rx = false;
                     }
                     self.received
-                        .push_back(encode(Packet::Frame(&self.rx.buffer.slice()[index * SLOT..][..len])).unwrap());
+                        .push_back(encode(Packet::Frame(&self.rx.buffer.slice()[..len])).unwrap());
                 }
             }
         } else if dci == self.notify.dci {
@@ -517,7 +514,7 @@ impl Network {
                 self.fail();
                 return true;
             };
-            let b = &self.notify.buffer.slice()[index * SLOT..][..got];
+            let b = &self.notify.buffer.slice()[..got];
             let interface = b
                 .get(4..6)
                 .map(|b| u16::from_le_bytes(b.try_into().unwrap()));
@@ -601,21 +598,18 @@ impl Network {
                 }
             }
         }
-        // Every queued receive can complete into `received`, which holds 32 frames for netd.
-        while !self.rx.full() && self.received.len() + self.rx.active.len() < 32 {
-            self.rx.queue(x, self.slot, SLOT as u32);
+        if self.rx.active.is_none() && self.received.len() < 32 {
+            self.rx.queue(x, self.slot, 2048);
         }
-        if self.notify.active.is_empty() && self.received.len() < 32 {
+        if self.notify.active.is_none() && self.received.len() < 32 {
             self.notify
                 .queue(x, self.slot, (self.config.notify.mps as u32).max(16));
         }
-        let mut sent = false;
-        while !self.tx.full() {
-            let Some(mut frame) = self.sending.pop_front() else { break };
-            {
+        if self.tx.active.is_none() {
+            if let Some(mut frame) = self.sending.pop_front() {
                 frame.resize(frame.len().max(60), 0);
-                let (index, iova) = self.tx.take_slot();
-                self.tx.buffer.slice()[index * SLOT..][..frame.len()].copy_from_slice(&frame);
+                self.tx.buffer.slice()[..frame.len()].copy_from_slice(&frame);
+                let iova = self.tx.buffer.iova;
                 let zlp = frame.len().is_multiple_of(self.config.output.mps as usize);
                 // A zero-length packet is its own TD. Chaining it into the data TD does not send a ZLP.
                 let at = self.tx.ring.push([
@@ -624,13 +618,15 @@ impl Network {
                     frame.len() as u32,
                     TRB_NORMAL << 10 | if zlp { 0 } else { 1 << 5 },
                 ]);
-                let done = if zlp { self.tx.ring.push([0, 0, 0, TRB_NORMAL << 10 | 1 << 5]) } else { at };
-                self.tx.active.push_back((done, index));
+                self.tx.active = Some(if zlp {
+                    self.tx.ring.push([0, 0, 0, TRB_NORMAL << 10 | 1 << 5])
+                } else {
+                    at
+                });
+                x.doorbell(self.slot, self.tx.dci);
                 self.stats.tx += 1;
-                sent = true;
             }
         }
-        if sent { x.doorbell(self.slot, self.tx.dci); }
     }
 
     fn report(&mut self, now: u64) {
