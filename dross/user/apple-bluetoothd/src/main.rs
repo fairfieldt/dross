@@ -256,6 +256,7 @@ fn place_bar(config: u64, offset: u64, bus: u32, limit: u64) -> Result<u64, Erro
 /// Diagnostic (`%diag-msi=1`): one MSI vector, as Linux allocates before its first BAR2 read. Data 1:
 /// the port's second vector (AIC 794); nothing binds it, and the firmware raises it only once booted.
 static DIAG_MSI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DIAG_NO_FLR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn enable_msi(config: u64) {
     let mut at = io::read32(config + 0x34) & 0xfc;
@@ -299,7 +300,9 @@ fn configure(config: u64) -> Result<(), Error> {
         at = (io::read32(config + at as u64) >> 8) & 0xfc;
         hops += 1;
     }
-    let flr = at != 0 && hops < 48 && io::read32(config + at as u64 + 4) & (1 << 28) != 0;
+    // Diagnostic (`%diag-no-flr=1`): leave the function as the cold link left it.
+    let flr = at != 0 && hops < 48 && io::read32(config + at as u64 + 4) & (1 << 28) != 0
+        && !DIAG_NO_FLR.load(core::sync::atomic::Ordering::Relaxed);
     if flr {
         let control = io::read32(config + at as u64 + 8) as u16;
         // SAFETY: Device Control in the owned Bluetooth ECAM page.
@@ -473,6 +476,7 @@ fn run(b: &Bootstrap) -> Result<(), Error> {
     let start = service.start();
     println!("apple-bluetoothd: run {start}{}", if service.supervised() { " as a service" } else { "" });
     DIAG_MSI.store(b.value("diag-msi") == Some("1"), core::sync::atomic::Ordering::Relaxed);
+    DIAG_NO_FLR.store(b.value("diag-no-flr") == Some("1"), core::sync::atomic::Ordering::Relaxed);
     // SAFETY: the one write, before any reader.
     unsafe { *core::ptr::addr_of_mut!(SERVICE) = Some(service) };
     // The firmware module, mapped for the life of the process.
