@@ -252,13 +252,17 @@ impl<P: PinCtrl> Native<P> {
         let wifi = self.pages[3].view.address();
         let adopted = self.adopted.take();
         // Bluetooth's DMA region, mapped with Wi-Fi's before any bus mastering. A later run of this owner
-        // (adopted state) has no region to lend: Bluetooth stays off until the next boot.
-        let mut bluetooth = None;
+        // (adopted state) gets the first run's region in the handoff, and lends it again.
+        let bluetooth: Option<Memory>;
+        let mut adopted_bluetooth = false;
         let (memory, domain, slot, root_saved) = match adopted {
             // A later run: the cold path, the DMA mapping and the route are the first run's.
             Some(a) => {
                 // SAFETY: the previous run's DMA region; the retained domain maps it at DMA_IOVA.
                 let memory = unsafe { Memory::from_raw(a.memory.into_raw()) };
+                // SAFETY: the previous run's Bluetooth region; the same domain maps it at owner::DMA_IOVA.
+                bluetooth = a.bluetooth.map(|h| unsafe { Memory::from_raw(h.into_raw()) });
+                adopted_bluetooth = bluetooth.is_some();
                 (memory, Some(a.domain), a.saved.state.slot as u64, Some(a.saved.state.root))
             }
             None => {
@@ -297,7 +301,7 @@ impl<P: PinCtrl> Native<P> {
         // Opens the root port for Bluetooth and starts its bridge; the bridge lets Bluetooth go only once
         // Wi-Fi's firmware is up (`bluetooth::wifi_up`).
         if let Some(region) = bluetooth {
-            self.bluetooth_start(region);
+            self.bluetooth_start(region, adopted_bluetooth);
         }
         let msi_port = self.wifi_irq.is_some().then_some(port);
         // Everything the service loop owns, before the chip borrows this owner.
@@ -474,6 +478,7 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         }
         handles.extend(rest.iter().map(|h| h.unwrap().as_handle().as_raw()));
         handles.push(self.memory.as_handle().as_raw());
+        handles.extend(super::bluetooth::region());
         // Typed and counted (dross_rt::service::Writer): the next run refuses it whole if a handle differs.
         let mut w = dross_rt::service::Writer::default();
         w.bytes(&saved.encode());

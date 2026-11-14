@@ -114,6 +114,8 @@ pub(super) struct Adopted {
     pub saved: link::wifi_handoff::Saved,
     pub domain: OwnedHandle,
     pub memory: OwnedHandle,
+    /// Bluetooth's DMA region, if Bluetooth was running.
+    pub bluetooth: Option<OwnedHandle>,
 }
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
@@ -726,6 +728,7 @@ impl<P: PinCtrl> Native<P> {
             let wifi_irq = Some(next()?);
             let domain = next()?;
             let memory = next()?;
+            let bluetooth_region = handles.next();
             println!(
                 "apple-pcie-link: run {service_start}: adopting the previous run's link (RID2SID slot {}, chip off {})",
                 saved.state.slot, saved.state.off
@@ -751,7 +754,7 @@ impl<P: PinCtrl> Native<P> {
                 resumed,
                 wifi_mac: saved.mac,
                 wifi_cal: saved.cal.clone(),
-                adopted: Some(Adopted { saved, domain, memory }),
+                adopted: Some(Adopted { saved, domain, memory, bluetooth: bluetooth_region }),
                 wifi_windows,
                 wifi_irq,
                 trace: Vec::new(),
