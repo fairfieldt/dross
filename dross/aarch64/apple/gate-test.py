@@ -115,6 +115,10 @@ def claimed(args, out, proxyclient):
     record['stayed'] = proxy_up()
     record['v4_build'] = running_build(args.chain_tools) if record['stayed'] else False
     record['ssh_refused'] = (ssh('true', timeout=8) or subprocess.CompletedProcess([], 1)).returncode != 0
+    # The claimed v6 proxy stays up until the 60 s guard resets the machine: wait for it to go before claiming the
+    # installed one, or the next dispatch meets an armed timer.
+    while time.monotonic() < armed + 120 and proxy_up():
+        time.sleep(0.2)
     recover(record, proxyclient, armed)
     record['passed'] = record['claimed'] and record['stayed'] and record['v4_build'] and record['ssh_refused']
     return record
@@ -145,6 +149,7 @@ def main():
     p.add_argument('--payload', type=Path, required=True)
     p.add_argument('--chained-boot', type=Path, help='a chained boot.bin to RAM-boot as a third case')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--cases', default='unclaimed,claimed,chained', help='which cases, in order')
     args = p.parse_args()
     if args.out.exists() or 'results' not in args.out.parts:
         p.error('--out must be a new directory under results/')
@@ -153,7 +158,8 @@ def main():
     args.out.mkdir(parents=True)
     ensure_proxy(proxyclient)
     summary = []
-    cases = [('unclaimed', unclaimed), ('claimed', claimed)] + ([('chained', chained)] if args.chained_boot else [])
+    known = {'unclaimed': unclaimed, 'claimed': claimed, 'chained': chained}
+    cases = [(name, known[name]) for name in args.cases.split(',') if name != 'chained' or args.chained_boot]
     for name, case in cases:
         out = args.out / name
         out.mkdir()
