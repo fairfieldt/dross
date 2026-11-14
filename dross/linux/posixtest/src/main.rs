@@ -91,6 +91,17 @@ fn main() {
 
     // A partial Linux unmap must release unused backing, while surviving pages retain data.
     let charged = || dross_rt::sys::account_info(dross_rt::Handle(0)).unwrap()[0];
+    // The kernel frees unmapped frames through deferred retirement, so on several CPUs the charge can trail an
+    // munmap for a moment (1 run in 20-30 of native-soak-log-reader-smp4, results/soak-log-reader): wait up to 2 s
+    // for each exact value. A frame that is never released still fails.
+    let settles = |ok: &dyn Fn(u64) -> bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if ok(charged()) { return true; }
+            if std::time::Instant::now() >= until { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
     let baseline = charged();
     // SAFETY: checked anonymous mapping, then disjoint page-aligned unmaps.
     let reclaimed = unsafe {
@@ -104,13 +115,13 @@ fn main() {
         for page in (0..size).step_by(4096) { first.add(page).write_volatile(1); }
         first.write_volatile(17); last.write_volatile(93);
         let slack = 4 * 4096 + 3 * 4096;
-        let allocated = charged() >= baseline + size as u64 && charged() <= baseline + size as u64 + slack;
+        let allocated = settles(&|c| c >= baseline + size as u64 && c <= baseline + size as u64 + slack);
         assert_eq!(libc::munmap(first.add(4096).cast(), size - 8192), 0);
-        let partial = charged() >= baseline + 8192 && charged() <= baseline + 8192 + slack
+        let partial = settles(&|c| c >= baseline + 8192 && c <= baseline + 8192 + slack)
             && first.read_volatile() == 17 && last.read_volatile() == 93;
         assert_eq!(libc::munmap(first.cast(), 4096), 0);
         assert_eq!(libc::munmap(last.cast(), 4096), 0);
-        allocated && partial && charged() == baseline
+        allocated && partial && settles(&|c| c == baseline)
     };
     t.check("partial unmap releases backing", reclaimed, String::new());
     let (lazy, detail) = demand_zero::check();
