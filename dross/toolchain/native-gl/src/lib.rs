@@ -110,16 +110,20 @@ impl From<RawDrainError> for DrainError {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_gl_retain_gpu_custody(error: *const RawDrainError) -> ! {
     use std::io::Write;
-    // SAFETY: the private C bridge supplies a live stack record; copy it before
-    // parking. A failed diagnostic write must not unwind and release custody.
+    unsafe extern "C" {
+        fn dross_host_exit(code: i32) -> !;
+    }
+    // SAFETY: the private C bridge supplies a live stack record; copy it first.
     let error = DrainError::from(unsafe { *error });
     let _ = writeln!(
         std::io::stderr(),
-        "native-gl: GPU_CUSTODY_RETAINED {error:?}"
+        "native-gl: GPU_CUSTODY_RETAINED {error:?}; the GPU service keeps it, exiting"
     );
-    loop {
-        std::thread::park();
-    }
+    // The GPU service, not this process, keeps custody of everything the GPU can still reach: agxd pins each
+    // imported Memory in the kernel and owns what it created, and releases a realm's only after proving the GPU
+    // is done with it. So the process may end instead of parking forever with its windows. It ends at once:
+    // no unwinding or exit handlers run on the failed driver's state. 70 is EX_SOFTWARE.
+    unsafe { dross_host_exit(70) }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -22,8 +22,11 @@ files; anonymous `mmap` only) and `../native-gpu/files.c`. Set the same
 
 `Context::drain` requires the actual submission/queue path to prove completion.
 An error keeps the native context and its resources owned. A failed destructor
-or late void driver failure enters the real noreturn retention hook and parks
-the process; it cannot report normal retirement. The device token proves past
+or late void driver failure enters the noreturn retention hook, which logs
+`GPU_CUSTODY_RETAINED` and ends the process at once with code 70; it cannot
+report normal retirement. The GPU service keeps custody: agxd pins every
+imported Memory in the kernel, owns what it created, and releases a realm's
+only after proving the GPU is done with it. The device token proves past
 admission, rather than current health or completion.
 
 The narrow Surfman adapter is in
