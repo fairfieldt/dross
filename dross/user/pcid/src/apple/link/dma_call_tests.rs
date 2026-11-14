@@ -47,7 +47,7 @@ impl Calls for Model {
     type Memory = Token;
     type Domain = Token;
     fn authority_info(&mut self, _: &Token) -> Result<[u64; 6], Error> {
-        self.info(Event::Authority, [8, 0x13, 1, 7, 0, GROUP])
+        self.info(Event::Authority, [8, 0x33, 1, 7, 0, GROUP])
     }
     fn allocate(&mut self) -> Result<Token, Error> {
         self.event(Event::Allocate)?;
@@ -151,7 +151,7 @@ fn every_failure_and_bad_result_blocks_retry_and_later_operations() {
 }
 #[test]
 fn capability_kind_rights_scope_and_metadata_cannot_be_substituted() {
-    let good = [8, 0x13, 1, 7, 0, GROUP];
+    let good = [8, 0x33, 1, 7, 0, GROUP];
     assert!(retained_map::authority(&good));
     for word in 0..6 {
         for value in [0, 1, 2, 5, 6, 8, 0xff, u64::MAX] {

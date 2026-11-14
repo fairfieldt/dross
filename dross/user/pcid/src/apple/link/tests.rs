@@ -375,7 +375,7 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
     for window in WINDOWS {
         let resource_info = [
             8,
-            if window.writable { 0x13 } else { 0x31 },
+            if window.writable { 0x33 } else { 0x31 },
             PAGE_BYTES,
             2,
             0,
@@ -383,7 +383,7 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
         ];
         let memory_info = [
             1,
-            if window.writable { 0x1b } else { 0x39 },
+            if window.writable { 0x3b } else { 0x39 },
             PAGE_BYTES,
             0,
             0,
