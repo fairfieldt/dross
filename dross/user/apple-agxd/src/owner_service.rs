@@ -316,8 +316,15 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     // Stopped with every client retired: the epoch, then the owner's part, go to the next run.
     if let (Ok(owner), Some(epoch)) = (&result, epoch.as_ref()) {
         let mut out = Writer::default();
+        // Every Writer's bytes start with its header (the typed marker and its handle count); only the owner's
+        // fields after it join the epoch's, so the next run reads them where they follow (slot-20261114-1301: the
+        // appended header was read as the owner's first field and the adoption ended with InvalidArgs).
+        let header = Writer::default().bytes.len();
         let sent = epoch.hand_over(&mut out).and_then(|()| {
-            out.bytes.extend_from_slice(&owner.bytes);
+            if !owner.handles.is_empty() || owner.bytes.len() < header {
+                return Err(Error::InvalidArgs);
+            }
+            out.bytes.extend_from_slice(&owner.bytes[header..]);
             service.stopped(&out.bytes, &out.handles)
         });
         match sent {
