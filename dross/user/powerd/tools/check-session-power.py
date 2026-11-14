@@ -96,6 +96,7 @@ panic = "abort"
                 tree = inputs / 'disk-tree'
                 tree.mkdir(exist_ok=True)
                 (tree / 'reboot.sh').write_text('echo written > /disk/written\nsync\nsleep 2\nreboot\n')
+                (tree / 'logger.sh').write_text('while echo line >> /disk/logged; do sleep 0.1; done\necho logger: write failed\nexit 1\n')
                 subprocess.run([str(E2FSPROGS / 'mkfs.ext4'), '-q', '-F', '-b', '4096', '-O', '^orphan_file,^metadata_csum_seed',
                                 '-d', str(tree), str(image_file), '64M'], check=True)
                 command += ['-global', 'virtio-mmio.force-legacy=false',
@@ -135,6 +136,9 @@ panic = "abort"
                 print(f'{case} cpus={cpus}: disk state {state!r}{", needs_recovery" if "needs_recovery" in features else ""}', flush=True)
                 if state != 'clean' or 'needs_recovery' in features:
                     missing.append('disk clean with no journal to replay')
+                finishing = text.find('power: finishing the disks')
+                if finishing >= 0 and 'service /bin/busybox: start' in text[finishing:]:
+                    missing.append('no service started again once the disks are being finished')
                 debugfs = subprocess.run([str(E2FSPROGS / 'debugfs'), '-R', 'cat /written', str(image_file)],
                                          capture_output=True, text=True).stdout
                 if 'written' not in debugfs:
