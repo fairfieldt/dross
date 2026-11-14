@@ -413,11 +413,10 @@ fn descriptor_ceiling_accepts_only_fixed_rw_and_ro_grants() {
             bad[index] = value;
             assert!(!memory(&bad, window));
         }
-        if window.writable {
-            let mut bad = resource_info;
-            bad[1] |= 0x20;
-            assert!(!resource(&bad, window), "RW grant has unnecessary DUP");
-        }
+        // Every grant carries DUPLICATE: init gives each start of the owner its own copy.
+        let mut bad = resource_info;
+        bad[1] &= !0x20;
+        assert!(!resource(&bad, window), "grant without DUP");
     }
 }
 
