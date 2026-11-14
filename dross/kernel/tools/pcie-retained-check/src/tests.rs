@@ -112,6 +112,8 @@ pub(crate) fn disable_power(d:&Arc<Mutex<Device>>){d.lock().unwrap().power=false
 /// function's RID2SID route valid.
 pub(crate) fn owner_ran(d:&Arc<Mutex<Device>>){let mut d=d.lock().unwrap();d.port[0x80/4]=1;d.config.get_mut(&0).unwrap()[1]|=4;d.port[0x124/4]=1;d.port[0x128/4]=0xfffff000;d.port[0x168/4]=0xfffff000;d.port[(0x828+3*4)/4]=0x8000_0100;}
 /// The root port, the port registers and the owned SID as at the first claim (`Device::new`).
+/// Link training still runs (the release has not taken the link down).
+pub(crate) fn link_trained(d:&Arc<Mutex<Device>>)->bool{d.lock().unwrap().port[0x80/4]&1!=0}
 /// The link never reports going down when training stops.
 pub(crate) fn link_stuck(d:&Arc<Mutex<Device>>){d.lock().unwrap().link_stuck=true}
 pub(crate) fn released_to_baseline(d:&Arc<Mutex<Device>>)->bool{let d=d.lock().unwrap();if d.port[0x80/4]&1!=0||d.port[0x100/4]&(1<<14)!=0{return false}let mut routes=vec![0;64];routes[17]=1;routes[18]=2;

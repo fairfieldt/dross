@@ -26,6 +26,8 @@ mod retained_topology;
 mod progress;
 #[path = "native_wifi.rs"]
 mod wifi;
+#[path = "native_bluetooth.rs"]
+mod bluetooth;
 #[path = "chip_power.rs"]
 pub(super) mod chip_power;
 
@@ -148,7 +150,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
             matches!(
                 v.0.as_str(),
                 "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet" | "store" | "services"
-                    | "power-participant" | "service/stop" | "service/handoff"
+                    | "power-participant" | "bluetooth" | "service/stop" | "service/handoff"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -344,6 +346,8 @@ pub struct Seed {
     pub ethernet: Option<OwnedHandle>,
     pub store: Option<OwnedHandle>,
     pub services: Option<OwnedHandle>,
+    /// The channel to the Bluetooth process (`apple_bluetooth::owner`).
+    pub bluetooth: Option<OwnedHandle>,
     /// powerd's suspend participant channel (quiesce/resume).
     pub power: Option<OwnedHandle>,
     /// Init's service channels: stop requests, and the previous run's handoff.
@@ -543,7 +547,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=13) {
+        if !matches!(seed.handle_count(), 5..=14) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -587,6 +591,11 @@ impl Seed {
             },
             services: if meta.handle("services").is_some() {
                 Some(take(&mut seed, &meta, "services")?)
+            } else {
+                None
+            },
+            bluetooth: if meta.handle("bluetooth").is_some() {
+                Some(take(&mut seed, &meta, "bluetooth")?)
             } else {
                 None
             },
@@ -659,6 +668,7 @@ pub struct Native<P> {
     adopted: Option<Adopted>,
     wifi_windows: Vec<OwnedHandle>,
     wifi_irq: Option<OwnedHandle>,
+    bluetooth: Option<OwnedHandle>,
     /// Loader MAC and calibration from the device tree, if present.
     wifi_mac: Option<[u8; 6]>,
     wifi_cal: Option<Vec<u8>>,
@@ -679,6 +689,7 @@ impl<P: PinCtrl> Native<P> {
             ethernet,
             store,
             services,
+            bluetooth,
             power,
             service_stop,
             service_handoff,
@@ -734,6 +745,7 @@ impl<P: PinCtrl> Native<P> {
                 ethernet,
                 store,
                 services,
+                bluetooth,
                 power,
                 service_stop,
                 resumed,
@@ -821,6 +833,7 @@ impl<P: PinCtrl> Native<P> {
             adopted: None,
             wifi_windows,
             wifi_irq,
+            bluetooth,
             wifi_mac: meta.value("wifi-mac").and_then(unhex).and_then(|v| v.try_into().ok()),
             wifi_cal: meta.value("wifi-cal").and_then(unhex),
             trace: {

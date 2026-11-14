@@ -12,6 +12,7 @@ pub mod audio_cutoff;
 pub mod sio_admac_deny;
 pub mod sio_admac_guard;
 pub mod pcie_cold_deny;
+pub mod pcie_dependent;
 pub mod touch;
 pub mod pmic;
 
@@ -24,6 +25,8 @@ pub mod sys {
     pub const SIO_ADMAC_DENY:u64=118;
     /// Exact trusted all-stream PCIe deny-only factory; no Domain/MAP.
     pub const PCIE_COLD_DENY:u64=122;
+    /// A function on the M2 PCIe Wi-Fi link that another process owns; see pcie_dependent.
+    pub const PCIE_DEPENDENT:u64=156;
     /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
     pub const AUDIO_CUTOFF:u64=117;
     /// (PAS13 authority, immutable OEM ELF Memory READ, 0, 0, 0, 0).
