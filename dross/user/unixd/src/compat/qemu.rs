@@ -73,7 +73,7 @@ const OPEN_MS: u64 = 60_000;
 
 /// Asks the user's session to start an app (`open APP`, desktop/oscar/open.sh): the launcher's answer, 0 if it started.
 /// None: no session to ask. `Error::TimedOut`: no answer within OPEN_MS. One open at a time; a second waits its turn.
-pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
+pub fn request_open(kind: dross_rt::shell_grant::Kind, app: &str, command: &str, pid: u32) -> Option<i32> {
     use dross_rt::{shell_grant, sys};
     let channel = dross_rt::Handle(GRANT_REQUEST.load(Ordering::Acquire));
     if channel.0 == 0 {
@@ -81,7 +81,7 @@ pub fn request_open(app: &str, command: &str, pid: u32) -> Option<i32> {
     }
     let _turn = GRANT_TURN.lock();
     let id = GRANT_ID.fetch_add(1, Ordering::Relaxed);
-    let request = shell_grant::Request { kind: shell_grant::Kind::Open, id, pid, reach: app.into(), command: command.into() };
+    let request = shell_grant::Request { kind, id, pid, reach: app.into(), command: command.into() };
     sys::channel_write(channel, &request.encode(), &[]).ok()?;
     let until = sys::after_ms(OPEN_MS);
     loop {

@@ -39,7 +39,7 @@ use dross_rt::{
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
     LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
@@ -402,6 +402,8 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
+    named: Vec<(Handle, String)>,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
@@ -774,7 +776,18 @@ impl Desktop<'_> {
             .collect();
     }
 
+    /// Starts an app, and notes which program its processes are.
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let before = self.running.len();
+        let result = self.start_app(entry);
+        for process in self.running[before.min(self.running.len())..].to_vec() {
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, entry.program.clone()));
+            }
+        }
+        result
+    }
+    fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
         // deliberately bypasses generic file/grant/argument inheritance.
         if entry.program == "oscar-browser-window" &&
@@ -1299,6 +1312,53 @@ impl Desktop<'_> {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
             |handle| { let _ = sys::close(handle); });
+        self.named.retain(|(process, _)| {
+            let gone = sys::process_wait(*process, 0).is_ok();
+            if gone {
+                let _ = sys::close(*process);
+            }
+            !gone
+        });
+    }
+
+    /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
+    /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
+    fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        const CLOSE_MS: u64 = 10_000;
+        self.reap();
+        let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
+            .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
+        let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        let mut asked = LAUNCHER_CLOSE_APP.to_vec();
+        asked.extend_from_slice(program.as_bytes());
+        let mut windows = false;
+        if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
+            let until = sys::after_ms(2000);
+            let mut reply = [0; 256];
+            while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
+                if self.heard(&reply[..n]) {
+                    continue;
+                }
+                windows = n == 5 && reply[..4] == *LAUNCHER_CLOSE_APP && reply[4] != 0;
+                break;
+            }
+        }
+        if !windows && processes.is_empty() {
+            println!("launcher: close {} from a shell (pid {}): not running", request.reach, request.pid);
+            return Error::NotFound as i32;
+        }
+        println!("launcher: close {program} from a shell (pid {})", request.pid);
+        let until = sys::after_ms(CLOSE_MS);
+        for process in processes {
+            if sys::process_wait(process, until).is_err() {
+                println!("launcher: {program} did not close in {CLOSE_MS} ms; ending it");
+                let _ = sys::process_terminate(process, -9);
+                let _ = sys::process_wait(process, sys::after_ms(2000));
+            }
+        }
+        self.reap();
+        println!("launcher: closed {program}");
+        0
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -1326,8 +1386,8 @@ impl Desktop<'_> {
                 let _ = sys::close(*handle);
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
-            if request.kind == shell_grant::Kind::Open {
-                let status = self.open_from_shell(&request);
+            if request.kind == shell_grant::Kind::Open || request.kind == shell_grant::Kind::Close {
+                let status = if request.kind == shell_grant::Kind::Open { self.open_from_shell(&request) } else { self.close_from_shell(&request) };
                 if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
                     return;
                 }
@@ -1610,6 +1670,7 @@ fn main(bootstrap: Handle) -> i32 {
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        named: Vec::new(),
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),

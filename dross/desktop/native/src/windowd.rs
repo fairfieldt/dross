@@ -492,6 +492,9 @@ impl StatusSource for BootStatus {
 }
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
+/// What a launcher sends, with an app's name, to close that app's windows as their close buttons do; the answer is
+/// `CLOS` and 1 if it had a window, 0 if not.
+pub const LAUNCHER_CLOSE_APP: &[u8] = b"CLOS";
 /// The status tray's channel is the optional bootstrap handle `tray`, which stays open for the whole session: init
 /// runs the tray as a service and gives each of its runs the other end again. The tray sends `TRAY_CLEAR` when it
 /// starts, then `TRAY_ICON`, `TRAY_ZONE` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
@@ -1211,6 +1214,15 @@ fn run_common(
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
+                    }
+                    Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_CLOSE_APP => {
+                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
+                        let result = server.close_app(name);
+                        let found = result.is_some();
+                        if let Some(out) = result {
+                            queue(&mut connections, out);
+                        }
+                        let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
                     }
                     Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));
