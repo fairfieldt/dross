@@ -128,4 +128,10 @@ GPU lost and tried for 10 s, as designed:
   handles handed over; the adopting preflight and the UAT adoption passed. The graph's adoption then found none
   of its buffers: they are recorded by canonical GPU address and were looked up by raw address. Both match now.
 
-The adopting start has run as far as the graph's adoption (TablesPrepared).
+- results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1301 (65028db45): 3 realms retired, 8240 bytes with 96
+  handles handed over. The next run adopted the UAT, the graph and RTKit, and the firmware answered its
+  UpdateIdleTS (consumed at 4). The owner's counters, read last, failed: their Writer's own header had been
+  appended after the epoch's fields and was read as the first counter. Only the fields after that header are
+  appended now; the stopping run needs this, so it has to be in the image.
+
+The adopting start has run as far as the owner's counters, after the firmware answered the adopted epoch.
