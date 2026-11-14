@@ -8,7 +8,8 @@ PREFIX = 'usr/lib/dross/modules/'
 # These have no init-side special-name dispatch. init and unixd must remain boot modules.
 APPLE_SERVICES = ('apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog')
 # Wi-Fi's owners, relocated as well when a desktop includes them.
-WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check')
+WIFI_SERVICES = ('apple-pmgr', 'apple-pinctrl', 'apple-pcie-link', 'apple-audio-cutoff-low-check', 'wifi-control-check',
+                 'apple-bluetoothd', 'bluetooth-control-check')
 # The camera's ISP driver and its service check.
 CAMERA_SERVICES = ('apple-isp', 'camera-check')
 # The internal SSD's boot partition (DROSSBOOT): its storage owner and the boot-slot updater.

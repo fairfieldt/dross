@@ -61,15 +61,15 @@ class Rag(unittest.TestCase):
         text = configure(writable_root='/home', filesystem_uuid='5427c868-97ce-40d8-8ada-0cab94b35735', **options)
         return next(line for line in text.splitlines() if line.startswith('service oscar-launcher ')).split()
 
-    def test_with_tailscale_rag_connects_by_a_name_the_proxy_resolves(self):
+    def test_with_tailscale_rag_connects_by_a_name_netd_resolves(self):
         words = self.launcher(tailscale=True)
-        self.assertIn('%proxy=127.0.0.1:1055', words)
+        self.assertFalse(any(word.startswith('%proxy=') for word in words))
         self.assertIn('%rag=rd.tdf.sh', words)
         self.assertIn('%rag-at=rd.camel-vibes.ts.net:443', words)
 
     def test_without_tailscale_there_is_no_proxy_or_tailnet_address(self):
         words = self.launcher()
-        self.assertNotIn('%proxy=127.0.0.1:1055', words)
+        self.assertFalse(any(word.startswith('%proxy=') for word in words))
         self.assertFalse(any(word.startswith('%rag-at=') for word in words))
 
 

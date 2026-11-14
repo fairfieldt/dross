@@ -103,7 +103,7 @@ impl LegacyDomain {
         // All checks and allocation precede hardware mutation. Never replace a running master's translations.
         let prepare = || -> Result<(Vec<Stream>, Table), Error> {
             match group.master {
-                Master::Usb { controller, power } => {
+                Master::Usb { controller, power, .. } => {
                     let power = mem::map_mmio(power, 4);
                     if io::read32(power) >> 4 & 15 != 15 { return Err(Error::NotSupported); }
                     let usb = mem::map_mmio(controller, 0x10000);
@@ -156,6 +156,21 @@ impl LegacyDomain {
                     if io::read32(base + 0xc00) & !own != 0 { return Err(Error::Busy); }
                 }
                 streams.push(Stream { base, sid });
+            }
+            if isp {
+                // The ISP's engines use several streams of each of its DARTs, all in the firmware's one address space:
+                // its firmware faulted with "no TTBR" on stream 15 of the second DART when only stream 0 was given the
+                // table (results/apple-m2/m2-camera/run-270-first-start-2). Give every stream of the three the table.
+                let bases: Vec<u64> = streams.iter().map(|s| s.base).collect();
+                for base in bases {
+                    let count = (io::read32(base + 12) & 0x1ff).min(32);
+                    for sid in 0..count {
+                        if !streams.iter().any(|s| s.base == base && s.sid == sid) {
+                            streams.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                            streams.push(Stream { base, sid });
+                        }
+                    }
+                }
             }
             if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
             let [stream] = streams[..] else { return Err(Error::NotSupported); };
@@ -346,9 +361,12 @@ impl LegacyDomain {
             Master::Admac { power } => io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0,
             // A coprocessor whose CPU no longer runs. One still running stays reserved.
             Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
-            Master::Usb { controller, power } => {
+            Master::Usb { controller, power, reset } => {
                 // Unpowered, its registers must not be read, and it cannot master the bus.
                 if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0 { return true; }
+                // Held in reset by its PHY, as an owner leaves it before a restart: it cannot master the bus, and
+                // its registers don't answer. The next owner releases the reset before creating its domain.
+                if reset.is_some_and(|reset| io::read32(mem::map_mmio(reset, 4)) & 1 == 0) { return true; }
                 let usb = mem::map_mmio(controller, 0x10000);
                 let cap = io::read32(usb) & 0xff;
                 if !(0x20..=0x100).contains(&cap) { return false; }
@@ -468,7 +486,9 @@ pub fn handle_fault(source: u32) -> bool {
             // ISP starved the machine (results/apple-m2/m2-camera/run-1).
             let (error, address) = fault::block(sid, |at| io::read32(base + at), |at, value| io::write32(base + at, value));
             if first {
-                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+                // The stream that faulted is in the error word (bits 27:20); `sid` is the group's registered one.
+                crate::println!("dart: blocked faulting group at {base:#x}, stream {sid} (faulting stream {}), error {error:#x}, IOVA {address:#x}",
+                    error >> 20 & 0xff);
             }
         }
     }

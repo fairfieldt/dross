@@ -25,10 +25,12 @@ pub struct StateSource {
 }
 impl StateSource {
     /// One private point-to-point owner connection; no client receives it.
+    /// Sequences start from the clock: init keeps this channel across powerd restarts, and a late reply to an
+    /// earlier run's request must read as earlier than this run's requests.
     pub fn new(channel: Handle) -> Self {
         Self {
             channel,
-            sequence: 0,
+            sequence: sys::clock(),
             lost: false,
             pending: None,
         }
@@ -79,9 +81,11 @@ impl StateSource {
     pub fn pending(&self) -> bool {
         self.pending.is_some()
     }
-    /// One bounded receive attempt. Post-send timeout, closed/wrong response or
-    /// unexpected attachments permanently poison the source; no automatic retry
-    /// or raw-owner release is inferred. Held channel custody remains intact.
+    /// One bounded receive attempt. A closed channel or a malformed response
+    /// poisons the source. A reply that doesn't come by its deadline, or a late
+    /// reply to an earlier request, doesn't: the SMC owner may have restarted (an
+    /// init `service`) with the request unanswered, so the request is dropped and
+    /// the next one tries again.
     pub fn poll(&mut self, now: u64) -> Result<Option<Snapshot>, Error> {
         if self.lost {
             return Err(Error::PeerClosed);
@@ -90,7 +94,7 @@ impl StateSource {
             return Ok(None);
         };
         if now >= deadline {
-            self.lost = true;
+            self.pending = None;
             return Err(Error::TimedOut);
         }
         let mut bytes = [0; smc::REPLY_BYTES];
@@ -106,8 +110,12 @@ impl StateSource {
         for handle in &handles[..count] {
             let _ = sys::close(*handle);
         }
+        if length >= 16 && count == 0 && u64::from_le_bytes(bytes[8..16].try_into().unwrap()) < sequence {
+            // A late reply to a request already given up on.
+            return Ok(None);
+        }
         if sys::clock() >= deadline {
-            self.lost = true;
+            self.pending = None;
             return Err(Error::TimedOut);
         }
         let Some(snapshot) = smc::parse_reply(&bytes[..length], count, sequence) else {

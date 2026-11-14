@@ -34,6 +34,7 @@ use oscar_ui::{
     },
 };
 
+pub mod compact;
 pub mod find;
 pub mod go_to;
 pub mod keys;
@@ -51,6 +52,19 @@ pub const HEIGHT: u32 = 680;
 /// The smallest the user can make it.
 pub const MIN_WIDTH: u32 = 640;
 pub const MIN_HEIGHT: u32 = 420;
+
+/// The listing sorts, in the order their numbers say them (1.5): `Sort`'s own order, so
+/// that a number means the same sort in every group.
+const LIST_SORTS: [Sort; 5] = [Sort::Hot, Sort::New, Sort::Top, Sort::Rising, Sort::Best];
+/// And over what period Top counts, in `Top`'s own order (1.5).
+const TOP_RANGES: [Top; 6] = [
+    Top::Hour,
+    Top::Day,
+    Top::Week,
+    Top::Month,
+    Top::Year,
+    Top::All,
+];
 
 /// How far the groups pane's bar can be dragged either way (1.3). What it starts at is
 /// the settings' business (2.6).
@@ -111,6 +125,12 @@ const SEARCH_SORTS: [SearchSort; 5] = [
 /// The command number the first item of the sort menu carries; the rest follow the order
 /// 1.6 names them in. A window's own menu, and the test of one, ask by these.
 pub const SORT_FIRST: u32 = 0x2000;
+/// The list's sort, opened from the thumb bar on a small window (1.13). Numbered by the
+/// sort itself rather than by position, because the list of sorts a group offers depends
+/// on the group, and a menu that is open shouldn't change what its lines mean.
+pub const LIST_SORT_FIRST: u32 = 0x5000;
+/// And over what period Top counts, from the same menu (1.5).
+pub const TOP_FIRST: u32 = 0x5100;
 
 /// The window's state and its controls.
 pub struct App {
@@ -234,13 +254,27 @@ pub struct App {
     /// being landed on and its thread being asked for.
     preview: Option<(String, u8)>,
     ids: Ids,
+    /// The small layout's parts, and `None` for the desktop window's layout (1.13).
+    small: Option<Small>,
+    /// The pages the person has walked through, and where each was left scrolled (1.13).
+    /// Kept either way: a window that becomes a desktop one and then a small one again
+    /// comes back to the page it was on.
+    stack: page::Stack,
+    /// What the window was last given, which is the only thing that decides the layout
+    /// (1.13).
+    given: (u32, u32),
+    /// The whole of whichever layout is built, so that crossing the line takes it away
+    /// rather than leaving a second window's controls in the tree.
+    layout: Option<AnyId>,
     pub closed: bool,
 }
 
 struct Ids {
-    menu: Id<MenuBar>,
-    panes: Id<Split>,
-    parts: Id<Split>,
+    /// The menu bar, which the small layout has none of: its top bar's button opens the
+    /// same lines (1.13).
+    menu: Option<Id<MenuBar>>,
+    panes: Option<Id<Split>>,
+    parts: Option<Id<Split>>,
     groups: Id<Pane>,
     groups_frame: Id<Frame>,
     list_frame: Id<Frame>,
@@ -265,6 +299,64 @@ struct Ids {
 struct Tool {
     id: Id<ToolButton>,
     command: keys::Command,
+}
+
+/// The small layout's own parts (1.13): the two bars, the line that says what went wrong,
+/// and the containers the pages switch between. The lists and the document are still
+/// `App::ids`' — the same panes the desktop window has, given the whole window one at a
+/// time — so nothing that fills them is said twice.
+struct Small {
+    /// The top bar's Back, which is on every page but Groups (1.13).
+    back: Id<ToolButton>,
+    /// The page's own name, cut with an ellipsis (1.13).
+    title: Id<Label>,
+    /// The commands this page carries, under the names of the menus they come from.
+    menu: Id<ToolButton>,
+    /// Where the status line's words go when there is no status line (1.13).
+    line: Id<Row>,
+    words: Id<Label>,
+    retry: Id<Button>,
+    /// The bottom bar, and its four targets (1.13).
+    bar: Id<Row>,
+    aims: Vec<Thumb>,
+    /// The three reading pages' containers, shallowest first, so that showing a page is
+    /// a matter of which of these is visible.
+    pages: Vec<(page::Page, AnyId)>,
+    /// Go to Group, as a page of this window rather than a second one (1.13).
+    go_to: GoToPage,
+    /// Server, the same (1.13).
+    server: ServerPage,
+    /// The address of a picture Rag can't show, the same (1.13).
+    link: LinkPage,
+}
+
+/// A page that asks for something and then goes away: the field, and the button that says
+/// what was typed (1.13). Nothing opens as a second window on a phone, so the forms the
+/// desktop opens as dialogs are pages here, with Back like any other page.
+struct GoToPage {
+    form: go_to::Form,
+    go: Id<Button>,
+}
+
+/// Server (1.11), as a page (1.13). Connect is what says the address; the page stays until
+/// something answers there, and says why if nothing does.
+struct ServerPage {
+    form: server::Form,
+    connect: Id<Button>,
+}
+
+/// The address of a picture (1.7), as a page (1.13). It says the address and nothing else;
+/// Copy is what takes it away, and Back is what leaves the page.
+struct LinkPage {
+    form: external::Form,
+    copy: Id<Button>,
+}
+
+/// One target of the thumb bar, and what it asks for (1.13).
+#[derive(Clone, Copy)]
+struct Thumb {
+    id: Id<ToolButton>,
+    aim: compact::Aim,
 }
 
 /// The toolbar, in the order the drawing has it, with what it is drawn as and whether a
@@ -298,10 +390,26 @@ fn tool<B: Backend>(
 }
 
 impl App {
+    /// The window, at the size it was given: either the one 1.3 draws, or the one 1.13
+    /// draws for a window that small. Nothing asks which device this is; the size is the
+    /// whole question, and `resized` says it again if the size changes.
+    pub fn build<B: Backend>(ui: &mut Ui<B>, width: u32, height: u32) -> Self {
+        let (ids, tools, small, layout) = if page::compact(width, height) {
+            let (ids, small, layout) = Self::small_tree(ui);
+            (ids, Vec::new(), Some(small), layout)
+        } else {
+            let (ids, tools, layout) = Self::wide_tree(ui, height);
+            (ids, tools, None, layout)
+        };
+        let mut app = Self::newest(ids, tools, small, layout, (width, height));
+        app.refresh(ui);
+        app
+    }
+
     /// The window: groups on the left, the sort row and the posts over the reading pane
     /// on the right, and a line at the bottom saying what state they're in (1.3).
     /// `height` is what the window opens at, which is where the list's 220 px come from.
-    pub fn build<B: Backend>(ui: &mut Ui<B>, height: u32) -> Self {
+    fn wide_tree<B: Backend>(ui: &mut Ui<B>, height: u32) -> (Ids, Vec<Tool>, AnyId) {
         // The menu bar is above the window and takes no room of the window's own (1.3).
         let shell = ui.add(ui.root(), Column::new());
         ui.set_flex(shell, 1);
@@ -418,7 +526,260 @@ impl App {
         let status = ui.add(body, Label::plain("").truncate(Truncate::End));
         ui.focus(groups);
 
-        let mut app = Self {
+        (
+            Ids {
+                menu: Some(menu),
+                panes: Some(panes),
+                parts: Some(parts),
+                groups,
+                groups_frame,
+                list_frame,
+                posts,
+                reading,
+                reading_scroll,
+                sorts,
+                sort,
+                top,
+                status,
+                search,
+                search_field,
+                search_scope,
+                search_sort,
+                search_close,
+                find,
+                find_field,
+            },
+            toolbar,
+            body.into(),
+        )
+    }
+
+    /// The same window for a size that small (1.13): one page at a time, the bar that
+    /// says where you are at the top, and the thumb's own bar at the bottom.
+    ///
+    /// The panes are the ones `ids` names everywhere else — the same groups list, the same
+    /// post list, the same document — so nothing that fills them is said twice. What is
+    /// different is where they are, and that only one of them is showing.
+    fn small_tree<B: Backend>(ui: &mut Ui<B>) -> (Ids, Small, AnyId) {
+        let theme = *ui.theme();
+        let shell = ui.add(ui.root(), Column::new());
+        ui.set_flex(shell, 1);
+        // The top bar (1.13), in the charcoal the window server fills title bars with: a
+        // window that has no title bar of the server's is drawn in that style and not a
+        // new one. Back at its start on every page but Groups, the page's own name in the
+        // middle, and behind the last the commands this page carries.
+        let top = ui.add(
+            shell,
+            Row::new()
+                .padding(2)
+                .gap(2)
+                .align(Flow::Center)
+                .background(theme.title),
+        );
+        ui.set_min_size(top, 0, page::BAR);
+        let back = ui.add(top, ToolButton::new(icons::BACK, m::bar_back()).mirrors());
+        // A thumb has something to aim at, at the top of the window as at the bottom (1.13).
+        ui.set_min_size(back, page::TARGET, page::TARGET);
+        let title = ui.add(
+            top,
+            Label::plain("")
+                .color(theme.paper)
+                .center()
+                .truncate(Truncate::End),
+        );
+        ui.set_flex(title, 1);
+        let menu = ui.add(top, ToolButton::new(icons::MENU, m::bar_menu()));
+        ui.set_min_size(menu, page::TARGET, page::TARGET);
+        // What went wrong, where the status line would have said it (1.13), with the one
+        // thing to do about it. It is drawn when something has gone wrong and not before.
+        let line = ui.add(shell, Row::new().padding(2).gap(6));
+        let words = ui.add(line, Label::plain("").truncate(Truncate::End));
+        ui.set_flex(words, 1);
+        let retry = ui.add(line, Button::new(m::try_again()));
+        ui.set_visible(line, false);
+        // The three pages, only one of which is showing (1.13). A page that isn't costs
+        // nothing to draw: a column lays out and places what it shows and no more.
+        let pages = ui.add(shell, Column::new());
+        ui.set_flex(pages, 1);
+        // The groups. A row here is a thumb's target like any other on this window, so it
+        // is given the same height the post list's rows are.
+        let groups_frame = ui.add(pages, Frame::sunken());
+        ui.set_flex(groups_frame, 1);
+        let groups_scroll = ui.add(groups_frame, Scroll::new());
+        let groups = ui.add(
+            groups_scroll,
+            Pane::new().label(m::list_groups()).row_least(page::ROW),
+        );
+        // The group's posts (1.5). The sort row and the search row are the desktop
+        // window's rows, built here because the window's own code addresses them; neither
+        // is drawn — on this window `Sort` and `Search` are thumb-bar targets, and what
+        // they open is the same choosing these rows would make.
+        let posts_page = ui.add(pages, Column::new().gap(4));
+        ui.set_flex(posts_page, 1);
+        let sorts = ui.add(posts_page, Row::new().gap(6));
+        ui.add(sorts, Label::new(m::sort()));
+        let sort = ui.add(
+            sorts,
+            Select::new(m::sort(), Vec::new()).width_between(90, 180),
+        );
+        let top_range = ui.add(
+            sorts,
+            Select::new(m::top_all(), Vec::new()).width_between(90, 180),
+        );
+        ui.set_visible(sorts, false);
+        let search = ui.add(posts_page, Row::new().gap(6));
+        let search_field = ui.add(
+            search,
+            TextArea::field()
+                .placeholder(m::search_prompt())
+                .submit_on_enter(),
+        );
+        ui.set_flex(search_field, 1);
+        let search_scope = ui.add(
+            search,
+            Select::new(m::search_scope(), Vec::new()).width_between(90, 160),
+        );
+        let search_sort = ui.add(
+            search,
+            Select::new(m::search_sort(), Vec::new()).width_between(90, 160),
+        );
+        let search_close = ui.add(search, Button::new(m::close()));
+        ui.set_visible(search, false);
+        let list_frame = ui.add(posts_page, Frame::sunken());
+        ui.set_flex(list_frame, 1);
+        let list_scroll = ui.add(list_frame, Scroll::new());
+        let posts = ui.add(
+            list_scroll,
+            Pane::new()
+                .label(m::list_posts())
+                .without_type_ahead()
+                .row_least(page::ROW),
+        );
+        // The thread (1.6), with the finding row above it as the desktop window has it.
+        // There is no measure to keep the lines to: the page is already the width.
+        let read_page = ui.add(pages, Column::new().gap(4));
+        ui.set_flex(read_page, 1);
+        let find = ui.add(read_page, Row::new());
+        let find_field = ui.add(
+            find,
+            TextArea::field()
+                .placeholder(m::find_prompt())
+                .submit_on_enter(),
+        );
+        ui.set_flex(find_field, 1);
+        ui.set_visible(find, false);
+        let reading_frame = ui.add(read_page, Frame::sunken());
+        ui.set_flex(reading_frame, 1);
+        let reading_scroll = ui.add(reading_frame, Scroll::new());
+        let reading = ui.add(reading_scroll, Document::new().padding(page::PAD));
+        // Go to Group (1.9), as a page (1.13): the same asking as the dialog has, in this
+        // window — the field, the words for a name that isn't one, and the button that
+        // says it, tall enough for a thumb.
+        let go_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(go_page, 1);
+        let form = go_to::Form::build(ui, go_page);
+        let go = ui.add(go_page, Button::new(m::go_to_go()));
+        ui.set_min_size(go, 0, page::TARGET);
+        ui.set_visible(go_page, false);
+        // Server (1.11), as a page (1.13): the address it has now, and Connect, which is
+        // only done when something answers there.
+        let server_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(server_page, 1);
+        let asked = server::Form::build(ui, server_page);
+        let connect = ui.add(server_page, Button::new(m::server_connect()));
+        ui.set_min_size(connect, 0, page::TARGET);
+        ui.set_visible(server_page, false);
+        // The address of a picture (1.7), as a page (1.13): the whole of it, read-only, and
+        // Copy. There is no browser to send it to, which is why saying it is what there is.
+        let link_page = ui.add(pages, Column::new().gap(8).padding(page::PAD));
+        ui.set_flex(link_page, 1);
+        let link_form = external::Form::build(ui, link_page);
+        let copy = ui.add(link_page, Button::new(m::copy()));
+        ui.set_min_size(copy, 0, page::TARGET);
+        ui.set_visible(link_page, false);
+        // The status line exists so that the window's own code has the one place it says
+        // it is to talk about; on this window what a person reads is the line under the
+        // top bar, and `status_line` says it to both.
+        let status = ui.add(shell, Label::plain("").truncate(Truncate::End));
+        ui.set_visible(status, false);
+        // The thumb bar (1.13), which holds what the page showing carries. It is filled
+        // by `show_page`, because the four targets of Posts are not the four of Thread.
+        let bar = ui.add(
+            shell,
+            Row::new().padding(2).gap(2).align(Flow::Center).rule_top(),
+        );
+        ui.set_min_size(bar, 0, page::BAR);
+        ui.set_visible(bar, false);
+        ui.focus(groups);
+
+        let small = Small {
+            back,
+            title,
+            menu,
+            line,
+            words,
+            retry,
+            bar,
+            aims: Vec::new(),
+            pages: vec![
+                (page::Page::Groups, groups_frame.into()),
+                (page::Page::Posts, posts_page.into()),
+                (page::Page::Thread, read_page.into()),
+                (page::Page::GoTo, go_page.into()),
+                (page::Page::Server, server_page.into()),
+                (page::Page::Link, link_page.into()),
+            ],
+            go_to: GoToPage { form, go },
+            server: ServerPage {
+                form: asked,
+                connect,
+            },
+            link: LinkPage {
+                form: link_form,
+                copy,
+            },
+        };
+        (
+            Ids {
+                // There is no menu bar here: the top bar's button is the way to the same
+                // lines (1.13).
+                menu: None,
+                panes: None,
+                parts: None,
+                groups,
+                groups_frame,
+                list_frame,
+                posts,
+                reading,
+                reading_scroll,
+                sorts,
+                sort,
+                top: top_range,
+                status,
+                search,
+                search_field,
+                search_scope,
+                search_sort,
+                search_close,
+                find,
+                find_field,
+            },
+            small,
+            shell.into(),
+        )
+    }
+
+    /// The state, with nothing in it yet and the tree that was just built under it. Every
+    /// part of what a person had come to — the model, the places, the drafts — is said
+    /// again by `refresh` out of the model, so a window that changes layout keeps them.
+    fn newest(
+        ids: Ids,
+        tools: Vec<Tool>,
+        small: Option<Small>,
+        layout: AnyId,
+        given: (u32, u32),
+    ) -> Self {
+        Self {
             model: Model::default(),
             memory: BTreeMap::new(),
             places: BTreeMap::new(),
@@ -464,34 +825,217 @@ impl App {
             revisiting: false,
             menu_labels: menus::Labels::default(),
             menu_accounts: (Vec::new(), None),
-            tools: toolbar,
+            tools,
             preview: None,
-            ids: Ids {
-                menu,
-                panes,
-                parts,
-                groups,
-                groups_frame,
-                list_frame,
-                posts,
-                reading,
-                reading_scroll,
-                sorts,
-                sort,
-                top,
-                status,
-                search,
-                search_field,
-                search_scope,
-                search_sort,
-                search_close,
-                find,
-                find_field,
-            },
+            ids,
+            small,
+            stack: page::Stack::new(),
+            given,
+            layout: Some(layout),
             closed: false,
+        }
+    }
+
+    /// Crosses the line between the two layouts when the size says it has (1.13). The
+    /// model, the places and what's on the way back are untouched; the controls are built
+    /// again and said what they show, which is what `refresh` is for.
+    fn resized<B: Backend>(&mut self, ui: &mut Ui<B>, width: u32, height: u32) {
+        self.given = (width, height);
+        let small = page::compact(width, height);
+        if small == self.small.is_some() {
+            return;
+        }
+        if let Some(gone) = self.layout.take() {
+            ui.remove(gone);
+        }
+        let (ids, tools, built, layout) = if small {
+            let (ids, small, layout) = Self::small_tree(ui);
+            (ids, Vec::new(), Some(small), layout)
+        } else {
+            let (ids, tools, layout) = Self::wide_tree(ui, height);
+            (ids, tools, None, layout)
         };
-        app.refresh(ui);
-        app
+        self.ids = ids;
+        self.tools = tools;
+        self.small = built;
+        self.layout = Some(layout);
+        // The new controls have been told nothing yet, so nothing may be taken for known
+        // about what they show.
+        self.shown = None;
+        self.shown_sort = None;
+        self.menu_labels = menus::Labels::default();
+        self.menu_accounts = (Vec::new(), None);
+        self.refresh(ui);
+    }
+
+    /// Which page is showing, what its bars say, and which of their targets can be used
+    /// (1.13). Said whenever anything else is said again, because a thumb bar's target is
+    /// usable exactly when the menu line of the same name is.
+    fn show_page<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(own) = self.small.as_ref() else {
+            return;
+        };
+        let at = self.stack.top();
+        // The page's own name: the program's on Groups, and the group's on the two pages
+        // that are about a group (1.13).
+        let named = match at {
+            page::Page::Groups => ui.intl().format(&m::bar_groups()),
+            // Where to go and where qoi is say what they are for, as the dialogs' titles
+            // did (1.13).
+            page::Page::GoTo => ui.intl().format(&m::go_to_title()),
+            page::Page::Server => ui.intl().format(&m::server_title()),
+            page::Page::Link => ui.intl().format(&m::link()),
+            _ => self.group_name(ui.intl()),
+        };
+        let open = self.open_state();
+        let labels = self.menu_labels;
+        let aims = compact::aims(at);
+        let bar = own.bar;
+        let (back, title) = (own.back, own.title);
+        let own = self.small.as_mut().expect("the window is small");
+        for (page, container) in own.pages.iter() {
+            ui.set_visible(*container, *page == at);
+        }
+        ui.set_visible(back, at.backed());
+        ui.update(title, |line, _| line.set_plain(&named));
+        // The bar is the page's, so it is rebuilt when the page is. Nothing in it is a
+        // command of its own: each target is the line a menu would carry, drawn unusable
+        // exactly when that line is (1.13).
+        for gone in own.aims.drain(..) {
+            ui.remove(gone.id);
+        }
+        for aim in aims {
+            let mut button = ToolButton::new(aim.icon(), aim.label(labels));
+            if let Some(shortcut) = aim.command().and_then(keys::Command::key) {
+                button = button.shortcut(shortcut.words());
+            }
+            let id = ui.add(bar, button);
+            // 44 by 44, so that a thumb has something to aim at (1.13), and sharing the
+            // bar's width so that four of them are the bar.
+            ui.set_min_size(id, page::TARGET, page::TARGET);
+            ui.set_flex(id, 1);
+            ui.set_enabled(id, aim.allowed(&open));
+            own.aims.push(Thumb { id, aim });
+        }
+        ui.set_visible(bar, !own.aims.is_empty());
+    }
+
+    /// Walks to a page (1.13). Nothing happens on the desktop layout, where the same
+    /// things are panes that are all showing at once.
+    fn walk_to<B: Backend>(&mut self, ui: &mut Ui<B>, at: page::Page) {
+        if self.small.is_none() {
+            return;
+        }
+        self.stack.show(at);
+        self.show_page(ui);
+    }
+
+    /// Back (1.13): a page that opened over another closes, else a thread goes to its
+    /// group's posts, else the posts go to the groups. Groups has nothing under it and no
+    /// Back to press.
+    fn back_page<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.small.is_none() || self.stack.back_to().is_none() {
+            return;
+        }
+        self.show_page(ui);
+    }
+
+    /// The top bar's menu (1.13): the lines this page carries, under the names of the
+    /// menus they come from. Made when it is pressed rather than kept up to date, so that
+    /// what a person reads is what is true as they read it.
+    fn small_menu<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(own) = self.small.as_ref() else {
+            return;
+        };
+        let at = self.stack.top();
+        let labels = self.menu_labels;
+        let open = self.open_state();
+        let account = menus::account_line(
+            self.model.groups.accounts.clone(),
+            self.model.groups.chosen(),
+        );
+        let entries = compact::entries(at, labels, &open, account);
+        let menu = own.menu;
+        // Under the button, as a menu opens under the line that opens it.
+        let (x, y) = self.where_in(ui, menu.into(), (0, page::BAR as i32));
+        ui.update(menu, |_, cx| open_context_menu(cx, entries, x, y, false));
+    }
+
+    /// The list's sort, opened from the thumb bar (1.13). The same choosing the desktop
+    /// window's sort row is, said as a menu because a phone's page has no room for the
+    /// row; what is chosen does exactly what choosing it there does.
+    fn sort_choice<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let offered = self.offered(ui.intl());
+        let Some(list) = self.model.list.as_ref() else {
+            return;
+        };
+        let current = match &list.view {
+            View::Group { sort, t, .. } => (*sort, *t),
+            _ => return,
+        };
+        let mut entries: Vec<MenuEntry> = offered
+            .iter()
+            .map(|(sort, words)| {
+                MenuEntry::Item(
+                    MenuItem::new(marked(words), LIST_SORT_FIRST + *sort as u32)
+                        .radio()
+                        .checked(*sort == current.0),
+                )
+            })
+            .collect();
+        // Over what period Top counts, beside it: one place for both of the choices the
+        // desktop window's two selects make.
+        let past: Vec<MenuEntry> = ranges(ui.intl())
+            .into_iter()
+            .map(|(t, words)| {
+                MenuEntry::Item(
+                    MenuItem::new(marked(&words), TOP_FIRST + t as u32)
+                        .radio()
+                        .checked(t == current.1),
+                )
+            })
+            .collect();
+        entries.push(MenuEntry::Item(
+            MenuItem::new(m::top_period(), TOP_FIRST).submenu(past),
+        ));
+        let at = self.ids.posts.into();
+        let (x, y) = self.where_in(ui, at, (0, 0));
+        let posts = self.ids.posts;
+        ui.update(posts, |_, cx| {
+            open_context_menu(cx, entries, x, y.saturating_sub(8), false)
+        });
+    }
+
+    /// What the lines of the table can be used on now (1.9), said the same way to the
+    /// menu bar, the toolbar, the thumb bar and the top bar's menu.
+    fn open_state(&self) -> menus::Open {
+        let target = self.view().and_then(View::target);
+        menus::Open {
+            thread: self.model.thread.is_some(),
+            group: self.model.list.is_some(),
+            hide_read: self.model.list.as_ref().is_some_and(|list| list.hide_read),
+            zoom: self.zoom,
+            signed_in: self.model.groups.signed_in,
+            // A `+` group, Front page, All and a person's posts are not things a
+            // person joins (1.4, 1.8).
+            subscribable: target.as_ref().is_some_and(|target| target.subscribable()),
+        }
+    }
+
+    /// What a row of the post list that was used does (1.5). Whatever was about to be
+    /// opened by landing on it is being opened now, or was a row that isn't a post at all.
+    fn row_used<B: Backend>(&mut self, ui: &mut Ui<B>, key: Option<&str>) {
+        self.preview = None;
+        match key {
+            Some("load-more") => {
+                let asking = self.model.list.as_mut().and_then(model::List::more);
+                self.asking_for(asking);
+                self.status_line(ui);
+            }
+            Some("try-again") => self.retry_list(ui),
+            Some(id) => self.open_post(ui, id),
+            None => {}
+        }
     }
 
     /// The reading pane, for a program or a test that needs to ask it where something is
@@ -511,9 +1055,55 @@ impl App {
         self.go_to.as_ref()
     }
 
+    /// The field of the Go to Group page, while that page is the one showing (1.13). On a
+    /// desktop window the asking is a dialog and this says nothing; on a phone it is a page
+    /// of this window and there is no second window to ask about.
+    pub fn go_to_field(&self) -> Option<go_to::Field> {
+        if self.stack.top() != page::Page::GoTo {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.go_to.form.field())
+    }
+
+    /// The field of the Server page, while that page is the one showing (1.13), said the
+    /// same way as Go to Group's.
+    pub fn server_field(&self) -> Option<Id<TextArea>> {
+        if self.stack.top() != page::Page::Server {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.server.form.field())
+    }
+
+    /// The field of the page that says an address Rag can't show, while that page is the
+    /// one showing (1.13). What's in it is what Copy copies.
+    pub fn link_field(&self) -> Option<Id<TextArea>> {
+        if self.stack.top() != page::Page::Link {
+            return None;
+        }
+        self.small.as_ref().map(|small| small.link.form.field())
+    }
+
     /// The Server dialog, while it's open (1.11).
     pub fn server(&self) -> Option<&server::Server> {
         self.server.as_ref()
+    }
+
+    /// The dialogs open over this window, by id, for a program or a test that needs to see    /// what one of them looks like from outside — which is how a small window checks that a
+    /// dialog it opens stays inside it (1.13). The Reply window isn't here: it's a window of
+    /// its own, not a dialog over this one.
+    pub fn dialogs(&self) -> Vec<u32> {
+        let mut open = Vec::new();
+        for id in [
+            self.link.as_ref().map(external::Link::id),
+            self.go_to.as_ref().map(go_to::GoTo::id),
+            self.server.as_ref().map(server::Server::id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            open.push(id);
+        }
+        open
     }
 
     /// What the Find field has matched, and which of those is being shown (1.9). For a
@@ -573,13 +1163,20 @@ impl App {
     /// The status line (1.3), so a test can read what the window says there instead of
     /// guessing which label it is from the words it happens to be holding.
     pub fn status_line_id(&self) -> AnyId {
-        self.ids.status.into()
+        // On a small window the words a person reads are the line under the top bar;
+        // the one below is there so that the window has one place to say them (1.13).
+        match &self.small {
+            Some(own) => own.words.into(),
+            None => self.ids.status.into(),
+        }
     }
 
     /// How wide the groups pane is, as the window it is in has it (1.3).
     pub fn groups_width<B: Backend>(&self, ui: &Ui<B>) -> u32 {
-        ui.get(self.ids.panes)
-            .map_or(0, |split: &Split| split.position())
+        let Some(panes) = self.ids.panes else {
+            return 0;
+        };
+        ui.get(panes).map_or(0, |split: &Split| split.position())
     }
 
     /// Whether the Keys window has been asked for. Taken, so it's opened once (1.9).
@@ -835,6 +1432,25 @@ impl App {
             }
             self.link = None;
         }
+        // Go to Group, as a page of this window (1.13): the same asking as the dialog —
+        // Enter or the button says the name, a name that isn't one is said on the page and
+        // the words stay — and Back is what closes it.
+        if self.small.is_some() && self.stack.top() == page::Page::GoTo {
+            let asked = &self.small.as_ref().expect("the window is small").go_to;
+            let field = asked.form.field();
+            let used = matches!(&event, Event::Submitted(at) if *at == field)
+                || matches!(&event, Event::Activated(at) if *at == asked.go);
+            if used {
+                if let Some(place) = asked.form.asked(ui) {
+                    self.back_page(ui);
+                    match place {
+                        Place::List(view) => self.show_view(ui, view),
+                        Place::Thread { group, link } => self.open_at(ui, &group, &link),
+                    }
+                }
+                return;
+            }
+        }
         if let Some(at) = &self.go_to {
             // Go to Group (1.9). A name that isn't one is said in the dialog, which
             // stays open; a place is opened and the dialog is done.
@@ -852,6 +1468,33 @@ impl App {
                     }
                     return;
                 }
+            }
+        }
+        // The address of a picture, as a page (1.13). Copy takes it to the clipboard and the
+        // page stays, because the address is what was asked for; Back is what leaves it.
+        if let Some(page) = self.small.as_ref().map(|small| &small.link)
+            && self.stack.top() == page::Page::Link
+            && matches!(&event, Event::Activated(at) if *at == page.copy)
+        {
+            page.form.copied(ui);
+            return;
+        }
+        // Server, as a page of this window (1.13): the same asking as the dialog. Connect
+        // or Enter takes the address; the page stays until something answers there, and
+        // says why if nothing does.
+        if self.small.is_some() && self.stack.top() == page::Page::Server {
+            let page = &self.small.as_ref().expect("the window is small").server;
+            let field = page.form.field();
+            let used = matches!(&event, Event::Submitted(at) if *at == field)
+                || matches!(&event, Event::Activated(at) if *at == page.connect);
+            if used {
+                if let Some(at) = page.form.asked(ui) {
+                    self.waiting_about = Some((at.clone(), self.address.clone()));
+                    self.address = Some(at.clone());
+                    self.next_address = Some(Some(at));
+                    self.ask(Request::Health);
+                }
+                return;
             }
         }
         if let Some(at) = &self.server {
@@ -873,6 +1516,43 @@ impl App {
             }
         }
         match event {
+            // The size the window was given is the only thing that decides which layout
+            // it is, and a window that crosses the line changes nothing else (1.13).
+            Event::Resized { width, height } => self.resized(ui, width, height),
+            // Back, the menu, and the thumb bar's four targets (1.13). They are looked
+            // for in the small layout's own parts, which only exist when it is built.
+            Event::Activated(id) if self.small.as_ref().is_some_and(|own| own.back == id) => {
+                self.back_page(ui);
+            }
+            Event::Activated(id) if self.small.as_ref().is_some_and(|own| own.menu == id) => {
+                self.small_menu(ui);
+            }
+            Event::Activated(id)
+                if self
+                    .small
+                    .as_ref()
+                    .is_some_and(|own| own.aims.iter().any(|aim| aim.id == id)) =>
+            {
+                let aim = self
+                    .small
+                    .as_ref()
+                    .and_then(|own| own.aims.iter().find(|aim| aim.id == id).copied());
+                match aim.and_then(|thumb| thumb.aim.command()) {
+                    Some(command) => self.do_command(ui, command),
+                    // The bar's `Sort` opens the choosing the desktop window's sort row
+                    // is, because there is no room for the row here (1.13).
+                    None => self.sort_choice(ui),
+                }
+            }
+            Event::Activated(id) if self.small.as_ref().is_some_and(|own| own.retry == id) => {
+                // The one thing to do about what the line above it says (1.13): ask the
+                // group list again if that's what came back wrong, and this list else.
+                if self.groups_error.is_some() {
+                    self.retry_groups(ui);
+                } else {
+                    self.retry_list(ui);
+                }
+            }
             Event::CloseRequested => self.closed = true,
             // Search (1.10): Enter in the field searches; its scope and sort are chosen
             // there; its button, or Escape, puts the row away.
@@ -944,37 +1624,23 @@ impl App {
             // (1.5): the same whether the key moved it or the pointer did.
             Event::RowChosen(id, row) if id == self.ids.posts => {
                 let key = self.key_of(ui, self.ids.posts, row);
-                self.select(ui, key.as_deref());
+                // On a phone there is no selecting without opening: one tap does what the
+                // click and Enter together do on the desktop, and nothing is asked for on
+                // the way that a second tap would undo (1.13).
+                if self.small.is_some() {
+                    self.row_used(ui, key.as_deref());
+                } else {
+                    self.select(ui, key.as_deref());
+                }
             }
             // Enter, a click: the post is opened (1.5).
             Event::RowActivated(id, row) if id == self.ids.posts => {
                 let key = self.key_of(ui, self.ids.posts, row);
-                // Whatever was about to be opened by landing on it is being opened now,
-                // or was a row that isn't a post at all.
-                self.preview = None;
-                match key.as_deref() {
-                    Some("load-more") => {
-                        let asking = self.model.list.as_mut().and_then(model::List::more);
-                        self.asking_for(asking);
-                        self.status_line(ui);
-                    }
-                    Some("try-again") => self.retry_list(ui),
-                    Some(id) => self.open_post(ui, id),
-                    None => {}
-                }
+                self.row_used(ui, key.as_deref());
             }
             Event::RowChosen(id, at) if id == self.ids.sort => {
-                let chosen = self.offered(ui.intl()).get(at).map(|(sort, _)| *sort);
-                if let Some(sort) = chosen {
-                    let t = self.view().and_then(|view| match view {
-                        View::Group { t, .. } => Some(*t),
-                        _ => None,
-                    });
-                    if let (Some(list), Some(t)) = (self.model.list.as_mut(), t) {
-                        let asking = list.set_sort(sort, t);
-                        self.asking_for(asking);
-                        self.refresh(ui);
-                    }
+                if let Some(sort) = self.offered(ui.intl()).get(at).map(|(sort, _)| *sort) {
+                    self.choose_sort(ui, sort);
                 }
             }
             Event::RowChosen(id, at) if id == self.ids.top => {
@@ -1065,6 +1731,11 @@ impl App {
                     if let Some(at) = self.server.take() {
                         at.close(ui);
                     }
+                    // On a phone the asking was a page, and an address that answered is a
+                    // reason to leave it (1.13).
+                    if self.stack.top() == page::Page::Server {
+                        self.back_page(ui);
+                    }
                     self.error = None;
                     // Everything the old address was answering for has to be asked again.
                     self.opened = false;
@@ -1076,6 +1747,12 @@ impl App {
                         self.next_address = Some(was);
                         if let Some(dialog) = &self.server {
                             dialog.refused(ui, why);
+                        } else if let Some(small) = self.small.as_ref() {
+                            // On a phone the asking is a page of the window, and that is
+                            // where a refusal is said (1.13).
+                            if self.stack.top() == page::Page::Server {
+                                small.server.form.refused(ui, why);
+                            }
                         }
                     }
                     self.error = Some(why.clone());
@@ -1263,6 +1940,11 @@ impl App {
     /// Alt-Left, or the browser's back button: the place before this one (1.9). Nothing
     /// is closed by going back; the places are still there to come forward to.
     fn back<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // On a phone, Back is the page under this one, not the history of places (1.13).
+        if self.small.is_some() {
+            self.back_page(ui);
+            return;
+        }
         if let Some(place) = self.history.back() {
             self.revisit(ui, place);
         }
@@ -1327,14 +2009,64 @@ impl App {
             self.do_command(ui, what);
             return;
         }
+        // The list's sort and the period Top counts over, from a small window's thumb
+        // bar (1.13): the same two choices the desktop window's sort row makes. These are
+        // numbered above the accounts, so they are looked for first — the account range
+        // has no end to it, and would otherwise swallow everything above its start.
+        if let Some(sort) = number
+            .checked_sub(LIST_SORT_FIRST)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| LIST_SORTS.get(at).copied())
+        {
+            self.choose_sort(ui, sort);
+            return;
+        }
+        if let Some(t) = number
+            .checked_sub(TOP_FIRST)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| TOP_RANGES.get(at).copied())
+        {
+            self.choose_range(ui, t);
+            return;
+        }
         // The account lines are under their own numbers, above every command there is.
         // The only line there is without an account says there aren't any, and can't be
-        // used, so this is only ever reached with one (1.11).
+        // used, so this is only ever reached with one (1.11). A submenu's number is above
+        // these too and asks for nothing: the toolkit opens a submenu itself (1.13).
         if let Some(at) = number.checked_sub(keys::ACCOUNT_FIRST + 1) {
             self.choose_account(ui, at as usize);
             return;
         }
+        // What's left is the comment sort, which is numbered below the commands (1.6).
         self.sort_menu(ui, number);
+    }
+
+    /// Which order the list is to be in (1.5), from whichever control chooses it.
+    fn choose_sort<B: Backend>(&mut self, ui: &mut Ui<B>, sort: Sort) {
+        let t = self.view().and_then(|view| match view {
+            View::Group { t, .. } => Some(*t),
+            _ => None,
+        });
+        let Some(list) = self.model.list.as_mut() else {
+            return;
+        };
+        let asking = list.set_sort(sort, t.unwrap_or(Top::All));
+        self.asking_for(asking);
+        self.refresh(ui);
+    }
+
+    /// And over what period, when it's Top (1.5).
+    fn choose_range<B: Backend>(&mut self, ui: &mut Ui<B>, t: Top) {
+        let sort = match self.view() {
+            Some(View::Group { sort, .. }) => *sort,
+            _ => return,
+        };
+        let Some(list) = self.model.list.as_mut() else {
+            return;
+        };
+        let asking = list.set_sort(sort, t);
+        self.asking_for(asking);
+        self.refresh(ui);
     }
 
     /// Use another account (1.11). qoi answers with the accounts again, which is what
@@ -1428,6 +2160,11 @@ impl App {
     /// that isn't the reading pane is hidden and nothing about it is changed, so the
     /// panes come back exactly where they were.
     fn set_zoom<B: Backend>(&mut self, ui: &mut Ui<B>, zoom: bool) {
+        // A small window is one pane at a time already (1.13): there is nothing for
+        // zooming to take away, and its menu says so by not carrying the line.
+        if self.small.is_some() {
+            return;
+        }
         self.zoom = zoom;
         ui.set_visible(self.ids.groups_frame, !zoom);
         ui.set_visible(self.ids.list_frame, !zoom);
@@ -1528,9 +2265,10 @@ impl App {
             None
         };
         let Some(text) = text else { return };
-        // The menu bar is only a way to the clipboard, which belongs to the window.
+        // The clipboard belongs to the window, and any control will do to reach it. The
+        // status label is in both layouts, which the menu bar is not (1.13).
         let words = text;
-        ui.update(self.ids.menu, |_, cx| cx.set_clipboard(&words));
+        ui.update(self.ids.status, |_, cx| cx.set_clipboard(&words));
     }
 
     /// Copy Link: the address of the post, as Reddit gives it (1.9). The permalink is
@@ -1540,7 +2278,7 @@ impl App {
             return;
         };
         let address = post.permalink.clone();
-        ui.update(self.ids.menu, |_, cx| cx.set_clipboard(&address));
+        ui.update(self.ids.status, |_, cx| cx.set_clipboard(&address));
     }
 
     /// The post in the reading pane.
@@ -1782,6 +2520,14 @@ impl App {
 
     /// Go to Group (1.9). One at a time; asking again brings the same one forward.
     fn open_go_to<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // On a phone this is a page of the window rather than a second one: Back is how it
+        // goes away, and there is only ever one of it (1.13).
+        if let Some(small) = self.small.as_ref() {
+            let field = small.go_to.form.field();
+            self.walk_to(ui, page::Page::GoTo);
+            ui.focus(field);
+            return;
+        }
         if self.go_to.is_some() {
             return;
         }
@@ -1790,6 +2536,21 @@ impl App {
 
     /// Server (1.11).
     fn open_server<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // On a phone this is a page of the window rather than a second one (1.13), with the
+        // address it has now in the field, as the dialog would have it.
+        if self.small.is_some() {
+            let (field, at) = {
+                let small = self.small.as_ref().expect("the window is small");
+                (small.server.form.field(), self.address.clone())
+            };
+            // The walk is what shows the page; the address goes in it after, so that a
+            // page rebuilt by the walk is the one that gets it (1.13).
+            self.walk_to(ui, page::Page::Server);
+            let small = self.small.as_ref().expect("the window is small");
+            small.server.form.shown_with(ui, at.as_deref());
+            ui.focus(field);
+            return;
+        }
         if self.server.is_some() {
             return;
         }
@@ -1811,16 +2572,19 @@ impl App {
         }
         self.remembered = said.sorts.clone();
         // The panes keep what they can of what was asked for: a window that has been
-        // made smaller since takes less of it, and the split says so itself.
-        let groups = said.groups_width;
-        ui.update(self.ids.panes, |panes, _| panes.set_position(groups));
-        let list = said.list_height;
-        let room = self
-            .pane_size(ui, self.ids.parts.into())
-            .map_or(0, |(_, height)| height);
-        ui.update(self.ids.parts, |panes, _| {
-            panes.set_position(room.saturating_sub(list))
-        });
+        // made smaller since takes less of it, and the split says so itself. A small
+        // window has no splits, so there is nothing to put back (1.13).
+        if let (Some(panes), Some(parts)) = (self.ids.panes, self.ids.parts) {
+            let groups = said.groups_width;
+            ui.update(panes, |panes, _| panes.set_position(groups));
+            let list = said.list_height;
+            let room = self
+                .pane_size(ui, parts.into())
+                .map_or(0, |(_, height)| height);
+            ui.update(parts, |panes, _| {
+                panes.set_position(room.saturating_sub(list))
+            });
+        }
         if let Some(name) = &said.group {
             // The group is where the window was, and it is opened rather than waited for:
             // nothing else is opened on its account of where it is (1.4).
@@ -1845,20 +2609,25 @@ impl App {
             Some(View::Group { name, .. }) => Some(name.clone()),
             _ => None,
         };
-        let list =
-            self.pane_size(ui, self.ids.parts.into())
+        // A phone's window has no bars to drag and no split to settle, so what it keeps
+        // is what was kept before (1.13).
+        let list = self.ids.parts.map_or(store::LIST_HEIGHT, |parts| {
+            self.pane_size(ui, parts.into())
                 .map_or(store::LIST_HEIGHT, |(_, height)| {
-                    height
-                        .saturating_sub(ui.get(self.ids.parts).map_or(0, |panes| panes.position()))
-                });
+                    height.saturating_sub(ui.get(parts).map_or(0, |panes| panes.position()))
+                })
+        });
+        let groups_width = self
+            .ids
+            .panes
+            .and_then(|panes| ui.get(panes).map(|panes| panes.position()))
+            .unwrap_or(store::GROUPS_WIDTH);
         store::Settings {
             server: self.address.clone(),
             group,
             sorts,
             hide_read: self.hide_read,
-            groups_width: ui
-                .get(self.ids.panes)
-                .map_or(store::GROUPS_WIDTH, |panes| panes.position()),
+            groups_width,
             list_height: list,
         }
     }
@@ -2063,6 +2832,16 @@ impl App {
             // Anywhere else Rag can't show: the whole address, so it can be copied. There is
             // no browser to send it to (1.7, 1.12).
             Link::Outside(address) => {
+                // On a phone the address is a page of this window (1.13), said the same way
+                // as the dialog says it: all of it, and all of it selected.
+                if self.small.is_some() {
+                    self.walk_to(ui, page::Page::Link);
+                    let small = self.small.as_mut().expect("the window is small");
+                    small.link.form.shown_with(ui, &address);
+                    let field = small.link.form.field();
+                    ui.focus(field);
+                    return;
+                }
                 self.link = external::show(ui, &address);
             }
         }
@@ -2238,6 +3017,8 @@ impl App {
             self.select_id(ui, &id);
         }
         self.leave_reading(ui);
+        // On a phone, opening a post is going to its thread (1.13).
+        self.walk_to(ui, page::Page::Thread);
         // A thread is a place too (1.9).
         if !self.revisiting {
             self.history.visit(Place::Thread {
@@ -2429,6 +3210,8 @@ impl App {
             list.hide_read = self.hide_read;
         }
         self.asking_for(asking);
+        // On a phone, opening a group is going to its posts (1.13).
+        self.walk_to(ui, page::Page::Posts);
         self.refresh(ui);
     }
 
@@ -2572,6 +3355,8 @@ impl App {
         self.show_reading(ui);
         self.status_line(ui);
         self.sync_menus(ui);
+        // And to the page that's showing, whose bars carry the same commands (1.13).
+        self.show_page(ui);
         let title = self.title(ui);
         let _ = ui.set_title(&title);
     }
@@ -2588,6 +3373,7 @@ impl App {
                 .is_some_and(|target| self.model.groups.subscribed(target.name())),
             read: self.marked().is_some_and(|id| self.model.read.is_read(id)),
         };
+        let bar = self.ids.menu;
         if wanted != self.menu_labels {
             // Only the menus with a line whose name depends on the state are rebuilt.
             for menu in [Menu::Group, Menu::Post] {
@@ -2595,23 +3381,17 @@ impl App {
                     .iter()
                     .position(|at| *at == menu)
                     .unwrap_or_default();
-                ui.update(self.ids.menu, |bar, cx| {
+                let Some(bar) = bar else { continue };
+                ui.update(bar, |bar, cx| {
                     bar.set_entries(cx, at, menus::entries(menu, wanted))
                 });
             }
             self.menu_labels = wanted;
         }
-        let open = menus::Open {
-            thread: self.model.thread.is_some(),
-            group: self.model.list.is_some(),
-            hide_read: self.model.list.as_ref().is_some_and(|list| list.hide_read),
-            zoom: self.zoom,
-            signed_in: self.model.groups.signed_in,
-            // A `+` group, Front page, All and a person's posts are not things a
-            // person joins (1.4, 1.8).
-            subscribable: target.as_ref().is_some_and(|target| target.subscribable()),
-        };
-        menus::sync(ui, self.ids.menu, &open);
+        let open = self.open_state();
+        if let Some(bar) = bar {
+            menus::sync(ui, bar, &open);
+        }
         // The same state, said to the toolbar: a button is usable exactly when the line
         // in the menu that does the same thing is (1.3, 1.9).
         for tool in self.tools.clone() {
@@ -2619,7 +3399,8 @@ impl App {
         }
         // The accounts are what the server said, and the only menu line that is (1.11).
         // Said only when they change, because a menu a person is reading isn't closed on
-        // them by an answer arriving.
+        // them by an answer arriving. A small window asks for them when its menu is
+        // opened instead, which is as current and needs nothing kept up to date (1.13).
         let accounts = (
             self.model.groups.accounts.clone(),
             self.model.groups.chosen(),
@@ -2627,13 +3408,15 @@ impl App {
         if accounts != self.menu_accounts {
             let (names, chosen) = accounts.clone();
             let signed_in = self.model.groups.signed_in;
-            ui.update(self.ids.menu, |bar, cx| {
-                bar.set_submenu(
-                    cx,
-                    keys::ACCOUNT_FIRST,
-                    menus::accounts(&names, chosen, signed_in),
-                )
-            });
+            if let Some(bar) = bar {
+                ui.update(bar, |bar, cx| {
+                    bar.set_submenu(
+                        cx,
+                        keys::ACCOUNT_FIRST,
+                        menus::accounts(&names, chosen, signed_in),
+                    )
+                });
+            }
             self.menu_accounts = accounts;
         }
     }
@@ -2944,7 +3727,21 @@ impl App {
             },
         };
         let words = words.to_string();
-        ui.update(self.ids.status, |line, _| line.set_plain(words));
+        ui.update(self.ids.status, |line, _| line.set_plain(&words));
+        // A small window has no status line (1.13). What went wrong is said under its
+        // top bar instead, with the one thing to do about it; what a status line would
+        // have said about how many posts there are has no place there and is not said.
+        if let Some(own) = &self.small {
+            let wrong = matches!(state, Some(model::State::Failed(_))) || self.error.is_some();
+            // Try again answers a list or a group list that came back wrong, and nothing
+            // else: a write that was refused isn't the same thing as a network that was.
+            let again =
+                matches!(state, Some(model::State::Failed(_))) || self.groups_error.is_some();
+            let (line, said, retry) = (own.line, own.words, own.retry);
+            ui.set_visible(line, wrong);
+            ui.update(said, |line, _| line.set_plain(words));
+            ui.set_visible(retry, again);
+        }
     }
 
     /// Something the status line is to say that isn't an error (1.6). The next thing

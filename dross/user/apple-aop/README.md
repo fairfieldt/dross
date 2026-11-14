@@ -24,8 +24,10 @@ An AOP that has been halted does not start again, neither from the memory it lef
 it, so a restart never stops it. On init's stop request the owner turns the microphones off and hands the next run the
 running RTKit session, every endpoint's rings, the DMA domain and every buffer; the next run carries on without a new
 boot. On hallow that takes 24 ms, and a capture through the service works after it
-(`results/apple-m2/mic/run-5/result.md`). Capture sessions open at the time end: a program sees its endpoint close and
-connects again.
+(`results/apple-m2/mic/run-5/result.md`). The capture services' channels and every program's open endpoint go over
+too, so no program has to connect again: a session that was capturing carries on, and reads the time the microphones
+were off as dropped frames. The Recorder writes those as silence (`aarch64/test-virtio.py recorder` restarts the fake
+microphone during a take).
 
 If the owner dies without handing over, the AOP is left running with buffers nobody holds. The next run refuses to
 touch it and the microphones stay off until the machine restarts.

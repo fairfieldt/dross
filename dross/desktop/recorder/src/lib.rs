@@ -122,7 +122,7 @@ pub enum Why {
     DiskFull,
     NotAllowed,
     Busy,
-    /// The capture endpoint closed: its service restarted, and only a new start of this program gets another.
+    /// The capture endpoint closed. A driver restart keeps it open, so this is the driver failing.
     Gone,
     /// Anything else, by its code name.
     Other(String),

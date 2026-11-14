@@ -304,6 +304,9 @@ pub struct List {
     /// The least height of a line of title and of detail, which is what's guessed.
     line: u32,
     small_line: u32,
+    /// The least height a row is given, whatever is in it. Zero, which is what every list
+    /// that says nothing has, leaves a row the height of its own content.
+    row_least: u32,
     /// How far down those lines their baselines run, in physical pixels.
     baselines: (i32, i32),
     ellipsis: Option<TextLayout>,
@@ -331,6 +334,7 @@ impl List {
             scale: 1,
             line: 0,
             small_line: 0,
+            row_least: 0,
             baselines: (0, 0),
             ellipsis: None,
             small_ellipsis: None,
@@ -344,6 +348,13 @@ impl List {
     /// Letters go to the program, for a window that uses them as shortcuts, instead of finding rows.
     pub fn without_type_ahead(mut self) -> Self {
         self.type_ahead = None;
+        self
+    }
+    /// Gives every row at least this much height, in logical pixels, so that a list a thumb is
+    /// aimed at has rows a thumb hits. A row whose own content is taller is left that tall: this
+    /// is a floor, never a ceiling.
+    pub fn row_least(mut self, height: u32) -> Self {
+        self.row_least = height;
         self
     }
     /// Its rows are the window's parts, to go between: it says so to tests and assistive technology.
@@ -507,7 +518,7 @@ impl List {
         };
         let text = self.line * (row.title_lines as u32).max(1) + self.small_line * details as u32;
         let least = if matches!(row.mark, Some(Mark::Icon(..))) { ICON } else { 0 };
-        text.max(least) + PAD_Y * 2
+        (text.max(least) + PAD_Y * 2).max(self.row_least)
     }
     /// Puts the rows one below another.
     fn stack(&mut self) {
@@ -600,7 +611,7 @@ impl List {
             text += (lift(baselines.1, line.baseline(), scale) as u32 + line.height_of(shown).div_ceil(scale)).max(small_line);
         }
         let least = if matches!(row.mark, Some(Mark::Icon(..))) { ICON } else { 0 };
-        let height = text.max(least) + PAD_Y * 2;
+        let height = (text.max(least) + PAD_Y * 2).max(self.row_least);
         let changed = height != laid.height;
         laid.height = height;
         changed

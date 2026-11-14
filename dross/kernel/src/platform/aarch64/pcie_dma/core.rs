@@ -293,10 +293,11 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-/// `generation`: the lease epoch the next claim must carry; a proven release moves it on.
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
+/// `generation`: the lease epoch the next claim must carry; a proven release moves it on. `stopped`: a release has
+/// done its first half (`release_stop`) and waits to finish.
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, generation: u64, stopped: bool, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence>, cold_passive1:Option<super::cold_boundary::PassiveEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, generation: 1, stopped: false, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None, cold_passive1:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn generation(&self) -> u64 { self.generation }
@@ -447,13 +448,16 @@ impl<B: Backend> Engine<B> {
     /// Any failure keeps the seal and everything it retains, as before. Returns how the endpoint was reset: true
     /// if this release stopped training and saw the link go down, false if training already read stopped.
     pub fn release(&mut self, lease: &Lease) -> Result<bool, Error> {
-        if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
-            return Err(Error::AccessDenied);
-        }
-        let state = self.state.as_ref().filter(|s| s.published).ok_or(Error::NotFound)?;
-        let routes = state.baseline.as_ref().ok_or(Error::NotFound)?.routes;
-        // Fails before anything is torn down if no generation is left.
-        let next = self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        self.release_stop(lease)?;
+        self.release_finish(lease)
+    }
+    /// Steps 1-3: DMA stopped at the bridge and the DART back at its boot values. The link and its config space
+    /// still answer, so a function owned by another process (Bluetooth, owner.rs `release`) can stop touching its
+    /// BARs before `release_finish` takes the link down.
+    pub fn release_stop(&mut self, lease: &Lease) -> Result<(), Error> {
+        self.releasable(lease)?;
+        if self.stopped { return Err(Error::InvalidArgs); }
+        self.generation.checked_add(1).ok_or(Error::NoResources)?;
         let mut r = Released::new(&mut self.backend)?;
         if r.read(Register::Dart(0x1000))? != 0 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
         r.store(Register::Config(0, 4), 2)?;
@@ -463,6 +467,17 @@ impl<B: Backend> Engine<B> {
         r.store(Register::Dart(0x1000), 1)?;
         r.flush()?;
         if r.read(Register::Dart(0x1400))? != 0 || r.read(Register::Dart(0x1000))? != 1 || r.read(Register::Dart(0xc00))? & 1 != 0 { return Err(Error::Busy); }
+        self.stopped = true;
+        Ok(())
+    }
+    /// Steps 4-6, after `release_stop`.
+    pub fn release_finish(&mut self, lease: &Lease) -> Result<bool, Error> {
+        self.releasable(lease)?;
+        if !self.stopped { return Err(Error::InvalidArgs); }
+        let routes = self.state.as_ref().and_then(|s| s.baseline.as_ref()).ok_or(Error::NotFound)?.routes;
+        // Fails before anything is torn down if no generation is left.
+        let next = self.generation.checked_add(1).ok_or(Error::NoResources)?;
+        let mut r = Released::new(&mut self.backend)?;
         let stopped_here = r.read(Register::Port(LTSSM))? & 1 != 0;
         if stopped_here {
             r.store(Register::Port(PORT_EVENTS), LINK_DOWN)?;
@@ -483,8 +498,14 @@ impl<B: Backend> Engine<B> {
         let mut state = self.state.take().unwrap();
         state.published = false;
         drop(state);
-        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0; self.generation = next;
+        self.phase = Phase::Fresh; self.owner = 0; self.epoch = 0; self.generation = next; self.stopped = false;
         Ok(stopped_here)
+    }
+    fn releasable(&self, lease: &Lease) -> Result<(), Error> {
+        if self.owner != lease.owner || self.epoch != lease.epoch || self.phase != Phase::Sealed || self.cold.is_some() || lease.live() {
+            return Err(Error::AccessDenied);
+        }
+        self.state.as_ref().filter(|s| s.published).map(|_| ()).ok_or(Error::NotFound)
     }
 }
 

@@ -106,4 +106,8 @@ GPU lost and tried for 10 s, as designed:
 - results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five realms with 1143 buffers; at one retirement
   attempt per 10 ms two renderers were not retired within the 4 s deadline. A stop now tries on every pass.
 
+- results/apple-m2/m2-gpu/agxd-restart/slot7-20261114-0317 (6834bded2): every realm retired in 100 ms, but the
+  handoff waited on a finished retirement row (Complete) until the deadline; the settled check now counts only
+  unfinished ones. The compositor kept the desktop by composing on the CPU, 10 s after the loss.
+
 The adopting start has not run yet: no restart has reached it.

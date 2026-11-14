@@ -57,6 +57,10 @@ impl<C: Calls> Caller<C> {
             state: State::Fresh,
         })
     }
+    /// The SocDma grant, until a domain is created from it.
+    pub fn authority(&self) -> Option<&C::Authority> {
+        self.authority.as_ref()
+    }
     pub fn state(&self) -> State {
         self.state
     }

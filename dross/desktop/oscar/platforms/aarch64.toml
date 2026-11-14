@@ -10,10 +10,10 @@ drivers = [
 ]
 # Software rendering for Linux GL programs: QEMU gives programs no GPU.
 launcher = "%LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# QEMU's user network answers DNS at 10.0.2.3: netd's resolver, which every app with network reach is given, asks it.
+netd = "%dns-server=10.0.2.3"
 end = ["sleep 604800000", "reboot"]
 
 [features.browser]
-# The Servo browser renders on the CPU here, and resolves names through netd.
-channels = ["channel resolver"]
-netd = "@resolver=native/resolver %dns-server=10.0.2.3"
-launcher = "@resolver=grant/oscar-browser-window/resolver %gpu-software=1"
+# The Servo browser renders on the CPU here.
+launcher = "%gpu-software=1"

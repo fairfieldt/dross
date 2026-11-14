@@ -7,10 +7,11 @@ extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
 use core::{fmt, time::Duration};
 
-#[cfg(feature = "native")]
-pub mod native;
 #[cfg(feature = "std")]
 pub mod host;
+#[cfg(feature = "native")]
+pub mod native;
+pub mod pool;
 pub mod socks;
 
 const MAX_HEAD_LINE: usize = 64 << 10;
@@ -27,12 +28,18 @@ pub enum Error {
     Protocol(&'static str),
     /// Asked not to wait, this can't go on yet. Nothing is lost: call it again later.
     WouldBlock,
+    /// The connection ended before an answer began. This is what a server that grew
+    /// tired of a connection it had kept says, and it is worth distinguishing from a
+    /// server that said something illegal: one is worth asking again, the other says
+    /// the same thing twice.
+    Closed,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Connect(what) | Error::Io(what) => f.write_str(what),
             Error::Protocol(what) => f.write_str(what),
+            Error::Closed => f.write_str("the connection ended before an answer"),
             Error::WouldBlock => f.write_str("would block"),
         }
     }
@@ -77,6 +84,23 @@ pub struct Timeouts {
     pub write: Duration,
 }
 
+/// What one exchange cost, in the same parts however it was asked, so that two programs
+/// and a log mean the same thing by the same names and a slow connect isn't argued
+/// about. Nanoseconds on a clock that only goes forward — the same reading the caller
+/// times the rest of the exchange with, which is why it isn't a `Duration` the caller
+/// has no way to compare against. The body is the caller's to time: it reads it, and how
+/// much of it they want is theirs to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Phases {
+    /// Making the connection, when this request made one. Zero when it didn't.
+    pub connect: u64,
+    /// From having the whole request sent to the first byte of the answer's head.
+    pub waiting: u64,
+    /// Whether the connection was one already had. This is the whole reason to keep
+    /// them: a connection that is already open has paid for TCP and for TLS already.
+    pub reused: bool,
+}
+
 /// `headers` go after `Host` and `Connection: close`. A body adds its `Content-Length`.
 pub struct Request<'a> {
     pub method: &'a str,
@@ -100,21 +124,42 @@ pub fn send<C: Connector>(
 /// Starts a request that goes as far as it can each time something asks more of its `Response`, never waiting:
 /// `advance` until its head is there, then `read` or `read_line_cut`, which return `Error::WouldBlock` until they can go
 /// on. A connection takes up to `connect` to be made.
-pub fn begin<C: Connector>(connector: &mut C, address: &str, request: &Request, connect: Duration) -> Result<Response<C::Stream>, Error> {
+pub fn begin<C: Connector>(
+    connector: &mut C,
+    address: &str,
+    request: &Request,
+    connect: Duration,
+) -> Result<Response<C::Stream>, Error> {
     let stream = connector.begin(address, connect)?;
-    Ok(Response::new(stream, Duration::ZERO, request_bytes(address, request)))
+    Ok(Response::new(
+        stream,
+        Duration::ZERO,
+        request_bytes(address, request),
+    ))
 }
 
 fn request_bytes(address: &str, request: &Request) -> Vec<u8> {
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n", request.method, request.path);
+    head(address, request, false)
+}
+
+/// The request as it goes on the wire. `kept` asks the connection to stay open after
+/// this answer, which is what makes the next request to the same server a request and
+/// not a connection as well.
+fn head(address: &str, request: &Request, kept: bool) -> Vec<u8> {
+    let mut text = format!(
+        "{} {} HTTP/1.1\r\nHost: {address}\r\nConnection: {}\r\n",
+        request.method,
+        request.path,
+        if kept { "keep-alive" } else { "close" }
+    );
     for (name, value) in request.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        text.push_str(&format!("{name}: {value}\r\n"));
     }
     if let Some(body) = request.body {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    head.push_str("\r\n");
-    let mut bytes = head.into_bytes();
+    text.push_str("\r\n");
+    let mut bytes = text.into_bytes();
     bytes.extend_from_slice(request.body.unwrap_or(&[]));
     bytes
 }
@@ -150,6 +195,13 @@ pub struct Response<T> {
     line: Vec<u8>,
     /// Bytes sent and received so far.
     moved: u64,
+    /// The server said this is the last answer on this connection.
+    close: bool,
+    /// It said the opposite, which is what a connection kept is asked for.
+    keep: bool,
+    /// The answer came on HTTP/1.1 or newer, where a connection stays open unless
+    /// told not to. On 1.0 it doesn't stay unless told to.
+    one_one: bool,
 }
 
 impl<T: Transport> Response<T> {
@@ -172,6 +224,9 @@ impl<T: Transport> Response<T> {
             length: None,
             line: Vec::new(),
             moved: 0,
+            close: false,
+            keep: false,
+            one_one: false,
         }
     }
 
@@ -184,7 +239,9 @@ impl<T: Transport> Response<T> {
     /// Sends what's left of the request and reads what's left of the response's head.
     pub fn advance(&mut self) -> Result<(), Error> {
         while self.sent < self.outgoing.len() {
-            let count = self.stream.write(&self.outgoing[self.sent..], self.timeout)?;
+            let count = self
+                .stream
+                .write(&self.outgoing[self.sent..], self.timeout)?;
             if count == 0 {
                 return Err(Error::Io(String::from("the connection took no bytes")));
             }
@@ -193,8 +250,12 @@ impl<T: Transport> Response<T> {
         }
         while !self.head_done {
             if self.status_line.is_empty() {
-                let line = self.raw_line()?.ok_or(Error::Protocol("no response from the server"))?;
+                let line = self.raw_line()?.ok_or(Error::Closed)?;
                 self.status_line = String::from_utf8_lossy(&line).into_owned();
+                // What version it answered on decides what silence about the
+                // connection means.
+                self.one_one = self.status_line.starts_with("HTTP/1.1")
+                    || self.status_line.starts_with("HTTP/2");
                 self.status = self
                     .status_line
                     .split_ascii_whitespace()
@@ -210,7 +271,10 @@ impl<T: Transport> Response<T> {
             if line.is_empty() {
                 // Chunking takes precedence over a Content-Length.
                 self.framing = match (self.chunked, self.length) {
-                    (true, _) => Framing::Chunked { left: 0, done: false },
+                    (true, _) => Framing::Chunked {
+                        left: 0,
+                        done: false,
+                    },
                     (false, Some(left)) => Framing::Sized { left },
                     (false, None) => Framing::UntilClose,
                 };
@@ -218,11 +282,22 @@ impl<T: Transport> Response<T> {
                 break;
             }
             let line = String::from_utf8_lossy(&line);
-            let Some((name, value)) = line.split_once(':') else { continue };
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
             let value = value.trim();
-            self.chunked |= name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked");
+            if name.eq_ignore_ascii_case("connection") {
+                self.close |= value.eq_ignore_ascii_case("close");
+                self.keep |= value.eq_ignore_ascii_case("keep-alive");
+            }
+            self.chunked |= name.eq_ignore_ascii_case("transfer-encoding")
+                && value.eq_ignore_ascii_case("chunked");
             if name.eq_ignore_ascii_case("content-length") {
-                self.length = Some(value.parse().map_err(|_| Error::Protocol("bad content length"))?);
+                self.length = Some(
+                    value
+                        .parse()
+                        .map_err(|_| Error::Protocol("bad content length"))?,
+                );
             }
         }
         Ok(())
@@ -231,6 +306,30 @@ impl<T: Transport> Response<T> {
     /// Bytes sent and received so far.
     pub fn moved(&self) -> u64 {
         self.moved
+    }
+
+    /// Whether the body has been read to where the next request would begin. A body
+    /// that stopped early leaves the rest of one on the connection, which is not a
+    /// place to start a new request from.
+    pub fn body_done(&self) -> bool {
+        match self.framing {
+            Framing::Sized { left: 0 } => true,
+            Framing::Chunked { done: true, .. } => true,
+            // Read until the connection ended, which is how an unframed body says it
+            // is over: the connection is over with it.
+            Framing::UntilClose => false,
+            _ => false,
+        }
+    }
+
+    /// Whether this connection is fit to be kept for the next request.
+    pub fn reusable(&self) -> bool {
+        !self.close && (self.one_one || self.keep) && self.body_done()
+    }
+
+    /// The connection itself, to keep or to close.
+    pub fn into_stream(self) -> T {
+        self.stream
     }
 
     /// The connection, to see what it is waiting on.
@@ -314,7 +413,9 @@ impl<T: Transport> Response<T> {
                 if piece.is_empty() {
                     return Err(Error::Protocol("short HTTP body"));
                 }
-                self.framing = Framing::Sized { left: left - piece.len() };
+                self.framing = Framing::Sized {
+                    left: left - piece.len(),
+                };
                 self.body = piece;
             }
             Framing::UntilClose => {
@@ -324,18 +425,29 @@ impl<T: Transport> Response<T> {
                 }
             }
             Framing::Chunked { done: true, .. } => return Ok(false),
-            Framing::Chunked { mut left, done: false } => {
+            Framing::Chunked {
+                mut left,
+                done: false,
+            } => {
                 if left == 0 {
                     // The line ending after the previous chunk, then the size line.
-                    let mut line = self.raw_line()?.ok_or(Error::Protocol("missing HTTP chunk size"))?;
+                    let mut line = self
+                        .raw_line()?
+                        .ok_or(Error::Protocol("missing HTTP chunk size"))?;
                     if line.is_empty() {
-                        line = self.raw_line()?.ok_or(Error::Protocol("missing HTTP chunk size"))?;
+                        line = self
+                            .raw_line()?
+                            .ok_or(Error::Protocol("missing HTTP chunk size"))?;
                     }
                     let line = String::from_utf8_lossy(&line);
                     let size = line.split(';').next().unwrap_or("").trim();
-                    left = usize::from_str_radix(size, 16).map_err(|_| Error::Protocol("bad chunk size"))?;
+                    left = usize::from_str_radix(size, 16)
+                        .map_err(|_| Error::Protocol("bad chunk size"))?;
                     if left == 0 {
-                        self.framing = Framing::Chunked { left: 0, done: true };
+                        self.framing = Framing::Chunked {
+                            left: 0,
+                            done: true,
+                        };
                         return Ok(false);
                     }
                     // The size line is gone now, whatever becomes of the read below.
@@ -345,7 +457,10 @@ impl<T: Transport> Response<T> {
                 if piece.is_empty() {
                     return Err(Error::Protocol("short HTTP chunk"));
                 }
-                self.framing = Framing::Chunked { left: left - piece.len(), done: false };
+                self.framing = Framing::Chunked {
+                    left: left - piece.len(),
+                    done: false,
+                };
                 self.body = piece;
             }
         }
@@ -368,7 +483,11 @@ impl<T: Transport> Response<T> {
         let mut line = Vec::new();
         loop {
             if self.body_at == self.body.len() && !self.fill_body()? {
-                return Ok(if line.is_empty() { None } else { Some(trim_line_end(&line).to_vec()) });
+                return Ok(if line.is_empty() {
+                    None
+                } else {
+                    Some(trim_line_end(&line).to_vec())
+                });
             }
             let rest = &self.body[self.body_at..];
             let (piece, found) = match rest.iter().position(|&b| b == b'\n') {
@@ -392,7 +511,11 @@ impl<T: Transport> Response<T> {
         loop {
             if self.body_at == self.body.len() && !self.fill_body()? {
                 let line = core::mem::take(&mut self.line);
-                return Ok(if line.is_empty() { None } else { Some(trim_line_end(&line).to_vec()) });
+                return Ok(if line.is_empty() {
+                    None
+                } else {
+                    Some(trim_line_end(&line).to_vec())
+                });
             }
             let rest = &self.body[self.body_at..];
             let (piece, found) = match rest.iter().position(|&b| b == b'\n') {
@@ -421,7 +544,8 @@ impl<T: Transport> Response<T> {
             if all.len() + count > maximum {
                 return Err(Error::Protocol("body too long"));
             }
-            all.try_reserve(count).map_err(|_| Error::Protocol("no memory for the body"))?;
+            all.try_reserve(count)
+                .map_err(|_| Error::Protocol("no memory for the body"))?;
             all.extend_from_slice(&piece[..count]);
         }
     }
@@ -458,12 +582,25 @@ mod tests {
     impl Connector for OneScript {
         type Stream = Script;
         fn connect(&mut self, _: &str, _: Duration) -> Result<Script, Error> {
-            Ok(Script { bytes: core::mem::take(&mut self.0), at: 0, step: self.1, written: Vec::new() })
+            Ok(Script {
+                bytes: core::mem::take(&mut self.0),
+                at: 0,
+                step: self.1,
+                written: Vec::new(),
+            })
         }
     }
-    const TIMEOUTS: Timeouts =
-        Timeouts { connect: Duration::from_secs(1), read: Duration::from_secs(1), write: Duration::from_secs(1) };
-    const GET: Request = Request { method: "GET", path: "/", headers: &[], body: None };
+    const TIMEOUTS: Timeouts = Timeouts {
+        connect: Duration::from_secs(1),
+        read: Duration::from_secs(1),
+        write: Duration::from_secs(1),
+    };
+    const GET: Request = Request {
+        method: "GET",
+        path: "/",
+        headers: &[],
+        body: None,
+    };
 
     fn response(bytes: &[u8], step: usize) -> Response<Script> {
         send(&mut OneScript(bytes.to_vec(), step), "h:1", &GET, TIMEOUTS).unwrap()
@@ -472,7 +609,12 @@ mod tests {
     #[test]
     fn a_request_says_what_it_should() {
         let mut connector = OneScript(b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), 100);
-        let request = Request { method: "POST", path: "/p", headers: &[("A", "b")], body: Some(b"{}") };
+        let request = Request {
+            method: "POST",
+            path: "/p",
+            headers: &[("A", "b")],
+            body: Some(b"{}"),
+        };
         let reply = send(&mut connector, "h:1", &request, TIMEOUTS).unwrap();
         assert_eq!(
             reply.stream.written,
@@ -483,13 +625,19 @@ mod tests {
     #[test]
     fn bodies_come_whole_however_the_bytes_arrive() {
         for step in [1, 7, 1000] {
-            let mut sized = response(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nabcdNOT THIS", step);
+            let mut sized = response(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nabcdNOT THIS",
+                step,
+            );
             assert_eq!(sized.status(), 200);
             assert_eq!(sized.read_to_end(100).unwrap(), b"abcd");
             let chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\n\r\nNOT THIS";
             assert_eq!(response(chunks, step).read_to_end(100).unwrap(), b"abcde");
             let closed = b"HTTP/1.1 200 OK\r\n\r\nto the end";
-            assert_eq!(response(closed, step).read_to_end(100).unwrap(), b"to the end");
+            assert_eq!(
+                response(closed, step).read_to_end(100).unwrap(),
+                b"to the end"
+            );
         }
     }
 
@@ -500,7 +648,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nshort",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n",
         ] {
-            assert!(matches!(response(reply, 3).read_to_end(100), Err(Error::Protocol(_))));
+            assert!(matches!(
+                response(reply, 3).read_to_end(100),
+                Err(Error::Protocol(_))
+            ));
         }
     }
 
@@ -552,8 +703,14 @@ mod tests {
     }
 
     fn stingy(bytes: &[u8]) -> Response<Stingy> {
-        let stream = Stingy { bytes: bytes.to_vec(), at: 0, ready: false, written: Vec::new() };
-        let mut response = Response::new(stream, Duration::ZERO, b"GET / HTTP/1.1\r\n\r\n".to_vec());
+        let stream = Stingy {
+            bytes: bytes.to_vec(),
+            at: 0,
+            ready: false,
+            written: Vec::new(),
+        };
+        let mut response =
+            Response::new(stream, Duration::ZERO, b"GET / HTTP/1.1\r\n\r\n".to_vec());
         while response.advance() == Err(Error::WouldBlock) {}
         response
     }
@@ -574,7 +731,10 @@ mod tests {
             }
         }
         assert_eq!(lines, [&b"one"[..], b"two"]);
-        for reply in [&b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"[..], b"HTTP/1.1 200 OK\r\n\r\nabcd"] {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"[..],
+            b"HTTP/1.1 200 OK\r\n\r\nabcd",
+        ] {
             let mut response = stingy(reply);
             let (mut all, mut piece) = (Vec::new(), [0; 8]);
             loop {
@@ -592,8 +752,15 @@ mod tests {
 
     #[test]
     fn limits_and_bad_heads_are_errors() {
-        assert_eq!(response(b"HTTP/1.1 200 OK\r\n\r\nabcdef", 9).read_to_end(5), Err(Error::Protocol("body too long")));
-        for head in [&b"nonsense\r\n\r\n"[..], b"", b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n"] {
+        assert_eq!(
+            response(b"HTTP/1.1 200 OK\r\n\r\nabcdef", 9).read_to_end(5),
+            Err(Error::Protocol("body too long"))
+        );
+        for head in [
+            &b"nonsense\r\n\r\n"[..],
+            b"",
+            b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n",
+        ] {
             assert!(send(&mut OneScript(head.to_vec(), 9), "h:1", &GET, TIMEOUTS).is_err());
         }
     }

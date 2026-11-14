@@ -28,7 +28,9 @@ channels = [
     "channel poweradmin",
     "channel watchdogend",
     "channel disk",
-    "channel seat 2",
+    "channel seat 3",
+    "channel typec0",
+    "channel typec1",
     "channel smc",
     "channel smcready",
     "channel ethernet",
@@ -38,7 +40,14 @@ channels = [
 # A root shell's `initctl reset` reaches the SMC through powerd too (`@initctl-power`), without the session's end.
 drivers = [
     "service apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done @watchdogend=ending %base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds",
-    "native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
+    # One apple-usbd watches both USB-C port controllers and tells each port's owner about its cable, which sets the
+    # Type-C PHY up for it: SuperSpeed lanes by plug orientation, again at every replug. Port 1 serves the disk and wired
+    # network. Port 0, the loader's link to the development host, is left alone until something to host is plugged
+    # into it, and then serves keyboards and mice. All three are services, so a new build replaces them on a running
+    # system (DRIVER-RESTART.md).
+    "service apple-usbd %service=apple-usbd-pd @hardware/apple-typec=pd @typec0=port0 @typec1=port1",
+    "service apple-usbd %service=apple-usbd-port1 @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @hardware/apple-usb-1-phy=phy @typec1=typec @disk=block @ethernet=ethernet @seat=seat %port=1 %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height",
+    "service apple-usbd %service=apple-usbd-port0 @resource/apple-usb-0-mmio=resource/mmio @resource/apple-usb-0-irq=resource/irq @resource/apple-usb-0-dma=resource/dma @hardware/apple-usb-0-phy=phy @typec0=typec @seat=seat %port=0 %idle=wait %base=$apple-usb-0-base %irq=$apple-usb-0-irq %device=$apple-usb-0-dma %granule=$apple-usb-0-granule %width=$display-width %height=$display-height",
     "service apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base %mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base %sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart @smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board @resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size",
     "require smcready 5000 7265616479",
     "service powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events @sessiondone=session @watchdogend=watchdog @powermenu=power-menu @powerready=ready @poweradmin=services/broker-admin @unix-power=power-menu/unix @initctl-power=system/initctl",
@@ -79,6 +88,24 @@ services = ["service apple-pcie-link %mode=wifi @hardware/apple-pcie-link=hardwa
 broker = "@wifistore=view/wifi %rules/wifi=wifi:files,power:power @wifiadmin=admin/wifi @wifiui=view/wifiui %rules/wifiui=wifi/control:wifi"
 tray = "@wifiui=wifi"
 add = { apple-pmgr = "@pmgrwifi=wifi", apple-smc = "@smcradio=radio %radio-profile=$apple-smc-radio-profile", powerd = "@wifisuspend=participant/wifi" }
+
+# Bluetooth, the same chip's second PCIe function, in its own process so that a fault there cannot stop Wi-Fi.
+# A service: init restarts it with the same grants and replaces it with a shipped build. It asks the Wi-Fi owner,
+# over `btowner`, for what only the owner may do (the DMA region, the root port, chip power), and serves the shared
+# Bluetooth control API.
+[features.bluetooth]
+channels = ["channel btowner", "channel btadmin"]
+services = ["service apple-bluetoothd @resource/apple-bluetooth-cfg=cfg @resource/apple-bluetooth-bar2=bar2 @resource/apple-bluetooth-bar0=bar0 @resource/apple-bluetooth-data=data @btowner=owner @/usr/lib/dross/firmware/bluetooth-4387.bin=firmware @btadmin=services"]
+broker = "@btadmin=admin/bluetooth"
+# Programs whose catalog entry has `bluetooth` reach (Settings) get it through the launcher's view.
+rules = "bluetooth/control:bluetooth"
+add = { apple-pcie-link = "@btowner=bluetooth" }
+
+# One read of the Bluetooth service: describe, status, a discovery and the paired devices. Pairs with nothing.
+[features.bluetooth-check]
+channels = ["channel btcheck"]
+broker = "@btcheck=view/btcheck %rules/btcheck=bluetooth/control:bluetooth"
+services = ["native bluetooth-control-check @btcheck=view %mode=read"]
 
 [features.wifi-shared]
 netd = "@wifiethernet=ethernet2 %dhcp2=1"
@@ -220,11 +247,6 @@ add = { oscar-vkcheck = "@module/vulkan-honeykrisp=vulkan-driver" }
 [features.quake-demo]
 launcher = "%demo={quake_demo}"
 
-[features.browser]
-channels = ["channel resolver"]
-netd = "@resolver=native/resolver"
-launcher = "@resolver=grant/oscar-browser-window/resolver"
-
 [features.browser-url]
 launcher = "%browser-url={browser_url}"
 
@@ -246,7 +268,7 @@ add = { powerd = "%lid-suspend=0" }
 [features.observe]
 end = ["sleep {observe_ms}"]
 
-# With --tailscale, Rag reaches its server by the server's MagicDNS name through tailscaled's SOCKS proxy (rd.tdf.sh
+# With --tailscale, Rag reaches its server by the server's MagicDNS name, which netd's resolver asks MagicDNS for (rd.tdf.sh
 # is known only to the tailnet's split DNS); TLS still verifies rd.tdf.sh.
 [features.tailscale]
 launcher = "%rag-at=rd.camel-vibes.ts.net:443"
