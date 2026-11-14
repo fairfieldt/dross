@@ -341,8 +341,10 @@ impl LegacyDomain {
     /// trusts show the master stopped, so the group can go to a new owner (DRIVER-RESTART.md §3).
     fn master_stopped(&self) -> bool {
         match self.group.master {
-            // Translation was installed with ADMAC unpowered; the kernel turns it off again.
-            Master::Admac { power } => pmgr_state(mem::map_mmio(power, 4), 0),
+            // Translation was installed with ADMAC unpowered; released only if its owner left it so. The kernel no
+            // longer powers it off itself: apple-pmgr owns that word, and a next run that found ADMAC unpowered
+            // behind its back would fault on its first register access, resetting the machine with no log.
+            Master::Admac { power } => io::read32(mem::map_mmio(power, 4)) >> 4 & 15 == 0,
             // A coprocessor whose CPU no longer runs. One still running stays reserved.
             Master::Asc { control } => io::read32(mem::map_mmio(control, 4)) & (1 << 4) == 0,
             Master::Usb { controller, power } => {
