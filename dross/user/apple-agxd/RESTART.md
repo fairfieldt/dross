@@ -92,11 +92,18 @@ stop. Clients see PeerClosed:
 
 ## Status
 
-Built, not yet run on hardware: the fixed CPU window, the handoff of blocks, UAT, graph, RTKit and the
-owner's state, the stop (owner_service.rs) and the adopting start (preflight_adopted, firmware::adopt).
-Host checks: check-uat-allocation.py (14 tests) and execution/check.py (101 tests), apple-rtkit's tests.
+Built and on the integration branch: the fixed CPU window, the handoff of blocks, UAT, graph, RTKit and the
+owner's state, the stop (owner_service.rs), the adopting start (preflight_adopted, firmware::adopt), agxd as a
+`service` line, and the compositor's reconnect through `gpu-factory` (native-agx hold_factory, oscar-session,
+oscar-windowd-gpu). Host checks: check-uat-allocation.py (14 tests), execution/check.py, apple-rtkit's tests.
 
-agxd starts from a `service` line (aarch64/apple/desktop.py), and a stop closes the mailbox interrupt's
-binding before the handoff. Before the first `ship.py --restart apple-agxd` on hallow:
+On hallow, two restarts so far handed nothing over, and the desktop ended both times; the compositor saw the
+GPU lost and tried for 10 s, as designed:
 
-- oscar-windowd-gpu reconnects when its GPU connection closes. Today it exits, and with it the desktop.
+- results/apple-m2/m2-gpu/agxd-restart/hallow-20261113-1916: the handoff was tried once, in the pass that
+  retired the last realm, and answered Busy. A stop now waits for the epoch to be ready (not_ready_to_hand_over)
+  and logs what it waits for.
+- results/apple-m2/m2-gpu/agxd-restart/slot-20261113-1949: five realms with 1143 buffers; at one retirement
+  attempt per 10 ms two renderers were not retired within the 4 s deadline. A stop now tries on every pass.
+
+The adopting start has not run yet: no restart has reached it.
