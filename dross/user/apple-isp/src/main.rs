@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! apple-isp: the M2 Air's built-in camera, behind its ISP coprocessor.
 //!
-//! iBoot loads the ISP firmware and m1n1 reserves its heap; the kernel maps both in the ISP's DARTs when this
-//! program takes the DMA group, and raises isp_sys. The camera is off until a client starts it. A session
-//! raises the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its
-//! memory requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor
-//! channel, suspends the firmware and stops the coprocessor; the power domains stay on until reboot. The frame
-//! buffers a client was given are unmapped from the device, so nothing writes them afterwards.
+//! iBoot loads the ISP firmware and m1n1 reserves its heap. The camera is off until a client starts it. A
+//! session takes the DMA group (the kernel raises isp_sys and maps the firmware in the ISP's DARTs), raises
+//! the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its memory
+//! requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor channel,
+//! suspends the firmware, stops the coprocessor, turns the domains off and gives the group back, so the kernel
+//! turns isp_sys off: like Linux, every session starts from a power-cycled ISP. The frame buffers a client was
+//! given are unmapped from the device, so nothing writes them afterwards.
 //! Sequence and layouts follow Asahi Linux's apple-isp driver (asahi-wip, copyright 2023 Eileen Yoon and The
 //! Asahi Linux Contributors) and m1n1 cf37927d proxyclient/m1n1/fw/isp.
 //!
@@ -51,8 +52,11 @@ mod driver {
     struct Machine {
         /// Where each `Block` is mapped, in the enum's order.
         blocks: [u64; 7],
-        space: DmaSpace,
-        /// The group's domain, known from its first allocation.
+        /// What taking the DMA group needs: the kernel's grant, the device and the firmware heap's top.
+        group: (Handle, u64, u64),
+        /// Taken for a session only.
+        space: Option<DmaSpace>,
+        /// The group's domain while it is taken.
         domain: Handle,
         pause: Handle,
         frames: Vec<FrameMemory>,
@@ -75,10 +79,27 @@ mod driver {
         fn log(&mut self, line: &str) {
             println!("isp: {line}");
         }
+        fn open(&mut self) -> Result<(), String> {
+            if self.space.is_some() { return Err(String::from("DMA group already taken")); }
+            let (authority, device, heap_top) = self.group;
+            let mut space = DmaSpace::platform_at(authority, device, 16384, heap_top).map_err(|error| format!("DMA group: {error:?}"))?;
+            space.set_group(1);
+            self.domain = space.domain();
+            self.space = Some(space);
+            Ok(())
+        }
+        fn close(&mut self) -> bool {
+            let Some(mut space) = self.space.take() else { return true };
+            // SAFETY: the engine calls this with the coprocessor stopped and its domains off; it forgets every buffer.
+            let freed = unsafe { space.free_group(1) }.is_ok();
+            let closed = sys::close(space.domain()).is_ok();
+            self.domain = Handle(0);
+            freed && closed
+        }
         fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
-            let buffer = self.space.alloc(bytes).map_err(|e| format!("DMA buffer of {bytes:#x} bytes: {e:?}"))?;
+            let space = self.space.as_mut().ok_or("no DMA group")?;
+            let buffer = space.alloc(bytes).map_err(|e| format!("DMA buffer of {bytes:#x} bytes: {e:?}"))?;
             if buffer.iova + buffer.len as u64 > FRAME_IOVA { return Err(String::from("firmware memory reached the frame buffers")); }
-            self.domain = buffer.domain;
             Ok(Memory { iova: buffer.iova, at: buffer.ptr, len: buffer.len })
         }
         fn map_frames(&mut self, bytes: usize, count: usize) -> Result<Vec<Memory>, String> {
@@ -217,10 +238,10 @@ mod driver {
         if calibration.is_none() { println!("isp: no calibration file; the sensor runs uncalibrated"); }
         let platform = boot.value_u64("platform").unwrap_or(0) as u32;
         let firmware_log = boot.value("firmware-log") == Some("1");
-        // Nothing touches the ISP until a session is wanted: taking the DART group raises isp_sys, maps the
-        // firmware and makes the ISP's registers reachable. A machine that never uses the camera never powers it.
+        // Nothing touches the ISP until a session is wanted: a session takes the DART group, which raises
+        // isp_sys, maps the firmware and makes the ISP's registers reachable. A machine that never uses the
+        // camera never powers it.
         let mut open = move || -> Result<Camera, String> {
-            let space = DmaSpace::platform_at(authority, device, 16384, heap_top).map_err(|error| format!("DMA group: {error:?}"))?;
             let mapped = (map(boot, "coproc", 0, 0x4000), map(boot, "coproc", DEBUG_PAGE, 0x1000), map(boot, "coproc", CONTROL_PAGE, 0x1000),
                 map(boot, "words", 0, 0x4000), map(boot, "power", 0, 0x1000));
             let (Ok(low), Ok(debug), Ok(control), Ok(page), Ok(power)) = mapped else { return Err(String::from("missing register grants")) };
@@ -229,8 +250,8 @@ mod driver {
             };
             let pause = sys::notify_create().map_err(|error| format!("notification: {error:?}"))?;
             // In `Block`'s order: Low, Debug, Control, Mbox, Gpio, Mbox2, Power.
-            let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power], space,
-                domain: Handle(0), pause, frames: Vec::new() };
+            let machine = Machine { blocks: [low, debug, control, page + mbox, page + gpio, page + mbox2, power],
+                group: (authority, device, heap_top), space: None, domain: Handle(0), pause, frames: Vec::new() };
             let mut engine = Engine::new(machine, heap_top, platform, calibration.take());
             engine.firmware_log = firmware_log;
             Ok(Camera(engine))
@@ -265,7 +286,7 @@ mod driver {
         loop {
             if service.stop_requested() {
                 // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
-                // The kernel sees the coprocessor stopped and releases its DART group when this process has gone.
+                // Stopping the session gives the DART group back; the kernel turns isp_sys off.
                 if let Some(camera) = lazy.camera.as_mut().filter(|c| c.0.streaming.is_some()) { camera.stop(); }
                 return (0, String::from("isp: stopping as asked"));
             }

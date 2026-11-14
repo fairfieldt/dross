@@ -21,6 +21,8 @@ struct Sim {
     now: u64,
     log: Vec<String>,
     next_iova: u64,
+    open: bool,
+    opens: u32,
     memory: Vec<(Memory, Vec<u8>)>,
     frames: Vec<(Memory, Vec<u8>)>,
     frame_maps: u32,
@@ -277,7 +279,22 @@ impl Hw for Sim {
     fn log(&mut self, line: &str) {
         self.log.push(line.into());
     }
+    fn open(&mut self) -> Result<(), String> {
+        assert!(!self.open, "the DMA group was taken twice");
+        self.open = true;
+        self.opens += 1;
+        Ok(())
+    }
+    fn close(&mut self) -> bool {
+        assert!(self.open && !self.running && self.frames.is_empty());
+        assert!((0..POWER_SETS as u64).all(|i| self.registers[&(Block::Power, i * 8)] >> 4 & 0xf == 0), "group given back powered");
+        self.open = false;
+        self.memory.clear();
+        self.next_iova = HEAP_TOP;
+        true
+    }
     fn allocate(&mut self, bytes: usize) -> Result<Memory, String> {
+        assert!(self.open, "allocated without the DMA group");
         let len = bytes.next_multiple_of(16384);
         let mut backing = vec![0u8; len];
         let memory = Memory { iova: self.next_iova, at: backing.as_mut_ptr() as u64, len };
@@ -311,7 +328,8 @@ fn calibration() -> Option<Vec<u8>> {
 
 fn off(engine: &mut Engine<Sim>) {
     assert!(!engine.running() && !engine.hw.running);
-    // The power domains stay on: on hardware two of them do not come back once turned off.
+    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers.get(&(Block::Power, i * 8)).is_none_or(|w| w & 0xff == 0)), "a power domain is on");
+    assert!(!engine.hw.open && engine.hw.memory.is_empty(), "the DMA group is still taken");
     assert!(engine.hw.frames.is_empty() && engine.frames.is_empty());
     assert_eq!(engine.hw.frame_maps, engine.hw.frame_unmaps);
     assert!(engine.streaming.is_none());
@@ -347,7 +365,6 @@ fn two_sessions_stream_and_leave_the_camera_off() {
     assert!((11 * FRAME_NS..14 * FRAME_NS + 150_000_000).contains(&elapsed), "{elapsed}");
     engine.session_stop().unwrap();
     off(&mut engine);
-    assert!((0..POWER_SETS as u64).all(|i| engine.hw.registers[&(Block::Power, i * 8)] >> 4 & 0xf == 0xf), "a power domain went off");
     // Boot, identification and the configuration, in Linux's order, then stop, return and suspend.
     let commands = engine.hw.commands.clone();
     assert_eq!(commands[..9], [0x0004, 0x0011, 0x3205, 0x001c, 0x0000, 0x0003, 0x010d, 0x0106, 0x0106]);
@@ -357,14 +374,14 @@ fn two_sessions_stream_and_leave_the_camera_off() {
     assert!(engine.hw.log.iter().any(|l| l.contains("sensor 0x558, module SIM0001")));
     assert!(engine.hw.log.iter().any(|l| l.contains("session 1: streaming 1920x1080") && l.ends_with(", calibrated")));
 
-    let allocations = engine.hw.memory.len();
     engine.session_start(&IMX558[1]).unwrap();
+    let allocations = engine.hw.memory.len();
     assert_eq!(take(&mut engine, 5), [1, 2, 3, 4, 5]);
     engine.session_stop().unwrap();
     off(&mut engine);
-    // The second session reused the first's firmware memory and mapped fresh frames.
-    assert_eq!(engine.hw.memory.len(), allocations);
-    assert_eq!((engine.hw.frame_maps, engine.sessions), (2, 2));
+    // Each session took the DMA group again, with fresh firmware memory and frames.
+    assert!(allocations > 0);
+    assert_eq!((engine.hw.frame_maps, engine.sessions, engine.hw.opens), (2, 2, 2));
     assert!(!engine.hw.log.iter().any(|l| l.contains("session 2") && l.contains("module")));
 }
 
