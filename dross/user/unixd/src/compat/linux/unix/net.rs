@@ -58,6 +58,7 @@ fn diag_report() {
         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]
     ));
     line.push_str(&super::tun::diag());
+    line.push_str(&super::super::diag_syscalls());
     crate::println!("{line}");
 }
 /// A new channel to netd's ONET service: `ONET`, `kind` and three zero bytes, then `payload`, with the other end. This end.
