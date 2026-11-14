@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use dross_rt::Handle;
-use oscar_netstack3_engine::{Config, Endpoint, Engine, Error, SocketId};
+use oscar_netstack3_engine::{Config, Endpoint, Engine, Error, SocketId, TcpInfo};
 dross_rt::main!(main);
 const MS: u64 = 1_000_000;
 const ONE_WAY: u64 = 90 * MS;
@@ -101,8 +101,9 @@ impl Lab {
     }
 }
 
-/// Nanoseconds of logical time for the download, the second half's kb/s, and the frames lost on purpose.
-fn download(lose_every: usize) -> (u64, u64, usize) {
+/// Nanoseconds of logical time for the download, the second half's kb/s, the frames lost on purpose, and what the
+/// sender's TCP reports at the end.
+fn download(lose_every: usize) -> (u64, u64, usize, TcpInfo) {
     let mut lab = Lab::new(lose_every);
     let listener = lab.e[1].create().unwrap();
     lab.e[1].bind(listener, Endpoint { address: [0; 4], port: 80 }).unwrap();
@@ -150,6 +151,8 @@ fn download(lose_every: usize) -> (u64, u64, usize) {
         got == BYTES
     });
     assert!(ok, "the bytes differ");
+    let info = lab.e[1].tcp_info(server).unwrap();
+    dross_rt::println!("window-test: sender {info:?}");
     dross_rt::println!("window-test: ms at each MiB: {marks:?}");
     let tail_ms = (marks[marks.len() - 1] - marks[marks.len() / 2 - 1]).max(1) as u64;
     let steady = ((BYTES / 2) as u64 * 8) / tail_ms;
@@ -166,16 +169,32 @@ fn download(lose_every: usize) -> (u64, u64, usize) {
     dross_rt::println!("window-test: link dropped {} frames, engine queues {queue_drops}", lab.dropped);
     assert_eq!(queue_drops, 0, "the engine's output queue held every burst");
     drop(lab);
-    (ns, steady, lost)
+    (ns, steady, lost, info)
+}
+
+/// The sender's report fits the path: established, a full-size MSS, an RTT of at least the 180 ms the link adds (its
+/// queue adds more), and a window in segments, not bytes, big enough for the throughput measured.
+fn check_info(info: &TcpInfo, kbps: u64) {
+    assert_eq!(info.state, 1, "established");
+    assert!((1400..=1460).contains(&info.snd_mss), "MSS for a 1500-byte MTU");
+    assert!((180_000..2_000_000).contains(&info.rtt_us), "RTT includes the 180 ms the path adds");
+    assert!(info.rttvar_us > 0 && info.rto_us >= info.rtt_us);
+    // `kbps` over 180 ms needs kbps * 180 / 8 bytes in flight.
+    let needed = kbps * 180 / 8 / u64::from(info.snd_mss);
+    assert!(u64::from(info.snd_cwnd) >= needed / 2 && info.snd_cwnd < 100_000, "cwnd in segments");
+    assert!(info.segs_out > 11_000 && info.segs_in > 0, "16 MiB is 11,500 full segments");
 }
 
 fn main(_bootstrap: Handle) -> i32 {
     dross_rt::println!("window-test: 16 MiB over a 180 ms round trip");
-    let (ns, kbps, _) = download(0);
+    let (ns, kbps, _, info) = download(0);
     dross_rt::println!("window-test: clean: {} ms, second half {} kb/s", ns / MS, kbps);
+    check_info(&info, kbps);
     assert!(kbps > 40_000, "a 1 MiB window should pass 40 Mb/s on this path; 128 KiB alone allows 5.8");
-    let (ns, kbps, lost) = download(500);
+    let (ns, kbps, lost, info) = download(500);
     dross_rt::println!("window-test: {lost} frames lost: {} ms, second half {} kb/s", ns / MS, kbps);
+    check_info(&info, kbps);
+    assert!(info.retransmits >= lost as u64, "each lost frame was sent again");
     // 0.2% loss on a 180 ms path holds any loss-based TCP to about 1.8 Mb/s (Mathis et al.); this checks the bytes
     // come through out-of-order delivery into growing rings intact.
     assert!(lost > 0 && kbps > 1_000, "with loss it still finishes, the bytes right");
