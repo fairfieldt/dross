@@ -408,6 +408,9 @@ struct Desktop<'a> {
     running: Vec<Handle>,
     /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
     named: Vec<(Handle, String)>,
+    /// Each started process's job: the account it is charged to, which everything it starts is charged below
+    /// (sys::process_account). Ending the job ends the app with all it started, so nothing is left running untracked.
+    jobs: Vec<Job>,
     /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
     pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
@@ -474,12 +477,9 @@ impl Desktop<'_> {
             let _ = sys::channel_write(*control, b"stop", &[]);
         }
         let until = sys::after_ms(5_000);
-        let mut clean = self.checked_exits.clean();
-        if !clean {
-            // Its own processes are gone, but what it ran may not be (a supervisor ended before its app): this stop
-            // can't vouch for every program having stopped.
-            println!("launcher: a GPU owner or supervised app ended with a failure earlier (see its line above); not claiming a clean stop");
-        }
+        // Whether every program has stopped is checked against the jobs, after the waits below: what an app that
+        // ended with a failure earlier left running was ended with it then (end_jobs).
+        let mut clean = true;
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -529,6 +529,10 @@ impl Desktop<'_> {
             }
         }
         self.running = retained;
+        // Nothing any app started may outlive the session's programs.
+        if !self.end_jobs(true) {
+            clean = false;
+        }
         clean
     }
     /// Initial content bounds supplied by the shell on a small display, in compositor coordinates.
@@ -827,8 +831,49 @@ impl Desktop<'_> {
             if let Ok(copy) = sys::dup(process, rights::ALL) {
                 self.named.push((copy, entry.program.clone()));
             }
+            match (sys::dup(process, rights::ALL), sys::process_account(process)) {
+                (Ok(leader), Ok(account)) => self.jobs.push(Job { leader, account, program: entry.program.clone() }),
+                (leader, account) => {
+                    println!("launcher: {} has no job to end it by: {:?}", entry.program, account.as_ref().err());
+                    for handle in [leader.ok(), account.ok()].into_iter().flatten() {
+                        let _ = sys::close(handle);
+                    }
+                }
+            }
         }
         result
+    }
+
+    /// Ends what is left of each job whose first process has ended (or of every job, with `all`), waits for it, and
+    /// lets go of the empty ones. False if a job still has a process running.
+    fn end_jobs(&mut self, all: bool) -> bool {
+        let mut ended = true;
+        for job in core::mem::take(&mut self.jobs) {
+            let leader_gone = sys::process_wait(job.leader, 0).is_ok();
+            if !leader_gone && !all {
+                self.jobs.push(job);
+                continue;
+            }
+            let left = sys::account_processes(job.account).unwrap_or(0);
+            if left != 0 {
+                let what = if leader_gone { "ended" } else { "is stopping" };
+                println!("launcher: {} {what}, leaving {left} of its processes running; ending them", job.program);
+                let _ = sys::account_terminate(job.account, -9);
+                let until = sys::after_ms(2000);
+                while sys::account_processes(job.account).unwrap_or(0) != 0 && sys::clock() < until {
+                    dross_rt::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if sys::account_processes(job.account).unwrap_or(0) != 0 {
+                println!("launcher: {} still has processes running after they were ended", job.program);
+                ended = false;
+                self.jobs.push(job);
+            } else {
+                let _ = sys::close(job.leader);
+                let _ = sys::close(job.account);
+            }
+        }
+        ended
     }
     fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
@@ -1380,6 +1425,8 @@ impl Desktop<'_> {
                 Some(status)
             },
             |handle| { let _ = sys::close(handle); });
+        // An app whose first process has ended is over: anything it started that is still running ends with it.
+        self.end_jobs(false);
         self.named.retain(|(process, _)| {
             let gone = sys::process_wait(*process, 0).is_ok();
             if gone {
@@ -1429,8 +1476,13 @@ impl Desktop<'_> {
         let until = sys::after_ms(if supervised { SUPERVISED_CLOSE_MS } else { CLOSE_MS });
         for process in processes {
             if sys::process_wait(process, until).is_err() {
-                println!("launcher: {program} did not close in time; ending it");
-                let _ = sys::process_terminate(process, -9);
+                // The whole job, so that an app its supervisor started doesn't outlive it.
+                println!("launcher: {program} did not close in time; ending it and all it started");
+                let pid = sys::process_info(process).map(|info| info.pid).ok();
+                match self.jobs.iter().find(|job| sys::process_info(job.leader).map(|info| info.pid).ok() == pid) {
+                    Some(job) => { let _ = sys::account_terminate(job.account, -9); }
+                    None => { let _ = sys::process_terminate(process, -9); }
+                }
                 let _ = sys::process_wait(process, sys::after_ms(2000));
             }
         }
@@ -1683,6 +1735,13 @@ impl Desktop<'_> {
     }
 }
 
+/// A started process and the account it is charged to: its job (see the launcher's `jobs`).
+struct Job {
+    leader: Handle,
+    account: Handle,
+    program: String,
+}
+
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
     let mut environment: Vec<String> = [
@@ -1822,6 +1881,7 @@ fn main(bootstrap: Handle) -> i32 {
         available: Vec::new(),
         running: Vec::new(),
         named: Vec::new(),
+        jobs: Vec::new(),
         pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
