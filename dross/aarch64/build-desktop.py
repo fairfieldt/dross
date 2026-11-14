@@ -100,7 +100,7 @@ def main():
     inputs = {'browser'} if args.browser else set()
     conf = desktop_graph.init_conf('aarch64', source_sha=args.source_sha, fonts=font_args, inputs=inputs,
                                    features={'browser'} if args.browser else set(), launcher_extra=browser.strip(),
-                                   catalog=args.platform)
+                                   catalog=args.platform, packs=True)
     if display:
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
@@ -150,11 +150,15 @@ def main():
         archive.addfile(entry, io.BytesIO(identity))
         # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
         archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
+        # SSH whenever the network can take it, started before the disk is waited for (desktop_graph).
+        archive.add(ROOT / 'desktop/oscar/sshd-loop.sh', arcname='etc/sshd-loop.sh')
+        archive.add(ROOT / 'desktop/oscar/booted-ok.sh', arcname='etc/booted-ok.sh')
+        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
         for name, path in desktop_graph.unix_tools('aarch64', out).items():
             archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
         state.type = tarfile.SYMTYPE
-        state.linkname = '/disk/.tailscale'
+        state.linkname = desktop_graph.tailscale_state(args.platform)
         state.mode = 0o777
         archive.addfile(state)
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
@@ -193,6 +197,12 @@ def main():
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'), ('apps.conf', apps_conf)]
     modules += sorted(shipped.grant_files.items())
     modules += [(name, Path(path).resolve()) for name, path in browser_assets.items()]
+    # The launcher's programs and fonts as two packs (desktop_graph.launcher_packs), in place of a module each.
+    packed = desktop_graph.launcher_packs(args.platform, dict(modules), inputs)
+    for name in [desktop_graph.PROGRAMS_PACK, desktop_graph.FONTS_PACK]:
+        (out / name).write_bytes(packed[name])
+        packed[name] = out / name
+    modules = list(packed.items())
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'

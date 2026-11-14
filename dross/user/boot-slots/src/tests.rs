@@ -5,7 +5,7 @@ const BLOCK: usize = 4096;
 
 /// A partition in memory with 4 KiB blocks like hallow's SSD. Any access past its end panics: the Disk layer must
 /// never ask for one.
-struct Ram {
+pub(crate) struct Ram {
     data: StdVec<u8>,
     most: u32,
     writes: usize,
@@ -42,18 +42,18 @@ impl BlockDevice for Ram {
     }
 }
 
-fn formatted(blocks: usize) -> Ram {
+pub(crate) fn formatted(blocks: usize) -> Ram {
     let mut disk = Disk::new(Ram { data: vec![0; blocks * BLOCK], most: 256, writes: 0 });
     fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new().bytes_per_sector(BLOCK as u16).fat_type(fatfs::FatType::Fat32))
         .unwrap();
     disk.into_inner()
 }
 
-fn image(size: usize, seed: u8) -> StdVec<u8> {
+pub(crate) fn image(size: usize, seed: u8) -> StdVec<u8> {
     (0..size).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
 
-fn sha(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
@@ -67,7 +67,7 @@ fn feed(data: &[u8]) -> impl FnMut(&mut [u8]) -> Outcome<usize> + '_ {
     }
 }
 
-fn contents<IO: ReadWriteSeek>(fs: &FileSystem<IO>, path: &str) -> StdVec<u8> {
+pub(crate) fn contents<IO: ReadWriteSeek>(fs: &FileSystem<IO>, path: &str) -> StdVec<u8> {
     let mut file = fs.root_dir().open_file(path).unwrap();
     let mut out = StdVec::new();
     let mut buf = vec![0u8; 65536];

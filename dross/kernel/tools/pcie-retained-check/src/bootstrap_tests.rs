@@ -49,7 +49,7 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
  // SIO and PCIe reservations coexist without acquiring either native owner.
  assert!(crate::dart_groups::reserve_sio());
  assert!(crate::dart_groups::pcie_available());
- assert_eq!(m.handles[0].rights,0x13);let Object::Resource(r)=&m.handles[0].object else{panic!("resource")};assert!(matches!(r.kind,crate::resource::Kind::SocDma));assert_eq!((r.base,r.size),(0x81120001,1));
+ assert_eq!(m.handles[0].rights,0x33);let Object::Resource(r)=&m.handles[0].object else{panic!("resource")};assert!(matches!(r.kind,crate::resource::Kind::SocDma));assert_eq!((r.base,r.size),(0x81120001,1));
  let text=std::str::from_utf8(&m.data).unwrap();assert_eq!(text.lines().filter(|l|!l.starts_with('@')).count(),13);
 }
 #[test]fn malformed_present_status_and_wrong_power_graph_never_register_or_grant(){

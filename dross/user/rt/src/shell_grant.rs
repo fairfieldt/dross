@@ -17,6 +17,8 @@ use alloc::{string::String, vec::Vec};
 
 const MAGIC: &[u8; 4] = b"GRNT";
 const OPEN: &[u8; 4] = b"OPEN";
+/// The shell's `close NAME` (/dev/close/NAME): `CLOS`, the same fields, answered as an `OPEN` is.
+const CLOSE: &[u8; 4] = b"CLOS";
 
 /// What a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,8 @@ pub enum Kind {
     Grant,
     /// To start an app in the user's session (`reach` is its catalog name).
     Open,
+    /// To close an app running in the user's session (`reach` is its catalog name).
+    Close,
 }
 pub const MAX_NAME: usize = 64;
 /// How long the asker waits for the user.
@@ -42,7 +46,7 @@ pub struct Request {
 }
 impl Request {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::from(&(if self.kind == Kind::Open { OPEN } else { MAGIC })[..]);
+        let mut out = Vec::from(&(match self.kind { Kind::Open => OPEN, Kind::Close => CLOSE, Kind::Grant => MAGIC })[..]);
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.pid.to_le_bytes());
         for text in [&self.reach, &self.command] {
@@ -56,6 +60,7 @@ impl Request {
         let kind = match bytes.get(..4) {
             Some(magic) if magic == MAGIC => Kind::Grant,
             Some(magic) if magic == OPEN => Kind::Open,
+            Some(magic) if magic == CLOSE => Kind::Close,
             _ => return None,
         };
         if bytes.len() < 16 {

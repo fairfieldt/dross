@@ -330,3 +330,4 @@ reason = "The touch shell has its own status bar (oscar-phone-status) in the tra
 
 [platforms.five.exceptions.tray]
 reason = "Not yet built or run for RISC-V: its libraries (dross-rt, oscar-wifi-control, powerd and audiod, no_std) have not been compiled for riscv64."
+

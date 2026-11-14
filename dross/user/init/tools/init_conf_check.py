@@ -204,6 +204,13 @@ def check(text, name='init.conf', move_only=None):
             errors.append(f'{name}:{n}: %unix={unix}: init reads %unix=1 on a service line only')
     errors += init_channels(lines, ends, name)
     errors += shipped_order(lines, ends, name)
+    seen = {}
+    for n, w in lines:
+        if w[0] == 'service' and len(w) > 1:
+            service = dict(_pairs(w[2:], '%')).get('service') or w[1].rsplit('/', 1)[-1]
+            if service in seen:
+                errors.append(f'{name}:{n}: service {service} is already line {seen[service]}\'s name: name each with %service=NAME')
+            seen.setdefault(service, n)
     return errors
 
 

@@ -39,7 +39,8 @@ use dross_rt::{
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_APPS, LAUNCHER_CLOSE_APP, LAUNCHER_CLOSE_APPS, LAUNCHER_OPEN, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ADJUSTS, LAUNCHER_SURFACES,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{Decision, HEIGHT, Launcher, Outcome, PERMISSION_HEIGHT, PERMISSION_WIDTH, Permission, Program, Reach, WIDTH, app_line, m};
@@ -387,6 +388,11 @@ struct Desktop<'a> {
     pending_open: Vec<String>,
     /// The list Home was last told, so that it hears only of a change.
     published: Vec<u8>,
+    /// How many surfaces the window server gives a shared window, as it said (LAUNCHER_SURFACES); programs get it as
+    /// `window-surfaces`. None from a server that doesn't say.
+    window_surfaces: Option<u32>,
+    /// The window server tells a client that asks what it adjusted (LAUNCHER_ADJUSTS); programs get `window-adjusted`.
+    window_adjusts: bool,
     stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
@@ -398,6 +404,10 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    /// Which program each running process is (a duplicate of its handle), for a shell's `close NAME`.
+    named: Vec<(Handle, String)>,
+    /// The image's programs, as one pack: each copied into a memory of its own the first time it starts.
+    pack: ProgramPack,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
     checked_exits: CheckedExits,
@@ -593,7 +603,7 @@ impl Desktop<'_> {
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let own = self.b.handle(&format!("module/{program}")).is_some();
+        let own = self.has_module(program);
         let bytes = self.current_shipped(&format!("bin/{VERSION}/{program}"), own)?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
@@ -632,8 +642,17 @@ impl Desktop<'_> {
         Ok(dross_rt::protocol::gpu::driver(b)?.map(|h| unsafe { OwnedHandle::from_raw(h) }))
     }
 
+    /// Whether the image has program `name`, given alone or in its pack.
+    fn has_module(&self, name: &str) -> bool {
+        self.b.handle(&format!("module/{name}")).is_some() || self.pack.has(name)
+    }
+    /// The image's own program `name`: given alone, or copied out of its pack the first time it starts.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        self.b.handle(&format!("module/{name}")).or_else(|| self.pack.module(name))
+    }
+
     /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
-    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// image's `%image-time` (when it was built) against when the file was shipped, in its `NAME.source` (tools/ship.py). A file with no
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
@@ -646,7 +665,7 @@ impl Desktop<'_> {
         });
         let why = match record {
             None => String::from("no record of what it was built from"),
-            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
+            Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
             Some(_) => return Some(bytes),
         };
         if !self.retired.iter().any(|retired| retired == path) {
@@ -688,7 +707,7 @@ impl Desktop<'_> {
         programs
             .iter()
             .map(|program| {
-                self.b.handle(&format!("module/{program}")).is_some()
+                self.has_module(program)
                     || shipped.as_mut().is_some_and(|directory| {
                         directory.open(&format!("bin/{VERSION}/{program}"), open_flags::READ, until()).is_ok()
                     })
@@ -770,7 +789,18 @@ impl Desktop<'_> {
             .collect();
     }
 
+    /// Starts an app, and notes which program its processes are.
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let before = self.running.len();
+        let result = self.start_app(entry);
+        for process in self.running[before.min(self.running.len())..].to_vec() {
+            if let Ok(copy) = sys::dup(process, rights::ALL) {
+                self.named.push((copy, entry.program.clone()));
+            }
+        }
+        result
+    }
+    fn start_app(&mut self, entry: &App) -> Result<(), Error> {
         // The browser is a supervised local-page application. Its fixed route
         // deliberately bypasses generic file/grant/argument inheritance.
         if entry.program == "oscar-browser-window" &&
@@ -828,6 +858,12 @@ impl Desktop<'_> {
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
+        }
+        if let Some(count) = self.window_surfaces {
+            boot = boot.value("window-surfaces", &format!("{count}"));
+        }
+        if self.window_adjusts {
+            boot = boot.value("window-adjusted", "1");
         }
         if entry.audio {
             if let Some(stream) = self.audio_stream() {
@@ -903,7 +939,7 @@ impl Desktop<'_> {
         // A helper's image goes with it, which it starts by itself and can read but not change.
         if let Some(helper) = entry.helper {
             let shipped_helper = self.shipped(helper);
-            let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
+            let image = shipped_helper.or_else(|| self.module(helper));
             if let Some(image) = image {
                 boot = boot.handle(
                     "helper",
@@ -930,7 +966,7 @@ impl Desktop<'_> {
             for (name, program) in helpers {
                 let shipped = self.shipped(program);
                 let image = shipped
-                    .or(self.b.handle(&format!("module/{program}")))
+                    .or_else(|| self.module(program))
                     .ok_or(Error::InvalidArgs)?;
                 boot = boot.handle(
                     name,
@@ -944,7 +980,7 @@ impl Desktop<'_> {
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
         let image = shipped
-            .or(self.b.handle(&format!("module/{program}")))
+            .or_else(|| self.module(program))
             .ok_or(Error::InvalidArgs)?;
         let started = self.run(entry, boot, image, program, graphics);
         if let Some(memory) = shipped {
@@ -1292,6 +1328,53 @@ impl Desktop<'_> {
         reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
             &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
             |handle| { let _ = sys::close(handle); });
+        self.named.retain(|(process, _)| {
+            let gone = sys::process_wait(*process, 0).is_ok();
+            if gone {
+                let _ = sys::close(*process);
+            }
+            !gone
+        });
+    }
+
+    /// A shell's `close NAME`: the app's windows are asked to close, as their close buttons do, and its processes are
+    /// waited for; one still running after CLOSE_MS is ended. NotFound if the app isn't running.
+    fn close_from_shell(&mut self, request: &shell_grant::Request) -> i32 {
+        const CLOSE_MS: u64 = 10_000;
+        self.reap();
+        let program = self.available.iter().find(|e| e.command == request.reach || e.program == request.reach)
+            .map(|e| e.program.clone()).unwrap_or_else(|| request.reach.clone());
+        let processes: Vec<Handle> = self.named.iter().filter(|(_, name)| *name == program).map(|(p, _)| *p).collect();
+        let mut asked = LAUNCHER_CLOSE_APP.to_vec();
+        asked.extend_from_slice(program.as_bytes());
+        let mut windows = false;
+        if sys::channel_write(self.windowd, &asked, &[]).is_ok() {
+            let until = sys::after_ms(2000);
+            let mut reply = [0; 256];
+            while let Ok((n, 0)) = sys::channel_read(self.windowd, &mut reply, &mut [], until) {
+                if self.heard(&reply[..n]) {
+                    continue;
+                }
+                windows = n == 5 && reply[..4] == *LAUNCHER_CLOSE_APP && reply[4] != 0;
+                break;
+            }
+        }
+        if !windows && processes.is_empty() {
+            println!("launcher: close {} from a shell (pid {}): not running", request.reach, request.pid);
+            return Error::NotFound as i32;
+        }
+        println!("launcher: close {program} from a shell (pid {})", request.pid);
+        let until = sys::after_ms(CLOSE_MS);
+        for process in processes {
+            if sys::process_wait(process, until).is_err() {
+                println!("launcher: {program} did not close in {CLOSE_MS} ms; ending it");
+                let _ = sys::process_terminate(process, -9);
+                let _ = sys::process_wait(process, sys::after_ms(2000));
+            }
+        }
+        self.reap();
+        println!("launcher: closed {program}");
+        0
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -1319,8 +1402,8 @@ impl Desktop<'_> {
                 let _ = sys::close(*handle);
             }
             let Some(request) = shell_grant::Request::decode(&bytes[..length]) else { continue };
-            if request.kind == shell_grant::Kind::Open {
-                let status = self.open_from_shell(&request);
+            if request.kind == shell_grant::Kind::Open || request.kind == shell_grant::Kind::Close {
+                let status = if request.kind == shell_grant::Kind::Open { self.open_from_shell(&request) } else { self.close_from_shell(&request) };
                 if sys::channel_write(channel, &shell_grant::open_reply(request.id, status), &[]).is_err() {
                     return;
                 }
@@ -1487,6 +1570,12 @@ impl Desktop<'_> {
     fn heard(&mut self, message: &[u8]) -> bool {
         if message == LAUNCHER_HOT_KEY {
             self.pending_hot_key = true;
+        } else if let Some(count) = message.strip_prefix(LAUNCHER_SURFACES)
+            && let Ok(count) = <[u8; 4]>::try_from(count)
+        {
+            self.window_surfaces = Some(u32::from_le_bytes(count));
+        } else if message == LAUNCHER_ADJUSTS {
+            self.window_adjusts = true;
         } else if let Some(command) = message.strip_prefix(LAUNCHER_OPEN)
             && let Ok(command) = core::str::from_utf8(command)
         {
@@ -1557,10 +1646,80 @@ fn browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// The image's fonts, given as one pack (`fonts-pack`) so the bootstrap message carries one handle for all of them:
+/// each becomes a memory of its own, `file/NAME`, as if given one by one. Every app is given every font.
+fn unpack_fonts(b: &mut Bootstrap) {
+    let Some(pack) = ProgramPack::open(b, "fonts-pack") else { return };
+    for at in 0..pack.index.len() {
+        let name = format!("file/{}", pack.index[at].0);
+        if let Some(memory) = pack.copy(at) {
+            b.handles.push((name, memory));
+        }
+    }
+    println!("launcher: {} files from fonts-pack", pack.index.len());
+}
+
+/// A pack the image gives the launcher (desktop_graph.launcher_packs), mapped for the launcher's life: its files by name,
+/// and a memory of its own for each one asked for, made once.
+struct ProgramPack {
+    at: u64,
+    index: Vec<(String, usize, usize)>,
+    made: Vec<(String, Handle)>,
+}
+impl ProgramPack {
+    fn open(b: &Bootstrap, role: &str) -> Option<Self> {
+        let pack = b.handle(role)?;
+        let size = sys::mem_size(pack).ok()?;
+        let at = sys::vm_map(pack, 0, size, 0, dross_abi::vm::READ).ok()?;
+        // SAFETY: mapped just now for `size` bytes, read-only, and kept mapped for the launcher's life.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+        let Some(files) = oscar_launcher::unpack(bytes) else {
+            println!("launcher: {role} is not a pack");
+            let _ = sys::vm_unmap(at, size);
+            return None;
+        };
+        let index = files.iter().map(|(name, data)| (String::from(*name), data.as_ptr() as usize - at as usize, data.len())).collect();
+        Some(Self { at, index, made: Vec::new() })
+    }
+    fn empty() -> Self {
+        Self { at: 0, index: Vec::new(), made: Vec::new() }
+    }
+    fn has(&self, name: &str) -> bool {
+        self.index.iter().any(|(n, ..)| n == name)
+    }
+    /// A new memory holding file `at`.
+    fn copy(&self, at: usize) -> Option<Handle> {
+        let (_, offset, length) = &self.index[at];
+        let size = (*length as u64).next_multiple_of(4096).max(4096);
+        let memory = sys::mem_create(size, 0).ok()?;
+        let Ok(to) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+            let _ = sys::close(memory);
+            return None;
+        };
+        // SAFETY: the pack stays mapped at `self.at` and holds `length` bytes at `offset`; the new mapping holds `size`.
+        unsafe { core::ptr::copy_nonoverlapping((self.at as usize + offset) as *const u8, to as *mut u8, *length) };
+        let _ = sys::vm_unmap(to, size);
+        Some(memory)
+    }
+    /// The memory for program `name`, made the first time it is asked for.
+    fn module(&mut self, name: &str) -> Option<Handle> {
+        if let Some((_, memory)) = self.made.iter().find(|(n, _)| n == name) {
+            return Some(*memory);
+        }
+        let at = self.index.iter().position(|(n, ..)| n == name)?;
+        let memory = self.copy(at)?;
+        self.made.push((String::from(name), memory));
+        Some(memory)
+    }
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
-    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let mut b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
+    unpack_fonts(&mut b);
+    let pack = ProgramPack::open(&b, "programs-pack").unwrap_or_else(ProgramPack::empty);
+    println!("launcher: {} programs in programs-pack", pack.index.len());
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
@@ -1584,6 +1743,8 @@ fn main(bootstrap: Handle) -> i32 {
         pending_hot_key: false,
         pending_open: Vec::new(),
         published: Vec::new(),
+        window_surfaces: None,
+        window_adjusts: false,
         stopping: false,
         b: &b,
         grants,
@@ -1598,6 +1759,8 @@ fn main(bootstrap: Handle) -> i32 {
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        named: Vec::new(),
+        pack,
         managed: Vec::new(),
         graphics_owned: Vec::new(),
         checked_exits: CheckedExits::default(),

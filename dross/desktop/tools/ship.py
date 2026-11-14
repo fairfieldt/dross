@@ -173,12 +173,12 @@ def built(name, build, directory, *, env=None):
 
 
 def source_record():
-    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
-    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    """Beside each shipped program and app list, as NAME.source: the commit it was built from, and when it was shipped
+    (seconds). An image built after that runs its own copy instead (init's and the launcher's %image-time,
+    desktop/APPS.md); a build shipped after the image was built runs, whatever commit it came from."""
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
-    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
     dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
-    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+    return f'{sha}{"-dirty" if dirty else ""} {int(time.time())}\n'.encode()
 
 
 def put(host, path, content, keep=False, mode=None, record=False):
@@ -215,12 +215,12 @@ def put(host, path, content, keep=False, mode=None, record=False):
 
 
 def user_files(host):
-    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`.
-    /disk/home on every data disk; /disk/dross-m2/home on a hallow disk that hasn't booted an image that moves it."""
-    for path in ['/disk/home', '/disk/dross-m2/home']:
-        if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
-            return path
-    sys.exit(f'{host}: no user files at /disk/home or /disk/dross-m2/home')
+    """Where the machine's user files are, as its SSH shell sees them: the folder the launcher serves as `files`,
+    /disk/home on every data disk."""
+    path = '/disk/home'
+    if subprocess.run(ssh_command(host, f'test -d {path}')).returncode == 0:
+        return path
+    sys.exit(f'{host}: no user files at {path}')
 
 
 def ship_data(host, app, directory):
@@ -274,6 +274,33 @@ def service_starts(host, name):
     return [(int(run), bool(shipped)) for run, shipped in re.findall(rf'service {re.escape(name)}: start (\d+)(, shipped)?', log)]
 
 
+# The desktop's own services, which init runs from a shipped build in /oscar/bin/VERSION (the one desktop graph).
+SHIPPED_SERVICES = ('oscar-launcher', 'oscar-tray')
+
+
+def restart_shipped(host, name):
+    """Asks init to start a desktop service again from what is now in /oscar/bin (initctl restart): init starts a
+    shipped build only when it starts a run. A machine without initctl took a new build up by itself."""
+    if remote(host, 'test -x /usr/bin/initctl && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return
+    try:
+        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        print(f'{name}: initctl did not answer ({type(error).__name__}); it starts from the shipped build at the next boot')
+
+
+def reopen(host, program):
+    """An app shipped while it is open runs the new build only once opened again: closes it (it can save first, as at
+    its close button) and opens it again. Nothing if it wasn't open, or the machine has no `close`."""
+    if remote(host, 'test -x /usr/bin/close && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return False
+    closed = subprocess.run(ssh_command(host, f'/usr/bin/close {program}'), capture_output=True, text=True, timeout=90)
+    if closed.returncode != 0:
+        return False
+    remote(host, f'/usr/bin/open {program}', capture_output=True, text=True, timeout=90)
+    return True
+
+
 def restart_service(host, name, file):
     """Ships a new build of an init service and waits for init to stop the running one and start it."""
     machine = remote(host, 'uname -m', capture_output=True, text=True).stdout.strip()
@@ -288,10 +315,17 @@ def restart_service(host, name, file):
     print(f'{name} shipped, {len(content)} bytes; asking init to restart it.')
     # init looks at the shipped file when it starts a run. A driver that carries the link drops this session while
     # it restarts, so the answer may never come back: keep asking the log until the session is back.
+    # initctl answers once every service running it (several, with %service= names) has started again.
     try:
-        remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        print(f'{name}: initctl did not answer ({type(error).__name__}); watching the log')
+        answer = remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
+        print(f'{name} restarted ({answer.stdout.strip() or "done"}).')
+        return
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 255:
+            sys.exit(f'{name}: initctl refused the restart: {(error.stdout or "").strip()} {(error.stderr or "").strip()}')
+        print(f'{name}: the session dropped during the restart; watching the log')
+    except subprocess.TimeoutExpired:
+        print(f'{name}: initctl did not answer in 90 s; watching the log')
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(2)
@@ -461,7 +495,9 @@ def ship_net_tools(host):
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
+    # Every architecture's programs: the machine, and so its table, is only known once it answers.
+    names = {name for arch in sorted(set(ARCHITECTURES.values())) for table in tables(arch)[:2] for name in table}
+    parser.add_argument('program', nargs='?', choices=sorted(names))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
@@ -543,11 +579,12 @@ def main():
         put(args.host, '/oscar/apps.conf', app_catalog.apps_conf(PLATFORM, WITH or INPUTS.get(PLATFORM, set())), record=True)
         print('The list of programs is shipped. The launcher shows it when it next opens.')
         if reboot:
+            restart_shipped(args.host, 'oscar-launcher')
             print(f'A new launcher went with it, as the list needs one. {replaced}')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
-    after = (replaced if args.program in ('oscar-launcher', 'oscar-tray') else 'Reboot to use it.' if args.program in CORE else
+    after = (replaced if args.program in SHIPPED_SERVICES else 'Reboot to use it.' if args.program in CORE else
              'GPU programs opened from now on use it.' if args.program.startswith('vulkan-') else
              'Close it and open it again to use it.')
     if args.rollback:
@@ -560,7 +597,12 @@ def main():
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
         put(args.host, path, content, keep=True, record=True)
+        if args.program not in SHIPPED_SERVICES and args.program not in CORE and not args.program.startswith('vulkan-') \
+                and reopen(args.host, args.program):
+            after = 'It was open: closed and opened again with this build.'
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
+    if args.program in SHIPPED_SERVICES:
+        restart_shipped(args.host, args.program)
 
 
 if __name__ == '__main__':

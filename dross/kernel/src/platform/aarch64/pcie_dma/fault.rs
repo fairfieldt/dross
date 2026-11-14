@@ -71,5 +71,19 @@ impl<I:Io>Fault<I>{
  }
 
  pub fn evidence(&self)->Option<Evidence>{self.state.lock().event}
+ /// A proven release's stores (core.rs `Engine::release`), one at a time: only after an owner loss with no fault
+ /// event and a block that finished, with power and clocks checked before and after, serialized with `event`.
+ pub fn released_store(&self,store:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
+  let mut s=self.state.lock();
+  if !s.closed||s.event.is_some()||s.block_finished!=3||!self.scope.poisoned(){return Err(Error::AccessDenied)}
+  let before=Self::safe(&mut s.io)?;store()?;if Self::safe(&mut s.io)?!=before{return Err(Error::Busy)}Ok(())
+ }
+ /// After the release proved the group stopped and returned it to its baseline: open custody for the next
+ /// owner as at boot. Never after a fault event, which keeps everything until reset.
+ pub fn reopen(&self)->bool{
+  let mut s=self.state.lock();
+  if !s.closed||s.event.is_some()||s.block_finished!=3{return false}
+  s.closed=false;s.qualified=false;s.touched=false;s.loss_ns=None;s.block_attempted=0;s.block_finished=0;true
+ }
 }
 #[cfg(test)]#[path="fault_tests.rs"]mod tests;

@@ -204,6 +204,17 @@ mod target {
             hardware.wifi();
             return Ok(0);
         }
+        if hardware.restarted() && hardware.mode() == apple::link::cold_deny::Mode::Wifi {
+            // A later run with no handoff: the run before ended without one (a crash or a failed start), and the
+            // kernel released its DMA group only after proving the root port stopped it. The chip may still be
+            // powered and linked; power it off as radio-off does, so the cold path starts from a cold link.
+            let off_by = sys::clock().checked_add(MAX_RUN_NS).ok_or(dross_rt::Error::InvalidArgs)?;
+            match Engine::new(&mut hardware).power_off(off_by) {
+                Ok(()) => println!("apple-pcie-link: restart without handoff: chip powered off before the cold path"),
+                Err(failure) => println!("apple-pcie-link: restart without handoff: power-off failed {failure:?}; trying the cold path"),
+            }
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+        }
         let mut engine = Engine::new(hardware);
         if !engine.custody().start_progress_observer()? {
             println!("apple-pcie-link: progress observer startup timed out; retained without admission");

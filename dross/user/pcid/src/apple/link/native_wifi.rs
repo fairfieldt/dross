@@ -464,9 +464,15 @@ impl<'a, P: PinCtrl> service::Chip<WifiBus<'a>> for WifiChip<'a, P> {
         }
         handles.extend(rest.iter().map(|h| h.unwrap().as_handle().as_raw()));
         handles.push(self.memory.as_handle().as_raw());
+        // Typed and counted (dross_rt::service::Writer): the next run refuses it whole if a handle differs.
+        let mut w = dross_rt::service::Writer::default();
+        w.bytes(&saved.encode());
+        for &handle in &handles {
+            w.handle(handle);
+        }
         let mut message = Vec::from(&dross_rt::service::STOPPED[..]);
-        message.extend_from_slice(&saved.encode());
-        match sys::channel_write(stop, &message, &handles) {
+        message.extend_from_slice(&w.bytes);
+        match sys::channel_write(stop, &message, &w.handles) {
             Ok(()) => println!("apple-pcie-link: Wi-Fi stopped (chip off {off}); handed over {} handles", handles.len()),
             Err(e) => println!("apple-pcie-link: Wi-Fi stop: handoff refused {e:?}; exiting without one"),
         }

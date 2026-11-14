@@ -8,6 +8,11 @@ name = "service-check"
 test = false
 bench = false
 [[bin]]
+name = "zero-check"
+path = "src/bin/zero-check.rs"
+test = false
+bench = false
+[[bin]]
 name = "initctl-fixture"
 path = "src/bin/initctl-fixture.rs"
 test = false

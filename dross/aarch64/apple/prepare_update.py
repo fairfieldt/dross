@@ -89,7 +89,13 @@ def main():
     p.add_argument('--tools', type=Path, required=True, help='host-setup.py output for stage 2')
     p.add_argument('--desktop', type=Path, required=True, help='a desktop: kernel.Image, desktop.bundle, manifest.json')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--dtb-sha256', required=True,
+                   help="the DTB the image's builder boots it with: a kernel needs its own era's device tree (an older "
+                        "one left a chained boot.bin without a desktop on 2026-11-14)")
     a = p.parse_args()
+    tools_dtb = json.loads((a.tools / 'host-tools.json').read_text())['dtb_sha256']
+    if tools_dtb != a.dtb_sha256:
+        p.error(f'{a.tools} carries DTB {tools_dtb[:16]}, not the image builder\'s {a.dtb_sha256[:16]}')
     out = a.out.resolve()
     if out.exists():
         p.error('--out must be new')
@@ -108,7 +114,7 @@ def main():
     (out / 'SHA256SUMS').write_text(''.join(f'{sha(out / f)}  {f}\n' for f in files))
     desktop = json.loads((a.desktop / 'manifest.json').read_text())
     (out / 'manifest.json').write_text(json.dumps({
-        'desktop_source': desktop.get('source'),
+        'desktop_source': desktop.get('source'), 'dtb_sha256': tools_dtb,
         'builder_source': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
         'files': {f: {'bytes': (out / f).stat().st_size, 'sha256': sha(out / f)} for f in files}}, indent=2) + '\n')
     print(out)

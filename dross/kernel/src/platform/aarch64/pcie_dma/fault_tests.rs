@@ -39,3 +39,20 @@ fn stats(h:&Arc<spin::Mutex<Hardware>>)->(usize,usize,usize){let h=h.lock();(h.r
   let(_,f,h,_)=setup();h.lock().dart[0x104/4]=mask;assert_eq!(f.qualify(),Err(Error::Busy));assert!(!f.state.lock().qualified);assert_eq!(h.lock().n,0);assert_eq!(h.lock().dart[0x104/4],mask);
  }
 }
+#[test]fn release_stores_and_reopen_need_a_finished_block_and_no_event(){
+ // Open custody, or an owner loss before the scope is poisoned: no release store.
+ let(s,f,h,mut t)=setup();f.commit(0xc00,1).unwrap();let ran=std::cell::Cell::new(0);
+ assert_eq!(f.released_store(||{ran.set(ran.get()+1);Ok(())}),Err(Error::AccessDenied));assert!(!f.reopen());
+ t.poison(s,&[782,793],|_,_|{});f.owner_lost();assert_eq!(&h.lock().writes[..3],&[(0xc00,1),(0xc20,1),(0x1000,0)]);
+ // Blocked, no event, poisoned scope: the release may store, then reopen custody as at boot.
+ assert_eq!(f.released_store(||{ran.set(ran.get()+1);Ok(())}),Ok(()));assert_eq!(ran.get(),1);
+ h.lock().power=false;assert_eq!(f.released_store(||{ran.set(ran.get()+1);Ok(())}),Err(Error::Busy));assert_eq!(ran.get(),1);h.lock().power=true;
+ assert!(f.reopen());assert!(!f.closed());assert_eq!(f.released_store(||Ok(())),Err(Error::AccessDenied));
+ t.renew(s,&[782,793]).unwrap();f.commit(0xc00,1).unwrap();
+ // A fault event, ever, keeps everything closed until reset.
+ let(s,f,_h,mut t)=setup();f.commit(0xc00,1).unwrap();t.poison(s,&[782],|_,_|{});f.owner_lost();f.event(782,97);
+ assert_eq!(f.released_store(||Ok(())),Err(Error::AccessDenied));assert!(!f.reopen());assert!(f.closed());
+ // A block that did not finish (store error) never releases.
+ let(s,f,h,mut t)=setup();f.commit(0xc00,1).unwrap();h.lock().fail_store=true;t.poison(s,&[782],|_,_|{});f.owner_lost();
+ assert_eq!(f.released_store(||Ok(())),Err(Error::AccessDenied));assert!(!f.reopen());
+}

@@ -19,6 +19,9 @@ E2FSCK="$fsck" python3 tests/check-recovery.py "$d/format.img"
 "$sbin/dumpe2fs" -h "$d/format.img" 2>/dev/null | grep -q '^Filesystem UUID: *5427c868-97ce-40d8-8ada-0cab94b35736$' || { echo "format: UUID"; exit 1; }
 "$sbin/debugfs" -R "cat /home/note" "$d/format.img" 2>/dev/null | grep -q 'formatted by fsd' || { echo "format: file"; exit 1; }
 "$d/adapter-test" "$d/format.img" format-refuse
+"$d/adapter-test" "$d/format.img" format-replace
+"$fsck" -fn "$d/format.img" >/dev/null || { echo "format-replace: e2fsck"; exit 1; }
+"$sbin/dumpe2fs" -h "$d/format.img" 2>/dev/null | grep -q '^Filesystem UUID: *1fe568c6-a67c-41f2-b572-c20e9a12f582$' || { echo "format-replace: UUID"; exit 1; }
 # A disk that ends inside a block group (here 8.5 groups of 128 MiB, as a phone's userdata does): the last group's
 # free count must be its own blocks', or e2fsck finds "Free blocks count wrong" (fixed in ext4_mkfs.c, PROVENANCE.md).
 truncate -s 1140850688 "$d/partial.img"
@@ -52,6 +55,23 @@ for image in base defaults; do
     E2FSCK="$fsck" python3 tests/check-recovery.py "$d/journal-e2fsck.img"
     "$sbin/debugfs" -R "cat /journaled" "$d/journal-e2fsck.img" 2>/dev/null | grep -q 'replayed from the journal' || { echo "e2fsck replay differs"; exit 1; }
 done
+# A stop mid-session leaves orphans (files deleted while open) and an unclean state: a read-only mount must still read
+# the disk, as Linux does, and change nothing. On mkfs.ext4's defaults (orphan_file), as the M2 data disk has.
+cp "$d/defaults.img" "$d/orphans.img"
+status=0
+"$d/adapter-test" "$d/orphans.img" orphan-sync-crash || status=$?
+[ "$status" = 77 ]
+"$sbin/dumpe2fs" -h "$d/orphans.img" 2>/dev/null | grep -q -E 'First orphan inode|orphan_present|needs_recovery' || { echo "orphans: nothing pending"; exit 1; }
+before=$(cksum < "$d/orphans.img")
+"$d/adapter-test" "$d/orphans.img" readonly-orphans
+[ "$before" = "$(cksum < "$d/orphans.img")" ] || { echo "read-only mount with orphans wrote the disk"; exit 1; }
+# A clean journal but a state never marked clean (the stop came after a checkpoint): read-only still mounts.
+cp "$d/defaults.img" "$d/unclean.img"
+"$sbin/debugfs" -w -R "ssv state 0" "$d/unclean.img" >/dev/null 2>&1
+"$sbin/dumpe2fs" -h "$d/unclean.img" 2>/dev/null | grep -q '^Filesystem state: *not clean' || { echo "unclean: state not set"; exit 1; }
+before=$(cksum < "$d/unclean.img")
+"$d/adapter-test" "$d/unclean.img" readonly
+[ "$before" = "$(cksum < "$d/unclean.img")" ] || { echo "read-only mount of an unclean disk wrote it"; exit 1; }
 cp "$d/base.img" "$d/rename-base.img"
 "$d/adapter-test" "$d/rename-base.img" rename-prepare
 for cut in 0 1 2 3 4 8 12 20 40 80; do

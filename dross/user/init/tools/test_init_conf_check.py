@@ -68,6 +68,13 @@ class Capacities(unittest.TestCase):
         self.assertIn("moves init's only copy to one run", ' '.join(checker.check(line.replace('@hardware', '@!hardware'))))
         self.assertEqual(checker.check(line.replace('service', 'native').replace('@hardware', '@!hardware')), [])
 
+    def test_services_running_one_program_need_their_own_names(self):
+        # #2050: apple-usbd runs as the PD watcher and as each port's owner.
+        twice = 'service apple-usbd %port=1\nservice apple-usbd %port=0\n'
+        self.assertIn('name each with %service=NAME', ' '.join(checker.check(twice)))
+        named = 'service apple-usbd %service=apple-usbd-port1 %port=1\nservice apple-usbd %service=apple-usbd-port0 %port=0\n'
+        self.assertEqual(checker.check(named), [])
+
     def test_a_capsule_is_moved_once(self):
         line = 'native apple-platform @!hardware/apple-platform=platform\n'
         self.assertIn('moved on lines 1, 2', ' '.join(checker.check(line + line)))

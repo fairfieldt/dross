@@ -2,7 +2,8 @@
 """Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; fsd making a
 new filesystem on a disk that held other bytes; Ethernet through
 Netstack3, by SSH from this host into the guest; and the desktop's terminal on the GPU, typed into from the keyboard and
-pointed at with the tablet. Needs aarch64/build.sh virtio and unix/build.py --arch aarch64."""
+pointed at with the tablet; and a disk killed mid-write mounting again, read-only and writable (unclean). Needs
+aarch64/build.sh virtio and unix/build.py --arch aarch64."""
 import argparse
 import hashlib
 import json
@@ -108,9 +109,52 @@ def formatted(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'user/fsd/tests/check-recovery.py'), str(image)], check=True,
                    env=dict(os.environ, E2FSCK=str(sbin / 'e2fsck')), stdout=subprocess.DEVNULL)
     header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
-    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   dross-data' not in header:
+    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
         raise RuntimeError('format: label or UUID\n' + header)
     print('ok format: e2fsck, label and UUID on the host', flush=True)
+
+
+def relabelled(work, accel):
+    """A data disk found by its label, and one given up and made again. %label=DROSSDATA takes the disk fsd formatted
+    and refuses another name; %replace with the wrong UUID writes nothing; with the right one, a new filesystem replaces
+    the old (empty, its own UUID, DROSSDATA, e2fsck clean); the same line on the next boot formats nothing."""
+    image = work / 'blank.img'
+    image.write_bytes(os.urandom(256 << 20))
+    old, new = '5427c868-97ce-40d8-8ada-0cab94b35737', '1fe568c6-a67c-41f2-b572-c20e9a12f582'
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = 'native fsd @disk=block @root=service'
+    boots = [
+        ('format', f' %writable=1 %format=1 %uuid={old}', ['mkdir /disk/old', 'cp /etc/os-release /disk/old/file'],
+         b"format: new ext4 filesystem 'DROSSDATA'"),
+        ('label', ' %label=DROSSDATA', ['cmp /etc/os-release /disk/old/file'], b'taken by %label'),
+        ('label-other', ' %label=OTHER', [], b'not %label=OTHER'),
+        ('replace-wrong', f' %writable=1 %format=1 %uuid={new} %replace=00000000-0000-0000-0000-000000000001', [],
+         b'not the filesystem %replace names; not formatting'),
+        ('replace', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
+         b'replacing the one %replace named'),
+        ('replace-again', f' %writable=1 %format=1 %uuid={new} %replace={old}', ['test ! -e /disk/old'],
+         b'nothing to format'),
+    ]
+    for phase, options, commands, expected in boots:
+        before = hashlib.sha256(image.read_bytes()).hexdigest()
+        checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
+        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if expected not in guest.output:
+            raise RuntimeError(f'{phase}: no {expected.decode()!r}; see {work / (phase + ".log")}')
+        if phase in ('label-other', 'replace-wrong') and hashlib.sha256(image.read_bytes()).hexdigest() != before:
+            raise RuntimeError(f'{phase}: the disk changed')
+        print(f'ok relabel {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    if result.returncode != 0 or f'Filesystem UUID:          {new}' not in header or 'Filesystem volume name:   DROSSDATA' not in header:
+        raise RuntimeError('relabel: e2fsck, label or UUID\n' + result.stdout + header)
+    print('ok relabel: the new filesystem is clean, DROSSDATA, with its own UUID', flush=True)
 
 
 def network(work, accel):
@@ -840,7 +884,8 @@ def tray(work, accel):
 def recorder(work, accel):
     """The Recorder app against the fake microphone (audiod's mic-fake): Enter presses Record, the microphone state
     goes in use, Enter presses Stop, and `Recording 1.wav` on the disk is a mono 48 kHz WAV of the fake's 1 kHz tone
-    as long as the recording ran. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
+    as long as the recording ran. During the first take the fake is restarted (`initctl restart mic-fake`): the
+    recording carries on through it with a short silence. A second take becomes `Recording 2.wav`. Needs `cargo build --release --target
     aarch64-unknown-none -p audiod --features native --bin mic-fake` and, in desktop/, the same for oscar-recorder
     (--features app), oscar-launcher and oscar-desktop-native (--features native)."""
     import struct
@@ -850,12 +895,15 @@ def recorder(work, accel):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
+    # Once the first take has begun, restart the microphone service under it.
+    (home / 'restart.sh').write_text('while ! ls /disk/home/.Recording* > /dev/null 2>&1; do sleep 1; done\nsleep 1\n'
+                                     '/usr/bin/initctl restart mic-fake\necho restart: $?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     apps = work / 'apps.conf'
     # Recorder has the microphone reach; Notepad, beside it, has files only and gets no microphone handle.
     apps.write_text('recorder oscar-recorder native 320x132 files,microphone Recorder\n')
-    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\n'
+    conf = ('channel seat\nchannel launch\nchannel services\nchannel micadmin\nchannel disk\nchannel fsadmin\nchannel fsready\nmount root /disk\n'
             'broker @micadmin=admin/microphone @fsadmin=admin/files @services=view/desktop '
             '%rules/desktop=microphone:microphone,microphone/state:microphone,files:files\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
@@ -863,7 +911,8 @@ def recorder(work, accel):
             # The launcher connects a program's services when it starts it: the files must be there by then.
             + 'native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home\n'
             'require fsready 60000 7265616479\n'
-            'native mic-fake @micadmin=services\n'
+            'service mic-fake @micadmin=services\n'
+            'start /bin/busybox sh /disk/restart.sh\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none {session}\n'
             f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps '
             f'@module/oscar-recorder=module/oscar-recorder {fonts} %start=recorder\n'
@@ -871,7 +920,7 @@ def recorder(work, accel):
     modules = [('serviced', NATIVE / 'serviced'), ('mic-fake', NATIVE / 'mic-fake'), ('apps.conf', apps),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-recorder']],
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    guest = Guest(work, conf, accel=accel, rootfs=False, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+    guest = Guest(work, conf, accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                              '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device'])
     seconds = [3.0, 1.5]
@@ -883,6 +932,9 @@ def recorder(work, accel):
             # Record is the window's default button: Enter presses it, and Stop after it.
             monitor_command(socket_path, 'sendkey ret')
             guest.wait_for(b'mic-fake: capturing', 20)
+            if take == 1:
+                guest.wait_for(b'mic-fake: carried over, 1 capturing', 30)
+                guest.wait_for(b'restart: 0', 10)
             time.sleep(length)
             monitor_command(socket_path, 'sendkey ret')
             guest.wait_for(b'mic-fake: stopped after', 20)
@@ -914,13 +966,21 @@ def recorder(work, accel):
             raise RuntimeError(f'Recording {take}.wav: format {kind}/{channels}/{rate}/{bits}, {size} of {len(data) - 44} bytes')
         samples = struct.unpack(f'<{size // 2}h', data[44:])
         played = len(samples) / 48000
-        if not length - .7 <= played <= length + 1.5:
+        # The longest silence: the restart in take 1, nothing to speak of in take 2.
+        gap = run = 0
+        for sample in samples:
+            run = run + 1 if sample == 0 else 0
+            gap = max(gap, run)
+        if take == 1 and not 96 <= gap <= 96000 or take == 2 and gap > 48:
+            raise RuntimeError(f'Recording {take}.wav: its longest silence is {gap} samples')
+        if not length - .7 <= played <= length + (4.5 if take == 1 else 1.5):
             raise RuntimeError(f'Recording {take}.wav holds {played:.2f} s for a {length} s recording')
         # The fake's wave: peak 3277, 1 kHz, so 2000 zero crossings a second.
         crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
-        if not 3200 <= max(samples) <= 3277 or abs(crossings / played - 2000) > 40:
+        if not 3200 <= max(samples) <= 3277 or abs(crossings / (played - gap / 48000) - 2000) > 40:
             raise RuntimeError(f'Recording {take}.wav: peak {max(samples)}, {crossings / played:.0f} crossings a second')
-        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz', flush=True)
+        print(f'ok Recording {take}.wav: {played:.2f} s of the 1 kHz tone, mono 16-bit 48 kHz'
+              + (f', carried through the restart with {gap / 48:.0f} ms of silence' if take == 1 else ''), flush=True)
 
 
 def shell_mic(work, accel):
@@ -1011,11 +1071,14 @@ def shell_open(work, accel):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
-    shutil.copy(ROOT / 'desktop/oscar/open.sh', home / 'open')
-    (home / 'open').chmod(0o755)
+    for script in ['open', 'close']:
+        shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
+        (home / script).chmod(0o755)
     (home / 'run.sh').write_text('echo shellopen: asking\n'
                                  'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
-                                 'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n')
+                                 'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
+                                 'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
+                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
@@ -1038,12 +1101,149 @@ def shell_open(work, accel):
     try:
         for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
-                     b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1']:
+                     b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
+                     b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
+                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
     finally:
         guest.close()
         shutil.copy(guest.log, work / 'serial.log')
+
+
+def unclean(work, accel):
+    """An unclean stop must never strand the data disk. A session that appends and syncs as logd does, with a file held
+    open after it was deleted (an orphan), is killed mid-write. The next boot mounts the disk read-only, leaving it
+    byte-identical; the one after mounts it writable, which replays and cleans up; then the host's e2fsck finds it
+    clean."""
+    root = tree(work)
+    marker = hashlib.sha256((root / 'test/marker').read_bytes()).hexdigest()
+    (root / 'test/churn.sh').write_text('''exec 3>/disk/test/held
+rm /disk/test/held
+echo churn: writing
+while :; do
+  date >> /disk/test/log; echo held >&3; sync
+  sleep 0.2
+done
+''')
+    (root / 'test/read.sh').write_text(f'''set -e
+test "$(sha256sum /disk/test/marker | cut -d' ' -f1)" = "{marker}"
+test -s /disk/test/log
+test ! -e /disk/test/held
+echo unclean: read
+''')
+    (root / 'test/write.sh').write_text('''set -e
+echo after >> /disk/test/log
+mkdir -p /disk/test/after
+sync
+echo unclean: written
+''')
+    image = work / 'disk.img'
+    subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                   stdout=subprocess.DEVNULL)
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    guest = Guest(work, start + 'native fsd @disk=block @root=service %writable=1\nstart /bin/busybox sh /disk/test/churn.sh\n',
+                  disk=image, accel=accel)
+    try:
+        guest.wait_for(b'churn: writing', 120)
+        time.sleep(3)
+    finally:
+        guest.close()
+    shutil.copy(guest.log, work / 'killed.log')
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    unclean_state = [line for line in header.splitlines() if line.startswith(('Filesystem state', 'Filesystem features'))]
+    print('killed mid-write: ' + '; '.join(unclean_state), flush=True)
+    before = hashlib.sha256(image.read_bytes()).hexdigest()
+    for phase, options, script in [('read-only', '', 'read'), ('writable', ' %writable=1', 'write')]:
+        guest = Guest(work, start + 'native fsd @disk=block @root=service' + options + '\n'
+                      + f'check /bin/busybox 0 sh /disk/test/{script}.sh\nreboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        if phase == 'read-only' and hashlib.sha256(image.read_bytes()).hexdigest() != before:
+            raise RuntimeError('the read-only boot changed the disk')
+        print(f'ok unclean: {phase} boot after the kill', flush=True)
+    result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError('e2fsck after recovery: ' + result.stdout + result.stderr)
+    print('ok unclean: e2fsck clean after the writable boot', flush=True)
+
+def provider_restart(work, accel):
+    """fsd across a restart of its block provider, mid-write (DRIVER-RESTART.md, "Clients reconnect"). block-relay sits
+    between virtiod and fsd as an init service and is restarted while a writer appends and syncs, with every write held
+    20 ms so the restart lands among them. `handover`: the next run keeps the window and serves at once under a new
+    generation. `fresh`: it makes a new window and refuses everything but INFO until fsd asks again, which fsd must do,
+    remounting; writing from the old window would put the new run's memory on the disk. Either way a file copied after
+    the restart reads back exactly at the next boot, and the host's e2fsck finds the disk clean."""
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    for mode in ('handover', 'fresh'):
+        run = work / mode
+        root = run / 'disk-root'
+        (root / 'test').mkdir(parents=True)
+        payload = os.urandom(3 << 20)
+        (root / 'test/payload').write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        (root / 'test/writer.sh').write_text('''echo relay-test: writing
+while :; do
+  date >> /disk/test/log 2>/dev/null; sync 2>/dev/null
+  sleep 0.05
+done
+''')
+        (root / 'test/restart.sh').write_text(f'''sleep 4
+/usr/bin/initctl restart block-relay && echo relay-test: restarted
+i=0
+until touch /disk/test/probe 2>/dev/null; do
+  i=$((i + 1)); [ $i -gt 300 ] && {{ echo relay-test: the disk never came back; exit 1; }}
+  sleep 0.1
+done
+cp /disk/test/payload /disk/test/copy && sync
+test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: copied after the restart
+''')
+        (root / 'test/read.sh').write_text(f'''test "$(sha256sum /disk/test/copy | cut -d' ' -f1)" = "{digest}" && echo relay-test: read back
+''')
+        image = run / 'disk.img'
+        subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '128', str(root)], check=True,
+                       stdout=subprocess.DEVNULL)
+        start = 'channel disk\nchannel relayed\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+        relay = f'service block-relay @disk=upstream @relayed=client %mode={mode} %delay-ms=20\n'
+        modules = [('block-relay', NATIVE / 'block-relay')]
+        guest = Guest(run, start + relay + 'native fsd @relayed=block @root=service %writable=1\n'
+                      'start /bin/busybox sh /disk/test/writer.sh\ncheck /bin/busybox 0 sh /disk/test/restart.sh\nreboot\n',
+                      disk=image, accel=accel, modules=modules)
+        try:
+            guest.finish(180)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, run / 'restart.log')
+        output = guest.output
+        for needed in (b'relay-test: restarted', b'block-relay: run 2', b'relay-test: copied after the restart'):
+            if needed not in output:
+                raise RuntimeError(f'{mode}: no {needed.decode()!r}; see {run}/restart.log')
+        if mode == 'fresh':
+            if b'window asked for again, mounted again' not in output:
+                raise RuntimeError(f'fresh: fsd did not map the new window; see {run}/restart.log')
+            if b'a new window' not in output.split(b'block-relay: run 2', 1)[1][:200]:
+                raise RuntimeError(f'fresh: run 2 did not make a new window; see {run}/restart.log')
+        else:
+            if b"the last run's window" not in output.split(b'block-relay: run 2', 1)[1][:200]:
+                raise RuntimeError(f'handover: run 2 did not take the window over; see {run}/restart.log')
+        print(f'ok provider-restart {mode}: written across the restart', flush=True)
+        guest = Guest(run, start + 'native fsd @disk=block @root=service\ncheck /bin/busybox 0 sh /disk/test/read.sh\nreboot\n',
+                      disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, run / 'read.log')
+        if b'relay-test: read back' not in guest.output:
+            raise RuntimeError(f'{mode}: the copy did not read back; see {run}/read.log')
+        result = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(image)], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f'{mode}: e2fsck: ' + result.stdout + result.stderr)
+        print(f'ok provider-restart {mode}: read back, e2fsck clean', flush=True)
 
 
 def layout(work, accel):
@@ -1198,7 +1398,7 @@ def shipped_age(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
     output = bytes(guest.output)
     expect = {
-        'older': b'service svc-older: the shipped /disk/ship/svc-older (built from 0123abcd, older than this image) is retired',
+        'older': b'service svc-older: the shipped /disk/ship/svc-older (from 0123abcd, shipped before this image was built) is retired',
         'unrecorded': b'service svc-unrecorded: the shipped /disk/ship/svc-unrecorded (no record of what it was built from) is retired',
         'newer': b'service svc-newer: start 1, shipped',
         'untimed': b'service svc-untimed: start 1, shipped',
@@ -1226,7 +1426,8 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop,
+            {'block': block, 'format': formatted, 'relabel': relabelled, 'network': network, 'desktop': desktop,
+             'unclean': unclean, 'provider-restart': provider_restart,
              'two-links': two_links, 'wifi-only': wifi_only, 'same-subnet': same_subnet, 'tray': tray, 'recorder': recorder, 'shell-mic': shell_mic, 'shell-open': shell_open, 'layout': layout, 'shipped-age': shipped_age}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 

@@ -628,6 +628,8 @@ static MOUNTS: Mutex<Vec<(String, Arc<super::mount::Mount>)>> = Mutex::new(Vec::
 /// Makes the filesystem `mount` serves the root. The tree from a boot archive goes; what the kernel provides stays.
 fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     MOUNTS.lock().push((String::from("/"), mount.clone()));
+    // init moves the root once its server says it is ready, so this one is worth waiting for.
+    mount.ready(u64::MAX)?;
     for dir in SERVICE_DIRS {
         import_dir(dir);
     }
@@ -769,8 +771,10 @@ pub fn unmount_all() {
 }
 /// /proc/mounts.
 pub fn mounts_text() -> String {
+    // Asking each server whether it writes mustn't hold the list.
+    let mounts = MOUNTS.lock().clone();
     let mut out = String::new();
-    for (path, mount) in MOUNTS.lock().iter() {
+    for (path, mount) in mounts.iter() {
         let options = if mount.writable().unwrap_or(false) {
             "rw"
         } else {
@@ -781,8 +785,7 @@ pub fn mounts_text() -> String {
             mount.device
         ));
     }
-    let tmp_on_disk = MOUNTS
-        .lock()
+    let tmp_on_disk = mounts
         .iter()
         .any(|(path, mount)| path == "/" && mount.writable().unwrap_or(false));
     for (dir, kind) in [
@@ -822,12 +825,19 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
         }
     };
     let [blocks, free, files, free_files, block_size] = stats;
-    Ok(super::super::abi::statfs(
+    let mut out = super::super::abi::statfs(
         kind,
         block_size,
         [blocks, free, files, free_files],
         node.device(),
-    ))
+    );
+    // f_flags: ST_RDONLY for a filesystem served read-only, so a program can tell before it writes.
+    if let Some(r) = &node.remote {
+        if !r.mount.writable()? {
+            out[80..88].copy_from_slice(&1u64.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 /// Puts the filesystem `mount` serves at `path` (an empty directory, made if missing).
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {

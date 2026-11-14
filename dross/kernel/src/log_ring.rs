@@ -79,7 +79,8 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs
-/// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US`. A program that
+/// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US` (`STALE_SLICES`
+/// of it). A program that
 /// logs can't hold its CPU with interrupts off for as long as a slow UART takes, and an idle CPU writing lines stops
 /// every `SLICE_US` to take its interrupts, even partway through a line: otherwise a thread woken there waited for the
 /// whole line, up to 65 ms with QEMU's framebuffer (results/kernel-perf-20261109/step0). A kernel line writes what is
@@ -212,9 +213,15 @@ pub fn user_line(name: &str, text: &[u8]) {
         pending.oldest_us().is_some_and(|at| us.saturating_sub(at) >= STALE_US)
     };
     if stale {
-        drain(usize::MAX);
+        drain(STALE_SLICES);
     }
 }
+/// How much a `LOG` call writes out of a stale queue: about 1 ms of slices, leaving the rest to idle CPUs and later
+/// calls. Draining it all here held the caller's CPU for as long as the UART took over the whole backlog, seconds after
+/// a burst such as a goroutine dump, and the threads queued on that CPU waited out every timer meanwhile: unixd's
+/// readiness monitor among them, so a TUN packet sat unread and MagicDNS lookups timed out
+/// (results/net-tun-unixd/dns-miss: "cpu10 rescheduled 1952.9 ms after its timer", last system call LOG).
+const STALE_SLICES: usize = 50;
 
 struct Cursor<'a> {
     buf: &'a mut [u8],

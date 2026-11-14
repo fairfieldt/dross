@@ -399,6 +399,23 @@ fn main(boot: Handle) -> i32 {
                 li += 1;
             }
             "sleep" => sleep(words),
+            // `send CHANNEL WORD`: WORD to the program holding the channel's other end, and only if every line so far
+            // passed. A phone marks its boot slot successful this way, and hallow's boot-update confirms a trial,
+            // once the boot is up (desktop/tools/desktop_graph.py).
+            "send" if words.len() == 3 => {
+                let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[1]).and_then(|(_, e)| e.pop()) else {
+                    println!("init.conf: send: no free end of channel {}", words[1]);
+                    ok = false;
+                    continue;
+                };
+                if ok {
+                    let sent = sys::channel_write(end, words[2].as_bytes(), &[]);
+                    println!("{}: {sent:?}", words.join(" "));
+                    ok &= sent.is_ok();
+                } else {
+                    println!("{}: not sent, an earlier line failed", words.join(" "));
+                }
+            }
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" | "poweroff" if words.len() <= 2 => {
                 if let Some(name) = words.get(1) {
@@ -704,9 +721,13 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
         service::Unix { argv: core::mem::take(&mut args.argv), personality: b.handle("personality") }
     });
     let built_in = if name.starts_with('/') { from_file(b, &name) } else { b.handle(&alloc::format!("module/{name}")) };
-    let name: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
-    // Every service can be replaced by shipping a build: ship.py --restart NAME writes this path.
-    let shipped = shipped.or_else(|| Some(alloc::format!("{}/{name}", service::SHIPPED_DIR)));
+    let program: alloc::string::String = name.rsplit('/').next().unwrap_or(&name).into();
+    // `%service=NAME` (not passed on) names the service, where one program runs on several lines; it defaults to
+    // the program's. The shipped build is the program's, so one ship.py --restart PROGRAM replaces every line's.
+    let name = args.values.iter().position(|(key, _)| key == "service").map(|at| args.values.remove(at).1)
+        .unwrap_or_else(|| program.clone());
+    // Every service can be replaced by shipping a build: ship.py --restart PROGRAM writes this path.
+    let shipped = shipped.or_else(|| Some(alloc::format!("{}/{program}", service::SHIPPED_DIR)));
     let system = b.handle("resource/system").and_then(|system| sys::dup(system, rights::ALL).ok());
     args.values.push(("boot-epoch".into(), b.value("boot-epoch").unwrap_or("0").into()));
     // Hardware capsules are read once here and given to each start afresh (service.rs).
@@ -727,7 +748,7 @@ fn start_service(b: &mut Bootstrap, channels: &mut Channels, words: &[&str], pci
             }
         }
     }
-    let id = service::start(service::Service { name, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
+    let id = service::start(service::Service { name, program, built_in, shipped, system, handles, capsules, pci, stop_ms, failed: None,
         values: core::mem::take(&mut args.values), cpu, unix, image_time, retired: None });
     id.map(control::record_service).is_some()
 }
