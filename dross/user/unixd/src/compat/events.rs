@@ -36,6 +36,8 @@ static NATIVE_WATCH: Mutex<NativeWatch> = Mutex::new(NativeWatch {
     running: false,
     queue: None,
 });
+/// Whether the monitor has said it polls a source it can't subscribe to.
+static POLL_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The key of a post that only wakes the monitor.
 const POKE: u64 = 0;
 /// What a channel can signal; a notification signals PENDING.
@@ -241,15 +243,23 @@ impl Watched {
             return false;
         };
         let kinds: &[u64] = if self.supported != 0 { &[self.supported] } else { &[CHANNEL_BITS, dross_abi::event::PENDING] };
+        let mut refused = None;
         for &supported in kinds {
             let mask = wanted(supported);
             if mask == 0 {
                 continue;
             }
-            if let Ok(subscription) = sys::object_subscribe(queue, handle, mask, self.key) {
-                (self.subscription, self.mask, self.fired, self.supported) = (Some(subscription), mask, false, supported);
-                return true;
+            match sys::object_subscribe(queue, handle, mask, self.key) {
+                Ok(subscription) => {
+                    (self.subscription, self.mask, self.fired, self.supported) = (Some(subscription), mask, false, supported);
+                    return true;
+                }
+                Err(error) => refused = Some((error, mask)),
             }
+        }
+        // Polled every millisecond from here: say so once, since it keeps unixd awake.
+        if !POLL_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            crate::println!("unixd: polling a native source every 1 ms: subscription {refused:?}, signals {bits:#x}");
         }
         false
     }
