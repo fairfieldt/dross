@@ -48,7 +48,7 @@ common_files() { # DIR
     cp linux/tailnet/guest/*.sh "$1/test/"
     cp desktop/oscar/tailscale.sh "$1/etc/tailscale.sh"
     # The proxy runs measure tailscaled on its own stack, as before the TUN link.
-    [ "$link" = tun ] || sed -i 's/^tun=tailscale0$/tun=userspace-networking/' "$1/etc/tailscale.sh"
+    [ "$link" = tun ] || sed -i -e 's/^tun=tailscale0$/tun=userspace-networking/' -e 's/^proxy=$/proxy=--socks5-server=127.0.0.1:1055/' "$1/etc/tailscale.sh"
     environment > "$1/etc/tailscale.env"
     cp "$keys/authkey" "$1/etc/tailnet-authkey"
     mkdir -p "$1/usr/local/bin"
@@ -100,7 +100,6 @@ else
     netcheck='native-check oscar-webb3-netcheck 0 @tailnetfetch=network @module/tailnet-ca=ca %epoch=$boot-epoch %proxy=127.0.0.1:1055 %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big'
     resolver=
     if [ "$link" = tun ]; then
-        sed -i 's/ --socks5-server=127.0.0.1:1055//' "$source_root/etc/tailscale.sh"
         touch "$source_root/etc/tailnet-tun"
         # tailscaled keeps the resolver it finds as MagicDNS's upstream, and won't take over a missing resolv.conf.
         printf 'nameserver 10.0.2.2\n' > "$source_root/etc/resolv.conf"
