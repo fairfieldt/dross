@@ -75,6 +75,12 @@ def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=
     return chosen, values
 
 
+def carries(modules, program):
+    """Whether the image has PROGRAM, as its own module or inside the launcher's programs pack (the AArch64 build packs them)."""
+    pack = modules.get(desktop_graph.PROGRAMS_PACK)
+    return program in modules or (pack is not None and program in desktop_graph.unpack(Path(pack).read_bytes()))
+
+
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
                   wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
                   mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
@@ -87,7 +93,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    browser = '@module/oscar-browser-window=module/oscar-browser-window' in launcher
+    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack.
+    browser = 'oscar-browser-window' in launcher
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
     chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
                                          wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
@@ -290,7 +297,7 @@ def main():
         modules.pop('oscar-quakegl', None)
         # The catalog's list for an image with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
         listing = out / 'apps.conf'
-        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if 'oscar-browser-window' in modules else set())))
+        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if carries(modules, 'oscar-browser-window') else set())))
         modules['apps.conf'] = listing
     for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
@@ -339,7 +346,7 @@ def main():
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
-    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if 'oscar-browser-window' in modules else set())
+    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if carries(modules, 'oscar-browser-window') else set())
     identity = desktop_graph.record('hallow', inputs_given)
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
