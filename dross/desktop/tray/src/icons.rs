@@ -158,6 +158,29 @@ pub fn volume(volume: Volume) -> Pixels {
     pixels
 }
 
+/// A camera, with a mark that it's live. Only drawn while it's in use.
+pub fn camera() -> Pixels {
+    let mut pixels = [FACE; 256];
+    let mut body = [0; 16];
+    rect(&mut body, 1, 5, 10, 1);
+    rect(&mut body, 1, 12, 10, 1);
+    rect(&mut body, 1, 5, 1, 8);
+    rect(&mut body, 10, 5, 1, 8);
+    // The lens, and the hood beside it.
+    rect(&mut body, 4, 7, 4, 4);
+    for step in 0..3 {
+        rect(&mut body, 11 + step, 7 - step, 1, 4 + 2 * step);
+    }
+    layer(&mut pixels, &body, INK);
+    let mut lens = [0; 16];
+    rect(&mut lens, 5, 8, 2, 2);
+    layer(&mut pixels, &lens, FACE);
+    let mut live = [0; 16];
+    rect(&mut live, 1, 1, 3, 3);
+    layer(&mut pixels, &live, LOW);
+    pixels
+}
+
 /// A microphone, with a mark that it's live. Only drawn while one is in use.
 pub fn microphone() -> Pixels {
     let mut pixels = [FACE; 256];
