@@ -5,6 +5,18 @@ static POWER_REQUEST: AtomicU32 = AtomicU32::new(0);
 pub fn initialize_power(channel: dross_rt::Handle) {
     assert_eq!(POWER_REQUEST.swap(channel.0, Ordering::AcqRel), 0);
 }
+/// The first connection from another machine that a Linux program accepted (an SSH login): powerd passes it to the
+/// watchdog, so a test session nobody can reach resets itself to the gate. Said once; powerd sends no reply.
+static REACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn reached_remotely() {
+    if REACHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let channel = POWER_REQUEST.load(Ordering::Acquire);
+    if channel != 0 {
+        let _ = dross_rt::sys::channel_write(dross_rt::Handle(channel), b"here", &[]);
+    }
+}
 /// Asks powerd to end the session with a restart or power-off, as the launcher's menu does. On `ok`, init stops
 /// the applications, unmounts through this service (on another worker) and the platform resets; this call never
 /// returns. Without an answer within 2 s, the caller falls back to ending the run here.
