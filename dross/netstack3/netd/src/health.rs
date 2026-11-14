@@ -203,6 +203,10 @@ impl Health {
             });
             self.avoided = wanted;
             engine.avoid_link(wanted);
+        } else {
+            // Bursts are rare (a link coming up, a suspect link), and what they found explains what didn't move.
+            let keeps = NAMES[if wanted == Some(0) { 1 } else { 0 }];
+            sys::log(&alloc::format!("netd: {}, {}: new connections keep to {keeps}", describe(0, &f[0]), describe(1, &f[1])));
         }
     }
     pub fn service(&mut self, engine: &mut Engine, now: u64) {
