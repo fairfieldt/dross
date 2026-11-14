@@ -1570,7 +1570,11 @@ fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut 
         // Measurement for the wired-network stall on hallow: what ends each wait, and whether an event was
         // already posted when a wait ran out (an interrupt that never woke us).
         let before = (x.opr(USBSTS), x.m.read32(x.rt + 0x20));
-        match x.irq.wait(next.unwrap_or(sys::after_ms(100)).min(sys::after_ms(100))) {
+        // At most 10 ms, as the waits for a command's event: on hallow the controller posts events without raising
+        // its interrupt (IMAN.IP stays clear; clearing USBSTS.EINT or rewriting ERDP with EHB doesn't change that), so
+        // an idle link's next frame waited for this timer. At 100 ms wired idle pings had a 72 ms median and every TCP
+        // connect cost 101 ms; at 10 ms, 2.6 ms and 11 ms (results/apple-m2/m2-usb3/irq-variants-282).
+        match x.irq.wait(next.unwrap_or(sys::after_ms(10)).min(sys::after_ms(10))) {
             Ok(bits) if bits & 1 != 0 => wakes.0 += 1,
             Ok(_) => wakes.1 += 1,
             Err(_) => {
