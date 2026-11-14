@@ -55,6 +55,23 @@ pub struct Links {
     tuns: Vec<Tun>,
     configs: Vec<Config>,
 }
+/// DIAGNOSTIC ONLY: logs each IPv4 UDP packet to or from 100.100.100.100:53 with its DNS id.
+fn dns_trace(way: &str, p: &[u8]) {
+    if p.len() < 30 || p[0] >> 4 != 4 || p[9] != 17 {
+        return;
+    }
+    let header = usize::from(p[0] & 15) * 4;
+    let Some(udp) = p.get(header..header + 10) else { return };
+    let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
+    let magic = [100, 100, 100, 100];
+    if (dport == 53 && p[16..20] == magic) || (sport == 53 && p[12..16] == magic) {
+        sys::log(&alloc::format!(
+            "netd: TUNDNS {way} {} id {:04x}",
+            if dport == 53 { "query" } else { "answer" },
+            u16::from_be_bytes([udp[8], udp[9]])
+        ));
+    }
+}
 /// DIAGNOSTIC: packets from the driver, packets written to it, and writes that found its channel full, since the last report.
 pub static DIAG_TUN: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 impl Links {
@@ -221,6 +238,7 @@ impl Tun {
                                 }
                             }
                             Message::Packet { family, bytes, .. } => {
+                                dns_trace("from-driver", bytes);
                                 let family = if family == 4 { Family::Ipv4 } else { Family::Ipv6 };
                                 DIAG_TUN[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                                 if engine.tun_receive(self.slot, family, bytes).is_err() {
@@ -251,6 +269,7 @@ impl Tun {
             };
             let info = self.state.info.unwrap();
             if info.supports(family) && bytes.len() <= self.mtu as usize {
+                dns_trace("to-driver", &bytes);
                 self.tx.push_back((family, bytes));
             }
         }

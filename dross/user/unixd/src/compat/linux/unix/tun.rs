@@ -48,6 +48,19 @@ struct Attached {
 /// The attached TUN files, by name, for what rtnetlink sets on their links.
 static ATTACHED: Mutex<Vec<Weak<Attached>>> = Mutex::new(Vec::new());
 
+/// DIAGNOSTIC ONLY (scratch commit): logs each IPv4 UDP packet to or from 100.100.100.100:53 with its DNS id.
+fn dns_trace(way: &str, p: &[u8]) {
+    if p.len() < 30 || p[0] >> 4 != 4 || p[9] != 17 {
+        return;
+    }
+    let header = usize::from(p[0] & 15) * 4;
+    let Some(udp) = p.get(header..header + 10) else { return };
+    let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
+    let magic = [100, 100, 100, 100];
+    if (dport == 53 && p[16..20] == magic) || (sport == 53 && p[12..16] == magic) {
+        crate::println!("unixd: TUNDNS {way} {} id {:04x}", if dport == 53 { "query" } else { "answer" }, u16::from_be_bytes([udp[8], udp[9]]));
+    }
+}
 /// DIAGNOSTIC ONLY (scratch commit): each TUN file's counts so far and its channel's bits.
 pub fn diag() -> alloc::string::String {
     let mut out = alloc::string::String::new();
@@ -259,6 +272,7 @@ impl Tun {
                 packet.extend_from_slice(&(if family == 4 { ETH_P_IP } else { ETH_P_IPV6 }).to_be_bytes());
             }
             packet.extend_from_slice(bytes);
+            dns_trace("read", bytes);
             packet.truncate(len);
             attached.counts[0].fetch_add(1, Ordering::Relaxed);
             return Ok(packet);
@@ -285,6 +299,7 @@ impl Tun {
         if length > packet.len() || length > MTU as usize || (family == 6 && length == 40 && packet[6] == 0) {
             return Err(EINVAL);
         }
+        dns_trace("write", &packet[..length]);
         let mut out = [0u8; oipl::MAX_PACKET];
         let encoded = oipl::encode(
             oipl::Message::Packet { generation: GENERATION, family, bytes: &packet[..length] },
