@@ -32,8 +32,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
            aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, its storage options, --dcp-settings SETTINGS
            for the display service, its checks such as --mic-check [MS], --wifi-check, --camera-check); --gpu-check runs
            oscar-vkcheck at boot; --quake-timedemo makes Quake run `timedemo demo1` when it starts (with -- --start quake);
-           --camera for the built-in camera and the Camera program, with --camera-check [SETTINGS] to exercise
-           the service, or --camera-test SETTINGS for a capture by the driver alone
+           camera checks run through the camera service (--camera-check [SETTINGS])
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)
 
@@ -340,7 +339,7 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
 /// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
 fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let data = b.o.quake_data.clone().ok_or("hallow needs --quake-data DIR, holding the player's pak0.pak")?;
-    for gone in ["--agx", "--wifi", "--mic", "--camera", "--audio", "--no-bluetooth", "--dcp"] {
+    for gone in ["--agx", "--wifi", "--mic", "--camera", "--camera-test", "--audio", "--no-bluetooth", "--dcp"] {
         if b.o.rest.iter().any(|a| a == gone) {
             return Err(format!("{gone} is gone: every hallow image is the whole machine (desktop.py's --dcp-settings, \
                 --speaker-model and the checks remain)"));

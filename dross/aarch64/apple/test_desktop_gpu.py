@@ -76,7 +76,7 @@ class GpuCompositor(unittest.TestCase):
             self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
             for word in ['LIBGL_ALWAYS_SOFTWARE', 'GALLIUM_DRIVER', 'softpipe', 'gpu-software']:
                 self.assertNotIn(word, text)
-        for option in ['agx', 'windowd_gpu', 'vulkan_driver', 'quake', 'wifi', 'audio', 'mic', 'camera', 'bluetooth']:
+        for option in ['agx', 'windowd_gpu', 'vulkan_driver', 'quake', 'wifi', 'audio', 'mic', 'camera', 'camera_test', 'bluetooth']:
             with self.assertRaises(TypeError):
                 configure(**{option: False})
 
