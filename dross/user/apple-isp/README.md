@@ -57,9 +57,9 @@ the file's SHA-256. The file is never in git. Without it the firmware still runs
 ## Building and trying
 
 ```sh
-# The camera service, the Camera program in the launcher, and a check of the service:
+# Every hallow image has the camera service and the Camera program; this adds a check of the service:
 cargo xtask image hallow --out DIR --quake-data DIR_WITH_PAK0 -- \
-  --address 192.168.0.206/24 --gateway 192.168.0.1 --camera --camera-check '%frames=60'
+  --address 192.168.0.206/24 --gateway 192.168.0.1 --camera-check '%frames=60'
 ```
 
 `camera-check` waits until it is restarted, so on the running machine each `initctl restart camera-check` runs one
