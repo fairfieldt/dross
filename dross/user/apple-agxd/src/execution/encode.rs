@@ -439,7 +439,8 @@ pub(super) fn materialize(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Progr
     ];
     let tvb =
         render::BufferSlot::new(tvb as u32).map_err(|_| Failure::Rejected(Error::InvalidArgs))?;
-    if let Err(failure) = engine.begin(OperationKey::Materialize(Rc::as_ptr(q) as usize)) {
+    let scope = Some(q.borrow().vm.slot());
+    if let Err(failure) = engine.begin(OperationKey::Materialize(Rc::as_ptr(q) as usize), scope) {
         if matches!(failure, Failure::Rejected(_)) {
             for id in reserved {
                 engine.event_slots[id] = false;
@@ -1074,7 +1075,8 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if !engine.can_publish() {
+    let slot = job.queue.borrow().vm.slot();
+    if !engine.can_publish(slot) {
         return Ok(Publish::Busy);
     }
     if job.phase != JobPhase::Prepared {
@@ -1126,7 +1128,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     job.ticket = ticket;
     job.phase = JobPhase::Running;
     job.running = Some(run);
-    if let Err(error) = engine.begin_job(ticket, queue, compute) {
+    if let Err(error) = engine.begin_job(ticket, queue, compute, slot) {
         if matches!(error, Failure::Rejected(_)) {
             job.phase = JobPhase::Prepared;
             job.ticket = 0;

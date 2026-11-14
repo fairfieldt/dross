@@ -422,7 +422,9 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // Only jobs on this queue's VM need to finish first; other VMs' work goes on.
+    let scope = Some(q.borrow().vm.slot());
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
@@ -434,7 +436,7 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
                 return Ok(Progress::Complete);
             }
         }
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
         q.borrow_mut().retirement = Some(QueueRetirement {
             invalidation: None,
             retirement: Retirement::new(),
@@ -516,11 +518,17 @@ pub(super) fn retire_unmap(engine: &mut Engine<'_>, id: UnmapId) -> Result<Progr
             return Ok(Progress::Pending);
         }
     }
-    if engine.active.is_none() && !engine.jobs.is_empty() {
+    // An unmap in a client VM waits only for that VM's jobs; one of the owner's own mappings waits for all.
+    let scope = engine
+        .space
+        .borrow()
+        .unmap_scope(id)
+        .map_err(Failure::Rejected)?;
+    if engine.active.is_none() && conflicts(&engine.jobs, scope) {
         return Ok(Progress::Pending);
     }
     if engine.active.is_none() {
-        engine.begin(key)?;
+        engine.begin(key, scope)?;
     }
     let result = (|| {
         engine.deadline().map_err(|failure| match failure {
