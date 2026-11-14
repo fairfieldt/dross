@@ -282,6 +282,13 @@ impl Bindings {
     pub fn frame_count(&self) -> usize {
         self.state.frames.iter().map(|q| q.lock().len()).sum()
     }
+    /// Output queued for the wired and Wi-Fi links (slots 0 and 1), which a datagram socket's sends wait on. Not the
+    /// run-time links': their drivers are often programs that also send through these sockets (tailscaled), and
+    /// waiting on their queues would let a full one stop the sends that would let it drain. A full run-time link
+    /// drops what is sent to it, as any full link does.
+    pub fn external_frame_count(&self) -> usize {
+        self.state.frames[..2].iter().map(|q| q.lock().len()).sum()
+    }
     pub fn timer_count(&self) -> usize {
         self.state.timers.lock().entries.len()
     }

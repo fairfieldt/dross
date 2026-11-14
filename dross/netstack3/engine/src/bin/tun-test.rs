@@ -183,6 +183,20 @@ fn main(_bootstrap: Handle) -> i32 {
     assert_eq!(&scratch[..answer.unwrap().copied], b"answer");
     assert_eq!(lab.foreign_source, 0, "every packet on the link came from its addresses");
 
+    // A full raw-IP link holds up no datagram to another link. tailscaled reads its TUN device and sends WireGuard
+    // packets out of the Ethernet link through a UDP socket: if those sends waited on the TUN queue, a full one would
+    // stop the sends that let tailscaled go on reading it, for good.
+    let u = lab.e[0].create_udp(Family::Ipv4).unwrap();
+    let peer = IpEndpoint::V4(Endpoint { address: [100, 64, 0, 2], port: 9 });
+    for _ in 0..oscar_netstack3_native::MAX_FRAMES + 16 {
+        let _ = lab.e[0].send_to(u, b"fill", Some(peer));
+        let _ = lab.e[0].pump(lab.now);
+    }
+    let wired = IpEndpoint::V4(Endpoint { address: [10, 9, 1, 7], port: 9 });
+    assert_eq!(lab.e[0].send_to(u, b"wired", Some(wired)), Ok(5), "a full raw-IP link stops a send out of the Ethernet");
+    while lab.e[0].tun_take_output(0).is_some() {}
+    let _ = lab.e[0].close(u);
+
     // Down: the connection from its address fails, and nothing more goes out.
     lab.e[0].tun_set_link(0, false).unwrap();
     assert!(!lab.e[0].tun_up(0));

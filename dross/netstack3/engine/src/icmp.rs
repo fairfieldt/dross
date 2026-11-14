@@ -137,7 +137,7 @@ impl Engine {
         if message.len() > self.config.mtu as usize - 20 {
             return Err(Error::MessageTooLarge);
         }
-        if self.bindings.frame_count() >= oscar_netstack3_native::MAX_FRAMES {
+        if self.bindings.external_frame_count() >= oscar_netstack3_native::MAX_FRAMES {
             return Err(Error::WouldBlock);
         }
         if !self.echoes[i].bound {
@@ -236,7 +236,7 @@ impl Engine {
             readable: s.core.external_data().readable() || s.read_closed || error,
             writable: (!s.write_closed
                 && !self.loopback_pending
-                && self.bindings.frame_count() < oscar_netstack3_native::MAX_FRAMES)
+                && self.bindings.external_frame_count() < oscar_netstack3_native::MAX_FRAMES)
                 || error,
             connected: false,
             hangup: s.read_closed && s.write_closed,
