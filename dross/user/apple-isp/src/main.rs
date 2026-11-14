@@ -36,7 +36,7 @@ mod driver {
     const CONTROL_PAGE: u64 = 0x140_0000;
     /// Frame buffers are mapped for the device at fixed addresses above everything the bump allocator
     /// hands out, so each session can map fresh memory there and unmap it when it ends.
-    const FRAME_IOVA: u64 = 0x0800_0000;
+    const FRAME_IOVA: u64 = 0x8000_0000;
     const FRAME_SLOT: u64 = 0x0040_0000;
 
     /// One session's frame buffer: fresh memory, mapped for the device only while the session lasts.
