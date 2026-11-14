@@ -5,7 +5,7 @@
 //! program takes the DMA group, and raises isp_sys. The camera is off until a client starts it. A session
 //! raises the ISP's own power domains, boots the firmware through its three GPIO handshakes, answers its
 //! memory requests, configures the sensor and exchanges frame buffers. Ending a session stops the sensor
-//! channel, suspends the firmware, stops the coprocessor and turns the ISP's power domains off; the frame
+//! channel, suspends the firmware and stops the coprocessor; the power domains stay on until reboot. The frame
 //! buffers a client was given are unmapped from the device, so nothing writes them afterwards.
 //! Sequence and layouts follow Asahi Linux's apple-isp driver (asahi-wip, copyright 2023 Eileen Yoon and The
 //! Asahi Linux Contributors) and m1n1 cf37927d proxyclient/m1n1/fw/isp.
@@ -265,7 +265,7 @@ mod driver {
         loop {
             if service.stop_requested() {
                 // init is replacing this program (DRIVER-RESTART.md): leave the camera off and exit, with no handoff.
-                // The kernel proves the ISP's power domains off and releases its DART group when this process has gone.
+                // The kernel sees the coprocessor stopped and releases its DART group when this process has gone.
                 if let Some(camera) = lazy.camera.as_mut().filter(|c| c.0.streaming.is_some()) { camera.stop(); }
                 return (0, String::from("isp: stopping as asked"));
             }
