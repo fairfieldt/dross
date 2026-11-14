@@ -14,6 +14,7 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
+const ESTALE: i64 = -116;
 /// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
 const USB2_TRANSFER: usize = 120 << 10;
 /// How long one command may take, all its phases together, before it is reset and sent again: Linux sd's
@@ -482,13 +483,14 @@ impl Xhci {
             self.storage=Some(s);return sys::channel_write(ch,&EINVAL.to_le_bytes(),&[]);
         }
         let r = match (n, req[0]) {
+            (13, 1 | 2) | (1, 3) if self.storage_stale => sys::channel_write(ch, &ESTALE.to_le_bytes(), &[]),
             (1, 0) => {
                 let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
                 reply.extend_from_slice(&s.block_size.to_le_bytes());
                 reply.extend_from_slice(&blocks.to_le_bytes());
                 if *shared {sys::channel_write(ch,&reply,&[])}else{
                     match sys::dup(s.window.mem,rights::READ|rights::WRITE|rights::MAP|rights::TRANSFER){
-                        Ok(window)=>{let result=sys::channel_write(ch,&reply,&[window]);if result.is_ok(){*shared=true}else{let _=sys::close(window);}result}
+                        Ok(window)=>{let result=sys::channel_write(ch,&reply,&[window]);if result.is_ok(){*shared=true;self.storage_stale=false}else{let _=sys::close(window);}result}
                         Err(_)=>sys::channel_write(ch,&(-12i64).to_le_bytes(),&[]),
                     }
                 }

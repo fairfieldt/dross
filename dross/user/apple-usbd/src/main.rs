@@ -260,10 +260,10 @@ fn main(boot: Handle) -> i32 {
                         shared: d.shared, identity: d.identity }),
                     Err(e) => {
                         println!("apple-usbd: the disk window from the run before could not be mapped: {e:?}");
-                        usbd::driver::DiskStart::Refused
+                        usbd::driver::DiskStart::Replaced
                     }
                 },
-                None if disk_unknown => usbd::driver::DiskStart::Refused,
+                None if disk_unknown => usbd::driver::DiskStart::Replaced,
                 None => usbd::driver::DiskStart::Fresh,
             };
             let run = port.service.generation(0);

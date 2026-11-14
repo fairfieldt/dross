@@ -9,7 +9,8 @@ init restarts it with a handoff), then the normal build, which makes the fixture
   crash:        it panics when asked to stop, leaving the controller running;
   drop-handoff: it turns the PHY off and holds the controller in reset, then exits with nothing handed on.
 The next run starts cold. The case passes when the wired address answers SSH again within the limit and the kernel
-released the USB DMA group. The kernel log streams to OUT/kmsg.log for the whole test. The disk is never written."""
+released the USB DMA group, and fsd serves the same files as before the test (it takes the new window
+after ESTALE and mounts again). The kernel log streams to OUT/kmsg.log for the whole test. The disk is never written."""
 import argparse, json, re, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -57,6 +58,16 @@ def back(ticket, limit):
     return None
 
 
+def disk(ticket):
+    """What fsd serves under /disk, read over Wi-Fi: after a cold start fsd takes the new window and mounts again."""
+    try:
+        result = throughput.ssh(ticket, '/bin/busybox ls /disk && /bin/busybox find /disk -maxdepth 2 -type f | /bin/busybox head -3 | '
+                                '/bin/busybox xargs -r /bin/busybox md5sum', 60, throughput.WIFI)
+        return {'status': result.returncode, 'output': result.stdout[-600:]}
+    except subprocess.TimeoutExpired:
+        return {'status': None, 'output': 'timed out'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--ticket', type=int, required=True)
@@ -76,12 +87,16 @@ def main():
         time.sleep(3)
         if not wired(args.ticket):
             sys.exit('the wired address does not answer before the test')
+        record['disk_before'] = disk(args.ticket)
         for case in args.cases:
             result = {'fixture_shipped': ship(args.ticket, builds[case])}
             # The fixture took over with a handoff; the wired link must come back as after any restart.
             result['fixture_up_seconds'] = back(args.ticket, args.limit)
             result['normal_shipped'] = ship(args.ticket, builds[None])
             result['cold_up_seconds'] = back(args.ticket, args.limit)
+            # fsd retries on ESTALE or a new generation; give it the time a mount takes.
+            time.sleep(10)
+            result['disk'] = disk(args.ticket)
             record['cases'][case] = result
             print(case, json.dumps(result), flush=True)
     finally:
@@ -92,10 +107,11 @@ def main():
     record['released'] = len(re.findall(r'dart: group of stream \d+ at 0x[0-9a-f]+ released', log))
     record['kept'] = len(re.findall(r'stays reserved until reboot', log))
     record['stranded'] = re.findall(r'apple-usbd: .*(?:still held|reboot to use this port).*', log)
+    record['stale'] = len(re.findall(r'ESTALE until it asks for the new one', log))
     record['passed'] = all(r['fixture_up_seconds'] is not None and r['cold_up_seconds'] is not None
-                           for r in record['cases'].values()) and not record['kept'] and not record['stranded']
+                           and r['disk'] == record['disk_before'] for r in record['cases'].values()) and not record['kept'] and not record['stranded']
     (args.out / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
-    print(json.dumps({k: record[k] for k in ('released', 'kept', 'stranded', 'passed')}))
+    print(json.dumps({k: record[k] for k in ('released', 'kept', 'stranded', 'stale', 'passed')}))
     sys.exit(0 if record['passed'] else 1)
 
 
