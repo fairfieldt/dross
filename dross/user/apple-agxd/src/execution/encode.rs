@@ -1079,6 +1079,12 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     if !engine.can_publish(slot) {
         return Ok(Publish::Busy);
     }
+    // Another realm's teardown can hold the kernel's unmap. Once the job is admitted, its VM use and metadata would
+    // be refused as an unknown failure of every realm (results/apple-m2/m2-gpu/agxd-isolation/slot-20261114-1402:
+    // force-closing the browser failed Quake's next Submit); before, it waits as for any busy publish.
+    if !engine.space.borrow().admits_use(job.queue.borrow().vm) {
+        return Ok(Publish::Busy);
+    }
     if job.phase != JobPhase::Prepared {
         return Err(Failure::Rejected(Error::Busy));
     }
