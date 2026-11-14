@@ -415,6 +415,8 @@ struct Timing {
     last: Option<Instant>,
     frames: u32,
     intervals: u32,
+    /// Slow frames logged in this window, at most `Timing::SLOW_LINES`.
+    slow: u32,
     shown: u32,
     dropped: u32,
     interval: (Duration, Duration),
@@ -425,8 +427,12 @@ static TIMING: Mutex<Timing> = Mutex::new(Timing::new());
 
 impl Timing {
     const EVERY: Duration = Duration::from_secs(10);
+    /// A frame interval this long is logged on its own line (`oscar-quake: slow frame`), whose kernel log time places
+    /// it among what else the system logged then.
+    const SLOW: Duration = Duration::from_millis(40);
+    const SLOW_LINES: u32 = 8;
     const fn new() -> Self {
-        Self { since: None, last: None, frames: 0, intervals: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
+        Self { since: None, last: None, frames: 0, intervals: 0, slow: 0, shown: 0, dropped: 0, interval: (Duration::ZERO, Duration::ZERO),
                fence: (Duration::ZERO, Duration::ZERO, 0), server: (Duration::ZERO, Duration::ZERO, 0) }
     }
     fn add(sum: &mut (Duration, Duration), value: Duration) {
@@ -443,6 +449,10 @@ impl Timing {
         if let Some(last) = self.last.replace(at) {
             Self::add(&mut self.interval, at - last);
             self.intervals += 1;
+            if at - last >= Self::SLOW && self.slow < Self::SLOW_LINES {
+                self.slow += 1;
+                println!("oscar-quake: slow frame {:.1} ms (frame {} of the window)", (at - last).as_secs_f64() * 1e3, self.frames);
+            }
         }
         self.frames += 1;
         if at - since >= Self::EVERY {
