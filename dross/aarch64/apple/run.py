@@ -23,6 +23,13 @@ ROOT = Path(__file__).resolve().parents[2]
 RECOVERY_GRACE_SECONDS = 45 + 60 + 20
 
 
+SAFETY_NETS = [
+    ('the 180 s reach reset (apple-watchdog)', b'no remote login reached this session in 180 s'),
+    ('the 600 s silence reset (apple-watchdog)', b'no remote traffic for 600 s'),
+    ('remote-traffic reports (powerd)', b'powerd: a remote login reached this session'),
+]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
@@ -61,6 +68,14 @@ def main():
             parser.error(f'Unreadable application bundle: {error}')
         if not watchdog:
             parser.error('Interactive bundle lacks apple-watchdog')
+    if args.open_session:
+        # An open session feeds the watchdog until it ends, so a boot whose network never comes up, or dies later,
+        # needs the power button unless apple-watchdog carries the reach (180 s, 1a807674) and silence (600 s,
+        # caf3aaf1) resets and powerd passes unixd's reports on. Their log lines are in the bundle's rodata.
+        missing = [what for what, line in SAFETY_NETS if line not in args.initrd.read_bytes()]
+        if missing:
+            parser.error('An open session needs integration\'s safety nets; this bundle lacks: ' + ', '.join(missing)
+                         + '. Merge current integration and rebuild.')
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
