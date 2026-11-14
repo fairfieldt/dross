@@ -347,6 +347,9 @@ func dnsLoop(server, name, stop string, onMiss []string) {
 			}
 			streak = 0
 			worst = max(worst, d)
+			if d > 500*time.Millisecond {
+				fmt.Printf("SBX DNS slow %d at %.1fs: %v\n", n, time.Since(start).Seconds(), d.Round(time.Millisecond))
+			}
 		}
 		if n%10 == 0 {
 			fmt.Printf("SBX DNS %d lookups, %d missed\n", n, miss)

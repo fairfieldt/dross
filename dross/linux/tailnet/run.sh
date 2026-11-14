@@ -164,6 +164,11 @@ if [ "$link" = tun ]; then
     held "ping a peer by name" "$c" 'TAILNET-PING .* 0% packet loss'
     held "curl a peer by name" "$c" 'TAILNET-CURL 200 1048576'
     held "MagicDNS once a second throughout, no misses" "$c" 'SBX RESULT dns-loop n=[1-9][0-9]+ miss=0 '
+    if grep -aq "TAILNET-DNS-MISS" "$c"; then
+        echo "FAIL C library lookups of a peer by name: $(grep -ac TAILNET-DNS-MISS "$c") missed"; failed=$((failed+1))
+    else
+        echo "PASS C library lookups of a peer by name throughout, no misses"
+    fi
 else
     held "SOCKS5 to a peer" "$c" 'SBX RESULT socks-echo'
 fi
