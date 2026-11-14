@@ -173,12 +173,12 @@ def built(name, build, directory, *, env=None):
 
 
 def source_record():
-    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
-    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    """Beside each shipped program and app list, as NAME.source: the commit it was built from, and when it was shipped
+    (seconds). An image built after that runs its own copy instead (init's and the launcher's %image-time,
+    desktop/APPS.md); a build shipped after the image was built runs, whatever commit it came from."""
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
-    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
     dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
-    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+    return f'{sha}{"-dirty" if dirty else ""} {int(time.time())}\n'.encode()
 
 
 def put(host, path, content, keep=False, mode=None, record=False):
@@ -287,6 +287,18 @@ def restart_shipped(host, name):
         remote(host, f'/usr/bin/initctl restart {name}', capture_output=True, text=True, timeout=90)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f'{name}: initctl did not answer ({type(error).__name__}); it starts from the shipped build at the next boot')
+
+
+def reopen(host, program):
+    """An app shipped while it is open runs the new build only once opened again: closes it (it can save first, as at
+    its close button) and opens it again. Nothing if it wasn't open, or the machine has no `close`."""
+    if remote(host, 'test -x /usr/bin/close && echo yes || true', capture_output=True, text=True).stdout.strip() != 'yes':
+        return False
+    closed = subprocess.run(ssh_command(host, f'/usr/bin/close {program}'), capture_output=True, text=True, timeout=90)
+    if closed.returncode != 0:
+        return False
+    remote(host, f'/usr/bin/open {program}', capture_output=True, text=True, timeout=90)
+    return True
 
 
 def restart_service(host, name, file):
@@ -483,7 +495,9 @@ def ship_net_tools(host):
 def main():
     global PLATFORM
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
+    # Every architecture's programs: the machine, and so its table, is only known once it answers.
+    names = {name for arch in sorted(set(ARCHITECTURES.values())) for table in tables(arch)[:2] for name in table}
+    parser.add_argument('program', nargs='?', choices=sorted(names))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     parser.add_argument('--port', type=int, help='the SSH port, where it isn\'t 22 (a VM: aarch64/run-desktop.py --ssh PORT)')
     parser.add_argument('--key', type=Path, help="the private key for root there, if it isn't one ssh already offers "
@@ -583,6 +597,9 @@ def main():
     else:
         content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
         put(args.host, path, content, keep=True, record=True)
+        if args.program not in SHIPPED_SERVICES and args.program not in CORE and not args.program.startswith('vulkan-') \
+                and reopen(args.host, args.program):
+            after = 'It was open: closed and opened again with this build.'
         print(f'{args.program} shipped, {len(content)} bytes. {after}')
     if args.program in SHIPPED_SERVICES:
         restart_shipped(args.host, args.program)

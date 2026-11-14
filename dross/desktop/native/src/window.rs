@@ -4,7 +4,7 @@ use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
 use oscar_desktop::popup::{PopupClient, PopupNews};
-use oscar_desktop::protocol::{
+use oscar_desktop::protocol::{Adjustment, 
     Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, MAX_PRESENT_DAMAGE, MAX_SURFACES, Message, Packet, Preedit,
     TextState,
 };
@@ -35,6 +35,8 @@ pub enum Event {
     PopupRefused,
     /// The popup closed by itself, as for a press outside it.
     PopupDismissed,
+    /// The server made the window's size (already in `dimensions`) or its minimum this, to fit the screen.
+    Adjusted { what: Adjustment, width: u32, height: u32 },
 }
 /// The surface of a popup, unmapped when it goes.
 struct PopupSurface {
@@ -169,15 +171,24 @@ fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Er
 }
 impl Window {
     pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
-        let result = Self::open_inner(channel, width, height, title);
+        Self::open_reading(channel, width, height, title, 0)
+    }
+    /// Like `open`, first telling the server which newer replies this client reads (`UNDERSTANDS_*`): only for a
+    /// server that takes it (launcher value `window-adjusted`), as an older one ends the client.
+    pub fn open_reading(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
+        let result = Self::open_inner(channel, width, height, title, understands);
         if result.is_err() {
             let _ = sys::close(channel);
         }
         result
     }
-    fn open_inner(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
+    fn open_inner(channel: Handle, width: u32, height: u32, title: &str, understands: u32) -> Result<Self, Error> {
         if width < 120 || height < 80 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(Error::InvalidArgs);
+        }
+        if understands != 0 {
+            let packet = Packet::new(1, 0, Message::Understands { features: understands });
+            sys::channel_write(channel, &packet.encode().map_err(|_| Error::InvalidArgs)?, &[])?;
         }
         let packet = Packet::new(
             1,
@@ -664,6 +675,7 @@ impl Window {
             Message::Preedit(preedit) => Some(Event::Preedit(preedit)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),
+            Message::Adjusted { what, width, height } => Some(Event::Adjusted { what, width, height }),
             _ => return Err(Error::InvalidArgs),
         })
     }

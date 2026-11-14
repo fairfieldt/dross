@@ -1011,11 +1011,14 @@ def shell_open(work, accel):
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     home = work / 'disk-root'
     (home / 'home').mkdir(parents=True)
-    shutil.copy(ROOT / 'desktop/oscar/open.sh', home / 'open')
-    (home / 'open').chmod(0o755)
+    for script in ['open', 'close']:
+        shutil.copy(ROOT / f'desktop/oscar/{script}.sh', home / script)
+        (home / script).chmod(0o755)
     (home / 'run.sh').write_text('echo shellopen: asking\n'
                                  'sh /disk/open notepad; echo shellopen: notepad exit=$?\n'
-                                 'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n')
+                                 'sh /disk/open nosuchapp; echo shellopen: nosuchapp exit=$?\n'
+                                 'sleep 3; sh /disk/close notepad; echo shellopen: close notepad exit=$?\n'
+                                 'sh /disk/close notepad; echo shellopen: close again exit=$?\n')
     image = work / 'disk.img'
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '64', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel disk\nchannel fsadmin\nchannel fsready\n'
@@ -1038,7 +1041,9 @@ def shell_open(work, accel):
     try:
         for line in [b'shellopen: asking', b'launcher: open notepad from a shell', b'launcher: started oscar-notepad',
                      b'shellopen: notepad exit=0', b'launcher: open nosuchapp from a shell', b'no such app',
-                     b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1']:
+                     b"open: nosuchapp is not in the launcher's list", b'shellopen: nosuchapp exit=1',
+                     b'launcher: close oscar-notepad from a shell', b'launcher: closed oscar-notepad',
+                     b'shellopen: close notepad exit=0', b'close: notepad is not running', b'shellopen: close again exit=1']:
             guest.wait_for(line, 90)
             print(f'ok {line.decode()}', flush=True)
     finally:
@@ -1198,7 +1203,7 @@ def shipped_age(work, accel):
         shutil.copy(guest.log, work / 'serial.log')
     output = bytes(guest.output)
     expect = {
-        'older': b'service svc-older: the shipped /disk/ship/svc-older (built from 0123abcd, older than this image) is retired',
+        'older': b'service svc-older: the shipped /disk/ship/svc-older (from 0123abcd, shipped before this image was built) is retired',
         'unrecorded': b'service svc-unrecorded: the shipped /disk/ship/svc-unrecorded (no record of what it was built from) is retired',
         'newer': b'service svc-newer: start 1, shipped',
         'untimed': b'service svc-untimed: start 1, shipped',

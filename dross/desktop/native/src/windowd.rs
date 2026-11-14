@@ -449,6 +449,9 @@ pub const LAUNCHER_OPEN: &[u8] = b"OPEN";
 /// on to the programs it starts as `window-surfaces`, so they ask for more (`AddSurface`) only of a server that has
 /// them. A server before this sends nothing, and a launcher before this leaves it unread.
 pub const LAUNCHER_SURFACES: &[u8] = b"SURF";
+/// Also heard once at start: this server takes `Understands`, and tells a client that sends it what it adjusted
+/// (`Adjusted`); others' windows are made to fit silently. The launcher passes it on as `window-adjusted`.
+pub const LAUNCHER_ADJUSTS: &[u8] = b"ADJU";
 
 /// The wall clock from the boot's epoch, and a radio and battery that are fixed or come from a status service.
 struct BootStatus {
@@ -492,6 +495,9 @@ impl StatusSource for BootStatus {
 }
 /// Requests normal application close while the window server keeps serving frames.
 pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
+/// What a launcher sends, with an app's name, to close that app's windows as their close buttons do; the answer is
+/// `CLOS` and 1 if it had a window, 0 if not.
+pub const LAUNCHER_CLOSE_APP: &[u8] = b"CLOS";
 /// The status tray's channel is the optional bootstrap handle `tray`, which stays open for the whole session: init
 /// runs the tray as a service and gives each of its runs the other end again. The tray sends `TRAY_CLEAR` when it
 /// starts, then `TRAY_ICON`, `TRAY_ZONE` and `TRAY_CONNECT`, and hears `TRAY_PRESSED`.
@@ -1129,6 +1135,7 @@ fn run_common(
         let mut surfaces = LAUNCHER_SURFACES.to_vec();
         surfaces.extend_from_slice(&MAX_SURFACES.to_le_bytes());
         let _ = sys::channel_write(channel, &surfaces, &[]);
+        let _ = sys::channel_write(channel, LAUNCHER_ADJUSTS, &[]);
     }
     // `timezone`, an IANA name, until the desktop's own setting says another.
     if !server.set_time_zone(b.value("timezone").unwrap_or(oscar_desktop::timezone::DEFAULT)) {
@@ -1211,6 +1218,15 @@ fn run_common(
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
                     Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
                         queue(&mut connections, server.request_close_apps());
+                    }
+                    Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_CLOSE_APP => {
+                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
+                        let result = server.close_app(name);
+                        let found = result.is_some();
+                        if let Some(out) = result {
+                            queue(&mut connections, out);
+                        }
+                        let _ = sys::channel_write(channel, &[b'C', b'L', b'O', b'S', u8::from(found)], &[]);
                     }
                     Ok((n, 0)) if n >= 4 && bytes[..4] == *LAUNCHER_APPS => {
                         server.set_home_apps(home_apps(core::str::from_utf8(&bytes[4..n]).unwrap_or("")));

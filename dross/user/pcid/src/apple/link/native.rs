@@ -826,6 +826,8 @@ impl<P: PinCtrl> Native<P> {
     pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
     /// A later run that took over a running link: skip the cold path.
     pub fn adopted(&self) -> bool { self.adopted.is_some() }
+    /// A later run of the service this boot (`service-start` above 1).
+    pub fn restarted(&self) -> bool { self.resumed }
     pub fn cold_mode(&self) -> bool { self.mode.cold() }
     pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
     pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }

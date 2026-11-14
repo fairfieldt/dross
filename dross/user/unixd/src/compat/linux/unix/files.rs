@@ -49,9 +49,12 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if path == "/dev/initctl" {
         return fs::initctl(p, flags);
     }
-    // The shell's `open NAME`: the user's session starts the app.
+    // The shell's `open NAME` and `close NAME`: the user's session starts the app, or closes it.
     if let Some(app) = path.strip_prefix("/dev/open/") {
-        return fs::opened(p, app, flags);
+        return fs::opened(p, app, flags, false);
+    }
+    if let Some(app) = path.strip_prefix("/dev/close/") {
+        return fs::opened(p, app, flags, true);
     }
     if matches!(
         path.as_str(),

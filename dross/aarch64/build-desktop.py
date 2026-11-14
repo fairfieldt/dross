@@ -150,6 +150,7 @@ def main():
         archive.addfile(entry, io.BytesIO(identity))
         # The shell's `open APP`: the user's session starts it (desktop/oscar/open.sh, unixd's /dev/open/APP).
         archive.add(ROOT / 'desktop/oscar/open.sh', arcname='usr/bin/open')
+        archive.add(ROOT / 'desktop/oscar/close.sh', arcname='usr/bin/close')
         for name, path in desktop_graph.unix_tools('aarch64', out).items():
             archive.add(path, arcname=name)
         state = tarfile.TarInfo('var/lib/tailscale')
