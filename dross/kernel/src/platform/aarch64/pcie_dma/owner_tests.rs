@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck};
+use crate::tests::{make,memory,io_counts,disable_power,owner_ran,released_to_baseline,fail_store_after,link_stuck,link_trained};
 use crate::policy::{Phase,GRANULE};
 use ::core::sync::atomic::Ordering;
 fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>){
@@ -117,4 +117,34 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  // Training already stopped by the dead owner: the link went down then; no LTSSM store is needed.
  let(g,p,d)=setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
  link_stuck(&d);drop(v);assert_eq!(g.engine.lock().phase(),Phase::Fresh);
+}
+
+/// A boundary with a registered dependent (Bluetooth in its own process).
+struct DependentBoundary{registered:AtomicBool,signals:std::sync::atomic::AtomicUsize}
+impl Boundary for DependentBoundary{fn cold_supported(&self)->bool{true}fn released(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}
+ fn dependent_signal(&self)->bool{if self.registered.load(Ordering::Acquire){self.signals.fetch_add(1,Ordering::AcqRel);true}else{false}}}
+fn dependent_setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex<crate::tests::Device>>,&'static DependentBoundary){
+ let(e,d,a,_)=make();let b:&'static DependentBoundary=Box::leak(Box::new(DependentBoundary{registered:AtomicBool::new(true),signals:Default::default()}));
+ (Box::leak(Box::new(Group::with_boundary(e,b))),Process::new(a),d,b)
+}
+#[test]fn a_dependent_is_signalled_with_the_link_up_and_the_release_finishes_at_its_ack(){
+ let(g,p,d,b)=dependent_setup();let v=View::create(g,&p,SCOPE).unwrap();let m=memory(&p.account,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ v.map(&p,m,0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);drop(v);
+ // First half only: DMA stopped at the bridge and the DART reset, but the link still trained and nothing freed.
+ assert_eq!(b.signals.load(Ordering::Acquire),1);assert!(g.release_pending());assert!(link_trained(&d));
+ assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+ assert!(matches!(View::create(g,&Process::new(p.account.clone()),SCOPE),Err(Error::Busy)));
+ assert_eq!(g.finish_release(),Ok(()));assert!(!g.release_pending());assert_eq!(g.finish_release(),Err(Error::InvalidArgs));
+ assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));assert!(weak.upgrade().is_none());
+ View::create(g,&Process::new(p.account.clone()),SCOPE).unwrap();
+}
+#[test]fn a_fault_while_waiting_for_the_dependent_keeps_the_seal(){
+ let(g,p,d,_)=dependent_setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ owner_ran(&d);drop(v);assert!(g.release_pending());g.fault();
+ assert_eq!(g.finish_release(),Err(Error::AccessDenied));assert_eq!(g.engine.lock().phase(),Phase::Sealed);assert!(link_trained(&d));
+}
+#[test]fn with_no_live_dependent_the_release_finishes_at_once(){
+ let(g,p,d,b)=dependent_setup();b.registered.store(false,Ordering::Release);let v=View::create(g,&p,SCOPE).unwrap();
+ v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);drop(v);
+ assert!(!g.release_pending());assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
 }

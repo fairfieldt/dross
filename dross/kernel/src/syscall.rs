@@ -2243,6 +2243,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(reply.epoch)
         },
         sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
+        sys::PCIE_DEPENDENT => crate::platform::pcie_dependent(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]
