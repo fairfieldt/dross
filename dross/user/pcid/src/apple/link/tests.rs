@@ -772,3 +772,46 @@ fn relink_waits_for_a_fresh_link_up_event_not_the_stale_link_bit() {
     let failure = Engine::new(&mut model).relink(deadline).unwrap_err();
     assert!(matches!(failure.fault, Fault::LiveLink | Fault::Deadline));
 }
+
+#[test]
+fn a_cold_start_after_this_owners_power_off_admits_its_stale_link_bit_and_trains_on_a_fresh_event() {
+    // Run 280: after the owner's own power-off the link bit still reads up; a restarted owner's cold path must
+    // admit it as stale (training stopped, endpoint in reset, rail low) and prove training by a fresh event.
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    model.stale_link = true;
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).power_off(deadline).unwrap();
+    assert_eq!(model.words[Register::LinkStatus as usize] & 1, 1, "stale link bit");
+    model.events.clear();
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).bring_up(deadline).unwrap();
+    let actions = model.actions();
+    let start = actions.iter().position(|a| *a == Action::StartLtssm).unwrap();
+    assert_eq!(actions[start - 1], Action::ClearLinkEvents, "events cleared just before training starts");
+    // No fresh event after the start: refused, whatever the bit says.
+    let mut model = Model::new();
+    Engine::new(&mut model).bring_up(model_deadline()).unwrap();
+    model.stale_link = true;
+    let deadline = model.now + MAX_RUN_NS;
+    Engine::new(&mut model).power_off(deadline).unwrap();
+    model.missed_starts = 99;
+    let deadline = model.now + MAX_RUN_NS;
+    assert_eq!(Engine::new(&mut model).bring_up(deadline).unwrap_err().fault, Fault::LiveLink);
+}
+
+#[test]
+fn a_set_link_bit_with_training_running_or_the_endpoint_out_of_reset_is_still_a_live_link() {
+    for case in 0..2 {
+        let mut model = Model::new();
+        model.words[Register::LinkStatus as usize] = 1;
+        if case == 0 {
+            model.gpio.asserted = true;
+            model.words[Register::Ltssm as usize] = 1;
+        }
+        let deadline = model.now + MAX_RUN_NS;
+        let failure = Engine::new(&mut model).bring_up(deadline).unwrap_err();
+        assert_eq!(failure.fault, Fault::LiveLink, "case {case}");
+        assert!(!model.mutated(), "case {case}: refused before any store");
+    }
+}

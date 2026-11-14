@@ -719,11 +719,6 @@ impl<H: Hardware> Engine<H> {
         if [before.clock, before.status, before.reset, before.link].contains(&u32::MAX) {
             return Err(Fault::Unsupported);
         }
-        // This increment never resets or adopts a live link, enables a cold
-        // controller, or clears an inherited requester route.
-        if before.link & 5 != 0 {
-            return Err(Fault::LiveLink);
-        }
         if before.clock & 1 == 0 || before.status & 1 == 0 {
             return Err(Fault::Unsupported);
         }
@@ -740,9 +735,22 @@ impl<H: Hardware> Engine<H> {
         if !radio.output {
             return Err(Fault::Radio);
         }
+        // This increment never resets or adopts a live link, enables a cold
+        // controller, or clears an inherited requester route. After this
+        // owner's own power-off the link bit keeps reading up (run 280), so a
+        // set bit is stale, not live, exactly when no link can exist: training
+        // stopped, the endpoint held in reset and its rail low. Training then
+        // needs a fresh link-up event, not that bit.
+        let held_down = gpio.asserted
+            && !radio.high
+            && self.checked(deadline, |h| h.read(Register::Ltssm))? & 1 == 0;
+        let stale = before.link & 5 != 0;
+        if stale && !held_down {
+            return Err(Fault::LiveLink);
+        }
         self.time(deadline)?;
         // A link or route appearing during preflight invalidates cold admission.
-        if self.checked(deadline, |h| h.read(Register::LinkStatus))? & 5 != 0 {
+        if self.checked(deadline, |h| h.read(Register::LinkStatus))? & 5 != 0 && !held_down {
             return Err(Fault::LiveLink);
         }
         for i in 0..RID2SID_ENTRIES {
@@ -757,7 +765,7 @@ impl<H: Hardware> Engine<H> {
         // A raised parent/clock may change the inherited link. Recheck the
         // complete cold condition before asserting the shared physical reset.
         let powered = self.port(deadline)?;
-        if powered.link & 5 != 0 {
+        if powered.link & 5 != 0 && !(held_down && self.checked(deadline, |h| h.read(Register::Ltssm))? & 1 == 0) {
             return Err(Fault::LiveLink);
         }
         if powered.clock & 1 == 0
@@ -816,7 +824,16 @@ impl<H: Hardware> Engine<H> {
         self.apply(Action::AllowRefClockGating, deadline)?;
         self.apply(Action::AllowAppClockGating, deadline)?;
         self.phase = Phase::Training;
-        self.apply(Action::StartLtssm, deadline)?;
+        if stale {
+            // The bit already reads up: only a link-up event raised after this start proves training.
+            self.apply(Action::ClearLinkEvents, deadline)?;
+            self.apply(Action::StartLtssm, deadline)?;
+            if self.wait_events(LINK_NS, deadline)? & LINK_EVENTS != LINK_UP_EVENT {
+                return Err(Fault::LiveLink);
+            }
+        } else {
+            self.apply(Action::StartLtssm, deadline)?;
+        }
         self.poll(Register::LinkStatus, 1, 4, LINK_NS, deadline)?;
         let after = self.port(deadline)?;
         if after.block().is_some() {
