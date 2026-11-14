@@ -84,11 +84,12 @@ layout` runs it on a copy of hallow's folders, then boots the installed system's
 
 ## Shipped programs and newer images
 
-`tools/ship.py` writes what each shipped program and app list was built from beside it, as `NAME.source`: the commit
-and its time. The image gives the launcher and tray lines `%image-time`, its own source's commit time. A shipped file
-whose record is older than that, or that has none, is retired: init runs the image's launcher or tray, the launcher
-starts the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). Nothing is
-deleted, and shipping a newer build brings it back. `aarch64/test-virtio.py shipped-age` checks init's side.
+`tools/ship.py` writes beside each shipped program and app list, as `NAME.source`, the commit it was built from and
+when it was shipped. The image gives the launcher and tray lines `%image-time`, when it was built. A file shipped
+before the image was built, or with no record, is retired: init runs the image's launcher or tray, the launcher starts
+the image's program and lists the image's apps, and the log says so once (`... is retired; ...`). A build shipped
+after the image was built runs, whatever commit it came from. Nothing is deleted, and shipping again brings it back.
+`aarch64/test-virtio.py shipped-age` checks init's side.
 
 ## What each platform ships
 

@@ -173,12 +173,12 @@ def built(name, build, directory, *, env=None):
 
 
 def source_record():
-    """What a shipped program or app list was built from, written beside it as NAME.source: the commit and its time
-    (seconds). A newer image runs its own copy instead (init's and the launcher's %image-time, desktop/APPS.md)."""
+    """Beside each shipped program and app list, as NAME.source: the commit it was built from, and when it was shipped
+    (seconds). An image built after that runs its own copy instead (init's and the launcher's %image-time,
+    desktop/APPS.md); a build shipped after the image was built runs, whatever commit it came from."""
     sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=dross, text=True).strip()
-    time_ = subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD'], cwd=dross, text=True).strip()
     dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=dross).returncode != 0
-    return f'{sha}{"-dirty" if dirty else ""} {time_}\n'.encode()
+    return f'{sha}{"-dirty" if dirty else ""} {int(time.time())}\n'.encode()
 
 
 def put(host, path, content, keep=False, mode=None, record=False):

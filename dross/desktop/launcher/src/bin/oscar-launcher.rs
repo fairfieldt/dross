@@ -637,7 +637,7 @@ impl Desktop<'_> {
     }
 
     /// A shipped file, unless this image has its own copy (`own`) and is newer than what the file was built from: the
-    /// image's `%image-time` against the commit time in the file's `NAME.source` (tools/ship.py). A file with no
+    /// image's `%image-time` (when it was built) against when the file was shipped, in its `NAME.source` (tools/ship.py). A file with no
     /// record, or an older one, is retired, and the log says so once.
     fn current_shipped(&mut self, path: &str, own: bool) -> Option<Vec<u8>> {
         let bytes = self.read_shipped(path)?;
@@ -650,7 +650,7 @@ impl Desktop<'_> {
         });
         let why = match record {
             None => String::from("no record of what it was built from"),
-            Some((sha, time)) if time < image => format!("built from {sha}, older than this image"),
+            Some((sha, time)) if time < image => format!("from {sha}, shipped before this image was built"),
             Some(_) => return Some(bytes),
         };
         if !self.retired.iter().any(|retired| retired == path) {
