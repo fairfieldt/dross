@@ -184,6 +184,8 @@ add = { apple-dcpd = "@scanout=scanout @dcpready=ready" }
 [features.camera]
 channels = ["channel camadmin"]
 rules = "camera:camera,camera/status:camera"
+# The tray's in-use indicator: whether the camera streams, never its frames.
+tray-rules = "camera/status:camera"
 broker = "@camadmin=admin/camera"
 late = ["service apple-isp @resource/apple-isp-coproc=coproc %coproc-base=$apple-isp-coproc-base %coproc-size=$apple-isp-coproc-size @resource/apple-isp-words=words %words-base=$apple-isp-words-base %words-size=$apple-isp-words-size @resource/apple-isp-power=power %power-base=$apple-isp-power-base %power-size=$apple-isp-power-size @resource/apple-isp-dma=dma %device=$apple-isp-dma %heap-top=$apple-isp-heap-top %platform=$apple-isp-platform %mbox=$apple-isp-mbox %gpio=$apple-isp-gpio %mbox2=$apple-isp-mbox2 @/usr/lib/dross/firmware/isp-imx558.dat=calibration @camadmin=services {camera_settings}"]
 

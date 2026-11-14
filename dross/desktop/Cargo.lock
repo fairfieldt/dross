@@ -1942,6 +1942,7 @@ dependencies = [
  "audiod",
  "dross-abi",
  "dross-rt",
+ "oscar-camera",
  "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",

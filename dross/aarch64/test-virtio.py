@@ -662,10 +662,11 @@ def tray(work, accel):
     subprocess.run([sys.executable, str(ROOT / 'linux/mkroot.py'), str(image), '160', str(home)], check=True, stdout=subprocess.DEVNULL)
     conf = ('channel seat\nchannel launch\nchannel services\nchannel wifiadmin\nchannel poweradmin\nchannel netadmin\n'
             'channel ethernet\nchannel netready\nchannel shot\nchannel shotnet\nchannel disk\nchannel fsadmin\nmount root /disk\n'
-            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\n'
+            'channel audiocontrol\nchannel micadmin\nchannel tray\nchannel trayview\nchannel camadmin\nchannel camview\n'
             'broker @wifiadmin=admin/wifi @poweradmin=admin/power @netadmin=admin/net @fsadmin=admin/files @micadmin=admin/microphone '
             '@services=view/desktop %rules/desktop=net/connect:network,files:files '
-            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone\n'
+            '@trayview=view/tray %rules/tray=wifi/control:wifi,power:power,net/connect:network,files:files,microphone/state:microphone,camera/status:camera '
+            '@camadmin=admin/camera @camview=view/check %rules/check=camera:camera,camera/status:camera\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display @ethernet=ethernet %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service @fsadmin=services %writable=1 %files-root=/home\n'
@@ -673,11 +674,13 @@ def tray(work, accel):
             'service tray-power-fake @poweradmin=services %percent=82 %charging=1\n'
             'native tray-volume-fake @audiocontrol=control\n'
             'native tray-mic-fake @micadmin=services MICROPHONE\n'
+            'native camera-fake @camadmin=services\n'
             'native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @shotnet=native/listen %dhcp=1\n'
             f'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher @tray=tray @shot=screenshot %app=none {session}\n'
             'native oscar-screenshot @shot=windowd @shotnet=network %port=5999\n'
             f'native oscar-launcher @launch=windowd @services=services {fonts}\n'
             f'service oscar-tray @tray=tray @trayview=services @audiocontrol=volume {fonts}\n'
+            'CAMERA'
             'SHIP'
             'sleep 3000000\nreboot\n')
     modules = [('serviced', NATIVE / 'serviced'), ('wifi-fake', NATIVE / 'wifi-fake'), 
@@ -685,11 +688,12 @@ def tray(work, accel):
                ('unix-netd', UNIX / 'native/aarch64-unknown-none/release/unix-netd'),
                *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-tray',
                                                      'tray-power-fake', 'tray-volume-fake', 'tray-mic-fake', 'oscar-screenshot']],
+               ('camera-fake', NATIVE / 'camera-fake'), ('camera-check', NATIVE / 'camera-check'),
                *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
-    def boot(microphone='', ship=''):
+    def boot(microphone='', ship='', camera=''):
         # In the first session nothing uses the microphone; in the second something does for a while. In the third
         # the Unix side's shell ships a new tray.
-        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
+        return Guest(work, conf.replace(' MICROPHONE', microphone).replace('SHIP', ship).replace('CAMERA', camera), accel=accel, modules=modules, disk=image, monitor=f'unix:{socket_path},server,nowait',
                      arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                                 '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',
                                 '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
@@ -866,13 +870,27 @@ def tray(work, accel):
         guest.close()
         shutil.copy(guest.log, work / 'serial-1.log')
         # The next session starts in that zone: the setting is in the user's files.
-        guest = boot(' %start-ms=40000 %for-ms=8000')
+        # And, once the microphone is done with, a program streams from the camera for a while.
+        # A program streams from the camera from the start, for about 20 s; later something captures from a microphone.
+        guest = boot(' %start-ms=45000 %for-ms=8000', camera='native camera-check @camview=view %frames=600\n')
         # Every icon is up before this session's pictures: the wired one waits for its address.
-        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some']:
+        for marker in [b'tray: time zone Asia/Kolkata', b'tray: wired Some(Wired { up: true', b'tray: volume Some', b'tray: battery Some',
+                       b'tray: camera in use']:
             guest.wait_for(marker, 90)
-        quiet = settle('the desktop again')
-        shot('next-session')
+        streaming = settle('the camera indicator')
+        shot('camera-in-use')
         print('ok the time zone is kept for the next session', flush=True)
+        # The camera indicator: there only while a program streams, between volume and battery.
+        guest.wait_for(b'tray: camera not in use', 60)
+        quiet = settle('the camera indicator gone', streaming)
+        shot('next-session')
+        if icon(streaming, 3) == icon(quiet, 3) or icon(streaming, 4) != icon(quiet, 3):
+            raise RuntimeError('the camera indicator is not between volume and battery')
+        if b'tray: camera in use' in guest.output[guest.output.rfind(b'tray: camera not in use'):]:
+            raise RuntimeError('the camera indicator came back after the stream ended')
+        if b'camera-check: camera off after its client left' not in guest.output:
+            raise RuntimeError('camera-check did not finish; see the log')
+        print('ok the camera indicator shows only while a program streams', flush=True)
         # The microphone indicator: there only while something captures, between volume and battery.
         if b'tray: microphone\n' not in guest.output.replace(b'\r', b'') or b'tray: microphone in use' in guest.output:
             raise RuntimeError('the microphone service was not reached, or something already captures')
@@ -882,6 +900,8 @@ def tray(work, accel):
         shot('microphone-in-use')
         if icon(live, 3) == icon(quiet, 3) or icon(live, 4) != icon(quiet, 3):
             raise RuntimeError('the microphone indicator is not between volume and battery')
+        if icon(live, 3) == icon(streaming, 3):
+            raise RuntimeError('the microphone indicator looks like the camera\'s')
         guest.wait_for(b'tray-mic-fake: stopped', 20)
         guest.wait_for(b'tray: microphone not in use', 10)
         after = settle('the indicator gone', live)
