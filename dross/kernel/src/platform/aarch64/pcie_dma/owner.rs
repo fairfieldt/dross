@@ -113,6 +113,17 @@ impl<B:Backend> Group<B>{
         Ok(if stopped_here{Released::LinkStopped}else{Released::AlreadyStopped})
     }
     pub fn release_pending(&self)->bool{self.pending.load(Ordering::Acquire)}
+    /// abi pcie_dependent GROUP_STATE: free, owned (or a release running), waiting for the dependent, or sealed.
+    pub fn state(&self)->u64{
+        use dross_abi::pcie_dependent as s;
+        if self.pending.load(Ordering::Acquire){return s::GROUP_WAITING}
+        if !self.claimed.load(Ordering::Acquire){return s::GROUP_FREE}
+        match self.engine.try_lock(){
+            // Between a View's seal and its release in the same close this reads sealed for a moment; callers re-check.
+            Some(e) if e.phase()==super::core::Phase::Sealed=>s::GROUP_SEALED,
+            _=>s::GROUP_OWNED,
+        }
+    }
     fn run<T>(&self,lease:&Lease,f:impl FnOnce(&mut Engine<B>)->Result<T,Error>)->Result<T,Error>{
         let (result,sealed)={let mut engine=self.engine.lock();let result=f(&mut engine);(result,engine.phase()==super::core::Phase::Sealed)};
         if sealed{lease.close();if self.cold.load(Ordering::Acquire){self.boundary.cold_closed()}else{self.boundary.closed();}}

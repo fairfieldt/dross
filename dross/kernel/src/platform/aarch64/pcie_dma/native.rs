@@ -84,6 +84,12 @@ pub(crate) fn dependent(p:&Arc<Process>,a:[u64;6])->Result<u64,Error>{
     use dross_abi::{pcie_dependent as op, rights};
     use crate::object::get_obj;
     if a[4]!=0||a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::GROUP_STATE{
+        if a[2]!=0||a[3]!=0{return Err(Error::InvalidArgs)}
+        let dma=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::READ)?;
+        dma.check(crate::resource::Kind::SocDma,policy::SCOPE,1)?;
+        return Ok(GROUP.get().ok_or(Error::NotFound)?.state());
+    }
     let config=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
     config.check(crate::resource::Kind::Physical,op::CONFIG_BASE,op::CONFIG_BYTES)?;
     match a[1]{

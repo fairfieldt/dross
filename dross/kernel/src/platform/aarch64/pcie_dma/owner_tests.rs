@@ -148,3 +148,14 @@ fn dependent_setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::s
  v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();owner_ran(&d);drop(v);
  assert!(!g.release_pending());assert_eq!(g.engine.lock().phase(),Phase::Fresh);assert!(released_to_baseline(&d));
 }
+#[test]fn group_state_tells_a_restarted_owner_when_the_link_is_free(){
+ use dross_abi::pcie_dependent as s;
+ let(g,p,d,_)=dependent_setup();assert_eq!(g.state(),s::GROUP_FREE);
+ let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ assert_eq!(g.state(),s::GROUP_OWNED);owner_ran(&d);drop(v);
+ assert_eq!(g.state(),s::GROUP_WAITING,"the link stays up until the dependent acks");
+ g.finish_release().unwrap();assert_eq!(g.state(),s::GROUP_FREE);
+ // A fault keeps it sealed: a restarted owner must leave the link alone.
+ let(g,p,d,_)=dependent_setup();let v=View::create(g,&p,SCOPE).unwrap();v.map(&p,memory(&p.account,0x800800000,GRANULE),0,GRANULE,GRANULE,3).unwrap();
+ owner_ran(&d);g.fault();drop(v);assert_eq!(g.state(),s::GROUP_SEALED);
+}
