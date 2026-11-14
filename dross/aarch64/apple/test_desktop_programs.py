@@ -20,7 +20,7 @@ native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 require fsready 60000 7265616479
 native oscar-session @display=display
-native oscar-launcher @services=services %rag=rd.tdf.sh %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home
+native oscar-launcher @services=services %rag=rd.tdf.sh %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 service oscar-tray @tray=tray @trayview=services
 sleep 604800000
 reboot

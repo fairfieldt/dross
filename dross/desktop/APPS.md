@@ -115,9 +115,9 @@ app runs there: as a Dross program (`native`) or a Linux program (`linux`).
 | Settings (`oscar-settings`) | native | native | native | native | native | native |
 | Camera (`oscar-camera-view`) | native | native | native | native | native | native |
 | Doom (`oscar-doom`) | linux | linux | linux | linux | linux | no |
-| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | with `--agx` | no |
+| Quake (`oscar-quake`) | native | native | oscar-quakegl (linux) | oscar-quakegl (linux) | native | no |
 | Quake wgpu (`oscar-quake-session`) | native | native | native | no | no | no |
-| Browser (`oscar-browser-window`) | no | no | no | with `--browser` | with `--browser` | no |
+| Browser (`oscar-browser-window`) | no | no | no | with `--browser` | native | no |
 | Tray (`oscar-tray`) | native | native | no | native | native | no |
 
 ## Before the catalog

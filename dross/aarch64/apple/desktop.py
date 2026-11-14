@@ -40,20 +40,22 @@ CAMERA_CALIBRATION = '/usr/lib/dross/firmware/isp-imx558.dat'
 PROTOCOL_VERSION = re.search(r'pub const VERSION: u16 = (\d+);', (ROOT / 'desktop/core/src/protocol.rs').read_text())[1]
 
 
-def features_and_values(address, gateway, dns, start, filesystem_uuid=None, agx=False, browser=False, browser_url=None,
-                        wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False,
-                        vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None, vulkan_driver=False,
+def features_and_values(address, gateway, dns, start, filesystem_uuid=None, browser_url=None,
+                        wifi=False, wifi_check=False, dcp=None, screenshot_port=None, audio=False,
+                        vkcheck=False, observe=0, mic=False, mic_check=None, quake_demo=None,
                         wifi_netd='shared', soak_minutes=30, lid_suspend=True, mic_restart=False, camera=False,
                         camera_test=None, camera_check=None, camera_settings='', boot_update=False, tailscale=False,
                         writable_root=None, format_replace=None, bluetooth=False, bluetooth_check=False):
-    """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml)."""
+    """This builder's options as hallow's feature groups and values (desktop/oscar/platforms/hallow.toml). Every image
+    runs the GPU (the AGX owner, its Vulkan driver, the compositor on it) and the whole catalog: a test image is the
+    standard image plus its change."""
     soak = wifi_check == 'soak'
     separate = wifi and wifi_netd == 'separate'
     chosen = {name for name, on in [
         ('wifi', wifi), ('wifi-shared', wifi and not separate), ('wifi-separate', separate), ('wifi-check', bool(wifi_check)),
         ('soak', soak), ('soak-shared', soak and not separate), ('audio', audio), ('mic', mic), ('mic-check', mic_check is not None),
-        ('dcp', dcp is not None), ('dcp-scanout', windowd_gpu and dcp is not None), ('gpu', agx), ('vulkan-driver', vulkan_driver),
-        ('vkcheck', vkcheck), ('gpu-session', windowd_gpu), ('vkcheck-driver', vkcheck and vulkan_driver), ('quake-demo', bool(quake_demo)),
+        ('dcp', dcp is not None), ('dcp-scanout', dcp is not None), ('gpu', True), ('vulkan-driver', True),
+        ('vkcheck', vkcheck), ('gpu-session', True), ('vkcheck-driver', vkcheck), ('quake-demo', bool(quake_demo)),
         ('browser-url', bool(browser_url)), ('browser-start', bool(browser_url) and 'browser' in start.split(',')),
         ('screenshot', bool(screenshot_port)), ('no-lid-suspend', not lid_suspend), ('observe', bool(observe)),
         ('mic-restart', mic_restart and mic_check is not None), ('camera', camera), ('camera-test', not camera and camera_test is not None),
@@ -86,33 +88,33 @@ def carries(modules, program):
     return program in modules or (pack is not None and program in desktop_graph.unpack(Path(pack).read_bytes()))
 
 
-def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None,
-                  wifi=False, wifi_check=False, dcp=None, windowd_gpu=False, screenshot_port=None, audio=False, vkcheck=False, observe=0,
-                  mic=False, mic_check=None, mic_restart=False, quake=False, quake_demo=None, vulkan_driver=False, wifi_netd='shared', soak_minutes=30,
+def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, browser_url=None,
+                  wifi=False, wifi_check=False, dcp=None, screenshot_port=None, audio=False, vkcheck=False, observe=0,
+                  mic=False, mic_check=None, mic_restart=False, quake_demo=None, wifi_netd='shared', soak_minutes=30,
                   lid_suspend=True, tailscale=False, camera=False, camera_test=None, camera_check=None, camera_settings='',
                   boot_update=False, source_sha=None, read_only=False, format_replace=None, chosen_out=None,
                   bluetooth=False, bluetooth_check=False):
     """Hallow's init.conf: the one desktop graph (desktop/tools/desktop_graph.py) with this machine's devices. `base` is
     the AArch64 build's init.conf, read only for its browser grants and source; the graph is not edited from it. The
     features it chose are added to `chosen_out`, if given."""
-    if (windowd_gpu or vkcheck or quake) and not agx:
-        raise ValueError('--windowd-gpu, --vkcheck and --quake need the AGX owner')
     if writable_root not in (None, desktop_graph.FILES_ROOT):
         raise ValueError(f'the user\'s files are at {desktop_graph.FILES_ROOT} on every data disk')
     launcher = next((line for line in base.splitlines() if line.split()[1:2] == ['oscar-launcher']), '')
-    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack.
-    browser = 'oscar-browser-window' in launcher
+    # The browser's grants name it whether it comes as its own module or in the launcher's programs pack. Every image
+    # carries it: a base built without it is refused, not shipped with an app fewer.
+    if 'oscar-browser-window' not in launcher:
+        raise ValueError('the base desktop has no browser: build it with --browser ELF --browser-roots PEM')
     extra = ' '.join(word for word in launcher.split() if word.startswith(('@module/tls-roots.pem=', '@module/NotoSans-', '%asset-', '%font-')))
-    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, agx, browser, browser_url, wifi,
-                                         wifi_check, dcp, windowd_gpu, screenshot_port, audio, vkcheck, observe, mic, mic_check,
-                                         quake_demo, vulkan_driver, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
+    chosen, values = features_and_values(address, gateway, dns, start, filesystem_uuid, browser_url, wifi,
+                                         wifi_check, dcp, screenshot_port, audio, vkcheck, observe, mic, mic_check,
+                                         quake_demo, wifi_netd, soak_minutes, lid_suspend, mic_restart, camera,
                                          camera_test, camera_check, camera_settings, boot_update, tailscale, writable_root,
                                          format_replace, bluetooth, bluetooth_check)
     if chosen_out is not None:
         chosen_out.update(chosen)
     sha = source_sha or next((line.split('=', 1)[1] for line in base.splitlines() if 'DROSS_SOURCE_SHA=' in line), '0' * 40)
     return desktop_graph.init_conf('hallow', source_sha=sha, features=chosen, packs=True,
-                                   inputs=({'agx'} if agx else set()) | ({'browser'} if browser else set()),
+                                   inputs={'agx', 'browser'},
                                    values=values, start=start, tailscale=tailscale, launcher_extra=extra,
                                    read_only=read_only)
 
@@ -128,23 +130,22 @@ def main():
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='pin the data disk to this ext4 UUID as well as its DROSSDATA label')
     parser.add_argument('--writable-files-root', help='existing app directory within the data disk\'s filesystem')
     parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
-    parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--dcp', nargs='?', const='', metavar='SETTINGS',
                         help='start the internal display service (apple-dcpd); SETTINGS are its %%key=value options, '
                              'e.g. "%%scanout-ms=5000 %%brightness=300"')
-    parser.add_argument('--windowd-gpu', type=Path, metavar='FILE',
-                        help='compose on the GPU with this oscar-windowd-gpu (desktop/gpu/build-m2.py); needs --agx, '
-                             'and with --dcp it draws into the DCP scanout surface')
+    parser.add_argument('--windowd-gpu', type=Path, metavar='FILE', required=True,
+                        help='the compositor, on the GPU: this oscar-windowd-gpu (desktop/gpu/build-m2.py); with --dcp it '
+                             'draws into the DCP scanout surface')
     parser.add_argument('--observe', type=int, default=0, metavar='SECONDS',
                         help='keep the network and log up this long after the session ends, before the restart')
-    parser.add_argument('--vulkan-driver', type=Path, metavar='FILE',
+    parser.add_argument('--vulkan-driver', type=Path, metavar='FILE', required=True,
                         help='the Vulkan driver module (toolchain/vulkan-module/build.py --family honeykrisp), given to '
-                             'GPU programs with their AGX connections; needs --agx')
+                             'GPU programs with their AGX connections')
     parser.add_argument('--vkcheck', type=Path, metavar='FILE',
-                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts; needs --agx')
-    parser.add_argument('--quake', type=Path, metavar='FILE',
-                        help='the launcher\'s Quake is this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
-                             'with its data in the folder Quake of the user\'s files; needs --agx')
+                        help='run this oscar-vkcheck (desktop/gpu/build-m2.py) once the AGX owner starts')
+    parser.add_argument('--quake', type=Path, metavar='FILE', required=True,
+                        help='the launcher\'s Quake: this native oscar-quake (desktop/gpu/build-m2.py --quake) on the GPU, '
+                             'with its data in the folder Quake of the user\'s files')
     parser.add_argument('--quake-demo', metavar='NAME', help='with --quake: Quake runs timedemo NAME when it starts')
     parser.add_argument('--no-bluetooth', action='store_true',
                         help='leave out Bluetooth, which comes with --wifi (the same chip): results/apple-m2/bluetooth/run-12')
@@ -209,12 +210,8 @@ def main():
     args.bluetooth = args.wifi and not args.no_bluetooth
     if args.bluetooth_check and not args.bluetooth:
         parser.error('--bluetooth-check needs Wi-Fi (Bluetooth comes with it) and no --no-bluetooth.')
-    if args.quake_demo and (not args.quake or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo)):
-        parser.error('--quake-demo takes a demo name and needs --quake')
-    if (args.windowd_gpu or args.vkcheck or args.quake or args.vulkan_driver) and not args.agx:
-        parser.error('--windowd-gpu, --vkcheck, --quake and --vulkan-driver need --agx: they render through the AGX owner.')
-    if (args.windowd_gpu or args.vkcheck or args.quake) and not args.vulkan_driver:
-        parser.error('--windowd-gpu, --vkcheck and --quake need --vulkan-driver: they load the driver the platform grants.')
+    if args.quake_demo and not re.fullmatch(r'[A-Za-z0-9_]{1,32}', args.quake_demo):
+        parser.error('--quake-demo takes a demo name')
     if args.mic_restart_check and args.mic_check is None:
         parser.error('--mic-restart-check needs --mic-check')
     if args.mic_check is not None and not 100 <= args.mic_check <= 5000:
@@ -263,8 +260,12 @@ def main():
         target = directory / name
         target.write_bytes(payload)
         modules[name] = target
+    # Every hallow image carries the whole catalog: a base built without the browser is refused, not shipped short.
+    if not carries(modules, 'oscar-browser-window'):
+        parser.error('The base desktop has no browser: every hallow image carries the whole catalog. Build the base with '
+                     '--browser ELF --browser-roots PEM (cargo xtask image hallow does).')
     native = ROOT / 'target/aarch64-unknown-none/release'
-    services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
+    services = (['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd', 'apple-agxd']
                 + (['apple-pmgr'] if args.wifi or args.audio else []) + (['apple-dcpd'] if args.dcp is not None else [])
                 + (['apple-isp'] if args.camera or args.camera_test is not None else [])
                 + (['apple-ans'] if args.boot_update else []))
@@ -319,12 +320,12 @@ def main():
     # The graph's options, and the features it chooses from them: a system disk keeps Tailscale's state, else the
     # writable data disk must.
     options = dict(address=args.address, gateway=args.gateway, dns=args.dns or args.gateway, start=args.start,
-                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid, agx=args.agx,
+                   writable_root=args.writable_files_root, filesystem_uuid=args.filesystem_uuid,
                    browser_url=args.browser_url, wifi=args.wifi, wifi_check=args.wifi_check, dcp=args.dcp,
-                   windowd_gpu=bool(args.windowd_gpu), screenshot_port=args.screenshot_port, audio=bool(args.audio),
+                   screenshot_port=args.screenshot_port, audio=bool(args.audio),
                    vkcheck=bool(args.vkcheck), observe=args.observe, mic=mic, mic_check=args.mic_check,
-                   mic_restart=args.mic_restart_check, quake=bool(args.quake), quake_demo=args.quake_demo,
-                   vulkan_driver=bool(args.vulkan_driver), wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
+                   mic_restart=args.mic_restart_check, quake_demo=args.quake_demo,
+                   wifi_netd=args.wifi_netd, soak_minutes=args.soak_minutes,
                    lid_suspend=not args.no_lid_suspend, tailscale=args.tailscale, camera=args.camera,
                    camera_test=args.camera_test, camera_check=args.camera_check, camera_settings=args.camera_settings,
                    boot_update=args.boot_update, read_only=args.read_only_disk,
@@ -349,12 +350,11 @@ def main():
         target = directory / 'dross-speaker-model'
         target.write_bytes(compact(args.audio.read_bytes()))
         modules['dross-speaker-model'] = target
-    if args.quake:
-        modules.pop('oscar-quakegl', None)
-        # The catalog's list for an image with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
-        listing = out / 'apps.conf'
-        listing.write_bytes(app_catalog.apps_conf('hallow', {'agx'} | ({'browser'} if carries(modules, 'oscar-browser-window') else set())))
-        modules['apps.conf'] = listing
+    modules.pop('oscar-quakegl', None)
+    # The catalog's list for this image, with the AGX owner: Quake is the native one (desktop/oscar/catalog.toml).
+    listing = out / 'apps.conf'
+    listing.write_bytes(app_catalog.apps_conf('hallow', {'agx', 'browser'}))
+    modules['apps.conf'] = listing
     for option, name in [(args.windowd_gpu, 'oscar-windowd-gpu'), (args.vkcheck, 'oscar-vkcheck'), (args.quake, 'oscar-quake')]:
         if not option:
             continue
@@ -364,13 +364,12 @@ def main():
         target = directory / name
         target.write_bytes(compact(payload))
         modules[name] = target
-    if args.vulkan_driver:
-        payload = args.vulkan_driver.read_bytes()
-        if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (3, 183):
-            parser.error('--vulkan-driver: expected an AArch64 driver module (ET_DYN)')
-        target = directory / 'vulkan-honeykrisp'
-        target.write_bytes(payload)
-        modules['vulkan-honeykrisp'] = target
+    payload = args.vulkan_driver.read_bytes()
+    if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', payload, 16) != (3, 183):
+        parser.error('--vulkan-driver: expected an AArch64 driver module (ET_DYN)')
+    target = directory / 'vulkan-honeykrisp'
+    target.write_bytes(payload)
+    modules['vulkan-honeykrisp'] = target
     if args.screenshot_port:
         subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'aarch64-unknown-none',
                         '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-screenshot'], cwd=ROOT, check=True)
@@ -413,7 +412,7 @@ def main():
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
         tools['usr/bin/bluetooth-scan'] = scan
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
-    inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if carries(modules, 'oscar-browser-window') else set())
+    inputs_given = {'agx', 'browser'}
     identity = desktop_graph.record('hallow', inputs_given)
     root = io.BytesIO()
     with tarfile.open(modules['rootfs.tar']) as old, tarfile.open(fileobj=root, mode='w', format=tarfile.USTAR_FORMAT) as new:
@@ -480,12 +479,12 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'usb_format_replacing': str(args.format_data_disk) if args.format_data_disk else None,
-        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
+        'network': str(args.address), 'start': args.start, 'mic': mic, 'mic_check': args.mic_check, 'browser_url': args.browser_url, 'dcp': args.dcp,
         'bluetooth_firmware': bluetooth_record,
         'camera': args.camera, 'camera_test': args.camera_test, 'camera_check': args.camera_check,
         'camera_calibration': camera_record,
-        'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest() if args.windowd_gpu else None,
-        'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest() if args.quake else None,
+        'windowd_gpu': hashlib.sha256(args.windowd_gpu.read_bytes()).hexdigest(),
+        'quake': hashlib.sha256(args.quake.read_bytes()).hexdigest(),
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},

@@ -65,8 +65,8 @@ fsd = "{data_disk}"
 netd = "%ip={ip} %prefix={prefix}{via} %dns-server={dns}"
 late = ["check /usr/bin/kmsg 0 /tmp/boot.log"]
 session = "%offset=$display-offset %scale=2"
-# Linux GL programs render on the CPU: no Linux driver for this GPU.
-launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe"
+# No software GL: every hallow image runs the GPU (the graph's [gpu]), and its programs draw through the AGX owner.
+launcher = "@powermenu=power-menu %LD_LIBRARY_PATH=/usr/lib:/lib"
 end = ["require sessiondone 90000000 646f6e65", "reboot powersystem"]
 
 # PMGR owns power and reset for the Wi-Fi group and the speakers.

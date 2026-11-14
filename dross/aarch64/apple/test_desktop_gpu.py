@@ -18,7 +18,7 @@ native virtiod @disk=disk @ethernet=ethernet
 native fsd @disk=block @root=service %writable=1 %files-root=/home %source-root=/home
 native unix-netd @ethernet=ethernet @netadmin=services @netready=ready %dns-server=10.0.2.3
 native oscar-session @display=display
-native oscar-launcher @services=services %start=terminal %source-path=/disk/home
+native oscar-launcher @services=services %start=terminal %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window
 sleep 604800000
 reboot
 '''
@@ -37,7 +37,7 @@ def line(text, prefix):
 
 class GpuCompositor(unittest.TestCase):
     def test_session_spawns_the_gpu_compositor_with_its_own_connection(self):
-        text = configure(agx=True, windowd_gpu=True)
+        text = configure()
         session = line(text, 'native oscar-session ')
         self.assertIn(' @module/oscar-windowd-gpu=module/oscar-windowd-gpu', session)
         self.assertIn(' @+agx=gpu', session)
@@ -47,7 +47,7 @@ class GpuCompositor(unittest.TestCase):
         self.assertLess(text.index('service apple-agxd '), text.index('native oscar-session '))
 
     def test_with_dcp_it_draws_into_the_scanout_surface(self):
-        text = configure(agx=True, windowd_gpu=True, dcp='%iomfb=1')
+        text = configure(dcp='%iomfb=1')
         dcpd = line(text, 'service apple-dcpd ')
         self.assertLessEqual({'%iomfb=1', '@scanout=scanout', '@dcpready=ready'}, set(dcpd.split()))
         self.assertIn('channel scanout\n', text)
@@ -58,7 +58,7 @@ class GpuCompositor(unittest.TestCase):
         self.assertLess(text.index('service apple-dcpd '), text.index('require dcpready '))
 
     def test_gpu_programs_get_the_driver_module_with_their_connections(self):
-        text = configure(agx=True, windowd_gpu=True, vkcheck=True, vulkan_driver=True)
+        text = configure(vkcheck=True)
         grant = ' @module/vulkan-honeykrisp=vulkan-driver'
         for prefix in ['native oscar-session ', 'native-check oscar-vkcheck ', 'service oscar-launcher ']:
             found = line(text, prefix)
@@ -66,32 +66,37 @@ class GpuCompositor(unittest.TestCase):
             self.assertIn(grant, found)
         self.assertEqual(text.count(grant), 3)
         self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
-        self.assertNotIn('vulkan-driver', configure(agx=True, windowd_gpu=True))
 
-    def test_default_desktop_is_unchanged(self):
-        for options in [{}, {'agx': True}, {'agx': True, 'dcp': ''}]:
+    def test_every_image_runs_the_gpu_and_no_software_gl(self):
+        # No option turns the GPU off: the AGX owner, its driver module and the compositor on it are in every image.
+        for options in [{}, {'dcp': ''}, {'wifi': True}, {'boot_update': True}]:
             text = configure(**options)
-            self.assertNotIn('oscar-windowd-gpu', text)
-            self.assertNotIn('%windowd=native', text)
-            self.assertNotIn('scanout', text)
-            self.assertNotIn('dcpready', text)
+            self.assertEqual(text.count('service apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve'), 1)
+            self.assertIn(' @module/oscar-windowd-gpu=module/oscar-windowd-gpu', line(text, 'native oscar-session '))
+            self.assertIn(' %vulkan-driver=vulkan-honeykrisp', line(text, 'service oscar-launcher '))
+            for word in ['LIBGL_ALWAYS_SOFTWARE', 'GALLIUM_DRIVER', 'softpipe', 'gpu-software']:
+                self.assertNotIn(word, text)
+        for option in ['agx', 'windowd_gpu', 'vulkan_driver', 'quake']:
+            with self.assertRaises(TypeError):
+                configure(**{option: False})
+
+    def test_an_image_without_the_browser_is_refused(self):
+        with self.assertRaises(ValueError):
+            desktop.configuration(BASE.replace(' @module/oscar-browser-window=module/oscar-browser-window', ''),
+                                  ipaddress.IPv4Interface('192.168.0.206/24'), ipaddress.IPv4Address('192.168.0.1'),
+                                  ipaddress.IPv4Address('192.168.0.1'), 'terminal')
 
     def test_vkcheck_runs_once_the_agx_owner_starts(self):
-        text = configure(agx=True, vkcheck=True)
+        text = configure(vkcheck=True)
         self.assertEqual(text.count('native-check oscar-vkcheck 0 @+agx=gpu'), 1)
         self.assertLess(text.index('service apple-agxd '), text.index('native-check oscar-vkcheck '))
         self.assertLess(text.index('native-check oscar-vkcheck '), text.index('native oscar-session '))
-        with self.assertRaises(ValueError):
-            configure(vkcheck=True)
+        self.assertNotIn('oscar-vkcheck', configure())
 
     def test_observe_keeps_the_machine_up_after_the_session(self):
         text = configure(observe=20)
         self.assertTrue(text.endswith('reboot powersystem\nsleep 20000\n'))
         self.assertTrue(configure().endswith('reboot powersystem\n'))
-
-    def test_the_gpu_compositor_needs_the_agx_owner(self):
-        with self.assertRaises(ValueError):
-            configure(windowd_gpu=True)
 
 
 if __name__ == '__main__':
