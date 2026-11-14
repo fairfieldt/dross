@@ -293,6 +293,13 @@ fn a_shell_program_gets_the_microphone_only_by_a_button() {
     };
     let (mut ui, prompt) = open();
     assert!(ui.find(Role::Label, "A program started from a shell (mic-level) wants to use the microphone.").is_some());
+    {
+        let options = UiOptions { width: 420, height: 120, scale: 1, text: fonts(), intl: Intl::new(&["en"]) };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        assert!(Permission::build(&mut ui, &Reach::Bluetooth, "bluetooth-scan").is_some());
+        ui.frame().unwrap();
+        assert!(ui.find(Role::Label, "A program started from a shell (bluetooth-scan) wants to search for Bluetooth devices.").is_some());
+    }
     // Enter in the window that just appeared grants nothing.
     press(&mut ui, Key::Enter);
     assert_eq!(decide(&mut ui, &prompt), None);

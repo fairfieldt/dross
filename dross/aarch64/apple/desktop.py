@@ -406,6 +406,12 @@ def main():
         meter = out / 'mic-level'
         subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/mic-level.c'), '-o', str(meter), '-lm'],
                        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    if args.bluetooth:
+        # The shell's Bluetooth search: it opens /dev/bluetooth, which asks the user, and prints counts only.
+        scan = out / 'bluetooth-scan'
+        subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/bluetooth-scan.c'), '-o', str(scan)],
+                       env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+        tools['usr/bin/bluetooth-scan'] = scan
     # What this machine is, for ship.py: hallow, with the inputs its image has (the AGX owner gives native Quake).
     inputs_given = ({'agx'} if args.agx else set()) | ({'browser'} if carries(modules, 'oscar-browser-window') else set())
     identity = desktop_graph.record('hallow', inputs_given)
