@@ -76,6 +76,26 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// For a restarted driver, which must refuse a different disk just as a replug does (`DiskHandover`).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.block_size.to_le_bytes());
+        out.extend_from_slice(&self.blocks.to_le_bytes());
+        out.extend_from_slice(&self.vendor_product);
+        if let Some(serial) = &self.serial { out.extend_from_slice(serial); }
+        out.insert(0, self.serial.is_some() as u8);
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Identity> {
+        let (&has, rest) = bytes.split_first()?;
+        if rest.len() < 16 || has > 1 { return None; }
+        Some(Identity {
+            block_size: u32::from_le_bytes(rest[..4].try_into().ok()?),
+            blocks: u64::from_le_bytes(rest[4..12].try_into().ok()?),
+            vendor_product: rest[12..16].try_into().ok()?,
+            serial: (has == 1).then(|| rest[16..].to_vec()),
+        })
+    }
     /// A failed serial read isn't a different disk: it matters only when both reads worked.
     fn same_disk(&self, other: &Identity) -> bool {
         (self.block_size, self.blocks, self.vendor_product) == (other.block_size, other.blocks, other.vendor_product)

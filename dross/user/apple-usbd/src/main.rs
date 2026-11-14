@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use apple_usbd::{cable::Cable, handoff, phy::{Mode, Phy, Regs}, typec};
 use dross_abi::vm;
-use dross_rt::{Handle, bootstrap::Bootstrap, pci::{DmaSpace, IrqEvent, Mmio}, println, service::Service, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio}, println, service::Service, sys};
 dross_rt::main!(main);
 
 fn sleep(ms: u64) { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms)); }
@@ -96,12 +96,14 @@ impl Port {
 
 impl Port {
     /// Ends this run for a restart: PHY off and controller in reset, as the next run starts from.
-    fn hand_over(&mut self, domain: Option<(Handle, u64)>) {
+    /// `disk`: the disk window the client maps, with its record, passed on so the next run uses the same memory.
+    fn hand_over(&mut self, domain: Option<(Handle, u64)>, disk: Option<(Handle, handoff::Disk)>) {
         self.dwc.set(GUSB2PHYCFG, GUSB2PHYCFG_SUSPHY);
         self.dwc.set(GUSB3PIPECTL, GUSB3PIPECTL_SUSPHY);
         self.phy.shutdown();
-        let bytes = handoff::port(self.cable, domain.map(|(_, next)| next), &self.description.0);
-        let handles: Vec<Handle> = domain.map(|(domain, _)| domain).into_iter().chain(self.description.1.iter().copied()).collect();
+        let bytes = handoff::port(self.cable, domain.map(|(_, next)| next), disk.as_ref().map(|(_, d)| d), &self.description.0);
+        let handles: Vec<Handle> = domain.map(|(domain, _)| domain).into_iter().chain(disk.map(|(window, _)| window))
+            .chain(self.description.1.iter().copied()).collect();
         match self.service.stopped(&bytes, &handles) {
             Ok(()) => println!("apple-usbd: port {}: stopped for a restart", self.index),
             Err(e) => println!("apple-usbd: port {}: handoff refused: {e:?}", self.index),
@@ -123,7 +125,11 @@ impl usbd::driver::Cable for Port {
         self.up();
     }
     fn stop_requested(&mut self) -> bool { self.service.stop_requested() }
-    fn stopped(&mut self, domain: Handle, next: u64) { self.hand_over(Some((domain, next))); }
+    fn stopped(&mut self, domain: Handle, next: u64, disk: Option<usbd::driver::DiskHandover>) {
+        let disk = disk.map(|d| (d.window, handoff::Disk { iova: d.iova, len: d.len as u64, generation: d.generation,
+            shared: d.shared, identity: d.identity }));
+        self.hand_over(Some((domain, next)), disk);
+    }
 }
 
 /// A hardware description channel's one message, kept whole so it can be passed on.
@@ -166,12 +172,19 @@ fn main(boot: Handle) -> i32 {
     // What the run before left: its cable, its DMA domain (first handle) and the PHY description.
     let mut adopted = None;
     let mut handed_cable = None;
+    // The disk window the run before passed on, with its record: the next handle after the domain.
+    let mut handed_disk: Option<(Handle, handoff::Disk)> = None;
+    // Whether a client can still hold a window this run won't get: any later start without a disk record that says
+    // otherwise (a crash leaves no handoff; an older build's handoff carries no window).
+    let mut disk_unknown = !first;
     let phy_description = match left.as_ref().and_then(|h| handoff::parse_port(&h.bytes).map(|p| (p, h))) {
         Some((p, h)) => {
             handed_cable = Some(p.cable);
-            let skip = p.domain.is_some() as usize;
-            if let (Some(next), Some(&domain)) = (p.domain, h.handles.first()) { adopted = Some((domain, next)); }
-            Some((p.description.to_vec(), h.handles[skip..].to_vec()))
+            disk_unknown = h.bytes.starts_with(b"USB1");
+            let mut skip = 0;
+            if let (Some(next), Some(&domain)) = (p.domain, h.handles.first()) { adopted = Some((domain, next)); skip += 1; }
+            if let (Some(disk), Some(&window)) = (p.disk.clone(), h.handles.get(skip)) { handed_disk = Some((window, disk)); skip += 1; }
+            Some((p.description.to_vec(), h.handles.get(skip..).unwrap_or(&[]).to_vec()))
         }
         None => b.handle("phy").and_then(|h| description(h, wait)),
     };
@@ -191,7 +204,7 @@ fn main(boot: Handle) -> i32 {
         // A port with no clients for a disk or network leaves the loader's state alone until we host something.
         while b.value("idle") == Some("wait") && !port.cable.host {
             if port.service.stop_requested() {
-                port.hand_over(adopted);
+                port.hand_over(adopted, handed_disk.take());
                 return 0;
             }
             if let Some(cable) = port.latest(sys::after_ms(500)) { port.cable = cable; }
@@ -232,7 +245,20 @@ fn main(boot: Handle) -> i32 {
             if let Some(reports) = port.reports { sys::channel_bind(reports, notification, usbd::driver::CABLE_EVENT).expect("cable reports"); }
             if let Some(stop) = port.service.stop_channel() { sys::channel_bind(stop, notification, usbd::driver::CABLE_EVENT).expect("stop channel"); }
             // SAFETY: as above; the port's PHY and reset belong to this controller alone.
-            unsafe { usbd::driver::run_mmio_cable(b, mmio, space, irq, port) }
+            // The disk window fsd still maps, mapped again in the same domain at the same address.
+            let kept = match handed_disk {
+                Some((window, d)) => match DmaBuffer::adopt(window, space.domain(), d.iova, d.len as usize) {
+                    Ok(window) => usbd::driver::DiskStart::Kept(usbd::driver::KeptDisk { window, generation: d.generation,
+                        shared: d.shared, identity: d.identity }),
+                    Err(e) => {
+                        println!("apple-usbd: the disk window from the run before could not be mapped: {e:?}");
+                        usbd::driver::DiskStart::Refused
+                    }
+                },
+                None if disk_unknown => usbd::driver::DiskStart::Refused,
+                None => usbd::driver::DiskStart::Fresh,
+            };
+            unsafe { usbd::driver::run_mmio_cable(b, mmio, space, irq, port, kept) }
         }
         None => unsafe { usbd::driver::run_mmio(b, mmio, space, irq) },
     }

@@ -1413,20 +1413,74 @@ pub trait Cable {
     /// lines). The owner signals `CABLE_EVENT` when it may be.
     fn stop_requested(&mut self) -> bool { false }
     /// No device is left and the controller is reset. Leave the domain and its next free address for the next
-    /// run (`DmaSpace::adopt`) and put the port's hardware where the next run starts from; the run then ends.
-    fn stopped(&mut self, _domain: Handle, _next: u64) {}
+    /// run (`DmaSpace::adopt`), and the disk window its client still maps (`disk`), and put the port's hardware where
+    /// the next run starts from; the run then ends.
+    fn stopped(&mut self, _domain: Handle, _next: u64, _disk: Option<DiskHandover>) {}
+}
+
+/// The disk's window and what its client knows, carried from one run of a restarted driver to the next. fsd maps the
+/// window once and keeps it, so the next run must read and write through that same memory, and must count the disk's
+/// return as a new generation so fsd mounts again. A fresh window would send fsd's writes to the disk as zeros.
+pub struct DiskHandover {
+    /// The window's memory (TRANSFER), its device address and size, in the handed-over domain.
+    pub window: Handle,
+    pub iova: u64,
+    pub len: usize,
+    /// The block protocol's GENERATION so far; the disk's return in the next run makes it one more.
+    pub generation: u64,
+    /// The client already holds the window (it is not sent again).
+    pub shared: bool,
+    /// The disk the client mounted, so the next run refuses another (storage::Identity::encode).
+    pub identity: Option<Vec<u8>>,
+}
+
+/// How a restarted driver's disk service starts.
+pub enum DiskStart {
+    /// No client can hold a window from an earlier run: the first start, or one whose run before served no disk.
+    Fresh,
+    /// The run before handed its window on.
+    Kept(KeptDisk),
+    /// A client may still map a window this run cannot have (a crash, an older build's handoff, a window that would not
+    /// map again). The disk is left alone: requests get -19. Serving it through a new window would write the new
+    /// window's bytes where the client's writes belong.
+    Refused,
+}
+
+/// A handed-over disk, as the next run takes it: the window mapped again, with the rest of `DiskHandover`.
+pub struct KeptDisk {
+    pub window: DmaBuffer,
+    pub generation: u64,
+    pub shared: bool,
+    pub identity: Option<Vec<u8>>,
 }
 pub const CABLE_EVENT: u64 = 1 << 59;
 
 /// `run_mmio` for a port with a `Cable`.
 /// # Safety
 /// As `run_mmio`; `cable` touches only what belongs to this controller.
-pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent, cable: &mut dyn Cable) -> i32 {
-    let x = Xhci::init_host(None, mmio, || (space, irq), || {});
-    serve(b, x, None, Some(cable))
+pub unsafe fn run_mmio_cable(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent, cable: &mut dyn Cable,
+    disk: DiskStart) -> i32 {
+    let mut x = Xhci::init_host(None, mmio, || (space, irq), || {});
+    let mut shared = false;
+    if let DiskStart::Refused = disk {
+        println!("disk: a client may still map an earlier run's window, which this run does not have: not serving the disk");
+        x.storage_enabled = false;
+    }
+    if let DiskStart::Kept(disk) = disk {
+        let identity = disk.identity.as_deref().and_then(storage::Identity::decode);
+        println!("disk: taking over the window at {:#x} from the run before (generation {})", disk.window.iova, disk.generation);
+        x.storage_kept = Some((disk.window, identity));
+        x.storage_generation = disk.generation;
+        shared = disk.shared;
+    }
+    serve_shared(b, x, None, Some(cable), shared)
 }
 
-fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: Option<&mut dyn Cable>) -> i32 {
+fn serve(b: Bootstrap, x: Xhci, power: Option<power::Power>, cable: Option<&mut dyn Cable>) -> i32 {
+    serve_shared(b, x, power, cable, false)
+}
+
+fn serve_shared(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: Option<&mut dyn Cable>, shared: bool) -> i32 {
     let report = b.handle("report");
     let block_view=match(b.value("block-start"),b.value("block-count")){
         (None,None)=>None,
@@ -1444,7 +1498,7 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
     if let Some(ch) = block {
         let _ = sys::channel_bind(ch, x.irq.notification, 1 << 62);
     }
-    let mut window_shared = false;
+    let mut window_shared = shared;
     x.seat = b.handle("seat").map(|h| seat::Seat::new(h, b.value_u64("width").unwrap_or(1024) as u32, b.value_u64("height").unwrap_or(768) as u32));
     let ports = (x.m.read32(0x04) >> 24) as usize;
     // Give devices time to connect after the reset.
@@ -1484,7 +1538,13 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>, mut cable: 
         if let Some(cable) = cable.as_deref_mut() && cable.stop_requested() {
             println!("USB: stopping for a restart");
             if let Err(e) = x.quiesce() { println!("USB: controller did not reset: {e:?}"); }
-            cable.stopped(x.space.domain(), x.space.next());
+            // Every device has left, so a disk's window is in storage_kept; its client keeps mapping it.
+            let disk = x.storage_kept.as_ref().and_then(|(window, identity)| {
+                let handle = sys::dup(window.mem, dross_abi::rights::ALL).ok()?;
+                Some(DiskHandover { window: handle, iova: window.iova, len: window.len, generation: x.storage_generation,
+                    shared: window_shared, identity: identity.as_ref().map(storage::Identity::encode) })
+            });
+            cable.stopped(x.space.domain(), x.space.next(), disk);
             return 0;
         }
         if let Some(cable) = cable.as_deref_mut() && cable.changed() {
